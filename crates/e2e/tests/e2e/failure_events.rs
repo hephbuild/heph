@@ -150,7 +150,8 @@ async fn a_def_that_does_not_resolve_is_announced() -> anyhow::Result<()> {
         seen.events
     );
     let (error, root) = failed_end(&seen.events, "//a:broken");
-    assert!(error.contains("target not found: //a:nope"), "{error}");
+    let said = "//a:broken depends on //a:nope, which no provider defines";
+    assert!(error.contains(said), "{error}");
     assert_eq!(root, None, "its own failure");
     assert_eq!(seen.recorded, owned(&["//a:broken"]));
 
@@ -162,7 +163,7 @@ async fn a_def_that_does_not_resolve_is_announced() -> anyhow::Result<()> {
         seen.events
     );
     let (error, root) = failed_end(&seen.events, "//a:broken");
-    assert!(error.contains("target not found: //a:nope"), "{error}");
+    assert!(error.contains(said), "{error}");
     assert_eq!(root, None);
     assert_eq!(seen.recorded, owned(&["//a:broken"]));
     Ok(())
