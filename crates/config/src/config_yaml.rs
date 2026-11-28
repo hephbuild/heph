@@ -1097,6 +1097,8 @@ fn load_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> anyhow::R
     if bytes.is_empty() {
         return Ok(T::default());
     }
+    // serde's unknown-key error lists every expected key, which is what the
+    // user picks the name from (CLI-02). Nothing reads its text (U44).
     let cfg: T = serde_yaml::from_slice(&bytes)
         .with_context(|| format!("parsing YAML config {}", path.display()))?;
     Ok(cfg)
