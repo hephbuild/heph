@@ -30,6 +30,7 @@ pub(crate) fn end_of(
     upstream_of: Option<&str>,
 ) -> BuildEventKind {
     BuildEventKind::ResultEnd {
+        failure: None,
         duplicate: false,
         upstream_file: None,
         path: Vec::new(),
