@@ -1351,7 +1351,6 @@ mod tests {
             &hplugin::error::Culprit::Target(consumer.clone()),
             &consumer,
             &crate::engine::failure_record::Scrub::default(),
-            None,
         );
         assert!(rec.missing_dep.is_some(), "{rec:?}");
         let json = serde_json::to_string(&rec)?;
