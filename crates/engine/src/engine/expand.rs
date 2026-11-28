@@ -1,9 +1,9 @@
 use crate::engine::Engine;
-use crate::engine::deferred::{declared_origin, origin_field};
+use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
 use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
-use crate::engine::error::{InputDefFailed, MissingDep, MultiError};
+use crate::engine::error::{InputDefFailed, MultiError};
 use crate::engine::invoke::EntrypointAsInput;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
@@ -524,7 +524,8 @@ impl Engine {
     /// could run something in a developer's cwd.
     ///
     /// A def that fails is marked where it fails, for the failure classifier:
-    /// a not-found of the input itself is `declarer`'s [`MissingDep`] (the
+    /// a not-found of the input itself is `declarer`'s
+    /// [`MissingDep`](crate::engine::error::MissingDep) (the
     /// target, or the group, that names it), anything else the input's own
     /// failure ([`InputDefFailed`]), never `declarer`'s.
     ///
@@ -553,26 +554,24 @@ impl Engine {
                             let decl = merged.get(input);
                             let declarer =
                                 decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
-                            if MissingDep::names(&e, dep) {
-                                rs.load_source_index(declarer).await;
-                            }
-                            return Err(MissingDep::wrap_or(
-                                e,
-                                dep,
-                                declarer,
-                                || match decl {
-                                    Some(decl) => Some(decl.option.name()),
-                                    None => declared_origin(input),
-                                },
-                                |o| rs.decl_field_loc(declarer, o.and_then(origin_field)),
-                                |e| {
-                                    e.context(InputDefFailed {
-                                        input: dep.clone(),
-                                        declarer: declarer.clone(),
-                                        origin_id: input.origin_id.clone(),
-                                    })
-                                },
-                            ));
+                            return Err(rs
+                                .missing_dep_or(
+                                    e,
+                                    dep,
+                                    declarer,
+                                    || match decl {
+                                        Some(decl) => Some(decl.option.name()),
+                                        None => declared_origin(input),
+                                    },
+                                    |e| {
+                                        e.context(InputDefFailed {
+                                            input: dep.clone(),
+                                            declarer: declarer.clone(),
+                                            origin_id: input.origin_id.clone(),
+                                        })
+                                    },
+                                )
+                                .await);
                         }
                     };
                     if def.target_def.entrypoint.is_some() {
@@ -1318,7 +1317,7 @@ mod tests {
         let Err(err) = Arc::clone(&engine).expand_inputs(rs, &def).await else {
             panic!("a missing merged transitive resolved");
         };
-        let missing = hcore::hmemoizer::downcast_chain_ref::<MissingDep>(&err)
+        let missing = hcore::hmemoizer::downcast_chain_ref::<crate::engine::error::MissingDep>(&err)
             .unwrap_or_else(|| panic!("want a MissingDep, got: {err:#}"));
         assert_eq!(missing.dep, gone);
         assert_eq!(missing.declarer, real, "{err:#}");

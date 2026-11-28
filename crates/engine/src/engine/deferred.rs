@@ -566,17 +566,15 @@ impl Engine {
                 let value = match self.read_deferred_value_cached(rs, &p.addr).await {
                     Ok(value) => value,
                     Err(e) => {
-                        if hplugin::error::MissingDep::names(&e, &p.addr.r#ref) {
-                            rs.load_source_index(consumer).await;
-                        }
-                        return Err(hplugin::error::MissingDep::wrap_or(
-                            e,
-                            &p.addr.r#ref,
-                            consumer,
-                            || InputOrigin::Read.label(),
-                            |o| rs.decl_field_loc(consumer, o.and_then(origin_field)),
-                            |e| e.context(format!("{consumer}: `{}` in `{}`", r.raw, r.path)),
-                        ));
+                        return Err(rs
+                            .missing_dep_or(
+                                e,
+                                &p.addr.r#ref,
+                                consumer,
+                                || InputOrigin::Read.label(),
+                                |e| e.context(format!("{consumer}: `{}` in `{}`", r.raw, r.path)),
+                            )
+                            .await);
                     }
                 };
                 by_addr.insert(key, value);
