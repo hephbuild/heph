@@ -17,6 +17,7 @@ use crate::engine::provider::{
     ListPackagesRequest, ListRequest, ListResponse, ListedFacts, ProbeRequest, ProbeResponse,
     Provider, SourceIndex, SpecSource, State,
 };
+use anyhow::Context as _;
 use futures::future::BoxFuture;
 use hbuiltins::pluginstatictarget;
 use hcore::hasync::Cancellable;
@@ -101,6 +102,9 @@ pub struct Faults {
     /// What [`Provider::source_index`] answers for a file; `None` keeps the
     /// trait's default (no index), as a cdylib provider does.
     pub source_index: Option<SourceIndexFn>,
+    /// `list` reads `states_under` its package through the executor first,
+    /// failing if that does: go gathering a module's variants.
+    pub list_reads_states_under: bool,
 }
 
 /// [`Faults::source_index`]: the index of a file, called as the engine
@@ -305,6 +309,12 @@ impl Provider for FaultProvider {
             }
             if self.hidden(&pkg) {
                 return Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>);
+            }
+            if self.faults.list_reads_states_under {
+                req.executor
+                    .states_under(&req.package)
+                    .await
+                    .with_context(|| format!("listing //{pkg}: reading its variants"))?;
             }
             let broken: Vec<_> = self
                 .faults
