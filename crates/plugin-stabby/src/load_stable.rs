@@ -572,10 +572,16 @@ enum Chunk {
 /// The channel is bounded ([`RELAY_QUEUE`]): a full queue blocks this thread,
 /// which stops reading the plugin's stream, so the plugin's `FrameSink`
 /// waits instead of the host's memory growing behind a slow sink.
+///
+/// `on_exit` is the run's [`Foreground::on_exit`](hplugin::driver::Foreground::on_exit),
+/// fired here, on reading the plugin's `exited` frame: the earliest the host
+/// learns its tool was reaped. A plugin that never sends one (before 0.21.6,
+/// or a driver that waits some other way) leaves the mark to the run's return.
 fn drain_run(
     stream: DynItemStream,
     chunks: &tokio::sync::mpsc::Sender<Chunk>,
     plugin: Option<&str>,
+    on_exit: Option<hplugin::driver::ToolExited>,
 ) -> anyhow::Result<ManagedRunResponse> {
     loop {
         let bytes = stream.next();
@@ -624,6 +630,12 @@ fn drain_run(
             }
             Some(pb::run_out_frame::Msg::Stopped(_)) => {
                 drop(chunks.blocking_send(Chunk::Stopped));
+            }
+            // Fires once, whatever the plugin sends; a captured run has no hook.
+            Some(pb::run_out_frame::Msg::Exited(_)) => {
+                if let Some(on_exit) = &on_exit {
+                    on_exit.fire();
+                }
             }
             None => {}
         }
@@ -1100,11 +1112,14 @@ impl StableRemoteManagedDriver {
         // A run on a PTY also has its stops and continues, and the slave's
         // ownership leaves with the message: held here until right before
         // `invoke_bidi`, so anything that bails first closes it.
-        let (signals, pty) = match std::mem::take(&mut req.request.options.stdio) {
-            RunStdio::Captured => (None, None),
-            RunStdio::Inherit(fg) => (Some(fg.signals), None),
+        // Its exit hook stays here, fired when the plugin's `exited` frame
+        // arrives (0.21.6): the hook itself never crosses.
+        let (signals, on_exit, pty) = match std::mem::take(&mut req.request.options.stdio) {
+            RunStdio::Captured => (None, None, None),
+            RunStdio::Inherit(fg) => (Some(fg.signals), fg.on_exit, None),
             RunStdio::Pty(p) => (
                 Some(p.foreground.signals),
+                p.foreground.on_exit,
                 Some((p.slave, p.stops, p.continues)),
             ),
             other => anyhow::bail!("run stdio {other:?} cannot cross the plugin seam"),
@@ -1189,7 +1204,12 @@ impl StableRemoteManagedDriver {
         let plugin = self.plugin.clone();
         std::thread::spawn(move || {
             // Receiver dropped only if the caller gave up; ignore send failure.
-            drop(tx.send(drain_run(resp_stream, &chunk_tx, plugin.as_deref())));
+            drop(tx.send(drain_run(
+                resp_stream,
+                &chunk_tx,
+                plugin.as_deref(),
+                on_exit,
+            )));
             // `chunk_tx` drops here, after the result is sent: that close is
             // what tells the pump every chunk before the terminal frame is in.
         });
@@ -1990,6 +2010,48 @@ mod tests {
         );
     }
 
+    /// A plugin's `exited` frame fires the run's exit hook the moment the
+    /// host reads it, before the run's result arrives, and only once however
+    /// many such frames the plugin sends.
+    #[test]
+    fn drain_run_fires_the_exit_hook_once_on_the_exited_frame() {
+        let exited = pb::RunOutFrame {
+            msg: Some(pb::run_out_frame::Msg::Exited(true)),
+            ..Default::default()
+        };
+        let fires = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // How many times the hook had fired when the stream reached frame `i`.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = {
+            let fires = std::sync::Arc::clone(&fires);
+            hplugin::driver::ToolExited::new(move || {
+                fires.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let frames = vec![
+            exited.clone(),
+            exited,
+            pb::RunOutFrame {
+                msg: Some(pb::ManagedRunResponse::default().into()),
+                ..Default::default()
+            },
+        ];
+        let stream = item_stream(frames.into_iter().map({
+            let (fires, seen) = (std::sync::Arc::clone(&fires), std::sync::Arc::clone(&seen));
+            move |f| {
+                seen.lock()
+                    .expect("lock")
+                    .push(fires.load(std::sync::atomic::Ordering::SeqCst));
+                encode_svec(&f)
+            }
+        }));
+        let (tx, _rx) = tokio::sync::mpsc::channel(RELAY_QUEUE);
+        drain_run(stream, &tx, None, Some(hook)).expect("the run's result");
+        // Fired on reading the first frame, before the result; never again.
+        assert_eq!(*seen.lock().expect("lock"), vec![0, 1, 1]);
+        assert_eq!(fires.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// A run response's `host_paths` is validated again on the host side of
     /// the seam: a plugin that skips the SDK's check, or one built against
     /// another version of it, cannot hand the engine a list of the wrong
@@ -2009,7 +2071,12 @@ mod tests {
                 ..Default::default()
             };
             let (tx, _rx) = tokio::sync::mpsc::channel(RELAY_QUEUE);
-            drain_run(item_stream(std::iter::once(encode_svec(&frame))), &tx, None)
+            drain_run(
+                item_stream(std::iter::once(encode_svec(&frame))),
+                &tx,
+                None,
+                None,
+            )
         }
 
         let many = |k: usize| (0..k).map(|i| format!("/nix/store/p{i}")).collect();

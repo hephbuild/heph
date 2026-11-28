@@ -41,7 +41,7 @@ use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-pub use hcore::process::{Disposition, Exit, Signal};
+pub use hcore::process::{Disposition, Exit, Signal, ToolExited};
 
 /// The receiving end of a run's signal relay: the same type as the driver
 /// contract's `SignalReceiver`. A closed channel means "no more signals",
@@ -83,6 +83,14 @@ pub struct ForegroundCommand {
     /// Run on this PTY slave rather than heph's fds. [`spawn_foreground`]
     /// consumes it, closing heph's copy before it returns, however it returns.
     pub slave: Option<OwnedFd>,
+    /// Fired by [`ForegroundChild::wait`] right after it reaps the child,
+    /// unless the run's token was cancelled by then: the host's mark that the
+    /// tool has exited. Captured from the run's `Foreground` by
+    /// [`with_foreground`](Self::with_foreground). A driver that still reads
+    /// its token after the wait takes the hook out of the `Foreground` before
+    /// that call and fires it itself once its outcome is settled (exec does),
+    /// so a late signal cannot turn that outcome into a cancel.
+    pub on_exit: Option<ToolExited>,
 }
 
 impl ForegroundCommand {
@@ -101,6 +109,7 @@ impl ForegroundCommand {
             nofile: None,
             blocked: Vec::new(),
             slave: None,
+            on_exit: None,
         }
     }
 
@@ -111,13 +120,21 @@ impl ForegroundCommand {
     }
 
     /// Everything of the caller's the run carries — dispositions, open-file
-    /// limit, signal mask — in one call: `.with_foreground(&fg)` with the
-    /// run's `Foreground`. The way a driver should set them, so a field
-    /// added later is not one it forgets to pass on.
+    /// limit, signal mask, the exit hook — in one call:
+    /// `.with_foreground(&fg)` with the run's `Foreground`. The way a driver
+    /// should set them, so a field added later is not one it forgets to pass
+    /// on.
     pub fn with_foreground(self, fg: &impl hcore::process::CallerState) -> Self {
         self.with_dispositions(fg.dispositions().to_vec())
             .with_nofile(fg.nofile())
             .with_blocked(fg.blocked().to_vec())
+            .with_on_exit(fg.on_exit().cloned())
+    }
+
+    /// See [`on_exit`](Self::on_exit).
+    pub fn with_on_exit(mut self, on_exit: Option<ToolExited>) -> Self {
+        self.on_exit = on_exit;
+        self
     }
 
     pub fn with_dispositions(mut self, dispositions: Vec<(Signal, Disposition)>) -> Self {
@@ -227,7 +244,13 @@ pub async fn spawn_foreground(
         cwd: spec.cwd.clone(),
     };
     let slave = cmd.slave.take();
-    let child = spawn_inherited(&spec.program, &spec.args, &spec.env, &spec.cwd, &cmd, slave);
+    let on_exit = cmd.on_exit.take();
+    let child = spawn_inherited(&spec.program, &spec.args, &spec.env, &spec.cwd, &cmd, slave).map(
+        |mut child| {
+            child.on_exit = on_exit;
+            child
+        },
+    );
     Ok((child, spawned_as))
 }
 
@@ -354,6 +377,7 @@ fn spawn_inherited(
         child,
         track,
         on_pty,
+        on_exit: None,
     })
 }
 
@@ -365,6 +389,8 @@ pub struct ForegroundChild {
     track: Option<hproc::process_supervisor::TrackGuard>,
     /// On a PTY, in a session and group of its own: its pid is that group's id.
     on_pty: bool,
+    /// [`ForegroundCommand::on_exit`], fired once the wait has reaped it.
+    on_exit: Option<ToolExited>,
 }
 
 /// What the observer thread saw of the child.
@@ -488,6 +514,14 @@ impl ForegroundChild {
         }
         // A zombie by now, so this returns at once.
         let status = self.child.wait()?;
+        // Reaped: the host's mark, before anything else the driver does. Not
+        // after a cancel, whose run is the host's to call cancelled; the host
+        // then marks the exit when the run returns.
+        if let Some(on_exit) = self.on_exit.take()
+            && !ctoken.is_cancelled()
+        {
+            on_exit.fire();
+        }
         // Neither exited nor signalled is a stop, which `wait` does not report.
         Ok(Exit::from_std(status).unwrap_or(Exit::Code(1)))
     }
@@ -716,10 +750,11 @@ pub fn should_relay(sig: Signal, ctx: &RelayContext) -> bool {
     !terminal_delivered
 }
 
-/// Die of `sig`, as the program did: restore its default disposition, make
-/// sure no core is dumped whatever the caller's limit (the program already
-/// dumped its own, if any), unblock it and raise it. Falls back to exiting
-/// `128 + sig` if the signal does not kill (it always should).
+/// Die of `sig`, as the program did (`heph run --raw` of an entrypoint, whose
+/// exit is the tool's): restore its default disposition, make sure no core is
+/// dumped whatever the caller's limit (the program already dumped its own, if
+/// any), unblock it and raise it. Falls back to exiting `128 + sig` if the
+/// signal does not kill (it always should).
 pub fn reraise(sig: i32) -> ! {
     let no_core = libc::rlimit {
         rlim_cur: 0,
@@ -731,7 +766,13 @@ pub fn reraise(sig: i32) -> ! {
     // systemd-coredump — every stock Ubuntu, CI runners included) the kernel
     // does not apply RLIMIT_CORE and dumps anyway. A non-dumpable process is
     // never dumped, whatever the pattern. macOS has no such pipe; the limit
-    // covers it. Same outcome on both: heph dumps no core.
+    // covers it. Same outcome on both for core files: heph dumps none. Not for
+    // crash reports: on macOS ReportCrash still writes an `EXC_CRASH` report
+    // (`~/Library/Logs/DiagnosticReports/`) for a signal whose default action
+    // dumps core (SEGV, ABRT, QUIT, BUS, ILL, FPE, TRAP, SYS), since the limit
+    // does not reach it; on Linux the non-dumpable process leaves nothing. An
+    // accepted divergence: stopping it would mean exiting `128 + sig` instead
+    // of dying of the signal, or owning the task's Mach exception port.
     #[cfg(target_os = "linux")]
     // SAFETY: a plain prctl on this process, which is about to die.
     unsafe {
@@ -906,6 +947,57 @@ mod tests {
             tx.send(Signal::from_raw(libc::SIGTERM)).is_err(),
             "a signal after the exit must have nowhere to go"
         );
+    }
+
+    /// R27: the hook `with_foreground` captured fires inside the wait, once,
+    /// after the reap (the pid is gone, not a zombie) and before the wait
+    /// returns; a wait whose token was cancelled leaves it unfired, for the
+    /// host to mark at the run's return.
+    #[tokio::test]
+    async fn foreground_wait_fires_the_exit_hook_after_the_reap() {
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+        let pid = std::sync::Arc::new(AtomicI32::new(0));
+        let fires = std::sync::Arc::new(AtomicUsize::new(0));
+        // Whether the tool's pid was gone each time the hook ran.
+        let reaped = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = ToolExited::new({
+            let (pid, fires, reaped) = (pid.clone(), fires.clone(), reaped.clone());
+            move || {
+                let p = pid.load(Ordering::SeqCst);
+                // SAFETY: signal 0 sends nothing; it only checks the pid.
+                let gone = p > 0 && unsafe { libc::kill(p, 0) } == -1;
+                reaped.lock().expect("lock").push(gone);
+                fires.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let child = spawn(sh("exit 3").with_on_exit(Some(hook.clone()))).await;
+        pid.store(i32::try_from(child.id()).expect("pid"), Ordering::SeqCst);
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let exit = child
+            .wait(rx, &StdCancellationToken::new())
+            .await
+            .expect("wait");
+        assert_eq!(exit, Exit::Code(3));
+        assert_eq!(fires.load(Ordering::SeqCst), 1, "fired inside the wait");
+        assert_eq!(*reaped.lock().expect("lock"), vec![true], "after the reap");
+        // A clone the driver still holds cannot fire it a second time.
+        hook.fire();
+        assert_eq!(fires.load(Ordering::SeqCst), 1, "once across clones");
+
+        // Cancelled: the run is the host's to call cancelled; no mark here.
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook = ToolExited::new({
+            let fired = fired.clone();
+            move || {
+                fired.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let child = spawn(sh("exit 0").with_on_exit(Some(hook))).await;
+        let ctoken = StdCancellationToken::new();
+        ctoken.cancel();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _status = child.wait(rx, &ctoken).await.expect("wait");
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "not after a cancel");
     }
 
     #[tokio::test]

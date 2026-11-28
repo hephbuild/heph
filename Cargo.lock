@@ -2787,6 +2787,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "shlex",
+ "signal-hook-registry",
  "tar",
  "telemetry",
  "tempfile",
