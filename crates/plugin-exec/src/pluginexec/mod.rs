@@ -1055,6 +1055,25 @@ fn spec_path_to_target_path(
     pkg: &hmodel::htpkg::PkgBuf,
     codegen: &CodegenMode,
 ) -> anyhow::Result<Path> {
+    // The join would re-root `/tmp/o` to `<pkg>/tmp/o`, which the run never
+    // writes, and the target failed only after running, on an `lstat` (OPT-27).
+    if let Some(rooted) = raw.strip_prefix('/') {
+        let quoted = hcore::htvalue::quote_str(raw);
+        // PV-6: a path that names the package from the workspace root
+        // (`/p/gen/x` in `//p`) is offered in its relative form. Any other
+        // (`/tmp/o`) is a host path, whose relative form would be a guess.
+        let relative = Some(pkg.as_str())
+            .filter(|p| !p.is_empty())
+            .and_then(|p| rooted.strip_prefix(p)?.strip_prefix('/'))
+            .filter(|r| !r.is_empty());
+        match relative {
+            Some(r) => anyhow::bail!(
+                "{quoted} is absolute; outputs are relative to the package: write {}",
+                hcore::htvalue::quote_str(r)
+            ),
+            None => anyhow::bail!("{quoted} is absolute; outputs are relative to the package"),
+        }
+    }
     let content = spec::path_content(raw, pkg.as_str())
         .with_context(|| format!("resolving output path {raw:?} in package {pkg}"))?;
     Ok(Path {
@@ -3819,6 +3838,39 @@ mod tests {
         assert!(
             err.to_string().contains("resolving output path"),
             "got {err}"
+        );
+
+        // An absolute path is refused, not re-rooted into the package (OPT-27).
+        // A host path, or a root path outside the package (`/a/b/restx`
+        // shares its prefix), gets no relative form (PV-6).
+        for abs in [
+            "/tmp/o",
+            "/tmp/",
+            "/tmp/*.o",
+            "/a/b/restx/o",
+            "/a/b/rest",
+            "/a/b/rest/",
+        ] {
+            let err = spec_path_to_target_path(abs, &pkg, &CodegenMode::None).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("\"{abs}\" is absolute; outputs are relative to the package"),
+            );
+        }
+        // One that names the package from the root is offered relative.
+        let err =
+            spec_path_to_target_path("/a/b/rest/gen/x.txt", &pkg, &CodegenMode::None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "\"/a/b/rest/gen/x.txt\" is absolute; outputs are relative to the package: write \
+             \"gen/x.txt\""
+        );
+        // In the root package nothing is offered: every path is under it.
+        let err =
+            spec_path_to_target_path("/tmp/o", &PkgBuf::from(""), &CodegenMode::None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "\"/tmp/o\" is absolute; outputs are relative to the package"
         );
     }
 
