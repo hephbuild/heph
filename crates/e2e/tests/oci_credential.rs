@@ -234,6 +234,11 @@ async fn a_missing_credential_is_a_graph_error() -> anyhow::Result<()> {
         Ok(_) => panic!("a missing credential must fail"),
         Err(e) => format!("{e:#}"),
     };
-    assert!(err.contains("target not found: //auth:nope"), "{err}");
+    // The record's words are its `MissingDep`'s; the not-found it says is
+    // left out.
+    assert!(
+        err.contains("//img:app depends on //auth:nope, which no provider defines"),
+        "{err}"
+    );
     Ok(())
 }
