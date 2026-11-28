@@ -1,5 +1,5 @@
 use crate::engine::Engine;
-use crate::engine::deferred::declared_origin;
+use crate::engine::deferred::{declared_origin, origin_field};
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
 use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
@@ -563,7 +563,7 @@ impl Engine {
                                     Some(decl) => Some(decl.option.name()),
                                     None => declared_origin(input),
                                 },
-                                |_| rs.decl_loc(declarer),
+                                |o| rs.decl_field_loc(declarer, o.and_then(origin_field)),
                                 |e| {
                                     e.context(InputDefFailed {
                                         input: dep.clone(),
