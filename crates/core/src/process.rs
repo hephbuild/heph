@@ -20,8 +20,7 @@
 pub enum Exit {
     /// Exited with this status.
     Code(i32),
-    /// Killed by this signal number. A caller that mirrors it re-raises the
-    /// signal rather than exiting `128 + n`: a shell tells the two apart.
+    /// Killed by this signal number.
     Signal(i32),
 }
 
@@ -37,15 +36,30 @@ impl Exit {
         }
     }
 
-    /// Whether this is a status a process can end a failed run with, so heph
-    /// can exit with it: a code in 1–255 (what a wait status carries), or a
-    /// signal whose default action terminates. A driver — a plugin's above
-    /// all — that reports anything else (code 0 or 300, a SIGSTOP, a SIGCHLD,
-    /// which re-raised would not end heph) is reporting heph's own failure.
+    /// Whether this is a status a process can end a failed run with: a code
+    /// in 1–255 (what a wait status carries), or a signal whose default
+    /// action terminates. A driver — a plugin's above all — that reports
+    /// anything else (code 0 or 300, a SIGSTOP, a SIGCHLD, which ends no
+    /// process) is reporting heph's own failure.
     pub fn is_failure_status(self) -> bool {
         match self {
             Exit::Code(code) => (1..=255).contains(&code),
             Exit::Signal(sig) => (1..=MAX_SIGNAL).contains(&sig) && !NON_TERMINATING.contains(&sig),
+        }
+    }
+
+    /// How an entrypoint's tool ended, as `heph run` says it on stderr after
+    /// `✗ //t · `: `exit status: N`, or `killed by signal N (NAME)` (just
+    /// `killed by signal N` for a signal with no common name). A documented,
+    /// stable format (`docs/ENTRYPOINTS.md`): heph exits 1 or 130 whatever
+    /// the tool's status, so this line is the only carrier of it.
+    pub fn tool_end(self) -> String {
+        match self {
+            Exit::Code(code) => format!("exit status: {code}"),
+            Exit::Signal(sig) => match crate::failure::signal_name(sig) {
+                Some(name) => format!("killed by signal {sig} ({name})"),
+                None => format!("killed by signal {sig}"),
+            },
         }
     }
 }
@@ -121,6 +135,52 @@ pub trait CallerState {
     fn nofile(&self) -> Option<u64>;
     /// The signals to block in the child.
     fn blocked(&self) -> &[Signal];
+    /// What to run once the child has been reaped ([`ToolExited`]). `None`:
+    /// nothing is told.
+    fn on_exit(&self) -> Option<&ToolExited> {
+        None
+    }
+}
+
+/// A one-shot hook the host runs once the program it handed the terminal to
+/// has exited. Whoever reaps the program fires it: the foreground wait
+/// (`ForegroundChild::wait`, so every driver that runs its tool through it,
+/// a cdylib's included), or a driver that settles its outcome after the wait
+/// and fires it itself. From then on a signal heph receives is a late one
+/// (R27) and changes nothing about how heph exits, even while the run is
+/// still tearing down. Firing it only when the run returns would leave a
+/// window in which a TERM, after the tool had already exited, still read as
+/// the user cancelling the tool.
+///
+/// Clones share the one hook: the first [`fire`](Self::fire) runs it, every
+/// later one does nothing. That is what lets the run's `Foreground` and the
+/// spawn that captured it from there both hold it.
+#[derive(Clone)]
+pub struct ToolExited(std::sync::Arc<std::sync::Mutex<Option<ToolExitedFn>>>);
+
+type ToolExitedFn = Box<dyn FnOnce() + Send>;
+
+impl ToolExited {
+    pub fn new(f: impl FnOnce() + Send + 'static) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+            f,
+        )))))
+    }
+
+    /// Run the hook, unless a clone already did.
+    pub fn fire(&self) {
+        // Taken out before it runs: the hook never runs under the lock.
+        let f = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
+impl std::fmt::Debug for ToolExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolExited")
+    }
 }
 
 /// The signals whose inherited disposition heph records: every signal heph
@@ -319,6 +379,41 @@ pub fn restore_inherited_for_exec() {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
+
+    /// A hook and its clones run once between them: the spawn that captured
+    /// it from the run's `Foreground` and the `Foreground` itself may both
+    /// fire it.
+    #[test]
+    fn tool_exited_runs_once_across_clones() {
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook = ToolExited::new({
+            let runs = std::sync::Arc::clone(&runs);
+            move || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let clone = hook.clone();
+        clone.fire();
+        hook.fire();
+        clone.fire();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The stderr wording of an entrypoint's end: the code, or the signal
+    /// with its name when it has a common one.
+    #[test]
+    fn tool_end_names_the_signal() {
+        assert_eq!(Exit::Code(4).tool_end(), "exit status: 4");
+        assert_eq!(
+            Exit::Signal(libc::SIGINT).tool_end(),
+            format!("killed by signal {} (SIGINT)", libc::SIGINT)
+        );
+        assert_eq!(
+            Exit::Signal(libc::SIGKILL).tool_end(),
+            format!("killed by signal {} (SIGKILL)", libc::SIGKILL)
+        );
+        assert_eq!(Exit::Signal(64).tool_end(), "killed by signal 64");
+    }
 
     /// Which reported statuses heph can exit with, and which mean the driver
     /// reported something no failed process ends with.

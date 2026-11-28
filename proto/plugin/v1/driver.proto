@@ -382,5 +382,10 @@ message RunOutFrame {
     // The tool stopped itself: the host restores the terminal and suspends
     // (since 0.17.2; value ignored). Only on a run with stdio = PTY.
     bool stopped = 6;
+    // The tool the run spawned in the caller's terminal has been reaped: the
+    // host marks it exited (since 0.21.6; value ignored). Only on a run with
+    // stdio = INHERIT or PTY, at most once; an older host skips it and marks
+    // the exit when the run returns.
+    bool exited = 8;
   }
 }

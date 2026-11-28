@@ -1571,6 +1571,11 @@ async fn run_bidi(
     // `spawn_on_with_cycle_ctx` (not a bare `spawn`) so the run task inherits the
     // caller's memoizer frame chain for cycle detection.
     let (tx, rx) = tokio::sync::mpsc::channel::<SVec<u8>>(16);
+    // The tool's exit rides the response stream as well, so the host marks it
+    // where the driver's wait reaps it rather than when the run returns.
+    if let Some(fg) = start.options.stdio.foreground_mut() {
+        fg.on_exit = Some(exited_frame_hook(tx.clone()));
+    }
     hcore::hmemoizer::spawn_on_with_cycle_ctx(cdylib_runtime().handle(), async move {
         let guard = call_guard.unwrap_or_else(|| cancels.enter(&request_id));
         // The tool's stops ride the response stream too, on a run with a PTY.
@@ -1611,6 +1616,27 @@ async fn run_bidi(
         drop(tx.send(encode_svec(&out)).await);
     });
     make_channel_item_stream(rx)
+}
+
+/// A cdylib run's [`Foreground::on_exit`](hplugin::driver::Foreground::on_exit):
+/// sends `RunOutFrame.exited` (0.21.6) on the run's response channel, so the
+/// host fires its own hook. The foreground wait fires it synchronously at the
+/// reap, so it never waits: a full channel hands the send to a task. Should
+/// that send land after the run's result, the host has already marked the
+/// exit at the run's return, as it does for a driver that never fires this.
+fn exited_frame_hook(tx: tokio::sync::mpsc::Sender<SVec<u8>>) -> hplugin::driver::ToolExited {
+    hplugin::driver::ToolExited::new(move || {
+        let frame = encode_svec(&pb::RunOutFrame {
+            msg: Some(pb::run_out_frame::Msg::Exited(true)),
+            ..Default::default()
+        });
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) = tx.try_send(frame) {
+            cdylib_runtime().handle().spawn(async move {
+                // Host gone => receiver dropped; nothing to mark.
+                drop(tx.send(frame).await);
+            });
+        }
+    })
 }
 
 /// Feed every `RunInFrame.signal` on the rest of the request stream into the
@@ -4220,6 +4246,137 @@ mod tests {
             format!("{err:#}").contains("declared no entrypoint"),
             "{err:#}"
         );
+    }
+
+    /// R27 through the real seam: a cdylib driver that spawns its tool through
+    /// `plugin_sdk::foreground` with `with_foreground(&fg)` marks the tool
+    /// exited on the host right where its wait reaps it — after the reap, and
+    /// before the run returns — with no code of its own (`RunOutFrame.exited`,
+    /// 0.21.6). The driver holds its run open until the host's hook has run,
+    /// so a frame that only arrived with the run's result would never return.
+    #[test]
+    fn a_cdylib_tool_exit_reaches_the_host_hook_before_the_run_returns() {
+        use crate::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
+        use hdriver_support::driver_managed::{ManagedRunRequest, ManagedRunResponse};
+        use hplugin::driver::targetdef::{Entrypoint, Workdir};
+        use hplugin::driver::{Foreground, RunOptions, RunStdio, ToolExited};
+        use hplugin::error::Exit;
+        use hplugin_stabby::load_stable::StableRemoteManagedDriver;
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+        /// What the host's hook saw, shared with the guest driver (one process
+        /// in this test): the tool's pid, set by the guest at spawn, and the
+        /// hook's verdict, which the guest waits on before its run returns.
+        #[derive(Default)]
+        struct Seen {
+            pid: AtomicI32,
+            reaped_when_fired: AtomicBool,
+            fired: tokio::sync::Notify,
+        }
+
+        struct ExitDriver(Arc<Seen>);
+        #[async_trait::async_trait]
+        impl ManagedDriver for ExitDriver {
+            fn config(
+                &self,
+                _req: hplugin::driver::ConfigRequest,
+            ) -> Result<hplugin::driver::ConfigResponse> {
+                Ok(hplugin::driver::ConfigResponse {
+                    name: "exitdrv".into(),
+                })
+            }
+            fn schema(&self) -> hplugin::driver::DriverSchema {
+                hplugin::driver::DriverSchema::default()
+            }
+            async fn parse(
+                &self,
+                _req: hplugin::driver::ParseRequest,
+                _ct: &(dyn Cancellable + Send + Sync),
+            ) -> Result<hplugin::driver::ParseResponse> {
+                anyhow::bail!("unused")
+            }
+            async fn apply_transitive(
+                &self,
+                _req: hplugin::driver::ApplyTransitiveRequest,
+                _ct: &(dyn Cancellable + Send + Sync),
+            ) -> Result<hplugin::driver::ApplyTransitiveResponse> {
+                anyhow::bail!("unused")
+            }
+            async fn run<'a, 'io>(
+                &self,
+                req: ManagedRunRequest<'a, 'io>,
+                ct: &(dyn Cancellable + Send + Sync),
+            ) -> Result<ManagedRunResponse> {
+                let RunStdio::Inherit(fg) = req.request.options.stdio else {
+                    anyhow::bail!("stdio: {:?}", req.request.options.stdio);
+                };
+                // The test cdylib's shape: nothing about the hook in the driver.
+                let cmd = ForegroundCommand::new(
+                    "/bin/sh",
+                    vec!["-c".into(), "exit 3".into()],
+                    vec![],
+                    std::env::temp_dir(),
+                )
+                .with_foreground(&fg);
+                let (child, _) =
+                    spawn_foreground(RunnerRef::local(), cmd, &PathPolicy::default(), ct).await?;
+                let child = child.context("spawn")?;
+                let pid = i32::try_from(child.id()).context("pid")?;
+                self.0.pid.store(pid, Ordering::SeqCst);
+                let exit = child.wait(fg.signals, ct).await.context("wait")?;
+                anyhow::ensure!(exit == Exit::Code(3), "exit: {exit:?}");
+                // Still inside the run: only a frame sent at the reap gets here.
+                self.0.fired.notified().await;
+                Ok(ManagedRunResponse::default())
+            }
+        }
+
+        let seen = Arc::new(Seen::default());
+        let dynd = make_dyn_managed_driver(
+            Arc::new(ExitDriver(Arc::clone(&seen))) as Arc<dyn ManagedDriver>
+        );
+        let host = StableRemoteManagedDriver::new(dynd, "exitdrv").expect("load");
+        let ct = StdCancellationToken::new();
+        let id = "r".to_string();
+        let mut target = convert::target_def_from_pb(wire_target()).expect("def");
+        target.entrypoint = Some(Entrypoint::new(true, Workdir::Caller));
+        let (_tx, rx) = hplugin::driver::signal_channel();
+        let mut fg = Foreground::new(rx, vec![]);
+        let hook_seen = Arc::clone(&seen);
+        let fires = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_fires = Arc::clone(&fires);
+        fg.on_exit = Some(ToolExited::new(move || {
+            let pid = hook_seen.pid.load(Ordering::SeqCst);
+            hook_seen
+                .reaped_when_fired
+                .store(pid > 0 && !hproc::pid_alive(pid), Ordering::SeqCst);
+            hook_fires.fetch_add(1, Ordering::SeqCst);
+            hook_seen.fired.notify_one();
+        }));
+        let mut rr = RunRequest::new(&id, &target, "/sb");
+        rr.hashin = "h";
+        rr.options = RunOptions::default()
+            .with_cwd("/caller")
+            .with_stdio(RunStdio::Inherit(fg));
+        let mreq = ManagedRunRequest {
+            request: rr,
+            sandbox_dir: "/sb".into(),
+            sandbox_ws_dir: "/sb/ws".into(),
+            sandbox_pkg_dir: "/sb/ws/p".into(),
+            inputs: vec![],
+        };
+        let ran = host_runtime().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), host.run(mreq, &ct)).await
+        });
+        let ran = ran.expect("the host's hook never ran while the run was open");
+        if let Err(e) = ran {
+            panic!("the run fails: {e:#}");
+        }
+        assert!(
+            seen.reaped_when_fired.load(Ordering::SeqCst),
+            "the hook fired before the wait reaped the tool"
+        );
+        assert_eq!(fires.load(Ordering::SeqCst), 1, "the hook fires once");
     }
 
     #[test]

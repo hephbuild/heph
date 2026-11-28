@@ -560,7 +560,7 @@ fn new_engine_at(
     // Drained when the command ends, whichever command it is.
     HOOKS.add(engine.hooks());
 
-    let (trigger, rx) = ShutdownTrigger::new();
+    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
     spawn_sigint_producer(trigger.clone());
     spawn_shutdown_handler(Arc::downgrade(&engine), rx);
     Ok((engine, trigger))
@@ -655,18 +655,117 @@ fn inherited_ignored_in(
         .any(|&(s, d)| s == sig && d == hcore::process::Disposition::Ignore)
 }
 
-/// Set by the first stop that reached the shutdown handler while heph was the
-/// run's owner (not after an entrypoint's tool exited): the user cancelled.
+/// Set by every stop the engine's shutdown trigger accepted while heph was the
+/// run's owner ([`ShutdownTrigger::recording`]: when it is accepted, so a press
+/// before the handover counts even if its consumer reads it after the tool
+/// exited), or by a SIGINT, SIGTERM or SIGHUP heph received while an
+/// entrypoint's tool ran ([`SignalRelay::install`]); never after the tool
+/// exited: the user cancelled.
 static CANCEL_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the user cancelled this process's command: a Ctrl-C key, or a
-/// SIGINT, SIGTERM or SIGHUP, that got through to the shutdown handler. A
-/// stop after an entrypoint's tool exited does not count (R27), nor does a
-/// fail-fast cancellation, which never goes through the trigger. `main` reads
-/// it for the exit code: a cancelled command exits 130, even when a failure
-/// came first.
+/// SIGINT, SIGTERM or SIGHUP, that got through to the shutdown handler, or
+/// that heph received while an entrypoint's tool ran (the relay forwards it
+/// to the tool, and records it). A stop after the tool exited does not count
+/// (R27), nor does a fail-fast cancellation, which never goes through the
+/// trigger, nor a signal sent to the tool alone, which heph never sees. `main`
+/// reads it for the exit code: a cancelled command exits 130, even when a
+/// failure came first or the same signal killed the tool.
 pub fn cancel_requested() -> bool {
     CANCEL_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// While an entrypoint's tool runs, record each SIGINT, SIGTERM and SIGHUP
+/// heph receives as a cancel, from the signal handler itself (error-reporting
+/// D7: "a Ctrl-C that heph receives is still a cancel, 130, even when the same
+/// signal killed the tool"). Not only from the relay's listener task: the
+/// terminal signals heph and the tool at once, and `main` could read the flag
+/// before that task ran. Nor only from here: the task records a signal before
+/// forwarding it ([`relay_one`]), because this handler can run after the tool
+/// that forward killed was reaped. Registered once per process, beside tokio's
+/// own handlers (both go through `signal-hook-registry`, which chains them).
+///
+/// A HUP heph was started with ignored (`nohup`) is no cancel, as in
+/// [`cancel_on_term_and_hup`].
+fn record_relayed_cancels() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            if !is_cancel_signal(sig) {
+                continue;
+            }
+            // SAFETY: the action is three atomic operations, which are
+            // async-signal-safe; it allocates, locks and blocks on nothing.
+            let registered =
+                unsafe { signal_hook_registry::register(sig, record_cancel_in_handler) };
+            if let Err(e) = registered {
+                tracing::warn!(error = %e, signal = sig, "recording a relayed cancel; a signal that ends the tool will exit 1 instead of 130");
+            }
+        }
+    });
+}
+
+/// Whether `signo`, received while an entrypoint's tool runs, cancels the
+/// command: INT and TERM, and HUP unless heph was started with it ignored
+/// (`nohup`).
+fn is_cancel_signal(signo: libc::c_int) -> bool {
+    match signo {
+        libc::SIGINT | libc::SIGTERM => true,
+        libc::SIGHUP => !inherited_ignored(libc::SIGHUP),
+        _ => false,
+    }
+}
+
+/// Whether a signal heph observes now is late (R27): the tool has exited and
+/// no other invocation's tool still runs. Two atomic loads: signal-handler
+/// safe.
+fn after_the_tool() -> bool {
+    hcore::shutdown::is_after_tool() && !hcore::shutdown::is_transparent()
+}
+
+/// The signal handler's action: a cancel, unless it is late — the same test
+/// as the relay's ([`relay_one`]).
+fn record_cancel_in_handler() {
+    if after_the_tool() {
+        return;
+    }
+    CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// What the relay's listener does with one signal it observed. A late one
+/// (`late`, [`after_the_tool`]) is forwarded nowhere: a TERM or HUP then
+/// cancels what heph is still finishing (`finishing`). Any other is
+/// forwarded to the tool (`forward`), and a cancel signal (`cancels`,
+/// [`is_cancel_signal`]) is first recorded in `cancel`.
+///
+/// Recorded *before* the forward, here and not only in the signal handler:
+/// the forward can kill the tool, and its reap makes every later observer read
+/// the signal as late. The handler's own record can come after that reap —
+/// tokio's action runs before it in the handler's chain and wakes the relay,
+/// and a thread descheduled between the two resumes once the tool it killed
+/// has been reaped — and the run heph's own TERM ended would then exit 1, not
+/// 130. Recorded here, the record happens before the tool can die of the
+/// signal (the forward synchronizes through the relay's channel with the
+/// driver that reaps the tool), whichever of the two observers runs first.
+/// A signal the kernel also delivered to the tool itself (a group kill, or
+/// the terminal's own, where the tool shares heph's group: `--raw`, whose exit
+/// is the tool's anyway, or a default run that inherits heph's fds) has only
+/// the handler's record before the tool can die of it.
+fn relay_one(
+    late: bool,
+    cancels: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    forward: impl FnOnce(),
+    finishing: impl FnOnce(),
+) {
+    if late {
+        finishing();
+        return;
+    }
+    if cancels {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
+    forward();
 }
 
 /// Single consumer for the shutdown trigger. First press broadcasts
@@ -687,7 +786,10 @@ fn spawn_shutdown_handler(engine: Weak<engine::Engine>, mut rx: mpsc::UnboundedR
             // entrypoint was handed the terminal happened before its tool
             // existed, so it is heph's — a cancel, which the spawn's own
             // check then honours — even when this task reads it just after
-            // the handover. Dropping it here would lose that Ctrl-C.
+            // the handover. Dropping it here would lose that Ctrl-C. The
+            // trigger recorded it as a cancel ([`CANCEL_REQUESTED`]) when it
+            // accepted it, so a press this task reads only after the tool
+            // exited still exits 130.
             //
             // After an entrypoint's tool exited (R27), a press cancels what heph
             // is still finishing — uploads, cleanup — and nothing else: no
@@ -699,7 +801,6 @@ fn spawn_shutdown_handler(engine: Weak<engine::Engine>, mut rx: mpsc::UnboundedR
                 continue;
             }
             presses += 1;
-            CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
             if presses == 1 {
                 tracing::warn!(
                     "ctrl-c received, cancelling in-flight work (press ctrl-c again to abort)"
@@ -737,8 +838,10 @@ fn spawn_shutdown_handler(engine: Weak<engine::Engine>, mut rx: mpsc::UnboundedR
 /// [`hcore::shutdown::tool_exited`] on — once no other invocation's tool still
 /// runs — they forward nothing, and a TERM or HUP calls `after_tool`, which
 /// cancels what heph is still finishing (uploads, cleanup) so it exits
-/// promptly, with the tool's status. Ctrl-C reaches the same cancel through
-/// the shutdown trigger.
+/// promptly. Ctrl-C reaches the same cancel through the shutdown trigger.
+///
+/// An INT, TERM or HUP heph receives while the tool runs is a cancel of the
+/// command ([`cancel_requested`]): if the tool then fails, heph exits 130.
 pub struct SignalRelay {
     tx: engine::driver::SignalSender,
     after_tool: Arc<dyn Fn() + Send + Sync>,
@@ -789,20 +892,28 @@ impl SignalRelay {
                     .with_context(|| format!("listening for signal {signo} to relay it"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        record_relayed_cancels();
         for (signo, mut listener) in listeners {
             let tx = self.tx.clone();
             let after_tool = Arc::clone(&self.after_tool);
+            let cancels = is_cancel_signal(signo);
             handle.spawn(async move {
                 while listener.recv().await.is_some() {
-                    if hcore::shutdown::is_after_tool() && !hcore::shutdown::is_transparent() {
-                        if signo == libc::SIGTERM || signo == libc::SIGHUP {
-                            after_tool();
-                        }
-                        continue;
-                    }
-                    // A closed receiver: this invocation's tool is gone, and
-                    // there is nothing to forward to.
-                    let _forwarded = tx.send(engine::driver::Signal::from_raw(signo));
+                    relay_one(
+                        after_the_tool(),
+                        cancels,
+                        &CANCEL_REQUESTED,
+                        || {
+                            // A closed receiver: this invocation's tool is
+                            // gone, and there is nothing to forward to.
+                            let _forwarded = tx.send(engine::driver::Signal::from_raw(signo));
+                        },
+                        || {
+                            if signo == libc::SIGTERM || signo == libc::SIGHUP {
+                                after_tool();
+                            }
+                        },
+                    );
                 }
             });
         }
@@ -829,6 +940,45 @@ fn hard_abort(exit: impl FnOnce(i32)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A cancel signal the relay observes while the tool runs is recorded
+    /// before it is forwarded, so before the tool can die of it and be reaped:
+    /// the signal handler's own record may not have run yet (here, never),
+    /// and after the reap it would read the signal as late (exit 1, not 130).
+    /// A signal that is no cancel is forwarded unrecorded, and a late one is
+    /// neither forwarded nor recorded.
+    #[test]
+    fn a_relayed_cancel_is_recorded_before_the_tool_can_die_of_it() {
+        let cancel = AtomicBool::new(false);
+        let mut at_forward = None;
+        relay_one(
+            false,
+            true,
+            &cancel,
+            || at_forward = Some(cancel.load(Ordering::Acquire)),
+            || panic!("not late"),
+        );
+        assert_eq!(at_forward, Some(true), "recorded before the forward");
+
+        let cancel = AtomicBool::new(false);
+        let mut forwarded = false;
+        relay_one(
+            false,
+            false,
+            &cancel,
+            || forwarded = true,
+            || panic!("not late"),
+        );
+        assert!(forwarded, "a USR1 still reaches the tool");
+        assert!(!cancel.load(Ordering::Acquire), "a USR1 is no cancel");
+
+        let cancel = AtomicBool::new(false);
+        let mut finished = false;
+        relay_one(true, true, &cancel, || panic!("late"), || finished = true);
+        assert!(finished, "a late TERM cancels what heph is finishing");
+        assert!(!cancel.load(Ordering::Acquire), "a late TERM is no cancel");
+    }
 
     /// Only a signal recorded as ignored reads as ignored: under `nohup` HUP
     /// keeps its `SIG_IGN` while TERM is still a cancel, and with nothing
