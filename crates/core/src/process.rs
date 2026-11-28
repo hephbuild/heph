@@ -20,8 +20,7 @@
 pub enum Exit {
     /// Exited with this status.
     Code(i32),
-    /// Killed by this signal number. A caller that mirrors it re-raises the
-    /// signal rather than exiting `128 + n`: a shell tells the two apart.
+    /// Killed by this signal number.
     Signal(i32),
 }
 
@@ -37,15 +36,30 @@ impl Exit {
         }
     }
 
-    /// Whether this is a status a process can end a failed run with, so heph
-    /// can exit with it: a code in 1–255 (what a wait status carries), or a
-    /// signal whose default action terminates. A driver — a plugin's above
-    /// all — that reports anything else (code 0 or 300, a SIGSTOP, a SIGCHLD,
-    /// which re-raised would not end heph) is reporting heph's own failure.
+    /// Whether this is a status a process can end a failed run with: a code
+    /// in 1–255 (what a wait status carries), or a signal whose default
+    /// action terminates. A driver — a plugin's above all — that reports
+    /// anything else (code 0 or 300, a SIGSTOP, a SIGCHLD, which ends no
+    /// process) is reporting heph's own failure.
     pub fn is_failure_status(self) -> bool {
         match self {
             Exit::Code(code) => (1..=255).contains(&code),
             Exit::Signal(sig) => (1..=MAX_SIGNAL).contains(&sig) && !NON_TERMINATING.contains(&sig),
+        }
+    }
+
+    /// How an entrypoint's tool ended, as `heph run` says it on stderr after
+    /// `✗ //t · `: `exit status: N`, or `killed by signal N (NAME)` (just
+    /// `killed by signal N` for a signal with no common name). A documented,
+    /// stable format (`docs/ENTRYPOINTS.md`): heph exits 1 or 130 whatever
+    /// the tool's status, so this line is the only carrier of it.
+    pub fn tool_end(self) -> String {
+        match self {
+            Exit::Code(code) => format!("exit status: {code}"),
+            Exit::Signal(sig) => match crate::failure::signal_name(sig) {
+                Some(name) => format!("killed by signal {sig} ({name})"),
+                None => format!("killed by signal {sig}"),
+            },
         }
     }
 }
@@ -319,6 +333,22 @@ pub fn restore_inherited_for_exec() {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
+
+    /// The stderr wording of an entrypoint's end: the code, or the signal
+    /// with its name when it has a common one.
+    #[test]
+    fn tool_end_names_the_signal() {
+        assert_eq!(Exit::Code(4).tool_end(), "exit status: 4");
+        assert_eq!(
+            Exit::Signal(libc::SIGINT).tool_end(),
+            format!("killed by signal {} (SIGINT)", libc::SIGINT)
+        );
+        assert_eq!(
+            Exit::Signal(libc::SIGKILL).tool_end(),
+            format!("killed by signal {} (SIGKILL)", libc::SIGKILL)
+        );
+        assert_eq!(Exit::Signal(64).tool_end(), "killed by signal 64");
+    }
 
     /// Which reported statuses heph can exit with, and which mean the driver
     /// reported something no failed process ends with.
