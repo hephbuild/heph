@@ -841,10 +841,14 @@ impl EProvider for Provider {
         })
     }
 
-    /// The file parsed again, never evaluated: a spec's config keys are its
-    /// `target()` call's keyword arguments, so an option is found by name.
+    /// The file parsed again, never evaluated, and only when its text is the
+    /// text the spec was evaluated from (the digest evaluation recorded): a
+    /// spec's config keys are its `target()` call's keyword arguments, so an
+    /// option is found by name.
     fn source_index(&self, file: &str) -> Option<Arc<dyn hplugin::provider::SourceIndex>> {
-        crate::pluginbuildfile::source_index::index(&self.root, file)
+        Some(crate::pluginbuildfile::source_index::index(
+            &self.root, file,
+        ))
     }
 }
 

@@ -122,13 +122,48 @@ pub struct TargetSpec {
 /// the span of the call that declared it (the buildfile provider's
 /// `target(...)` call, say, in the `.bzl` file when a macro made it).
 ///
-/// Only the file and the call are kept, one `Arc` and four `u32`s per spec: a
-/// diagnostic that wants a finer span (one keyword argument) asks the provider
-/// for it on the error path. No `Hash` (I1).
+/// Only the file, the call and what the provider recorded of them at
+/// evaluation ([`Evaluated`]) are kept, one `Arc`, four `u32`s and 17 bytes
+/// per spec: a diagnostic that wants a finer span (one keyword argument) asks
+/// the provider for it on the error path. No `Hash` (I1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecSource {
     file: Arc<str>,
     call: hcore::diagnostic::Span,
+    evaluated: Option<Evaluated>,
+}
+
+/// What the declaring provider recorded of a [`SpecSource`]'s file and call
+/// when it evaluated them, for its own [`SourceIndex`] to check the file as
+/// it is now against. A fact of that evaluation, never re-derived from the
+/// text: with the content matching, the call at the source's span is the
+/// call that declared the target.
+///
+/// In-process only: it does not cross the plugin ABI (a cdylib provider has
+/// no [`SourceIndex`]), and like the rest of a `SpecSource` it reaches no
+/// def, hash or run (I1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evaluated {
+    /// A digest of the whole file as it was evaluated. The provider picks
+    /// the function, and only its own index compares it, with the same
+    /// function over the file it reads then.
+    pub content: [u8; 16],
+    /// What the call's arguments are.
+    pub args: CallArgs,
+}
+
+/// What the arguments of a [`SpecSource`]'s call are, as the provider saw
+/// the call at evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallArgs {
+    /// The target's options (the buildfile provider's `target()` call,
+    /// whatever name it was reached by): an option is the keyword argument
+    /// of its name, when the call spells it out.
+    Options,
+    /// Not the target's options: a function's own arguments (a plugin
+    /// function that declared the target), so an option is not looked up
+    /// among them.
+    Other,
 }
 
 impl SpecSource {
@@ -143,7 +178,26 @@ impl SpecSource {
                 "the call span {call:?} is not a 1-based, ordered span"
             ));
         }
-        Ok(Self { file, call })
+        Ok(Self {
+            file,
+            call,
+            evaluated: None,
+        })
+    }
+
+    /// This source, with what its provider recorded at evaluation.
+    #[must_use]
+    pub fn with_evaluated(self, evaluated: Evaluated) -> Self {
+        Self {
+            evaluated: Some(evaluated),
+            ..self
+        }
+    }
+
+    /// What the provider recorded at evaluation, when it did: `None` for a
+    /// source that crossed the plugin ABI, or one built without it.
+    pub fn evaluated(&self) -> Option<Evaluated> {
+        self.evaluated
     }
 
     /// The workspace-relative file the call is in.
@@ -533,6 +587,11 @@ pub trait Provider: Send + Sync {
     /// while a diagnostic is being built, and other diagnostics about the
     /// same file wait for it.
     ///
+    /// A file that no longer reads, or whose content is not what was
+    /// evaluated, still gets an index, one whose
+    /// [`locate`](SourceIndex::locate) is [`Located::Changed`]: `None` says
+    /// the provider cannot index the file, not that it changed.
+    ///
     /// Default: none, and diagnostics point at the call. An in-process seam:
     /// a cdylib provider keeps the default.
     fn source_index(&self, _file: &str) -> Option<Arc<dyn SourceIndex>> {
@@ -543,16 +602,72 @@ pub trait Provider: Send + Sync {
 /// What [`Provider::source_index`] returns: one source file, read as it is
 /// now. Diagnostics only (I1), like [`SpecSource`].
 pub trait SourceIndex: Send + Sync {
-    /// The span of option `field` (a driver config key, `driver`, …) in the
-    /// call at `source` that declared target `name`. `None` when the file no
-    /// longer holds that call there, the call declares another name, or it
-    /// sets no such option: the caller then points at the call.
-    fn locate(
-        &self,
-        source: &SpecSource,
-        name: &str,
-        field: &str,
-    ) -> Option<hcore::diagnostic::Span>;
+    /// Where option `field` (a driver config key, `driver`, …) is in
+    /// `source`, the call that declared the target: its span, or the call
+    /// alone (`field` `None`, or an option the call does not spell out); or
+    /// [`Located::Changed`] when the file is not the one evaluated, by the
+    /// [`Evaluated`] facts the provider recorded then (its content differs,
+    /// it is gone or no longer reads, or the source has no such record).
+    /// The text is never what decides that the file is unchanged.
+    fn locate(&self, source: &SpecSource, field: Option<&str>) -> Located;
+}
+
+/// What [`SourceIndex::locate`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Located {
+    /// The option's span, in the call as evaluated.
+    Field(hcore::diagnostic::Span),
+    /// The call is there as evaluated, and nothing finer was found: a
+    /// diagnostic points at the call.
+    Call,
+    /// The file changed since it was evaluated, under the call: a
+    /// diagnostic points at the call as evaluated and says so.
+    Changed,
+}
+
+/// Where a diagnostic about a declaration points: its option, else its
+/// call, as the spec's [`SpecSource`] has it; and whether the file changed
+/// since it was evaluated, so the location may no longer be where the text
+/// is now ([`Located::Changed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclAt {
+    pub loc: hcore::diagnostic::SourceLoc,
+    pub changed: bool,
+}
+
+impl DeclAt {
+    /// What a message says of a location in a file that changed.
+    pub const CHANGED: &'static str = "file changed since evaluation";
+
+    /// Where `located` points in `source`'s file.
+    pub fn new(source: &SpecSource, located: Located) -> Self {
+        match located {
+            Located::Field(span) => Self {
+                loc: span.start_in(source.file()),
+                changed: false,
+            },
+            Located::Call => Self {
+                loc: source.call_loc(),
+                changed: false,
+            },
+            Located::Changed => Self {
+                loc: source.call_loc(),
+                changed: true,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for DeclAt {
+    /// `c/BUILD:2:5`, and `, file changed since evaluation` after it when
+    /// the file changed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.loc)?;
+        if self.changed {
+            write!(f, ", {}", Self::CHANGED)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

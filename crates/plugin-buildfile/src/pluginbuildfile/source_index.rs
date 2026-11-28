@@ -1,46 +1,102 @@
 //! The provider's [`SourceIndex`]: a BUILD or `.bzl` file parsed again,
 //! never evaluated, on a diagnostic's error path, to find one keyword
 //! argument of the `target()` call a spec's [`SpecSource`] names (D3).
+//!
+//! Whether the file is the one evaluated is a fact recorded at evaluation,
+//! never read off the text: the spec's [`Evaluated`] carries the digest of
+//! the text evaluated, and the file is parsed again only when the text on
+//! disk has that digest. Then the parse is of the very text evaluated, the
+//! call at the spec's span is the call that declared it, and an option's
+//! span is exact. Any other text is [`Located::Changed`].
 
 use crate::pluginbuildfile::ast::walk_expr;
 use hcore::diagnostic::Span;
-use hplugin::provider::{SourceIndex, SpecSource};
+use hplugin::provider::{CallArgs, Evaluated, Located, SourceIndex, SpecSource};
 use starlark::syntax::AstModule;
-use starlark::syntax::ast::{Argument, AstLiteral, Expr};
+use starlark::syntax::ast::{Argument, Expr};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-/// `file` (workspace-relative, under `root`) parsed as it is on disk now, or
-/// `None` when it is gone or no longer parses: every diagnostic then points
-/// at its call.
-pub(crate) fn index(root: &Path, file: &str) -> Option<Arc<dyn SourceIndex>> {
-    let ast = crate::pluginbuildfile::run_file::parse_build_file(&root.join(file))
-        .inspect_err(|e| tracing::debug!(file, error = %e, "re-parsing for a diagnostic"))
-        .ok()?;
-    Some(Arc::new(Parsed::new(ast)))
+/// The digest of a file's whole text: what evaluation records of each file
+/// it declares a target in ([`Evaluated::content`]), and what the index
+/// compares it with. One function for both, so they compare like with like.
+pub(crate) fn content_digest(text: &str) -> [u8; 16] {
+    xxhash_rust::xxh3::xxh3_128(text.as_bytes()).to_le_bytes()
 }
 
-/// A parsed file and its calls by where each starts: one walk of the file
-/// when the index is built, so each [`locate`](SourceIndex::locate) is a
-/// lookup however many calls the file holds.
+/// `file` (workspace-relative, under `root`) as it is on disk now: its
+/// digest, and its text to parse once a spec evaluated from that very text
+/// asks for an option. When it is gone or no longer reads, every call in it
+/// changed since it was evaluated ([`Gone`]).
+pub(crate) fn index(root: &Path, file: &str) -> Arc<dyn SourceIndex> {
+    let path = root.join(file);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Arc::new(OnDisk {
+            content: content_digest(&text),
+            name: path.to_string_lossy().into_owned(),
+            text,
+            parsed: OnceLock::new(),
+        }),
+        Err(e) => {
+            tracing::debug!(file, error = %e, "reading a file again for a diagnostic");
+            Arc::new(Gone)
+        }
+    }
+}
+
+/// A file that no longer reads: no call is where it evaluated.
+struct Gone;
+
+impl SourceIndex for Gone {
+    fn locate(&self, _source: &SpecSource, _field: Option<&str>) -> Located {
+        Located::Changed
+    }
+}
+
+/// A file as it is on disk: its digest, and its calls once a spec whose
+/// recorded digest matches asks for an option ([`Parsed`], built once
+/// however many specs ask). A file whose text changed is never parsed.
+struct OnDisk {
+    content: [u8; 16],
+    /// The path, as the parse names the file.
+    name: String,
+    text: String,
+    /// `None` when the text does not parse, which text that evaluated does.
+    parsed: OnceLock<Option<Parsed>>,
+}
+
+impl OnDisk {
+    fn parsed(&self) -> Option<&Parsed> {
+        self.parsed
+            .get_or_init(|| {
+                crate::pluginbuildfile::run_file::parse_build_source(&self.name, self.text.clone())
+                    .inspect_err(|e| {
+                        tracing::debug!(file = self.name, error = %e, "re-parsing for a diagnostic");
+                    })
+                    .ok()
+                    .map(Parsed::new)
+            })
+            .as_ref()
+    }
+}
+
+/// A parsed file and its calls by their whole span: one walk of the file
+/// when it is parsed, so each [`locate`](SourceIndex::locate) is a lookup
+/// however many calls the file holds. The whole span, not the start: a call
+/// and its callee's call (`f(x)(y)`) start at one place, never end at one.
 struct Parsed {
     ast: AstModule,
-    calls: HashMap<(u32, u32), Call>,
+    /// Each call's keyword arguments, each with the span of `key = value`,
+    /// by the call's [`SpanKey`] ([`Span`] has no `Hash`, I1).
+    calls: HashMap<SpanKey, Vec<(String, starlark::codemap::Span)>>,
 }
 
-/// A call [`Parsed`] found.
-enum Call {
-    /// A `target(...)` call: its `name=` when that is a string literal (a
-    /// macro's `name = name` is not), and its keyword arguments, each with
-    /// the span of `key = value`.
-    Target {
-        name: Option<String>,
-        kwargs: Vec<(String, starlark::codemap::Span)>,
-    },
-    /// Any other callee (a plugin function that declared the target, say),
-    /// whose arguments are not the spec's options.
-    Other,
+/// A span's start and end line:col, as a map key.
+type SpanKey = (u32, u32, u32, u32);
+
+fn key(s: Span) -> SpanKey {
+    (s.start_line, s.start_col, s.end_line, s.end_col)
 }
 
 impl Parsed {
@@ -48,40 +104,22 @@ impl Parsed {
         let mut calls = HashMap::new();
         ast.statement().visit_expr(|top| {
             walk_expr(top, &mut |e| {
-                let Expr::Call(callee, args) = &e.node else {
+                let Expr::Call(_, args) = &e.node else {
                     return;
                 };
                 #[cfg(test)]
                 tests::CALLS_VISITED.with(|n| n.set(n.get() + 1));
-                let span = to_span(&ast, e.span);
-                let is_target =
-                    matches!(&callee.node, Expr::Identifier(id) if id.node.ident == "target");
-                let call = if is_target {
-                    let mut name = None;
-                    let mut kwargs = Vec::new();
-                    for arg in &args.args {
-                        let Argument::Named(key, value) = &arg.node else {
-                            continue;
-                        };
-                        if key.node == "name"
-                            && let Expr::Literal(AstLiteral::String(s)) = &value.node
-                        {
-                            name = Some(s.node.clone());
+                let kwargs = args
+                    .args
+                    .iter()
+                    .filter_map(|arg| match &arg.node {
+                        Argument::Named(key, value) => {
+                            Some((key.node.clone(), key.span.merge(value.span)))
                         }
-                        kwargs.push((key.node.clone(), key.span.merge(value.span)));
-                    }
-                    Call::Target { name, kwargs }
-                } else {
-                    Call::Other
-                };
-                // Two calls start at one place only when one is the other's
-                // callee (`f(x)(y)`): a `target` call wins.
-                let slot = calls
-                    .entry((span.start_line, span.start_col))
-                    .or_insert(Call::Other);
-                if matches!(slot, Call::Other) {
-                    *slot = call;
-                }
+                        _ => None,
+                    })
+                    .collect();
+                calls.insert(key(to_span(&ast, e.span)), kwargs);
             });
         });
         Self { ast, calls }
@@ -100,22 +138,34 @@ fn to_span(ast: &AstModule, span: starlark::codemap::Span) -> Span {
     }
 }
 
-impl SourceIndex for Parsed {
-    fn locate(&self, source: &SpecSource, name: &str, field: &str) -> Option<Span> {
-        let at = source.call();
-        let Call::Target { name: literal, kwargs } =
-            self.calls.get(&(at.start_line, at.start_col))?
-        else {
-            return None;
+impl SourceIndex for OnDisk {
+    fn locate(&self, source: &SpecSource, field: Option<&str>) -> Located {
+        // No record of the text evaluated (a source this provider did not
+        // make): nothing says the file is that text, so nothing in it is
+        // vouched for.
+        let Some(Evaluated { content, args }) = source.evaluated() else {
+            return Located::Changed;
         };
-        // The call that was there at eval, or the file changed since: a
-        // literal `name=` must still be the target's. A computed one (a
-        // macro's `name = name`) is not checked.
-        if literal.as_deref().is_some_and(|n| n != name) {
-            return None;
+        if content != self.content {
+            return Located::Changed;
         }
-        let (_, span) = kwargs.iter().find(|(key, _)| key == field)?;
-        Some(to_span(&self.ast, *span))
+        // The text evaluated: the call at the source's span is the call
+        // that declared the target. Only a `target()` call's keyword
+        // arguments are its options; a plugin function's are its own.
+        let (Some(field), CallArgs::Options) = (field, args) else {
+            return Located::Call;
+        };
+        self.parsed()
+            .and_then(|p| {
+                let (_, span) = p
+                    .calls
+                    .get(&key(source.call()))?
+                    .iter()
+                    .find(|(key, _)| key == field)?;
+                Some(Located::Field(to_span(&p.ast, *span)))
+            })
+            // An option the call does not spell out (`**kwargs`, a default).
+            .unwrap_or(Located::Call)
     }
 }
 
@@ -128,21 +178,55 @@ mod tests {
         pub(super) static CALLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn located(src: &str, call: (u32, u32), name: &str, field: &str) -> Option<Span> {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("BUILD"), src).expect("write");
-        let index = index(dir.path(), "BUILD").expect("parses");
-        let source = SpecSource::checked(
+    /// The call spanning `call` (start line:col, end line:col exclusive) in
+    /// `BUILD`, evaluated from the text `evaluated`; its arguments `args`.
+    fn source(evaluated: &str, call: SpanKey, args: CallArgs) -> SpecSource {
+        let (start_line, start_col, end_line, end_col) = call;
+        SpecSource::checked(
             Arc::from("BUILD"),
             Span {
-                start_line: call.0,
-                start_col: call.1,
-                end_line: call.0,
-                end_col: call.1 + 1,
+                start_line,
+                start_col,
+                end_line,
+                end_col,
             },
         )
-        .expect("source");
-        index.locate(&source, name, field)
+        .expect("source")
+        .with_evaluated(Evaluated {
+            content: content_digest(evaluated),
+            args,
+        })
+    }
+
+    /// The span of the call that is all of `src`'s line `line`.
+    fn whole_line(src: &str, line: u32) -> SpanKey {
+        let text = src
+            .lines()
+            .nth(usize::try_from(line - 1).expect("line"))
+            .expect("the line");
+        let end = u32::try_from(text.chars().count()).expect("cols") + 1;
+        (line, 1, line, end)
+    }
+
+    /// `BUILD` holding `on_disk`; `field` of the `target()` call at `call`,
+    /// for a spec evaluated from `evaluated`.
+    fn located_in(evaluated: &str, on_disk: &str, call: SpanKey, field: Option<&str>) -> Located {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("BUILD"), on_disk).expect("write");
+        index(dir.path(), "BUILD").locate(&source(evaluated, call, CallArgs::Options), field)
+    }
+
+    /// `field` of the `target()` call at `call`, in a file unchanged since
+    /// it evaluated as `src`.
+    fn located(src: &str, call: SpanKey, field: &str) -> Located {
+        located_in(src, src, call, Some(field))
+    }
+
+    fn field(l: Located) -> Span {
+        match l {
+            Located::Field(span) => span,
+            other => panic!("an option's span, got {other:?}"),
+        }
     }
 
     const SRC: &str = "\
@@ -153,56 +237,139 @@ target(
 )
 ";
 
+    /// `b`'s call in [`SRC`].
+    const B: SpanKey = (2, 1, 5, 2);
+
     #[test]
     fn finds_the_kwarg_of_the_call_at_the_source() {
-        let deps = located(SRC, (2, 1), "b", "deps").expect("deps");
+        let deps = field(located(SRC, B, "deps"));
         assert_eq!(
-            (deps.start_line, deps.start_col, deps.end_line, deps.end_col),
+            key(deps),
             (4, 5, 4, 19),
             "`deps = [\"//x\"]`, its end exclusive"
         );
-        let driver = located(SRC, (1, 1), "a", "driver").expect("driver");
+        let driver = field(located(SRC, whole_line(SRC, 1), "driver"));
         assert_eq!((driver.start_line, driver.start_col), (1, 20));
     }
 
     #[test]
-    fn no_span_off_the_call() {
+    fn the_call_alone_in_an_unchanged_file() {
         assert_eq!(
-            located(SRC, (2, 1), "b", "driver"),
-            None,
+            located(SRC, B, "driver"),
+            Located::Call,
             "an option not set"
         );
         assert_eq!(
-            located(SRC, (3, 5), "b", "deps"),
-            None,
-            "no call starts there"
+            located_in(SRC, SRC, B, None),
+            Located::Call,
+            "no option asked for"
         );
-        assert_eq!(located(SRC, (2, 1), "a", "deps"), None, "another name");
+        assert_eq!(
+            located(SRC, (3, 5, 3, 15), "deps"),
+            Located::Call,
+            "a span no call has: the file is unchanged, so the call as evaluated"
+        );
     }
 
+    /// The file changed since it evaluated, in a way that keeps the call's
+    /// start and its literal `name=`: an option before `deps` on the same
+    /// line got shorter, so `deps` moved. Only the content says so.
     #[test]
-    fn a_computed_name_is_not_checked() {
-        let src = "def m(name):\n    target(name = name, deps = [])\n";
-        assert!(located(src, (2, 5), "anything", "deps").is_some());
+    fn an_edit_that_keeps_the_call_and_its_name_changed() {
+        let evaluated = "target(name = \"a\", driver = \"bash\", deps = [])\n";
+        let call = whole_line(evaluated, 1);
+        field(located(evaluated, call, "deps"));
+        let edited = evaluated.replace("\"bash\"", "\"sh\"");
+        for f in [Some("deps"), Some("driver"), None] {
+            assert_eq!(
+                located_in(evaluated, &edited, call, f),
+                Located::Changed,
+                "{f:?}"
+            );
+        }
+        assert_eq!(
+            located_in(
+                evaluated,
+                &format!("{evaluated}# later\n"),
+                call,
+                Some("deps")
+            ),
+            Located::Changed,
+            "an edit on another line"
+        );
     }
 
-    /// Only a `target(...)` call's arguments are a spec's options: at a plugin
-    /// function's call (the span of a target it declared), the option is not
-    /// looked up among the function's own arguments.
+    /// A source with no record of the text it was evaluated from: nothing
+    /// vouches for the file, so the call is all there is, and it may have
+    /// changed.
+    #[test]
+    fn a_source_with_no_record_is_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("BUILD"), SRC).expect("write");
+        let (start_line, start_col, end_line, end_col) = B;
+        let bare = SpecSource::checked(
+            Arc::from("BUILD"),
+            Span {
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+            },
+        )
+        .expect("source");
+        assert_eq!(
+            index(dir.path(), "BUILD").locate(&bare, Some("deps")),
+            Located::Changed
+        );
+    }
+
+    /// Only a `target()` call's arguments are a spec's options, by what
+    /// evaluation recorded of the call, never by how its callee is spelled:
+    /// a plugin function's own `deps` is not searched, and `target` reached
+    /// under another name is.
     #[test]
     fn only_a_target_call_is_searched() {
-        let src = "heph.go.library(name = \"b\", deps = [])\nlib(name = \"b\", deps = [])\n";
-        assert_eq!(located(src, (1, 1), "b", "deps"), None, "a plugin function");
-        assert_eq!(located(src, (2, 1), "b", "deps"), None, "a macro's call");
-        let nested = "f(1)(target(name = \"b\", deps = []))\ntarget(name = \"c\", deps = [])\n";
-        assert!(
-            located(nested, (2, 1), "c", "deps").is_some(),
-            "a target call is found among others"
+        let src =
+            "heph.go.library(name = \"b\", deps = [])\nt = target\nt(name = \"c\", deps = [])\n";
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("BUILD"), src).expect("write");
+        let index = index(dir.path(), "BUILD");
+        assert_eq!(
+            index.locate(
+                &source(src, whole_line(src, 1), CallArgs::Other),
+                Some("deps")
+            ),
+            Located::Call,
+            "a plugin function"
+        );
+        let deps = field(index.locate(
+            &source(src, whole_line(src, 3), CallArgs::Options),
+            Some("deps"),
+        ));
+        assert_eq!(
+            (deps.start_line, deps.start_col),
+            (3, 15),
+            "`target` as `t`"
         );
     }
 
-    /// The file is walked once, when the index is built: a file of 2,000
-    /// calls located 2,000 times visits each call once, not once per locate.
+    /// A call and its callee's call start at one place: each is found by
+    /// its whole span.
+    #[test]
+    fn a_call_is_found_by_its_whole_span() {
+        let src = "f(1)(name = \"b\", deps = [])\n";
+        let outer = field(located(src, whole_line(src, 1), "deps"));
+        assert_eq!((outer.start_line, outer.start_col), (1, 18));
+        assert_eq!(
+            located(src, (1, 1, 1, 5), "deps"),
+            Located::Call,
+            "`f(1)` spells no `deps`"
+        );
+    }
+
+    /// The file is walked once, on the first locate that needs it: a file of
+    /// 2,000 calls located 2,000 times visits each call once, and a file
+    /// whose text changed is never walked.
     #[test]
     fn locate_is_a_lookup() {
         let n = 2_000u32;
@@ -211,37 +378,41 @@ target(
             .collect();
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("BUILD"), &src).expect("write");
-        let before = CALLS_VISITED.with(std::cell::Cell::get);
-        let index = index(dir.path(), "BUILD").expect("parses");
-        let built = CALLS_VISITED.with(std::cell::Cell::get) - before;
-        assert_eq!(built, 2_000, "one visit per call");
+        let visited = || CALLS_VISITED.with(std::cell::Cell::get);
+        let before = visited();
+        let index = index(dir.path(), "BUILD");
+        assert_eq!(
+            index.locate(
+                &source("# another text\n", whole_line(&src, 1), CallArgs::Options),
+                Some("deps")
+            ),
+            Located::Changed
+        );
+        assert_eq!(visited() - before, 0, "a changed file is not parsed");
         for (i, text) in (0..n).zip(src.lines()) {
             let line = i + 1;
             let col = u32::try_from(text.find("deps").expect("deps") + 1).expect("col");
-            let call = Span {
-                start_line: line,
-                start_col: 1,
-                end_line: line,
-                end_col: 2,
-            };
-            let source = SpecSource::checked(Arc::from("BUILD"), call).expect("source");
-            let deps = index
-                .locate(&source, &format!("t{i}"), "deps")
-                .expect("deps");
+            let deps = field(index.locate(
+                &source(&src, whole_line(&src, line), CallArgs::Options),
+                Some("deps"),
+            ));
             assert_eq!((deps.start_line, deps.start_col), (line, col));
         }
-        assert_eq!(
-            CALLS_VISITED.with(std::cell::Cell::get) - before,
-            built,
-            "no locate walks the file"
-        );
+        assert_eq!(visited() - before, 2_000, "one visit per call, once");
     }
 
+    /// A file that no longer parses, or is gone, still indexes: every call in
+    /// it changed since evaluation, so the diagnostic can say so.
     #[test]
-    fn a_file_that_no_longer_parses_has_no_index() {
+    fn a_file_that_no_longer_parses_changed() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("BUILD"), "target(").expect("write");
-        assert!(index(dir.path(), "BUILD").is_none());
-        assert!(index(dir.path(), "gone").is_none());
+        for file in ["BUILD", "gone"] {
+            assert_eq!(
+                index(dir.path(), file).locate(&source(SRC, B, CallArgs::Options), Some("deps")),
+                Located::Changed,
+                "{file}"
+            );
+        }
     }
 }

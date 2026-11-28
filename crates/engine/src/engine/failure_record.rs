@@ -214,7 +214,9 @@ pub(crate) fn compact(
             end_in = own.end;
             let mut d = Diagnostic::new(stage, own.message);
             // The declaration the message names, for a renderer to point at.
-            d.location = missing_dep.and_then(|m| m.at.clone());
+            d.location = missing_dep
+                .and_then(|m| m.at.as_ref())
+                .map(|at| at.loc.clone());
             d
         }
     };
@@ -1870,7 +1872,12 @@ mod tests {
                 dep: addr("//d:missing"),
                 declarer: addr("//d:t"),
                 option: Some("deps"),
-                at: hcore::diagnostic::SourceLoc::checked("d/defs".to_owned(), 4, 5).ok(),
+                at: hcore::diagnostic::SourceLoc::checked("d/defs".to_owned(), 4, 5)
+                    .ok()
+                    .map(|loc| hplugin::provider::DeclAt {
+                        loc,
+                        changed: false,
+                    }),
             }),
             Boundary::GetDef,
             &addr("//d:t"),

@@ -31,6 +31,7 @@ use heph::pluginexec;
 use heph::pluginstatictarget::Target;
 use hplugin::diagnostic::{Boundary, Stage};
 use hplugin::error::{CancelledError, Culprit, TargetFailure};
+use hplugin::provider::DeclAt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -208,7 +209,7 @@ struct RecordedMissing<'a> {
     declarer: Addr,
     message: &'a str,
     /// Where the declarer was declared: the record's diagnostic location.
-    at: Option<hcore::diagnostic::SourceLoc>,
+    at: Option<DeclAt>,
 }
 
 impl RecordedMissing<'_> {
@@ -238,7 +239,10 @@ fn missing_dep(f: &TargetFailure) -> RecordedMissing<'_> {
         dep: addr(&m.dep),
         declarer: addr(&m.declarer),
         message: &f.record.diagnostic.message,
-        at: f.record.diagnostic.location.clone(),
+        at: f.record.diagnostic.location.clone().map(|loc| DeclAt {
+            changed: f.record.diagnostic.message.contains(DeclAt::CHANGED),
+            loc,
+        }),
     }
 }
 
