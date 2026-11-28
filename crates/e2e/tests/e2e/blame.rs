@@ -29,8 +29,8 @@ use heph::htmatcher::Matcher;
 use heph::htpkg::PkgBuf;
 use heph::pluginexec;
 use heph::pluginstatictarget::Target;
-use hplugin::diagnostic::Stage;
-use hplugin::error::{CancelledError, Culprit, MissingDep, TargetFailure};
+use hplugin::diagnostic::{Boundary, Stage};
+use hplugin::error::{CancelledError, Culprit, TargetFailure};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -201,25 +201,42 @@ async fn run(engine: &Arc<Engine>, a: &str) -> Run {
     r
 }
 
-/// The [`MissingDep`] a recorded failure's message says, read back from its
-/// text (`{declarer} depends on {dep}, which does not exist (`{origin}`, …`),
-/// or a panic. The record holds no error chain (D7b): what a user is told is
-/// the message, so that is where the facts must be.
-fn missing_dep(f: &TargetFailure) -> MissingDep {
-    let text = crate::common::failure_text(f);
-    let parse = || -> Option<MissingDep> {
-        let (head, rest) = text.split_once(" depends on ")?;
-        let declarer = head.rsplit(' ').next()?;
-        let (dep, rest) = rest.split_once(", which does not exist (`")?;
-        let (origin, _) = rest.split_once('`')?;
-        Some(MissingDep {
-            dep: addr(dep),
-            declarer: addr(declarer),
-            origin_id: origin.to_owned(),
-            declarer_untracked: false,
-        })
-    };
-    parse().unwrap_or_else(|| panic!("a MissingDep on {text}"))
+/// What a recorded failure's record says of its missing dep: the typed
+/// `missing_dep` facts, and the message a reader gets.
+struct RecordedMissing<'a> {
+    dep: Addr,
+    declarer: Addr,
+    message: &'a str,
+}
+
+impl RecordedMissing<'_> {
+    /// Asserts the option the message names: "(`deps`, declared …" for
+    /// `Some`, "(declared …" for `None`. The record carries no option field
+    /// (an origin id is internal correlation, never a reader's: O1), so the
+    /// option is what the reader is told.
+    fn assert_says_option(&self, option: Option<&str>) {
+        let want = match option {
+            Some(o) => format!("which no provider defines (`{o}`, declared "),
+            None => "which no provider defines (declared ".to_owned(),
+        };
+        assert!(self.message.contains(&want), "{}", self.message);
+    }
+}
+
+/// The missing dep a recorded failure's record holds (its typed
+/// `missing_dep`), or a panic. The record holds no error chain (D7b), so the
+/// facts are its own fields, not read back from its message.
+fn missing_dep(f: &TargetFailure) -> RecordedMissing<'_> {
+    let m = f
+        .record
+        .missing_dep
+        .as_ref()
+        .unwrap_or_else(|| panic!("a missing_dep on {:?}", f.record));
+    RecordedMissing {
+        dep: addr(&m.dep),
+        declarer: addr(&m.declarer),
+        message: &f.record.diagnostic.message,
+    }
 }
 
 /// A BUILD-file workspace: `files` is `(package, content)`.
@@ -612,7 +629,7 @@ async fn deep_missing_dep_blames_declarer() -> anyhow::Result<()> {
     let m = missing_dep(f);
     assert_eq!(m.dep.format(), "//d:missing");
     assert_eq!(m.declarer.format(), "//c:y");
-    assert_eq!(m.option, Some("deps"));
+    m.assert_says_option(Some("deps"));
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
     assert_eq!(r.path("//c:y"), ["//a:root", "//b:x", "//c:y"]);
     Ok(())
@@ -639,7 +656,7 @@ async fn missing_tool_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.option, Some("tools"));
+    m.assert_says_option(Some("tools"));
     Ok(())
 }
 
@@ -651,12 +668,7 @@ async fn missing_runner_blames_declarer() -> anyhow::Result<()> {
     assert_eq!(m.dep.format(), "//d:missing");
     // The runner input's builder says it came from the `runner` option
     // (`InputOrigin::Runner`), never by way of its origin id.
-    assert_eq!(m.option, Some("runner"));
-    let said = m.to_string();
-    assert!(
-        said.contains("which no provider defines (`runner`, declared "),
-        "{said}"
-    );
+    m.assert_says_option(Some("runner"));
     Ok(())
 }
 
@@ -691,7 +703,7 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
     assert_eq!(m.declarer.format(), "//c:y");
-    assert_eq!(m.option, Some("transitive.deps"));
+    m.assert_says_option(Some("transitive.deps"));
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
     Ok(())
 }
@@ -730,7 +742,7 @@ async fn missing_scratch_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.option, Some("scratch"));
+    m.assert_says_option(Some("scratch"));
     Ok(())
 }
 
@@ -740,7 +752,7 @@ async fn missing_credential_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.option, Some("credentials"));
+    m.assert_says_option(Some("credentials"));
     Ok(())
 }
 
@@ -758,7 +770,7 @@ async fn missing_read_producer_blames_consumer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.option, Some("${read://}"));
+    m.assert_says_option(Some("${read://}"));
     Ok(())
 }
 
@@ -941,7 +953,14 @@ async fn transitive_dep_spec_error_blames_the_dep() -> anyhow::Result<()> {
     )?;
     let r = run(&ws.engine, "//f:l2").await;
     let f = r.assert_blames("//f:l3");
-    // The innermost stage frame (`get_spec //f:l3`) is the record's stage.
+    // The innermost stage frame (`get_spec //f:l3`) is the record's
+    // boundary, and its stage.
+    assert_eq!(
+        f.record.boundary.as_deref(),
+        Some(Boundary::GetSpec.as_str()),
+        "{:?}",
+        f.record
+    );
     assert_eq!(f.record.diagnostic.stage, Stage::Spec, "{:?}", f.record);
     assert_eq!(f.record.addr.as_deref(), Some("//f:l3"));
     Ok(())
