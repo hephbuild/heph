@@ -41,10 +41,10 @@ pub struct ValidateArgs {
 #[derive(Debug, Default, serde::Serialize, output::Record)]
 pub struct ValidateView {
     /// One message per problem that fails validation; empty when it passed.
-    problems: Vec<String>,
+    pub problems: Vec<String>,
     /// Findings that do not fail it: generated files local to this checkout,
     /// and a check skipped because validation is scoped.
-    warnings: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 impl ValidateView {
@@ -344,6 +344,12 @@ pub async fn codegen_findings(
             .codegen_copy_gitignore_patterns(rs.clone(), &Matcher::TreeOutputTo(PkgBuf::from("")))
             .await?;
         let existing = crate::commands::tool::codegen::read_gitignore(root)?;
+        // No codegen target and no section to keep fresh: a workspace that
+        // never used codegen passes without a `.gitignore` (CLI-17). A section
+        // left behind by targets that are gone is still checked.
+        if entries.is_empty() && !gitignore::has_markers(&existing) {
+            return Ok(Vec::new());
+        }
         Ok(stale_messages(
             &gitignore::diff_section(&existing, &entries).reasons,
         ))
@@ -361,13 +367,16 @@ pub async fn codegen_findings(
 }
 
 /// The warnings `validate` prints for findings local to this checkout: every
-/// item `codegen status` lists except a stale section, which fails instead.
-/// One line per item, then one pointing at `heph tool codegen status`.
+/// item `codegen status` lists except a stale section, which fails instead,
+/// and a target or package that did not resolve, which the link check
+/// already fails on (CLI-17/STAGE-21: each cause once, and not as a codegen
+/// finding). One line per item, then one pointing at `heph tool codegen
+/// status`.
 fn local_findings_warnings(report: &StatusReport) -> Vec<String> {
     let mut out: Vec<String> = report
         .items
         .iter()
-        .filter(|i| i.kind != ItemKind::SectionStale)
+        .filter(|i| !matches!(i.kind, ItemKind::SectionStale | ItemKind::Unresolved))
         .map(|i| {
             let head = i.path.as_deref().or(i.package.as_deref()).unwrap_or("");
             format!(
@@ -403,24 +412,226 @@ fn shadowed_check_problems(shadowed: &ShadowedChecks, matcher: &Matcher) -> Vec<
 /// contributes either a list of human-readable problem strings (`Ok`) or a hard
 /// error (`Err`); a check's `Err` that is itself a [`MultiError`] is flattened
 /// so its inner errors surface individually. The point is exhaustiveness: nothing
-/// short-circuits, so the user sees *all* the problems, not just the first.
+/// short-circuits, so the user sees *all* the problems, not just the first —
+/// each once ([`dedupe_by_cause`]).
 fn finish(checks: Vec<anyhow::Result<Vec<String>>>) -> anyhow::Result<()> {
-    let mut errs: Vec<anyhow::Error> = Vec::new();
+    // A check's own problem line is one problem: it never merges with
+    // another ([`dedupe_by_cause`] sees only the walked errors).
+    let mut problems: Vec<Problem> = Vec::new();
     for check in checks {
         match check {
-            Ok(problems) => errs.extend(problems.into_iter().map(|p| anyhow::anyhow!(p))),
+            Ok(lines) => problems.extend(lines.into_iter().map(Problem::Line)),
             Err(e) => match e.downcast::<MultiError>() {
-                Ok(MultiError(inner)) => errs.extend(inner),
-                Err(e) => errs.push(e),
+                Ok(MultiError(inner)) => problems.extend(inner.into_iter().map(Problem::Walked)),
+                Err(e) => problems.push(Problem::Walked(e)),
             },
         }
     }
+    let mut errs = dedupe_problems(problems);
     let combined = match errs.len() {
         0 => return Ok(()),
         1 => errs.pop().expect("len == 1"),
         _ => MultiError(errs).into(),
     };
     Err(combined).context("validation failed")
+}
+
+/// One problem a validate check reported.
+enum Problem {
+    /// A check's own problem line.
+    Line(String),
+    /// An error a walk hit, deduped by [`dedupe_by_cause`].
+    Walked(anyhow::Error),
+}
+
+/// `problems` as errors, in order, with the walked errors deduped
+/// ([`dedupe_by_cause`]) and each line kept.
+fn dedupe_problems(problems: Vec<Problem>) -> Vec<anyhow::Error> {
+    let mut walked = Vec::new();
+    let mut out: Vec<Option<anyhow::Error>> = Vec::with_capacity(problems.len());
+    for p in problems {
+        match p {
+            Problem::Line(line) => out.push(Some(anyhow::anyhow!(line))),
+            Problem::Walked(e) => {
+                walked.push((out.len(), e));
+                out.push(None);
+            }
+        }
+    }
+    let (at, errs): (Vec<usize>, Vec<anyhow::Error>) = walked.into_iter().unzip();
+    for (i, e) in dedupe_by_cause(errs) {
+        if let Some(slot) = at.get(i).and_then(|&i| out.get_mut(i)) {
+            *slot = Some(e);
+        }
+    }
+    out.into_iter().flatten().collect()
+}
+
+/// What makes two walked errors one problem, all of it typed: never an
+/// error's text (U44).
+#[derive(PartialEq, Eq, Hash)]
+enum ProblemKey {
+    /// An error the engine blames on a culprit
+    /// ([`crate::engine::culprit_on_chain`]).
+    Blamed {
+        culprit: hplugin::error::Culprit,
+        /// The innermost frame's error, by its type.
+        cause: ProblemKind,
+        /// The innermost diagnostic's declared location: file, line, column.
+        location: Option<(String, u32, u32)>,
+    },
+    /// A culprit-less error, by its innermost stage frame.
+    Staged {
+        boundary: std::mem::Discriminant<hplugin::diagnostic::Boundary>,
+        addr: Addr,
+    },
+    /// A culprit-less error with no stage frame: alone, by its position.
+    Alone(usize),
+}
+
+/// A blamed problem's innermost error, by its type: the types `heph
+/// validate` meets as a walk's innermost cause. A type one culprit can raise
+/// more than once for different reasons (two missing deps, two malformed
+/// addresses) carries the fields that tell them apart. One cause raised
+/// twice, as two objects, keys the same.
+#[derive(PartialEq, Eq, Hash)]
+enum ProblemKind {
+    /// A located [`Diagnostic`](hplugin::diagnostic::Diagnostic): an eval
+    /// or parse error, named by the key's location.
+    Diagnostic,
+    /// A dep that does not exist, under its declarer's `MissingDep`.
+    TargetNotFound(Addr),
+    DriverNotFound(String),
+    Cycle(Vec<Addr>),
+    AddrParse {
+        input: String,
+        column: usize,
+    },
+    UnknownOptions(Vec<String>),
+    /// Any other type, and a diagnostic with no location: the address of
+    /// the error object, so it merges only with itself. A cause a memoizer
+    /// shares is one object however many paths reach it.
+    Object(usize),
+}
+
+impl ProblemKind {
+    fn of(e: &(dyn std::error::Error + 'static)) -> Self {
+        use hplugin::error::{CycleError, DriverNotFound, TargetNotFoundError};
+        if let Some(d) = e.downcast_ref::<hplugin::diagnostic::Diagnostic>()
+            && d.location.is_some()
+        {
+            return Self::Diagnostic;
+        }
+        if let Some(nf) = e.downcast_ref::<TargetNotFoundError>() {
+            return Self::TargetNotFound(nf.addr.clone());
+        }
+        if let Some(d) = e.downcast_ref::<DriverNotFound>() {
+            return Self::DriverNotFound(d.driver.clone());
+        }
+        if let Some(c) = e.downcast_ref::<CycleError>() {
+            return Self::Cycle(c.path.clone());
+        }
+        if let Some(p) = e.downcast_ref::<crate::htaddr::AddrParseError>() {
+            return Self::AddrParse {
+                input: p.input.clone(),
+                column: p.column,
+            };
+        }
+        if let Some(u) = e.downcast_ref::<crate::htspec::UnknownOptions>() {
+            return Self::UnknownOptions(u.keys.clone());
+        }
+        Self::Object(std::ptr::from_ref(e).cast::<()>().addr())
+    }
+}
+
+/// `e`'s [`ProblemKey`]; `at` is its position, for an error with nothing
+/// typed to key it on.
+fn problem_key(e: &anyhow::Error, at: usize) -> ProblemKey {
+    if let Some(culprit) = crate::engine::culprit_on_chain(e) {
+        let cause = crate::hmemoizer::frames(e)
+            .last()
+            .map_or(ProblemKind::Object(0), |f| ProblemKind::of(f.error()));
+        let location = crate::hmemoizer::innermost::<hplugin::diagnostic::Diagnostic>(e)
+            .and_then(|d| d.location.as_ref())
+            .map(|l| (l.file.clone(), l.line, l.col));
+        return ProblemKey::Blamed {
+            culprit,
+            cause,
+            location,
+        };
+    }
+    match hplugin::diagnostic::innermost_stage_frame(e) {
+        Some(s) => ProblemKey::Staged {
+            boundary: std::mem::discriminant(&s.boundary),
+            addr: s.addr.clone(),
+        },
+        None => ProblemKey::Alone(at),
+    }
+}
+
+/// One error per problem (error-reporting D8, CLI-17/STAGE-21), keyed by
+/// [`ProblemKey`]. The link walk reaches a broken target from each target
+/// that depends on it, and the other checks walk the workspace again, so one
+/// cause arrives once per path. Each problem keeps the place of its first
+/// arrival in `errs` (returned with it) and the shortest chain it arrived
+/// with, which is the culprit's own error when the walk reached it.
+fn dedupe_by_cause(errs: Vec<anyhow::Error>) -> Vec<(usize, anyhow::Error)> {
+    // Every key is made while all of `errs` is alive, so two errors' causes
+    // have one address only when they are one object: comparing an
+    // `Object` cause compares objects, never memory a dropped error freed.
+    let keys: Vec<(ProblemKey, usize)> = errs
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (problem_key(e, i), crate::hmemoizer::frames(e).len()))
+        .collect();
+    // Per problem: where it first arrived, which arrival is kept, its depth.
+    let mut kept: Vec<(usize, usize, usize)> = Vec::with_capacity(errs.len());
+    let mut seen: std::collections::HashMap<ProblemKey, usize> =
+        std::collections::HashMap::with_capacity(errs.len());
+    for (i, (key, depth)) in keys.into_iter().enumerate() {
+        match seen.get(&key).and_then(|&k| kept.get_mut(k)) {
+            Some(k) if depth < k.2 => (k.1, k.2) = (i, depth),
+            Some(_) => {}
+            None => {
+                seen.insert(key, kept.len());
+                kept.push((i, i, depth));
+            }
+        }
+    }
+    let mut slots: Vec<Option<anyhow::Error>> = errs.into_iter().map(Some).collect();
+    kept.into_iter()
+        .filter_map(|(first, chosen, _)| Some((first, slots.get_mut(chosen)?.take()?)))
+        .collect()
+}
+
+/// Every check `heph validate` runs on the whole workspace at `root`, with
+/// the engine `heph validate` builds there: the problems that fail it and the
+/// warnings it printed, as `--json` reports them. For tests.
+pub async fn validate_workspace_at(root: &Path) -> anyhow::Result<ValidateView> {
+    let (engine, _shutdown, shadowed) =
+        bootstrap::new_validate_engine_at(root, &GlobalOptions::default(), None)?;
+    let validate = Validate {
+        engine: Arc::clone(&engine),
+        matcher: Matcher::PackagePrefix(PkgBuf::from("")),
+        scoped: false,
+        root: root.to_path_buf(),
+        shadowed,
+    };
+    let gaps = Gaps::new(crate::htquery::format(&validate.matcher));
+    let warnings = std::sync::Mutex::new(Vec::new());
+    let checked = validate
+        .check(
+            &engine.new_state(),
+            Discovery::keep_going_unless(false, &gaps),
+            &|line: &str| {
+                if let Ok(mut w) = warnings.lock() {
+                    w.push(line.to_owned());
+                }
+            },
+        )
+        .await;
+    let warnings = warnings.into_inner().unwrap_or_default();
+    Ok(ValidateView::new(&checked, warnings))
 }
 
 pub fn execute(
@@ -472,6 +683,198 @@ mod tests {
     use crate::commands::tool::codegen::status::StatusItem;
     use crate::engine::error::MultiError;
     use crate::engine::gitignore::StaleReason;
+    use crate::htaddr::parse_addr;
+    use anyhow::Context as _;
+    use hplugin::diagnostic::Boundary;
+
+    /// A walked error as a check returns it: `cause` under a stage frame
+    /// at `boundary` for `addr`.
+    fn staged(cause: anyhow::Error, boundary: Boundary, addr: &str) -> anyhow::Error {
+        hplugin::diagnostic::with_stage(cause, boundary, &parse_addr(addr).expect("addr"))
+    }
+
+    /// What validate reports of the walked errors `errs`.
+    fn kept(errs: Vec<anyhow::Error>) -> Vec<anyhow::Error> {
+        super::dedupe_problems(errs.into_iter().map(super::Problem::Walked).collect())
+    }
+
+    /// How many problems `errs` comes down to.
+    fn deduped(errs: Vec<anyhow::Error>) -> usize {
+        kept(errs).len()
+    }
+
+    /// U44: two problems of one culprit whose innermost text happens to be
+    /// the same are two problems, not one.
+    #[test]
+    fn dedupe_keeps_two_problems_whose_text_matches() {
+        let a = staged(anyhow::anyhow!("boom"), Boundary::GetDef, "//c:t");
+        let b = staged(anyhow::anyhow!("boom"), Boundary::GetDef, "//c:t");
+        assert_eq!(format!("{a:#}"), format!("{b:#}"), "the same text");
+        assert_eq!(deduped(vec![a, b]), 2);
+    }
+
+    /// One problem reached by two paths, one wrapper deeper than the other,
+    /// is one: a blamed one by its shared cause, a culprit-less one by its
+    /// stage and target.
+    #[test]
+    fn dedupe_merges_one_problem_whose_text_differs() {
+        let cause = hcore::hmemoizer::nest(anyhow::anyhow!("boom"));
+        let again = hcore::hmemoizer::share(&cause).expect("a nested error is shared");
+        let direct = staged(cause, Boundary::GetDef, "//c:t");
+        let through = staged(
+            staged(again, Boundary::GetDef, "//c:t").context("resolving //a:top's deps"),
+            Boundary::GetDef,
+            "//a:top",
+        );
+        assert_ne!(format!("{direct:#}"), format!("{through:#}"));
+        let shortest = hcore::hmemoizer::frames(&direct).len();
+        let kept = super::dedupe_problems(vec![
+            super::Problem::Walked(through),
+            super::Problem::Line("a check's line".to_owned()),
+            super::Problem::Walked(direct),
+        ]);
+        assert_eq!(kept.len(), 2, "{kept:#?}");
+        assert_eq!(
+            hcore::hmemoizer::frames(&kept[0]).len(),
+            shortest,
+            "the shorter chain is kept, at the first arrival's place: {:#}",
+            kept[0]
+        );
+        assert_eq!(kept[1].to_string(), "a check's line");
+
+        let link = staged(anyhow::anyhow!("no output x"), Boundary::Link, "//p:t");
+        let wrapped = staged(
+            anyhow::anyhow!("no output x").context("hashing outputs"),
+            Boundary::Link,
+            "//p:t",
+        );
+        assert_ne!(format!("{link:#}"), format!("{wrapped:#}"));
+        assert_eq!(deduped(vec![link, wrapped]), 1);
+    }
+
+    /// A diagnostic of `//c:t`'s at `c/BUILD:1:5`, as its own object.
+    fn located() -> anyhow::Error {
+        staged(
+            anyhow::Error::new(located_diagnostic()),
+            Boundary::GetDef,
+            "//c:t",
+        )
+    }
+
+    /// One cause raised twice, as two objects (no memoizer shared it), with
+    /// one culprit, type and location, is one problem: the key is the
+    /// innermost error's type, not its object.
+    #[test]
+    fn dedupe_merges_one_known_cause_raised_as_two_objects() {
+        assert_eq!(deduped(vec![located(), located()]), 1);
+
+        let missing = |dep: &str| {
+            let nf = hplugin::error::TargetNotFoundError {
+                addr: parse_addr(dep).expect("addr"),
+            };
+            staged(anyhow::Error::new(nf), Boundary::GetDef, "//c:t")
+        };
+        assert_eq!(
+            deduped(vec![missing("//b:x"), missing("//b:x")]),
+            1,
+            "one missing dep, twice"
+        );
+        assert_eq!(
+            deduped(vec![missing("//b:x"), missing("//b:y")]),
+            2,
+            "two missing deps of one declarer"
+        );
+    }
+
+    /// Two known types on one culprit and location are two problems.
+    #[test]
+    fn dedupe_keeps_two_known_types_of_one_culprit_apart() {
+        let missing = staged(
+            anyhow::Error::new(hplugin::error::TargetNotFoundError {
+                addr: parse_addr("//b:x").expect("addr"),
+            }),
+            Boundary::GetDef,
+            "//c:t",
+        );
+        let driver = staged(
+            anyhow::Error::new(hplugin::error::DriverNotFound {
+                driver: "nosuch".to_owned(),
+                nearest: Vec::new(),
+                of_plugin: Vec::new(),
+            }),
+            Boundary::GetDef,
+            "//c:t",
+        );
+        assert_eq!(deduped(vec![missing, driver]), 2);
+
+        // The same location, from a diagnostic on each chain.
+        let under = staged(
+            anyhow::Error::new(hplugin::error::CycleError::through(
+                parse_addr("//c:t").expect("addr"),
+            ))
+            .context(located_diagnostic()),
+            Boundary::GetDef,
+            "//c:t",
+        );
+        assert_eq!(deduped(vec![located(), under]), 2);
+    }
+
+    /// A diagnostic at `c/BUILD:1:5`.
+    fn located_diagnostic() -> hplugin::diagnostic::Diagnostic {
+        use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage};
+        let at = SourceLoc::checked("c/BUILD".to_owned(), 1, 5).expect("location");
+        Diagnostic::new(Stage::Eval, "boom").with_location(at)
+    }
+
+    /// An error of a type the key does not know is keyed on its object:
+    /// two objects are two problems, one object reached twice is one.
+    #[test]
+    fn dedupe_keys_an_unknown_type_on_its_object() {
+        #[derive(Debug)]
+        struct Unlisted;
+        impl std::fmt::Display for Unlisted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("unlisted")
+            }
+        }
+        impl std::error::Error for Unlisted {}
+
+        let at = |e| staged(e, Boundary::GetDef, "//c:t");
+        assert_eq!(
+            deduped(vec![
+                at(anyhow::Error::new(Unlisted)),
+                at(anyhow::Error::new(Unlisted))
+            ]),
+            2,
+            "two objects"
+        );
+        let cause = hcore::hmemoizer::nest(anyhow::Error::new(Unlisted));
+        let again = hcore::hmemoizer::share(&cause).expect("a nested error is shared");
+        assert_eq!(deduped(vec![at(cause), at(again)]), 1, "one object");
+    }
+
+    /// Two culprit-less errors at another stage, or for another target, are
+    /// two problems, whatever their text.
+    #[test]
+    fn dedupe_keeps_culpritless_errors_of_other_stages_or_targets_apart() {
+        let at = |boundary, addr| staged(anyhow::anyhow!("no output x"), boundary, addr);
+        assert_eq!(
+            deduped(vec![
+                at(Boundary::Link, "//p:a"),
+                at(Boundary::Link, "//p:b")
+            ]),
+            2,
+            "another target"
+        );
+        assert_eq!(
+            deduped(vec![
+                at(Boundary::Link, "//p:a"),
+                at(Boundary::Meta, "//p:a")
+            ]),
+            2,
+            "another stage"
+        );
+    }
 
     #[test]
     fn all_checks_ok_is_ok() {
@@ -519,11 +922,13 @@ mod tests {
 
     #[test]
     fn local_findings_skip_the_stale_section_and_point_at_status() {
+        // An unresolved target is the link check's to report (CLI-17).
         let report = StatusReport {
             check: false,
             items: vec![
                 item(ItemKind::SectionStale, ".gitignore"),
                 item(ItemKind::NoLongerGenerated, "p/a.go"),
+                item(ItemKind::Unresolved, "//r:t"),
                 item(ItemKind::ForeignLine, "/q/b.go"),
             ],
             hint: None,
