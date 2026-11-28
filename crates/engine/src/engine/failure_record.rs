@@ -225,6 +225,11 @@ pub(crate) fn compact(
     {
         diagnostic.addr = Some(addr.format());
     }
+    // A builtin driver's hints about its run (a spawn's `declare_tool`): scrubbed with
+    // the rest of the record below, so a program word is the scrubbed one.
+    if let Some(h) = downcast_chain_ref::<hplugin::error::RunHints>(e) {
+        diagnostic.hints.extend(h.hints.iter().cloned());
+    }
 
     let mut rec = FailureRecord::new(diagnostic);
     rec.addr = culprit.target().map(Addr::format);
@@ -1446,6 +1451,33 @@ mod tests {
         let plain = anyhow::Error::new(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))));
         let told = exec_failure(&addr("//p:t"), &plain, &scrub).expect("a process failure");
         assert!(told.message_is_status(), "{told:?}");
+    }
+
+    /// RUN-07: a spawn `ENOENT`'s hint rides the error as `RunHints`. The
+    /// record appends the hint, and the program word in it, as in the
+    /// message, is the scrubbed one (I7).
+    #[test]
+    fn spawn_hint_program_word_scrubbed() {
+        let e = hplugin::error::RunHints::error(
+            "spawn child process \"SECRET-VALUE-1\": No such file or directory".to_owned(),
+            vec![Hint::new(
+                HintKind::DeclareTool,
+                "`SECRET-VALUE-1` is not on this target's PATH",
+            )],
+        );
+        let scrub = Scrub::new(["SECRET-VALUE-1".to_owned()]);
+        let rec = compact(&e, &Culprit::Target(addr("//p:t")), &addr("//p:t"), &scrub);
+        assert!(
+            !rec.diagnostic.message.contains("SECRET-VALUE-1"),
+            "{rec:?}"
+        );
+        assert_eq!(
+            rec.diagnostic.hints,
+            vec![Hint::new(
+                HintKind::DeclareTool,
+                "`[redacted]` is not on this target's PATH"
+            )]
+        );
     }
 
     #[test]

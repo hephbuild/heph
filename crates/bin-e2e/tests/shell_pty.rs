@@ -579,8 +579,8 @@ fn ctrl_c_interrupts_foreground_child_not_the_session() {
     // completion: whether a shell continues on to the next `;`-separated
     // command after the previous one was killed by SIGINT is itself
     // shell-version-dependent. Heph's sandboxed exec PATH for a plain
-    // `bash` target is `/usr/local/bin:/usr/bin:/bin` (see
-    // `crates/plugin-exec/src/pluginexec/mod.rs`'s `sandbox_path_display`),
+    // `bash` target is `/usr/local/bin:/usr/bin:/bin` (the exec driver's
+    // `search_path`, `crates/plugin-exec/src/pluginexec/mod.rs`),
     // which on macOS resolves to Apple's ancient `/bin/bash` 3.2.57 —
     // confirmed independently of heph (a bare PTY running that exact
     // binary) that it *does* run the next `;`-separated command even after

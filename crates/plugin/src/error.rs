@@ -648,6 +648,33 @@ impl fmt::Display for AfterProcess {
 
 impl std::error::Error for AfterProcess {}
 
+/// A driver's run failure that says `message` and carries hints, without
+/// raising a [`Diagnostic`](hcore::diagnostic::Diagnostic) of its own: the
+/// record appends the hints, each scrubbed as the record is (I7).
+///
+/// In-process only: it does not cross the plugin seam, so only a builtin
+/// driver's hints reach the record.
+#[derive(Debug, Clone, Default)]
+pub struct RunHints {
+    pub hints: Vec<hcore::diagnostic::Hint>,
+    message: String,
+}
+
+impl RunHints {
+    /// An error saying `message` and carrying `hints`.
+    pub fn error(message: String, hints: Vec<hcore::diagnostic::Hint>) -> anyhow::Error {
+        anyhow::Error::new(Self { hints, message })
+    }
+}
+
+impl fmt::Display for RunHints {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RunHints {}
+
 /// A run failure that crossed the plugin seam with a structured exit status
 /// ([`ProcessFailed::exit`] on the plugin's side).
 ///

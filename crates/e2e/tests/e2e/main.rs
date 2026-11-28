@@ -67,6 +67,7 @@ mod log_cmd;
 mod lsp_listing;
 mod matrix;
 mod names;
+mod not_found_hint;
 mod oci;
 mod oci_docker;
 mod oci_image;

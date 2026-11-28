@@ -1,5 +1,6 @@
 mod entrypoint_mode;
 mod filterenv;
+mod not_found;
 mod spec;
 
 use anyhow::Context;
@@ -2047,14 +2048,16 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
 }
 
 impl Driver {
-    /// The PATH injected into target processes, formatted for both the child's
-    /// env and the spawn-failure diagnostic. Empty `search_path` falls back to
-    /// a hardcoded default.
-    fn sandbox_path_display(&self) -> String {
-        if self.search_path.is_empty() {
-            "the target's tools and heph's builtin utilities".to_string()
-        } else {
-            self.search_path.join(":")
+    /// What `def`'s PATH holds besides its tools, as the not-found hint says
+    /// it. `caller_path`: the run sits on a caller's environment.
+    fn path_env(&self, def: &TargetDef, caller_path: bool) -> not_found::PathEnv {
+        not_found::PathEnv {
+            // Materialized before the spawn already; an error there failed
+            // the run before it got here.
+            coreutils: matches!(self.coreutils_dir(), Ok(Some(_))),
+            search_path: self.search_path.join(":"),
+            runner: def.runner.as_ref().map(|t| t.r#ref.format()),
+            caller_path,
         }
     }
 
@@ -2755,20 +2758,20 @@ impl Driver {
                         ""
                     },
                 )
-            } else if e.kind() == std::io::ErrorKind::NotFound && has_base_env {
-                anyhow::anyhow!(
-                    "spawn child process {program:?}{via}: {e} — not found on the run's PATH \
-                     (the target's tools, then the caller's PATH, then heph's builtin \
-                     utilities). Declare it as a tool, call it by absolute path, or put it on \
-                     your PATH. Also check that the working directory {cwd:?} exists.",
-                    cwd = spawned_as.cwd,
-                )
             } else if e.kind() == std::io::ErrorKind::NotFound {
-                anyhow::anyhow!(
-                    "spawn child process {program:?}{via}: {e} — not found on the target's PATH ({path}). A target sees only what it declares as a tool plus heph's builtin utilities; the host's directories are deliberately not there, so a program on your interactive PATH is still missing here. Declare it as a tool, call it by absolute path, or name the directories back with the driver's `path` option in .hephconfig. Also check that the working directory {cwd:?} exists.",
-                    path = self.sandbox_path_display(),
-                    cwd = spawned_as.cwd,
-                )
+                // RUN-07: the program, when it is a word looked up on PATH
+                // and not a runner's wrapper, gets the `declare_tool` hint; the cwd is
+                // named only when it is in fact missing.
+                let (message, hint) = not_found::spawn_not_found(
+                    &not_found::SpawnFailed {
+                        program,
+                        via: &via,
+                        error: &e,
+                        cwd: &spawned_as.cwd,
+                    },
+                    &self.path_env(def, has_base_env),
+                );
+                hplugin::error::RunHints::error(message, hint.into_iter().collect())
             } else {
                 anyhow::Error::new(e).context(format!("spawn child process {program:?}{via}"))
             }
