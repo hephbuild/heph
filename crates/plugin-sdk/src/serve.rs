@@ -2357,7 +2357,10 @@ mod tests {
     impl PluginFn for DiagnosticFn {
         async fn call(&self, _ctx: &FnCallContext<'_>, _args: FnArgs) -> Result<FnOutcome> {
             use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
-            let mut d = Diagnostic::new(Stage::Eval, "no image named `bse`")
+            // It claims another stage and another plugin: the host keeps
+            // neither.
+            let mut d = Diagnostic::new(Stage::Run, "no image named `bse`")
+                .with_plugin("impostor")
                 .with_location(
                     SourceLoc::checked("p/BUILD".into(), 3, 9).map_err(anyhow::Error::msg)?,
                 )
@@ -2391,7 +2394,10 @@ mod tests {
         );
         let err = call(&defs[0], "p", vec![]).expect_err("the call fails");
         let d = find_diagnostic(&err).expect("the diagnostic crossed");
+        // The loader names the stage of the call (a function: Eval) and the
+        // plugin it loaded, whatever the plugin wrote.
         assert_eq!(d.stage, Stage::Eval);
+        assert_eq!(d.plugin.as_deref(), Some("mock"));
         assert_eq!(d.message, "no image named `bse`");
         assert_eq!(
             d.location,
@@ -2410,23 +2416,21 @@ mod tests {
 
     /// The error every [`DiagProvider`] and [`DiagDriver`] call fails with: a
     /// [`Diagnostic`](hplugin::diagnostic::Diagnostic) for `method` under a
-    /// context, as a plugin's error chains. Every field is set: the stage of
-    /// the call and [`DIAG_CLAIMED`] as the plugin.
+    /// context, as a plugin's error chains. Every field is set, and two are
+    /// set wrong on purpose: another call's stage and another plugin, which
+    /// the host replaces with its own.
     fn diag_err(method: &str) -> anyhow::Error {
-        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc};
+        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
         let loc = SourceLoc::checked("p/BUILD".into(), 4, 2).expect("relative");
-        let mut d = Diagnostic::new(call_stage(method), format!("{method} refused `x`"))
+        let mut d = Diagnostic::new(Stage::Eval, format!("{method} refused `x`"))
             .with_location(loc)
             .with_snippet("  4 | x()")
             .with_hint(Hint::new(HintKind::DidYouMean, "y"))
             .with_hint(Hint::new(HintKind::SeeLog, "see p/log.txt"))
-            .with_plugin(DIAG_CLAIMED);
+            .with_plugin("impostor");
         d.truncated = true;
         anyhow::Error::new(d).context(format!("in {method}"))
     }
-
-    /// The plugin [`diag_err`]'s diagnostic claims to come from.
-    const DIAG_CLAIMED: &str = "claimed";
 
     /// The stage the host gives a failure of `method`'s call.
     fn call_stage(method: &str) -> hplugin::diagnostic::Stage {
@@ -2440,14 +2444,15 @@ mod tests {
     }
 
     /// `err`, as the host decoded it, carries [`diag_err`]'s diagnostic for
-    /// `method` on its chain, whole: the stage and plugin it claims, the
-    /// location, snippet, both hints and the truncation flag; its context in
-    /// the text, and the diagnostic's text once.
-    fn assert_diag_crossed(err: &anyhow::Error, method: &str) {
+    /// `method` on its chain, whole: the stage of the call, `plugin` (the
+    /// name the host loaded it under) as its blame, the location, snippet,
+    /// both hints and the truncation flag; its context in the text, and the
+    /// diagnostic's text once.
+    fn assert_diag_crossed(err: &anyhow::Error, method: &str, plugin: &str) {
         use hplugin::diagnostic::{Hint, HintKind, SourceLoc, find_diagnostic};
         let d = find_diagnostic(err).unwrap_or_else(|| panic!("{method}: no diagnostic: {err:#}"));
         assert_eq!(d.stage, call_stage(method), "{method}");
-        assert_eq!(d.plugin.as_deref(), Some(DIAG_CLAIMED), "{method}");
+        assert_eq!(d.plugin.as_deref(), Some(plugin), "{method}");
         assert_eq!(d.message, format!("{method} refused `x`"));
         assert_eq!(
             d.location,
@@ -2521,9 +2526,13 @@ mod tests {
         }
     }
 
+    /// The name [`diag_provider_host`] loads [`DiagProvider`] under, which
+    /// the host blames its diagnostics on.
+    const DIAG_PROVIDER: &str = "diag";
+
     fn diag_provider_host() -> hplugin_stabby::load_stable::StableRemoteProvider {
         let dynp = make_dyn_provider(Arc::new(DiagProvider) as Arc<dyn Provider>);
-        hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, "diag").expect("load")
+        hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, DIAG_PROVIDER).expect("load")
     }
 
     /// D2: a provider's `list` that fails crosses with its diagnostic (the
@@ -2549,7 +2558,7 @@ mod tests {
                 None => panic!("list ends with its error"),
             },
         };
-        assert_diag_crossed(&err, "list");
+        assert_diag_crossed(&err, "list", DIAG_PROVIDER);
     }
 
     /// D2: a `list_packages` item that fails mid-stream crosses with its
@@ -2571,7 +2580,7 @@ mod tests {
             Some(Err(e)) => e,
             _ => panic!("the second item is the error"),
         };
-        assert_diag_crossed(&err, "list_packages");
+        assert_diag_crossed(&err, "list_packages", DIAG_PROVIDER);
     }
 
     /// D2: a `get` that fails crosses as a `GetError` with its diagnostic.
@@ -2589,7 +2598,7 @@ mod tests {
             &ct,
         ));
         match got {
-            Err(GetError::Other(e)) => assert_diag_crossed(&e, "get"),
+            Err(GetError::Other(e)) => assert_diag_crossed(&e, "get", DIAG_PROVIDER),
             Err(GetError::NotFound) => panic!("get fails with its error, not NotFound"),
             Ok(_) => panic!("get fails"),
         }
@@ -2608,7 +2617,7 @@ mod tests {
             &ct,
         ));
         match probed {
-            Err(e) => assert_diag_crossed(&e, "probe"),
+            Err(e) => assert_diag_crossed(&e, "probe", DIAG_PROVIDER),
             Ok(_) => panic!("probe fails"),
         }
     }
@@ -2662,9 +2671,14 @@ mod tests {
         }
     }
 
+    /// The plugin [`diag_driver_host`] loads [`DiagDriver`] under.
+    const DIAG_PLUGIN: &str = "diagplug";
+
     fn diag_driver_host() -> hplugin_stabby::load_stable::StableRemoteManagedDriver {
         let dynd = make_dyn_managed_driver(Arc::new(DiagDriver) as Arc<dyn ManagedDriver>);
-        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "diagdrv").expect("load")
+        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "diagdrv")
+            .expect("load")
+            .with_plugin(DIAG_PLUGIN)
     }
 
     /// D2: a driver's `parse` that fails crosses with its diagnostic.
@@ -2673,7 +2687,7 @@ mod tests {
         let host = diag_driver_host();
         let ct = StdCancellationToken::new();
         match futures::executor::block_on(host.parse(parse_request(), &ct)) {
-            Err(e) => assert_diag_crossed(&e, "parse"),
+            Err(e) => assert_diag_crossed(&e, "parse", DIAG_PLUGIN),
             Ok(_) => panic!("parse fails"),
         }
     }
@@ -2699,7 +2713,7 @@ mod tests {
             match futures::executor::block_on(host.run(req, &ct)) {
                 Err(e) => {
                     assert_eq!(hplugin::error::process_exit(&e), exit, "{hashin}: {e:#}");
-                    assert_diag_crossed(&e, "run");
+                    assert_diag_crossed(&e, "run", DIAG_PLUGIN);
                 }
                 Ok(_) => panic!("{hashin}: run fails"),
             }
@@ -2718,7 +2732,7 @@ mod tests {
             sandbox: Default::default(),
         };
         match futures::executor::block_on(host.apply_transitive(req, &ct)) {
-            Err(e) => assert_diag_crossed(&e, "apply_transitive"),
+            Err(e) => assert_diag_crossed(&e, "apply_transitive", DIAG_PLUGIN),
             Ok(_) => panic!("apply_transitive fails"),
         }
     }
