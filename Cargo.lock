@@ -5581,6 +5581,7 @@ dependencies = [
  "futures",
  "log",
  "model",
+ "pin-project-lite",
  "plugin",
  "plugin-abi",
  "plugin-stabby",

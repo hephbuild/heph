@@ -52,6 +52,8 @@ tracing-log = { version = "0.2", optional = true }
 # `rebuild_interest_cache`: apply a host log filter that arrives after callsites
 # were first hit.
 tracing-core = { version = "0.1", optional = true }
+# `seam_panic::Guarded` projects its pinned future without a box per call.
+pin-project-lite = { version = "0.2.18", optional = true }
 
 [features]
 # In-process stable-ABI cdylib transport. Pulls in the stabby guest serving
@@ -72,6 +74,7 @@ stabby = [
     "dep:tracing-subscriber",
     "dep:tracing-log",
     "dep:tracing-core",
+    "dep:pin-project-lite",
 ]
 
 [dev-dependencies]
