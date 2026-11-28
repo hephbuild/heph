@@ -415,4 +415,40 @@ target(
             );
         }
     }
+
+    /// Columns count chars, not bytes: a multibyte char or a tab is one
+    /// column, both before an option and in the call's own span (the key
+    /// the call is looked up by). CRLF line ends move nothing.
+    #[test]
+    fn columns_count_chars() {
+        let span = |l: Located| key(field(l));
+        // `é` is two bytes: `driver` is at char 20, byte 21.
+        let multibyte = "target(name = \"é\", driver = \"bash\")\n";
+        assert_eq!(
+            span(located(multibyte, whole_line(multibyte, 1), "driver")),
+            (1, 20, 1, 35)
+        );
+        // The call itself spans chars 10 to 45, bytes 11 to 46.
+        let before_call = "X = \"é\"; target(name = \"t\", driver = \"bash\")\n";
+        assert_eq!(
+            span(located(before_call, (1, 10, 1, 45), "driver")).1,
+            29,
+            "found by its char columns"
+        );
+        assert_eq!(
+            located(before_call, (1, 11, 1, 46), "driver"),
+            Located::Call,
+            "byte columns name no call"
+        );
+        // Starlark refuses a tab outside a string, so the one tab a file
+        // that evaluated can hold before an option is inside one.
+        let tab = "target(name = \"\t\", driver = \"bash\")\n";
+        assert_eq!(span(located(tab, whole_line(tab, 1), "driver")).1, 20);
+        let crlf = SRC.replace('\n', "\r\n");
+        assert_eq!(
+            span(located(&crlf, B, "deps")),
+            (4, 5, 4, 19),
+            "as with LF ends"
+        );
+    }
 }
