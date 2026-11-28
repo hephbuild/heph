@@ -203,6 +203,13 @@ impl SourceLoc {
     /// `file` alone as a location, with no position in it, or why not (as
     /// [`SourceLoc::checked`]).
     pub fn file_only(file: String) -> Result<Self, String> {
+        Self::check_file(&file)?;
+        Ok(Self { file, at: None })
+    }
+
+    /// Whether `file` may be a location's file, or why not: see
+    /// [`SourceLoc::checked`].
+    pub fn check_file(file: &str) -> Result<(), String> {
         if file.is_empty() {
             return Err("the location's file is empty".to_owned());
         }
@@ -212,22 +219,22 @@ impl SourceLoc {
         if file.starts_with('/') || file.starts_with('\\') {
             return Err(format!(
                 "the location's file {} is absolute, not workspace-relative",
-                escape_control(&file)
+                escape_control(file)
             ));
         }
         if file.split(['/', '\\']).any(|c| c == "..") {
             return Err(format!(
                 "the location's file {} climbs out of the workspace",
-                escape_control(&file)
+                escape_control(file)
             ));
         }
         if file.chars().any(char::is_control) {
             return Err(format!(
                 "the location's file {} holds a control character",
-                escape_control(&file)
+                escape_control(file)
             ));
         }
-        Ok(Self { file, at: None })
+        Ok(())
     }
 }
 
@@ -238,6 +245,42 @@ impl fmt::Display for SourceLoc {
         match self.at {
             Some(LineCol { line, col }) => write!(f, ":{line}:{col}"),
             None => Ok(()),
+        }
+    }
+}
+
+/// A stretch of one source file: its start and end, each a 1-based line and
+/// a 1-based column counted in chars. The end is exclusive, as the provider
+/// that reported it measured it.
+///
+/// heph's own type, not a parser's (whose span types implement `Hash`): like
+/// every diagnostic type it has no `Hash`, so it cannot reach a def hash, a
+/// `hashin` or a cache key (I1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+impl Span {
+    /// Whether every line and column is 1-based (none is 0) and the end is
+    /// not before the start.
+    pub fn is_valid(&self) -> bool {
+        self.start_line > 0
+            && self.start_col > 0
+            && self.end_line > 0
+            && self.end_col > 0
+            && (self.start_line, self.start_col) <= (self.end_line, self.end_col)
+    }
+
+    /// Where the span starts, in `file`.
+    pub fn start_in(&self, file: &str) -> SourceLoc {
+        SourceLoc {
+            file: file.to_owned(),
+            line: self.start_line,
+            col: self.start_col,
         }
     }
 }

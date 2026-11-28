@@ -58,7 +58,15 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// `cancel_key` (0.19.1) and `log_capture` (0.21.1), so the host sends both
 /// unconditionally and no longer checks the plugin's ABI for them;
 /// `LOG_CAPTURE_SINCE` and `CANCEL_KEY_SINCE` are removed from this crate's
-/// public API (an in-source break for a crate that named them).
+/// public API (an in-source break for a crate that named them). Where a
+/// target was declared: `TargetSpec.source` (7), a `SpecSource`
+/// (targetdef.proto: a workspace-relative file and the declaring call's start
+/// and end line:col), says where the provider declared the target, for
+/// diagnostics only: it never reaches a def, a run or a hash. The host decodes
+/// it leniently: one whose file is empty, absolute, climbs out with `..` or
+/// holds a control character, or whose span is incomplete, 0-based or
+/// reversed, is dropped with a `debug!` and the spec kept; a provider that
+/// sends none has diagnostics without a location.
 ///
 /// Also in 0.22.0: `Input.origin` (7, `InputOrigin`) says where the target
 /// declared an input, for a failure of it to name. Display only, it reaches
