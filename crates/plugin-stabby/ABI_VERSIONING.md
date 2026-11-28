@@ -323,8 +323,11 @@ skipped in silence.
     leniently: a file that is empty, absolute, contains `..` or holds a
     control character, or a span that is incomplete, 0-based or reversed, is
     dropped and the spec kept. A provider that sends none has diagnostics
-    without a location. It travels provider to host only: the host leaves it
-    out of the `ParseRequest.target_spec` it sends a driver.
+    without a location. The field travels from a provider to the host only:
+    the host clears it from the spec in a parse request to a cdylib driver.
+    In source, it is a break for an out-of-tree plugin crate: a
+    `TargetSpec { .. }` literal needs `source` (or `..Default::default()`),
+    and `MissingDep` gained `at`.
 
   The outcomes and the supervisor's replies are layout changes stabby's
   check sees. A 0.21 plugin's error would decode as an empty chain, so

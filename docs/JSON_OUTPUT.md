@@ -262,7 +262,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `selected` | yes | the selector matched it. False only on a culprit written because something selected depends on it; a `file` record is never selected |
 | `failure` | yes | `{log, out, fixes}`, as `heph inspect failure`; null unless it failed running |
 | `stage` | yes | on a failed culprit (a target or a file record): the stage of the build that raised it, `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; null elsewhere |
-| `location` | yes | on a failed culprit: `{file, line, col}`, where in a source file it was raised, `file` workspace-relative; `line` and `col` are both null when it names the file alone (a file that failed as a whole); null when it names no place, and elsewhere |
+| `location` | yes | on a failed culprit: `{file, line, col}`, where in a source file it was raised, `file` workspace-relative, `line` and `col` 1-based, `col` counted in chars; `line` and `col` are both null when it names the file alone (a file that failed as a whole). A `parse` or `link` failure points at the target's declaration: the option that caused it, else the call. `file` can be a `.bzl`/`.star` file, for a target a macro declared. Null when it names no place, and elsewhere (`docs/FAILURE_OUTPUTS.md`) |
 | `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log`, `credential_source` (one per skipped source of `credential_walk`, in chain order, the same text as that source's `hint`) or `other`, and `text` is not contract. Empty elsewhere |
 | `causes` | yes | on a failed culprit: what its `error` rests on, each on one line, in order: an aggregate's members, or the frames under the failure's own diagnostic (a plugin's host-callback failure: what the host said), outermost first. Empty elsewhere. A cause's wording is not contract |
 | `truncated` | yes | on a failed culprit: a cap cut something from its record (the message, its causes, a source line); false elsewhere |
@@ -451,7 +451,7 @@ has the example).
 | `slot` | the failure slot's directory, absolute |
 | `stage` | `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; never null. Synthetic on a slot whose `diagnostic.json` is missing (its write never landed) or not one this heph reads (another version or fill): `run` when the target ran, else `eval` |
 | `message` | what went wrong, on one line; never null. Its wording is not contract. Synthetic on such a slot (see `stage`): `no diagnostic kept (the slot's diagnostic.json is missing or unreadable)` |
-| `location` | `{file, line, col}` in a source file; `line` and `col` are both null when it names the file alone; null when it names no place |
+| `location` | `{file, line, col}` in a source file, as on a `run --json` record (`line` and `col` both null when it names the file alone); null when it names no place |
 | `hints` | `[{kind, text}]`; a hint's wording is not contract |
 | `causes` | what `message` rests on, each on one line, as on a `run --json` record; a cause's wording is not contract |
 | `truncated` | a cap cut something from the record |
