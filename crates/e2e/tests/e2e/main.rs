@@ -66,6 +66,7 @@ mod log_api;
 mod log_cmd;
 mod lsp_listing;
 mod matrix;
+mod names;
 mod oci;
 mod oci_docker;
 mod oci_image;
