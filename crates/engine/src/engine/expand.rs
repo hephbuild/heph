@@ -9,7 +9,6 @@ use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
 use async_recursion::async_recursion;
 use enclose::enclose;
-use futures::FutureExt as _;
 use futures::stream::{FuturesOrdered, Stream, StreamExt as _};
 use hcore::hmemoizer::{nest, unwrap_arc_err};
 use hmodel::htaddr::Addr;
@@ -533,7 +532,7 @@ impl Engine {
     /// its declarer is the record's, not `declarer`, which only received it.
     fn input_defs<'a>(
         self: &Arc<Self>,
-        rs: &Arc<RequestState>,
+        rs: &'a Arc<RequestState>,
         declarer: &'a Addr,
         inputs: &'a [Input],
         merged: &'a MergedTransitives,
@@ -542,12 +541,11 @@ impl Engine {
         inputs
             .iter()
             .map(move |input| {
-                // Kept for the failure path: where the declarer declared it.
-                let rs = rs.clone();
-                Arc::clone(self)
-                    .get_def(rs.clone(), &input.r#ref.r#ref)
-                    .map(move |def| {
-                        let def = def.map_err(|e| {
+                let def = Arc::clone(self).get_def(Arc::clone(rs), &input.r#ref.r#ref);
+                async move {
+                    let def = match def.await {
+                        Ok(def) => def,
+                        Err(e) => {
                             let dep = &input.r#ref.r#ref;
                             // Looked up on the failure only: a def without
                             // merged transitives has an empty map, and a
@@ -555,7 +553,10 @@ impl Engine {
                             let decl = merged.get(input);
                             let declarer =
                                 decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
-                            MissingDep::wrap_or(
+                            if MissingDep::names(&e, dep) {
+                                rs.load_source_index(declarer).await;
+                            }
+                            return Err(MissingDep::wrap_or(
                                 e,
                                 dep,
                                 declarer,
@@ -571,18 +572,19 @@ impl Engine {
                                         origin_id: input.origin_id.clone(),
                                     })
                                 },
-                            )
-                        })?;
-                        if def.target_def.entrypoint.is_some() {
-                            return Err(EntrypointAsInput {
-                                entrypoint: input.r#ref.r#ref.clone(),
-                                origin_id: input.origin_id.clone(),
-                                consumer: None,
-                            }
-                            .into());
+                            ));
                         }
-                        Ok((input, def))
-                    })
+                    };
+                    if def.target_def.entrypoint.is_some() {
+                        return Err(EntrypointAsInput {
+                            entrypoint: input.r#ref.r#ref.clone(),
+                            origin_id: input.origin_id.clone(),
+                            consumer: None,
+                        }
+                        .into());
+                    }
+                    Ok((input, def))
+                }
             })
             .collect::<FuturesOrdered<_>>()
     }
