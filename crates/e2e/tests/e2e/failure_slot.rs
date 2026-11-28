@@ -924,6 +924,7 @@ async fn a_fixed_bzl_clears_its_slot() -> anyhow::Result<()> {
         Some(spec.provider.as_str()),
         "the slot names the provider the target resolves from"
     );
+    assert_eq!(spec.source.as_ref().map(|s| s.file()), Some("d/BUILD"));
     Arc::clone(&later)
         .result_addr(
             later.new_state(),
