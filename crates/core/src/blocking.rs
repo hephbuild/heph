@@ -140,6 +140,53 @@ impl Drop for JobMarker {
     }
 }
 
+/// Whether this thread's current dispatcher is `caller`'s, so a job needs no
+/// scoped default to log where its caller does.
+///
+/// tracing exposes no identity for a [`tracing::Dispatch`], so this compares
+/// their `Debug` text, `Dispatch::Global(<subscriber address>)` for the global
+/// dispatcher (and `Dispatch::none()`). A scoped dispatcher prints the
+/// address of its own `Arc` field, which differs between clones, so it never
+/// compares equal: the answer is "same" only for one global subscriber, and
+/// any text this cannot read answers "not the same", which keeps the wrap.
+fn sees_dispatch(caller: &tracing::Dispatch) -> bool {
+    let own = tracing::dispatcher::get_default(DispatchText::of);
+    let caller = DispatchText::of(caller);
+    caller.is_global() && own.is_global() && caller == own
+}
+
+/// A dispatcher's `Debug` text in a stack buffer; `None` past its capacity.
+#[derive(PartialEq)]
+struct DispatchText(Option<([u8; TEXT_CAP], usize)>);
+
+/// Room for `Dispatch::Global(Pointer { addr: …, metadata: DynMetadata(…) })`.
+const TEXT_CAP: usize = 128;
+
+impl DispatchText {
+    fn of(d: &tracing::Dispatch) -> Self {
+        use std::fmt::Write as _;
+        struct Buf([u8; TEXT_CAP], usize);
+        impl std::fmt::Write for Buf {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let end = self.1 + s.len();
+                let dst = self.0.get_mut(self.1..end).ok_or(std::fmt::Error)?;
+                dst.copy_from_slice(s.as_bytes());
+                self.1 = end;
+                Ok(())
+            }
+        }
+        let mut buf = Buf([0; TEXT_CAP], 0);
+        Self(write!(buf, "{d:?}").ok().map(|()| (buf.0, buf.1)))
+    }
+
+    fn is_global(&self) -> bool {
+        self.0.as_ref().is_some_and(|(b, n)| {
+            b.get(..*n)
+                .is_some_and(|t| t.starts_with(b"Dispatch::Global("))
+        })
+    }
+}
+
 /// Run `f` on tokio's blocking pool, bounded by [`concurrency_limit`], and
 /// await its result.
 ///
@@ -158,6 +205,14 @@ where
         .acquire()
         .await
         .expect("heph blocking slots semaphore is never closed");
+    // The caller's tracing dispatcher rides along too, so the job logs where
+    // its caller does: a pool thread has no scoped dispatcher of its own, and
+    // a caller's thread-local one (a test's capture) would otherwise never
+    // see the job's events. When the pool thread already sees that same
+    // dispatcher (the global one, as in production) the job runs unwrapped:
+    // a scoped default costs a process-wide counter bump per job and takes
+    // every other thread's tracing call off its fast path while it is set.
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let handle = tokio::task::spawn_blocking(move || {
         // The permit rides into the job: once spawned, the job occupies a
         // slot until it *finishes*, even when the caller's future is dropped
@@ -166,7 +221,11 @@ where
         // outside the bound.
         let _permit = permit;
         let _marker = JobMarker::set();
-        f()
+        if sees_dispatch(&dispatch) {
+            f()
+        } else {
+            tracing::dispatcher::with_default(&dispatch, f)
+        }
     });
     match handle.await {
         Ok(value) => value,
@@ -682,5 +741,69 @@ mod tests {
         let jobs = (0..n).map(|i| run(move || i * 2));
         let out = futures::future::join_all(jobs).await;
         assert_eq!(out, (0..n).map(|i| i * 2).collect::<Vec<_>>());
+    }
+
+    /// Counts the events this module sends it (not the runtime's own).
+    struct Counting(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for Counting {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() == module_path!() {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A job's events reach the dispatcher its caller had (D-6): a
+    /// thread-local one, which the pool thread would otherwise not see.
+    #[tokio::test]
+    async fn a_job_logs_to_its_callers_dispatcher() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(Counting(Arc::clone(&seen)));
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        run(|| tracing::info!("from the job")).await;
+        assert_eq!(seen.load(Ordering::Relaxed), 1);
+    }
+
+    /// A caller on the global dispatcher (production: no scoped default)
+    /// takes the unwrapped path, and a scoped one never does. Also the guard
+    /// on tracing's `Debug` text: if it stops reading as global, the
+    /// unwrapped path is silently gone and this fails.
+    #[test]
+    fn only_the_global_dispatcher_runs_a_job_unwrapped() {
+        let global = thread::spawn(|| tracing::dispatcher::get_default(Clone::clone))
+            .join()
+            .expect("thread");
+        assert!(DispatchText::of(&global).is_global(), "{global:?}");
+        assert!(
+            thread::spawn(move || sees_dispatch(&global))
+                .join()
+                .expect("thread"),
+            "a pool thread sees the global dispatcher already"
+        );
+
+        let scoped = tracing::Dispatch::new(Counting(Arc::new(AtomicUsize::new(0))));
+        let _guard = tracing::dispatcher::set_default(&scoped);
+        assert!(
+            !sees_dispatch(&scoped),
+            "a scoped dispatcher is always carried"
+        );
+        let other = scoped.clone();
+        assert!(
+            !thread::spawn(move || sees_dispatch(&other))
+                .join()
+                .expect("thread"),
+            "a pool thread does not see the caller's scoped dispatcher"
+        );
     }
 }
