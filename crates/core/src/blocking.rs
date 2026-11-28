@@ -140,6 +140,59 @@ impl Drop for JobMarker {
     }
 }
 
+thread_local! {
+    /// How many scoped tracing defaults are set on this thread, through
+    /// [`with_default`] or [`set_default`].
+    static SCOPED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether this thread has a scoped tracing default, set through
+/// [`with_default`] or [`set_default`]: a [`run`] job then logs to it.
+///
+/// tracing tells a scoped default from the global one only in its `Debug`
+/// text, which nothing may depend on (U44), so the scoped defaults are
+/// counted where they are set. One set with tracing's own functions is not
+/// counted, and a job whose caller has only that one logs to the global
+/// dispatcher; `tests/root/scoped_dispatch_gate.rs` refuses them.
+pub fn has_scoped_default() -> bool {
+    SCOPED.with(Cell::get) > 0
+}
+
+/// [`tracing::dispatcher::set_default`], counted for [`has_scoped_default`]:
+/// the scoped default stays set, and counted, until the guard drops. The
+/// guard is `!Send`, like the default it holds, which is the thread's.
+#[must_use = "the scoped default is unset when the guard drops"]
+pub fn set_default(dispatch: &tracing::Dispatch) -> ScopedDefault {
+    let guard = tracing::dispatcher::set_default(dispatch);
+    SCOPED.with(|c| c.set(c.get() + 1));
+    ScopedDefault {
+        _guard: guard,
+        _thread: std::marker::PhantomData,
+    }
+}
+
+/// [`tracing::dispatcher::with_default`], counted for
+/// [`has_scoped_default`] while `f` runs, a panic in it included.
+pub fn with_default<T>(dispatch: &tracing::Dispatch, f: impl FnOnce() -> T) -> T {
+    let _scoped = set_default(dispatch);
+    f()
+}
+
+/// A scoped tracing default set by [`set_default`]: unset, and uncounted,
+/// on drop.
+#[derive(Debug)]
+pub struct ScopedDefault {
+    _guard: tracing::dispatcher::DefaultGuard,
+    /// `!Send`: the count is this thread's.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ScopedDefault {
+    fn drop(&mut self) {
+        SCOPED.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
 /// Run `f` on tokio's blocking pool, bounded by [`concurrency_limit`], and
 /// await its result.
 ///
@@ -158,6 +211,14 @@ where
         .acquire()
         .await
         .expect("heph blocking slots semaphore is never closed");
+    // A caller's scoped tracing default (a test's capture) rides along, so
+    // the job logs where its caller does: a pool thread has no scoped
+    // default of its own, and would otherwise never send it the job's
+    // events. A caller with none (production) logs to the global dispatcher,
+    // which the pool thread sees already, so its job runs unwrapped: a
+    // scoped default costs a process-wide counter bump per job and takes
+    // every other thread's tracing call off its fast path while it is set.
+    let dispatch = has_scoped_default().then(|| tracing::dispatcher::get_default(Clone::clone));
     let handle = tokio::task::spawn_blocking(move || {
         // The permit rides into the job: once spawned, the job occupies a
         // slot until it *finishes*, even when the caller's future is dropped
@@ -166,7 +227,12 @@ where
         // outside the bound.
         let _permit = permit;
         let _marker = JobMarker::set();
-        f()
+        // Counted on the pool thread too, so a `run` inside the job carries
+        // it again.
+        match &dispatch {
+            Some(dispatch) => with_default(dispatch, f),
+            None => f(),
+        }
     });
     match handle.await {
         Ok(value) => value,
@@ -682,5 +748,68 @@ mod tests {
         let jobs = (0..n).map(|i| run(move || i * 2));
         let out = futures::future::join_all(jobs).await;
         assert_eq!(out, (0..n).map(|i| i * 2).collect::<Vec<_>>());
+    }
+
+    /// Counts the events this module sends it (not the runtime's own).
+    struct Counting(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for Counting {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() == module_path!() {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A job's events reach the dispatcher its caller had (D-6): a
+    /// thread-local one, which the pool thread would otherwise not see.
+    #[tokio::test]
+    async fn a_job_logs_to_its_callers_dispatcher() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(Counting(Arc::clone(&seen)));
+        let _guard = set_default(&dispatch);
+        run(|| tracing::info!("from the job")).await;
+        assert_eq!(seen.load(Ordering::Relaxed), 1);
+    }
+
+    /// U44: a scoped default is counted, not recognised by its `Debug` text.
+    /// Counted while a guard or a `with_default` holds it (nested ones and a
+    /// panic out of one included), on its own thread only; a job's thread
+    /// is counted exactly when its caller's was, so the job is wrapped only
+    /// then and a production caller's job runs unwrapped.
+    #[tokio::test]
+    async fn a_job_carries_only_a_counted_scoped_default() {
+        let dispatch = || tracing::Dispatch::new(Counting(Arc::new(AtomicUsize::new(0))));
+        assert!(!has_scoped_default());
+        assert!(!run(has_scoped_default).await, "no default to carry");
+        {
+            let _outer = set_default(&dispatch());
+            assert!(has_scoped_default());
+            with_default(&dispatch(), || assert!(has_scoped_default()));
+            assert!(has_scoped_default(), "the outer one is still set");
+            assert!(run(has_scoped_default).await, "carried into the job");
+            assert!(
+                !thread::spawn(has_scoped_default).join().expect("thread"),
+                "another thread's count is its own"
+            );
+        }
+        assert!(!has_scoped_default());
+        let panicked = std::panic::catch_unwind(|| with_default(&dispatch(), || panic!("boom")));
+        assert!(panicked.is_err());
+        assert!(!has_scoped_default(), "a panic leaves no count behind");
+        // tracing's own function sets a default this does not count: the
+        // gate refuses it outside this module.
+        let _uncounted = tracing::dispatcher::set_default(&dispatch());
+        assert!(!run(has_scoped_default).await);
     }
 }

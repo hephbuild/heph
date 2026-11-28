@@ -415,7 +415,7 @@ mod filter_tests {
             let sub = tracing_subscriber::registry()
                 .with(env)
                 .with(Shown(shown.clone()));
-            tracing::subscriber::with_default(sub, || {
+            hcore::blocking::with_default(&tracing::Dispatch::new(sub), || {
                 let all = || {
                     for target in TARGETS {
                         for level in LEVELS {
@@ -495,7 +495,7 @@ mod tests {
         let sub = tracing_subscriber::registry()
             .with(EnvFilter::new(filter))
             .with(Capture(seen.clone()));
-        tracing::subscriber::with_default(sub, f);
+        hcore::blocking::with_default(&tracing::Dispatch::new(sub), f);
         seen.lock().expect("lock").clone()
     }
 
