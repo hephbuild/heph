@@ -1,6 +1,7 @@
 use crate::pluginbuildfile::checks::targets::CheckKind;
 use crate::pluginbuildfile::matrix;
 use crate::pluginbuildfile::provider::{PackageList, Provider};
+use crate::pluginbuildfile::source_index;
 use anyhow::Context;
 use enclose::enclose;
 use hcore::hmemoizer::unwrap_arc_err;
@@ -12,7 +13,7 @@ use hplugin::diagnostic::Span;
 use hplugin::driver::sandbox::{Dep, Env, EnvValue, Mode, Sandbox, SandboxParts, Tool};
 use hplugin::driver::{DriverSchema, TargetAddr};
 use hplugin::function::{FnArgs, FnCallContext, FunctionRegistry, PluginFn};
-use hplugin::provider::{Approval, ProvenanceFrame, SpecSource};
+use hplugin::provider::{Approval, CallArgs, Evaluated, ProvenanceFrame, SpecSource};
 use hwalk::{CachedWalker, EntryKind};
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, Module};
@@ -575,7 +576,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
             } else {
                 Vec::new()
             };
-            let site = DeclSite::capture(eval, extra);
+            let site = DeclSite::capture(eval, extra, CallArgs::Other);
             for mut t in targets {
                 t.provenance = provenance.clone();
                 t.site = site.clone();
@@ -668,18 +669,25 @@ pub(crate) struct DeclSite {
     pub span: Option<starlark::codemap::FileSpan>,
     pub cell: Option<Arc<str>>,
     /// The same call as the spec reports it ([`TargetSpec::source`]): the
-    /// workspace-relative file and the call's span. `None` for a call outside
-    /// the workspace (a builtin module's) or with no span. The innermost
-    /// frame, so a macro's `target()` call points into the `.bzl`.
+    /// workspace-relative file and the call's span, and what evaluation knew
+    /// of them ([`Evaluated`]): the file's digest and whether the call is a
+    /// `target()` call (`args`). `None` for a call outside the workspace (a
+    /// builtin module's) or with no span. The innermost frame, so a macro's
+    /// `target()` call points into the `.bzl`.
     ///
     /// [`TargetSpec::source`]: hplugin::provider::TargetSpec::source
+    /// [`Evaluated`]: hplugin::provider::Evaluated
     pub source: Option<SpecSource>,
 }
 
 impl DeclSite {
-    fn capture(eval: &Evaluator, extra: &Extra) -> Self {
+    /// The declaring call: the innermost frame's, whose arguments are
+    /// `args` (the `target()` builtin's own call, or a plugin function's).
+    fn capture(eval: &Evaluator, extra: &Extra, args: CallArgs) -> Self {
         let span = eval.call_stack_top_location();
-        let source = span.as_ref().and_then(|span| spec_source(extra, span));
+        let source = span
+            .as_ref()
+            .and_then(|span| spec_source(extra, span, args));
         Self {
             span,
             cell: extra.cell.borrow().clone(),
@@ -701,13 +709,19 @@ impl DeclSite {
 
 /// `span` as a [`SpecSource`]: its file relative to the workspace root (one
 /// `Arc` per file, kept in [`Extra::source_file`]) and its start and end as
-/// 1-based line:col, columns in chars as starlark counts them. `None` when the
-/// file is outside the workspace or not UTF-8.
-fn spec_source(extra: &Extra, span: &starlark::codemap::FileSpan) -> Option<SpecSource> {
-    let file = {
+/// 1-based line:col, columns in chars as starlark counts them; and what this
+/// evaluation knows of it ([`Evaluated`]): the digest of the very text it
+/// evaluated (the span's own source, digested once per file) and `args`.
+/// `None` when the file is outside the workspace or not UTF-8.
+fn spec_source(
+    extra: &Extra,
+    span: &starlark::codemap::FileSpan,
+    args: CallArgs,
+) -> Option<SpecSource> {
+    let (file, content) = {
         let mut files = extra.source_file.borrow_mut();
         match files.get(span.filename()) {
-            Some(rel) => Arc::clone(rel),
+            Some((rel, content)) => (Arc::clone(rel), *content),
             None => {
                 // The span's file is a `str`, so the relative path is UTF-8
                 // whenever the prefix strips.
@@ -725,8 +739,9 @@ fn spec_source(extra: &Extra, span: &starlark::codemap::FileSpan) -> Option<Spec
                     return None;
                 };
                 let rel: Arc<str> = rel.into();
-                files.insert(span.filename().to_owned(), Arc::clone(&rel));
-                rel
+                let content = source_index::content_digest(span.file.source());
+                files.insert(span.filename().to_owned(), (Arc::clone(&rel), content));
+                (rel, content)
             }
         }
     };
@@ -743,6 +758,7 @@ fn spec_source(extra: &Extra, span: &starlark::codemap::FileSpan) -> Option<Spec
     )
     .inspect_err(|why| tracing::debug!(file = span.filename(), %why, "no declaration site"))
     .ok()
+    .map(|source| source.with_evaluated(Evaluated { content, args }))
 }
 
 /// `p/BUILD:12`: a span as errors name it, its file relative to the workspace
@@ -1174,12 +1190,18 @@ pub(crate) struct Extra<'a> {
     /// overhead there); on only for the LSP, which needs it to map a source
     /// position back to the targets a symbol produced.
     pub capture_provenance: bool,
-    /// Each file a declaration was made in, as its span names it, and its
-    /// workspace-relative path: what [`DeclSite::source`] points at, shared by
-    /// that file's targets rather than built once per target, however BUILD
-    /// and macro declarations interleave. One evaluation sees few files.
-    pub source_file: std::cell::RefCell<HashMap<String, Arc<str>>>,
+    /// Each file a declaration was made in, as its span names it, its
+    /// workspace-relative path and the digest of the text evaluated: what
+    /// [`DeclSite::source`] points at, shared by that file's targets rather
+    /// than built (and the file digested) once per target, however BUILD and
+    /// macro declarations interleave. One evaluation sees few files.
+    /// An `FxHashMap`: every declaration hashes its file's absolute path.
+    pub source_file: std::cell::RefCell<rustc_hash::FxHashMap<String, SourceFile>>,
 }
+
+/// A file declarations were made in ([`Extra::source_file`]): its
+/// workspace-relative path and the digest of the text evaluated.
+type SourceFile = (Arc<str>, [u8; 16]);
 
 /// Unsupported starlark value types (not str/bool/int/float/list/dict) are a
 /// BUILD-file authoring error (e.g. passing a namespace or a native function
@@ -1467,7 +1489,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
             approval,
             config,
             provenance,
-            site: DeclSite::capture(eval, extra),
+            site: DeclSite::capture(eval, extra, CallArgs::Options),
         };
 
         (extra.on_target)(p)?;
@@ -5973,6 +5995,40 @@ target(name = "use", driver = "d", dep = a)"#,
         fs::write(pkg.join("BUILD"), build).unwrap();
         let provider = provider_with_fn(&tmp_dir, "rule", Arc::new(DeclareFn(f)));
         run_pkg_blocking(&provider, "mypkg")
+    }
+
+    /// D3: what evaluation records of a declaring call ([`Evaluated`]): the
+    /// digest of the very text evaluated, and whether the call's arguments
+    /// are the target's options. A `target()` call's are, a plugin
+    /// function's are its own.
+    #[test]
+    fn a_declaration_records_what_was_evaluated() {
+        let build = "target(name = \"t\", driver = \"d\")\nheph.codegen.rule(name = \"x\")\n";
+        let ok =
+            run_declaring(build, || declared(vec![exec_target("x")], vec![])).expect("evaluates");
+        let evaluated = |name: &str| {
+            ok.targets
+                .iter()
+                .find(|t| t.name == name)
+                .and_then(|t| t.site.source.as_ref())
+                .and_then(SpecSource::evaluated)
+                .unwrap_or_else(|| panic!("{name} records its evaluation"))
+        };
+        let content = source_index::content_digest(build);
+        assert_eq!(
+            evaluated("t"),
+            Evaluated {
+                content,
+                args: CallArgs::Options
+            }
+        );
+        assert_eq!(
+            evaluated("x"),
+            Evaluated {
+                content,
+                args: CallArgs::Other
+            }
+        );
     }
 
     /// T16: two declarations of one address with diverging configs fail the
