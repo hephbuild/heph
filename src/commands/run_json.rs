@@ -79,7 +79,8 @@ pub enum CacheTier {
 /// reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
 pub struct RunFailure {
-    /// The failed run's full process log; null when it kept none.
+    /// The failed run's full process log; null when it kept none, or the run
+    /// wrote nothing.
     #[serde(serialize_with = "output::ser::opt_path")]
     pub log: Option<PathBuf>,
     /// Its `failure_out` matches; null when none matched.

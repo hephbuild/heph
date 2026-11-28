@@ -1596,7 +1596,9 @@ impl RequestState {
             .map(|f| {
                 let (engine, wanted) = (&engine, &wanted);
                 async move {
-                    if !wanted(&f) {
+                    // A run that wrote nothing has no log to point at
+                    // (RUN-19): nobody asks.
+                    if !wanted(&f) || f.wrote_nothing {
                         return f;
                     }
                     let readable = engine.log_readable(&f.addr).await;

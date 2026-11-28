@@ -890,6 +890,12 @@ pub struct TargetFailure {
     /// went to a file or a pipe.
     pub streamed: bool,
     pub source: std::sync::Arc<anyhow::Error>,
+    /// The run wrote nothing: its log was 0 bytes long, so none was kept
+    /// (RUN-19). Nobody asks whether a log is readable for it
+    /// ([`log_readable`](Self::log_readable) stays `None`), so no row points
+    /// at a log with nothing in it. In-process only: the record says it by
+    /// having no log and no `log_readable`.
+    pub wrote_nothing: bool,
     /// The failure compacted (D7b): scrubbed, capped, with the typed facts a
     /// renderer reads. The engine sets it when it records the culprit
     /// (`engine::failure_record::compact`); one built here with
@@ -1001,6 +1007,7 @@ impl TargetFailure {
             log_readable: None,
             streamed: false,
             source: std::sync::Arc::new(source),
+            wrote_nothing: false,
             record: std::sync::Arc::new(record),
         }
     }
@@ -1014,6 +1021,12 @@ impl TargetFailure {
     /// The same failure, saying whether its output streamed to a terminal.
     pub fn with_streamed(mut self, streamed: bool) -> Self {
         self.streamed = streamed;
+        self
+    }
+
+    /// The same failure, saying whether its run wrote nothing.
+    pub fn with_wrote_nothing(mut self, wrote_nothing: bool) -> Self {
+        self.wrote_nothing = wrote_nothing;
         self
     }
 
