@@ -56,9 +56,9 @@ fn read(path: &Path) -> anyhow::Result<String> {
 /// `heph run //app:tool -- a 'b c'` from a directory below the root, under a
 /// PTY: the cdylib's tool runs in the caller's directory with the caller's
 /// environment plus `HEPH_ROOT`, gets the args byte for byte and the terminal
-/// on all three fds, and its exit code is heph's. Then a SIGTERM sent to
-/// heph's pid reaches the tool's trap through the run stream, exactly once,
-/// and the tool's later exit code is heph's.
+/// on all three fds, and its exit 42 makes heph exit 1. Then a SIGTERM sent
+/// to heph's pid reaches the tool's trap through the run stream, exactly
+/// once, and is a cancel: the tool's later exit 7 makes heph exit 130.
 #[test]
 fn cdylib_entrypoint_runs() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -77,7 +77,7 @@ fn cdylib_entrypoint_runs() -> anyhow::Result<()> {
             ("HEPH_TEST_OUT", &out_s),
         ],
     );
-    assert_eq!(pty.wait_exit(DEADLINE), Ended::Code(42), "{}", pty.seen());
+    assert_eq!(pty.wait_exit(DEADLINE), Ended::Code(1), "{}", pty.seen());
     let seen = read(&out)?;
     let root = seen
         .lines()
@@ -121,25 +121,28 @@ fn cdylib_entrypoint_runs() -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(read(&terms)?, "got-term\n", "one TERM, one delivery");
     std::fs::write(cwd.join("waits.stop"), b"")?;
-    assert_eq!(pty.wait_exit(DEADLINE), Ended::Code(7), "{}", pty.seen());
+    // The TERM heph received is a cancel: 130, not the tool's 7.
+    assert_eq!(pty.wait_exit(DEADLINE), Ended::Code(130), "{}", pty.seen());
     assert_eq!(read(&terms)?, "got-term\n", "one TERM, one delivery");
     assert!(pty.cursor_visible(), "cursor left hidden\n{}", pty.screen());
     Ok(())
 }
 
 /// What the tool wrote to `$HEPH_TEST_OUT` and the device `tty` named to it, in
-/// one mode of `heph run //app:tool`, which must exit 42.
+/// one mode of `heph run //app:tool`, whose tool exits 42: heph then ends as
+/// `ended` says (1, or the tool's 42 under `--raw`).
 fn tool_terminal(
     dist: &Dist,
     caller: &Path,
     args: &[&str],
+    ended: Ended,
 ) -> anyhow::Result<(String, std::path::PathBuf, std::path::PathBuf)> {
     let out = caller.join("out");
     let out_s = out.to_string_lossy().into_owned();
     let mut pty = Pty::spawn(dist, caller, args, &[("HEPH_TEST_OUT", &out_s)]);
     // Before the exit, which closes the terminal.
     let callers = pty.tty_name();
-    assert_eq!(pty.wait_exit(DEADLINE), Ended::Code(42), "{}", pty.seen());
+    assert_eq!(pty.wait_exit(DEADLINE), ended, "{}", pty.seen());
     let device = read(&caller.join("out.tty"))?;
     Ok((read(&out)?, device.trim_end().into(), callers))
 }
@@ -150,18 +153,25 @@ fn tool_terminal(
 fn cdylib_entrypoint_default_run_gets_slave() -> anyhow::Result<()> {
     let dist = Dist::locate();
     let (_ws, caller) = workspace(&dist)?;
-    let (seen, device, callers) = tool_terminal(&dist, &caller, &["run", "//app:tool"])?;
+    let (seen, device, callers) =
+        tool_terminal(&dist, &caller, &["run", "//app:tool"], Ended::Code(1))?;
     assert!(seen.contains("tty=yes\n"), "{seen}");
     assert_ne!(device, callers, "the tool is on the caller's terminal");
     Ok(())
 }
 
-/// `--raw`: no slave. The tool inherits heph's fds, the caller's terminal itself.
+/// `--raw`: no slave. The tool inherits heph's fds, the caller's terminal itself,
+/// and heph exits with the tool's own code.
 #[test]
 fn cdylib_raw_inherits_fds() -> anyhow::Result<()> {
     let dist = Dist::locate();
     let (_ws, caller) = workspace(&dist)?;
-    let (seen, device, callers) = tool_terminal(&dist, &caller, &["run", "//app:tool", "--raw"])?;
+    let (seen, device, callers) = tool_terminal(
+        &dist,
+        &caller,
+        &["run", "//app:tool", "--raw"],
+        Ended::Code(42),
+    )?;
     assert!(seen.contains("tty=yes\n"), "{seen}");
     assert_eq!(device, callers, "the tool is not on the caller's terminal");
     Ok(())
@@ -191,7 +201,7 @@ fn cdylib_tool_stopped_resumes_on_fg() -> anyhow::Result<()> {
     pty.type_line("fg");
     pty.wait_for("resumed-after-fg", Duration::from_secs(30));
     pty.wait_prompt();
-    assert_eq!(pty.last_status(), 4, "{}", pty.seen());
+    assert_eq!(pty.last_status(), 1, "the tool's exit 4\n{}", pty.seen());
     for pid in [heph, tool] {
         assert!(!common::alive(pid), "{pid} outlived the run");
     }

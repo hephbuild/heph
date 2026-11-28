@@ -23,17 +23,37 @@ pub struct ShutdownTrigger {
     suppressed: Arc<AtomicBool>,
     /// Set by the first press that got through: a stop is under way.
     fired: Arc<AtomicBool>,
+    /// Set by every press that got through before a tool heph handed the
+    /// terminal to exited ([`ShutdownTrigger::recording`]).
+    cancel: Option<&'static AtomicBool>,
 }
 
 impl ShutdownTrigger {
     /// Create a trigger and its paired receiver (the single consumer).
     pub fn new() -> (Self, mpsc::UnboundedReceiver<()>) {
+        Self::with_cancel(None)
+    }
+
+    /// [`ShutdownTrigger::new`] for a trigger whose presses cancel the
+    /// command: each press it accepts while no tool heph handed the terminal
+    /// to has exited ([`is_after_tool`]) sets `cancel`, when it is accepted,
+    /// not when the consumer reads it. A press accepted before an
+    /// entrypoint's handover is heph's, a cancel, even when the consumer
+    /// only gets to it after the tool exited (R27 would take it as late).
+    /// A trigger whose press means something else (a detach) is a plain
+    /// [`ShutdownTrigger::new`].
+    pub fn recording(cancel: &'static AtomicBool) -> (Self, mpsc::UnboundedReceiver<()>) {
+        Self::with_cancel(Some(cancel))
+    }
+
+    fn with_cancel(cancel: Option<&'static AtomicBool>) -> (Self, mpsc::UnboundedReceiver<()>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (
             Self {
                 tx,
                 suppressed: Arc::new(AtomicBool::new(false)),
                 fired: Arc::new(AtomicBool::new(false)),
+                cancel,
             },
             rx,
         )
@@ -42,6 +62,11 @@ impl ShutdownTrigger {
     pub fn trigger(&self) {
         if self.suppressed.load(Ordering::Acquire) || is_transparent() {
             return;
+        }
+        if let Some(cancel) = self.cancel
+            && !is_after_tool()
+        {
+            cancel.store(true, Ordering::Release);
         }
         self.fired.store(true, Ordering::Release);
         _ = self.tx.send(());
@@ -255,6 +280,32 @@ mod tests {
         assert!(!is_transparent());
         trigger.trigger();
         assert!(rx.try_recv().is_ok(), "heph's again once no tool runs");
+    }
+
+    /// A press a recording trigger accepted before the handover is a cancel
+    /// even when its consumer reads it only after the tool exited, when it
+    /// would be taken as late (R27); a press after the exit is none. `main`
+    /// exits 130 on the flag (`exit_code_for`).
+    #[test]
+    fn a_press_before_the_handover_cancels_when_read_after_the_exit() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        AFTER_TOOL.store(false, Ordering::Release);
+
+        let (trigger, mut rx) = ShutdownTrigger::recording(&CANCEL);
+        trigger.trigger();
+        // The handover, and the tool's exit (`ToolExited`'s hook), before
+        // the consumer ran.
+        tool_exited(hold_transparent());
+        assert!(rx.try_recv().is_ok(), "the press reaches the consumer");
+        assert!(is_after_tool(), "which would read it as late");
+        assert!(CANCEL.load(Ordering::Acquire), "the press is a cancel");
+
+        CANCEL.store(false, Ordering::Release);
+        trigger.trigger();
+        assert!(rx.try_recv().is_ok());
+        assert!(!CANCEL.load(Ordering::Acquire), "a press after the exit");
+        AFTER_TOOL.store(false, Ordering::Release);
     }
 
     /// While a scope holds it, the abort runs its closure. Afterwards the TUI's

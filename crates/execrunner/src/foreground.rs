@@ -716,10 +716,11 @@ pub fn should_relay(sig: Signal, ctx: &RelayContext) -> bool {
     !terminal_delivered
 }
 
-/// Die of `sig`, as the program did: restore its default disposition, make
-/// sure no core is dumped whatever the caller's limit (the program already
-/// dumped its own, if any), unblock it and raise it. Falls back to exiting
-/// `128 + sig` if the signal does not kill (it always should).
+/// Die of `sig`, as the program did (`heph run --raw` of an entrypoint, whose
+/// exit is the tool's): restore its default disposition, make sure no core is
+/// dumped whatever the caller's limit (the program already dumped its own, if
+/// any), unblock it and raise it. Falls back to exiting `128 + sig` if the
+/// signal does not kill (it always should).
 pub fn reraise(sig: i32) -> ! {
     let no_core = libc::rlimit {
         rlim_cur: 0,
@@ -731,7 +732,13 @@ pub fn reraise(sig: i32) -> ! {
     // systemd-coredump — every stock Ubuntu, CI runners included) the kernel
     // does not apply RLIMIT_CORE and dumps anyway. A non-dumpable process is
     // never dumped, whatever the pattern. macOS has no such pipe; the limit
-    // covers it. Same outcome on both: heph dumps no core.
+    // covers it. Same outcome on both for core files: heph dumps none. Not for
+    // crash reports: on macOS ReportCrash still writes an `EXC_CRASH` report
+    // (`~/Library/Logs/DiagnosticReports/`) for a signal whose default action
+    // dumps core (SEGV, ABRT, QUIT, BUS, ILL, FPE, TRAP, SYS), since the limit
+    // does not reach it; on Linux the non-dumpable process leaves nothing. An
+    // accepted divergence: stopping it would mean exiting `128 + sig` instead
+    // of dying of the signal, or owning the task's Mach exception port.
     #[cfg(target_os = "linux")]
     // SAFETY: a plain prctl on this process, which is about to die.
     unsafe {
