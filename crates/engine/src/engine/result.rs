@@ -2401,6 +2401,63 @@ fn unknown_option_diagnostic(
     Some(d)
 }
 
+/// Lists the package of each not-found in `e` whose record the classifier is
+/// about to make, so [`not_found::suggest`](crate::engine::not_found::suggest)
+/// finds the names (D4). Only for a target culprit nobody has claimed yet: a
+/// not-found that is control flow (a `skip_unresolvable` candidate), a
+/// collateral marker or a record already made lists nothing. Error path
+/// only, and every caller awaits it right before it classifies `e`.
+async fn prime_not_found(
+    engine: &Arc<Engine>,
+    rs: &Arc<RequestState>,
+    addr: &Addr,
+    e: &anyhow::Error,
+) {
+    fn unclaimed_not_found<'e>(
+        rs: &RequestState,
+        culprit: &Culprit,
+        e: &'e anyhow::Error,
+    ) -> Option<&'e hmodel::htpkg::PkgBuf> {
+        let Culprit::Target(_) = culprit else {
+            return None;
+        };
+        let nf = downcast_chain_ref::<TargetNotFoundError>(e)?;
+        rs.get_culprit_failure(culprit)
+            .is_none()
+            .then_some(&nf.addr.package)
+    }
+    let mut pkgs: Vec<&hmodel::htpkg::PkgBuf> = Vec::new();
+    match failure_fate(addr, e) {
+        FailureFate::Blame { culprit, .. } => pkgs.extend(unclaimed_not_found(rs, &culprit, e)),
+        FailureFate::Each { members, .. } => {
+            for inner in unrecorded(members) {
+                pkgs.extend(unclaimed_not_found(rs, &blame(addr, inner).0, inner));
+            }
+        }
+        _ => {}
+    }
+    pkgs.dedup();
+    for pkg in pkgs {
+        // Boxed: every result future would otherwise hold the listing's.
+        Box::pin(engine.load_not_found(rs, pkg)).await;
+    }
+}
+
+/// `fut`, a scope's work, with [`prime_not_found`] on its error: inside the
+/// scope, before the scope's `on_error` classifies it.
+async fn primed<T>(
+    fut: impl Future<Output = anyhow::Result<T>>,
+    engine: &Arc<Engine>,
+    rs: &Arc<RequestState>,
+    addr: &Addr,
+) -> anyhow::Result<T> {
+    let out = fut.await;
+    if let Err(e) = &out {
+        prime_not_found(engine, rs, addr, e).await;
+    }
+    out
+}
+
 /// Records `e` against `culprit`, entered through `entry`, and returns the
 /// marker naming it, with whether this call's record won the claim.
 fn record_culprit(
@@ -2472,6 +2529,9 @@ fn record_culprit_ref(
             None => rs.scrub_for(&[addr, &entry]),
         };
         let mut record = crate::engine::failure_record::compact(e, &culprit, &entry, &scrub);
+        if let Culprit::Target(c) = &culprit {
+            record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
+        }
         record.path = path.iter().map(Addr::format).collect();
         if record.diagnostic.location.is_none()
             && let Culprit::Target(c) = &culprit
@@ -3319,7 +3379,7 @@ impl Engine {
     /// dependency reached by many callers is not announced once per caller.
     async fn fail_unscoped(
         self: &Arc<Self>,
-        rs: &RequestState,
+        rs: &Arc<RequestState>,
         addr: &Addr,
         e: anyhow::Error,
         is_top: bool,
@@ -3327,6 +3387,7 @@ impl Engine {
         // Announced here when it is this target's own failure. Any other
         // culprit (an input whose def failed, a source file that did not
         // evaluate) is announced by `classify_failure_fresh`'s winner.
+        prime_not_found(self, rs, addr, &e).await;
         let fate = failure_fate(addr, &e);
         let cycle = top_cycle(is_top, &e);
         let own = fate.is_own(addr) || cycle;
@@ -4239,6 +4300,7 @@ impl Engine {
         let end_blame = Arc::clone(&blame);
         let fate_rs = Arc::clone(&rs);
         let log_engine = Arc::clone(&self);
+        let prime_engine = Arc::clone(&self);
         crate::engine::event::emit_scope_with(
             &rs,
             crate::engine::event::BuildEventKind::ResultStart {
@@ -4276,111 +4338,116 @@ impl Engine {
                 });
                 (e, more)
             },
-            async {
-                // Use _no_track: result_addr set parent=addr before entering the memoizer,
-                // so tracked variants would record addr→addr.
-                let spec = Arc::clone(&self)
-                    .get_spec_no_track(rs.clone(), addr)
-                    .await?;
-                let def = Arc::clone(&self).get_def_no_track(rs.clone(), addr).await?;
+            primed(
+                async {
+                    // Use _no_track: result_addr set parent=addr before entering the memoizer,
+                    // so tracked variants would record addr→addr.
+                    let spec = Arc::clone(&self)
+                        .get_spec_no_track(rs.clone(), addr)
+                        .await?;
+                    let def = Arc::clone(&self).get_def_no_track(rs.clone(), addr).await?;
 
-                // Computed once, here, and read from `ExecuteOptions` by both
-                // places that decide cacheability — the per-addr cell and the
-                // fixpoint check — so they cannot disagree. On a forced selector
-                // run every caller of a selected addr gets the same answer,
-                // whichever reaches the per-addr cell first; see `Selection`.
-                let (force, no_scratch) = match rs.selection() {
-                    Some(sel) => {
-                        sel.effective(opts.force, opts.no_scratch, addr, &spec, &def.target_def)
-                    }
-                    None => (opts.force, opts.no_scratch),
-                };
-
-                // `link` and `meta` operate on disjoint data once `def` is known: link
-                // resolves output names + filter checks across the input list; meta
-                // recursively walks inputs to compute hashin. Run them concurrently
-                // via `tokio::join!` so the shorter one isn't gated on the longer.
-                // Uses `join!` (stack-pinned futures, no per-branch boxing) rather
-                // than `try_join_all` — overhead is negligible on the hot path.
-                let link_fut = Arc::clone(&self).link(rs.clone(), def.target_def.clone());
-                let meta_fut = Arc::clone(&self).meta(rs.clone(), addr);
-                let (link_res, meta_res) = tokio::join!(link_fut, meta_fut);
-                let def = Arc::new(link_res.stage(Boundary::Link, addr)?);
-                let meta = meta_res.stage(Boundary::Meta, addr)?;
-
-                let output_names = match outputs {
-                    OutputMatcher::None => anyhow::Ok(Vec::<String>::new()),
-                    OutputMatcher::All => Ok(def.target.output_names()),
-                    OutputMatcher::Exact(names) => {
-                        for name in &names {
-                            if !def.target.outputs.iter().any(|o| o.group == *name) {
-                                anyhow::bail!("output not found: {}", name);
-                            }
+                    // Computed once, here, and read from `ExecuteOptions` by both
+                    // places that decide cacheability — the per-addr cell and the
+                    // fixpoint check — so they cannot disagree. On a forced selector
+                    // run every caller of a selected addr gets the same answer,
+                    // whichever reaches the per-addr cell first; see `Selection`.
+                    let (force, no_scratch) = match rs.selection() {
+                        Some(sel) => {
+                            sel.effective(opts.force, opts.no_scratch, addr, &spec, &def.target_def)
                         }
+                        None => (opts.force, opts.no_scratch),
+                    };
 
-                        Ok(names)
-                    }
-                }?;
+                    // `link` and `meta` operate on disjoint data once `def` is known: link
+                    // resolves output names + filter checks across the input list; meta
+                    // recursively walks inputs to compute hashin. Run them concurrently
+                    // via `tokio::join!` so the shorter one isn't gated on the longer.
+                    // Uses `join!` (stack-pinned futures, no per-branch boxing) rather
+                    // than `try_join_all` — overhead is negligible on the hot path.
+                    let link_fut = Arc::clone(&self).link(rs.clone(), def.target_def.clone());
+                    let meta_fut = Arc::clone(&self).meta(rs.clone(), addr);
+                    let (link_res, meta_res) = tokio::join!(link_fut, meta_fut);
+                    let def = Arc::new(link_res.stage(Boundary::Link, addr)?);
+                    let meta = meta_res.stage(Boundary::Meta, addr)?;
 
-                // Who gets the terminal, and who is entered instead of run.
-                //
-                // The single chokepoint: this is the only `ExecuteOptions` built
-                // from a frame's options (`resolve_locked` only copies this
-                // one into its memoized cell). Whether this frame holds the
-                // terminal is `frame_gets_terminal`'s answer — the same call
-                // `classify_failure` reads — so the two cannot drift.
-                //
-                // Reading `--shell=ADDR` from the request rather than from `opts`
-                // is what lets it reach a target that is only a *dependency*, and
-                // what makes the answer independent of which frame won the
-                // addr-keyed `mem_locked_result` race (see `ShellTarget`). When
-                // one is named, no other addr may hold a terminal at all —
-                // that is the at-most-one-terminal invariant, restated for the
-                // form that names its target instead of inferring it.
-                let gets_terminal = frame_gets_terminal(&rs, addr, opts);
-                let (shell, interactive) = match rs.shell_target() {
-                    // The addressed form: the terminal is the request's, and the
-                    // frame that holds it is the one entered.
-                    Some(target) => (
-                        gets_terminal,
-                        target.terminal.clone().filter(|_| gets_terminal),
-                    ),
-                    // The bare form: the frame's own options, which only the
-                    // selected target's frame carries.
-                    None => (
-                        opts.shell,
-                        opts.interactive.clone().filter(|_| gets_terminal),
-                    ),
-                };
+                    let output_names = match outputs {
+                        OutputMatcher::None => anyhow::Ok(Vec::<String>::new()),
+                        OutputMatcher::All => Ok(def.target.output_names()),
+                        OutputMatcher::Exact(names) => {
+                            for name in &names {
+                                if !def.target.outputs.iter().any(|o| o.group == *name) {
+                                    anyhow::bail!("output not found: {}", name);
+                                }
+                            }
 
-                let result = self
-                    .execute_and_cache(
-                        rs.clone(),
-                        output_names,
-                        &ExecuteOptions {
-                            hashin: &meta.hashin,
-                            spec: &spec.spec,
-                            def: &def,
-                            force,
-                            interactive,
-                            shell,
-                            no_scratch,
-                        },
-                    )
-                    .await?;
+                            Ok(names)
+                        }
+                    }?;
 
-                // Telemetry: artifact count + per-artifact sizes aren't on the
-                // event stream, so record them here once the result is in hand.
-                // Counts every resolved target across the process; the opt-out
-                // only gates whether the snapshot is sent.
-                let artifacts = &result.0.eresult.artifacts;
-                htelemetry::telemetry::record_artifacts(
-                    artifacts.len() as u64,
-                    artifacts.iter().filter_map(|a| a.byte_size()),
-                );
+                    // Who gets the terminal, and who is entered instead of run.
+                    //
+                    // The single chokepoint: this is the only `ExecuteOptions` built
+                    // from a frame's options (`resolve_locked` only copies this
+                    // one into its memoized cell). Whether this frame holds the
+                    // terminal is `frame_gets_terminal`'s answer — the same call
+                    // `classify_failure` reads — so the two cannot drift.
+                    //
+                    // Reading `--shell=ADDR` from the request rather than from `opts`
+                    // is what lets it reach a target that is only a *dependency*, and
+                    // what makes the answer independent of which frame won the
+                    // addr-keyed `mem_locked_result` race (see `ShellTarget`). When
+                    // one is named, no other addr may hold a terminal at all —
+                    // that is the at-most-one-terminal invariant, restated for the
+                    // form that names its target instead of inferring it.
+                    let gets_terminal = frame_gets_terminal(&rs, addr, opts);
+                    let (shell, interactive) = match rs.shell_target() {
+                        // The addressed form: the terminal is the request's, and the
+                        // frame that holds it is the one entered.
+                        Some(target) => (
+                            gets_terminal,
+                            target.terminal.clone().filter(|_| gets_terminal),
+                        ),
+                        // The bare form: the frame's own options, which only the
+                        // selected target's frame carries.
+                        None => (
+                            opts.shell,
+                            opts.interactive.clone().filter(|_| gets_terminal),
+                        ),
+                    };
 
-                Ok(result)
-            },
+                    let result = self
+                        .execute_and_cache(
+                            rs.clone(),
+                            output_names,
+                            &ExecuteOptions {
+                                hashin: &meta.hashin,
+                                spec: &spec.spec,
+                                def: &def,
+                                force,
+                                interactive,
+                                shell,
+                                no_scratch,
+                            },
+                        )
+                        .await?;
+
+                    // Telemetry: artifact count + per-artifact sizes aren't on the
+                    // event stream, so record them here once the result is in hand.
+                    // Counts every resolved target across the process; the opt-out
+                    // only gates whether the snapshot is sent.
+                    let artifacts = &result.0.eresult.artifacts;
+                    htelemetry::telemetry::record_artifacts(
+                        artifacts.len() as u64,
+                        artifacts.iter().filter_map(|a| a.byte_size()),
+                    );
+
+                    Ok(result)
+                },
+                &prime_engine,
+                &rs,
+                addr,
+            ),
         )
         .await
     }
@@ -7166,6 +7233,9 @@ impl Engine {
     ) -> anyhow::Result<Arc<ExtendedTargetDef>> {
         // Use _no_track: get_def (or get_direct_def) already updated parent=addr
         // before invoking us. Tracked get_spec here would record addr→addr.
+        // A not-found's package is listed only once a record is made of it
+        // (`prime_not_found`): a candidate `skip_unresolvable` drops lists
+        // nothing.
         let spec = Arc::clone(&self)
             .get_spec_no_track(rs.clone(), addr)
             .await?;
