@@ -1339,7 +1339,6 @@ impl std::io::Write for Captured {
 /// thread-local subscriber sees every engine task.
 #[tokio::test]
 async fn clamp_is_logged_once_per_addr_per_request() -> anyhow::Result<()> {
-    use tracing_subscriber::util::SubscriberInitExt as _;
     let ws = tempfile::tempdir()?;
     write_build(
         ws.path(),
@@ -1360,12 +1359,15 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt", deps =
         // test's thread with no subscriber: the clamp line would be cached as
         // "never" and lost here. With two, interest comes from every live
         // dispatcher. (nextest runs each test alone in a process.)
-        let _second = tracing_subscriber::registry().set_default();
-        let _guard = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
-            .set_default();
+        let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+        let _guard = hcore::blocking::set_default(
+            &tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+                .finish()
+                .into(),
+        );
         build_events(&engine, &["//p:a", "//p:b"]).await.0
     };
     res?;
