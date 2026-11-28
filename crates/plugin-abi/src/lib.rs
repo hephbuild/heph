@@ -66,7 +66,9 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// it leniently: one whose file is empty, absolute, climbs out with `..` or
 /// holds a control character, or whose span is incomplete, 0-based or
 /// reversed, is dropped with a `debug!` and the spec kept; a provider that
-/// sends none has diagnostics without a location.
+/// sends none has diagnostics without a location. It travels provider to host
+/// only: the host leaves it out of the `ParseRequest.target_spec` it sends a
+/// driver, so no cdylib driver can hash it or carry it into a run.
 ///
 /// Also in 0.22.0: `Input.origin` (7, `InputOrigin`) says where the target
 /// declared an input, for a failure of it to name. Display only, it reaches

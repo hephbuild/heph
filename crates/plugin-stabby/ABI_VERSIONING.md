@@ -323,7 +323,8 @@ skipped in silence.
     leniently: a file that is empty, absolute, contains `..` or holds a
     control character, or a span that is incomplete, 0-based or reversed, is
     dropped and the spec kept. A provider that sends none has diagnostics
-    without a location.
+    without a location. It travels provider to host only: the host leaves it
+    out of the `ParseRequest.target_spec` it sends a driver.
 
   The outcomes and the supervisor's replies are layout changes stabby's
   check sees. A 0.21 plugin's error would decode as an empty chain, so
