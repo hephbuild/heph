@@ -8072,8 +8072,7 @@ mod failure_fate_tests {
     #[test]
     fn failure_fate_cycle_under_input_def_propagates() {
         let cycle: anyhow::Error = CycleError {
-            from: a("//d:t"),
-            to: a("//c:y"),
+            path: vec![a("//c:y"), a("//d:t"), a("//c:y")],
         }
         .into();
         let e = at_input(cycle, "//d:t", "//c:y", "deps");
@@ -8089,8 +8088,7 @@ mod failure_fate_tests {
     fn failure_fate_cycle_in_an_aggregate_propagates() {
         for share in [false, true] {
             let cycle: anyhow::Error = CycleError {
-                from: a("//d:t"),
-                to: a("//c:y"),
+                path: vec![a("//d:t"), a("//c:y")],
             }
             .into();
             let cycle = at_input(cycle, "//d:t", "//c:y", "deps");
@@ -8118,8 +8116,7 @@ mod failure_fate_tests {
         let cycle = || -> anyhow::Error {
             at_input(
                 CycleError {
-                    from: a("//d:t"),
-                    to: a("//c:y"),
+                    path: vec![a("//d:t"), a("//c:y")],
                 }
                 .into(),
                 "//d:t",
@@ -10927,13 +10924,9 @@ mod tests {
             Box::pin(async move {
                 match (fails, kind) {
                     (false, _) => Err(GetError::NotFound),
-                    (true, FailKind::Cycle) => Err(GetError::Other(
-                        CycleError {
-                            from: addr.clone(),
-                            to: addr,
-                        }
-                        .into(),
-                    )),
+                    (true, FailKind::Cycle) => {
+                        Err(GetError::Other(CycleError::through(addr).into()))
+                    }
                     (true, FailKind::Typed) => Err(GetError::Other(ProviderBlewUp.into())),
                 }
             })
