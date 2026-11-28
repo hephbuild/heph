@@ -7375,6 +7375,7 @@ impl Engine {
                                 dep,
                                 declarer,
                                 || crate::engine::deferred::declared_origin(input),
+                                |_| rs.decl_loc(declarer),
                                 |e| hplugin::diagnostic::with_stage(e, Boundary::GetSpec, dep),
                             )
                         })?;
@@ -7764,6 +7765,7 @@ mod failure_fate_tests {
             &input,
             &declarer,
             || Some(origin),
+            |_| None,
             |e| {
                 e.context(InputDefFailed {
                     input: input.clone(),
@@ -7991,6 +7993,7 @@ mod failure_fate_tests {
             dep: a("//d:t"),
             declarer: a("//c:y"),
             option: Some("deps"),
+            at: None,
         });
         assert!(
             matches!(failure_fate(&a("//c:y"), &e), FailureFate::Propagate),

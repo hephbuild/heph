@@ -1557,6 +1557,15 @@ impl RequestState {
         out
     }
 
+    /// Where `addr` was declared, for a diagnostic about it: its spec's
+    /// [`SpecSource`](hplugin::provider::SpecSource) call, when this request
+    /// already resolved the spec and its provider reported a source. Never
+    /// resolves anything: a spec not yet resolved, or resolved with an error,
+    /// has no location here.
+    pub(crate) fn decl_loc(&self, addr: &Addr) -> Option<hcore::diagnostic::SourceLoc> {
+        Some(self.resolved_spec(addr)?.spec.source.as_ref()?.call_loc())
+    }
+
     /// `addr`'s spec, when this request already resolved it. Never
     /// resolves anything.
     pub(crate) fn resolved_spec(&self, addr: &Addr) -> Option<Arc<EngineTargetSpec>> {

@@ -452,6 +452,7 @@ mod tests {
             dep: addr("//d:missing"),
             declarer: addr("//c:y"),
             option: Some("deps"),
+            at: None,
         };
         let said = missing.to_string();
         let input = |e: anyhow::Error, input: &str, declarer: &str| {

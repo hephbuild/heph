@@ -558,6 +558,7 @@ impl Engine {
                             &p.addr.r#ref,
                             consumer,
                             || InputOrigin::Read.label(),
+                            |_| rs.decl_loc(consumer),
                             |e| e.context(format!("{consumer}: `{}` in `{}`", r.raw, r.path)),
                         )
                     })?;

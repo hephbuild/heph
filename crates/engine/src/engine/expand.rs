@@ -542,6 +542,8 @@ impl Engine {
         inputs
             .iter()
             .map(move |input| {
+                // Kept for the failure path: where the declarer declared it.
+                let rs = rs.clone();
                 Arc::clone(self)
                     .get_def(rs.clone(), &input.r#ref.r#ref)
                     .map(move |def| {
@@ -561,6 +563,7 @@ impl Engine {
                                     Some(decl) => Some(decl.option.name()),
                                     None => declared_origin(input),
                                 },
+                                |_| rs.decl_loc(declarer),
                                 |e| {
                                     e.context(InputDefFailed {
                                         input: dep.clone(),

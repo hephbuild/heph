@@ -212,7 +212,10 @@ pub(crate) fn compact(
             };
             let own = own_message(e, culprit, &mut causes, &mut more_causes, end.as_deref());
             end_in = own.end;
-            Diagnostic::new(stage, own.message)
+            let mut d = Diagnostic::new(stage, own.message);
+            // The declaration the message names, for a renderer to point at.
+            d.location = missing_dep.and_then(|m| m.at.clone());
+            d
         }
     };
     if diagnostic.addr.is_none()
@@ -1867,12 +1870,21 @@ mod tests {
                 dep: addr("//d:missing"),
                 declarer: addr("//d:t"),
                 option: Some("deps"),
+                at: hcore::diagnostic::SourceLoc::checked("d/defs".to_owned(), 4, 5).ok(),
             }),
             Boundary::GetDef,
             &addr("//d:t"),
         );
         let rec = compact(&e, &target("//d:t"), &addr("//d:t"), &Scrub::default());
         assert_eq!(rec.diagnostic.stage, Stage::Link);
+        // The declaration the message names is the record's location.
+        let at = rec.diagnostic.location.as_ref().expect("a location");
+        assert_eq!(at.to_string(), "d/defs:4:5");
+        assert!(
+            rec.diagnostic.message.contains("declared at d/defs:4:5"),
+            "{}",
+            rec.diagnostic.message
+        );
         let rec = compact(
             &missing(),
             &target("//d:other"),
@@ -1895,6 +1907,7 @@ mod tests {
             dep: addr("//d:missing"),
             declarer: addr("//c:y"),
             option: Some("deps"),
+            at: None,
         };
         let said = missing.to_string();
         assert!(
