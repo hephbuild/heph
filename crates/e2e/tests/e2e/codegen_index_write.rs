@@ -247,17 +247,19 @@ pub(crate) async fn capture_logs<F: std::future::Future>(
     level: tracing_subscriber::filter::LevelFilter,
     fut: F,
 ) -> (F::Output, String) {
-    use tracing_subscriber::util::SubscriberInitExt as _;
     let log = Captured::default();
     let writer = log.clone();
     let out = {
         // A second live dispatcher: see `resources::clamp_is_logged_once_per_addr_per_request`.
-        let _second = tracing_subscriber::registry().set_default();
-        let _guard = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(level)
-            .set_default();
+        let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+        let _guard = hcore::blocking::set_default(
+            &tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(level)
+                .finish()
+                .into(),
+        );
         fut.await
     };
     (out, log.text())

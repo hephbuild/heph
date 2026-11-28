@@ -44,6 +44,7 @@ mod lsp_lifecycle;
 mod plugin_agnostic_gate;
 mod resources_gate;
 mod run_outputs_cli;
+mod scoped_dispatch_gate;
 mod stack_status;
 mod target_dir_script;
 mod test_layout;
