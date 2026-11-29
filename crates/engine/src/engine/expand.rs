@@ -545,7 +545,7 @@ impl Engine {
                             let dep = &input.r#ref.r#ref;
                             let real = transitive
                                 .as_ref()
-                                .and_then(|rs| rs.transitive_declarer(&input.origin_id));
+                                .and_then(|rs| rs.transitive_declarer(declarer, &input.origin_id));
                             let declarer = real.as_ref().unwrap_or(declarer);
                             MissingDep::wrap_or(
                                 e,

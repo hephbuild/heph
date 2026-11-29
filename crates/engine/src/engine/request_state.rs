@@ -353,6 +353,31 @@ impl DepDag {
         self.index_of.get(&ptr_key(addr)).copied()
     }
 
+    /// The deepest node on the path `from → n₀ → n₁ → …` whose `i`th node
+    /// is the successor of the one before with `hash_str() == hashes[i]`,
+    /// with its `i`; `None` when no successor of `from` matches `hashes[0]`.
+    /// Walks only the matched node's successors at each step, and hashes
+    /// each of them: for a failure's lookup, never a warm path.
+    pub(crate) fn follow_hashes(&self, from: &Addr, hashes: &[&str]) -> Option<(usize, &Addr)> {
+        let mut at = self.index(from)?;
+        let mut found = None;
+        for (i, hash) in hashes.iter().enumerate() {
+            let next = self.succ.get(at as usize).and_then(|succ| {
+                succ.iter().copied().find(|&s| {
+                    self.nodes
+                        .get(s as usize)
+                        .is_some_and(|n| n.hash_str() == *hash)
+                })
+            });
+            let Some(next) = next else {
+                break;
+            };
+            found = Some(i);
+            at = next;
+        }
+        Some((found?, self.nodes.get(at as usize)?))
+    }
+
     /// Record `addr` as one the request asked for.
     pub fn mark_requested(&mut self, addr: &Addr) {
         let n = self.get_or_insert(addr);
@@ -857,9 +882,10 @@ pub struct RequestStateData {
     /// dependent's merged transitive inputs carry, keyed by `<hash>`
     /// (`Addr::hash_str`): who declared a merged input, for a failure that
     /// blames the declarer ([`MissingDep`](hplugin::error::MissingDep)).
-    /// Filled by `collect_transitive_deps` only when a transitive merges, and
-    /// read only on a failure. Never reaches a hash: the origin ids keep
-    /// their text; this is the reverse lookup, held for the request.
+    /// Filled and read only on a failure, by
+    /// [`transitive_declarer`](Self::transitive_declarer)'s walk of the
+    /// graph; a merge notes nothing. Never reaches a hash: the origin ids
+    /// keep their text; this is the reverse lookup, held for the request.
     transitive_declarers: Mutex<FxHashMap<String, Addr>>,
     /// How many request-end passes ([`RequestState::skipped_report`]) ran:
     /// one per failed request is the budget.
@@ -1626,31 +1652,43 @@ impl RequestState {
         self.data.dep_dag.lock().add_dep(from, to)
     }
 
-    /// Note that `_transitive_<hash>_…` origin ids name `addr`'s transitive
-    /// declarations; `hash` is `addr.hash_str()`.
-    pub(crate) fn note_transitive_declarer(&self, hash: &str, addr: &Addr) {
-        let mut map = self.data.transitive_declarers.lock();
-        if !map.contains_key(hash) {
-            map.insert(hash.to_owned(), addr.clone());
-        }
-    }
-
-    /// The target that declared a merged transitive input, from its origin
-    /// id: the innermost `_transitive_<hash>_` segment this request noted
-    /// (a group's merged transitive nests its member's), else the next one
-    /// out. `None` for an id that is not a merged transitive's, or one whose
-    /// declarer this request never merged.
-    pub(crate) fn transitive_declarer(&self, origin_id: &str) -> Option<Addr> {
+    /// The target that declared a merged transitive input of `consumer`, from
+    /// its origin id: the innermost `_transitive_<hash>_` segment's target (a
+    /// group's merged transitive nests its member's), else the deepest one
+    /// out that was found. `None` for an id that is not a merged
+    /// transitive's, or whose outermost segment is no dep of `consumer`.
+    ///
+    /// Found on the failure path only, never noted on the warm one: the
+    /// segments, outermost first, are a path in the request's graph from
+    /// `consumer` (its dep, that group's member, …), each edge committed by
+    /// the `get_spec` that merged it, so the walk follows them, hashing the
+    /// successors of one node per segment. What it finds is kept for the
+    /// next failure through the same declarer.
+    pub(crate) fn transitive_declarer(&self, consumer: &Addr, origin_id: &str) -> Option<Addr> {
         use crate::engine::expand::TRANSITIVE_PREFIX;
-        let map = self.data.transitive_declarers.lock();
-        origin_id
-            .rmatch_indices(TRANSITIVE_PREFIX)
+        let hashes: Vec<&str> = origin_id
+            .match_indices(TRANSITIVE_PREFIX)
             .filter_map(|(at, _)| {
                 let rest = origin_id.get(at + TRANSITIVE_PREFIX.len()..)?;
-                map.get(rest.split('_').next()?)
+                rest.split('_').next()
             })
-            .next()
-            .cloned()
+            .collect();
+        let innermost = *hashes.last()?;
+        if let Some(addr) = self.data.transitive_declarers.lock().get(innermost) {
+            return Some(addr.clone());
+        }
+        let (i, addr) = {
+            let dag = self.data.dep_dag.lock();
+            let (i, addr) = dag.follow_hashes(consumer, &hashes)?;
+            (i, addr.clone())
+        };
+        let hash = hashes.get(i).copied().unwrap_or(innermost);
+        self.data
+            .transitive_declarers
+            .lock()
+            .entry(hash.to_owned())
+            .or_insert_with(|| addr.clone());
+        Some(addr)
     }
 
     /// Note that `addr` failed only because `root` did. Bounded per root: the
@@ -2631,6 +2669,47 @@ mod tests {
         let child = root.with_parent(addr("a"));
         assert_eq!(root.speculative_live(), 0, "ordinary states are not chains");
         drop(child);
+        Ok(())
+    }
+
+    /// A merged transitive's declarer is found by walking its id's segments
+    /// from the consumer, on the failure only: through a group to its
+    /// member, the deepest segment found when a deeper one is not in the
+    /// graph, none for an id whose outermost segment is no dep of the
+    /// consumer, and the answer kept for the next lookup.
+    #[test]
+    fn transitive_declarer_walks_the_id_from_the_consumer() -> anyhow::Result<()> {
+        use crate::engine::expand::transitive_id;
+        let (_dir, engine) = test_engine()?;
+        let rs = engine.new_state();
+        let (consumer, group, member, other) = (addr("c"), addr("g"), addr("m"), addr("o"));
+        rs.add_dep_for_test(&consumer, &other)?;
+        rs.add_dep_for_test(&consumer, &group)?;
+        rs.add_dep_for_test(&group, &member)?;
+        let not_a_dep = format!("{}_dep_dep||0", transitive_id(&member.hash_str(), 0));
+        assert_eq!(rs.transitive_declarer(&other, &not_a_dep), None);
+        assert_eq!(rs.transitive_declarer(&consumer, "dep||0"), None);
+        let through_group = format!(
+            "{}_dep_{}_dep_dep||0",
+            transitive_id(&group.hash_str(), 1),
+            transitive_id(&member.hash_str(), 0)
+        );
+        assert_eq!(
+            rs.transitive_declarer(&consumer, &through_group),
+            Some(member.clone())
+        );
+        let past_the_graph = format!(
+            "{}_dep_{}_dep_dep||0",
+            transitive_id(&group.hash_str(), 1),
+            transitive_id(&addr("gone").hash_str(), 0)
+        );
+        assert_eq!(
+            rs.transitive_declarer(&consumer, &past_the_graph),
+            Some(group.clone())
+        );
+        // Kept: answered from the map, whichever consumer asks (a hash
+        // names one address).
+        assert_eq!(rs.transitive_declarer(&other, &not_a_dep), Some(member));
         Ok(())
     }
 
