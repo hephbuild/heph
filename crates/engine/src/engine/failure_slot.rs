@@ -477,6 +477,32 @@ impl FailureSlots {
             .get(key)
     }
 
+    /// The exclusion of the slot `key`, held once no claim write of it is
+    /// registered: what a clear or a fill changes the slot under. A claim
+    /// registered before the call has not always taken the exclusion yet
+    /// (one whose `try_lock` failed queues only once its task first runs),
+    /// so the exclusion alone does not order it first: it is waited for,
+    /// exclusion released, and so is every claim that registers meanwhile.
+    /// The wakeup is armed under the count's lock, so a claim that lands
+    /// after the check cannot be missed.
+    async fn exclusive(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        loop {
+            let excl = self.slot_lock(key).lock_owned().await;
+            let landed;
+            let notified;
+            {
+                let claims = self.lock_claims();
+                let Some(c) = claims.get(key) else {
+                    return excl;
+                };
+                landed = Arc::clone(&c.landed);
+                notified = landed.notified();
+            }
+            drop(excl);
+            notified.await;
+        }
+    }
+
     /// Whether a claim write of the slot `key` is registered and not yet
     /// landed. Only claims count: a fill or a clear holding the exclusion is
     /// not a slot a clear has to wait for (CQ-4).
@@ -672,25 +698,9 @@ impl FailureSlots {
             .map(|k| (k, spec.as_deref()))
             .chain(target.map(|k| (k, None)));
         for (key, selected_by) in keys {
-            let excl = loop {
-                let excl = self.slot_lock(&key).lock_owned().await;
-                // A claim write registered before this clear that has not
-                // taken the exclusion yet: let it land first, then remove it.
-                // The wakeup is armed under the count's lock, so a claim
-                // that lands after the check cannot be missed.
-                let landed;
-                let notified;
-                {
-                    let claims = self.lock_claims();
-                    let Some(c) = claims.get(&key) else {
-                        break excl;
-                    };
-                    landed = Arc::clone(&c.landed);
-                    notified = landed.notified();
-                }
-                drop(excl);
-                notified.await;
-            };
+            // A claim registered before this clear lands first, and is then
+            // removed with the slot.
+            let excl = self.exclusive(&key).await;
             // Rule (b) was decided on the file's slot as it was at selection.
             // A claim of the file that registered while this clear waited may
             // list other packages, and it is what is on disk now: removed only
@@ -786,7 +796,9 @@ impl FailureSlots {
             };
         }
         let key = addr_key(fill.addr);
-        let excl = self.slot_lock(&key).lock_owned().await;
+        // A claim registered before this fill lands first: the fill is then
+        // the slot.
+        let excl = self.exclusive(&key).await;
         // Known before the slot is built: a fill dropped while its job runs
         // leaves the job to finish detached, and the slot it builds is still
         // one a clear removes. A fill that builds none takes the key back.
@@ -3110,6 +3122,51 @@ mod tests {
         assert!(
             slots.read(&a).is_some(),
             "the dropped clear's removal deleted the claim that came after it"
+        );
+        Ok(())
+    }
+
+    /// CQ MINOR 4: a fill waits for a claim of its slot registered before
+    /// it, though the claim has not queued on the exclusion yet: its
+    /// `try_lock` failed, and its task has not run. Before the fix the fill
+    /// queued first, took the exclusion first, and the claim's own slot
+    /// then replaced the fill's.
+    #[tokio::test]
+    async fn a_fill_waits_for_a_claim_registered_before_it() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(crate::engine::Engine::new(
+            crate::engine::Config::for_tests(root.path()),
+        )?);
+        let slots = &engine.failure_slots;
+        slots.clear(&addr("//nothing:t"), || None).await;
+        let a = addr("//p:a");
+        let busy = slots.slot_lock(&addr_key(&a)).lock_owned().await;
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            target_claim(&a),
+        );
+        let err = with_failure_artifacts(anyhow::anyhow!("boom"), vec![raw_log(b"log\n")]);
+        let mut fill = std::pin::pin!(slots.fill(Fill {
+            addr: &a,
+            hashin: "h",
+            roots: vec![],
+            err: &err,
+            lines: 10,
+            material: false,
+            fixes: None,
+            keep_log: true,
+            scrub: Default::default(),
+        }));
+        // Queued on the exclusion before the claim's task ever runs.
+        assert!(futures::poll!(fill.as_mut()).is_pending());
+        drop(busy);
+        let filled = fill.await;
+        slots.writes_drained().await;
+        let slot = slots.read(&a).context("no slot")?;
+        assert_eq!(
+            slot.fill_id, filled.fill_id,
+            "the claim registered before the fill replaced the fill's slot"
         );
         Ok(())
     }
