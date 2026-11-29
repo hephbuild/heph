@@ -450,6 +450,13 @@ fn own_message(
                 // The walk is the record's `credential_walk`, drawn from
                 // there: the message keeps its sentence alone.
                 none.headline()
+            } else if let Some(get) = f.downcast_ref::<crate::engine::discovery::InProvider>()
+                && get.target.is_some()
+                && culprit.target() == get.target.as_ref()
+            {
+                // ``resolving target `<culprit>` ``: the box's header names
+                // the address, so the message does not again (STAGE-01).
+                String::new()
             } else {
                 f.error().to_string()
             };
