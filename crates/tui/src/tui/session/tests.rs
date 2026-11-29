@@ -403,7 +403,7 @@ fn enospc_warns_once() {
         .with_writer(captured.clone())
         .with_ansi(false)
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), || {
         let rec = recorder_with(dir.path(), Box::new(Enospc), Faults::default());
         let tap = rec.tap();
         // Past one BufWriter's worth, so the failure surfaces mid-stream.
@@ -438,7 +438,7 @@ fn send_after_finish_is_dropped_silently() {
         .with_writer(captured.clone())
         .with_ansi(false)
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), || {
         let rec = recorder_with(dir.path(), Box::new(io::sink()), Faults::default());
         let tap = rec.tap();
         assert!(tap.log(1, "INFO", "before".into()).is_none());

@@ -83,7 +83,7 @@ fn numbering_across_threads_at_the_terminal_filter() {
         for t in 0..THREADS {
             let dispatch = &dispatch;
             s.spawn(move || {
-                tracing::dispatcher::with_default(dispatch, || {
+                hcore::blocking::with_default(dispatch, || {
                     for i in 0..PER {
                         tracing::trace!(t, i, "below the filter");
                         if i % 2 == 0 {
@@ -159,7 +159,7 @@ fn log_records_outlive_the_cap_up_to_the_ceiling() {
         .with_ansi(false)
         .finish();
     let mut printed = Vec::new();
-    let replayed = tracing::subscriber::with_default(subscriber, || {
+    let replayed = hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), || {
         sink.replay(mark, WAIT, |b| {
             printed.push(String::from_utf8_lossy(b).into_owned());
         })
@@ -397,7 +397,7 @@ fn replay_after_the_recorder_stopped() {
         .finish();
     let mut printed = Vec::new();
     let began = Instant::now();
-    let replayed = tracing::subscriber::with_default(subscriber, || {
+    let replayed = hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), || {
         sink.replay(mark, Duration::from_secs(60), |b| {
             printed.push(String::from_utf8_lossy(b).into_owned());
         })

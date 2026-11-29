@@ -367,17 +367,19 @@ impl Captured {
 /// returned buffer. The callers run on a current-thread runtime, so every
 /// task the command spawns is polled on this thread.
 async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Output, String) {
-    use tracing_subscriber::util::SubscriberInitExt as _;
     let log = Captured::default();
     let writer = log.clone();
     let out = {
         // A second live dispatcher: see `resources::clamp_is_logged_once_per_addr_per_request`.
-        let _second = tracing_subscriber::registry().set_default();
-        let _guard = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
-            .set_default();
+        let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+        let _guard = hcore::blocking::set_default(
+            &tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+                .finish()
+                .into(),
+        );
         fut.await
     };
     (out, log.text())

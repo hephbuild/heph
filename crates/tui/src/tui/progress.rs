@@ -4704,7 +4704,7 @@ mod tests {
             .with_target(false)
             .without_time()
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), || {
             // As the backend does, before any event.
             v.begin();
             v.name_lock_holders(names.clone());

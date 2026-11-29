@@ -583,8 +583,12 @@ impl Recorder {
             lock: Mutex::new(Some(start.lock)),
         });
         // The thread logs through whatever subscriber the spawner had — the
-        // global one in the binary, a test's own in a test.
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        // global one in the binary, a test's own in a test. Only a scoped
+        // one is carried: the global one reaches the thread already, and a
+        // scoped default takes every thread's tracing calls off their fast
+        // path while it is set.
+        let dispatch = hcore::blocking::has_scoped_default()
+            .then(|| tracing::dispatcher::get_default(Clone::clone));
         let thread_shared = Arc::clone(&shared);
         let RecorderStart {
             dir,
@@ -598,7 +602,7 @@ impl Recorder {
         std::thread::Builder::new()
             .name("heph-session-recorder".to_owned())
             .spawn(move || {
-                let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                let _dispatch = dispatch.as_ref().map(hcore::blocking::set_default);
                 match cleanup::cleanup(&root, SystemTime::now(), retention) {
                     Ok(report) if !report.removed.is_empty() => {
                         tracing::debug!(removed = report.removed.len(), "cleaned ended sessions");

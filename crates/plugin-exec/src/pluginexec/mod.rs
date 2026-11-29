@@ -3366,14 +3366,17 @@ mod tests {
         }
     }
 
-    fn capture_tracing() -> (tracing::subscriber::DefaultGuard, CapturedLog) {
+    fn capture_tracing() -> (hcore::blocking::ScopedDefault, CapturedLog) {
         let captured = CapturedLog::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
-        (tracing::subscriber::set_default(subscriber), captured)
+        (
+            hcore::blocking::set_default(&subscriber.into()),
+            captured,
+        )
     }
 
     /// `AsyncRead` double that always fails — `pty_session_output`'s real IO error

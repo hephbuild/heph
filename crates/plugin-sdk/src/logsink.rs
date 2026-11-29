@@ -287,7 +287,7 @@ mod tests {
         let sink: DynLogSink =
             hplugin_stabby::vtable::dynify(stabby::boxed::Box::new(RecordingSink(seen.clone())));
         let sub = tracing_subscriber::registry().with(ForwardLayer { sink, filter });
-        tracing::subscriber::with_default(sub, f);
+        hcore::blocking::with_default(&tracing::Dispatch::new(sub), f);
         seen.lock().expect("lock").clone()
     }
 

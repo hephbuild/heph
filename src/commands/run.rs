@@ -1926,7 +1926,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
+        hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), f);
         String::from_utf8(buf.0.lock().expect("log buffer").clone()).expect("utf-8 log")
     }
 

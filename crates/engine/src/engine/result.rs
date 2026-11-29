@@ -15158,8 +15158,6 @@ mod tests {
         level: tracing_subscriber::filter::LevelFilter,
         fut: F,
     ) -> (F::Output, String) {
-        use tracing_subscriber::util::SubscriberInitExt as _;
-
         #[derive(Clone, Default)]
         struct Captured(SArc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Captured {
@@ -15181,12 +15179,15 @@ mod tests {
             // A second live dispatcher keeps tracing from caching a callsite's
             // interest from whichever dispatcher saw it first, as in
             // `crates/e2e`'s `capture_logs`.
-            let _second = tracing_subscriber::registry().set_default();
-            let _guard = tracing_subscriber::fmt()
-                .with_writer(move || writer.clone())
-                .with_ansi(false)
-                .with_max_level(level)
-                .set_default();
+            let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+            let _guard = hcore::blocking::set_default(
+                &tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .with_max_level(level)
+                    .finish()
+                    .into(),
+            );
             fut.await
         };
         let text = String::from_utf8_lossy(&log.0.lock().expect("log buffer")).into_owned();
