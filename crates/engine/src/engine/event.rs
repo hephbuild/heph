@@ -68,7 +68,8 @@ pub struct ErrorDetail {
     /// the chain, no IO.
     pub left_behind: Option<hcore::events::LeftBehindData>,
     /// The run's output streamed to a terminal (the slot's, or the recorded
-    /// failure's, on the chain): carried on `ResultEnd`'s log tail.
+    /// failure's, on the chain). `ResultEnd` carries no log tail (P13): a
+    /// reader of the end learns this from its `failure` record's `streamed`.
     pub streamed: bool,
 }
 
