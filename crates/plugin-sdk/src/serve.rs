@@ -754,10 +754,17 @@ async fn provider_get(
             ..Default::default()
         }),
         Err(GetError::NotFound) => get_err(pb::get_error::Kind::NotFound, String::new()),
-        Err(GetError::Other(e)) => Body::from(pb::GetError {
-            diagnostic: convert::diagnostic_to_pb(&e),
-            ..get_error(get_error_kind(&e), err_message(&e))
-        }),
+        Err(GetError::Other(e)) => {
+            let kind = get_error_kind(&e);
+            Body::from(pb::GetError {
+                diagnostic: convert::diagnostic_to_pb(&e),
+                path: match kind {
+                    pb::get_error::Kind::Cycle => convert::cycle_path_to_pb(&e),
+                    _ => Vec::new(),
+                },
+                ..get_error(kind, err_message(&e))
+            })
+        }
     };
     frame_bytes(body)
 }
@@ -3011,18 +3018,17 @@ mod tests {
         assert_cycle_crossed(&err, "list_packages", &cycle_path());
     }
 
-    /// A `get` that cycles crosses as `GetError` `KIND_CYCLE`, which carries
-    /// no path: the host knows the cycle passes through the address it asked
-    /// for, and only that. (The plugin's context is not carried either.)
+    /// U44: a `get` that cycles crosses as `GetError` `KIND_CYCLE` with its
+    /// path (`GetError.path`, since 0.22.0) and the plugin's context, not as
+    /// a cycle known only to pass through the address the host asked for.
     #[test]
-    fn a_get_cycle_crosses_the_seam_through_its_addr() {
+    fn a_get_cycle_crosses_the_seam_with_its_path() {
         let host = cycle_provider_host();
         let ct = StdCancellationToken::new();
-        let addr = hmodel::htaddr::Addr::new(PkgBuf::from("p"), "t".into(), Default::default());
         let got = futures::executor::block_on(host.get(
             GetRequest {
                 request_id: String::new(),
-                addr: addr.clone(),
+                addr: hmodel::htaddr::Addr::new(PkgBuf::from("p"), "t".into(), Default::default()),
                 states: vec![],
                 executor: Arc::new(hplugin::provider::NoopExecutor),
             },
@@ -3033,9 +3039,7 @@ mod tests {
             Err(GetError::NotFound) => panic!("get cycles, not NotFound"),
             Ok(_) => panic!("get fails"),
         };
-        let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(&err)
-            .unwrap_or_else(|| panic!("no typed cycle: {err:#}"));
-        assert_eq!(cycle.path, vec![addr], "{err:#}");
+        assert_cycle_crossed(&err, "get", &cycle_path());
     }
 
     /// U44: a `probe` that cycles crosses typed with its path.

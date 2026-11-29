@@ -2039,8 +2039,9 @@ pub fn error_to_pb(kind: pb::error::Kind, err: &anyhow::Error) -> pb::Error {
 }
 
 /// The path of the [`CycleError`](hplugin::error::CycleError) on `err`'s
-/// chain, as wire addresses; empty when there is none.
-fn cycle_path_to_pb(err: &anyhow::Error) -> Vec<pb::Addr> {
+/// chain, as wire addresses (`Error.path`, `GetError.path`); empty when
+/// there is none.
+pub fn cycle_path_to_pb(err: &anyhow::Error) -> Vec<pb::Addr> {
     hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(err)
         .map(|c| c.path.iter().map(addr_to_pb).collect())
         .unwrap_or_default()
@@ -2114,6 +2115,18 @@ pub fn cycle_error(path: Vec<Addr>, message: &str) -> anyhow::Error {
     let typed = anyhow::Error::new(hplugin::error::CycleError { path });
     let own = hcore::hmemoizer::own_part(message, &typed.to_string());
     under_own_text(typed, own)
+}
+
+/// The typed cycle of a `GetError` `KIND_CYCLE` from a `get` of `addr`:
+/// [`cycle_error`] of the wire `path`, decoded as `Error.path` is, under the
+/// plugin's `message`. An empty path (the plugin's cycle named none, or it
+/// did not decode) is a cycle known only to pass through `addr`.
+pub fn get_cycle_error(path: Vec<pb::Addr>, message: &str, addr: &Addr) -> anyhow::Error {
+    let mut path = cycle_path_from_pb(path);
+    if path.is_empty() {
+        path.push(addr.clone());
+    }
+    cycle_error(path, message)
 }
 
 /// `typed` under `own`, the other side's text bounded as any text from it is;
@@ -5669,5 +5682,49 @@ nested: { a: 1, b: [x, y] }
         // Every other kind carries no path.
         let other = anyhow::Error::new(ring).context("boom");
         assert!(error_to_pb(pb::error::Kind::Other, &other).path.is_empty());
+    }
+
+    /// A `get`'s `GetError.path` decodes as `Error.path` does, under the
+    /// plugin's text; one that names no path (none sent, over the cap, or
+    /// with an address that does not decode) is a cycle through the address
+    /// the host asked for.
+    #[test]
+    fn a_get_cycle_keeps_its_path_else_runs_through_its_addr() {
+        use hplugin::error::CycleError;
+        let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
+        let path = |e: &anyhow::Error| {
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(e)
+                .expect("a cycle")
+                .path
+                .clone()
+        };
+        let asked = addr("//p:t");
+        let ring = [addr("//p:a"), addr("//p:b"), addr("//p:a")];
+        let back = get_cycle_error(
+            ring.iter().map(addr_to_pb).collect(),
+            "in get: cyclic dependency detected: //p:a → //p:b → //p:a",
+            &asked,
+        );
+        assert_eq!(path(&back), ring);
+        assert_eq!(
+            format!("{back:#}"),
+            "in get: cyclic dependency detected: //p:a → //p:b → //p:a"
+        );
+
+        let over = vec![addr_to_pb(&addr("//p:a")); CYCLE_PATH_CAP + 1];
+        let broken = vec![addr_to_pb(&addr("//p:a")), pb::Addr::default()];
+        for (what, sent) in [
+            ("none", Vec::new()),
+            ("over the cap", over),
+            ("broken", broken),
+        ] {
+            let back = get_cycle_error(sent, "in get", &asked);
+            assert_eq!(path(&back), std::slice::from_ref(&asked), "{what}");
+            assert_eq!(
+                format!("{back:#}"),
+                "in get: cyclic dependency detected through //p:t",
+                "{what}"
+            );
+        }
     }
 }

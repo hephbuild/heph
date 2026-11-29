@@ -263,8 +263,10 @@ skipped in silence.
   `StatesOutcome` gain `cycle` / `cancelled`, and `QueryOutcome` and
   `StatesOutcome` a `cycle_path: SVec<StableAddr>` (layout changes stabby's
   check sees), the host's `call_registered` error and a plugin's `Error` reply
-  carry `KIND_CANCELLED` / `KIND_CYCLE`, `Error` gains `repeated Addr path`
-  (4), a `KIND_CYCLE`'s path, and each side decodes those two kinds as a
+  carry `KIND_CANCELLED` / `KIND_CYCLE`, `Error` and `GetError` gain
+  `repeated Addr path` (4), a `KIND_CYCLE`'s path (a `get`'s empty one read as
+  a cycle through the requested address, as before), and each side decodes
+  those two kinds as a
   `CancelledError` / a `CycleError` of the path that crossed typed (none is
   read out of the message text; a path over 1024 addresses, or with one that
   does not decode, crosses as a path-less cycle). The `LOG_CAPTURE_SINCE` and
