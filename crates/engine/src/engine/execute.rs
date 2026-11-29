@@ -770,12 +770,20 @@ impl Engine {
             .await
             .stage(Boundary::Credentials, addr)?;
         // The log's needles, set before the run so its first byte is
-        // scrubbed. The target's recorded failure is scrubbed of the same
-        // values, registered when they were acquired (I7,
-        // `acquire_credentials`).
+        // scrubbed: the target's whole scrub set, which its recorded failure
+        // is scrubbed of too, registered when the material was acquired (I7,
+        // `acquire_credentials`). That is every presented value and also the
+        // material of each credential's sources' own credentials, which a
+        // presented value can be minted from and the run can print a part
+        // of; the presented values are joined in as well, should one ever be
+        // presented without being registered.
         if let Some(log) = &log {
+            let scrub = rs.scrub_for(&[addr]);
             log.set_needles(hdriver_support::redact::Needles::new(
-                credential_mounts.iter().flat_map(|m| m.redact.iter()),
+                credential_mounts
+                    .iter()
+                    .flat_map(|m| m.redact.iter().map(String::as_str))
+                    .chain(scrub.values()),
             ));
         }
         let exec_wrapper: InteractiveWrapper = wrapper.unwrap_or_else(|| {
