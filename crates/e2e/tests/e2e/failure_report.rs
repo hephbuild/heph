@@ -818,3 +818,163 @@ async fn failure_report_abandoned_timeout_leaves_sandbox() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+/// A driver that parses as bash and whose run fails as a process that
+/// exited 1, joining what failed after the exit, as a
+/// driver's own managed layer does inside its run: why its fixes were not
+/// written and, for `both_*`, why its `failure_out` was not kept. Which
+/// kind of fixes fact follows the target's name: `both_*` a failed write,
+/// `unknown_*` one of a kind this build does not know (a newer plugin's).
+struct JoinsAfterExit {
+    bash: heph::pluginexec::Driver,
+    name: &'static str,
+}
+
+#[async_trait::async_trait]
+impl heph::engine::driver_managed::ManagedDriver for JoinsAfterExit {
+    fn config(
+        &self,
+        _req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        Ok(hplugin::driver::ConfigResponse {
+            name: self.name.to_string(),
+        })
+    }
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        heph::engine::driver_managed::ManagedDriver::schema(&self.bash)
+    }
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        heph::engine::driver_managed::ManagedDriver::parse(&self.bash, req, ctoken).await
+    }
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        heph::engine::driver_managed::ManagedDriver::apply_transitive(&self.bash, req, ctoken).await
+    }
+    /// A process that exited 1, without spawning one: the bash driver reads
+    /// its def in process only, and a def crosses the seam as bytes.
+    async fn run<'a, 'io>(
+        &self,
+        req: heph::engine::driver_managed::ManagedRunRequest<'a, 'io>,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<heph::engine::driver_managed::ManagedRunResponse> {
+        use hplugin::error::{FailureOutNotKept, FixesNotWrittenWhy, ProcessFailed};
+        let both = req.request.target.addr.name.starts_with("both");
+        let exited = anyhow::Error::new(ProcessFailed::new(
+            "exit status: 1",
+            Some(hcore::process::Exit::Code(1)),
+        ));
+        Err(if both {
+            exited
+                .context(FixesNotWrittenWhy::WriteFailed("quota exceeded".into()))
+                .context(FailureOutNotKept("pack: disk full".into()))
+        } else {
+            exited.context(FixesNotWrittenWhy::Unknown("quota exceeded".into()))
+        })
+    }
+}
+
+/// U43, item 2 of review round 3: a cdylib driver's after-exit failure
+/// reads as a builtin's. [`JoinsAfterExit`] runs in process (`local`) and
+/// behind the stabby seam a cdylib's driver crosses (`seam`); each streamed
+/// failure's lines after its streamed line are the same, its streamed line
+/// leaves them out, and neither gets a box. A fixes fact of a kind this
+/// build does not know gets the generic row on both, never the
+/// write-failed one.
+#[tokio::test]
+async fn a_cdylib_drivers_after_exit_lines_read_as_a_builtins() -> anyhow::Result<()> {
+    let joins = |name| JoinsAfterExit {
+        bash: heph::pluginexec::Driver::new_bash().with_host_path(),
+        name,
+    };
+    let seam = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(
+        hplugin_sdk::stabby::make_dyn_managed_driver(Arc::new(joins("seam"))),
+        "seam",
+    )?
+    .with_plugin("seamplug");
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(heph::pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(joins("local")))
+        .with_managed_driver(Box::new(seam))
+        .build()?;
+    // An `in_place` run that writes none of its outputs: nothing to write
+    // back, so the fixes fact is the driver's alone. The `run` is for
+    // `parse`; the driver's run spawns nothing.
+    let mut build = String::new();
+    for case in ["both", "unknown"] {
+        for driver in ["local", "seam"] {
+            build.push_str(&format!(
+                r#"
+target(
+    name = "{case}_{driver}",
+    driver = "{driver}",
+    out = "gen.txt",
+    codegen = "in_place",
+    run = "exit 1",
+)
+"#
+            ));
+        }
+    }
+    ws.write_build_file("p", &build);
+
+    for case in ["both", "unknown"] {
+        let mut told = Vec::new();
+        for driver in ["local", "seam"] {
+            let addr = format!("//p:{case}_{driver}");
+            let (line, report) = told_then_report(&ws.engine, &addr).await?;
+            // The seam's line carries the plugin's message under the exit,
+            // as every cdylib's does: the host shows it unchanged. What
+            // failed after the exit is not in it.
+            let exit = format!("✗ {addr} · exit status 1 · heph log {addr}\n");
+            if driver == "local" {
+                told_once(&addr, &line);
+            } else {
+                assert!(line.starts_with(&exit), "{line}");
+            }
+            for after in ["quota exceeded", "disk full", "not written", "not kept"] {
+                assert!(!line.contains(after), "told once, by its own line:\n{line}");
+            }
+            no_box(&report);
+            assert!(
+                !report.contains("in_place fixes not written"),
+                "told once, by its own line:\n{report}"
+            );
+            told.push(report.replace(&addr, "//p:t"));
+        }
+        let [local, seam] = told.as_slice() else {
+            panic!("two runs");
+        };
+        assert_eq!(local, seam, "{case}: the seam tells it as in process");
+        if case == "both" {
+            assert!(
+                local.contains("✗ //p:t · fixes not written: the write failed: quota exceeded\n"),
+                "{local}"
+            );
+            assert!(
+                local.contains("✗ //p:t · failure_out not kept: pack: disk full\n"),
+                "{local}"
+            );
+        } else {
+            assert!(
+                !local.contains("the write failed: quota exceeded"),
+                "no guess at a known kind:\n{local}"
+            );
+            assert!(local.contains("\n  quota exceeded\n"), "{local}");
+            assert!(!local.contains("failure_out not kept"), "{local}");
+        }
+    }
+    Ok(())
+}
