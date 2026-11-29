@@ -36,6 +36,8 @@ pub struct NoteDepOutcome {
     pub ok: bool,
     /// The edge closed a dependency cycle (typed, not message-matched).
     pub cycle: bool,
+    /// The host's error was a cancellation (since 0.22.0).
+    pub cancelled: bool,
     pub message: SString,
 }
 
@@ -85,10 +87,14 @@ pub struct ResultOutcome {
     pub artifacts: SVec<DynArtifact>,
 }
 
-/// Outcome of a `query`.
+/// Outcome of a `query`. `cycle` / `cancelled` (since 0.22.0, as on
+/// [`ResultOutcome`]) say the host's error was one, so the guest returns it
+/// typed rather than as `message` text.
 #[stabby::stabby]
 pub struct QueryOutcome {
     pub ok: bool,
+    pub cycle: bool,
+    pub cancelled: bool,
     pub message: SString,
     /// Canonical `//pkg:name` addr strings.
     pub addrs: SVec<SString>,
@@ -96,10 +102,13 @@ pub struct QueryOutcome {
 
 /// Outcome of a `states_under` call. `State` has no canonical string form, so
 /// each state crosses as protobuf-encoded `pb::State` bytes — mirroring how
-/// `query`'s matcher crosses as `SVec<u8>`.
+/// `query`'s matcher crosses as `SVec<u8>`. `cycle` / `cancelled` as on
+/// [`QueryOutcome`].
 #[stabby::stabby]
 pub struct StatesOutcome {
     pub ok: bool,
+    pub cycle: bool,
+    pub cancelled: bool,
     pub message: SString,
     /// Each entry is a protobuf-encoded `pb::State`.
     pub states: SVec<SVec<u8>>,

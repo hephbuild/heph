@@ -434,7 +434,9 @@ impl StableFunctionRegistry for HostFunctionRegistry {
             };
             match res {
                 Ok(resp) => frame_bytes(Body::from(resp)),
-                Err(e) => frame_bytes(error_body(format!("{e:#}"))),
+                // Typed when it is a cancel or a cycle, like an executor
+                // callback's (`CallbackFailure`).
+                Err(e) => frame_bytes(Body::from(convert::error_to_pb_classified(&e))),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -561,13 +563,18 @@ impl StableExecutor for HostExecutor {
             Ok(()) => NoteDepOutcome {
                 ok: true,
                 cycle: false,
+                cancelled: false,
                 message: SString::new(),
             },
-            Err(e) => NoteDepOutcome {
-                ok: false,
-                cycle: convert::is_cycle(&e),
-                message: e.to_string().into(),
-            },
+            Err(e) => {
+                let f = CallbackFailure::of(&e);
+                NoteDepOutcome {
+                    ok: false,
+                    cycle: f.cycle,
+                    cancelled: f.cancelled,
+                    message: f.message,
+                }
+            }
         }
     }
 
@@ -600,13 +607,16 @@ impl StableExecutor for HostExecutor {
                         artifacts,
                     }
                 }
-                Err(e) => ResultOutcome {
-                    ok: false,
-                    cycle: convert::is_cycle(&e),
-                    cancelled: hplugin::error::is_cancelled(&e),
-                    message: e.to_string().into(),
-                    artifacts: SVec::new(),
-                },
+                Err(e) => {
+                    let f = CallbackFailure::of(&e);
+                    ResultOutcome {
+                        ok: false,
+                        cycle: f.cycle,
+                        cancelled: f.cancelled,
+                        message: f.message,
+                        artifacts: SVec::new(),
+                    }
+                }
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -638,6 +648,8 @@ impl StableExecutor for HostExecutor {
                 Err(e) => {
                     return QueryOutcome {
                         ok: false,
+                        cycle: false,
+                        cancelled: false,
                         message: format!("matcher decode: {e:#}").into(),
                         addrs: SVec::new(),
                     };
@@ -647,14 +659,21 @@ impl StableExecutor for HostExecutor {
             match inner.query(&matcher, &skip).await {
                 Ok(addrs) => QueryOutcome {
                     ok: true,
+                    cycle: false,
+                    cancelled: false,
                     message: SString::new(),
                     addrs: addrs.iter().map(|a| a.to_string().into()).collect(),
                 },
-                Err(e) => QueryOutcome {
-                    ok: false,
-                    message: e.to_string().into(),
-                    addrs: SVec::new(),
-                },
+                Err(e) => {
+                    let f = CallbackFailure::of(&e);
+                    QueryOutcome {
+                        ok: false,
+                        cycle: f.cycle,
+                        cancelled: f.cancelled,
+                        message: f.message,
+                        addrs: SVec::new(),
+                    }
+                }
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -663,6 +682,8 @@ impl StableExecutor for HostExecutor {
             fut,
             |m| QueryOutcome {
                 ok: false,
+                cycle: false,
+                cancelled: false,
                 message: m.into(),
                 addrs: SVec::new(),
             },
@@ -676,17 +697,24 @@ impl StableExecutor for HostExecutor {
             match inner.states_under(&pkg).await {
                 Ok(states) => StatesOutcome {
                     ok: true,
+                    cycle: false,
+                    cancelled: false,
                     message: SString::new(),
                     states: states
                         .iter()
                         .map(|s| encode_svec(&convert::state_to_pb(s)))
                         .collect(),
                 },
-                Err(e) => StatesOutcome {
-                    ok: false,
-                    message: e.to_string().into(),
-                    states: SVec::new(),
-                },
+                Err(e) => {
+                    let f = CallbackFailure::of(&e);
+                    StatesOutcome {
+                        ok: false,
+                        cycle: f.cycle,
+                        cancelled: f.cancelled,
+                        message: f.message,
+                        states: SVec::new(),
+                    }
+                }
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -695,10 +723,32 @@ impl StableExecutor for HostExecutor {
             fut,
             |m| StatesOutcome {
                 ok: false,
+                cycle: false,
+                cancelled: false,
                 message: m.into(),
                 states: SVec::new(),
             },
         )))
+    }
+}
+
+/// How an executor callback's error crosses back to the guest: typed as a
+/// cycle or a cancellation when it is one (so the plugin returns it as
+/// `KIND_CYCLE` / `KIND_CANCELLED`, never as text), and otherwise its whole
+/// chain as the message (the host's own words; the guest names the callback).
+struct CallbackFailure {
+    cycle: bool,
+    cancelled: bool,
+    message: SString,
+}
+
+impl CallbackFailure {
+    fn of(e: &anyhow::Error) -> Self {
+        Self {
+            cycle: convert::is_cycle(e),
+            cancelled: hplugin::error::is_cancelled(e),
+            message: hcore::hmemoizer::chain_message(e).into(),
+        }
     }
 }
 

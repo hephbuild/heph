@@ -50,6 +50,12 @@ impl SeamLabel {
         self.plugin.as_deref()
     }
 
+    /// [`plugin`](Self::plugin), shared, for a value that outlives the label's
+    /// borrow (a call's executor).
+    pub(crate) fn plugin_shared(&self) -> Option<Arc<str>> {
+        self.plugin.clone()
+    }
+
     /// The component's name in the engine.
     pub(crate) fn component(&self) -> &str {
         &self.component

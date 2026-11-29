@@ -42,7 +42,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// meaning of `meta` is new, and a 0.21 host ignores it, so this is a
 /// wire-only break: `MIN_PLUGIN_ABI` rises to 0.22.0 and every plugin is
 /// rebuilt. With the minimum raised, every plugin a host loads reports this
-/// way, so no host capability gates it.
+/// way, so no host capability gates it. In the same break, a host callback's
+/// cancel or cycle stays typed (E10): `NoteDepOutcome`, `QueryOutcome` and
+/// `StatesOutcome` gain `cycle` / `cancelled` flags (a layout change), the
+/// host's `call_registered` error and a plugin's `Error` reply carry
+/// `KIND_CANCELLED` / `KIND_CYCLE`, and the host decodes those kinds typed.
 ///
 /// 0.21.5 (additive, a patch): where a target was declared.
 /// `TargetSpec.source` (7), a `SpecSource` (targetdef.proto: a

@@ -674,9 +674,10 @@ async fn provider_list_stream(
     provider: Arc<dyn Provider>,
     req: pb::ListRequest,
     exec: DynExecutor,
+    plugin: Option<Arc<str>>,
 ) -> DynItemStream {
     let tok = StdCancellationToken::new();
-    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::new(exec));
+    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::of_plugin(exec, plugin));
     let lreq = (|| -> Result<ListRequest> {
         Ok(ListRequest {
             request_id: required(req.request_id, "ListRequest.request_id")?,
@@ -730,9 +731,10 @@ async fn provider_get(
     provider: Arc<dyn Provider>,
     req: pb::GetRequest,
     exec: DynExecutor,
+    plugin: Option<Arc<str>>,
     cancels: Arc<CancelRegistry>,
 ) -> SVec<u8> {
-    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::new(exec));
+    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::of_plugin(exec, plugin));
     let greq = (|| -> Result<GetRequest> {
         Ok(GetRequest {
             request_id: required(req.request_id, "GetRequest.request_id")?,
@@ -1123,7 +1125,7 @@ impl StableProvider for StableProviderImpl {
                     &self.label,
                     "list",
                     key,
-                    provider_list_stream(provider, req, exec),
+                    provider_list_stream(provider, req, exec, self.label.plugin_shared()),
                     error_item_stream,
                 )))
             }
@@ -1170,7 +1172,13 @@ impl StableProvider for StableProviderImpl {
                     &self.label,
                     "get",
                     key,
-                    provider_get(provider, req, exec, Arc::clone(&self.cancels)),
+                    provider_get(
+                        provider,
+                        req,
+                        exec,
+                        self.label.plugin_shared(),
+                        Arc::clone(&self.cancels),
+                    ),
                     // A panic/abort is a GetErr (not a bare Error) so the host's
                     // `get` decode surfaces the message as-is.
                     |m| frame_bytes(get_err(pb::get_error::Kind::Other, m)),
@@ -1214,7 +1222,13 @@ impl FunctionCaller for GuestFunctions {
         let bytes = self.reg.call_registered(encode_svec(&pb_req)).await;
         match decode_req::<pb::Frame>(&bytes[..], "the call_registered reply")?.body {
             Some(Body::CallFunctionResp(r)) => convert::fn_outcome_from_pb(*r),
-            Some(Body::Error(e)) => anyhow::bail!("{}", e.message.unwrap_or_default()),
+            // The calling plugin is not known here: the registry proxy is
+            // shared by every function of the cdylib.
+            Some(Body::Error(e)) => Err(crate::guest::callback_error(
+                &format!("{plugin}.{name}"),
+                None,
+                convert::error_from_pb_of(*e, hplugin::diagnostic::Stage::Eval, None),
+            )),
             other => anyhow::bail!("unexpected call_registered response: {other:?}"),
         }
     }
@@ -1222,15 +1236,17 @@ impl FunctionCaller for GuestFunctions {
 
 fn stream_err(e: &anyhow::Error) -> Body {
     Body::from(pb::StreamEnd {
-        error: convert::error_to_pb(pb::error::Kind::Other, e).into(),
+        error: convert::error_to_pb_classified(e).into(),
         ..Default::default()
     })
 }
 
-/// The `Error{Other}` reply for `e`: its whole chain, and its
-/// [`Diagnostic`](hplugin::diagnostic::Diagnostic) when it carries one.
+/// The `Error` reply for `e`: its whole chain, its
+/// [`Diagnostic`](hplugin::diagnostic::Diagnostic) when it carries one, and
+/// its [`error_kind`](convert::error_kind), so a cancel or a cycle (a host
+/// callback's included) reaches the host typed.
 fn err_body(e: &anyhow::Error) -> Body {
-    Body::from(convert::error_to_pb(pb::error::Kind::Other, e))
+    Body::from(convert::error_to_pb_classified(e))
 }
 
 /// Wraps an author `ManagedDriver` as a [`StableManagedDriver`].

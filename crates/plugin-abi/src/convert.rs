@@ -2032,11 +2032,108 @@ pub fn error_to_pb(kind: pb::error::Kind, err: &anyhow::Error) -> pb::Error {
     }
 }
 
-/// The host's error for a wire `Error` from `plugin`'s call at `stage` (the
-/// stage its diagnostic is given): [`plugin_error_of`]. A missing message
-/// is an error with no text, an honest default unlike a missing kind.
+/// The wire kind of `err`: a dependency cycle or a cancellation anywhere on
+/// its chain crosses as `Cycle` / `Cancelled`, so the other side gets the
+/// typed error back rather than text; anything else is `Other`.
+pub fn error_kind(err: &anyhow::Error) -> pb::error::Kind {
+    if is_cycle(err) {
+        pb::error::Kind::Cycle
+    } else if hplugin::error::is_cancelled(err) {
+        pb::error::Kind::Cancelled
+    } else {
+        pb::error::Kind::Other
+    }
+}
+
+/// [`error_to_pb`] of `err` at its own [`error_kind`].
+pub fn error_to_pb_classified(err: &anyhow::Error) -> pb::Error {
+    error_to_pb(error_kind(err), err)
+}
+
+/// The error for a wire `Error` from `plugin`'s call at `stage` (the stage
+/// its diagnostic is given): [`plugin_error_of`]. A missing message is an
+/// error with no text, an honest default unlike a missing kind.
+///
+/// `Cancelled` and `Cycle` come back typed, so a cancel stays a cancel and a
+/// cycle a cycle: a `CancelledError`, or a `CycleError` as
+/// [`cycle_from_text`] reads it, under the sender's own text when it has more
+/// than the typed error's (`{:#}` reads as the sender wrote it). The
+/// diagnostic is dropped there: what the kind says is the whole of it.
 pub fn error_from_pb_of(e: pb::Error, stage: Stage, plugin: Option<&str>) -> anyhow::Error {
-    plugin_error_of(e.message.unwrap_or_default(), e.diagnostic, stage, plugin)
+    let message = e.message.unwrap_or_default();
+    let typed = match e.kind {
+        Some(buffa::EnumValue::Known(pb::error::Kind::Cancelled)) => {
+            anyhow::Error::new(hplugin::error::CancelledError)
+        }
+        Some(buffa::EnumValue::Known(pb::error::Kind::Cycle)) => {
+            return cycle_from_text(&message);
+        }
+        _ => return plugin_error_of(message, e.diagnostic, stage, plugin),
+    };
+    let own = hcore::hmemoizer::own_part(&message, &typed.to_string());
+    under_own_text(typed, own)
+}
+
+/// `typed` under `own`, the other side's text bounded as any text from it is;
+/// `typed` alone when there is no text of its own.
+fn under_own_text(typed: anyhow::Error, own: &str) -> anyhow::Error {
+    if own.is_empty() {
+        typed
+    } else {
+        let mut cut = false;
+        typed.context(hcore::diagnostic::bound_text(
+            own,
+            hcore::diagnostic::MESSAGE_CAP,
+            &mut cut,
+        ))
+    }
+}
+
+/// What [`CycleError`](hplugin::error::CycleError) writes before its path.
+const CYCLE_TEXT: &str = "cyclic dependency detected";
+
+/// The typed cycle for `message`, the whole chain of an error that the other
+/// side of the seam flagged as a dependency cycle. The text never says
+/// "cyclic dependency detected" twice.
+///
+/// It is cut at its last "cyclic dependency detected", the cycle's own text.
+/// What is before that (without the `: ` separator) is the sender's context.
+/// What is after it is the cycle's path as the error writes it
+/// (` through //p:b`, `: //a → //b → //a`), parsed back, so the typed error
+/// names its path again. A tail that does not parse as a path keeps the whole
+/// text as the context, over a path-less cycle. Bounded as any text from the
+/// other side is.
+pub fn cycle_from_text(message: &str) -> anyhow::Error {
+    let (own, path) = message
+        .rsplit_once(CYCLE_TEXT)
+        .and_then(|(head, tail)| Some((trim_separator(head), cycle_path(tail)?)))
+        .unwrap_or((message, Vec::new()));
+    under_own_text(anyhow::Error::new(hplugin::error::CycleError { path }), own)
+}
+
+/// `head` without its trailing `: ` (or ` - `) separator.
+fn trim_separator(head: &str) -> &str {
+    let head = head.trim_end();
+    head.strip_suffix([':', '-']).unwrap_or(head).trim_end()
+}
+
+/// The path a `CycleError`'s text writes after [`CYCLE_TEXT`]: nothing,
+/// ` through <addr>`, or `: <addr> → <addr> …`. `None` for anything else, an
+/// address that does not parse, or a tail over the message cap.
+fn cycle_path(tail: &str) -> Option<Vec<Addr>> {
+    if tail.is_empty() {
+        return Some(Vec::new());
+    }
+    if tail.len() > hcore::diagnostic::MESSAGE_CAP {
+        return None;
+    }
+    if let Some(only) = tail.strip_prefix(" through ") {
+        return hmodel::htaddr::parse_addr(only).ok().map(|a| vec![a]);
+    }
+    tail.strip_prefix(": ")?
+        .split(" → ")
+        .map(|a| hmodel::htaddr::parse_addr(a).ok())
+        .collect()
 }
 
 /// [`error_from_pb_of`] for a caller that does not know the plugin's name.
