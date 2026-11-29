@@ -2226,7 +2226,7 @@ fn classify_failure_fresh(
     };
     let e = match culprit {
         Culprit::File(_) => first_member(e),
-        Culprit::Target(_) => e,
+        Culprit::Target(_) => without_stops(e),
     };
     record_culprit(rs, addr, e, culprit, entry)
 }
@@ -2277,10 +2277,10 @@ fn first_member(e: anyhow::Error) -> anyhow::Error {
     match e.downcast::<MultiError>() {
         Ok(multi) => {
             let mut members = multi.0;
-            match members
-                .iter()
-                .position(|m| downcast_chain_ref::<UpstreamFailed>(m).is_none())
-            {
+            match members.iter().position(|m| {
+                downcast_chain_ref::<UpstreamFailed>(m).is_none()
+                    && !hplugin::error::is_cancelled(m)
+            }) {
                 Some(i) => members.swap_remove(i),
                 None => MultiError(members).into(),
             }
@@ -2464,7 +2464,7 @@ fn blame_walk_failure(rs: &RequestState, matcher: &Matcher, e: anyhow::Error) ->
     let Some(file) = downcast_chain_ref::<FileEvalFailed>(&e) else {
         return e;
     };
-    if is_stop(&e) {
+    if hplugin::error::is_cancelled(&e) {
         return e;
     }
     // The package the walk was scanning: the broken file may be a `.bzl`
@@ -2669,8 +2669,9 @@ enum FailureFate<'a> {
     /// Not a target's failure (a stop, a cycle, a request-shape error):
     /// propagated unchanged, never recorded.
     Propagate,
-    /// A stop inside an aggregate: surfaced as a fresh `CancelledError`, so
-    /// a Ctrl-C during deps never reads as a failure of this target.
+    /// An aggregate of nothing but stops: surfaced as a fresh
+    /// `CancelledError`, so a Ctrl-C during deps never reads as a failure of
+    /// this target.
     Cancelled,
     /// Collateral: a fresh marker naming the root, never recorded.
     Upstream(Culprit),
@@ -2705,19 +2706,54 @@ impl FailureFate<'_> {
     }
 }
 
-/// The members of an aggregate that are not already a recorded marker.
+/// The members of an aggregate that are failures: neither a stop (a
+/// sibling `--fail-fast` or the user stopped, never a culprit; U39) nor an
+/// already-recorded marker.
 fn unrecorded(multi: &MultiError) -> impl Iterator<Item = &anyhow::Error> {
+    failed(multi).filter(|inner| downcast_chain_ref::<UpstreamFailed>(inner).is_none())
+}
+
+/// The members of an aggregate that are not a stop.
+fn failed(multi: &MultiError) -> impl Iterator<Item = &anyhow::Error> {
     multi
         .0
         .iter()
-        .filter(|inner| downcast_chain_ref::<UpstreamFailed>(inner).is_none())
+        .filter(|inner| !hplugin::error::is_cancelled(inner))
 }
 
-/// A stop: a `CancelledError` on the chain, or inside any member of an
-/// aggregate on it.
-fn is_stop(e: &anyhow::Error) -> bool {
-    downcast_chain_ref::<CancelledError>(e).is_some()
-        || downcast_chain_ref::<MultiError>(e).is_some_and(|m| m.0.iter().any(is_stop))
+/// `e` without the stops of the aggregate it is (U39): the one failure left
+/// as itself, else an aggregate of those left. `e` unchanged when it is not
+/// a bare aggregate (a context over one would be lost by value), or holds
+/// no stop, or nothing else.
+fn without_stops(e: anyhow::Error) -> anyhow::Error {
+    let Some(multi) = e.downcast_ref::<MultiError>() else {
+        return e;
+    };
+    let stops = multi
+        .0
+        .iter()
+        .filter(|m| hplugin::error::is_cancelled(m))
+        .count();
+    if e.chain().nth(1).is_some() || stops == 0 || stops == multi.0.len() {
+        return e;
+    }
+    match e.downcast::<MultiError>() {
+        Ok(multi) => {
+            let mut left: Vec<_> = multi
+                .0
+                .into_iter()
+                .filter(|m| !hplugin::error::is_cancelled(m))
+                .collect();
+            match left.pop() {
+                Some(sole) if left.is_empty() => sole,
+                last => {
+                    left.extend(last);
+                    MultiError(left).into()
+                }
+            }
+        }
+        Err(e) => e,
+    }
 }
 
 /// The culprit of a failure that is not a marker, a stop or a request
@@ -2768,9 +2804,17 @@ fn blame(addr: &Addr, e: &anyhow::Error) -> (Culprit, Addr) {
 }
 
 fn failure_fate<'a>(addr: &Addr, e: &'a anyhow::Error) -> FailureFate<'a> {
-    // Cancellation: propagate unchanged, never record.
-    if downcast_chain_ref::<CancelledError>(e).is_some() {
-        return FailureFate::Propagate;
+    // Cancellation (every member a cancel, U39): never recorded. On the
+    // chain, propagated unchanged; an aggregate of nothing but stops, a
+    // fresh `CancelledError`.
+    if hplugin::error::is_cancelled(e) {
+        return if downcast_chain_ref::<CancelledError>(e).is_none()
+            && downcast_chain_ref::<MultiError>(e).is_some()
+        {
+            FailureFate::Cancelled
+        } else {
+            FailureFate::Propagate
+        };
     }
 
     // Cyclic dependency: a structural error detected at potentially many nodes
@@ -2818,16 +2862,14 @@ fn failure_fate<'a>(addr: &Addr, e: &'a anyhow::Error) -> FailureFate<'a> {
                 return FailureFate::Shell(shell);
             }
         }
-        // A stop among them is a stop (rule 1, RUN-22): never a failure
-        // this target is blamed for, nor collateral naming itself.
-        if multi.0.iter().any(is_stop) {
-            return FailureFate::Cancelled;
-        }
-        // Every child already a recorded marker: the real causes live in the
-        // registry downstream, so collapse to a cheap marker naming one.
-        let markers: Option<Vec<&Culprit>> = multi
-            .0
-            .iter()
+        // A stop beside a failure (a sibling `--fail-fast` stopped) is no
+        // culprit and no failure (U39): every rule below reads the members
+        // that failed. An aggregate of nothing but stops was a cancel above.
+        //
+        // Every failed child already a recorded marker: the real causes live
+        // in the registry downstream, so collapse to a cheap marker naming
+        // one.
+        let markers: Option<Vec<&Culprit>> = failed(multi)
             .map(|inner| downcast_chain_ref::<UpstreamFailed>(inner).map(|u| &u.root))
             .collect();
         if let Some(first) = markers.and_then(|m| m.first().copied().cloned()) {
@@ -3339,7 +3381,7 @@ impl Engine {
         };
         match res {
             Ok(v) => ok.push(v),
-            Err(e) if downcast_chain_ref::<CancelledError>(&e).is_some() => {
+            Err(e) if hplugin::error::is_cancelled(&e) => {
                 // Cancellation is stop-fallout, not a genuine failure: the token
                 // is cancelled, so we surface a single `CancelledError` after
                 // draining rather than recording it per-addr.
@@ -3803,7 +3845,9 @@ impl Engine {
             let Err(e) = Arc::clone(&self).probe_segments(rs, &addr.package).await else {
                 continue;
             };
-            if is_stop(&e) || hcore::hmemoizer::find::<FileEvalFailed>(&e).is_none() {
+            if hplugin::error::is_cancelled(&e)
+                || hcore::hmemoizer::find::<FileEvalFailed>(&e).is_none()
+            {
                 continue;
             }
             let addr_str = addr.format();
@@ -7489,16 +7533,84 @@ mod failure_fate_tests {
         assert_eq!(m.origin_id, "${read://}");
     }
 
-    /// A `CancelledError` and a not-found in one `MultiError`: a
-    /// cancellation, no culprit.
+    /// A `CancelledError` and a not-found in one `MultiError`: the not-found
+    /// is the failure (U39, an error is a cancel only if every member is),
+    /// blamed on its declarer; the stop is no culprit.
     #[test]
     fn d1b_attribution_cancel_and_not_found() {
         let missing = at_input(not_found("//d:missing"), "//d:missing", "//c:y", "deps");
         let e: anyhow::Error = MultiError(vec![anyhow::Error::new(CancelledError), missing]).into();
+        blames_target("//c:y", &e, "//c:y");
+    }
+
+    /// A stop beside a marker: the marker's root, as if the stop were not
+    /// there (U39).
+    #[test]
+    fn failure_fate_cancel_beside_a_marker_is_upstream() {
+        let root = Culprit::Target(a("//d:t"));
+        let marker = at_input(
+            UpstreamFailed { root: root.clone() }.into(),
+            "//d:t",
+            "//c:y",
+            "deps",
+        );
+        let e: anyhow::Error = MultiError(vec![anyhow::Error::new(CancelledError), marker]).into();
+        match failure_fate(&a("//c:y"), &e) {
+            FailureFate::Upstream(r) => assert_eq!(r, root),
+            _ => panic!("not upstream: {e:#}"),
+        }
+    }
+
+    /// A run the stop ended keeps its own error under a
+    /// `.context(CancelledError)`: still a stop, on its own or as every
+    /// member of an aggregate.
+    #[test]
+    fn failure_fate_cancel_as_a_context_is_a_stop() {
+        let stopped = || anyhow::anyhow!("boom").context(CancelledError);
+        assert!(
+            matches!(
+                failure_fate(&a("//c:y"), &stopped()),
+                FailureFate::Propagate
+            ),
+            "{:#}",
+            stopped()
+        );
+        let e: anyhow::Error = MultiError(vec![
+            stopped(),
+            shared(stopped()).0,
+            anyhow::Error::new(CancelledError),
+        ])
+        .into();
         assert!(
             matches!(failure_fate(&a("//c:y"), &e), FailureFate::Cancelled),
             "{e:#}"
         );
+    }
+
+    /// Two shared failures blaming two culprits beside a stop: each is
+    /// recorded against its own culprit and the stop against none, so the
+    /// stop never reads as a failure.
+    #[test]
+    fn failure_fate_each_leaves_a_stop_out() {
+        let one = at_input(not_found("//d:missing"), "//d:missing", "//c:y", "deps");
+        let two = at_input(
+            anyhow::anyhow!("exit 1").context("run"),
+            "//e:t",
+            "//c:y",
+            "deps",
+        );
+        let e: anyhow::Error = MultiError(vec![
+            shared(anyhow::Error::new(CancelledError)).0,
+            shared(one).0,
+            shared(two).0,
+        ])
+        .into();
+        match failure_fate(&a("//c:y"), &e) {
+            FailureFate::Each { members, .. } => {
+                assert_eq!(unrecorded(members).count(), 2, "{e:#}");
+            }
+            _ => panic!("not each: {e:#}"),
+        }
     }
 
     // --- D1.c rule order ----------------------------------------------------

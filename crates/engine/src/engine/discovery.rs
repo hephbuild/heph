@@ -11,7 +11,6 @@
 //!
 //! Users see one noun for this, "incomplete selection". "Gap" is the code's word.
 
-use crate::engine::error::CancelledError;
 use crate::engine::request_state::RequestState;
 use hcore::hmemoizer::downcast_chain_ref;
 use hmodel::htpkg::PkgBuf;
@@ -377,11 +376,11 @@ fn names(frame: &str, scope: &str) -> bool {
 
 /// True when `err` is the walk being cancelled rather than a candidate failing.
 ///
-/// The request token first: a cancelled `get` with two dependencies in flight
-/// returns a `MultiError`, which the typed downcast does not look inside. A
-/// cancellation is never a gap — it ends the walk.
+/// The request token first, then the one cancel rule
+/// ([`is_cancelled`](crate::engine::error::is_cancelled): every member a
+/// cancel). A cancellation is never a gap — it ends the walk.
 pub(crate) fn is_cancellation(rs: &RequestState, err: &anyhow::Error) -> bool {
-    rs.ctoken().is_cancelled() || downcast_chain_ref::<CancelledError>(err).is_some()
+    rs.ctoken().is_cancelled() || crate::engine::error::is_cancelled(err)
 }
 
 /// Which provider a failure came from, carried as typed context so a keep-going
