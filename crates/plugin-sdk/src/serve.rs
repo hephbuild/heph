@@ -1713,8 +1713,13 @@ fn read_signal_frames(
 /// A run's terminal failure frame: the message, plus the process's exit status
 /// when the failure is a process's exit ([`hplugin::error::ProcessFailed`]) and
 /// the [`hplugin::error::FailureArtifacts`] riding the error, whatever it is.
+/// What failed after the exit crosses typed, outside the message
+/// ([`convert::run_failure_message`]).
 fn run_out_failure(e: &anyhow::Error) -> pb::RunOutFrame {
-    run_out_failure_frame(convert::run_failure_to_pb(e, err_message(e)))
+    run_out_failure_frame(convert::run_failure_to_pb(
+        e,
+        convert::run_failure_message(e),
+    ))
 }
 
 /// An `AsyncWrite` that turns everything written to it into `RunOutFrame`s on the

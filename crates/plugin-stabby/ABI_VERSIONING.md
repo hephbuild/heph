@@ -283,7 +283,17 @@ skipped in silence.
   accepted. The cut this replaces kept the whole chain (the typed error said
   twice, its cause above it) when the chain did not end with
   that text. The frames below the typed error, its own cause, stay in
-  `message` only. The `LOG_CAPTURE_SINCE` and
+  `message` only. A run's failure says what
+  failed after the process's exit typed: `RunFailure.failure_out_not_kept`
+  (8, the `failure_out not kept: <why>` context's why) and
+  `RunFailure.fixes_not_written` (9, a `FixesNotWritten` of kind `REFUSED` or
+  `WRITE_FAILED` and its why; an absent, unspecified or unknown kind is a
+  fact of no known kind, which the record tells in its generic row with the
+  cause `unknown`; an absent field 9 is no fact). The SDK fills them from the same `FailureOutNotKept` and
+  `FixesNotWrittenWhy` contexts a builtin driver joins, and leaves them out
+  of `message`; the host joins them back as those contexts, so a cdylib
+  driver's after-exit failure gets its lines of their own as a builtin's
+  does (U43). Error text only, never hashed; an empty why is no fact. The `LOG_CAPTURE_SINCE` and
   `CANCEL_KEY_SINCE` gates in `load_stable.rs` are now always true.
 - **0.21.6** (additive patch) — a cdylib's tool exit. `RunOutFrame.exited`
   (8) is sent by the SDK's foreground wait (`plugin_sdk::foreground`, reached
