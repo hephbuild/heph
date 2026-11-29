@@ -44,6 +44,24 @@ cached revisions: a cache miss, never a wrong output. This difference between
 the platforms is accepted: heph adds no case-exact check.
 Write an address in its package's own case.
 
+## Build flags on commands that build nothing
+
+The global build flags (`--fail-fast`, `-j`, `--resource`, `--auto-approve`,
+`--keep-failed-sandboxes`, `--no-scratch`, `--pprof-cpu`, `--stall-notice`,
+`--diag-backtrace`, `--no-tui`) mean nothing to `heph log` and `heph version`.
+For one release those two still accept them, before or after the command
+name, but hide them from their `--help`, ignore them (`-j 4 --resource cpu=8`
+is not even checked) and warn on stderr once per flag given, however often it
+is repeated (stdout, `--json`'s included, is unchanged):
+
+```
+WARN `--fail-fast` has no effect on `heph version` and will be refused in a future release
+```
+
+The exit code is the command's own. A later release refuses them with clap's
+usage exit 2; refusing them at once would have turned a script's exit 0 into
+a 2 without notice.
+
 ## `--shell`
 
 ```

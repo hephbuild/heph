@@ -241,6 +241,74 @@ impl GlobalOptions {
         }
         Ok(out)
     }
+
+    /// Every flag at its default, as a command line that gives none parses.
+    pub fn unset() -> Self {
+        let cmd = Self::augment_args(clap::Command::new("heph"));
+        cmd.try_get_matches_from(["heph"])
+            .ok()
+            .and_then(|m| <Self as clap::FromArgMatches>::from_arg_matches(&m).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// The global build flags on a command that builds nothing (`log`, `version`):
+/// still accepted, for one release, but hidden from its `--help`, ignored, and
+/// each one given named in a warning (D7). Refusing them at once would turn a
+/// script's exit 0 into clap's 2.
+///
+/// Flattened into the command's args, it defines a hidden copy of every
+/// [`GlobalOptions`] flag under the same id. clap's global propagation skips
+/// an id the subcommand already has, and copies the parsed value to every
+/// level by id, so the flag reads the same before or after the subcommand.
+#[derive(Clone, Debug, Default)]
+pub struct IgnoredBuildFlags {
+    given: Vec<String>,
+}
+
+impl IgnoredBuildFlags {
+    /// The flags the command line gave, as `--long`.
+    pub fn given(&self) -> &[String] {
+        &self.given
+    }
+
+    fn args() -> Vec<clap::Arg> {
+        GlobalOptions::augment_args(clap::Command::new("heph"))
+            .get_arguments()
+            .cloned()
+            .collect()
+    }
+}
+
+impl clap::FromArgMatches for IgnoredBuildFlags {
+    fn from_arg_matches(m: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let given = Self::args()
+            .iter()
+            .filter(|a| {
+                m.value_source(a.get_id().as_str()) == Some(clap::parser::ValueSource::CommandLine)
+            })
+            .map(|a| match a.get_long() {
+                Some(long) => format!("--{long}"),
+                None => a.get_id().to_string(),
+            })
+            .collect();
+        Ok(Self { given })
+    }
+
+    fn update_from_arg_matches(&mut self, m: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(m)?;
+        Ok(())
+    }
+}
+
+impl clap::Args for IgnoredBuildFlags {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.args(Self::args().into_iter().map(|a| a.global(false).hide(true)))
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
 }
 
 #[cfg(test)]
@@ -272,6 +340,77 @@ mod tests {
         // Default: a failed target's sandbox is removed.
         assert!(!parse(&["heph"]).keep_failed_sandboxes);
         assert!(parse(&["heph", "--keep-failed-sandboxes"]).keep_failed_sandboxes);
+    }
+
+    /// D7: a build flag on `log` or `version` parses before or after the
+    /// subcommand, is reported as given, and is gone from the command's help,
+    /// while `run` keeps taking and showing it.
+    #[test]
+    fn build_flags_on_log_and_version_are_hidden_and_reported() {
+        use crate::commands::Commands;
+        use clap::FromArgMatches as _;
+        let cli = crate::commands::gendocs::cli_command();
+        let parse = |argv: &[&str]| {
+            let m = cli
+                .clone()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let command = Commands::from_arg_matches(&m).expect("command");
+            let global = GlobalOptions::from_arg_matches(&m).expect("global");
+            (command, global)
+        };
+        for argv in [
+            &["heph", "log", "--fail-fast", "-j", "3", "//c:leaf"][..],
+            &["heph", "--fail-fast", "-j", "3", "log", "//c:leaf"],
+        ] {
+            let (command, global) = parse(argv);
+            let (name, given) = command.ignored_build_flags().expect("log ignores them");
+            assert_eq!(name, "log");
+            assert_eq!(given, ["--fail-fast", "--jobs"], "{argv:?}");
+            // The value still reaches the global parse, which `main` drops.
+            assert!(global.fail_fast, "{argv:?}");
+        }
+        let (command, _) = parse(&["heph", "version", "--no-scratch", "--keep-failed-sandboxes"]);
+        assert_eq!(
+            command.ignored_build_flags(),
+            Some((
+                "version",
+                &[
+                    "--no-scratch".to_string(),
+                    "--keep-failed-sandboxes".to_string()
+                ][..]
+            ))
+        );
+        let (command, _) = parse(&["heph", "version"]);
+        assert_eq!(command.ignored_build_flags(), Some(("version", &[][..])));
+        let (command, global) = parse(&["heph", "run", "--fail-fast", "//c:leaf"]);
+        assert_eq!(command.ignored_build_flags(), None);
+        assert!(global.fail_fast);
+
+        let help = |argv: &[&str]| match cli.clone().try_get_matches_from(argv) {
+            Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => e.to_string(),
+            other => panic!("{argv:?} printed no help: {other:?}"),
+        };
+        for argv in [
+            &["heph", "log", "--help"][..],
+            &["heph", "version", "--help"],
+        ] {
+            let text = help(argv);
+            for flag in ["--fail-fast", "--jobs", "--no-scratch", "--stall-notice"] {
+                assert!(!text.contains(flag), "{argv:?} lists {flag}:\n{text}");
+            }
+        }
+        assert!(help(&["heph", "log", "--help"]).contains("--follow"));
+        assert!(help(&["heph", "run", "--help"]).contains("--fail-fast"));
+    }
+
+    /// What `main` puts in place of the build flags a command ignores: clap's
+    /// defaults, not `Default`'s (whose `stall_notice` would read as off).
+    #[test]
+    fn unset_is_the_empty_command_line() {
+        let unset = GlobalOptions::unset();
+        assert_eq!(unset.stall_notice, std::time::Duration::from_secs(60));
+        assert!(!unset.fail_fast && unset.jobs.is_none() && unset.resources.is_empty());
     }
 
     #[test]

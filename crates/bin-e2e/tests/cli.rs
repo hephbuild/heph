@@ -507,6 +507,75 @@ fn clap_usage_error_exits_2() {
     assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
 }
 
+/// D7: a build flag on `log` or `version` is accepted for one release, with a
+/// warning naming it, and does nothing: the exit code stays the command's 0,
+/// and `-j 4 --resource cpu=8`, an error on `run`, is not checked. Refusing
+/// it would be clap's 2.
+#[test]
+fn log_with_build_flag_warns_and_exits_0() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    // Cached, so `log` has a log to print and exits 0.
+    ws.write(
+        "pkg/BUILD",
+        "target(name = \"ok\", driver = \"bash\", out = \"o.txt\", run = \"echo e2e-ok; printf x > o.txt\")\n",
+    )
+    .expect("write BUILD");
+    let built = ws.run(&dist, &["run", "//pkg:ok"]).expect("run");
+    assert!(built.status.success(), "{}", describe(&built));
+
+    for argv in [
+        &[
+            "log",
+            "//pkg:ok",
+            "--fail-fast",
+            "-j",
+            "4",
+            "--resource",
+            "cpu=8",
+            "--resource",
+            "mem=1",
+        ][..],
+        &["--fail-fast", "log", "//pkg:ok"],
+        &["version", "--keep-failed-sandboxes", "--fail-fast"],
+        &["version", "--json", "--fail-fast"],
+    ] {
+        let out = ws.run(&dist, argv).expect("run");
+        assert_eq!(out.status.code(), Some(0), "{argv:?}: {}", describe(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let command = if argv.contains(&"log") {
+            "log"
+        } else {
+            "version"
+        };
+        let told = format!(
+            "`--fail-fast` has no effect on `heph {command}` and will be refused in a future release"
+        );
+        assert_eq!(
+            stderr.matches(&told).count(),
+            1,
+            "{argv:?} names the ignored flag and command, once: {}",
+            describe(&out)
+        );
+        assert!(
+            stderr.matches("`--resource`").count() <= 1,
+            "{argv:?}: a repeated flag is warned about once: {}",
+            describe(&out)
+        );
+        if argv.contains(&"--json") {
+            // The warning is stderr's: stdout stays one JSON document.
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}: {}", describe(&out)));
+        }
+    }
+    let log = ws.run(&dist, &["log", "//pkg:ok"]).expect("run");
+    assert!(
+        !String::from_utf8_lossy(&log.stderr).contains("will be refused"),
+        "no flag, no warning: {}",
+        describe(&log)
+    );
+}
+
 /// U8, F7: a BUILD file that does not evaluate fails the run, exit 1.
 #[test]
 fn eval_error_exits_1() {

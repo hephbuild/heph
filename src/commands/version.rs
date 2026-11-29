@@ -5,6 +5,8 @@ use std::io::Write as _;
 pub struct Args {
     #[command(flatten)]
     out: output::JsonArgs<VersionRecord>,
+    #[command(flatten)]
+    pub build_flags: crate::commands::global::IgnoredBuildFlags,
 }
 
 /// `heph version --json`.

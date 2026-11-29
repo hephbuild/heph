@@ -56,6 +56,8 @@ pub struct Args {
     /// Target address (e.g. //pkg:name)
     #[arg(add = ArgValueCompleter::new(complete_target_addr))]
     pub addr: String,
+    #[command(flatten)]
+    pub build_flags: crate::commands::global::IgnoredBuildFlags,
 }
 
 /// What [`show`] is asked for: the flags, without the address.

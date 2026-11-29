@@ -21,7 +21,7 @@ mod utils;
 pub mod validate;
 pub mod version;
 
-pub use global::GlobalOptions;
+pub use global::{GlobalOptions, IgnoredBuildFlags};
 
 use crate::tui::session::SessionSlot;
 use clap::Subcommand;
@@ -162,6 +162,16 @@ pub enum Commands {
 }
 
 impl Commands {
+    /// A command that builds nothing, with the build flags it was given (D7,
+    /// [`global::IgnoredBuildFlags`]); `None` for a command that takes them.
+    pub fn ignored_build_flags(&self) -> Option<(&'static str, &[String])> {
+        match self {
+            Commands::Log(args) => Some(("log", args.build_flags.given())),
+            Commands::Version(args) => Some(("version", args.build_flags.given())),
+            _ => None,
+        }
+    }
+
     pub fn execute(
         &self,
         sink: LogSink,
