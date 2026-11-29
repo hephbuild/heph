@@ -101,6 +101,10 @@ message GetError {
   string message = 2;
   // As Error.diagnostic (since 0.21.4); read only with KIND_OTHER.
   Diagnostic diagnostic = 3;
+  // As Error.path (since 0.22.0): a KIND_CYCLE's cycle, in order, empty on
+  // every other kind. The host reads an empty one as a cycle known only to
+  // pass through the requested address.
+  repeated Addr path = 4;
 }
 
 message ProbeRequest {

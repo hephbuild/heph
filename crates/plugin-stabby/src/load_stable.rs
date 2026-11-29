@@ -806,9 +806,13 @@ impl Provider for StableRemoteProvider {
                 // never `NotFound`, which would read as "no such target".
                 Body::GetErr(ge) => match required_enum(ge.kind, "GetError.kind") {
                     Ok(pb::get_error::Kind::NotFound) => Err(GetError::NotFound),
-                    Ok(pb::get_error::Kind::Cycle) => Err(GetError::Other(anyhow::Error::new(
-                        hplugin::error::CycleError::through(req.addr.clone()),
-                    ))),
+                    Ok(pb::get_error::Kind::Cycle) => {
+                        Err(GetError::Other(convert::get_cycle_error(
+                            ge.path,
+                            ge.message.as_deref().unwrap_or_default(),
+                            &req.addr,
+                        )))
+                    }
                     Ok(pb::get_error::Kind::Cancelled) => Err(GetError::Other(anyhow::Error::new(
                         hplugin::error::CancelledError,
                     ))),
