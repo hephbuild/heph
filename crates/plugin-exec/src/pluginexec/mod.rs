@@ -3373,10 +3373,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
-        (
-            hcore::blocking::set_default(&subscriber.into()),
-            captured,
-        )
+        (hcore::blocking::set_default(&subscriber.into()), captured)
     }
 
     /// `AsyncRead` double that always fails — `pty_session_output`'s real IO error
