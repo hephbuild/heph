@@ -4,10 +4,19 @@
 //	brief pin    --pr N [--trunk origin/master] [--mode whole|per-layer] --out pin.json
 //	brief pin    --layers PR:SHA,PR:SHA... --repo owner/name --out pin.json
 //	brief index  --pin pin.json [--spec-tests names.txt] --out DIR
+//	brief plan   --index index.json [--last ST] --out SP [--template scout-brief.md]
+//	             [--part-lines 3000] [--rescout PR]...
+//	brief check-scout --pin pin.json --plan plan.json scout.json...
 //	brief render --pin pin.json --triage triage.json [--audit audit.json]
 //	             [--surface surface.json] --scout scout.json... [--spec-tests names.txt]
 //	             --page page.html --out DIR [--allow-untriaged] [--decisions decisions.json]
 //	brief decisions merge --pin pin.json --in block.json --state decisions.json
+//
+// plan splits each layer's live ranges into scouts, keeps last round's
+// scouts of an unchanged layer, writes SP/plan.json and a brief per scout to
+// launch under SP/scouts/briefs/, and prints a summary. check-scout checks
+// scout answers against the plan and the pinned diff; it prints every
+// refusal and exits 1 if there is any.
 //
 // decisions merge folds the block the page copies ("Copy decisions for the
 // next round") into the file kept across rounds; index and render read it
@@ -35,7 +44,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: brief pin|index|render [flags]")
+		fmt.Fprintln(os.Stderr, "usage: brief pin|index|plan|check-scout|render|decisions merge [flags]")
 		os.Exit(64)
 	}
 	var err error
@@ -44,6 +53,10 @@ func main() {
 		err = cmdPin(os.Args[2:])
 	case "index":
 		err = cmdIndex(os.Args[2:])
+	case "plan":
+		err = cmdPlan(os.Args[2:])
+	case "check-scout":
+		err = cmdCheckScout(os.Args[2:])
 	case "render":
 		err = cmdRender(os.Args[2:])
 	case "decisions":
@@ -207,6 +220,92 @@ func cmdIndex(args []string) error {
 	}
 	defer f.Close()
 	ix.WriteText(f)
+	return nil
+}
+
+type intList []int
+
+func (m *intList) String() string { return fmt.Sprint(*m) }
+func (m *intList) Set(v string) error {
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fmt.Errorf("%q is not a PR number", v)
+	}
+	*m = append(*m, n)
+	return nil
+}
+
+func cmdPlan(args []string) error {
+	fs := flag.NewFlagSet("plan", flag.ExitOnError)
+	indexPath := fs.String("index", "", "index.json from brief index")
+	last := fs.String("last", "", "last round's state directory, holding plan.json and scouts/")
+	out := fs.String("out", "", "the scratchpad directory: plan.json, scouts/ and scouts/briefs/ go there")
+	tmplPath := fs.String("template", "", "the scout brief template (default: .claude/skills/review-brief/scout-brief.md in the repository)")
+	partLines := fs.Int("part-lines", scoutPartLines, "about how many live lines one scout reads")
+	var rescout intList
+	fs.Var(&rescout, "rescout", "plan this layer again in the current plan, keeping every other layer (repeatable)")
+	fs.Parse(args)
+	if *indexPath == "" || *out == "" {
+		return errors.New("plan: --index and --out are required")
+	}
+	if *tmplPath == "" {
+		root, err := repoRoot()
+		if err != nil {
+			return err
+		}
+		*tmplPath = filepath.Join(root, ".claude", "skills", "review-brief", "scout-brief.md")
+	}
+	var ix Index
+	if err := readJSON(*indexPath, &ix); err != nil {
+		return err
+	}
+	if ix.Format != indexFormat {
+		return fmt.Errorf("plan: %s: format %q, want %q", *indexPath, ix.Format, indexFormat)
+	}
+	tmpl, err := os.ReadFile(*tmplPath)
+	if err != nil {
+		return fmt.Errorf("plan: reading the scout brief template: %w", err)
+	}
+	res, err := MakePlan(&ix, PlanOptions{Last: *last, Out: *out, Template: string(tmpl), PartLines: *partLines, Rescout: rescout})
+	if err != nil {
+		return err
+	}
+	res.WriteSummary(os.Stdout)
+	return nil
+}
+
+func cmdCheckScout(args []string) error {
+	fs := flag.NewFlagSet("check-scout", flag.ExitOnError)
+	pinPath := fs.String("pin", "", "pin.json")
+	planPath := fs.String("plan", "", "plan.json from brief plan")
+	fs.Parse(args)
+	files := fs.Args()
+	if *pinPath == "" || *planPath == "" || len(files) == 0 {
+		return errors.New("usage: brief check-scout --pin pin.json --plan plan.json scout.json...")
+	}
+	st, err := loadStack(*pinPath)
+	if err != nil {
+		return err
+	}
+	plan, err := LoadPlan(*planPath)
+	if err != nil {
+		return err
+	}
+	bad := 0
+	for _, c := range st.CheckScoutFiles(plan, files) {
+		if len(c.Refusals) == 0 {
+			fmt.Printf("%s: ok\n", c.Path)
+			continue
+		}
+		bad++
+		fmt.Printf("%s: %d refused\n", c.Path, len(c.Refusals))
+		for _, r := range c.Refusals {
+			fmt.Printf("  - %s\n", r)
+		}
+	}
+	if bad > 0 {
+		return fmt.Errorf("check-scout: %d of %d scout files refused", bad, len(files))
+	}
 	return nil
 }
 

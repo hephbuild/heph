@@ -9,7 +9,7 @@ of being dropped.
 holds nothing they do not.
 
 The source of truth is the Go types in `brief/`: the inputs in `triage.go`, the page data at the
-top of `render.go`, the index in `index.go`, the pin in `pin.go`. Change a type and this file in
+top of `render.go`, the index in `index.go`, the pin in `pin.go`, the plan in `plan.go`. Change a type and this file in
 the same commit, and bump the version in the `format` string when an old file would no longer
 read the same.
 
@@ -192,6 +192,15 @@ line), `ranges`, and the optional proposals `context`, `examples`, `diagram` and
 the Item's shapes. Render does not check a scout's proposals; it checks what the decider copies
 into the triage.
 
+`brief check-scout --pin pin.json --plan plan.json <scout.json>...` checks a scout's file as soon
+as it is written, before the decider reads it. It refuses a wrong `format`, an `agent` the plan
+does not have or a `layer` other than the plan's, `reads` that miss any line of the ranges the
+plan gave that scout (its part, not only its layer), a range in `reads` or in a candidate's
+`ranges` that render's RangeRef rules refuse, a candidate with no claim, no ranges or no valid
+`tier`, and a `reason` outside the closed list. A file that does not decode (an unknown field, a
+tier that is not one) is refused whole. It prints every refusal per file and exits 1 if there is
+any.
+
 ### decisions: `heph-review-brief-decisions/1`
 
 The user's answers, carried from one round's page to the next. The page's "Copy decisions for
@@ -226,8 +235,8 @@ changed), or **gone**.
 
 ## Program-written intermediates
 
-These are written by `brief pin` and `brief index` and read back by the program. Agents read
-them; nobody writes them by hand.
+These are written by `brief pin`, `brief index` and `brief plan` and read back by the program.
+Agents read them; nobody writes them by hand.
 
 - **pin.json**, `heph-review-brief-pin/1`: `repo` (owner/name), `trunk`, `mode` (`whole` or
   `per-layer`), and `layers`, bottom to top, each `pr`, `title`, `url`, `branch`, `base`, `head`,
@@ -242,6 +251,24 @@ them; nobody writes them by hand.
   `unchanged`, `changed`, `gone`; `instruction`, what the decider does with it; and `now`, the
   live LayerRefs at its anchors when it changed). `index.md` is the same content as text, one
   section per layer, then "Earlier decisions" with the user's notes quoted as data.
+
+- **plan.json**, `heph-review-brief-plan/1`, written by `brief plan --index index.json [--last
+  $ST] --out $SP [--template scout-brief.md] [--part-lines 3000] [--rescout PR]...`: the scouts
+  of this round. Kept in `$ST`, where the next round's `--last` reads it.
+
+  | Field | Type | Meaning |
+  | --- | --- | --- |
+  | `format` | string | `heph-review-brief-plan/1` |
+  | `repo` | string | owner/name |
+  | `part_lines` | int | About how many live lines one scout reads |
+  | `layers` | object[] | Bottom to top, each `pr`, `base`, `head`, `fingerprint`, `live` (live line count), `kept` (its scouts are last round's) and `note` (why: kept, fingerprint changed, live ranges moved, first round, `--rescout`, no live lines) |
+  | `scouts` | object[] | Each `agent` (`scout-<PR>` or `scout-<PR>-<part>`), `layer`, `part` (the crate or directory it is named after, suffixed `-1`, `-2` when one was split by file; omitted for a whole layer), `ranges` (RangeRef[]: the live ranges it must read), `live` (their line count), `kept`, `brief` (the path of its brief; omitted when kept) and `out` (where its answer goes: `$SP/scouts/<agent>.json`) |
+
+  The scouts of a layer cover exactly its live ranges, each range once; `plan` refuses to write
+  a plan that does not. A layer with no live lines has no scout. A layer is kept when its
+  fingerprint and its live ranges equal those in last round's plan and every one of its scouts'
+  answers is in `$ST/scouts/`. With `--rescout`, `plan` amends `$SP/plan.json`: the named layers
+  are planned again, every other layer keeps its entry and its files.
 
 **Weakening**: `id`, `kind` (`deleted-test`, `new-ignore`, `lost-assertions`,
 `missing-spec-test`), `test`, `range` (optional RangeRef), `detail`. Ids are
