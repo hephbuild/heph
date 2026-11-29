@@ -9,7 +9,7 @@ use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
 use crate::commands::run::QUERY_LANG_HELP;
-use crate::commands::utils::{require_target, resolve_matcher};
+use crate::commands::utils::{require_named_targets, resolve_matcher};
 use crate::engine::driver::TargetAddr;
 use crate::engine::request_state::RequestState;
 use crate::engine::{Discovery, Engine, Gaps, get_cwp};
@@ -241,14 +241,12 @@ async fn execute_async(
                 return crate::commands::errors::finalize(&ctx, &rs, Ok(()), None, |()| Ok(()))
                     .await;
             }
-            // One exact address that names no target: `error: no target …`
-            // and exit 1, as every `inspect` gives (GRAPH-12); `--json`
-            // prints `[]`, since nothing matched. A selector that matches
-            // nothing is still an answer, exit 0.
-            if !candidates
-                && let Matcher::Addr(addr) = &m
-                && let Err(missing) = require_target(&engine, &rs, addr).await
-            {
+            // An exact address that names no target, alone or in a
+            // composite `-e` (`//p:a || //p:typo`): `error: no target …` and
+            // exit 1, as every `inspect` gives (GRAPH-12); `--json` prints
+            // `[]`. A selector that matches nothing is still an answer,
+            // exit 0.
+            if !candidates && let Err(missing) = require_named_targets(&engine, &rs, &m).await {
                 if json.enabled() {
                     json.printer()
                         .start_list()?
