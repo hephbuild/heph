@@ -21,7 +21,8 @@
 use hplugin_oci::pluginoci;
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedRunner, PluginComponents};
 use plugin_sdk::stabby::{
-    create_config_from_bytes, make_dyn_plugin_provider, make_dyn_runner, named_boxed_managed_driver,
+    CreateConfig, create_entry, make_dyn_plugin_provider, make_dyn_runner,
+    named_boxed_managed_driver,
 };
 use std::sync::Arc;
 
@@ -40,17 +41,7 @@ pub extern "C" fn heph_plugin_create(
     cfg: stabby::vec::Vec<u8>,
     _functions: DynFunctionRegistry,
 ) -> PluginComponents {
-    match build(&cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            // The create entry cannot fail across the ABI, and a panic here is a
-            // non-unwinding abort. Hand back an empty bundle: the first `oci.*`
-            // target then fails with "unknown driver". (The log sink is not
-            // installed yet, so this event only reaches a test subscriber.)
-            tracing::error!(error = %format!("{e:#}"), "oci plugin: create failed");
-            PluginComponents::empty()
-        }
-    }
+    create_entry(&cfg, build)
 }
 
 // What the host entries buy here: the log sink carries these drivers'
@@ -61,8 +52,7 @@ pub extern "C" fn heph_plugin_create(
 // the host: it keeps writing into a sandbox the cleaner is deleting.
 plugin_sdk::export_host_entries!();
 
-fn build(cfg: &[u8]) -> anyhow::Result<PluginComponents> {
-    let cfg = create_config_from_bytes(cfg)?;
+fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     // The plugin's name, from its manifest.
     let plugin = cfg.name;
     // The host's resolved heph home, or why it is not usable.

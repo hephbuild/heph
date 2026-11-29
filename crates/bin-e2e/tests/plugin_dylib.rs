@@ -523,9 +523,10 @@ heph.gh.release_asset(
     }
 }
 
-/// A bad plugin option does not abort the host at load: the log sink is not up
-/// when the cdylib is created, so an abort there would be a bare `SIGABRT`.
-/// The plugin loads, the build resolves, and the hook that stands in for the
+/// A bad plugin option does not fail the gh plugin's load: its create stands
+/// a hook in for the one the options configure rather than returning an error,
+/// which would fail the load (exit 1, see
+/// [`cdylib_create_error_fails_load_exit_1`]). The plugin loads, the build resolves, and the hook that stands in for the
 /// one that could not be configured logs the option as an unknown key once a
 /// build sends it an event. A
 /// `serverUrl` (the server is `release_asset`'s `server_url` argument, not an
@@ -780,20 +781,17 @@ fn shipped_go_cdylib_listed_facts_decide_without_get() {
     );
 }
 
-/// Regression test for the log-sink-before-`create` ordering bug: if the host
-/// installs its log sink *after* calling the plugin's `create`, a
-/// `tracing::error!` logged during construction failure has no subscriber to
-/// go to and is silently dropped — right before the ABI seam turns the
-/// failure into a non-unwinding abort with zero diagnostic output. Nothing
-/// about this is observable in a linked test: it needs a real dlopen'd cdylib
-/// whose own statically-linked `tracing` has no subscriber until the host
-/// installs one.
+/// **A shipped plugin whose create fails fails the load, exit 1, with the
+/// reason** (ABI 0.22.0). Before, the go plugin logged the error and aborted:
+/// the log line was the only diagnostic, and only if the host had installed
+/// its log sink before calling `create`. Now the error crosses in
+/// `PluginComponents.meta` and is the run's error.
 ///
-/// The shipped go plugin already fails construction deterministically given a
+/// The shipped go plugin fails construction deterministically given a
 /// malformed `walk_db` option (it decodes as a `PathBuf`; a YAML sequence
 /// can't deserialize into one) — no purpose-built test hook needed.
 #[test]
-fn plugin_construction_failure_logs_before_the_abort() {
+fn plugin_construction_failure_fails_the_load_exit_1() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
     let dylib = dist.plugin("go");
@@ -810,16 +808,11 @@ fn plugin_construction_failure_logs_before_the_abort() {
     .expect("write config");
 
     let out = ws.run(&dist, &["inspect", "functions"]).expect("run");
-    assert!(
-        !out.status.success(),
-        "plugin construction should have failed and aborted: {}",
-        describe(&out)
-    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("plugin construction failed") && stderr.contains("walk_db"),
-        "construction-failure log was dropped — the log sink must be installed \
-         before `create` is called: {}",
+        stderr.contains("plugin \"go\" failed to create") && stderr.contains("walk_db"),
+        "the create error must be the run's error: {}",
         describe(&out)
     );
 }
@@ -829,23 +822,15 @@ fn plugin_construction_failure_logs_before_the_abort() {
 /// (`heph_plugin_set_log_filter`) and the line coming back over the log sink. The
 /// host used to re-emit every plugin event as `heph::plugin`, so neither
 /// directive below reached it.
+///
+/// The line is logged during the cdylib's create (`HEPH_TEST_PLUGIN_FAULT=
+/// create_log`), so the test also pins the load order: the host installs its
+/// log sink and filter before it calls `heph_plugin_create`, or the line is
+/// dropped and the first assertion fails.
 #[test]
 fn plugin_log_is_filtered_by_its_own_target() {
     let dist = Dist::locate();
-    let ws = Workspace::new().expect("workspace");
-    let dylib = dist.plugin("go");
-    assert!(dylib.is_file(), "missing {}", dylib.display());
-
-    let manifest = ws.root().join("heph-go-plugin.json");
-    let sum = sha256_file(&dylib).expect("hash go cdylib");
-    write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
-    // The same deterministic construction failure as above: an `error!` from
-    // the cdylib's own crate, `plugin_go_cdylib`.
-    ws.config(&format!(
-        "{BASE_CONFIG}  - path: {}\n    options:\n      walk_db: [1, 2, 3]\n",
-        manifest.display()
-    ))
-    .expect("write config");
+    let ws = entrypoint_workspace(&dist, "");
 
     let run_with = |var: &str, filter: &str| {
         let out = ws
@@ -853,25 +838,26 @@ fn plugin_log_is_filtered_by_its_own_target() {
             .env_remove("HEPH_LOG")
             .env_remove("RUST_LOG")
             .env(var, filter)
+            .env("HEPH_TEST_PLUGIN_FAULT", "create_log")
             .stdin(std::process::Stdio::null())
             .output()
             .expect("run");
-        let logged = String::from_utf8_lossy(&out.stderr).contains("plugin construction failed");
+        let logged = String::from_utf8_lossy(&out.stderr).contains("fault: create logged");
         (logged, describe(&out))
     };
 
-    let (logged, out) = run_with("HEPH_LOG", "off,plugin_go_cdylib=error");
+    let (logged, out) = run_with("HEPH_LOG", "off,plugin_entrypoint_test_cdylib=warn");
     assert!(
         logged,
         "everything off but the plugin's own crate: its line must show: {out}"
     );
-    let (logged, out) = run_with("HEPH_LOG", "error,plugin_go_cdylib=off");
+    let (logged, out) = run_with("HEPH_LOG", "warn,plugin_entrypoint_test_cdylib=off");
     assert!(
         !logged,
         "the plugin's own crate turned off: its line must not show: {out}"
     );
     // heph reads `HEPH_LOG` only: a `RUST_LOG` meant for another tool must not
-    // turn heph's logging off, so the default filter still shows the error.
+    // turn heph's logging off, so the default filter still shows the warning.
     let (logged, out) = run_with("RUST_LOG", "off");
     assert!(logged, "RUST_LOG must not configure heph: {out}");
 }
@@ -983,8 +969,8 @@ fn shipped_oci_cdylib_parses_across_the_abi_without_aborting() {
 ///
 /// Every other shipped cdylib has a load test here; without this one the devenv
 /// plugin would be the one artifact heph publishes whose `dlopen` nothing
-/// proves — and an ABI mismatch in a cdylib is an abort at load, not an error a
-/// user can read.
+/// proves — and a cdylib whose entries do not match the host's shows only at
+/// load.
 ///
 /// Deliberately does not run a `devenv.runner` target: that needs `devenv` and
 /// a nix evaluation, which is what `crates/e2e/tests/devenv_runner.rs` covers
@@ -1434,74 +1420,104 @@ fn allotment_crosses_the_plugin_seam() {
     }
 }
 
-/// **A cdylib driver's host paths reach the manifest across a real `dlopen`;
-/// a plugin reporting ABI 0.21.1 declares none.**
+/// A workspace loading the test cdylib as `entrypoint_test`, with `app/BUILD`
+/// set to `build`.
+fn entrypoint_workspace(dist: &Dist, build: &str) -> Workspace {
+    let dylib = dist.test_plugin("entrypoint");
+    assert!(dylib.is_file(), "missing {}", dylib.display());
+    let ws = Workspace::new().expect("workspace");
+    let manifest = ws.root().join("test-entrypoint-plugin.json");
+    let sum = sha256_file(&dylib).expect("hash test cdylib");
+    write_manifest(&manifest, "entrypoint_test", &dylib, Some(&sum)).expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    ws.write("app/BUILD", build).expect("write BUILD");
+    ws
+}
+
+/// `heph run //app:t` in `ws`, with `env` set.
+fn run_app(ws: &Workspace, dist: &Dist, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = ws.cmd(dist, args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heph");
+    wait_output(child, RUN_DEADLINE).expect("heph run")
+}
+
+/// **A cdylib driver's host paths reach the manifest across a real `dlopen`.**
 ///
 /// The test cdylib's `hostpaths` driver declares the path its target names
 /// and writes `run=<nanoseconds>`, so equal bytes are a hit and new bytes a
-/// re-run. At this ABI: a second run hits, and with the path deleted the entry
-/// is stale and re-runs. With `HEPH_TEST_PLUGIN_ABI_0_21_1` the cdylib reports
-/// 0.21.1 and behaves as a plugin from before host paths: the entry outlives
-/// the path.
+/// re-run: a second run hits, and with the path deleted the entry is stale
+/// and re-runs. (A plugin from before host paths can no longer load: see
+/// [`a_0_21_cdylib_is_refused_by_the_0_22_minimum`].)
 #[test]
-fn cdylib_host_paths_cross_abi() {
+fn cdylib_host_paths_reach_the_manifest() {
     let dist = Dist::locate();
-    let dylib = dist.test_plugin("entrypoint");
-    assert!(dylib.is_file(), "missing {}", dylib.display());
-    for old in [false, true] {
-        let ws = Workspace::new().expect("workspace");
-        let manifest = ws.root().join("test-entrypoint-plugin.json");
-        let sum = sha256_file(&dylib).expect("hash test cdylib");
-        write_manifest(&manifest, "entrypoint_test", &dylib, Some(&sum)).expect("write manifest");
-        ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
-            .expect("write config");
-        let store = ws.root().join("store");
-        std::fs::create_dir_all(&store).expect("mkdir store");
-        let path = store.join("env");
-        std::fs::write(&path, b"").expect("create host path");
-        ws.write(
-            "app/BUILD",
-            &format!(
-                "target(name = \"t\", driver = \"entrypoint_test.hostpaths\", path = {:?})\n",
-                path.display().to_string()
-            ),
-        )
-        .expect("write BUILD");
+    let ws = entrypoint_workspace(&dist, "");
+    let store = ws.root().join("store");
+    std::fs::create_dir_all(&store).expect("mkdir store");
+    let path = store.join("env");
+    std::fs::write(&path, b"").expect("create host path");
+    ws.write(
+        "app/BUILD",
+        &format!(
+            "target(name = \"t\", driver = \"entrypoint_test.hostpaths\", path = {:?})\n",
+            path.display().to_string()
+        ),
+    )
+    .expect("write BUILD");
 
-        let run = || -> String {
-            let mut cmd = ws.cmd(&dist, &["run", "//app:t", "--cat-out"]);
-            if old {
-                cmd.env("HEPH_TEST_PLUGIN_ABI_0_21_1", "1");
-            }
-            let child = cmd
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .expect("spawn heph");
-            let out = common::wait_output(child, common::RUN_DEADLINE).expect("heph run");
-            assert!(out.status.success(), "old={old}: {}", describe(&out));
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
+    let run = || -> String {
+        let out = run_app(&ws, &dist, &["run", "//app:t", "--cat-out"], &[]);
+        assert!(out.status.success(), "{}", describe(&out));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
 
-        let first = run();
-        assert!(first.starts_with("run="), "old={old}: {first}");
-        assert_eq!(run(), first, "old={old}: the second run hits");
+    let first = run();
+    assert!(first.starts_with("run="), "{first}");
+    assert_eq!(run(), first, "the second run hits");
 
-        std::fs::remove_file(&path).expect("delete host path");
-        let after = run();
-        if old {
-            assert_eq!(
-                after, first,
-                "a 0.21.1 plugin declared nothing: still a hit"
-            );
-        } else {
-            assert_ne!(
-                after, first,
-                "the declared path is gone: the entry is stale"
-            );
-        }
-    }
+    std::fs::remove_file(&path).expect("delete host path");
+    assert_ne!(
+        run(),
+        first,
+        "the declared path is gone: the entry is stale"
+    );
+}
+
+/// **P14 / U40: a real cdylib from the 0.21 lane is refused at load, exit 1.**
+/// With `HEPH_TEST_PLUGIN_ABI_0_21` the test cdylib reports 0.21.5, the last
+/// ABI before create errors: a create that failed there left `meta` empty,
+/// which this host would read as success, so the 0.22 minimum refuses it,
+/// naming both versions, before calling anything in it.
+#[test]
+fn a_0_21_cdylib_is_refused_by_the_0_22_minimum() {
+    let dist = Dist::locate();
+    let ws = entrypoint_workspace(
+        &dist,
+        "target(name = \"t\", driver = \"entrypoint_test.fault\")\n",
+    );
+    let out = run_app(
+        &ws,
+        &dist,
+        &["run", "//app:t"],
+        &[("HEPH_TEST_PLUGIN_ABI_0_21", "1")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert_contains_all(
+        &String::from_utf8_lossy(&out.stderr),
+        &[
+            "was built against a different heph ABI (plugin 0.21.5; host ",
+            ", which loads ^0.22.0)",
+        ],
+    );
 }
 
 /// `heph run //app:t` on a target of the test cdylib's `fault` driver, with
@@ -1516,24 +1532,13 @@ fn run_fault(call: &str) -> Output {
 /// [`run_fault`] with `app/BUILD` set to `build`.
 fn run_fault_on(call: &str, build: &str) -> Output {
     let dist = Dist::locate();
-    let dylib = dist.test_plugin("entrypoint");
-    assert!(dylib.is_file(), "missing {}", dylib.display());
-    let ws = Workspace::new().expect("workspace");
-    let manifest = ws.root().join("test-entrypoint-plugin.json");
-    let sum = sha256_file(&dylib).expect("hash test cdylib");
-    write_manifest(&manifest, "entrypoint_test", &dylib, Some(&sum)).expect("write manifest");
-    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
-        .expect("write config");
-    ws.write("app/BUILD", build).expect("write BUILD");
-    let child = ws
-        .cmd(&dist, &["run", "//app:t"])
-        .env("HEPH_TEST_PLUGIN_FAULT", call)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn heph");
-    wait_output(child, RUN_DEADLINE).expect("heph run")
+    let ws = entrypoint_workspace(&dist, build);
+    run_app(
+        &ws,
+        &dist,
+        &["run", "//app:t"],
+        &[("HEPH_TEST_PLUGIN_FAULT", call)],
+    )
 }
 
 /// A panic in plugin code at the seam is the call's error: std's panic hook
@@ -1549,13 +1554,55 @@ fn assert_no_raw_hook_output(out: &Output) {
 
 /// **STAGE-14 (PR 7): a driver whose `config()` panics while the cdylib is
 /// created exits 1, never 134.** The SDK catches the panic and the export of
-/// that driver fails; the test cdylib reports it and registers the others, so
-/// the target naming `fault` fails as an unknown driver.
+/// that driver fails; since PR 9 that fails the create, and the load with it.
 #[test]
 fn cdylib_config_panic_exits_1() {
     let out = run_fault("config");
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     assert_no_raw_hook_output(&out);
+    assert_contains_all(
+        &String::from_utf8_lossy(&out.stderr),
+        &[
+            "plugin \"entrypoint_test\" failed to create",
+            "fault: config exploded",
+        ],
+    );
+}
+
+/// **STAGE-14 (PR 9): a cdylib whose create panics exits 1, never 134**,
+/// naming the plugin and the panic's payload. The SDK's `create_entry`
+/// catches it and reports it in `PluginComponents.meta`; std's panic hook
+/// prints nothing raw.
+#[test]
+fn cdylib_create_panic_exits_1() {
+    let out = run_fault("create_panic");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert_no_raw_hook_output(&out);
+    assert_contains_all(
+        &String::from_utf8_lossy(&out.stderr),
+        &[
+            "plugin \"entrypoint_test\" failed to create",
+            "panicked during create: fault: create_panic exploded",
+        ],
+    );
+}
+
+/// **STAGE-15 (PR 9): a cdylib whose create returns an error fails the load,
+/// exit 1, with the error**, instead of loading as a plugin with no drivers
+/// and failing later on "unknown driver".
+#[test]
+fn cdylib_create_error_fails_load_exit_1() {
+    let out = run_fault("create_error");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_contains_all(
+        &stderr,
+        &[
+            "plugin \"entrypoint_test\" failed to create",
+            "fault: create failed",
+        ],
+    );
+    assert!(!stderr.contains("unknown driver"), "{}", describe(&out));
 }
 
 /// **STAGE-13: a panic in a cdylib driver's `run` fails the target, naming the

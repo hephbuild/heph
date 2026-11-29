@@ -6,8 +6,8 @@
 //! the error's; std's panic hook would print it a second time, raw, on
 //! stderr, before the error was even rendered. So a panic inside a
 //! [`guarded`] call goes to `tracing` at `debug`, with its location, and only
-//! a panic outside one (a cdylib's create entry, which still aborts) keeps
-//! the hook it had.
+//! a panic outside one keeps the hook it had. A cdylib's create entry is
+//! guarded too, through [`create_entry`](crate::stabby::create_entry).
 
 use std::cell::Cell;
 use std::future::Future;

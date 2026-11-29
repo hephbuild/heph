@@ -45,6 +45,8 @@ pub mod foreground {
 #[cfg(feature = "stabby")]
 mod capabilities;
 #[cfg(feature = "stabby")]
+mod create;
+#[cfg(feature = "stabby")]
 mod guest;
 #[cfg(feature = "stabby")]
 mod logsink;
@@ -85,6 +87,11 @@ pub mod stabby {
         create_config_from_bytes, host_capabilities, require_entrypoint_support,
     };
     pub use plugin_abi::convert::{CreateConfig, HostCapabilities};
+
+    /// The body of a cdylib's `heph_plugin_create`: decode the config, build
+    /// the components, and report a create error or panic to the host, which
+    /// fails the plugin's load with it.
+    pub use crate::create::create_entry;
 
     /// The ABI version this transport builds against.
     pub use plugin_abi::ABI_SEMVER;

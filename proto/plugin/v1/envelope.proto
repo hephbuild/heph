@@ -74,6 +74,15 @@ message Error {
   Diagnostic diagnostic = 3;
 }
 
+// What a cdylib's create entry reports beside its components, encoded in
+// `PluginComponents.meta` (since 0.22.0). Empty bytes, or a message without
+// `error`, is a create that succeeded.
+message CreateMeta {
+  // The create failed: the plugin's error, or a panic it caught. The host
+  // fails the plugin's load with it and keeps none of the components.
+  Error error = 1;
+}
+
 // One element of a streamed response (e.g. an encoded ListResponse, or a chunk
 // of artifact bytes from OpenArtifact), correlated by the frame id.
 message StreamItem {

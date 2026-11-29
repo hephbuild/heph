@@ -12,7 +12,7 @@
 use hplugin_go::plugingo::{self, Provider};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
 use plugin_sdk::stabby::{
-    create_config_from_bytes, make_dyn_plugin_provider, make_plugin_functions,
+    CreateConfig, create_entry, make_dyn_plugin_provider, make_plugin_functions,
     named_boxed_managed_driver,
 };
 use std::path::PathBuf;
@@ -29,24 +29,16 @@ pub extern "C" fn heph_plugin_create(
     cfg: stabby::vec::Vec<u8>,
     _functions: DynFunctionRegistry,
 ) -> PluginComponents {
-    match build(&cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            // No safe way to surface an error through the stable bundle (it must
-            // carry a valid provider handle), and unwinding across the FFI
-            // boundary is UB — so fail loudly and abort.
-            tracing::error!("heph-plugin-go: plugin construction failed: {e:#}");
-            std::process::abort();
-        }
-    }
+    // A bad option (`walk_db`, `runner`, or one the provider rejects) fails
+    // the plugin's load with the reason, exit 1.
+    create_entry(&cfg, build)
 }
 
 // The supervisor entry tracks every `go` compile this plugin spawns, which would
 // otherwise be orphaned on a hard kill of the host.
 plugin_sdk::export_host_entries!();
 
-fn build(cfg: &[u8]) -> anyhow::Result<PluginComponents> {
-    let cfg = create_config_from_bytes(cfg)?;
+fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     let root = cfg.root;
     let home = cfg.home;
     // Tunables come from the plugin's `options:` map (config yaml) — read the

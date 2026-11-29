@@ -32,6 +32,18 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.22.0 (a break): a cdylib's create entry can fail. A create that returns
+/// an error, or panics (the SDK's `create_entry` catches it), reports it in
+/// `PluginComponents.meta` as an encoded `CreateMeta { error }`
+/// (envelope.proto), and the host fails the plugin's load with it, exit 1,
+/// keeping none of the components. Before, a create error was logged and an
+/// empty bundle returned (the workspace then failed on "unknown driver"), and
+/// a panic was a non-unwinding abort. The struct's layout is unchanged; the
+/// meaning of `meta` is new, and a 0.21 host ignores it, so this is a
+/// wire-only break: `MIN_PLUGIN_ABI` rises to 0.22.0 and every plugin is
+/// rebuilt. With the minimum raised, every plugin a host loads reports this
+/// way, so no host capability gates it.
+///
 /// 0.21.5 (additive, a patch): where a target was declared.
 /// `TargetSpec.source` (7), a `SpecSource` (targetdef.proto: a
 /// workspace-relative file and the declaring call's start and end line:col),
@@ -372,11 +384,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.21.5";
+pub const ABI_SEMVER: &str = "0.22.0";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
-/// minor (`^0.21.0` = `>=0.21.0, <0.22.0`). A patch is additive, so host and
+/// minor (`^0.22.0` = `>=0.22.0, <0.23.0`). A patch is additive, so host and
 /// plugin may differ in patch either way; a plugin from a later minor is a
 /// break the host cannot know and is refused.
 ///
@@ -385,11 +397,11 @@ pub const ABI_SEMVER: &str = "0.21.5";
 /// structural check passes it and nothing but this check refuses the old
 /// plugin. A test holds `ABI_SEMVER` inside `^MIN_PLUGIN_ABI`, so bumping one
 /// without the other fails.
-pub const MIN_PLUGIN_ABI: &str = "0.21.0";
+pub const MIN_PLUGIN_ABI: &str = "0.22.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.21.5";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.22.0";
 
 /// The first plugin ABI that reads `ManagedRunRequest.log_capture`. The host
 /// sends it only to a plugin at this version or later; an older one returns

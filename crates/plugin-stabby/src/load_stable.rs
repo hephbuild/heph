@@ -110,7 +110,7 @@ fn plugin_abi_version(lib: &libloading::Library) -> Option<String> {
 }
 
 /// The plugin ABI versions this host loads: `^MIN_PLUGIN_ABI`. Pre-1.0 that is
-/// one minor's lane (`^0.21.0` = `>=0.21.0, <0.22.0`): a patch is additive, so
+/// one minor's lane (`^0.22.0` = `>=0.22.0, <0.23.0`): a patch is additive, so
 /// a plugin a few patches newer or older than the host loads; a minor is a
 /// break, which raises `MIN_PLUGIN_ABI` to the new `x.y.0`.
 pub fn accepted_plugin_abi() -> anyhow::Result<semver::VersionReq> {
@@ -386,9 +386,16 @@ pub fn load(
         function_handle,
         hooks,
         runners,
-        // Reserved return-side metadata; nothing consumes it yet.
-        meta: _,
+        meta,
     } = comps;
+    // A create that failed (an error, or a panic the SDK caught) says so in
+    // `meta` (since 0.22.0, which every plugin loaded here is): the load
+    // fails with it, and the components it handed back are dropped.
+    if let Some(err) = convert::create_error_from_meta(&meta, name)
+        .with_context(|| format!("loading plugin {name:?}"))?
+    {
+        return Err(err.context(format!("plugin {name:?} failed to create")));
+    }
     let functions = decode_functions(
         name,
         functions.into_iter().collect(),
@@ -1595,6 +1602,27 @@ mod tests {
             &newer_patch,
         ] {
             check_plugin_abi(path, Some(v)).unwrap_or_else(|e| panic!("{v} in lane: {e:#}"));
+        }
+    }
+
+    /// **P14 / U40: a plugin from before create errors is refused.** A 0.21
+    /// create reports a failure by logging and returning an empty bundle, or
+    /// aborts on a panic, and leaves `PluginComponents.meta` empty, which this
+    /// host reads as success. So the 0.22 minimum refuses every 0.21 patch at
+    /// load, naming both versions, rather than loading a plugin whose failed
+    /// create would read as a working one.
+    #[test]
+    fn a_plugin_from_before_create_errors_is_refused() {
+        for old in ["0.21.0", "0.21.5", "0.21.99"] {
+            let msg = refusal(Some(old));
+            assert!(
+                msg.contains(&format!(
+                    "(plugin {old}; host {}, which loads ^{})",
+                    plugin_abi::ABI_SEMVER,
+                    plugin_abi::MIN_PLUGIN_ABI,
+                )),
+                "{msg}"
+            );
         }
     }
 

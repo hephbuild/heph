@@ -1,0 +1,121 @@
+//! The body of a cdylib's `heph_plugin_create`: build the components, and
+//! report a failure instead of hiding or aborting on it.
+//!
+//! The create entry returns bare `PluginComponents`, with no error slot, and
+//! a panic across it is a non-unwinding abort. Since ABI 0.22.0 a failed
+//! create reports itself in `PluginComponents.meta` (`pb::CreateMeta`), and
+//! the host fails the plugin's load with it, exit 1.
+
+use hplugin_stabby::abi::PluginComponents;
+use hplugin_stabby::seam::encode_svec;
+use plugin_abi::convert::{self, CreateConfig};
+
+/// Decode `cfg` (recording the host's capabilities, as
+/// [`create_config_from_bytes`](crate::stabby::create_config_from_bytes)
+/// does) and run `build` on it. An error from either, or a panic in `build`,
+/// becomes a bundle that exports nothing and carries the failure in `meta`.
+///
+/// The body every `heph_plugin_create` should be:
+///
+/// ```ignore
+/// #[stabby::export]
+/// pub extern "C" fn heph_plugin_create(
+///     cfg: stabby::vec::Vec<u8>,
+///     _functions: DynFunctionRegistry,
+/// ) -> PluginComponents {
+///     plugin_sdk::stabby::create_entry(&cfg, build)
+/// }
+/// ```
+///
+/// Never return an empty bundle for a failed create: the workspace would then
+/// fail far from the cause, on "unknown driver". A caught panic's text is the
+/// error ("panicked during create: …"), and std's panic hook does not print
+/// it raw on stderr as well.
+pub fn create_entry(
+    cfg: &[u8],
+    build: impl FnOnce(CreateConfig) -> anyhow::Result<PluginComponents>,
+) -> PluginComponents {
+    let built = crate::capabilities::create_config_from_bytes(cfg).and_then(|cfg| {
+        crate::seam_panic::catch(|| build(cfg))
+            .unwrap_or_else(|panic| Err(anyhow::anyhow!("panicked during create: {panic}")))
+    });
+    match built {
+        Ok(components) => components,
+        Err(e) => failed(&e),
+    }
+}
+
+/// A bundle that exports nothing and reports `err` in `meta`.
+fn failed(err: &anyhow::Error) -> PluginComponents {
+    PluginComponents {
+        meta: encode_svec(&convert::create_error_meta(err)),
+        ..PluginComponents::empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugin_abi::convert::create_error_from_meta;
+
+    fn cfg() -> Vec<u8> {
+        buffa::Message::encode_to_vec(&convert::create_config_to_pb(&CreateConfig::new(
+            "/ws",
+            "/ws/.heph",
+            "p",
+            Default::default(),
+        )))
+    }
+
+    /// What the host makes of the bundle's `meta`.
+    fn host_error(c: &PluginComponents) -> Option<String> {
+        create_error_from_meta(&c.meta, "p")
+            .expect("meta decodes")
+            .map(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn a_create_that_succeeds_reports_nothing() {
+        let c = create_entry(&cfg(), |_| Ok(PluginComponents::empty()));
+        assert!(c.meta.is_empty());
+        assert_eq!(host_error(&c), None);
+    }
+
+    #[test]
+    fn a_create_error_reaches_the_host_whole() {
+        let c = create_entry(&cfg(), |_| {
+            Err(anyhow::anyhow!("walk_db: invalid type").context("decoding options"))
+        });
+        assert_eq!(
+            host_error(&c).as_deref(),
+            Some("decoding options: walk_db: invalid type")
+        );
+    }
+
+    #[test]
+    fn a_create_panic_is_caught_and_reported() {
+        let c = create_entry(&cfg(), |_| panic!("boom"));
+        assert_eq!(
+            host_error(&c).as_deref(),
+            Some("panicked during create: boom")
+        );
+    }
+
+    #[test]
+    fn an_undecodable_config_is_reported() {
+        let c = create_entry(b"\xff\xff", |_| Ok(PluginComponents::empty()));
+        let e = host_error(&c).expect("an error");
+        assert!(e.contains("decoding CreateConfig"), "{e}");
+    }
+
+    /// The host caps and escapes what the plugin wrote.
+    #[test]
+    fn the_host_bounds_the_plugins_text() {
+        let long = format!("\x1b[31m{}", "x".repeat(10_000));
+        let c = create_entry(&cfg(), |_| Err(anyhow::anyhow!(long)));
+        let e = host_error(&c).expect("an error");
+        assert!(e.len() <= hcore::diagnostic::MESSAGE_CAP, "{}", e.len());
+        assert!(!e.contains('\x1b'), "{e}");
+        assert!(e.ends_with('…'), "{e}");
+    }
+}
