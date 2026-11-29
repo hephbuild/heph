@@ -9,7 +9,7 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
-use crate::commands::utils::parse_addr_arg;
+use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::{OutputMatcher, ResultOptions};
 use crate::tui::LogSink;
 
@@ -59,6 +59,13 @@ async fn execute_async(
         &args.out,
         args.dashboard.dashboard,
         move |engine, rs, ctx| async move {
+            if let Err(missing) = require_target(&engine, &rs, &addr).await {
+                if json.enabled() {
+                    let none = std::iter::empty::<HashoutRow<'_>>();
+                    crate::tui::paused!(ctx, { json.list_iter(none, &|| false) })?;
+                }
+                return Err(missing);
+            }
             // `result_addr` runs the target; rich failures land in `rs`. `finalize`
             // prefers those over the returned marker and prints the hashes on success.
             let res = Arc::clone(&engine)

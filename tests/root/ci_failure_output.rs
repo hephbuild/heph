@@ -117,7 +117,9 @@ fn ci_run_prints_a_failure_before_the_run_once_live() {
         1,
         "no end box: {err}"
     );
-    assert!(err.contains("err 1"), "counted: {err}");
+    // Counted by the end line; no INFO summary after the box (D7).
+    assert!(err.contains("1 failed: //p:nodep"), "counted: {err}");
+    assert!(!err.contains("INFO matched"), "{err}");
 }
 
 /// A target taken down by another prints no block of its own: the root's
@@ -130,5 +132,8 @@ fn ci_run_prints_no_block_for_a_target_taken_down() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(!err.contains("✗ //p:down"), "collateral: {err}");
     assert_eq!(err.matches("✗ //p:bad").count(), 1, "the root's: {err}");
-    assert!(err.contains("err 2"), "both counted: {err}");
+    assert!(
+        err.contains("1 failed: //p:bad · 1 skipped"),
+        "both counted: {err}"
+    );
 }

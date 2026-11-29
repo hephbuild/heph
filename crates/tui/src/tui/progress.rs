@@ -2883,6 +2883,16 @@ impl CiProgressView {
         }
     }
 
+    /// Whether the end of the run logs the `matched N targets` and progress
+    /// summary lines. The summary prints before the error report, or not at
+    /// all after one (D7): a failure's box went out as it failed, so a
+    /// summary at the end would come after it. A pure read (`inspect`,
+    /// `query`) has no build activity, and its all-zero summary is noise
+    /// printed before its error.
+    fn prints_summary(&self) -> bool {
+        self.core.state.has_activity() && self.core.state.errored == 0 && self.culprits.is_empty()
+    }
+
     /// A line of the view's own (a `skipped:` or totals line), through the
     /// sink when it has one, as the boxes go.
     fn print_line(&self, text: &str) {
@@ -3153,7 +3163,8 @@ impl CIAppView for CiProgressView {
     }
 
     fn finish(&self) {
-        if let Some(n) = self.core.state.matched_total() {
+        let summary = self.prints_summary();
+        if summary && let Some(n) = self.core.state.matched_total() {
             tracing::info!("matched {n} targets");
         }
         // The one number that tells someone their `exclusive` default is what
@@ -3165,7 +3176,9 @@ impl CIAppView for CiProgressView {
         for line in self.core.state.stale_lines() {
             tracing::info!("{line}");
         }
-        tracing::info!("{}", self.summary_line());
+        if summary {
+            tracing::info!("{}", self.summary_line());
+        }
         // The run's last line (D6.1c): which culprits failed and how many
         // requested targets they kept from running, the `skipped:` lines
         // above it. None when nothing failed.
@@ -4785,6 +4798,28 @@ mod tests {
             ev(2_000, execute_start("//a:b")),
         ]);
         assert_eq!(log, "", "an execute start logged: {log}");
+    }
+
+    /// D7: the line backend's progress summary prints for a build that did
+    /// something and nothing failed. A pure read (no activity) prints none
+    /// before its error, and a failed build none after its boxes.
+    #[test]
+    fn ci_view_summary_only_without_failures_or_for_a_read() {
+        let view = |events: &[BuildEventKind]| {
+            let mut v = CiProgressView::new("Running");
+            for e in events {
+                v.apply(&ev(1, e.clone()));
+            }
+            v
+        };
+        assert!(!view(&[]).prints_summary(), "a pure read");
+        let ok = [matched(&["//a:t"], true), result_end("//a:t", None)];
+        assert!(view(&ok).prints_summary(), "a build that passed");
+        let failed = [
+            matched(&["//a:t"], true),
+            failed_end("//a:t", None, false, None),
+        ];
+        assert!(!view(&failed).prints_summary(), "a build that failed");
     }
 
     /// A failing `ResultEnd` with a status and a log tail.

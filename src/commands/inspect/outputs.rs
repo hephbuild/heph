@@ -11,7 +11,7 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
-use crate::commands::utils::parse_addr_arg;
+use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::{OutputMatcher, ResultOptions};
 use crate::htaddr::Addr;
 use crate::tui::LogSink;
@@ -83,6 +83,12 @@ async fn execute_async(
         &args.out,
         args.dashboard.dashboard,
         move |engine, rs, ctx| async move {
+            if let Err(missing) = require_target(&engine, &rs, &addr).await {
+                if json.enabled() {
+                    crate::tui::paused!(ctx, { json.null(&|| false) })?;
+                }
+                return Err(missing);
+            }
             // `OutputMatcher::All` rather than `None`: the paths live inside the
             // artifacts, and `None` resolves hashouts without handing any back.
             let res = Arc::clone(&engine)

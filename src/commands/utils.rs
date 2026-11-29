@@ -44,6 +44,24 @@ pub fn parse_addr_arg(input: &str) -> anyhow::Result<Addr> {
     parse_addr_arg_in(input, &engine::get_cwp()?)
 }
 
+/// The shared first step of a read that names one exact target (`inspect`,
+/// `log`, `query`): resolve its spec, so a target that does not exist reads
+/// the same in all of them (D7, GRAPH-13). `Err` is the
+/// [`MissingTarget`](engine::MissingTarget), rendered as `error: no target
+/// …` with D4's suggestions, exit 1; `Ok` otherwise, a resolution error of
+/// another kind included: the command's own path reports it, from the same
+/// memoized spec.
+pub(crate) async fn require_target(
+    engine: &std::sync::Arc<engine::Engine>,
+    rs: &std::sync::Arc<engine::request_state::RequestState>,
+    addr: &Addr,
+) -> anyhow::Result<()> {
+    match engine.missing_target(rs, addr).await {
+        Some(missing) => Err(missing.into()),
+        None => Ok(()),
+    }
+}
+
 fn parse_addr_arg_in(input: &str, cwp: &PkgBuf) -> anyhow::Result<Addr> {
     htaddr::parse_addr_with_base(input, cwp).with_context(|| format!("parse {input}"))
 }
