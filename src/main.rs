@@ -325,6 +325,16 @@ fn main() -> ExitCode {
     session.configure_lookup(SessionRoot::for_reading(home.as_deref()));
 
     let exec_result = cli.command.execute(sink, &session, &cli.global);
+    // `heph run --raw` of an entrypoint whose tool a signal killed: heph dies
+    // of the same signal, below, once everything else on the way out ran.
+    let reraise = exec_result
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<commands::run::ToolExit>())
+        .and_then(|t| match t.exit {
+            hcore::process::Exit::Signal(sig) if t.transparent => Some(sig),
+            _ => None,
+        });
     // A `u8` rather than an `ExitCode`, which cannot be read back: the session
     // records the number.
     let code: u8 = match &exec_result {
@@ -333,8 +343,11 @@ fn main() -> ExitCode {
     };
     let result = ExitCode::from(code);
     // `End` and the lock release, before anything slow on the way out
-    // (telemetry, the profiler).
-    session.finish(Some(i32::from(code)));
+    // (telemetry, the profiler). A process killed by a signal has no code.
+    session.finish(match reraise {
+        Some(_) => None,
+        None => Some(i32::from(code)),
+    });
 
     // Best-effort, opt-out usage telemetry: spool this invocation's event and,
     // when due, spawn the detached flusher (CI sends inline). Opted out, record
@@ -358,6 +371,12 @@ fn main() -> ExitCode {
         watcher.shutdown();
     }
 
+    // Die of the signal that killed the tool rather than exit 128+N: a shell
+    // treats "killed by SIGINT" and "exited 130" differently.
+    if let Some(sig) = reraise {
+        hexecrunner::foreground::reraise(sig);
+    }
+
     result
 }
 
@@ -371,8 +390,18 @@ fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: boo
     // (error-reporting U15, U19). Nothing to render: the program said what it
     // had to say, and its own status is on the `✗` line, its only carrier
     // (a stable format, docs/ENTRYPOINTS.md; `--json` of an entrypoint is
-    // refused).
-    if e.downcast_ref::<commands::run::ToolExit>().is_some() {
+    // refused). Under `--raw` the exit is the program's own: its code, or
+    // (re-raised by `main`) its signal, whoever stopped it.
+    if let Some(tool) = e.downcast_ref::<commands::run::ToolExit>() {
+        if tool.transparent {
+            return match tool.exit {
+                // A wait status carries 0–255, so this never falls back.
+                hcore::process::Exit::Code(code) => u8::try_from(code).unwrap_or(1),
+                // Re-raised by `main` once everything else on the way out ran;
+                // the code is what is left if that ever returned.
+                hcore::process::Exit::Signal(sig) => u8::try_from(128 + sig).unwrap_or(1),
+            };
+        }
         return if cancel_requested {
             commands::run::EXIT_CANCELLED
         } else {
@@ -694,6 +723,26 @@ mod tests {
         assert_eq!(code(findings(), true), 130, "findings of a stopped check");
         assert_eq!(code(boom(), false), 1, "a failure");
         assert_eq!(code(findings(), false), 1, "findings");
+    }
+
+    /// An entrypoint's tool that failed: 1, or 130 when the user stopped it
+    /// (U15, U19); under `--raw` its own code whoever stopped it (a signal
+    /// death is re-raised by `main`, 128+N only if that returned).
+    #[test]
+    fn exit_code_for_passes_a_raw_tool_exit_through() {
+        use hcore::process::Exit;
+        let session = SessionSlot::new();
+        let code = |exit: Exit, transparent: bool, stopped: bool| {
+            let e = anyhow::Error::new(heph::commands::run::ToolExit { exit, transparent });
+            exit_code_for(&e, &session, stopped)
+        };
+        assert_eq!(code(Exit::Code(3), false, false), 1);
+        assert_eq!(code(Exit::Code(3), false, true), 130);
+        assert_eq!(code(Exit::Code(3), true, false), 3);
+        assert_eq!(code(Exit::Code(3), true, true), 3, "a stop changes nothing");
+        assert_eq!(code(Exit::Code(255), true, false), 255);
+        assert_eq!(code(Exit::Signal(libc::SIGTERM), false, false), 1);
+        assert_eq!(code(Exit::Signal(libc::SIGTERM), true, true), 143);
     }
 
     fn soft(args: &[&str]) -> Result<clap::ArgMatches, clap::Error> {

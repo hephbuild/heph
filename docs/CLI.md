@@ -25,13 +25,15 @@ The flags with no feature doc of their own are below.
 | `2` | A usage error: a flag or argument clap refused, or an output flag the command refuses (`--json` on an entrypoint run, `--fields`). |
 | `130` | The command was cancelled: Ctrl-C, TERM or HUP reached heph itself. |
 
-heph exits `130` only when heph itself received the signal. Two cases exit `1`
-although a signal was involved, both on an entrypoint
-([ENTRYPOINTS.md](ENTRYPOINTS.md#exit-status)): a signal that arrives after the
-tool exited, which only cancels what heph is still finishing; and, in the
-default PTY mode, a Ctrl-C the tool's PTY turned into a signal that killed the
-tool, which heph never received. The tool's own status is on stderr, as
-`✗ //t · exit status: N` or `✗ //t · killed by signal N (NAME)`.
+heph exits `130` only when heph itself received the signal. Three cases differ,
+all on an entrypoint ([ENTRYPOINTS.md](ENTRYPOINTS.md#exit-status)). Two exit
+`1` although a signal was involved: a signal that arrives after the tool exited,
+which only cancels what heph is still finishing; and, in the default PTY mode, a
+Ctrl-C the tool's PTY turned into a signal that killed the tool, which heph
+never received. The third is `heph run --raw`, whose exit is the tool's own:
+heph exits with its code, or dies of the signal that killed it. The tool's own
+status is on stderr, as `✗ //t · exit status: N` or
+`✗ //t · killed by signal N (NAME)`.
 
 ## An address's case
 

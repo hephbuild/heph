@@ -203,6 +203,78 @@ fn entrypoint_tool_killed_by_signal_exits_1() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Under `--raw` the exit is transparent: heph exits with the program's own
+/// code, and dies of the signal that killed it (without a core of its own),
+/// where a plain run exits 1. A TERM at heph is relayed and kills the tool,
+/// so heph dies of TERM rather than exiting 130. The stderr line still names
+/// the tool's status.
+#[test]
+fn raw_entrypoint_exits_as_the_tool() -> anyhow::Result<()> {
+    let dist = Dist::locate();
+    let ws = workspace()?;
+    for code in [0, 1, 2, 5, 125, 127, 130, 255] {
+        let out = ws.run(
+            &dist,
+            &["run", "--raw", "//app:code", "--", &code.to_string()],
+        )?;
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "tool {code}\n{}",
+            describe(&out)
+        );
+        if code != 0 {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("✗ //app:code · exit status: {code}")),
+                "tool {code}: its status on stderr\n{}",
+                describe(&out)
+            );
+        }
+    }
+    for (name, number) in [("INT", 2), ("QUIT", 3), ("SEGV", 11), ("TERM", 15)] {
+        let out = output(via_shell(
+            &ws,
+            &dist,
+            "ulimit -c \"$(ulimit -H -c)\"",
+            &["run", "--raw", "//app:die", "--", name],
+        ))?;
+        assert_eq!(
+            out.status.signal(),
+            Some(number),
+            "SIG{name}\n{}",
+            describe(&out)
+        );
+        assert!(!out.status.core_dumped(), "SIG{name}: heph dumped core");
+    }
+
+    ws.write("hold/BUILD", TRAP_BUILD)?;
+    let pid_file = ws.root().join("hold.pid");
+    let mut child = ws
+        .cmd(&dist, &["run", "--raw", "//hold:hold"])
+        .env("HEPH_E2E_PID", &pid_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let tool = read_pid(&pid_file);
+    common::signal(i32::try_from(child.id())?, SIGTERM);
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "heph outlived its TERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.signal(), Some(SIGTERM), "the tool died of the TERM");
+    assert!(!common::alive(tool), "the tool is gone with heph");
+    Ok(())
+}
+
 const SIGTERM: i32 = libc::SIGTERM;
 
 /// The tool reports its SIGINT, SIGTTOU, SIGTTIN, SIGQUIT and SIGPIPE

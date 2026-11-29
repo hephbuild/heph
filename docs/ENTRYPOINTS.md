@@ -192,7 +192,7 @@ heph run //web:dev --raw -- --port 4000
 The tool inherits heph's fds 0, 1 and 2, so `--raw` is transparent: it reads
 your stdin, whether a terminal, a pipe or a file, and heph reads none of it.
 stdout carries only the tool's bytes, stderr only failures, and no TUI starts.
-The exit status is the one below. An agent's stdio is usually not a terminal, so
+The exit status is the tool's own (see below). An agent's stdio is usually not a terminal, so
 it would inherit without the flag too; `--raw` also drops the progress, and holds
 on a terminal as well.
 
@@ -224,22 +224,27 @@ bytes would share one artifact, and the second would get the first's. Only
 | `130` | The run was cancelled: Ctrl-C, TERM or HUP reached heph, before the tool started or while it ran, even when the same signal then killed the tool. |
 | `1` | Any other failure: the tool exited non-zero or was killed by a signal heph did not receive; heph failed after the target resolved, before the tool ran (a dependency, a refused argument, the closure, a credential, the spawn); or the target could not be resolved at all. |
 
-The table holds in every mode. heph exits `130` only when heph itself received
-the signal. Two cases exit `1` although a signal was involved:
+The table holds in every mode but `--raw`. heph exits `130` only when heph
+itself received the signal. Three cases differ:
 
 - A Ctrl-C, TERM or HUP that arrives after the tool exited (R27) only cancels
   what heph is still finishing (uploads); the status stays what the tool's end
-  made it.
+  made it. The tool has exited once heph has reaped it, before heph removes its
+  sandbox.
 - In the PTY mode (the default on a terminal), Ctrl-C and Ctrl-\ are bytes the
   tool's PTY turns into signals. heph receives no signal, so a tool they kill
-  makes heph exit `1`. Under `--raw` the terminal signals heph's group, heph
-  included, and a run whose tool then fails exits `130`.
+  makes heph exit `1`.
+- Under `--raw` the exit status is transparent: heph exits with the tool's
+  code, and dies of the signal that killed the tool (dumping no core of its
+  own), whoever sent it. A Ctrl-C, TERM or HUP that reached heph while the tool
+  ran changes nothing: a tool that trapped it and exited 3 makes heph exit 3.
+  heph's own failure before the tool ran is still `1`, or `130` when cancelled.
 
 ### The tool's status on stderr
 
-heph's exit status does not carry the tool's code or signal. When the tool
-fails, heph prints its status on stderr in one line, and this line is a stable
-format a script may match:
+heph's exit status does not carry the tool's code or signal, except under
+`--raw`. When the tool fails, heph prints its status on stderr in one line
+(under `--raw` too), and this line is a stable format a script may match:
 
 ```
 ✗ //pkg:tool · exit status: N
@@ -249,11 +254,12 @@ format a script may match:
 `N` is the code, or the OS-local signal number; `NAME` is its name (`SIGINT`,
 `SIGTERM`, `SIGKILL`, …), and ` (NAME)` is left out for a signal with no common
 name. A log prefix (`ERROR `) may precede `✗`. A failure of heph's own prints
-its error instead of this line. There is no machine-readable carrier besides
-it: `heph run --json` of an entrypoint is refused.
+its error instead of this line. Without `--raw` there is no machine-readable
+carrier besides it: `heph run --json` of an entrypoint is refused.
 
-Before this release the tool's code passed through, a signal death was
-re-raised, and heph's own failure after resolution exited `125`.
+Before this release the tool's code passed through and a signal death was
+re-raised in every mode (`--raw` still does both), and heph's own failure after
+resolution exited `125`.
 
 heph writes nothing to stdout during an invocation; its progress goes to
 stderr.
@@ -293,7 +299,8 @@ tool. A second Ctrl-C is not special.
 - A signal sent to heph's own pid — `kill <pid>`, `timeout 10 heph run …`, a CI
   runner stopping the job — is forwarded to the tool once: TERM, HUP, INT, QUIT,
   USR1, USR2 and WINCH, so `timeout` leaves no tool behind. A TERM, HUP or
-  INT is a cancel: heph exits `130` unless the tool then exits 0.
+  INT is a cancel: heph exits `130` unless the tool then exits 0 (under
+  `--raw`, heph exits as the tool did).
 - Two limits of sharing the terminal's process group:
   - While heph is the terminal's foreground job, a `kill -INT`, `-QUIT` or
     `-HUP` sent to heph's pid from elsewhere is dropped: heph cannot tell it

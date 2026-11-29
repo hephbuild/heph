@@ -93,6 +93,7 @@ Exit status:
   2    a usage error (an unknown flag, `--json` of an entrypoint)
   130  cancelled: Ctrl-C, TERM or HUP reached heph itself
 
+  `--raw` of an entrypoint exits as its tool did: its code, or its signal.
   Every flag in depth, and the exit status's exceptions: docs/CLI.md.
 "
 );
@@ -164,14 +165,14 @@ pub struct RunArgs {
     pub dashboard: crate::commands::progress_app::DashboardArgs,
     /// Print only what the target prints: no TUI, no progress, stderr only for failures
     ///
-    /// An entrypoint gets your terminal's own fds; a build target changes only its display. See docs/ENTRYPOINTS.md.
+    /// An entrypoint gets your terminal's own fds, and heph exits as its tool did; a build target changes only its display. See docs/ENTRYPOINTS.md.
     #[arg(long = "raw", conflicts_with = "output")]
     pub raw: bool,
     #[command(flatten)]
     pub out: output::JsonArgs<crate::commands::run_json::RunEntry>,
     /// Arguments for an entrypoint that declares `args = True`, after `--`: appended to its command, verbatim
     ///
-    /// Exits 0, 1 for any failure (the program's status is printed), 130 when cancelled; see docs/ENTRYPOINTS.md.
+    /// Exits 0, 1 for any failure (the program's status is printed), 130 when cancelled; under `--raw`, as the program did. See docs/ENTRYPOINTS.md.
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<OsString>,
 }
@@ -458,13 +459,18 @@ impl Drop for WinsizeWatch {
 
 /// The program an entrypoint ran ended without success, with a code or killed
 /// by a signal: heph exits 1, or 130 when it received the stop (U15, U19).
-/// Carried out to `main` as an error so the exit goes through its usual tail.
+/// Under `--raw` (`transparent`) heph exits as the program did instead: its
+/// code, or death by its signal. Carried out to `main` as an error so the
+/// exit goes through its usual tail.
 #[derive(Debug)]
-pub struct ToolExit(pub hcore::process::Exit);
+pub struct ToolExit {
+    pub exit: hcore::process::Exit,
+    pub transparent: bool,
+}
 
 impl std::fmt::Display for ToolExit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
+        match self.exit {
             hcore::process::Exit::Code(c) => write!(f, "exited with {c}"),
             hcore::process::Exit::Signal(s) => write!(f, "killed by signal {s}"),
         }
@@ -1599,7 +1605,11 @@ async fn execute_async(
     // TUI has torn down.
     match result? {
         None | Some(hcore::process::Exit::Code(0)) => Ok(()),
-        Some(exit) => Err(ToolExit(exit).into()),
+        Some(exit) => Err(ToolExit {
+            exit,
+            transparent: raw,
+        }
+        .into()),
     }
 }
 
