@@ -1645,6 +1645,54 @@ fn cdylib_parse_panic_no_raw_hook_output_driver_named() {
     assert_no_raw_hook_output(&out);
 }
 
+/// `heph run <addr>` in a workspace of the test cdylib, whose provider
+/// (exported under `HEPH_TEST_PLUGIN_FAULT=get|probe` only) panics in
+/// `call`: the call's error names the plugin, the provider and the payload,
+/// exit 1, and std's panic hook prints nothing raw.
+fn assert_provider_panic_is_the_calls_error(call: &str, addr: &str, during: &str) {
+    let dist = Dist::locate();
+    let ws = entrypoint_workspace(
+        &dist,
+        "target(name = \"t\", driver = \"entrypoint_test.fault\")\n",
+    );
+    let out = run_app(
+        &ws,
+        &dist,
+        &["run", addr],
+        &[("HEPH_TEST_PLUGIN_FAULT", call)],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert_no_raw_hook_output(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "plugin `entrypoint_test` panicked in provider `entrypoint_test` during {during}"
+        )),
+        "{}",
+        describe(&out)
+    );
+    assert!(
+        stderr.contains(&format!("fault: {call} exploded")),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// **Item 6: a panic in a cdylib provider's `get` is that `get`'s error**,
+/// naming the plugin, exit 1. The buildfile provider, asked first, has no
+/// `//app:gone`, so the engine asks the cdylib's.
+#[test]
+fn cdylib_provider_get_panic_is_the_gets_error() {
+    assert_provider_panic_is_the_calls_error("get", "//app:gone", "get(//app:gone)");
+}
+
+/// **Item 6**, as [`cdylib_provider_get_panic_is_the_gets_error`] for
+/// `probe`, which the engine calls on the target's package before its `get`.
+#[test]
+fn cdylib_provider_probe_panic_is_the_probes_error() {
+    assert_provider_panic_is_the_calls_error("probe", "//app:t", "probe(app)");
+}
+
 /// **STAGE-12**, as [`cdylib_parse_panic_no_raw_hook_output_driver_named`] for
 /// `apply_transitive`. The engine calls it only for a target with a dep whose
 /// `transitive` is not empty, so `t` takes `d`, which declares one.

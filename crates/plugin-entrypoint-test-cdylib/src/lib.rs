@@ -19,7 +19,8 @@
 //!
 //! The fifth, `fault`, panics in the call [`FAULT_ENV`] names, for
 //! `plugin_dylib.rs`'s seam-panic rows; the same knob makes the create
-//! itself panic or fail.
+//! itself panic or fail, and set to `get` or `probe` exports a provider
+//! that panics in that call.
 //!
 //! The first driver, `tool`: its own `parse` declares the entrypoint (no exec
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
@@ -52,9 +53,21 @@ use hplugin::driver::{
     ParseRequest, ParseResponse, Resources, RunStdio, TargetAddr,
 };
 use plugin_sdk::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
+use hplugin::provider::{
+    ConfigRequest as ProviderConfigRequest, ConfigResponse as ProviderConfigResponse, GetError,
+    GetRequest, GetResponse, ListPackageResponse, ListPackagesRequest, ListRequest, ListResponse,
+    ProbeRequest, ProbeResponse, Provider,
+};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{create_entry, named_managed_driver};
+use plugin_sdk::stabby::{create_entry, make_dyn_plugin_provider, named_managed_driver};
 use std::ffi::OsString;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// [`futures::future::BoxFuture`], spelled out: the [`Provider`] trait's
+/// return type, without the dependency.
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const SCRIPT: &str = r#"
 tty=no
@@ -379,6 +392,8 @@ fn old_abi() -> bool {
 /// Set in heph's environment to `config`, `parse`, `apply_transitive` or
 /// `run`, the `fault` driver panics in that call, with the payload
 /// `fault: <call> exploded`: `plugin_dylib.rs`'s seam-panic rows. Set to
+/// `get` or `probe`, the cdylib also exports [`FaultProvider`], which panics
+/// in that call with the same payload. Set to
 /// `create_panic` or `create_error`, the cdylib's create panics (`fault:
 /// create_panic exploded`) or fails (`fault: create failed`); set to
 /// `create_log`, the create logs `fault: create logged` at `warn` (target
@@ -469,6 +484,65 @@ impl ManagedDriver for Fault {
     ) -> anyhow::Result<ManagedRunResponse> {
         fault_at("run");
         Ok(ManagedRunResponse::default())
+    }
+}
+
+/// The provider [`FAULT_ENV`] makes panic, exported only while the knob is
+/// `get` or `probe` ([`provider_fault`]) so that no other workspace consults
+/// it. It provides nothing: every listing is empty, a `get` finds nothing,
+/// a `probe` reports no state, unless the knob names that call.
+struct FaultProvider;
+
+/// The provider's fault, when [`FAULT_ENV`] names one of its calls.
+fn provider_fault() -> bool {
+    std::env::var(FAULT_ENV).is_ok_and(|v| v == "get" || v == "probe")
+}
+
+type Listed<T> = anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<T>> + Send>>;
+
+impl Provider for FaultProvider {
+    fn config(&self, _req: ProviderConfigRequest) -> anyhow::Result<ProviderConfigResponse> {
+        Ok(ProviderConfigResponse {
+            name: String::new(),
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        _req: ListRequest,
+        _ct: &'a (dyn Cancellable + Send + Sync),
+    ) -> BoxFuture<'a, Listed<ListResponse>> {
+        Box::pin(async { Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>) })
+    }
+
+    fn list_packages<'a>(
+        &'a self,
+        _req: ListPackagesRequest,
+        _ct: &'a (dyn Cancellable + Send + Sync),
+    ) -> BoxFuture<'a, Listed<ListPackageResponse>> {
+        Box::pin(async { Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>) })
+    }
+
+    fn get<'a>(
+        &'a self,
+        _req: GetRequest,
+        _ct: &'a (dyn Cancellable + Send + Sync),
+    ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
+        Box::pin(async {
+            fault_at("get");
+            Err(GetError::NotFound)
+        })
+    }
+
+    fn probe<'a>(
+        &'a self,
+        _req: ProbeRequest,
+        _ct: &'a (dyn Cancellable + Send + Sync),
+    ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
+        Box::pin(async {
+            fault_at("probe");
+            Ok(ProbeResponse { states: Vec::new() })
+        })
     }
 }
 
@@ -611,7 +685,14 @@ pub extern "C" fn heph_plugin_create(
         ]
         .into_iter()
         .collect();
+        let provider = if provider_fault() {
+            let p: Arc<dyn Provider> = Arc::new(FaultProvider);
+            stabby::option::Option::Some(make_dyn_plugin_provider(&cfg.name, p))
+        } else {
+            stabby::option::Option::None()
+        };
         Ok(PluginComponents {
+            provider,
             drivers,
             ..PluginComponents::empty()
         })
