@@ -390,9 +390,10 @@ message FixesNotWritten {
     KIND_UNSPECIFIED = 0;
     // The moved-source guard's refusal, its own sentence.
     KIND_REFUSED = 1;
-    // The write, or the collect of the fixes, failed. The host reads an
-    // unspecified or unknown kind as this.
+    // The write, or the collect of the fixes, failed.
     KIND_WRITE_FAILED = 2;
+    // The host reads an unspecified or unknown kind as a fact of no known
+    // kind: the record's generic row, its cause `unknown`.
   }
   Kind kind = 1;
   // The refusal, or the write's error.

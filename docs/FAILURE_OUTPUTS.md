@@ -218,7 +218,9 @@ A cdylib driver's after-exit failure crosses the plugin ABI typed (0.22.0):
 write-back wrote nothing in fields of their own, outside the message. The
 host joins them back as the contexts a builtin driver's run carries, so a
 cdylib driver's after-exit failure gets the same lines of its own, and is
-not said again under the streamed line.
+not said again under the streamed line. A write-back fact of a kind this
+heph does not know, from a newer plugin, gets the generic row with its
+`cause` `unknown`, as a newer heph's cause does.
 
 A script reading either shape can rely on the order of the rows and on their
 labels (`full log:`, `outputs:`, `took down:`, `fixes written:`, …): those

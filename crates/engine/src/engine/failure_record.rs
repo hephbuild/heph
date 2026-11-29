@@ -345,10 +345,18 @@ fn compact_with(
                 ))
             )
         })
-        && let Some(hcore::events::FixesData::NotWritten { detail, .. }) =
+        && let Some(hcore::events::FixesData::NotWritten { detail, cause, .. }) =
             rec.left_behind.as_mut().and_then(|l| l.fixes.as_mut())
     {
         *detail = Some(why.detail().to_owned());
+        // A newer plugin's kind this build does not know: the slot's
+        // `WriteFailed` was inferred from the line's presence alone, so the
+        // record says the cause is unknown and gets the generic row.
+        if matches!(why, hplugin::error::FixesNotWrittenWhy::Unknown(_))
+            && *cause == Some(hcore::events::NotWrittenCause::WriteFailed)
+        {
+            *cause = Some(hcore::events::NotWrittenCause::Unknown);
+        }
     }
 
     bound(scrubbed(rec, &clean))
@@ -1403,6 +1411,23 @@ mod tests {
         assert!(detail.starts_with("create output tar: y"), "{detail}");
         assert!(detail.len() <= CAUSE_CAP, "{}", detail.len());
         assert!(rec.diagnostic.truncated, "the cut is said");
+
+        // A line of a kind this build does not know (a newer plugin's,
+        // across the ABI) keeps its detail, and its cause is unknown: the
+        // generic row, not the write-failed one.
+        let unknown = of(&exited()
+            .context(slot(Some(FailureFixes::NotWritten(
+                FixesNotWritten::WriteFailed,
+            ))))
+            .context(FixesNotWrittenWhy::Unknown("quota exceeded".into())));
+        assert_eq!(
+            unknown.left_behind.and_then(|l| l.fixes),
+            Some(hcore::events::FixesData::NotWritten {
+                reason: FixesNotWritten::WriteFailed.to_string(),
+                detail: Some("quota exceeded".into()),
+                cause: Some(hcore::events::NotWrittenCause::Unknown),
+            })
+        );
 
         // CQ M1: under `--frozen` (or a signal) nothing was attempted, so a
         // collect's error is no detail under that reason.

@@ -1016,6 +1016,12 @@ pub enum FixesNotWrittenWhy {
     /// (I7). `Display` says it as `in_place fixes not written: <why>`, so
     /// the box's message names what the error is about.
     WriteFailed(String),
+    /// A kind this build does not know, from a newer plugin across the ABI
+    /// (`RunFailure.fixes_not_written`). Nothing was written; the record
+    /// gets the generic row, its cause
+    /// [`Unknown`](hcore::events::NotWrittenCause::Unknown). `Display` says
+    /// it as [`WriteFailed`](Self::WriteFailed) does.
+    Unknown(String),
 }
 
 impl FixesNotWrittenWhy {
@@ -1024,7 +1030,7 @@ impl FixesNotWrittenWhy {
     /// (the line above says the fixes were not written).
     pub fn detail(&self) -> &str {
         match self {
-            Self::Refused(why) | Self::WriteFailed(why) => why,
+            Self::Refused(why) | Self::WriteFailed(why) | Self::Unknown(why) => why,
         }
     }
 }
@@ -1033,7 +1039,9 @@ impl fmt::Display for FixesNotWrittenWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(why) => f.write_str(why),
-            Self::WriteFailed(why) => write!(f, "in_place fixes not written: {why}"),
+            Self::WriteFailed(why) | Self::Unknown(why) => {
+                write!(f, "in_place fixes not written: {why}")
+            }
         }
     }
 }

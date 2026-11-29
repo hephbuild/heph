@@ -2291,6 +2291,9 @@ pub fn run_failure_to_pb(err: &anyhow::Error, message: String) -> pb::RunFailure
         let (kind, why) = match why {
             FixesNotWrittenWhy::Refused(why) => (Kind::Refused, why),
             FixesNotWrittenWhy::WriteFailed(why) => (Kind::WriteFailed, why),
+            // One this build read from a newer peer: forwarded as no kind,
+            // which the receiver reads back as unknown.
+            FixesNotWrittenWhy::Unknown(why) => (Kind::Unspecified, why),
         };
         failure.fixes_not_written = pb::FixesNotWritten {
             kind: Some(EnumValue::Known(kind)),
@@ -2418,12 +2421,18 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
         .and_then(|w| Some((w.kind, w.why.filter(|s| !s.is_empty())?)))
     {
         None => err,
-        // A refusal stays one. Any other kind, an absent or unknown one
-        // among them, is a write that failed: nothing was written either way.
-        Some((Some(EnumValue::Known(pb::fixes_not_written::Kind::Refused)), why)) => {
-            err.context(hplugin::error::FixesNotWrittenWhy::Refused(why))
-        }
-        Some((_, why)) => err.context(hplugin::error::FixesNotWrittenWhy::WriteFailed(why)),
+        // Each known kind as itself. An absent, unspecified or unknown one
+        // (a newer plugin's) is a fact of no known kind: the record's
+        // generic row, never a guess at one of ours.
+        Some((kind, why)) => err.context(match kind {
+            Some(EnumValue::Known(pb::fixes_not_written::Kind::Refused)) => {
+                hplugin::error::FixesNotWrittenWhy::Refused(why)
+            }
+            Some(EnumValue::Known(pb::fixes_not_written::Kind::WriteFailed)) => {
+                hplugin::error::FixesNotWrittenWhy::WriteFailed(why)
+            }
+            _ => hplugin::error::FixesNotWrittenWhy::Unknown(why),
+        }),
     };
     match failure_out_not_kept.filter(|s| !s.is_empty()) {
         Some(why) => err.context(hplugin::error::FailureOutNotKept(why)),
@@ -4442,8 +4451,9 @@ nested: { a: 1, b: [x, y] }
 
     /// U43: `RunFailure.fixes_not_written` (9) crosses typed, each kind as
     /// itself: the host's error carries the same `FixesNotWrittenWhy`, the
-    /// message does not say it a second time, and an unknown or absent kind
-    /// reads as a write that failed.
+    /// message does not say it a second time. An absent, unspecified or
+    /// unknown kind (a newer plugin's) is a fact of no known kind, never a
+    /// guess at one; an absent field 9, or an empty why, is no fact.
     #[test]
     fn run_failure_fixes_not_written_roundtrip() {
         use hplugin::error::FixesNotWrittenWhy as Why;
@@ -4451,6 +4461,7 @@ nested: { a: 1, b: [x, y] }
             hcore::hmemoizer::downcast_chain_ref::<Why>(e).map(|w| match w {
                 Why::Refused(why) => ("refused", why.clone()),
                 Why::WriteFailed(why) => ("write_failed", why.clone()),
+                Why::Unknown(why) => ("unknown", why.clone()),
             })
         };
         for (why, kind) in [
@@ -4489,14 +4500,27 @@ nested: { a: 1, b: [x, y] }
             let back = run_failure_from_pb(via_bytes(&wire));
             assert_eq!(
                 kind_of(&back),
-                Some(("write_failed", "moved".to_owned())),
+                Some(("unknown", "moved".to_owned())),
                 "{kind:?}"
+            );
+            // Forwarded again, it stays of no known kind.
+            let again = run_failure_to_pb(&back, run_failure_message(&back));
+            assert_eq!(
+                kind_of(&run_failure_from_pb(via_bytes(&again))),
+                Some(("unknown", "moved".to_owned())),
+                "{kind:?}, forwarded"
             );
         }
         if let Some(w) = wire.fixes_not_written.as_option_mut() {
             w.why = Some(String::new());
         }
         assert_eq!(kind_of(&run_failure_from_pb(via_bytes(&wire))), None);
+        // A peer that never sets field 9: no fact.
+        let bare = exited_with_after_exit(None, None);
+        let wire = run_failure_to_pb(&bare, run_failure_message(&bare));
+        assert!(wire.fixes_not_written.as_option().is_none());
+        let back = run_failure_from_pb(via_bytes(&wire));
+        assert_eq!(kind_of(&back), None);
     }
 
     /// `b` with every top-level field numbered in `drop` removed, the rest

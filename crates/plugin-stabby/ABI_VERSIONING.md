@@ -273,8 +273,9 @@ skipped in silence.
   failed after the process's exit typed: `RunFailure.failure_out_not_kept`
   (8, the `failure_out not kept: <why>` context's why) and
   `RunFailure.fixes_not_written` (9, a `FixesNotWritten` of kind `REFUSED` or
-  `WRITE_FAILED` and its why; an absent or unknown kind is read as
-  `WRITE_FAILED`). The SDK fills them from the same `FailureOutNotKept` and
+  `WRITE_FAILED` and its why; an absent, unspecified or unknown kind is a
+  fact of no known kind, which the record tells in its generic row with the
+  cause `unknown`; an absent field 9 is no fact). The SDK fills them from the same `FailureOutNotKept` and
   `FixesNotWrittenWhy` contexts a builtin driver joins, and leaves them out
   of `message`; the host joins them back as those contexts, so a cdylib
   driver's after-exit failure gets its lines of their own as a builtin's
