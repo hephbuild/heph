@@ -41,6 +41,7 @@ mod json_print_gate;
 mod lint_gate;
 mod log_cmd;
 mod lsp_lifecycle;
+mod missing_target_cli;
 mod plugin_agnostic_gate;
 mod resources_gate;
 mod run_outputs_cli;
