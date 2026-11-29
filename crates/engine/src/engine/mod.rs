@@ -67,6 +67,7 @@ mod cache_db_space;
 pub(crate) mod local_cache_test_double;
 mod local_cache_tmp;
 mod not_found;
+pub use not_found::MissingTarget;
 mod packages;
 mod remote_cache;
 mod states;

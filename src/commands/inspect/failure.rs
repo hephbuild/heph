@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
-use crate::commands::utils::parse_addr_arg;
+use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::Engine;
 use crate::engine::failure_slot::{FILE_ADDR_PREFIX, FIXES, FailureSlots, LOG, OUT, SlotManifest};
 use crate::htaddr::Addr;
@@ -287,7 +287,21 @@ async fn execute_async(
 ) -> anyhow::Result<()> {
     let addr = parse_addr_arg(&args.addr)?;
     let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
+    // The slot first: a recorded failure prints without resolving anything,
+    // a stale slot of a since-deleted target included.
     let view = inspect_view(&engine, &addr)?;
+    if view.is_none() {
+        // No record: a target that does not exist reads as in every other
+        // `inspect` (GRAPH-13), and under `--json` prints `null` first, as
+        // `inspect spec` does. Cancelled by the first ctrl-c.
+        let rs = engine.new_state();
+        if let Err(missing) = require_target(&engine, &rs, &addr).await {
+            if args.out.enabled() {
+                args.out.null(&|| rs.ctoken().is_cancelled())?;
+            }
+            return Err(missing);
+        }
+    }
     let mut stdout = std::io::BufWriter::new(std::io::stdout());
     print_to(
         &args.out,

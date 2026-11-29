@@ -29,7 +29,9 @@ flags, and any of them exits 2 (see "Commands without JSON").
   its contract: a list with nothing in it is `[]`, and a record with nothing to
   report is `null` with exit 0 (`inspect failure` of a target with no
   recorded failure: one that never failed, or one skipped because a
-  dependency failed, since only a culprit keeps a record).
+  dependency failed, since only a culprit keeps a record). A target that
+  does not exist is `null` with exit 1 (see "An address that does not
+  exist").
 - **Whitespace.** On a terminal the document is pretty-printed. Piped, a
   record is one compact line, and a list is `[`, then one compact element per
   line, then `]`, so `grep` and `head` work on it line by line. What is printed
@@ -156,8 +158,8 @@ the document, inside heph: no `jq` needs to be installed.
 | Code | When |
 |---|---|
 | the command's own | the document was printed; a command's exit code is the same with or without the flags (`auth status` is non-zero unless every row is `ok`, `tool codegen … --check` exits 1 on findings and still prints its record) |
-| 0 | `--fields help`; a reader closed the pipe; `inspect failure` of a target with no recorded failure, which prints `null` (its text form exits 1, the one command whose code differs) |
-| 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran |
+| 0 | `--fields help`; a reader closed the pipe; `inspect failure` of an existing target with no recorded failure, which prints `null` (its text form exits 1, the one command whose code differs) |
+| 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran; an exact address that does not exist, after `[]` or `null` (see "An address that does not exist" under Commands) |
 | 2 | an unknown `--fields` name, or an output flag on a command without JSON (or on a `run` of an entrypoint), all usage errors refused before anything runs |
 | 130 | Ctrl-C stopped a running `--jq` filter, one that never produces included |
 
@@ -383,6 +385,11 @@ does not evaluate still leaves that package a gap.
   `file`), and `hashin` and `failed_at` on every failure before the run. A
   reader that indexes them must accept `null`. See `heph inspect failure`
   below.
+- `heph inspect failure --json <addr>` for a target that does not exist
+  still prints `null`, but exits 1 with `error: no target …` on stderr. It
+  exited 0, as for a target with no failure recorded; a script that read
+  exit 0 as "no failure" must now tell exit 1 apart (see "An address that
+  does not exist").
 - A cancelled command (Ctrl-C, SIGTERM or SIGHUP) exits 130, also when a
   failure had already failed it. It exited 1. A cancel that `--fail-fast` made
   after a failure is not a user's, and exits 1.
@@ -451,7 +458,8 @@ has the example).
 answers with the file's record: `addr` null, `file` `d/BUILD`. It answers for
 culprits only: for a target skipped because a dependency failed it prints
 `null` (exit 0), as for one that never failed. The run's own `--json` carries
-the skipped target's `root` and `path`.
+the skipped target's `root` and `path`. For a target that does not exist it
+prints `null` and exits 1 (see "An address that does not exist").
 
 ### `heph query` on a broken source file
 
@@ -460,6 +468,40 @@ file does not evaluate prints `[]`, a closed list, and exits 1 with
 the file's failure box on stderr, as `heph run` does. It does not report a
 selection gap: the address named one package, and that package's file is the
 culprit.
+
+### An address that does not exist
+
+`heph query <addr>` naming an exact address, and every `inspect` command that
+takes one (`spec`, `def`, `deps`, `revdeps`, `path`, `hashin`, `hashout`,
+`outputs`, `failure`), first checks that the target exists. When it does not, the
+command prints `[]` (a list) or `null` (a record: `inspect spec`, `inspect
+def` and `inspect failure`), and exits 1 with `error: no target `x` in
+package //p` and its suggestions on stderr. `inspect failure` reads the
+failure slot first and checks only when there is none, so a slot still
+recorded for a target since deleted prints as any other.
+
+So the exit code tells the two empty answers apart: `[]` with exit 1 means
+the address was not found, and `[]` with exit 0 means the target exists and
+has nothing to list (no deps, no dependents). Likewise `inspect failure`'s
+`null`: exit 1 for a target that does not exist, exit 0 for one with no
+recorded failure. Before contract 2, `query` and
+`inspect revdeps` printed `[]`, and `inspect failure` printed `null`, and
+each exited 0 for a missing target.
+
+### `heph inspect deps`
+
+One element per input the target's def declares, in the order it declares
+them.
+
+| Field | Meaning |
+|---|---|
+| `ref` | the input's reference: the target, with its output group and filters when it names any (`//pkg:name\|out`) |
+| `missing` | why the ref resolves to no target (`no target `x` in package //p`); null when it resolves. Its wording is not contract: branch on null |
+
+A target with a declared dep that does not exist still lists its deps: the
+list holds every ref of the target's own def, with `missing` set on each that
+does not resolve, and is closed. The command then exits 1 with the first
+missing ref's error. Every `missing` is null on a run that exits 0.
 
 ### Commands without JSON
 

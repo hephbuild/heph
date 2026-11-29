@@ -231,7 +231,7 @@ fn shown_message(rec: &FailureRecord) -> Option<&str> {
 
 /// A hint as a row: a near-miss name as the question it answers, any other
 /// kind as its own sentence.
-fn hint_text(h: &Hint, ctx: &RenderCtx) -> String {
+pub fn hint_text(h: &Hint, ctx: &RenderCtx) -> String {
     let text = message(&h.text, &ctx.redact, &ctx.rel);
     match h.kind {
         HintKind::DidYouMean => format!("did you mean `{text}`?"),
