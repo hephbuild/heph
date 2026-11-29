@@ -13,11 +13,14 @@
 //! `log_capture` in gated phases, for `run_log.rs`'s `log_capture_streams_live`.
 //!
 //! The fourth, `hostpaths`, declares the host path its target names, for
-//! `plugin_dylib.rs`'s `cdylib_host_paths_cross_abi`; [`OLD_ABI_ENV`] makes
-//! the whole cdylib report ABI 0.21.1, as a plugin from before host paths.
+//! `plugin_dylib.rs`'s `cdylib_host_paths_reach_the_manifest`.
+//! [`OLD_ABI_ENV`] makes the whole cdylib report ABI 0.21.5, a plugin from
+//! before the 0.22 minimum.
 //!
 //! The fifth, `fault`, panics in the call [`FAULT_ENV`] names, for
-//! `plugin_dylib.rs`'s seam-panic rows.
+//! `plugin_dylib.rs`'s seam-panic rows; the same knob makes the create
+//! itself panic or fail, and set to `get` or `probe` exports a provider
+//! that panics in that call.
 //!
 //! The first driver, `tool`: its own `parse` declares the entrypoint (no exec
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
@@ -49,10 +52,22 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverSchema,
     ParseRequest, ParseResponse, Resources, RunStdio, TargetAddr,
 };
+use hplugin::provider::{
+    ConfigRequest as ProviderConfigRequest, ConfigResponse as ProviderConfigResponse, GetError,
+    GetRequest, GetResponse, ListPackageResponse, ListPackagesRequest, ListRequest, ListResponse,
+    ProbeRequest, ProbeResponse, Provider,
+};
 use plugin_sdk::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{create_config_from_bytes, named_managed_driver};
+use plugin_sdk::stabby::{create_entry, make_dyn_plugin_provider, named_managed_driver};
 use std::ffi::OsString;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+/// [`futures::future::BoxFuture`], spelled out: the [`Provider`] trait's
+/// return type, without the dependency.
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const SCRIPT: &str = r#"
 tty=no
@@ -361,14 +376,14 @@ async fn wait_for_gate(gate: std::path::PathBuf) -> anyhow::Result<()> {
     rx.await.context("stream: the gate thread ended")?
 }
 
-/// Set in heph's environment, this cdylib reports ABI `0.21.1` instead of its
-/// own, and its `hostpaths` driver behaves as a plugin from before 0.21.3: it
-/// declares no host paths. A test fixture's knob, read from the process
-/// environment it shares with the host; a real plugin assumes nothing there.
-const OLD_ABI_ENV: &str = "HEPH_TEST_PLUGIN_ABI_0_21_1";
+/// Set in heph's environment, this cdylib reports ABI `0.21.5` instead of its
+/// own: a plugin from before create errors, which the 0.22 minimum refuses.
+/// A test fixture's knob, read from the process environment it shares with
+/// the host; a real plugin assumes nothing there.
+const OLD_ABI_ENV: &str = "HEPH_TEST_PLUGIN_ABI_0_21";
 
-/// An ABI from before host paths (0.21.3).
-const OLD_ABI: &std::ffi::CStr = c"0.21.1";
+/// The last ABI before create errors (0.22.0).
+const OLD_ABI: &std::ffi::CStr = c"0.21.5";
 
 fn old_abi() -> bool {
     std::env::var_os(OLD_ABI_ENV).is_some()
@@ -376,8 +391,16 @@ fn old_abi() -> bool {
 
 /// Set in heph's environment to `config`, `parse`, `apply_transitive` or
 /// `run`, the `fault` driver panics in that call, with the payload
-/// `fault: <call> exploded`: `plugin_dylib.rs`'s seam-panic rows. Unset, it
-/// is a driver whose target builds nothing. Read like [`OLD_ABI_ENV`].
+/// `fault: <call> exploded`: `plugin_dylib.rs`'s seam-panic rows. Set to
+/// `get` or `probe`, the cdylib also exports [`FaultProvider`], which panics
+/// in that call with the same payload. Set to
+/// `create_panic` or `create_error`, the cdylib's create panics (`fault:
+/// create_panic exploded`) or fails (`fault: create failed`); set to
+/// `create_log`, the create logs `fault: create logged` at `warn` (target
+/// `plugin_entrypoint_test_cdylib`) and succeeds, which only reaches stderr
+/// if the host installed its log sink and filter before calling create.
+/// Unset, `fault` is a driver whose target builds nothing. Read like
+/// [`OLD_ABI_ENV`].
 const FAULT_ENV: &str = "HEPH_TEST_PLUGIN_FAULT";
 
 /// Panic when [`FAULT_ENV`] names `call`.
@@ -461,6 +484,65 @@ impl ManagedDriver for Fault {
     ) -> anyhow::Result<ManagedRunResponse> {
         fault_at("run");
         Ok(ManagedRunResponse::default())
+    }
+}
+
+/// The provider [`FAULT_ENV`] makes panic, exported only while the knob is
+/// `get` or `probe` ([`provider_fault`]) so that no other workspace consults
+/// it. It provides nothing: every listing is empty, a `get` finds nothing,
+/// a `probe` reports no state, unless the knob names that call.
+struct FaultProvider;
+
+/// The provider's fault, when [`FAULT_ENV`] names one of its calls.
+fn provider_fault() -> bool {
+    std::env::var(FAULT_ENV).is_ok_and(|v| v == "get" || v == "probe")
+}
+
+type Listed<T> = anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<T>> + Send>>;
+
+impl Provider for FaultProvider {
+    fn config(&self, _req: ProviderConfigRequest) -> anyhow::Result<ProviderConfigResponse> {
+        Ok(ProviderConfigResponse {
+            name: String::new(),
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        _req: ListRequest,
+        _ct: &'a (dyn Cancellable + Send + Sync),
+    ) -> BoxFuture<'a, Listed<ListResponse>> {
+        Box::pin(async { Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>) })
+    }
+
+    fn list_packages<'a>(
+        &'a self,
+        _req: ListPackagesRequest,
+        _ct: &'a (dyn Cancellable + Send + Sync),
+    ) -> BoxFuture<'a, Listed<ListPackageResponse>> {
+        Box::pin(async { Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>) })
+    }
+
+    fn get<'a>(
+        &'a self,
+        _req: GetRequest,
+        _ct: &'a (dyn Cancellable + Send + Sync),
+    ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
+        Box::pin(async {
+            fault_at("get");
+            Err(GetError::NotFound)
+        })
+    }
+
+    fn probe<'a>(
+        &'a self,
+        _req: ProbeRequest,
+        _ct: &'a (dyn Cancellable + Send + Sync),
+    ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
+        Box::pin(async {
+            fault_at("probe");
+            Ok(ProbeResponse { states: Vec::new() })
+        })
     }
 }
 
@@ -568,13 +650,9 @@ impl ManagedDriver for HostPaths {
         if !std::path::Path::new(path).exists() {
             std::fs::write(path, b"").with_context(|| format!("create {path}"))?;
         }
-        let host_paths = if old_abi() {
-            Vec::new()
-        } else {
-            vec![hplugin::driver::HostPath::from_path(std::path::Path::new(
-                path,
-            ))?]
-        };
+        let host_paths = vec![hplugin::driver::HostPath::from_path(std::path::Path::new(
+            path,
+        ))?];
         Ok(ManagedRunResponse {
             host_paths,
             artifacts: vec![],
@@ -584,37 +662,41 @@ impl ManagedDriver for HostPaths {
 
 /// Stable ABI create entry. The create config also records the host's
 /// capabilities for the SDK, which refuses an entrypoint on a host without
-/// them.
+/// them. A driver that fails to export (a `fault` whose `config()` panics)
+/// fails the create, and with it the plugin's load.
 #[stabby::export]
 pub extern "C" fn heph_plugin_create(
     cfg: stabby::vec::Vec<u8>,
     _functions: DynFunctionRegistry,
 ) -> PluginComponents {
-    let mut drivers = stabby::vec::Vec::new();
-    let created = create_config_from_bytes(&cfg).map(|cfg| {
-        [
-            named_managed_driver(&cfg.name, Tool),
-            named_managed_driver(&cfg.name, Allot),
-            named_managed_driver(&cfg.name, Stream),
-            named_managed_driver(&cfg.name, HostPaths),
-            named_managed_driver(&cfg.name, Fault),
+    create_entry(&cfg, |cfg| {
+        fault_at("create_panic");
+        match std::env::var(FAULT_ENV).as_deref() {
+            Ok("create_error") => anyhow::bail!("fault: create failed"),
+            Ok("create_log") => tracing::warn!("fault: create logged"),
+            _ => {}
+        }
+        let drivers = [
+            named_managed_driver(&cfg.name, Tool)?,
+            named_managed_driver(&cfg.name, Allot)?,
+            named_managed_driver(&cfg.name, Stream)?,
+            named_managed_driver(&cfg.name, HostPaths)?,
+            named_managed_driver(&cfg.name, Fault)?,
         ]
-    });
-    // The create entry cannot fail across the ABI; the workspace then fails
-    // on the first target naming a driver that is missing ("unknown driver").
-    // Each driver on its own: a `fault` whose `config()` panics leaves the
-    // others registered.
-    match created {
-        Ok(created) => created.into_iter().for_each(|d| match d {
-            Ok(d) => drivers.push(d),
-            Err(e) => tracing::error!(error = %format!("{e:#}"), "entrypoint test plugin: create"),
-        }),
-        Err(e) => tracing::error!(error = %format!("{e:#}"), "entrypoint test plugin: create"),
-    }
-    PluginComponents {
-        drivers,
-        ..PluginComponents::empty()
-    }
+        .into_iter()
+        .collect();
+        let provider = if provider_fault() {
+            let p: Arc<dyn Provider> = Arc::new(FaultProvider);
+            stabby::option::Option::Some(make_dyn_plugin_provider(&cfg.name, p))
+        } else {
+            stabby::option::Option::None()
+        };
+        Ok(PluginComponents {
+            provider,
+            drivers,
+            ..PluginComponents::empty()
+        })
+    })
 }
 
 // The host entries `plugin_sdk::export_host_entries!` exports, written out:

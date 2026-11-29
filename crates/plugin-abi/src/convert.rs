@@ -2044,6 +2044,52 @@ pub fn error_from_pb(e: pb::Error, stage: Stage) -> anyhow::Error {
     error_from_pb_of(e, stage, None)
 }
 
+// ---- Create (since 0.22.0) ----
+
+/// The `PluginComponents.meta` of a create entry that failed with `err` (an
+/// error it returned, or the text of a panic it caught): its whole chain,
+/// and its [`Diagnostic`] when it carries one.
+pub fn create_error_meta(err: &anyhow::Error) -> pb::CreateMeta {
+    pb::CreateMeta {
+        error: error_to_pb(pb::error::Kind::Other, err).into(),
+        ..Default::default()
+    }
+}
+
+/// The host's error for the `PluginComponents.meta` that `plugin`'s create
+/// entry returned, or `None` for a create that succeeded (no bytes, or no
+/// `error`).
+///
+/// The plugin's text is the host's to bound: its message is escaped and
+/// capped at [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP), and its
+/// diagnostic decoded at [`Stage::Config`], the plugin's configuration,
+/// as every plugin diagnostic is ([`plugin_error_of`]). Bytes that do not
+/// decode are an error too: a 0.22 plugin writes nothing else there, and a
+/// load that cannot say whether the create failed must not go on as if it
+/// had not.
+pub fn create_error_from_meta(meta: &[u8], plugin: &str) -> anyhow::Result<Option<anyhow::Error>> {
+    if meta.is_empty() {
+        return Ok(None);
+    }
+    let m = crate::decode::<pb::CreateMeta>(meta)
+        .context("decoding the create entry's PluginComponents.meta")?;
+    let Some(e) = m.error.into_option() else {
+        return Ok(None);
+    };
+    let mut cut = false;
+    let message = hcore::diagnostic::bound_text(
+        e.message.as_deref().unwrap_or_default(),
+        hcore::diagnostic::MESSAGE_CAP,
+        &mut cut,
+    );
+    Ok(Some(plugin_error_of(
+        message,
+        e.diagnostic,
+        Stage::Config,
+        Some(plugin),
+    )))
+}
+
 /// A run's failure as the wire carries it: `message` (the plugin's whole
 /// rendered chain), its [`Diagnostic`] when it carries one, plus the process
 /// exit and the
