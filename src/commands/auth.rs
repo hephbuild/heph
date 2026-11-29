@@ -124,9 +124,9 @@ pub struct LoginArgs {
     /// Credential to sign in to. Defaults to every one that has gone stale.
     #[arg(value_name = "TARGET_ADDRESS")]
     pub addr: Option<String>,
-    /// Sign in again even where the current session still works, and forget
-    /// what heph has cached for the credential — to switch accounts, or when a
-    /// session is broken in a way heph cannot see.
+    /// Sign in again even where the session still works, forgetting what heph cached for the credential
+    ///
+    /// To switch accounts, or when a session is broken in a way heph cannot see.
     #[arg(long, short)]
     pub force: bool,
     #[command(flatten)]

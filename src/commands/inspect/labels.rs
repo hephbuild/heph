@@ -11,10 +11,9 @@ use crate::tui::{BufferedStdout, LogSink};
 pub struct Args {
     /// Package matcher (defaults to all packages)
     pub matcher: Option<String>,
-    /// Exact: only labels of targets that exist, at the cost of resolving
-    /// every target. Without it, labels come from what providers list — fast,
-    /// but a label carried only by a listed target that does not resolve (a Go
-    /// `test` in a package without tests) is printed too.
+    /// Only labels of targets that exist, at the cost of resolving every target
+    ///
+    /// Without it, labels come from provider listings: fast, but a listed target that does not resolve adds its labels.
     #[arg(long)]
     pub exact: bool,
     #[command(flatten)]

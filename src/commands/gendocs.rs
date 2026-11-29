@@ -443,4 +443,68 @@ mod tests {
         let cmd = clap::Command::new("bare");
         assert!(flags_table(&cmd).is_none());
     }
+
+    /// The flags whose `--help` text is longer than [`MAX_HELP_LINES`] lines, or
+    /// has a line longer than [`MAX_HELP_LINE`] characters, as `path arg: why`.
+    fn long_flag_help(cmd: &clap::Command, path: &str, out: &mut Vec<String>) {
+        for arg in cmd.get_arguments().filter(|a| !a.is_hide_set()) {
+            let Some(help) = arg.get_long_help().or_else(|| arg.get_help()) else {
+                continue;
+            };
+            let help = help.to_string();
+            let lines: Vec<&str> = help.lines().filter(|l| !l.trim().is_empty()).collect();
+            let widest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+            if lines.len() > MAX_HELP_LINES || widest > MAX_HELP_LINE {
+                out.push(format!(
+                    "{path} {}: {} lines, widest {widest}",
+                    arg.get_id(),
+                    lines.len()
+                ));
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            long_flag_help(sub, &format!("{path} {}", sub.get_name()), out);
+        }
+    }
+
+    const MAX_HELP_LINES: usize = 2;
+    const MAX_HELP_LINE: usize = 160;
+
+    /// `--help` says how to use a flag in one or two lines; why it is shaped the
+    /// way it is lives in `docs/` (CLI-23). `heph run --help` was 349 lines, with
+    /// allocator deadlocks and a unit test's name in it, and the usage line was
+    /// hard to find. clap does not wrap (no `wrap_help`), so a doc paragraph is
+    /// one line of `--help`, and the width cap keeps one paragraph from holding
+    /// what used to be five.
+    #[test]
+    fn help_has_at_most_two_lines_per_flag() {
+        let mut long = Vec::new();
+        long_flag_help(&cli_command(), BIN, &mut long);
+        assert!(
+            long.is_empty(),
+            "flag help over {MAX_HELP_LINES} lines or {MAX_HELP_LINE} columns; move the \
+             rationale into docs/ and keep what the user needs to use the flag:\n{}",
+            long.join("\n")
+        );
+    }
+
+    /// A script reading `heph run --json` must learn from `--help` that a list
+    /// cut short has no `]`, and that the exit code says so (P8, P16).
+    #[test]
+    fn run_json_help_says_an_incomplete_list_is_left_open() {
+        let root = cli_command();
+        let run = root.find_subcommand("run").expect("run");
+        let json = run
+            .get_arguments()
+            .find(|a| a.get_id() == "json")
+            .expect("run --json");
+        let help = json
+            .get_long_help()
+            .or_else(|| json.get_help())
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        for needle in ["without its `]`", "stderr says why", "exits non-zero"] {
+            assert!(help.contains(needle), "{needle:?} missing from:\n{help}");
+        }
+    }
 }
