@@ -329,6 +329,53 @@ async fn a_listing_that_needs_a_callback_suggests_nothing() {
     assert!(f.record.diagnostic.hints.is_empty(), "{}", text(&f));
 }
 
+/// Review round 2 (#716): the not-found listing is bounded by
+/// `LISTING_TIMEOUT`. A listing slower than that suggests nothing (fail
+/// closed), and the failure is recorded once the bound passes, not once the
+/// listing would have finished. The same provider listing promptly
+/// suggests, so the empty hints are the timeout's.
+#[tokio::test]
+async fn a_slow_listing_times_out_and_suggests_nothing() {
+    let slow = std::time::Duration::from_secs(30);
+    let prompt = |slow_list| {
+        faulty(
+            vec![bash("//p:build", &[])],
+            heph::engine::fault_provider::Faults {
+                slow_list,
+                ..Default::default()
+            },
+        )
+    };
+    let (ws, _) = prompt(None);
+    let f = missing(&ws, "//p:biuld").await;
+    assert_eq!(
+        hints(&f, HintKind::DidYouMean),
+        ["//p:build"],
+        "{}",
+        text(&f)
+    );
+
+    let (ws, lists) = prompt(Some(("p".to_owned(), slow)));
+    let started = std::time::Instant::now();
+    let f = missing(&ws, "//p:biuld").await;
+    let took = started.elapsed();
+    assert!(
+        lists.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the listing ran"
+    );
+    assert!(
+        took < slow / 2,
+        "the failure waited {took:?} on its suggestion's listing"
+    );
+    assert_eq!(
+        f.record.diagnostic.message,
+        "target not found: //p:biuld",
+        "{}",
+        text(&f)
+    );
+    assert!(f.record.diagnostic.hints.is_empty(), "{}", text(&f));
+}
+
 /// D4 on a declared dependency: the declarer's record names the nearest
 /// target in the dependency's package, and lists nothing (hints only).
 #[tokio::test]

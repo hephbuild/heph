@@ -11,8 +11,8 @@
 //! Fail closed (I4): the listing runs with a [`ListingExecutor`], which
 //! refuses every callback, so it can never build and a provider that needs a
 //! callback to list (go reads `states_under` for its variants) fails its
-//! listing rather than list a short set; a listing that failed or skipped a
-//! provider suggests nothing; the package walk (`list_packages`) is never
+//! listing rather than list a short set; a listing that failed, skipped a
+//! provider or ran past [`LISTING_TIMEOUT`] suggests nothing; the package walk (`list_packages`) is never
 //! called, only the request's memoized walks are read.
 
 use crate::engine::Engine;
@@ -63,6 +63,16 @@ impl ProviderExecutor for ListingExecutor {
 /// The most target names a root not-found lists.
 pub(crate) const LISTED: usize = 5;
 
+/// How long a not-found's listing may take before it is abandoned and
+/// suggests nothing (fail closed, I4). The failed target's record, and
+/// every dependent's, waits for it, so the bound is small. The `get` that
+/// just reported the target missing evaluated its package, so a provider
+/// that keeps its evaluation answers the listing in milliseconds, and 250 ms
+/// leaves room for a loaded machine. A provider that lists through a
+/// callback already fails closed ([`ListingExecutor`]); this bounds one that
+/// is merely slow.
+pub(crate) const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// One package's target names, sorted and deduped, as every provider listed
 /// them; `None` when a provider's probe or listing failed, so the names may
 /// be short. Loaded at most once per package per request.
@@ -76,16 +86,23 @@ impl Engine {
     ///
     /// A package over [`CANDIDATES_CAP`](hcore::suggest::CANDIDATES_CAP)
     /// targets keeps no names (nothing would be suggested from them), so
-    /// its listing is never copied or sorted.
+    /// its listing is never copied or sorted. A listing over
+    /// [`LISTING_TIMEOUT`] is dropped and keeps none either, for the rest of
+    /// the request.
     pub(crate) async fn load_not_found(self: &Arc<Self>, rs: &Arc<RequestState>, pkg: &PkgBuf) {
         let cell = rs.not_found_cell(pkg);
         cell.get_or_init(|| async {
             let refusing: Arc<dyn ProviderExecutor> = Arc::new(ListingExecutor);
-            let scan = Arc::clone(self)
-                .scan_package(rs, &refusing, pkg.clone(), true)
-                .await
-                .ok()
-                .filter(super::query::PackageScan::complete)?;
+            let listing = Arc::clone(self).scan_package(rs, &refusing, pkg.clone(), true);
+            let Ok(scan) = tokio::time::timeout(LISTING_TIMEOUT, listing).await else {
+                tracing::debug!(
+                    package = %pkg,
+                    timeout_ms = LISTING_TIMEOUT.as_millis(),
+                    "a not-found's listing timed out; no suggestion"
+                );
+                return None;
+            };
+            let scan = scan.ok().filter(super::query::PackageScan::complete)?;
             if scan.candidates.len() > hcore::suggest::CANDIDATES_CAP {
                 return None;
             }
