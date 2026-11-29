@@ -390,7 +390,7 @@ fn exit_code_for(
             || exit
                 .error
                 .as_ref()
-                .is_some_and(hcore::hmemoizer::only::<heph::engine::error::CancelledError>);
+                .is_some_and(commands::errors::is_cancelled);
         return if cancelled {
             commands::run::EXIT_CANCELLED
         } else {
@@ -425,10 +425,10 @@ fn exit_code_for(
     // the user then stopped too: the stop is read from the trigger, since the
     // failure boxes carry no trace of it. Without the trigger, the error must
     // be nothing but cancels (inside a `MultiError` or a memoizer-shared
-    // error included): a cancel beside a genuine failure is a sibling
-    // `--fail-fast` stopped, and that run failed, exit 1 (RUN-24).
-    let cancelled =
-        cancel_requested || hcore::hmemoizer::only::<heph::engine::error::CancelledError>(e);
+    // error included, a `.context(CancelledError)` too): a cancel beside a
+    // genuine failure is a sibling `--fail-fast` stopped, and that run
+    // failed, exit 1 (RUN-24). The engine records by the same rule (U39).
+    let cancelled = cancel_requested || commands::errors::is_cancelled(e);
     if cancelled {
         commands::run::EXIT_CANCELLED
     } else {
@@ -657,6 +657,17 @@ mod tests {
             "the shared wrapper hides the type from a plain downcast"
         );
         assert_eq!(code(behind, false), 130, "a cancel behind SharedAnyhow");
+        // A run the stop ended, its own error kept under the cancel
+        // (execute's `.context(CancelledError)`).
+        let stopped_run = || anyhow::anyhow!("boom").context(CancelledError);
+        assert_eq!(code(stopped_run(), false), 130, "a cancel as a context");
+        let stopped_runs =
+            anyhow::Error::new(hcore::hmemoizer::MultiError(vec![stopped_run(), cancel()]));
+        assert_eq!(
+            code(stopped_runs, false),
+            130,
+            "every member a cancel, one of them a context"
+        );
 
         assert_eq!(
             code(anyhow::anyhow!("boom"), true),

@@ -747,18 +747,22 @@ pub fn walk<'a, B>(
     std::ops::ControlFlow::Continue(())
 }
 
-/// Whether every failure `e` carries is a `T`: a `T` on its chain, or a
-/// [`MultiError`] on it whose members each are (through [`SharedAnyhow`]
-/// wrappers, as [`walk`] goes). An aggregate with no members is not, nor is
-/// a chain holding neither. Where [`find`] asks "is there a `T`", this asks
-/// "is there nothing else": one aggregate holding a `T` beside a genuine
-/// failure answers yes to the first and no here.
+/// Whether every failure `e` carries is a `T`: a `T` on its chain (a context
+/// added with `.context(T)` included, as [`ErrorFrame::downcast_ref`] sees
+/// it), or a [`MultiError`] on it whose members each are (through
+/// [`SharedAnyhow`] wrappers, as [`walk`] goes). An aggregate with no members
+/// is not, nor is a chain holding neither. Where [`find`] asks "is there a
+/// `T`", this asks "is there nothing else": one aggregate holding a `T`
+/// beside a genuine failure answers yes to the first and no here.
 pub fn only<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> bool {
     for item in e.chain() {
         if let Some(shared) = item.downcast_ref::<SharedAnyhow>() {
             return only::<T>(&shared.0);
         }
-        if item.is::<T>() {
+        if (ErrorFrame { level: e, item })
+            .downcast_ref::<T>()
+            .is_some()
+        {
             return true;
         }
         if let Some(multi) = item.downcast_ref::<MultiError>() {
@@ -2840,6 +2844,13 @@ mod tests {
         let m = |s: &'static str| anyhow::Error::new(Marker(s));
         assert!(only::<Marker>(&m("a").context("ctx")));
         assert!(only::<Marker>(&shared(m("a"))));
+        // A `T` added as a context over another error counts as a `T`.
+        assert!(only::<Marker>(
+            &anyhow::anyhow!("boom").context(Marker("a"))
+        ));
+        assert!(only::<Marker>(&shared(
+            anyhow::anyhow!("boom").context(Marker("a"))
+        )));
         let nested = anyhow::Error::new(MultiError(vec![
             m("a"),
             shared(anyhow::Error::new(MultiError(vec![m("b"), m("c")]))),

@@ -33,9 +33,15 @@ impl fmt::Display for CancelledError {
 
 impl std::error::Error for CancelledError {}
 
-/// True if `e` (anywhere in its source chain) is a `CancelledError`.
+/// Whether `e` is a cancel: every failure it carries is a `CancelledError`
+/// (U39). A `CancelledError` anywhere on its chain counts, a
+/// `.context(CancelledError)` over a stopped run's own error included, and
+/// so does an aggregate whose members all are; an aggregate holding a cancel
+/// beside a genuine failure (a sibling `--fail-fast` stopped) is not. The one
+/// rule for the recorded fate, the exit code and every walk that stops on a
+/// cancel ([`hcore::hmemoizer::only`]).
 pub fn is_cancelled(e: &anyhow::Error) -> bool {
-    hcore::hmemoizer::downcast_chain_ref::<CancelledError>(e).is_some()
+    hcore::hmemoizer::only::<CancelledError>(e)
 }
 
 /// A hash-only request reached a target it would have had to *build* to answer.
