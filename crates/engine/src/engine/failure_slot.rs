@@ -186,7 +186,7 @@ pub struct SlotManifest {
 
 /// What a source file's slot is cleared by ([`FailureSlots::clear`]): the
 /// packages its manifest lists, and the provider that evaluated it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FileSlot {
     /// The workspace-relative file the slot is about: compared as a string,
     /// so a clear never hashes a key.
@@ -625,10 +625,20 @@ impl FailureSlots {
         let Some(spec) = spec() else {
             return (Vec::new(), None);
         };
-        let keys = self
-            .lock_file_slots()
+        // A key's entry is one claim's slot while several are registered,
+        // and the slot on disk is whichever of them writes last: the file is
+        // selected when the entry or any of them says it evaluated again.
+        // The recheck after the wait decides on the slot they leave.
+        let files = self.lock_file_slots();
+        let claims = self.lock_claims();
+        let keys = files
             .iter()
-            .filter(|(_, f)| f.cleared_by(&spec, package))
+            .filter(|(k, f)| {
+                f.cleared_by(&spec, package)
+                    || claims
+                        .get(*k)
+                        .is_some_and(|c| c.files.iter().any(|f| f.cleared_by(&spec, package)))
+            })
             .map(|(k, _)| k.clone())
             .collect();
         (keys, Some(spec))
@@ -658,9 +668,9 @@ impl FailureSlots {
     ///
     /// Left as it is while another claim of the file is registered (this
     /// one is still counted: the caller holds its [`Claimed`]). That claim
-    /// writes after this one, and sets the entry when it has; until then
-    /// the entry is its registration, which a clear can already find
-    /// (CQ-4).
+    /// writes after this one, and sets the entry when it has. Until then a
+    /// clear finds the file by the entry or by any registered claim's slot
+    /// ([`ClaimCount::files`]), so not only by the last to register (CQ-4).
     fn follow_disk(&self, key: &str, on_disk: Option<FileSlot>) {
         let mut files = self.lock_file_slots();
         if self.lock_claims().get(key).is_some_and(|c| c.n > 1) {
@@ -1021,6 +1031,11 @@ type Claims = Arc<std::sync::Mutex<HashMap<String, ClaimCount>>>;
 #[derive(Default)]
 struct ClaimCount {
     n: usize,
+    /// The file slot each of them writes, for a file's key: whichever of
+    /// them writes last is the slot, and `file_slots` names only one until
+    /// they have all landed ([`FailureSlots::follow_disk`]). A clear
+    /// selects the file by any of them ([`FailureSlots::files_of`]).
+    files: Vec<FileSlot>,
     /// Notified each time one of them is done.
     landed: Arc<tokio::sync::Notify>,
 }
@@ -1029,17 +1044,21 @@ struct ClaimCount {
 struct Claimed {
     claims: Claims,
     key: String,
+    /// The file slot it writes, on [`ClaimCount::files`] until dropped.
+    file: Option<FileSlot>,
 }
 
 impl Claimed {
-    fn new(claims: Claims, key: String) -> Self {
-        claims
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key.clone())
-            .or_default()
-            .n += 1;
-        Self { claims, key }
+    fn new(claims: Claims, key: String, file: Option<FileSlot>) -> Self {
+        {
+            let mut map = claims
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let c = map.entry(key.clone()).or_default();
+            c.n += 1;
+            c.files.extend(file.iter().cloned());
+        }
+        Self { claims, key, file }
     }
 }
 
@@ -1051,6 +1070,12 @@ impl Drop for Claimed {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(c) = claims.get_mut(&self.key) {
             c.n = c.n.saturating_sub(1);
+            // Equal slots are the same to a clear: any one of them goes.
+            if let Some(file) = &self.file
+                && let Some(i) = c.files.iter().position(|f| f == file)
+            {
+                c.files.swap_remove(i);
+            }
             c.landed.notify_waiters();
             if c.n == 0 {
                 claims.remove(&self.key);
@@ -1085,7 +1110,7 @@ pub(crate) fn write_claim(
     // file there finds it busy too, and a clear that comes after the insert
     // sees a write pending, so its empty fast path does not skip it.
     let registered = Registered::new([bg_pending, Arc::clone(&slots.writes)]);
-    let claimed = Claimed::new(Arc::clone(&slots.claims), key.clone());
+    let claimed = Claimed::new(Arc::clone(&slots.claims), key.clone(), file_slot.clone());
     // A file's slot is clearable from now, not from when it lands: a clear
     // that comes first finds it, and waits for it (CQ-4).
     if let Some(slot) = &file_slot {
@@ -3067,6 +3092,50 @@ mod tests {
             slots.read_file("d/BUILD"),
             None,
             "file_slots kept the last registered claim, not the slot on disk"
+        );
+        Ok(())
+    }
+
+    /// CQ MINOR (review round 2): two claims of a file, reached through `a`
+    /// and then `b`. `a`'s registers while the exclusion is busy and queues
+    /// once its task runs; `b`'s takes the free exclusion and writes first,
+    /// so `a`'s writes last and is the slot. A clear through `a` comes before
+    /// either lands, while `file_slots` holds the last registration, `b`'s.
+    /// It selects the file all the same, by `a`'s claim still registered,
+    /// waits for both, and removes the slot `a`'s claim wrote. Before the fix
+    /// it skipped the file, and that slot outlived a target of `a` resolving.
+    #[tokio::test]
+    async fn a_clear_selects_a_file_by_every_registered_claim() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(crate::engine::Engine::new(
+            crate::engine::Config::for_tests(root.path()),
+        )?);
+        let slots = &engine.failure_slots;
+        slots.clear(&addr("//nothing:t"), || None).await;
+        let busy = slots.slot_lock(&file_key("d/BUILD")).lock_owned().await;
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            d_build_claim_of("a"),
+        );
+        drop(busy);
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            d_build_claim_of("b"),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            slots.clear(&addr("//a:t"), || resolved("bf", Some("a/BUILD"))),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .context("the clear never finished")?;
+        slots.writes_drained().await;
+        assert_eq!(
+            slots.read_file("d/BUILD").map(|m| m.packages),
+            None,
+            "the slot a's claim wrote outlived the clear through //a"
         );
         Ok(())
     }
