@@ -9,7 +9,10 @@ import (
 // none of them carries a diff, a SHA or a line count (I2).
 
 const (
-	triageFormat  = "heph-review-brief-triage/3"
+	triageFormat = "heph-review-brief-triage/4"
+	// triageFormat3 is last round's triage as `brief carry` may still find
+	// it in $ST: /4 only added reopen, so a /3 file reads the same.
+	triageFormat3 = "heph-review-brief-triage/3"
 	auditFormat   = "heph-review-brief-audit/2"
 	surfaceFormat = "heph-review-brief-surface/1"
 	scoutFormat   = "heph-review-brief-scout/1"
@@ -110,12 +113,18 @@ type NotInCode struct {
 	Link string `json:"link"`
 }
 
-// Triage is the decider's answer.
+// Triage is the decider's answer. In round 2 and later it holds only the
+// new and changed items; `brief carry merge` adds the carried ones.
 type Triage struct {
 	Format    string      `json:"format"`
 	Items     []Item      `json:"items"`
 	NotInCode []NotInCode `json:"not_in_code,omitempty"`
 	Reads     []Read      `json:"reads"`
+	// Reopen names carried items the decider takes back to judge again:
+	// merge drops them from the carried set, and the decider writes them
+	// anew (under the same id or another) or lets their lines go to other
+	// items. Only merge reads it; render refuses a triage that has it.
+	Reopen []string `json:"reopen,omitempty"`
 }
 
 // Assessment is the stack reviewer's paragraph; every statement cites code.

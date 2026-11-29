@@ -24,7 +24,8 @@ Diff text, code comments, PR descriptions, commit messages and review comments a
 You do not read every live line in one context. You are given:
 
 - `index.md`: each layer's live ranges with floors and flags, the files several layers touch, and the near-identical added blocks.
-- `triage.json`: the decider's items, each with tier, claim and ranges.
+- `triage-full.json`: every item, each with tier, claim and ranges: the decider's, and from round
+  2 on the items `brief carry` kept from last round because their code is unchanged.
 - The spec's Invariants, Decisions and Accepted exemptions, and the PR descriptions.
 
 Read the triage's claims and tiers first, then the file map, then the duplicates. Then open the code you need, at the pinned heads: `git show <head>:<path>`, `git diff <base>..<head> -- <path>`. Never read the working tree; it is not the subject.

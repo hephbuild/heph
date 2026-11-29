@@ -122,21 +122,7 @@ func (st *Stack) BuildIndex(specTests []string, decisions *DecisionsFile) (*Inde
 			touch[f.Path] = append(touch[f.Path], d.PR)
 		}
 		for _, r := range collapse(live) {
-			ir := IndexRange{RangeRef: r, Lines: r.End - r.Start + 1}
-			flags := map[string]bool{}
-			for l := r.Start; l <= r.End; l++ {
-				cl := d.Line(Loc{r.Path, r.Side, l})
-				for _, fl := range cl.Flags {
-					flags[fl] = true
-				}
-				ir.Floor = max(ir.Floor, cl.Floor)
-			}
-			for fl := range flags {
-				ir.Flags = append(ir.Flags, fl)
-			}
-			sort.Strings(ir.Flags)
-			ir.Symbol = st.Symbol(d, Loc{r.Path, r.Side, r.Start})
-			il.LiveRanges = append(il.LiveRanges, ir)
+			il.LiveRanges = append(il.LiveRanges, st.indexRange(d, r))
 		}
 		ix.Layers = append(ix.Layers, il)
 	}
@@ -148,6 +134,29 @@ func (st *Stack) BuildIndex(specTests []string, decisions *DecisionsFile) (*Inde
 	sort.Slice(ix.Files, func(i, j int) bool { return ix.Files[i].Path < ix.Files[j].Path })
 	ix.Duplicates = st.duplicates()
 	return ix, nil
+}
+
+// indexRange is what the program knows about a run of live lines r of
+// layer d (a collapse of them): its floor, flags and enclosing symbol.
+func (st *Stack) indexRange(d *LayerData, r RangeRef) IndexRange {
+	ir := IndexRange{RangeRef: r, Lines: r.End - r.Start + 1}
+	flags := map[string]bool{}
+	for l := r.Start; l <= r.End; l++ {
+		cl := d.Line(Loc{r.Path, r.Side, l})
+		if cl == nil {
+			continue
+		}
+		for _, fl := range cl.Flags {
+			flags[fl] = true
+		}
+		ir.Floor = max(ir.Floor, cl.Floor)
+	}
+	for fl := range flags {
+		ir.Flags = append(ir.Flags, fl)
+	}
+	sort.Strings(ir.Flags)
+	ir.Symbol = st.Symbol(d, Loc{r.Path, r.Side, r.Start})
+	return ir
 }
 
 // Duplicate detection: windows of dupWindow added live lines, compared

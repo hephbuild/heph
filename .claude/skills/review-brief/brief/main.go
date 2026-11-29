@@ -7,10 +7,19 @@
 //	brief plan   --index index.json [--last ST] --out SP [--template scout-brief.md]
 //	             [--part-lines 3000] [--rescout PR]...
 //	brief check-scout --pin pin.json --plan plan.json scout.json...
+//	brief carry  --pin pin.json --last ST --out SP [--surface surface.json] [--spec-tests names.txt]
+//	brief carry merge [--carried carried.json] --triage triage.json --out triage-full.json
 //	brief render --pin pin.json --triage triage.json [--audit audit.json]
 //	             [--surface surface.json] --scout scout.json... [--spec-tests names.txt]
 //	             --page page.html --out DIR [--allow-untriaged] [--decisions decisions.json]
 //	brief decisions merge --pin pin.json --in block.json --state decisions.json
+//
+// carry (round 2 and later) keeps every item of last round's triage whose
+// ranges all still hash as they did, writes them to SP/carried.json, and
+// writes SP/carry.md: what was carried, what was not and why, and the live
+// ranges no carried item covers, which is the decider's work. carry merge
+// adds the carried items to the decider's triage of the rest, honouring its
+// reopen list, and writes the whole triage render and the stack reviewer read.
 //
 // plan splits each layer's live ranges into scouts, keeps last round's
 // scouts of an unchanged layer, writes SP/plan.json and a brief per scout to
@@ -44,7 +53,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: brief pin|index|plan|check-scout|render|decisions merge [flags]")
+		fmt.Fprintln(os.Stderr, "usage: brief pin|index|plan|check-scout|carry|carry merge|render|decisions merge [flags]")
 		os.Exit(64)
 	}
 	var err error
@@ -59,6 +68,12 @@ func main() {
 		err = cmdCheckScout(os.Args[2:])
 	case "render":
 		err = cmdRender(os.Args[2:])
+	case "carry":
+		if len(os.Args) > 2 && os.Args[2] == "merge" {
+			err = cmdCarryMerge(os.Args[3:])
+			break
+		}
+		err = cmdCarry(os.Args[2:])
 	case "decisions":
 		if len(os.Args) < 3 || os.Args[2] != "merge" {
 			err = errors.New("usage: brief decisions merge --pin pin.json --in block.json --state decisions.json")
@@ -360,6 +375,89 @@ func cmdRender(args []string) error {
 		return err
 	}
 	return st.Render(in, *page, *out)
+}
+
+func cmdCarry(args []string) error {
+	fs := flag.NewFlagSet("carry", flag.ExitOnError)
+	pinPath := fs.String("pin", "", "this round's pin.json")
+	last := fs.String("last", "", "last round's state directory: triage.json, audit.json, layers/ and pin.json")
+	out := fs.String("out", "", "the scratchpad directory: carried.json and carry.md go there")
+	surfacePath := fs.String("surface", "", "this round's surface.json")
+	specTests := fs.String("spec-tests", "", "file of test names the spec requires")
+	fs.Parse(args)
+	if *pinPath == "" || *last == "" || *out == "" {
+		return errors.New("carry: --pin, --last and --out are required")
+	}
+	st, err := loadStack(*pinPath)
+	if err != nil {
+		return err
+	}
+	in, err := LoadCarryInput(*last)
+	if err != nil {
+		return err
+	}
+	if *surfacePath != "" {
+		in.Surface = &Surface{}
+		if err := readJSON(*surfacePath, in.Surface); err != nil {
+			return err
+		}
+	}
+	if in.SpecTests, err = readNames(*specTests); err != nil {
+		return err
+	}
+	c := st.Carry(in)
+	if err := os.MkdirAll(*out, 0o755); err != nil {
+		return err
+	}
+	cpath := filepath.Join(*out, "carried.json")
+	if err := writeJSON(cpath, c); err != nil {
+		return err
+	}
+	mdPath := filepath.Join(*out, "carry.md")
+	f, err := os.Create(mdPath)
+	if err != nil {
+		return err
+	}
+	c.WriteText(f)
+	if err := f.Close(); err != nil {
+		return err
+	}
+	ranges, lines := c.Uncovered()
+	fmt.Printf("carry: %d of %d items carried, %d not; %d live ranges (%d lines) no carried item covers\n",
+		len(c.Items), len(c.Items)+len(c.NotCarried), len(c.NotCarried), ranges, lines)
+	fmt.Printf("  %s (the items: merge reads it, nobody else needs to)\n  %s (give it to the decider)\n", cpath, mdPath)
+	return nil
+}
+
+func cmdCarryMerge(args []string) error {
+	fs := flag.NewFlagSet("carry merge", flag.ExitOnError)
+	carriedPath := fs.String("carried", "", "carried.json from brief carry (omit in round 1)")
+	triagePath := fs.String("triage", "", "the decider's triage.json")
+	out := fs.String("out", "", "where to write the whole triage")
+	fs.Parse(args)
+	if *triagePath == "" || *out == "" {
+		return errors.New("carry merge: --triage and --out are required")
+	}
+	var c *Carried
+	if *carriedPath != "" {
+		c = &Carried{}
+		if err := readJSON(*carriedPath, c); err != nil {
+			return err
+		}
+	}
+	t := &Triage{}
+	if err := readJSON(*triagePath, t); err != nil {
+		return err
+	}
+	full, err := MergeCarried(c, t)
+	if err != nil {
+		return err
+	}
+	if err := writeJSON(*out, full); err != nil {
+		return err
+	}
+	fmt.Printf("%s: %d items (%d carried, %d from the decider)\n", *out, len(full.Items), len(full.Items)-len(t.Items), len(t.Items))
+	return nil
 }
 
 func optionalDecisions(path string) (*DecisionsFile, error) {

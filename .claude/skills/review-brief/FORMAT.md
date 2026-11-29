@@ -50,18 +50,23 @@ side, runs past the file's end, or holds none of the layer's changed lines.
 
 ## The four inputs
 
-### triage.json: `heph-review-brief-triage/3`
+### triage.json: `heph-review-brief-triage/4`
 
 The decider's answer. Version 2 added the card text a reviewer who has not read the code needs:
 `title`, `context`, `options`, `examples`, `diagram` and `used_by`. Version 3 added each option's
-`change`, since a card's answer is now its decision. An older file is refused.
+`change`, since a card's answer is now its decision. Version 4 added `reopen`. Render refuses an
+older file; `brief carry` still reads last round's `/3` file, which reads the same.
+
+In round 2 and later the decider's triage holds only the new and changed items, and `brief carry
+merge` writes the whole one (below); render and the stack reviewer read that one.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `format` | string | `heph-review-brief-triage/3` |
+| `format` | string | `heph-review-brief-triage/4` |
 | `items` | Item[] | Every card and group |
 | `not_in_code` | NotInCode[], optional | Points with no code to show (I12). Not cards |
 | `reads` | Read[] | What the decider read |
+| `reopen` | string[], optional | Ids of carried items the decider judges again. Merge drops them from the carried set; the decider writes them anew (same id or another). Each must be a carried id. Render refuses a triage that still has one |
 
 **Item**, one card or group:
 
@@ -269,6 +274,39 @@ Agents read them; nobody writes them by hand.
   fingerprint and its live ranges equal those in last round's plan and every one of its scouts'
   answers is in `$ST/scouts/`. With `--rescout`, `plan` amends `$SP/plan.json`: the named layers
   are planned again, every other layer keeps its entry and its files.
+
+- **carried.json**, `heph-review-brief-carried/1`, written by `brief carry --pin pin.json --last
+  $ST --out $SP [--surface surface.json] [--spec-tests names.txt]` with `carry.md`, its text.
+  Carry reads last round's `$ST/triage.json` (with `$ST/audit.json` merged in, as render merges
+  it), `$ST/layers/layer-N.json` and `layer-N-diffs.json` (the hashes), and `$ST/pin.json` when
+  there is one. An item is **carried** when every one of its ranges still hashes as it did: the
+  PageRange `hash` (`rangeHash`, the hash decisions follow; a repeated block's `-N` ordinal is
+  dropped) is found again in the same layer, where it was or, after a rebase, at the nearest run
+  of changed lines with that hash. A carried item keeps every field, its ranges moved to where
+  they are now. It is **not carried** when a range changed or is gone, its layer left the stack,
+  last round's page has no card for it, a weakening it answers is no longer found, its board item
+  is not in this round's surface (with `--surface`), a line under it now has a floor above its
+  tier, or render's per-item checks refuse it at the new pins (a test gone, a used_by out of the
+  file). A used_by site found neither by its snippet nor by its cited lines is dropped from the
+  carried card, not a reason to uncarry it.
+
+  | Field | Type | Meaning |
+  | --- | --- | --- |
+  | `format` | string | `heph-review-brief-carried/1` |
+  | `items` | Item[] | The carried items, at their ranges now |
+  | `not_in_code` | NotInCode[] | Last round's points that still apply: a link to a PR still in the stack (whose description did not change), to a commit still in a layer's range, or anywhere else |
+  | `reads` | Read[] | Last round's reads of a carried range, moved with it: an agent's read carries for a range it covered whole |
+  | `not_carried` | object[] | Each `id`, `layer`, `tier`, `title`, `claim` and `why` (string[]) |
+  | `not_in_code_dropped` | object[] | A NotInCode plus `why` |
+  | `used_by_dropped` | string[] | used_by sites left off carried cards |
+  | `layers` | object[] | Each `pr`, `carried` (tier to item count), `not_carried`, `last_head` (when the head moved), `description_changed`, `uncovered` (the live ranges no carried item covers, as index's live ranges), `open_weakenings` and `open_board_items` (ids no carried card answers) |
+
+  `brief carry merge [--carried carried.json] --triage triage.json --out triage-full.json`
+  writes the whole triage (`/4`, no `reopen`): the carried items not reopened, then the
+  decider's; not_in_code and reads likewise. It refuses a `reopen` id no carried item has and a
+  decider's item whose id is a carried item's it did not reopen. Without `--carried` (round 1) it
+  refuses any `reopen` and copies. Render then checks the whole triage as it always has: coverage,
+  floors, budget, weakenings, board items and card rules apply to carried items too.
 
 **Weakening**: `id`, `kind` (`deleted-test`, `new-ignore`, `lost-assertions`,
 `missing-spec-test`), `test`, `range` (optional RangeRef), `detail`. Ids are
