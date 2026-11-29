@@ -294,6 +294,10 @@ including for a target whose outputs are credential material (`out =
 {"credential": …}`). Such a target keeps no `log.txt`, but its `out/` is kept.
 Keeping secrets out of `failure_out` is the target author's responsibility.
 
+A failure's record and `log.txt` are scrubbed of every credential acquired for
+the target, its sources' own credentials included. A producer target's own
+credentials are not part of that set (E11, `docs/CREDENTIALS.md`, "Redaction").
+
 ### Entrypoints
 
 An entrypoint (`entrypoint = True`, see [`ENTRYPOINTS.md`](ENTRYPOINTS.md))

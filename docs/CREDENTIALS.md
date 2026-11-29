@@ -671,9 +671,19 @@ A consumer's recorded failure (its report, `run --json`'s `error`, `inspect
 failure`) is scrubbed of every material acquired for it, from the moment the
 material is held: its credentials' and the credentials their sources need
 (`credentials` on a source), so a source command that fails quoting a token it
-was handed is recorded scrubbed. A refresh a credential helper calls back from
+was handed is recorded scrubbed. The consumer's run log is scrubbed of the same
+set, not only of the values presented to it: a presented token minted from a
+source's own credential can carry that credential, and a run that prints a part
+of it is scrubbed too. A refresh a credential helper calls back from
 inside the sandbox has no consumer in hand, and its material does not reach that
 scrub yet.
+
+One residual is accepted (E11): when a credential's source is a **target** (a
+producer), the credentials that target itself declares (`credentials = [...]`
+on the producer) are scrubbed from the producer's own records and log, not from
+the consumer's. A consumer whose failure or log quotes the producer's
+credentials shows them unscrubbed. The producer's material, what the credential
+presents, is scrubbed as usual; only the producer's own identity is not.
 
 The scrubber holds back `len(longest secret) - 1` bytes across every read
 boundary, because a token can arrive split across two chunks with nothing wrong
