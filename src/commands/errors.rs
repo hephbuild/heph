@@ -595,8 +595,13 @@ async fn take_failure_outcome(
         // resume re-anchor and the final viewport collapse would wipe the
         // boxes off screen. Carry the failures out; `render_anyhow` in
         // `main` prints them once the viewport is fully torn down.
-        // As the report: everything it reads from disk is read
-        // here, never at the render (two-mode TUI I7).
+        // The records are gathered here; the report reads the disk only
+        // when it renders: each box's log tail from the failure slot and
+        // its excerpt from the source file. Both are checked then against
+        // what was recorded: a slot a newer run refilled reads `log
+        // replaced by a newer failed run` (its `fill_id`), and a file
+        // edited since eval, whose span no longer fits, is named by
+        // `file:line` with no excerpt.
         let home = rs.heph_home();
         let report = ReportContext::gather(
             &failures,
