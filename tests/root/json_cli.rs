@@ -125,7 +125,9 @@ fn incomplete_list_is_unclosed() {
         args.extend(extra);
         let out = run(ws.path(), home.path(), &args);
         let what = format!("{extra:?}\n{}", describe(&out));
-        assert_ne!(out.status.code(), Some(0), "{what}");
+        // `incomplete_json_unterminated_exits_nonzero` (E7, P16): exit 1, no
+        // `]`, the human reason on stderr and no JSON `{"incomplete"}` record.
+        assert_eq!(out.status.code(), Some(1), "{what}");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.starts_with('['), "the list was started: {what}");
         assert!(!stdout.trim_end().ends_with(']'), "closed: {what}");
@@ -133,10 +135,9 @@ fn incomplete_list_is_unclosed() {
             serde_json::from_str::<serde_json::Value>(&stdout).is_err(),
             "a JSON reader took the short list as whole: {what}"
         );
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(BROKEN),
-            "stderr does not say why: {what}"
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(BROKEN), "stderr does not say why: {what}");
+        assert!(!stderr.contains("\"incomplete\""), "a JSON record: {what}");
     }
 
     // The control: the whole walk closes it.

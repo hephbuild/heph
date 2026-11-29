@@ -208,7 +208,8 @@ fn a_missing_pin_fails_on_stderr_and_writes_nothing_to_stdout() {
             &["__auth-helper", "aws", "--pin", "/nonexistent/pin.json"],
         )
         .expect("run");
-    assert!(!out.status.success(), "{}", describe(&out));
+    // The protocol's failure code, 1: the helper keeps it (U19).
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     assert!(
         out.stdout.is_empty(),
         "stdout is the tool's document: {}",
