@@ -37,7 +37,7 @@ pub enum Commands {
     /// them — reusing cached results when inputs are unchanged. A single
     /// argument is a target address; two arguments are a label followed by a
     /// package matcher, selecting every target carrying that label. For richer
-    /// selection use `-e '<expr>'` with the query language (see `--help`).
+    /// selection use `-e '<expr>'` with the query language (described below).
     ///
     /// Examples:
     ///
@@ -74,7 +74,7 @@ pub enum Commands {
     ///
     /// Prints the address of every target matched by the argument(s), one per
     /// line. Accepts the same address / label+matcher forms as `run`, plus
-    /// `-e '<expr>'` for the query language (see `--help`). Useful for scripting
+    /// `-e '<expr>'` for the query language (described below). Useful for scripting
     /// and for previewing what a selection matches before running it.
     ///
     /// Examples:

@@ -31,10 +31,7 @@ use crate::tui::{self, App, AppContext, LogSink};
 pub struct DashboardArgs {
     /// Open the dashboard from the start, and hold the finished build until q
     ///
-    /// The command starts on the dashboard instead of the line. When it ends,
-    /// whichever screen is up stays until you press q (Esc still steps back
-    /// to the line, which holds too); the exit code is the command's. Without
-    /// a terminal it prints one warning and runs with the plain output.
+    /// The exit code is the command's. Without a terminal it warns once and prints the plain output; see docs/CLI.md.
     #[arg(short = 'D', long = "dashboard")]
     pub dashboard: bool,
 }
