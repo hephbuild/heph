@@ -1863,4 +1863,26 @@ mod tests {
     fn last_n_lines_with_start_empty_starts_at_one() {
         assert_eq!(last_n_lines_with_start("", 10), (String::new(), 1));
     }
+
+    /// A missing dep whose declarer's spec carries no source points at the
+    /// declarer's package: "package //c" in a package, "the root package"
+    /// at the root, never `//` alone.
+    #[test]
+    fn missing_dep_without_a_source_names_the_package() {
+        let addr = |s| hmodel::htaddr::parse_addr(s).expect("addr");
+        let missing = |declarer| MissingDep {
+            dep: addr("//d:gone"),
+            declarer: addr(declarer),
+            origin_id: "dep".to_owned(),
+            at: None,
+        };
+        assert_eq!(
+            missing("//c:x").to_string(),
+            "//c:x depends on //d:gone, which does not exist (`dep`, declared in package //c)"
+        );
+        assert_eq!(
+            missing("//:x").to_string(),
+            "//:x depends on //d:gone, which does not exist (`dep`, declared in the root package)"
+        );
+    }
 }
