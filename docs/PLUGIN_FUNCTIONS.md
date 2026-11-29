@@ -21,9 +21,12 @@ A function implements `PluginFn` (`hplugin::function`, re-exported by the SDK as
   `register_plugin_factory`.
 - **cdylib**: build `PluginComponents.functions` and `.function_handle` with
   `plugin_sdk::stabby::make_plugin_functions(&cfg.name, defs)` in
-  `heph_plugin_create`. Each function's metadata crosses once, at load; metadata
-  the host cannot decode, or a function without a signature, fails the plugin's
-  load. Every call runs on the plugin's own runtime, so a function may use tokio.
+  `heph_plugin_create`, whose whole body is
+  `plugin_sdk::stabby::create_entry(&cfg, build)`: an error `build` returns, or
+  a panic in it, fails the plugin's load with that error, exit 1 (never return
+  an empty bundle instead). Each function's metadata crosses once, at load;
+  metadata the host cannot decode, or a function without a signature, fails
+  the plugin's load. Every call runs on the plugin's own runtime, so a function may use tokio.
 
 The engine enforces the signature on every call (arity, types, defaults, the
 return value). A function returns an `FnOutcome`: the value substituted at the
