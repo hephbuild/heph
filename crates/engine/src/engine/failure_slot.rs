@@ -210,9 +210,9 @@ impl FileSlot {
     /// diagnostics only (never hashed, never selects an artifact), and the
     /// next evaluation of a package that still loads `F` fills it again.
     /// Closing it needs the provider to report each package's load set.
-    fn cleared_by(&self, source: Option<&str>, package: &str, provider: &str) -> bool {
-        source == Some(&*self.file)
-            || (self.provider.as_deref().is_none_or(|p| p == provider)
+    fn cleared_by(&self, spec: &EngineTargetSpec, package: &str) -> bool {
+        spec.spec.source.as_ref().map(|s| s.file()) == Some(&*self.file)
+            || (self.provider.as_deref().is_none_or(|p| p == spec.provider)
                 && self.packages.iter().any(|p| p == package))
     }
 }
@@ -561,25 +561,27 @@ impl FailureSlots {
     /// `package`, says evaluated again ([`FileSlot::cleared_by`]). `spec` is
     /// asked only when there is a file slot; without it (the target's spec
     /// was not resolved in this request) there is none. They stay in the
-    /// file map until [`clear`](Self::clear) has removed them.
+    /// file map until [`clear`](Self::clear) has removed them. With them, the
+    /// spec they were selected by, which `clear` checks each one against
+    /// again before it removes it.
     fn files_of(
         &self,
         package: &str,
         spec: impl FnOnce() -> Option<Arc<EngineTargetSpec>>,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Option<Arc<EngineTargetSpec>>) {
         let files = self.lock_file_slots();
         if files.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let Some(spec) = spec() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
-        let source = spec.spec.source.as_ref().map(|s| s.file());
-        files
+        let keys = files
             .iter()
-            .filter(|(_, f)| f.cleared_by(source, package, &spec.provider))
+            .filter(|(_, f)| f.cleared_by(&spec, package))
             .map(|(k, _)| k.clone())
-            .collect()
+            .collect();
+        (keys, Some(spec))
     }
 
     /// Forget the slot `key` that a clear has just removed, under its
@@ -639,7 +641,8 @@ impl FailureSlots {
     pub async fn clear(&self, addr: &Addr, spec: impl FnOnce() -> Option<Arc<EngineTargetSpec>>) {
         let known = self.known().await;
         let pending = self.writes.load(std::sync::atomic::Ordering::Acquire) > 0;
-        let keys = {
+        let package = addr.package.as_str();
+        let (files, spec, target) = {
             let set = known
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -647,14 +650,18 @@ impl FailureSlots {
             if set.is_empty() && !pending {
                 return;
             }
-            let mut keys = self.files_of(addr.package.as_str(), spec);
+            let (files, spec) = self.files_of(package, spec);
             let key = addr_key(addr);
-            if set.contains(&key) || (pending && self.slot_busy(&key)) {
-                keys.push(key);
-            }
-            keys
+            let target = (set.contains(&key) || (pending && self.slot_busy(&key))).then_some(key);
+            (files, spec, target)
         };
-        for key in keys {
+        // A file key with the spec that selected it; the target's own key
+        // with none.
+        let keys = files
+            .into_iter()
+            .map(|k| (k, spec.as_deref()))
+            .chain(target.map(|k| (k, None)));
+        for (key, selected_by) in keys {
             let _excl = loop {
                 let excl = self.slot_lock(&key).lock_owned().await;
                 // A claim write registered before this clear that has not
@@ -674,6 +681,18 @@ impl FailureSlots {
                 drop(excl);
                 notified.await;
             };
+            // Rule (b) was decided on the file's slot as it was at selection.
+            // A claim of the file that registered while this clear waited may
+            // list other packages, and it is what is on disk now: removed only
+            // if it still says the file evaluated again.
+            if let Some(spec) = selected_by
+                && !self
+                    .lock_file_slots()
+                    .get(&key)
+                    .is_some_and(|f| f.cleared_by(spec, package))
+            {
+                continue;
+            }
             let dir = self.root.join(&key);
             let removed = hcore::blocking::run(move || match std::fs::remove_dir_all(&dir) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -2814,6 +2833,63 @@ mod tests {
         assert!(
             slots.lock_file_slots().is_empty(),
             "the failed write left its file behind"
+        );
+        Ok(())
+    }
+
+    /// A file claim of `d/BUILD` reached through `package`.
+    fn d_build_claim_of(package: &str) -> ClaimWrite {
+        ClaimWrite {
+            packages: vec![package.to_owned()],
+            ..d_build_claim()
+        }
+    }
+
+    /// CQ MINOR 1: a clear selects a file by rule (b) against the slot it
+    /// sees, then waits for that file's claims. A claim that registered
+    /// during the wait, reached through another package, is the slot once
+    /// it lands: the clear leaves it, since nothing says that package
+    /// evaluated.
+    #[tokio::test]
+    async fn a_clear_rechecks_a_file_claimed_during_its_wait() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(crate::engine::Engine::new(
+            crate::engine::Config::for_tests(root.path()),
+        )?);
+        let slots = &engine.failure_slots;
+        slots.clear(&addr("//nothing:t"), || None).await;
+        let busy = slots.slot_lock(&file_key("d/BUILD")).lock_owned().await;
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            d_build_claim_of("a"),
+        );
+        // Selected through package `a`, and waiting for the claim.
+        let clear = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move {
+                engine
+                    .failure_slots
+                    .clear(&addr("//a:t"), || resolved("bf", Some("a/BUILD")))
+                    .await;
+            }
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!clear.is_finished(), "the clear did not wait for the claim");
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            d_build_claim_of("b"),
+        );
+        drop(busy);
+        clear.await?;
+        slots.writes_drained().await;
+        assert_eq!(
+            slots.read_file("d/BUILD").map(|m| m.packages),
+            Some(vec!["b".to_owned()]),
+            "the clear through //a removed the slot //b's claim wrote"
         );
         Ok(())
     }
