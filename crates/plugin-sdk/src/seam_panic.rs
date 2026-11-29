@@ -62,10 +62,15 @@ impl SeamLabel {
     }
 
     /// The error a panic in `method` turns into, `key` naming what it was
-    /// called on (empty for nothing):
-    /// "plugin `fault` panicked in driver `fault.drv` during run(//f:l3): boom".
+    /// called on (empty for nothing), and how to see where it panicked:
+    /// "plugin `fault` panicked in driver `fault.drv` during run(//f:l3): boom
+    /// (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)",
+    /// on one line.
     pub(crate) fn panicked(&self, method: &str, key: &str, msg: &str) -> String {
-        self.failed("panicked", method, key, msg)
+        format!(
+            "{} (HEPH_LOG={LOCATION_FILTER} logs where it panicked)",
+            self.failed("panicked", method, key, msg)
+        )
     }
 
     /// The error a call the plugin's runtime dropped before it answered
@@ -112,6 +117,12 @@ fn enter() -> Restore {
     install_hook();
     Restore(GUARDED.with(|g| g.replace(true)))
 }
+
+/// The `HEPH_LOG` filter a panic's error names, to see the panic's location:
+/// [`install_hook`] logs it at `debug` under this module's target (a
+/// `debug!` here defaults to `module_path!()`), and `info` keeps heph's
+/// default level for everything else.
+const LOCATION_FILTER: &str = concat!("info,", module_path!(), "=debug");
 
 /// Chain a hook in front of the one std has: a guarded panic is logged at
 /// `debug`, any other goes to the hook it replaced. Once per std instance,
@@ -174,20 +185,71 @@ mod tests {
 
     #[test]
     fn a_driver_is_named_by_its_plugin() {
+        const HINT: &str = " (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)";
         let l = SeamLabel::new(Some("fault"), "driver", "drv");
         assert_eq!(
             l.panicked("run", "//f:l3", "boom"),
-            "plugin `fault` panicked in driver `fault.drv` during run(//f:l3): boom"
+            format!("plugin `fault` panicked in driver `fault.drv` during run(//f:l3): boom{HINT}")
         );
         let l = SeamLabel::new(Some("go"), "provider", "");
         assert_eq!(
             l.panicked("get", "//p:t", "x"),
-            "plugin `go` panicked in provider `go` during get(//p:t): x"
+            format!("plugin `go` panicked in provider `go` during get(//p:t): x{HINT}")
         );
         let l = SeamLabel::new(None, "driver", "drv");
         assert_eq!(
             l.panicked("config", "", "x"),
-            "driver `drv` panicked during config: x"
+            format!("driver `drv` panicked during config: x{HINT}")
+        );
+        assert_eq!(
+            l.aborted("run", "//f:l3"),
+            "driver `drv` aborted during run(//f:l3): plugin runtime shut down",
+            "an abort has no panic location to point at"
+        );
+    }
+
+    /// The filter the error names does show the location: the hook's event
+    /// passes it, under a subscriber filtered by exactly that string.
+    #[test]
+    fn the_named_filter_logs_the_panic_location() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let filter: tracing_subscriber::filter::Targets =
+            LOCATION_FILTER.parse().expect("the named filter parses");
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish()
+            .with(filter);
+        // A second live dispatcher, so the callsite's interest is not cached
+        // from another test's thread, which has none: see `crates/e2e`'s
+        // `capture_logs`.
+        let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+        hcore::blocking::with_default(&subscriber.into(), || {
+            catch::<()>(|| panic!("located")).expect_err("it panics");
+        });
+        let text = String::from_utf8_lossy(&buf.0.lock().expect("log buffer")).into_owned();
+        assert!(
+            text.contains("plugin code panicked at the seam") && text.contains("seam_panic.rs:"),
+            "the location is logged under the named filter: {text:?}"
         );
     }
 

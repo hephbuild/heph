@@ -4490,7 +4490,12 @@ mod tests {
             msg.starts_with("plugin `fault` panicked in driver `fault.drv` during run(//"),
             "{msg}"
         );
-        assert!(msg.ends_with(": run exploded"), "{msg}");
+        assert!(
+            msg.ends_with(
+                ": run exploded (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)"
+            ),
+            "{msg}"
+        );
     }
 
     // ---- CancelRegistry: deterministic coverage of the enter/cancel/drop
