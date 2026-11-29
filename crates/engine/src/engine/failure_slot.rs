@@ -1561,7 +1561,9 @@ impl Drop for TempDir {
     }
 }
 
-fn temp_name(key: &str) -> String {
+/// A fresh name beside the slot `key` that no reader takes for a slot, and
+/// that gc sweeps as litter once it is old.
+pub(crate) fn temp_name(key: &str) -> String {
     format!("{TEMP_PREFIX}{key}-{}", uuid::Uuid::new_v4().as_simple())
 }
 
