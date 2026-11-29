@@ -2505,12 +2505,14 @@ mod tests {
             use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
             // It claims another stage and another plugin: the host keeps
             // neither.
-            let d = Diagnostic::new(Stage::Run, "no image named `bse`")
+            let mut d = Diagnostic::new(Stage::Run, "no image named `bse`")
                 .with_plugin("impostor")
                 .with_location(
                     SourceLoc::checked("p/BUILD".into(), 3, 9).map_err(anyhow::Error::msg)?,
                 )
+                .with_snippet("  3 | image(\"bse\")")
                 .with_hint(Hint::new(HintKind::DidYouMean, "base"));
+            d.truncated = true;
             Err(anyhow::Error::new(d).context("resolving the image"))
         }
     }
@@ -2547,8 +2549,12 @@ mod tests {
             d.location,
             Some(SourceLoc::checked("p/BUILD".into(), 3, 9).expect("relative"))
         );
-        assert_eq!(d.hints.len(), 1);
-        assert_eq!(d.hints[0].kind, HintKind::DidYouMean);
+        assert_eq!(d.snippet.as_deref(), Some("  3 | image(\"bse\")"));
+        assert_eq!(
+            d.hints,
+            vec![hplugin::diagnostic::Hint::new(HintKind::DidYouMean, "base")]
+        );
+        assert!(d.truncated);
         let text = hcore::hmemoizer::chain_message(&err);
         assert!(text.contains("resolving the image"), "{text}");
         assert_eq!(text.matches("no image named").count(), 1, "{text}");
@@ -2556,13 +2562,19 @@ mod tests {
 
     /// The error every [`DiagProvider`] and [`DiagDriver`] call fails with: a
     /// [`Diagnostic`](hplugin::diagnostic::Diagnostic) for `method` under a
-    /// context, as a plugin's error chains.
+    /// context, as a plugin's error chains. Every field is set, and two are
+    /// set wrong on purpose: another call's stage and another plugin, which
+    /// the host replaces with its own.
     fn diag_err(method: &str) -> anyhow::Error {
-        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc};
+        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
         let loc = SourceLoc::checked("p/BUILD".into(), 4, 2).expect("relative");
-        let d = Diagnostic::new(call_stage(method), format!("{method} refused `x`"))
+        let mut d = Diagnostic::new(Stage::Eval, format!("{method} refused `x`"))
             .with_location(loc)
-            .with_hint(Hint::new(HintKind::DidYouMean, "y"));
+            .with_snippet("  4 | x()")
+            .with_hint(Hint::new(HintKind::DidYouMean, "y"))
+            .with_hint(Hint::new(HintKind::SeeLog, "see p/log.txt"))
+            .with_plugin("impostor");
+        d.truncated = true;
         anyhow::Error::new(d).context(format!("in {method}"))
     }
 
@@ -2572,25 +2584,37 @@ mod tests {
         match method {
             "parse" => Stage::Parse,
             "apply_transitive" => Stage::Link,
+            "run" => Stage::Run,
             _ => Stage::Spec,
         }
     }
 
     /// `err`, as the host decoded it, carries [`diag_err`]'s diagnostic for
-    /// `method` on its chain, its context in the text, and the diagnostic's
-    /// text once.
-    fn assert_diag_crossed(err: &anyhow::Error, method: &str) {
-        use hplugin::diagnostic::{HintKind, SourceLoc, find_diagnostic};
+    /// `method` on its chain, whole: the stage of the call, `plugin` (the
+    /// name the host loaded it under) as its blame, the location, snippet,
+    /// both hints and the truncation flag; its context in the text, and the
+    /// diagnostic's text once.
+    fn assert_diag_crossed(err: &anyhow::Error, method: &str, plugin: &str) {
+        use hplugin::diagnostic::{Hint, HintKind, SourceLoc, find_diagnostic};
         let d = find_diagnostic(err).unwrap_or_else(|| panic!("{method}: no diagnostic: {err:#}"));
         assert_eq!(d.stage, call_stage(method), "{method}");
+        assert_eq!(d.plugin.as_deref(), Some(plugin), "{method}");
         assert_eq!(d.message, format!("{method} refused `x`"));
         assert_eq!(
             d.location,
             Some(SourceLoc::checked("p/BUILD".into(), 4, 2).expect("relative")),
             "{method}"
         );
-        assert_eq!(d.hints.len(), 1, "{method}");
-        assert_eq!(d.hints[0].kind, HintKind::DidYouMean, "{method}");
+        assert_eq!(d.snippet.as_deref(), Some("  4 | x()"), "{method}");
+        assert_eq!(
+            d.hints,
+            vec![
+                Hint::new(HintKind::DidYouMean, "y"),
+                Hint::new(HintKind::SeeLog, "see p/log.txt"),
+            ],
+            "{method}"
+        );
+        assert!(d.truncated, "{method}");
         let text = hcore::hmemoizer::chain_message(err);
         assert!(text.contains(&format!("in {method}")), "{method}: {text}");
         assert_eq!(text.matches("refused `x`").count(), 1, "{method}: {text}");
@@ -2648,9 +2672,13 @@ mod tests {
         }
     }
 
+    /// The name [`diag_provider_host`] loads [`DiagProvider`] under, which
+    /// the host blames its diagnostics on.
+    const DIAG_PROVIDER: &str = "diag";
+
     fn diag_provider_host() -> hplugin_stabby::load_stable::StableRemoteProvider {
         let dynp = make_dyn_provider(Arc::new(DiagProvider) as Arc<dyn Provider>);
-        hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, "diag").expect("load")
+        hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, DIAG_PROVIDER).expect("load")
     }
 
     /// D2: a provider's `list` that fails crosses with its diagnostic (the
@@ -2676,7 +2704,7 @@ mod tests {
                 None => panic!("list ends with its error"),
             },
         };
-        assert_diag_crossed(&err, "list");
+        assert_diag_crossed(&err, "list", DIAG_PROVIDER);
     }
 
     /// D2: a `list_packages` item that fails mid-stream crosses with its
@@ -2698,7 +2726,7 @@ mod tests {
             Some(Err(e)) => e,
             _ => panic!("the second item is the error"),
         };
-        assert_diag_crossed(&err, "list_packages");
+        assert_diag_crossed(&err, "list_packages", DIAG_PROVIDER);
     }
 
     /// D2: a `get` that fails crosses as a `GetError` with its diagnostic.
@@ -2716,7 +2744,7 @@ mod tests {
             &ct,
         ));
         match got {
-            Err(GetError::Other(e)) => assert_diag_crossed(&e, "get"),
+            Err(GetError::Other(e)) => assert_diag_crossed(&e, "get", DIAG_PROVIDER),
             Err(GetError::NotFound) => panic!("get fails with its error, not NotFound"),
             Ok(_) => panic!("get fails"),
         }
@@ -2735,7 +2763,7 @@ mod tests {
             &ct,
         ));
         match probed {
-            Err(e) => assert_diag_crossed(&e, "probe"),
+            Err(e) => assert_diag_crossed(&e, "probe", DIAG_PROVIDER),
             Ok(_) => panic!("probe fails"),
         }
     }
@@ -2770,18 +2798,33 @@ mod tests {
         ) -> Result<hplugin::driver::ApplyTransitiveResponse> {
             Err(diag_err("apply_transitive"))
         }
+        /// A run whose `hashin` is `exit` fails as a process exiting 3, the
+        /// diagnostic under it; any other fails with the diagnostic alone.
         async fn run<'a, 'io>(
             &self,
-            _r: hdriver_support::driver_managed::ManagedRunRequest<'a, 'io>,
+            r: hdriver_support::driver_managed::ManagedRunRequest<'a, 'io>,
             _c: &(dyn Cancellable + Send + Sync),
         ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
-            anyhow::bail!("unused")
+            let err = diag_err("run");
+            if r.request.hashin == "exit" {
+                let exit = hcore::process::Exit::Code(3);
+                return Err(err.context(hplugin::error::ProcessFailed::new(
+                    "exit status: 3".to_string(),
+                    Some(exit),
+                )));
+            }
+            Err(err)
         }
     }
 
+    /// The plugin [`diag_driver_host`] loads [`DiagDriver`] under.
+    const DIAG_PLUGIN: &str = "diagplug";
+
     fn diag_driver_host() -> hplugin_stabby::load_stable::StableRemoteManagedDriver {
         let dynd = make_dyn_managed_driver(Arc::new(DiagDriver) as Arc<dyn ManagedDriver>);
-        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "diagdrv").expect("load")
+        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "diagdrv")
+            .expect("load")
+            .with_plugin(DIAG_PLUGIN)
     }
 
     /// D2: a driver's `parse` that fails crosses with its diagnostic.
@@ -2790,8 +2833,36 @@ mod tests {
         let host = diag_driver_host();
         let ct = StdCancellationToken::new();
         match futures::executor::block_on(host.parse(parse_request(), &ct)) {
-            Err(e) => assert_diag_crossed(&e, "parse"),
+            Err(e) => assert_diag_crossed(&e, "parse", DIAG_PLUGIN),
             Ok(_) => panic!("parse fails"),
+        }
+    }
+
+    /// D2: a driver's `run` that fails crosses with its diagnostic in the
+    /// `RunFailure` (field 6), with no exit and under a process's exit alike.
+    #[test]
+    fn a_run_error_diagnostic_crosses_the_seam() {
+        let host = diag_driver_host();
+        let ct = StdCancellationToken::new();
+        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let id = "r".to_string();
+        for (hashin, exit) in [("h", None), ("exit", Some(hcore::process::Exit::Code(3)))] {
+            let mut rr = RunRequest::new(&id, &target, "/sb");
+            rr.hashin = hashin;
+            let req = hdriver_support::driver_managed::ManagedRunRequest {
+                request: rr,
+                sandbox_dir: "/sb".into(),
+                sandbox_ws_dir: "/sb/ws".into(),
+                sandbox_pkg_dir: "/sb/ws/p".into(),
+                inputs: vec![],
+            };
+            match futures::executor::block_on(host.run(req, &ct)) {
+                Err(e) => {
+                    assert_eq!(hplugin::error::process_exit(&e), exit, "{hashin}: {e:#}");
+                    assert_diag_crossed(&e, "run", DIAG_PLUGIN);
+                }
+                Ok(_) => panic!("{hashin}: run fails"),
+            }
         }
     }
 
@@ -2807,7 +2878,7 @@ mod tests {
             sandbox: Default::default(),
         };
         match futures::executor::block_on(host.apply_transitive(req, &ct)) {
-            Err(e) => assert_diag_crossed(&e, "apply_transitive"),
+            Err(e) => assert_diag_crossed(&e, "apply_transitive", DIAG_PLUGIN),
             Ok(_) => panic!("apply_transitive fails"),
         }
     }
