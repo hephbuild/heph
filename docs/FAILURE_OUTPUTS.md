@@ -213,10 +213,12 @@ left out when absent. A record written before `cause` existed has none. A
 cause from a newer heph that this one does not know reads as `unknown`. Both
 get the reason as written, with the detail under it.
 
-A cdylib driver's failure crosses the plugin ABI as text only (U40), with no
-typed fact the host could tell apart. A cdylib driver's after-exit failure
-therefore gets no lines of its own. Its text is in the failure's message,
-under the streamed line, and in `--json` and `heph inspect failure`.
+A cdylib driver's after-exit failure crosses the plugin ABI typed (0.22.0):
+`RunFailure` carries why its `failure_out` was not kept and why its
+write-back wrote nothing in fields of their own, outside the message. The
+host joins them back as the contexts a builtin driver's run carries, so a
+cdylib driver's after-exit failure gets the same lines of its own, and is
+not said again under the streamed line.
 
 A script reading either shape can rely on the order of the rows and on their
 labels (`full log:`, `outputs:`, `took down:`, `fixes written:`, …): those

@@ -370,6 +370,33 @@ message RunFailure {
   repeated OutputArtifactRef write_back = 5;
   // As Error.diagnostic (since 0.21.4).
   Diagnostic diagnostic = 6;
+  // What failed after the process's exit, typed (since 0.22.0), so the host
+  // tells it in a line of its own as it does a builtin driver's (U43). The
+  // sender leaves both out of `message`. Error text about the failure,
+  // never hashed.
+  //
+  // Why keeping the run's `failure_out` matches failed: the
+  // `failure_out not kept: <why>` context's <why>.
+  string failure_out_not_kept = 8;
+  // Why the in_place write-back on failure wrote nothing, when it joined
+  // a line to the run's error.
+  FixesNotWritten fixes_not_written = 9;
+}
+
+// An in_place write-back on failure that wrote nothing, as the run's error
+// says it (hplugin's FixesNotWrittenWhy).
+message FixesNotWritten {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // The moved-source guard's refusal, its own sentence.
+    KIND_REFUSED = 1;
+    // The write, or the collect of the fixes, failed. The host reads an
+    // unspecified or unknown kind as this.
+    KIND_WRITE_FAILED = 2;
+  }
+  Kind kind = 1;
+  // The refusal, or the write's error.
+  string why = 2;
 }
 
 message RunOutFrame {

@@ -269,7 +269,16 @@ skipped in silence.
   those two kinds as a
   `CancelledError` / a `CycleError` of the path that crossed typed (none is
   read out of the message text; a path over 1024 addresses, or with one that
-  does not decode, crosses as a path-less cycle). The `LOG_CAPTURE_SINCE` and
+  does not decode, crosses as a path-less cycle). A run's failure says what
+  failed after the process's exit typed: `RunFailure.failure_out_not_kept`
+  (8, the `failure_out not kept: <why>` context's why) and
+  `RunFailure.fixes_not_written` (9, a `FixesNotWritten` of kind `REFUSED` or
+  `WRITE_FAILED` and its why; an absent or unknown kind is read as
+  `WRITE_FAILED`). The SDK fills them from the same `FailureOutNotKept` and
+  `FixesNotWrittenWhy` contexts a builtin driver joins, and leaves them out
+  of `message`; the host joins them back as those contexts, so a cdylib
+  driver's after-exit failure gets its lines of their own as a builtin's
+  does (U43). Error text only, never hashed; an empty why is no fact. The `LOG_CAPTURE_SINCE` and
   `CANCEL_KEY_SINCE` gates in `load_stable.rs` are now always true.
 - **0.21.5** (additive patch) — where a target was declared.
   `TargetSpec.source` (7) carries a `SpecSource` (targetdef.proto): a

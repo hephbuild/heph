@@ -2262,6 +2262,11 @@ pub fn create_error_from_meta(meta: &[u8], plugin: &str) -> anyhow::Result<Optio
 /// [`FailureWriteBack`](hplugin::error::FailureWriteBack) riding `err`. Any
 /// error may carry artifacts, with or without an exit. One that cannot cross
 /// (a host-only view) is left out: the message still says what failed.
+/// What failed after the exit
+/// ([`FailureOutNotKept`](hplugin::error::FailureOutNotKept),
+/// [`FixesNotWrittenWhy`](hplugin::error::FixesNotWrittenWhy)) crosses
+/// typed, in fields 8 and 9; a sender builds `message` with
+/// [`run_failure_message`], which leaves them out.
 pub fn run_failure_to_pb(err: &anyhow::Error, message: String) -> pb::RunFailure {
     let mut failure = pb::RunFailure {
         message: Some(message),
@@ -2277,7 +2282,55 @@ pub fn run_failure_to_pb(err: &anyhow::Error, message: String) -> pb::RunFailure
     if let Some(wb) = hplugin::error::failure_write_back(err) {
         failure.write_back = failure_artifacts_to_pb(&wb.0);
     }
+    failure.failure_out_not_kept = hplugin::error::failure_out_not_kept(err).map(str::to_owned);
+    if let Some(why) =
+        hcore::hmemoizer::downcast_chain_ref::<hplugin::error::FixesNotWrittenWhy>(err)
+    {
+        use hplugin::error::FixesNotWrittenWhy;
+        use pb::fixes_not_written::Kind;
+        let (kind, why) = match why {
+            FixesNotWrittenWhy::Refused(why) => (Kind::Refused, why),
+            FixesNotWrittenWhy::WriteFailed(why) => (Kind::WriteFailed, why),
+        };
+        failure.fixes_not_written = pb::FixesNotWritten {
+            kind: Some(EnumValue::Known(kind)),
+            why: Some(why.clone()),
+            ..Default::default()
+        }
+        .into();
+    }
     failure
+}
+
+/// A frame naming what failed after the process's exit
+/// ([`FailureOutNotKept`](hplugin::error::FailureOutNotKept),
+/// [`FixesNotWrittenWhy`](hplugin::error::FixesNotWrittenWhy)): `RunFailure`
+/// carries both typed, outside `message`.
+fn is_after_exit_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
+    f.downcast_ref::<hplugin::error::FailureOutNotKept>()
+        .is_some()
+        || f.downcast_ref::<hplugin::error::FixesNotWrittenWhy>()
+            .is_some()
+}
+
+/// A run failure's `message`: `err`'s chain as
+/// [`chain_message`](hcore::hmemoizer::chain_message) writes it, without the
+/// frames [`run_failure_to_pb`] carries typed (`failure_out_not_kept`,
+/// `fixes_not_written`). The host joins those back as the same contexts, so
+/// a builtin driver's failure and a cdylib's read alike, each fact said
+/// once (U43).
+pub fn run_failure_message(err: &anyhow::Error) -> String {
+    let frames = hcore::hmemoizer::frames(err);
+    if !frames.iter().any(is_after_exit_frame) {
+        return hcore::hmemoizer::chain_message(err);
+    }
+    let kept = frames
+        .iter()
+        .filter(|f| !is_after_exit_frame(f))
+        .map(|f| f.error().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    hcore::hmemoizer::own_parts(kept).join(": ")
 }
 
 /// Each of `artifacts` that can cross; one that cannot is dropped with a
@@ -2316,7 +2369,12 @@ fn failure_artifacts_from_pb(artifacts: Vec<pb::OutputArtifactRef>) -> Vec<Outpu
 /// [`FailureArtifacts`](hplugin::error::FailureArtifacts) context and its
 /// `write_back` as the same
 /// [`FailureWriteBack`](hplugin::error::FailureWriteBack) one, over its
-/// [`Diagnostic`] when it carries one ([`plugin_error`]).
+/// [`Diagnostic`] when it carries one ([`plugin_error`]). What failed after
+/// the exit (fields 8 and 9) is joined over it as the same
+/// [`FixesNotWrittenWhy`](hplugin::error::FixesNotWrittenWhy) and
+/// [`FailureOutNotKept`](hplugin::error::FailureOutNotKept) contexts the
+/// managed layer joins in process, so the engine records a cdylib driver's
+/// after-exit failure as it does a builtin's (U43).
 ///
 /// Lenient on both artifact lists, as nowhere else on the wire: this is the failure
 /// path, and an artifact that does not decode must not cost the message that
@@ -2330,6 +2388,8 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
         artifacts,
         write_back,
         diagnostic,
+        failure_out_not_kept,
+        fixes_not_written,
         ..
     } = failure;
     let message = message.unwrap_or_default();
@@ -2349,7 +2409,26 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
     };
     let err = hplugin::error::with_failure_artifacts(err, failure_artifacts_from_pb(artifacts));
     // Absent — what every plugin before 0.21.0 sends — is no write-back.
-    hplugin::error::with_failure_write_back(err, failure_artifacts_from_pb(write_back))
+    let err = hplugin::error::with_failure_write_back(err, failure_artifacts_from_pb(write_back));
+    // What failed after the exit, joined as the managed layer joins it in
+    // process: the write-back's line, then the failure_out's over it. An
+    // empty text is no fact.
+    let err = match fixes_not_written
+        .into_option()
+        .and_then(|w| Some((w.kind, w.why.filter(|s| !s.is_empty())?)))
+    {
+        None => err,
+        // A refusal stays one. Any other kind, an absent or unknown one
+        // among them, is a write that failed: nothing was written either way.
+        Some((Some(EnumValue::Known(pb::fixes_not_written::Kind::Refused)), why)) => {
+            err.context(hplugin::error::FixesNotWrittenWhy::Refused(why))
+        }
+        Some((_, why)) => err.context(hplugin::error::FixesNotWrittenWhy::WriteFailed(why)),
+    };
+    match failure_out_not_kept.filter(|s| !s.is_empty()) {
+        Some(why) => err.context(hplugin::error::FailureOutNotKept(why)),
+        None => err,
+    }
 }
 
 /// [`run_failure_from_pb_of`] for a caller that does not know the plugin's
@@ -4299,6 +4378,125 @@ nested: { a: 1, b: [x, y] }
         let back = run_failure_from_pb(via_bytes(&wire));
         assert!(hplugin::error::failure_write_back(&back).is_none());
         assert!(hplugin::error::failure_log(&back).is_some());
+    }
+
+    /// A process's failure as the managed layer leaves it when keeping its
+    /// `failure_out` (and, given `fixes`, collecting its fixes) failed: the
+    /// contexts in the order it joins them.
+    fn exited_with_after_exit(
+        fixes: Option<hplugin::error::FixesNotWrittenWhy>,
+        not_kept: Option<&str>,
+    ) -> anyhow::Error {
+        let mut err = anyhow::Error::new(hplugin::error::ProcessFailed::new(
+            "exit status: 1",
+            Some(Exit::Code(1)),
+        ));
+        if let Some(why) = fixes {
+            err = err.context(why);
+        }
+        if let Some(why) = not_kept {
+            err = err.context(hplugin::error::FailureOutNotKept(why.to_owned()));
+        }
+        err
+    }
+
+    /// U43: `RunFailure.failure_out_not_kept` (8) crosses typed: the host's
+    /// error carries the same `FailureOutNotKept` context with the same
+    /// text, the message does not say it a second time, and a failure
+    /// without it (an empty one among them) carries none.
+    #[test]
+    fn run_failure_failure_out_not_kept_roundtrip() {
+        let err = exited_with_after_exit(None, Some("create output tar: Not a directory"));
+        let wire = run_failure_to_pb(&err, run_failure_message(&err));
+        assert_eq!(
+            wire.failure_out_not_kept.as_deref(),
+            Some("create output tar: Not a directory")
+        );
+        assert_eq!(
+            wire.message.as_deref(),
+            Some("process exited with status: exit status: 1"),
+            "the fact crosses typed, not in the message"
+        );
+        let back = run_failure_from_pb(via_bytes(&wire));
+        assert_eq!(
+            hplugin::error::failure_out_not_kept(&back),
+            Some("create output tar: Not a directory")
+        );
+        assert_eq!(
+            hcore::hmemoizer::chain_message(&back),
+            hcore::hmemoizer::chain_message(&err),
+            "the host's chain reads as the plugin's"
+        );
+        assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(1)));
+
+        let bare = exited_with_after_exit(None, None);
+        let wire = run_failure_to_pb(&bare, run_failure_message(&bare));
+        assert_eq!(wire.failure_out_not_kept, None);
+        let mut empty = wire.clone();
+        empty.failure_out_not_kept = Some(String::new());
+        for wire in [wire, empty] {
+            let back = run_failure_from_pb(via_bytes(&wire));
+            assert_eq!(hplugin::error::failure_out_not_kept(&back), None);
+        }
+    }
+
+    /// U43: `RunFailure.fixes_not_written` (9) crosses typed, each kind as
+    /// itself: the host's error carries the same `FixesNotWrittenWhy`, the
+    /// message does not say it a second time, and an unknown or absent kind
+    /// reads as a write that failed.
+    #[test]
+    fn run_failure_fixes_not_written_roundtrip() {
+        use hplugin::error::FixesNotWrittenWhy as Why;
+        let kind_of = |e: &anyhow::Error| {
+            hcore::hmemoizer::downcast_chain_ref::<Why>(e).map(|w| match w {
+                Why::Refused(why) => ("refused", why.clone()),
+                Why::WriteFailed(why) => ("write_failed", why.clone()),
+            })
+        };
+        for (why, kind) in [
+            (
+                Why::Refused("src.txt changed while //p:t ran".into()),
+                "refused",
+            ),
+            (Why::WriteFailed("permission denied".into()), "write_failed"),
+        ] {
+            let err = exited_with_after_exit(Some(why), Some("pack failed"));
+            let wire = run_failure_to_pb(&err, run_failure_message(&err));
+            assert_eq!(
+                wire.message.as_deref(),
+                Some("process exited with status: exit status: 1"),
+                "{kind}"
+            );
+            let back = run_failure_from_pb(via_bytes(&wire));
+            assert_eq!(kind_of(&back), kind_of(&err), "{kind}");
+            assert_eq!(
+                hcore::hmemoizer::chain_message(&back),
+                hcore::hmemoizer::chain_message(&err),
+                "{kind}: the same frames, in the same order"
+            );
+        }
+
+        let err = exited_with_after_exit(Some(Why::Refused("moved".into())), None);
+        let mut wire = run_failure_to_pb(&err, run_failure_message(&err));
+        for kind in [
+            None,
+            Some(EnumValue::Unknown(99)),
+            Some(EnumValue::Known(pb::fixes_not_written::Kind::Unspecified)),
+        ] {
+            if let Some(w) = wire.fixes_not_written.as_option_mut() {
+                w.kind = kind;
+            }
+            let back = run_failure_from_pb(via_bytes(&wire));
+            assert_eq!(
+                kind_of(&back),
+                Some(("write_failed", "moved".to_owned())),
+                "{kind:?}"
+            );
+        }
+        if let Some(w) = wire.fixes_not_written.as_option_mut() {
+            w.why = Some(String::new());
+        }
+        assert_eq!(kind_of(&run_failure_from_pb(via_bytes(&wire))), None);
     }
 
     /// `b` with every top-level field numbered in `drop` removed, the rest

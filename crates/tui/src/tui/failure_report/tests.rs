@@ -1685,13 +1685,19 @@ fn after_exit_write_failed_line_follows_the_cause_not_the_reason() {
             ..RenderCtx::default()
         };
         assert_eq!(
-            render_failure(&with("worded otherwise", NotWrittenCause::WriteFailed), &ctx),
+            render_failure(
+                &with("worded otherwise", NotWrittenCause::WriteFailed),
+                &ctx
+            ),
             "✗ //p:t · fixes not written: the write failed: permission denied\n",
             "{mode:?}"
         );
         assert_eq!(
             render_failure(
-                &with(hcore::events::WRITE_FAILED_REASON, NotWrittenCause::MovedSource),
+                &with(
+                    hcore::events::WRITE_FAILED_REASON,
+                    NotWrittenCause::MovedSource
+                ),
                 &ctx
             ),
             format!(
