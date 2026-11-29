@@ -1138,3 +1138,177 @@ fn totals_skipped_fail_fast_and_streamed_lines() {
         "{painted:?}"
     );
 }
+
+/// `s` with every SGR sequence removed, line by line.
+fn strip_sgr(s: &str) -> String {
+    s.split_inclusive('\n')
+        .map(|l| {
+            let (line, nl) = l.strip_suffix('\n').map_or((l, ""), |s| (s, "\n"));
+            format!("{}{nl}", clean_inline(line))
+        })
+        .collect()
+}
+
+/// The box's tones, with colour: the header's mark and name red bold and
+/// its `·` dim; a frame's border and bar white, its line numbers dim; an
+/// excerpt's markers red; a diff's additions green and deletions red, its
+/// headers and context plain; the target's own SGR colours kept in a log
+/// tail. Without colour, not one escape: a target's SGR is shown escaped
+/// like every other control. Apart from a log's SGRs, the coloured box is
+/// the plain one painted.
+#[test]
+fn box_tones_and_target_colours_only_with_colour() {
+    use crossterm::style::Stylize;
+    let ws = tempfile::tempdir().expect("ws");
+    let diff = FailureRecord {
+        frozen_diff: Some("--- a/x\n+++ b/x\n-gone\n+added\n context\n".into()),
+        ..target("//p:gen", Diagnostic::new(Stage::Run, "differs"))
+    };
+    let sgr_log = FailureRecord {
+        log: Some(slot(
+            &ws.path().join("slots/sgr"),
+            Some("f2"),
+            Some("f2"),
+            "\x1b[31merror: bad\x1b[0m\n\x1b[2Jcleared \u{9b}31mz\nplain\n",
+        )),
+        failed_in: FailedIn::Exec,
+        ..target("//p:sgr", Diagnostic::new(Stage::Run, "exit status 1"))
+    };
+    let recs = fixtures(ws.path());
+    let paint = |rec: &FailureRecord, mode, color| {
+        render_box(
+            rec,
+            &RenderCtx {
+                color,
+                ..ctx(ws.path(), mode)
+            },
+        )
+    };
+    for rec in recs.iter().chain([&diff]) {
+        for mode in MODES {
+            let plain = paint(rec, mode, false);
+            let colored = paint(rec, mode, true);
+            assert!(!plain.contains('\x1b'), "{plain:?}");
+            assert!(colored.contains('\x1b'), "{colored:?}");
+            assert_eq!(strip_sgr(&colored), plain);
+        }
+    }
+
+    let white_bar = "│".white().to_string();
+    let [ran, _, _, option, _] = recs.as_slice() else {
+        panic!("five fixtures");
+    };
+    let b = paint(ran, RenderMode::Report, true);
+    let head = format!("{}{}exit status 1\n", "✗ //p:t".red().bold(), " · ".dim());
+    assert!(b.starts_with(&head), "{b:?}");
+    assert!(
+        b.contains(&format!("  {}\n", "╭─[log · 2 lines]".white())),
+        "{b:?}"
+    );
+    assert!(
+        b.contains(&format!("  {} {white_bar} compiling\n", "1".dim())),
+        "{b:?}"
+    );
+    assert!(b.contains(&format!("  {}\n", "╰────".white())), "{b:?}");
+
+    let plain = paint(option, RenderMode::Report, false);
+    let b = paint(option, RenderMode::Report, true);
+    assert!(
+        b.contains(&format!("{}\n", "╭─[p/BUILD:4:5]".white())),
+        "{b:?}"
+    );
+    assert!(
+        b.contains(&format!("{} {white_bar}     dep = [],\n", "4".dim())),
+        "{b:?}"
+    );
+    let markers: Vec<&str> = plain
+        .lines()
+        .filter(|l| l.contains('┬') || l.contains("╰──"))
+        .filter_map(|l| l.split_once("│ ").map(|(_, m)| m))
+        .collect();
+    assert_eq!(markers.len(), 2, "{plain}");
+    for m in markers {
+        assert!(
+            b.contains(&format!("{white_bar} {}\n", m.red())),
+            "{m}: {b:?}"
+        );
+    }
+
+    let b = paint(&diff, RenderMode::Report, true);
+    assert!(b.contains(&format!("  {}\n", "╭─[diff]".white())), "{b:?}");
+    for (line, styled) in [
+        ("--- a/x", "--- a/x".to_owned()),
+        ("+++ b/x", "+++ b/x".to_owned()),
+        ("-gone", "-gone".red().to_string()),
+        ("+added", "+added".green().to_string()),
+        (" context", " context".to_owned()),
+    ] {
+        assert!(
+            b.contains(&format!("  {white_bar} {styled}\n")),
+            "{line}: {b:?}"
+        );
+    }
+
+    let plain = paint(&sgr_log, RenderMode::Report, false);
+    let b = paint(&sgr_log, RenderMode::Report, true);
+    assert!(!plain.contains('\x1b'), "{plain:?}");
+    assert!(
+        plain.contains("│ \\x1b[31merror: bad\\x1b[0m\n"),
+        "{plain:?}"
+    );
+    assert!(b.contains("\x1b[31merror: bad\x1b[0m"), "{b:?}");
+    let shown = "\\x1b[2Jcleared \\u{9b}31mz";
+    assert!(plain.contains(&format!("│ {shown}\n")), "{plain:?}");
+    assert!(b.contains(&format!("{white_bar} {shown}")), "{b:?}");
+    // No escape but SGRs: each ESC opens an `ESC [ digits/; m`.
+    for (i, _) in b.match_indices('\x1b') {
+        let rest = b.get(i + 1..).unwrap_or("");
+        let end = rest.find('m').expect("an SGR ends with m");
+        let params = rest.get(1..end).unwrap_or("");
+        assert!(
+            rest.starts_with('[') && params.chars().all(|c| c.is_ascii_digit() || c == ';'),
+            "{rest:?}"
+        );
+    }
+    assert!(!b.contains('\u{9b}'), "{b:?}");
+}
+
+/// U36: a bidi override or isolate in a source excerpt, or in the near-miss
+/// label under it, is shown escaped, never drawn: the box cannot show the
+/// line reordered.
+#[test]
+fn excerpt_escapes_bidi_controls() {
+    let ws = tempfile::tempdir().expect("ws");
+    std::fs::create_dir_all(ws.path().join("p")).expect("dir");
+    std::fs::write(
+        ws.path().join("p/BUILD"),
+        "target(\n    name = \"t\u{202e}x\u{2066}y\",\n)\n",
+    )
+    .expect("source");
+    let rec = target(
+        "//p:t",
+        Diagnostic::new(Stage::Parse, "bad name")
+            .with_location(loc("p/BUILD", 2, 5))
+            .with_hint(Hint::new(HintKind::DidYouMean, "na\u{202e}me")),
+    );
+    for mode in MODES {
+        for color in [false, true] {
+            let b = render_box(
+                &rec,
+                &RenderCtx {
+                    color,
+                    ..ctx(ws.path(), mode)
+                },
+            );
+            assert!(b.contains("╭─[p/BUILD:2:5]"), "{b}");
+            assert!(b.contains("name = \"t\\u{202e}x\\u{2066}y\","), "{b}");
+            assert!(b.contains("did you mean `na\\u{202e}me`?"), "{b}");
+            // With colour, the box's own SGRs are its only controls.
+            assert!(
+                !b.chars()
+                    .any(|c| c != '\x1b' && hcore::diagnostic::is_terminal_control(c)),
+                "{b:?}"
+            );
+        }
+    }
+}
