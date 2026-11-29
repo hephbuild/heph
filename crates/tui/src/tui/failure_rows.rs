@@ -489,6 +489,7 @@ mod tests {
             fixes: Some(FixesData::NotWritten {
                 reason: "--frozen checks the tree, it never writes it".into(),
                 detail: None,
+                cause: Some(hcore::events::NotWrittenCause::Frozen),
             }),
             log_readable: Some(true),
             ..LeftBehindData::default()

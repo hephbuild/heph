@@ -5212,6 +5212,7 @@ mod tests {
             hcore::events::FixesData::NotWritten {
                 reason: hcore::events::WRITE_FAILED_REASON.into(),
                 detail: Some("permission denied".into()),
+                cause: Some(hcore::events::NotWrittenCause::WriteFailed),
             },
         );
         let lines = run(&[

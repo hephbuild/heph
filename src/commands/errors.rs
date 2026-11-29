@@ -2074,6 +2074,7 @@ mod tests {
             l.fixes = Some(FixesData::NotWritten {
                 reason: "killed by signal 9".to_owned(),
                 detail: None,
+                cause: Some(hcore::events::NotWrittenCause::Signal),
             });
         }
         let rendered = render_failures_to_string(&[failure("//web:lint", r.clone())], false);
@@ -2292,6 +2293,7 @@ mod tests {
             FixesData::NotWritten {
                 reason: "killed by signal 9".to_owned(),
                 detail: None,
+                cause: Some(hcore::events::NotWrittenCause::Signal),
             },
         );
         assert!(

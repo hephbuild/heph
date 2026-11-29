@@ -210,7 +210,7 @@ impl FailureRecord {
         let after_exit = self.left_behind.as_ref().map_or(0, |l| {
             opt(&l.outputs_not_kept)
                 + match &l.fixes {
-                    Some(crate::events::FixesData::NotWritten { reason, detail }) => {
+                    Some(crate::events::FixesData::NotWritten { reason, detail, .. }) => {
                         reason.len() + opt(detail)
                     }
                     Some(crate::events::FixesData::Written { .. }) | None => 0,
@@ -517,6 +517,7 @@ mod tests {
                 fixes: Some(FixesData::NotWritten {
                     reason: "an in_place source changed while the target ran".into(),
                     detail: None,
+                    cause: Some(crate::events::NotWrittenCause::MovedSource),
                 }),
                 ..Default::default()
             },
@@ -547,6 +548,7 @@ mod tests {
             fixes: Some(FixesData::NotWritten {
                 reason: "ef".into(),
                 detail: Some("ghi".into()),
+                cause: None,
             }),
             ..Default::default()
         });

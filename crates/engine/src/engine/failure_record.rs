@@ -620,6 +620,8 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
                 reason: _,
                 // Error text: the refusal, or the write's error (U43).
                 detail,
+                // Typed, no text.
+                cause: _,
             }) => opt(detail),
         }
     }
@@ -1367,6 +1369,7 @@ mod tests {
             Some(hcore::events::FixesData::NotWritten {
                 reason: FixesNotWritten::MovedSource.to_string(),
                 detail: Some("src.txt changed [redacted]".into()),
+                cause: Some(hcore::events::NotWrittenCause::MovedSource),
             })
         );
         assert!(!format!("{rec:?}").contains(secret));
@@ -1412,6 +1415,7 @@ mod tests {
                 Some(hcore::events::FixesData::NotWritten {
                     reason: why.to_string(),
                     detail: None,
+                    cause: Some(why.cause()),
                 }),
                 "{why:?}"
             );

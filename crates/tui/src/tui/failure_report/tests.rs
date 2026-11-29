@@ -1,6 +1,6 @@
 use super::*;
 use hcore::diagnostic::Diagnostic;
-use hcore::events::{ExitData, LeftBehindData, TimedOutData};
+use hcore::events::{ExitData, LeftBehindData, NotWrittenCause, TimedOutData};
 
 /// A slot at `dir` holding `log` as its `log.txt`, filled as `fill_id`; the
 /// reference a record keeps to it, expecting `want`.
@@ -1356,6 +1356,7 @@ fn streamed_failure_tells_only_what_failed_after_the_exit() {
         fixes: Some(FixesData::NotWritten {
             reason: "an in_place source changed while the target ran".into(),
             detail: Some(format!("{w}/p/src.txt changed while //p:t ran")),
+            cause: Some(NotWrittenCause::MovedSource),
         }),
         ..LeftBehindData::default()
     });
@@ -1522,6 +1523,7 @@ fn after_exit_lines_escape_control_bytes_and_indent_lines() {
         fixes: Some(FixesData::NotWritten {
             reason: "an in_place source changed while the target ran".into(),
             detail: Some("src \x1b[2J moved".into()),
+            cause: Some(NotWrittenCause::MovedSource),
         }),
         ..LeftBehindData::default()
     });
@@ -1534,6 +1536,7 @@ fn after_exit_lines_escape_control_bytes_and_indent_lines() {
         fixes: Some(FixesData::NotWritten {
             reason: "an in_place source changed while the target ran".into(),
             detail: Some("d\ne\nf\n".into()),
+            cause: Some(NotWrittenCause::MovedSource),
         }),
         ..LeftBehindData::default()
     });
@@ -1552,6 +1555,7 @@ fn after_exit_lines_escape_control_bytes_and_indent_lines() {
         fixes: Some(FixesData::NotWritten {
             reason: hcore::events::WRITE_FAILED_REASON.into(),
             detail: Some("g\nh\n".into()),
+            cause: Some(NotWrittenCause::WriteFailed),
         }),
         ..LeftBehindData::default()
     });
@@ -1573,6 +1577,7 @@ fn after_exit_lines_tell_both_facts_in_order() {
         fixes: Some(FixesData::NotWritten {
             reason: hcore::events::WRITE_FAILED_REASON.into(),
             detail: Some("permission denied".into()),
+            cause: Some(NotWrittenCause::WriteFailed),
         }),
         ..LeftBehindData::default()
     });
@@ -1625,14 +1630,21 @@ fn after_exit_lines_tell_both_facts_in_order() {
 #[test]
 fn after_exit_lines_of_frozen_and_signal() {
     use hcore::events::FixesData;
-    for reason in [
-        "--frozen checks the tree, it never writes it",
-        "killed by signal 9; nothing was written, re-run",
+    for (reason, cause) in [
+        (
+            "--frozen checks the tree, it never writes it",
+            NotWrittenCause::Frozen,
+        ),
+        (
+            "killed by signal 9; nothing was written, re-run",
+            NotWrittenCause::Signal,
+        ),
     ] {
         let rec = streamed_with(LeftBehindData {
             fixes: Some(FixesData::NotWritten {
                 reason: reason.into(),
                 detail: None,
+                cause: Some(cause),
             }),
             ..LeftBehindData::default()
         });
@@ -1647,5 +1659,70 @@ fn after_exit_lines_of_frozen_and_signal() {
                 "{mode:?}"
             );
         }
+    }
+}
+
+/// U44: a failed write's line comes from the record's typed cause, never
+/// from its reason's words: a reason worded otherwise still gets `the write
+/// failed: <its error>`, and the box's reason text alone, under another
+/// cause, does not.
+#[test]
+fn after_exit_write_failed_line_follows_the_cause_not_the_reason() {
+    use hcore::events::FixesData;
+    let with = |reason: &str, cause| {
+        streamed_with(LeftBehindData {
+            fixes: Some(FixesData::NotWritten {
+                reason: reason.into(),
+                detail: Some("permission denied".into()),
+                cause: Some(cause),
+            }),
+            ..LeftBehindData::default()
+        })
+    };
+    for mode in MODES {
+        let ctx = RenderCtx {
+            mode,
+            ..RenderCtx::default()
+        };
+        assert_eq!(
+            render_failure(&with("worded otherwise", NotWrittenCause::WriteFailed), &ctx),
+            "✗ //p:t · fixes not written: the write failed: permission denied\n",
+            "{mode:?}"
+        );
+        assert_eq!(
+            render_failure(
+                &with(hcore::events::WRITE_FAILED_REASON, NotWrittenCause::MovedSource),
+                &ctx
+            ),
+            format!(
+                "✗ //p:t · fixes not written: {}\n  permission denied\n",
+                hcore::events::WRITE_FAILED_REASON
+            ),
+            "{mode:?}"
+        );
+    }
+}
+
+/// A record from before the typed cause (or with one from a newer host):
+/// the generic row, its reason as written and its detail under it, even
+/// when the reason is the write-failed one.
+#[test]
+fn after_exit_line_of_a_record_without_a_cause_is_the_generic_row() {
+    let old = r#"{"kind":"not_written","reason":"the write failed: the error says why","detail":"permission denied"}"#;
+    for json in [
+        old.to_owned(),
+        old.replace('}', r#","cause":"from_the_future"}"#),
+    ] {
+        let fixes = serde_json::from_str(&json).expect("an old record decodes");
+        let rec = streamed_with(LeftBehindData {
+            fixes: Some(fixes),
+            ..LeftBehindData::default()
+        });
+        assert_eq!(
+            render_failure(&rec, &RenderCtx::default()),
+            "✗ //p:t · fixes not written: the write failed: the error says why\n\
+             \x20 permission denied\n",
+            "{json}"
+        );
     }
 }

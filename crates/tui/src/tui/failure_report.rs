@@ -394,11 +394,14 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     }
     match &left.fixes {
         None => {}
-        // The write's error says why on the line itself (PV).
+        // The write's error says why on the line itself (PV). Matched on
+        // the typed cause, never the reason's words (U44): a record from
+        // before the cause gets the generic row below.
         Some(hcore::events::FixesData::NotWritten {
-            reason,
             detail: Some(detail),
-        }) if reason == hcore::events::WRITE_FAILED_REASON => {
+            cause: Some(hcore::events::NotWrittenCause::WriteFailed),
+            ..
+        }) => {
             told(&mut out, "fixes not written: the write failed: ", detail);
         }
         Some(fixes) => {

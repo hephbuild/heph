@@ -1239,6 +1239,23 @@ impl fmt::Display for FixesNotWritten {
     }
 }
 
+impl FixesNotWritten {
+    /// The record's typed cause ([`FixesData::NotWritten`]'s `cause`), what
+    /// a renderer matches on (U44).
+    ///
+    /// [`FixesData::NotWritten`]: hcore::events::FixesData::NotWritten
+    pub fn cause(self) -> hcore::events::NotWrittenCause {
+        use hcore::events::NotWrittenCause as C;
+        match self {
+            Self::Signal(_) => C::Signal,
+            Self::HighExit(_) => C::HighExit,
+            Self::MovedSource => C::MovedSource,
+            Self::Frozen => C::Frozen,
+            Self::WriteFailed => C::WriteFailed,
+        }
+    }
+}
+
 impl TargetFailure {
     pub fn new(addr: Addr) -> Self {
         let formatted = addr.format();
@@ -1392,6 +1409,7 @@ pub fn left_behind(
                 reason: reason.to_string(),
                 // Likewise off the error chain ([`FixesNotWrittenWhy`]).
                 detail: None,
+                cause: Some(reason.cause()),
             },
         }),
         log_readable,

@@ -1043,13 +1043,42 @@ pub enum FixesData {
         /// (U43).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        /// Why, typed: what a renderer matches on, never `reason`'s words
+        /// (U44). Absent in a record from before it, which every renderer
+        /// tells by its `reason` alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<NotWrittenCause>,
     },
+}
+
+/// Why a failed `in_place` run wrote nothing back, on
+/// [`FixesData::NotWritten`]: the host's `FixesNotWritten`, without its
+/// numbers (`reason` says them).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotWrittenCause {
+    /// The run was killed by a signal.
+    Signal,
+    /// The run exited 128 or above, read as a signal.
+    HighExit,
+    /// An `in_place` source moved while the run read it (I5).
+    MovedSource,
+    /// `--frozen`: the run never writes the tree.
+    Frozen,
+    /// The write-back itself failed (I7): `detail` is its error.
+    WriteFailed,
+    /// A cause this build does not know, from a newer host: told by
+    /// `reason` alone, like an absent one. Without it, one such value would
+    /// fail the whole frame (see the module docs).
+    #[serde(other)]
+    Unknown,
 }
 
 /// [`FixesData::NotWritten`]'s reason when the write-back itself failed, as
 /// the box says it: the box's message says why. A streamed run's line of
 /// its own says `the write failed: <the error>` instead, the error being
-/// the `detail` (U43).
+/// the `detail` (U43), when its `cause` is
+/// [`WriteFailed`](NotWrittenCause::WriteFailed).
 pub const WRITE_FAILED_REASON: &str = "the write failed: the error says why";
 
 /// A run stopped at its target's `timeout`, carried on `ResultEnd`.
@@ -2938,10 +2967,11 @@ mod tests {
         assert!(!json.contains("cache"), "{json}");
     }
 
-    /// U43's two fields are additive both ways: a frame from before them
-    /// decodes with both `None`; a `None` is left out of what this build
+    /// U43's three fields are additive both ways: a frame from before them
+    /// decodes with all `None`; a `None` is left out of what this build
     /// writes, so an older reader sees the frame it always did; and a frame
-    /// that sets both decodes into the older shape, which lacks them.
+    /// that sets them decodes into the older shape, which lacks them. A
+    /// cause from a newer host decodes as `Unknown`, not as a failed frame.
     #[test]
     fn after_exit_fields_are_additive() {
         let old =
@@ -2953,11 +2983,26 @@ mod tests {
             Some(FixesData::NotWritten {
                 reason: "killed by signal 9".into(),
                 detail: None,
+                cause: None,
             })
         );
         let json = serde_json::to_string(&left).expect("encode");
         assert!(!json.contains("outputs_not_kept"), "{json}");
         assert!(!json.contains("detail"), "{json}");
+        assert!(!json.contains("cause"), "{json}");
+
+        let newer = r#"{"fixes":{"kind":"not_written","reason":"r","cause":"from_the_future"}}"#;
+        let left: LeftBehindData = serde_json::from_str(newer).expect("newer frame must decode");
+        assert!(
+            matches!(
+                left.fixes,
+                Some(FixesData::NotWritten {
+                    cause: Some(NotWrittenCause::Unknown),
+                    ..
+                })
+            ),
+            "{left:?}"
+        );
 
         /// [`LeftBehindData`] and [`FixesData`] as a reader before U43
         /// declares them.
@@ -2979,12 +3024,15 @@ mod tests {
             fixes: Some(FixesData::NotWritten {
                 reason: "the write failed".into(),
                 detail: Some("permission denied".into()),
+                cause: Some(NotWrittenCause::WriteFailed),
             }),
             ..LeftBehindData::default()
         };
         let json = serde_json::to_string(&new).expect("encode");
         assert!(
-            json.contains("outputs_not_kept") && json.contains("detail"),
+            json.contains("outputs_not_kept")
+                && json.contains("detail")
+                && json.contains(r#""cause":"write_failed""#),
             "{json}"
         );
         let old: OldLeft = serde_json::from_str(&json).expect("an older reader decodes it");

@@ -204,6 +204,15 @@ events and records, and nowhere else. `--json` (contract 2) and `heph
 inspect failure --json` do not read them, and nothing about them reaches a
 hash.
 
+In those events and records, the write-back's `fixes` object is
+`{"kind": "not_written", "reason", "detail", "cause"}` when nothing was
+written. `cause` is why, typed: `signal`, `high_exit`, `moved_source`,
+`frozen` or `write_failed`. The line `the write failed: <its error>` is
+chosen by `cause`, never by the reason's words. `detail` and `cause` are
+left out when absent. A record written before `cause` existed has none. A
+cause from a newer heph that this one does not know reads as `unknown`. Both
+get the reason as written, with the detail under it.
+
 A cdylib driver's failure crosses the plugin ABI as text only (U40), with no
 typed fact the host could tell apart. A cdylib driver's after-exit failure
 therefore gets no lines of its own. Its text is in the failure's message,
