@@ -974,10 +974,15 @@ pub enum FixesNotWritten {
     HighExit(i32),
     /// An `in_place` source moved while the run read it (I5): writing would
     /// discard the newer bytes. A guard that could not run at all is not
-    /// this; it is reported as a failed write on the error instead.
+    /// this; it is [`WriteFailed`](Self::WriteFailed).
     MovedSource,
     /// `--frozen`: the run verifies the tree, it never writes it.
     Frozen,
+    /// The write-back itself failed: a write error, or a guard that could
+    /// not run (I7). Why is a context line on the tool's error; this only
+    /// says so in the box, which a streamed run would otherwise leave out
+    /// (U37).
+    WriteFailed,
 }
 
 /// Why nothing was written, as the box and the report say it.
@@ -988,6 +993,7 @@ impl fmt::Display for FixesNotWritten {
             Self::HighExit(code) => write!(f, "exit {code} (128+, treated as a signal)"),
             Self::MovedSource => f.write_str("an in_place source changed while the target ran"),
             Self::Frozen => f.write_str("--frozen checks the tree, it never writes it"),
+            Self::WriteFailed => f.write_str("the write failed: the error says why"),
         }
     }
 }
