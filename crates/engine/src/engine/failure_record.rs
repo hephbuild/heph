@@ -67,6 +67,11 @@ impl Scrub {
         self.extend(other.values.iter().cloned());
     }
 
+    /// The values scrubbed.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &str> {
+        self.values.iter().map(String::as_str)
+    }
+
     /// Whether there is nothing to scrub.
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
