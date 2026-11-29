@@ -424,7 +424,10 @@ failed, was skipped, or passed or hit the cache since):
   over `null`).
 
 So a script reads "no failure" as `null`, and a non-zero exit only means the
-command itself failed.
+command itself failed. A target that does not exist is such a failure: with
+no record for it, `inspect failure` exits 1 with `error: no target …` and its
+suggestions, as every `inspect` does, and `--json` prints `null` first. A
+slot still recorded for a target since deleted prints as any other.
 
 ### `heph log` on a failure before the run
 

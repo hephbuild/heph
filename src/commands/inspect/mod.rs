@@ -174,9 +174,11 @@ pub enum InspectCommands {
     /// (the failed run's input hash) and `failed_at` (milliseconds since the
     /// Unix epoch) are in the JSON only.
     ///
-    /// With no recorded failure, the text form prints `no recorded failure
+    /// With no recorded failure, the text form prints `no failure recorded
     /// for <addr>` on stderr and exits 1; --json prints `null` and exits 0,
-    /// so a script tells "no failure" from "the command broke".
+    /// so a script tells "no failure" from "the command broke". A target
+    /// that does not exist exits 1 with `error: no target …` and its
+    /// suggestions, as every `inspect` does; --json prints `null` first.
     ///
     /// Examples:
     ///
