@@ -1294,8 +1294,9 @@ impl Engine {
         let mut held = Vec::with_capacity(resolved.len());
         for rc in resolved {
             // The chain names the consumer, so `acquire_declared` scrubs the
-            // consumer's failure of every material it holds, this one's and
-            // its sources' own credentials' (I7, H-M2, U20).
+            // consumer's failure, and its run's log, of every material it
+            // holds, this one's and its sources' own credentials' (I7, H-M2,
+            // U20).
             let acquired = self
                 .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
                 .await

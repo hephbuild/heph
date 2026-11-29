@@ -397,6 +397,53 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:oute
     Ok(())
 }
 
+/// The run's log is scrubbed of the consumer's whole scrub set, not only of
+/// what was presented to it: `//auth:outer` is minted from `//auth:inner`'s
+/// token, which the consumer's run prints alone (a part of the presented
+/// value no needle of the presentation matches) before it fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_is_scrubbed_of_a_source_credentials_material() -> anyhow::Result<()> {
+    const INNER: &str = "CRED-SOURCE-SECRET-9";
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "inner", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{INNER}\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"env": {{"INNER": "${{token}}"}}}})
+target(name = "outer", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"minted-%s\"}}' \"$INNER\""],
+           fields = {{"token": "token"}}, credentials = [":inner"])],
+       present = {{"env": {{"OUTER": "${{token}}"}}}})
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:outer"],
+       run = ['echo "leaked ${OUTER#minted-}" >&2', "exit 3"])
+"#,
+    );
+    let addr = parse_addr("//app:use")?;
+    let run = run_json(&ws.engine, &Matcher::Addr(addr.clone()), &["--json"], None).await;
+    assert!(run.res.is_err(), "//app:use must fail");
+    ws.engine.failure_slots().writes_drained().await;
+    let log_path = ws.engine.failure_slots().slot_dir(&addr).join("log.txt");
+    let log = std::fs::read_to_string(&log_path)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", log_path.display()))?;
+    // The fixture has teeth: the run printed the inner token alone.
+    assert!(log.contains("leaked [redacted]"), "//app:use's log: {log}");
+    assert_no([INNER], "//app:use's log", &log);
+    assert_no([INNER], "the CI boxes", &run.boxes);
+    assert_no([INNER], "the report", &run.report);
+    assert_no([INNER], "run --json", &serde_json::to_string(&run.entries)?);
+    assert_no_held_in_events(&run, [INNER], "//app:");
+    Ok(())
+}
+
 /// No event of `run`, as JSON, and not the spotlight folded from them,
 /// holds any of `secrets` (HERM r2, as [`no_secret_in_events`] checks).
 /// The spotlight names `culprit_prefix`, so the fold saw the failure.
