@@ -5775,9 +5775,11 @@ mod tests {
         };
         assert!(
             msg.contains(
-                "plugin `fault` panicked in provider `fault.boomer` during probe(p): probe exploded"
+                "plugin `fault` panicked in provider `fault.boomer` during probe(p): probe exploded \
+                 (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)"
             ),
-            "names the plugin, the provider, method + key and the payload: {msg}"
+            "names the plugin, the provider, method + key, the payload \
+             and how to log where it panicked: {msg}"
         );
     }
 
