@@ -94,18 +94,20 @@ pub(crate) fn callback_error(
 }
 
 /// The host's cycle on a callback outcome: its `cycle_path`, which crossed
-/// typed, and the address the callback asked about, `through` (`note_dep` and
-/// `result` ask about one). The guest's cycle is that path when it is kept,
-/// or one through `through` (else naming none) when it is empty or over the
-/// bounds a wire path is held to.
+/// typed, the host's own `context` above it, and the address the callback
+/// asked about, `through` (`note_dep` and `result` ask about one). The
+/// guest's cycle is that path when it is kept, or one through `through`
+/// (else naming none) when it is empty or over the bounds a wire path is held
+/// to.
 struct HostCycle<'a> {
     path: &'a [StableAddr],
     through: Option<&'a Addr>,
+    context: &'a str,
 }
 
 /// [`callback_error`] for a callback that answered with its flags and text.
-/// A cycle is the host's path, which crossed typed, under the host's text as
-/// its context
+/// A cycle is the host's path, which crossed typed, under the host's own
+/// context, which crossed apart from its text
 /// ([`sent_cycle_error`](plugin_abi::convert::sent_cycle_error), the same
 /// bounds as a wire path); nothing is read out of the text.
 fn callback_failed(
@@ -118,7 +120,7 @@ fn callback_failed(
     if let Some(c) = cycle {
         plugin_abi::convert::sent_cycle_error(
             c.path.iter().map(Addr::from).collect(),
-            message,
+            c.context,
             c.through,
         )
     } else if cancelled {
@@ -139,6 +141,7 @@ impl ProviderExecutor for GuestExecutor {
                 let cycle = r.cycle.then_some(HostCycle {
                     path: &r.cycle_path[..],
                     through: Some(addr),
+                    context: &r.context,
                 });
                 Err(self.failed("note_dep", cycle, r.cancelled, &r.message))
             }
@@ -165,6 +168,7 @@ impl ProviderExecutor for GuestExecutor {
                 let cycle = r.cycle.then_some(HostCycle {
                     path: &r.cycle_path[..],
                     through: Some(addr),
+                    context: &r.context,
                 });
                 Err(self.failed("result", cycle, r.cancelled, &r.message))
             }
@@ -191,6 +195,7 @@ impl ProviderExecutor for GuestExecutor {
                 let cycle = r.cycle.then_some(HostCycle {
                     path: &r.cycle_path[..],
                     through: None,
+                    context: &r.context,
                 });
                 Err(self.failed("query", cycle, r.cancelled, &r.message))
             }
@@ -215,6 +220,7 @@ impl ProviderExecutor for GuestExecutor {
                 let cycle = r.cycle.then_some(HostCycle {
                     path: &r.cycle_path[..],
                     through: None,
+                    context: &r.context,
                 });
                 Err(self.failed("states_under", cycle, r.cancelled, &r.message))
             }

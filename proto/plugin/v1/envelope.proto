@@ -77,6 +77,12 @@ message Error {
   // every other kind. The receiver builds its typed cycle from this, never
   // from `message`.
   repeated Addr path = 4;
+  // The sender's own context above the typed error this carries (since
+  // 0.22.0): the frames over its `diagnostic`, its `KIND_CYCLE` cycle or its
+  // `KIND_CANCELLED` cancel, as its chain printer writes them; absent when
+  // there are none. The receiver puts it over the typed error as is and never
+  // cuts it out of `message`, which stays the whole chain.
+  string context = 5;
 }
 
 // What a cdylib's create entry reports beside its components, encoded in

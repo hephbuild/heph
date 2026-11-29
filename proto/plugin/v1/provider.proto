@@ -105,6 +105,9 @@ message GetError {
   // every other kind. The host reads an empty one as a cycle known only to
   // pass through the requested address.
   repeated Addr path = 4;
+  // As Error.context (since 0.22.0): over the diagnostic (KIND_OTHER), the
+  // cycle (KIND_CYCLE) or the cancel (KIND_CANCELLED).
+  string context = 5;
 }
 
 message ProbeRequest {

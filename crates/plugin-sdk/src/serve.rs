@@ -285,16 +285,6 @@ fn err_message(e: &anyhow::Error) -> String {
     hcore::hmemoizer::chain_message(e)
 }
 
-fn get_error_kind(e: &anyhow::Error) -> pb::get_error::Kind {
-    if convert::is_cycle(e) {
-        pb::get_error::Kind::Cycle
-    } else if hplugin::error::is_cancelled(e) {
-        pb::get_error::Kind::Cancelled
-    } else {
-        pb::get_error::Kind::Other
-    }
-}
-
 /// Wrap a real provider as an ABI-stable [`hplugin_stabby::abi::DynProvider`] handle
 /// (in-process; the cdylib entry produces the same handle across the boundary).
 pub fn make_dyn_provider(provider: Arc<dyn Provider>) -> hplugin_stabby::abi::DynProvider {
@@ -754,17 +744,7 @@ async fn provider_get(
             ..Default::default()
         }),
         Err(GetError::NotFound) => get_err(pb::get_error::Kind::NotFound, String::new()),
-        Err(GetError::Other(e)) => {
-            let kind = get_error_kind(&e);
-            Body::from(pb::GetError {
-                diagnostic: convert::diagnostic_to_pb(&e),
-                path: match kind {
-                    pb::get_error::Kind::Cycle => convert::cycle_path_to_pb(&e),
-                    _ => Vec::new(),
-                },
-                ..get_error(kind, err_message(&e))
-            })
-        }
+        Err(GetError::Other(e)) => Body::from(convert::get_error_to_pb(&e)),
     };
     frame_bytes(body)
 }

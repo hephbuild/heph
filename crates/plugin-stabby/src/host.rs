@@ -552,6 +552,7 @@ impl StableExecutor for HostExecutor {
                 cancelled: false,
                 message: SString::new(),
                 cycle_path: SVec::new(),
+                context: SString::new(),
             },
             Err(e) => {
                 let f = CallbackFailure::of(&e);
@@ -561,6 +562,7 @@ impl StableExecutor for HostExecutor {
                     cancelled: f.cancelled,
                     message: f.message,
                     cycle_path: f.cycle_path,
+                    context: f.context,
                 }
             }
         }
@@ -593,6 +595,7 @@ impl StableExecutor for HostExecutor {
                         cancelled: false,
                         message: SString::new(),
                         cycle_path: SVec::new(),
+                        context: SString::new(),
                         artifacts,
                     }
                 }
@@ -604,6 +607,7 @@ impl StableExecutor for HostExecutor {
                         cancelled: f.cancelled,
                         message: f.message,
                         cycle_path: f.cycle_path,
+                        context: f.context,
                         artifacts: SVec::new(),
                     }
                 }
@@ -619,6 +623,7 @@ impl StableExecutor for HostExecutor {
                 cancelled: false,
                 message: m.into(),
                 cycle_path: SVec::new(),
+                context: SString::new(),
                 artifacts: SVec::new(),
             },
         )))
@@ -643,6 +648,7 @@ impl StableExecutor for HostExecutor {
                         cancelled: false,
                         message: format!("matcher decode: {e:#}").into(),
                         cycle_path: SVec::new(),
+                        context: SString::new(),
                         addrs: SVec::new(),
                     };
                 }
@@ -655,6 +661,7 @@ impl StableExecutor for HostExecutor {
                     cancelled: false,
                     message: SString::new(),
                     cycle_path: SVec::new(),
+                    context: SString::new(),
                     addrs: addrs.iter().map(|a| a.to_string().into()).collect(),
                 },
                 Err(e) => {
@@ -665,6 +672,7 @@ impl StableExecutor for HostExecutor {
                         cancelled: f.cancelled,
                         message: f.message,
                         cycle_path: f.cycle_path,
+                        context: f.context,
                         addrs: SVec::new(),
                     }
                 }
@@ -680,6 +688,7 @@ impl StableExecutor for HostExecutor {
                 cancelled: false,
                 message: m.into(),
                 cycle_path: SVec::new(),
+                context: SString::new(),
                 addrs: SVec::new(),
             },
         )))
@@ -696,6 +705,7 @@ impl StableExecutor for HostExecutor {
                     cancelled: false,
                     message: SString::new(),
                     cycle_path: SVec::new(),
+                    context: SString::new(),
                     states: states
                         .iter()
                         .map(|s| encode_svec(&convert::state_to_pb(s)))
@@ -709,6 +719,7 @@ impl StableExecutor for HostExecutor {
                         cancelled: f.cancelled,
                         message: f.message,
                         cycle_path: f.cycle_path,
+                        context: f.context,
                         states: SVec::new(),
                     }
                 }
@@ -724,6 +735,7 @@ impl StableExecutor for HostExecutor {
                 cancelled: false,
                 message: m.into(),
                 cycle_path: SVec::new(),
+                context: SString::new(),
                 states: SVec::new(),
             },
         )))
@@ -734,12 +746,16 @@ impl StableExecutor for HostExecutor {
 /// cycle or a cancellation when it is one (so the plugin returns it as
 /// `KIND_CYCLE` / `KIND_CANCELLED`, never as text), and otherwise its whole
 /// chain as the message (the host's own words; the guest names the callback).
-/// A cycle's path crosses typed in `cycle_path`, on every outcome.
+/// A cycle's path crosses typed in `cycle_path`, on every outcome, and the
+/// host's own context above the cycle in `context`
+/// ([`own_context`](plugin_abi::convert::own_context)), so the guest never
+/// cuts it out of `message`.
 struct CallbackFailure {
     cycle: bool,
     cancelled: bool,
     message: SString,
     cycle_path: SVec<StableAddr>,
+    context: SString,
 }
 
 impl CallbackFailure {
@@ -752,6 +768,12 @@ impl CallbackFailure {
             cycle_path: cycle
                 .map(|c| c.path.iter().map(StableAddr::from).collect())
                 .unwrap_or_default(),
+            context: cycle
+                .and_then(|_| {
+                    plugin_abi::convert::own_context(e, plugin_abi::convert::Typed::Cycle)
+                })
+                .unwrap_or_default()
+                .into(),
         }
     }
 }
@@ -1108,8 +1130,10 @@ mod tests {
 
     /// A host cycle in `note_dep` or `result` answers with its whole ring,
     /// typed in the outcome's `cycle_path` (as `query`'s and
-    /// `states_under`'s do), and the host's chain as its text. Without the
-    /// field the guest knew only the address it asked about.
+    /// `states_under`'s do), the host's chain as its text, and the host's own
+    /// context above the cycle in `context`, apart from the cycle's cause
+    /// below it. Without the field the guest knew only the address it asked
+    /// about.
     #[test]
     fn note_dep_and_result_outcomes_carry_the_cycles_ring() {
         use crate::abi::{StableAddr, StableExecutorDyn};
@@ -1127,7 +1151,9 @@ mod tests {
             vec![addr("x"), addr("y"), addr("x")]
         }
         fn cycle() -> anyhow::Error {
-            anyhow::Error::new(CycleError { path: ring() }).context("host resolving //dep:x")
+            anyhow::anyhow!("io: refused")
+                .context(CycleError { path: ring() })
+                .context("host resolving //dep:x")
         }
         struct Cyclic;
         impl ProviderExecutor for Cyclic {
@@ -1151,20 +1177,22 @@ mod tests {
 
         let exec = super::HostExecutor::wrap_inline(Arc::new(Cyclic));
         let asked = || StableAddr::from(&addr("x"));
-        let text =
-            "host resolving //dep:x: cyclic dependency detected: //dep:x → //dep:y → //dep:x";
+        let text = "host resolving //dep:x: cyclic dependency detected: //dep:x → //dep:y → //dep:x: io: refused";
+        let context = "host resolving //dep:x";
 
         let n = exec.note_dep(asked());
         assert!(!n.ok && n.cycle && !n.cancelled);
         let path: Vec<Addr> = n.cycle_path.iter().map(Addr::from).collect();
         assert_eq!(path, ring(), "note_dep");
         assert_eq!(&*n.message, text, "note_dep");
+        assert_eq!(&*n.context, context, "note_dep");
 
         let r = futures::executor::block_on(exec.result(asked()));
         assert!(!r.ok && r.cycle && !r.cancelled);
         let path: Vec<Addr> = r.cycle_path.iter().map(Addr::from).collect();
         assert_eq!(path, ring(), "result");
         assert_eq!(&*r.message, text, "result");
+        assert_eq!(&*r.context, context, "result");
         assert!(r.artifacts.is_empty());
     }
 

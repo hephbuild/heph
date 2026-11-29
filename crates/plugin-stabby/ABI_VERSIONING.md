@@ -271,7 +271,16 @@ skipped in silence.
   those two kinds as a
   `CancelledError` / a `CycleError` of the path that crossed typed (none is
   read out of the message text; a path over 1024 addresses, or with one that
-  does not decode, crosses as a path-less cycle). The `LOG_CAPTURE_SINCE` and
+  does not decode, crosses as a path-less cycle). The sender's own context
+  above the typed error it sends crosses as its own field: `Error.context`
+  (5), `GetError.context` (5) and `RunFailure.context` (7), the frames over
+  its diagnostic, cycle or cancel as its chain printer writes them, and
+  `context: SString` on all four callback outcomes, over the host's cycle.
+  The receiver puts it over the typed error as is (capped and escaped), and
+  nothing is cut out of `message` by matching the typed error's text, which
+  kept the whole chain (the typed error said twice) when it did not end with
+  that text. The frames below the typed error, its own cause, stay in
+  `message` only. The `LOG_CAPTURE_SINCE` and
   `CANCEL_KEY_SINCE` gates in `load_stable.rs` are now always true.
 - **0.21.5** (additive patch) — where a target was declared.
   `TargetSpec.source` (7) carries a `SpecSource` (targetdef.proto): a

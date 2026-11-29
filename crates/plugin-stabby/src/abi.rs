@@ -74,8 +74,9 @@ pub struct NoteDepOutcome {
     /// The host's error was a cancellation (since 0.22.0).
     pub cancelled: bool,
     pub message: SString,
-    /// `cycle_path` as on [`QueryOutcome`] (since 0.22.0).
+    /// `cycle_path` and `context` as on [`QueryOutcome`] (since 0.22.0).
     pub cycle_path: SVec<StableAddr>,
+    pub context: SString,
 }
 
 /// A streaming reader over an artifact's bytes. `read_chunk` returns up to an
@@ -114,8 +115,8 @@ pub trait StableArtifactContent {
 /// An owned, ABI-stable artifact handle.
 pub type DynArtifact = stabby::dynptr!(stabby::boxed::Box<dyn StableArtifactContent + Send + Sync>);
 
-/// Outcome of a `result` resolution. `cycle` / `cancelled` / `cycle_path` as
-/// on [`QueryOutcome`].
+/// Outcome of a `result` resolution. `cycle` / `cancelled` / `cycle_path` /
+/// `context` as on [`QueryOutcome`].
 #[stabby::stabby]
 pub struct ResultOutcome {
     pub ok: bool,
@@ -123,6 +124,7 @@ pub struct ResultOutcome {
     pub cancelled: bool,
     pub message: SString,
     pub cycle_path: SVec<StableAddr>,
+    pub context: SString,
     pub artifacts: SVec<DynArtifact>,
 }
 
@@ -138,6 +140,10 @@ pub struct QueryOutcome {
     /// With `cycle`, the cycle's path, typed (since 0.22.0): the guest's
     /// `CycleError` is built from it, never from `message`. Empty otherwise.
     pub cycle_path: SVec<StableAddr>,
+    /// With `cycle`, the host's own context above its cycle (since 0.22.0),
+    /// as `Error.context` is on the wire: the guest's `CycleError` sits under
+    /// it, and nothing is cut out of `message`. Empty otherwise.
+    pub context: SString,
     /// Canonical `//pkg:name` addr strings.
     pub addrs: SVec<SString>,
 }
@@ -145,7 +151,7 @@ pub struct QueryOutcome {
 /// Outcome of a `states_under` call. `State` has no canonical string form, so
 /// each state crosses as protobuf-encoded `pb::State` bytes — mirroring how
 /// `query`'s matcher crosses as `SVec<u8>`. `cycle` / `cancelled` /
-/// `cycle_path` as on [`QueryOutcome`].
+/// `cycle_path` / `context` as on [`QueryOutcome`].
 #[stabby::stabby]
 pub struct StatesOutcome {
     pub ok: bool,
@@ -153,6 +159,7 @@ pub struct StatesOutcome {
     pub cancelled: bool,
     pub message: SString,
     pub cycle_path: SVec<StableAddr>,
+    pub context: SString,
     /// Each entry is a protobuf-encoded `pb::State`.
     pub states: SVec<SVec<u8>>,
 }

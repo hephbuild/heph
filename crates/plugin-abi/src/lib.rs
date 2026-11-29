@@ -45,9 +45,14 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// way, so no host capability gates it. In the same break, a host callback's
 /// cancel or cycle stays typed (E10): `NoteDepOutcome`, `QueryOutcome` and
 /// `StatesOutcome` gain `cycle` / `cancelled` flags and all four outcomes a
-/// typed `cycle_path` (a layout change), the
-/// host's `call_registered` error and a plugin's `Error` reply carry
-/// `KIND_CANCELLED` / `KIND_CYCLE`, and the host decodes those kinds typed.
+/// typed `cycle_path` and the host's `context` above its cycle (a layout
+/// change), the host's `call_registered` error and a plugin's `Error` reply
+/// carry `KIND_CANCELLED` / `KIND_CYCLE`, and the host decodes those kinds
+/// typed. `Error.context` (5), `GetError.context` (5) and
+/// `RunFailure.context` (7) carry the sender's own context above the typed
+/// error it sends (its diagnostic, its cycle, its cancel), so the receiver
+/// puts it over the typed error as is and never cuts it out of `message` by
+/// matching the typed error's text.
 ///
 /// 0.21.5 (additive, a patch): where a target was declared.
 /// `TargetSpec.source` (7), a `SpecSource` (targetdef.proto: a

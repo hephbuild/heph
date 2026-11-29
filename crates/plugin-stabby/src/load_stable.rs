@@ -34,7 +34,7 @@ use hplugin::provider::{
     ListPackagesRequest, ListRequest, ListResponse, ProbeRequest, ProbeResponse, Provider,
     StateSchema,
 };
-use plugin_abi::convert::{required, required_enum, required_msg};
+use plugin_abi::convert::{required, required_msg};
 use plugin_abi::pb::frame::Body;
 use plugin_abi::{convert, pb};
 use stabby::vec::Vec as SVec;
@@ -802,30 +802,11 @@ impl Provider for StableRemoteProvider {
                         .and_then(convert::target_spec_from_pb)
                         .map_err(GetError::Other)?,
                 }),
-                // A missing or unknown kind is an error with the plugin's message:
-                // never `NotFound`, which would read as "no such target".
-                Body::GetErr(ge) => match required_enum(ge.kind, "GetError.kind") {
-                    Ok(pb::get_error::Kind::NotFound) => Err(GetError::NotFound),
-                    Ok(pb::get_error::Kind::Cycle) => {
-                        Err(GetError::Other(convert::get_cycle_error(
-                            ge.path,
-                            ge.message.as_deref().unwrap_or_default(),
-                            &req.addr,
-                        )))
-                    }
-                    Ok(pb::get_error::Kind::Cancelled) => Err(GetError::Other(anyhow::Error::new(
-                        hplugin::error::CancelledError,
-                    ))),
-                    Ok(_) => Err(GetError::Other(convert::plugin_error_of(
-                        ge.message.unwrap_or_default(),
-                        ge.diagnostic,
-                        Stage::Spec,
-                        Some(self.name.as_str()),
-                    ))),
-                    Err(kind) => Err(GetError::Other(
-                        kind.context(ge.message.unwrap_or_default()),
-                    )),
-                },
+                Body::GetErr(ge) => Err(convert::get_error_from_pb(
+                    *ge,
+                    &req.addr,
+                    Some(self.name.as_str()),
+                )),
                 other => Err(GetError::Other(anyhow::anyhow!(
                     "unexpected get response: {other:?}"
                 ))),

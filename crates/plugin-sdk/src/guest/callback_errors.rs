@@ -243,16 +243,27 @@ fn callback_cycle_keeps_the_hosts_chain() {
         })
         .context("host resolving //dep:x")
     }
+    // The cycle over a cause of its own: the host's chain does not end with
+    // the cycle's text, and the host's context still crosses alone (its
+    // outcome's `context`), never cut out of its whole chain.
+    fn host_over_cause() -> anyhow::Error {
+        anyhow::anyhow!("io: refused")
+            .context(CycleError {
+                path: vec![dep(), b(), dep()],
+            })
+            .context("host resolving //dep:x")
+    }
     for callback in CALLBACKS {
-        let err = list_error(callback, host);
-        assert_eq!(
-            format!("{err:#}"),
-            format!(
-                "listing via {callback}: host resolving //dep:x: cyclic dependency detected: //dep:x → //dep:y → //dep:x"
-            ),
+        let want = format!(
+            "listing via {callback}: host resolving //dep:x: cyclic dependency detected: //dep:x → //dep:y → //dep:x"
         );
-        let cycle = hcore::hmemoizer::downcast_chain_ref::<CycleError>(&err).expect("the cycle");
-        assert_eq!(cycle.path, [dep(), b(), dep()], "{callback}: {err:#}");
+        for host in [host as fn() -> anyhow::Error, host_over_cause] {
+            let err = list_error(callback, host);
+            assert_eq!(format!("{err:#}"), want);
+            let cycle =
+                hcore::hmemoizer::downcast_chain_ref::<CycleError>(&err).expect("the cycle");
+            assert_eq!(cycle.path, [dep(), b(), dep()], "{callback}: {err:#}");
+        }
 
         let err = list_error(callback, host_odd);
         let cycle = hcore::hmemoizer::downcast_chain_ref::<CycleError>(&err).expect("the cycle");
