@@ -2812,6 +2812,10 @@ impl Driver {
         if let Some(mut fg) = foreground {
             drop(output_log);
             hcore::hmemoizer::set_phase("pluginexec:spawn");
+            // Out before the command captures it: this driver fires it itself,
+            // after its own cancel check below, so a late signal cannot make
+            // the run read as cancelled.
+            let on_exit = fg.on_exit.take();
             let cmd = hexecrunner::foreground::ForegroundCommand::new(
                 PathBuf::from(program),
                 args_os,
@@ -2831,7 +2835,6 @@ impl Driver {
             let child = spawned.map_err(|e| spawn_error(e, &spawned_as))?;
             clock.start();
             hcore::hmemoizer::set_phase("pluginexec:wait_subprocess");
-            let on_exit = fg.on_exit.take();
             let waited = match pty_channels {
                 Some((stops, continues)) => {
                     child.wait_pty(fg.signals, stops, continues, ctoken).await

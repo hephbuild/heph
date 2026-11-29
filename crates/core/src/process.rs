@@ -135,6 +135,52 @@ pub trait CallerState {
     fn nofile(&self) -> Option<u64>;
     /// The signals to block in the child.
     fn blocked(&self) -> &[Signal];
+    /// What to run once the child has been reaped ([`ToolExited`]). `None`:
+    /// nothing is told.
+    fn on_exit(&self) -> Option<&ToolExited> {
+        None
+    }
+}
+
+/// A one-shot hook the host runs once the program it handed the terminal to
+/// has exited. Whoever reaps the program fires it: the foreground wait
+/// (`ForegroundChild::wait`, so every driver that runs its tool through it,
+/// a cdylib's included), or a driver that settles its outcome after the wait
+/// and fires it itself. From then on a signal heph receives is a late one
+/// (R27) and changes nothing about how heph exits, even while the run is
+/// still tearing down. Firing it only when the run returns would leave a
+/// window in which a TERM, after the tool had already exited, still read as
+/// the user cancelling the tool.
+///
+/// Clones share the one hook: the first [`fire`](Self::fire) runs it, every
+/// later one does nothing. That is what lets the run's `Foreground` and the
+/// spawn that captured it from there both hold it.
+#[derive(Clone)]
+pub struct ToolExited(std::sync::Arc<std::sync::Mutex<Option<ToolExitedFn>>>);
+
+type ToolExitedFn = Box<dyn FnOnce() + Send>;
+
+impl ToolExited {
+    pub fn new(f: impl FnOnce() + Send + 'static) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(
+            f,
+        )))))
+    }
+
+    /// Run the hook, unless a clone already did.
+    pub fn fire(&self) {
+        // Taken out before it runs: the hook never runs under the lock.
+        let f = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(f) = f {
+            f();
+        }
+    }
+}
+
+impl std::fmt::Debug for ToolExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolExited")
+    }
 }
 
 /// The signals whose inherited disposition heph records: every signal heph
@@ -333,6 +379,25 @@ pub fn restore_inherited_for_exec() {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
+
+    /// A hook and its clones run once between them: the spawn that captured
+    /// it from the run's `Foreground` and the `Foreground` itself may both
+    /// fire it.
+    #[test]
+    fn tool_exited_runs_once_across_clones() {
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook = ToolExited::new({
+            let runs = std::sync::Arc::clone(&runs);
+            move || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let clone = hook.clone();
+        clone.fire();
+        hook.fire();
+        clone.fire();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     /// The stderr wording of an entrypoint's end: the code, or the signal
     /// with its name when it has a common one.

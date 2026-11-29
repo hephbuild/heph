@@ -41,7 +41,7 @@ use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-pub use hcore::process::{Disposition, Exit, Signal};
+pub use hcore::process::{Disposition, Exit, Signal, ToolExited};
 
 /// The receiving end of a run's signal relay: the same type as the driver
 /// contract's `SignalReceiver`. A closed channel means "no more signals",
@@ -83,6 +83,14 @@ pub struct ForegroundCommand {
     /// Run on this PTY slave rather than heph's fds. [`spawn_foreground`]
     /// consumes it, closing heph's copy before it returns, however it returns.
     pub slave: Option<OwnedFd>,
+    /// Fired by [`ForegroundChild::wait`] right after it reaps the child,
+    /// unless the run's token was cancelled by then: the host's mark that the
+    /// tool has exited. Captured from the run's `Foreground` by
+    /// [`with_foreground`](Self::with_foreground). A driver that still reads
+    /// its token after the wait takes the hook out of the `Foreground` before
+    /// that call and fires it itself once its outcome is settled (exec does),
+    /// so a late signal cannot turn that outcome into a cancel.
+    pub on_exit: Option<ToolExited>,
 }
 
 impl ForegroundCommand {
@@ -101,6 +109,7 @@ impl ForegroundCommand {
             nofile: None,
             blocked: Vec::new(),
             slave: None,
+            on_exit: None,
         }
     }
 
@@ -111,13 +120,21 @@ impl ForegroundCommand {
     }
 
     /// Everything of the caller's the run carries — dispositions, open-file
-    /// limit, signal mask — in one call: `.with_foreground(&fg)` with the
-    /// run's `Foreground`. The way a driver should set them, so a field
-    /// added later is not one it forgets to pass on.
+    /// limit, signal mask, the exit hook — in one call:
+    /// `.with_foreground(&fg)` with the run's `Foreground`. The way a driver
+    /// should set them, so a field added later is not one it forgets to pass
+    /// on.
     pub fn with_foreground(self, fg: &impl hcore::process::CallerState) -> Self {
         self.with_dispositions(fg.dispositions().to_vec())
             .with_nofile(fg.nofile())
             .with_blocked(fg.blocked().to_vec())
+            .with_on_exit(fg.on_exit().cloned())
+    }
+
+    /// See [`on_exit`](Self::on_exit).
+    pub fn with_on_exit(mut self, on_exit: Option<ToolExited>) -> Self {
+        self.on_exit = on_exit;
+        self
     }
 
     pub fn with_dispositions(mut self, dispositions: Vec<(Signal, Disposition)>) -> Self {
@@ -227,7 +244,13 @@ pub async fn spawn_foreground(
         cwd: spec.cwd.clone(),
     };
     let slave = cmd.slave.take();
-    let child = spawn_inherited(&spec.program, &spec.args, &spec.env, &spec.cwd, &cmd, slave);
+    let on_exit = cmd.on_exit.take();
+    let child = spawn_inherited(&spec.program, &spec.args, &spec.env, &spec.cwd, &cmd, slave).map(
+        |mut child| {
+            child.on_exit = on_exit;
+            child
+        },
+    );
     Ok((child, spawned_as))
 }
 
@@ -354,6 +377,7 @@ fn spawn_inherited(
         child,
         track,
         on_pty,
+        on_exit: None,
     })
 }
 
@@ -365,6 +389,8 @@ pub struct ForegroundChild {
     track: Option<hproc::process_supervisor::TrackGuard>,
     /// On a PTY, in a session and group of its own: its pid is that group's id.
     on_pty: bool,
+    /// [`ForegroundCommand::on_exit`], fired once the wait has reaped it.
+    on_exit: Option<ToolExited>,
 }
 
 /// What the observer thread saw of the child.
@@ -488,6 +514,14 @@ impl ForegroundChild {
         }
         // A zombie by now, so this returns at once.
         let status = self.child.wait()?;
+        // Reaped: the host's mark, before anything else the driver does. Not
+        // after a cancel, whose run is the host's to call cancelled; the host
+        // then marks the exit when the run returns.
+        if let Some(on_exit) = self.on_exit.take()
+            && !ctoken.is_cancelled()
+        {
+            on_exit.fire();
+        }
         // Neither exited nor signalled is a stop, which `wait` does not report.
         Ok(Exit::from_std(status).unwrap_or(Exit::Code(1)))
     }

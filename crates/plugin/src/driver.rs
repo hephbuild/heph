@@ -2526,6 +2526,17 @@ pub enum RunStdio {
     Pty(PtyStdio),
 }
 
+impl RunStdio {
+    /// The run's [`Foreground`], for a run in the caller's terminal.
+    pub fn foreground_mut(&mut self) -> Option<&mut Foreground> {
+        match self {
+            RunStdio::Captured => None,
+            RunStdio::Inherit(fg) => Some(fg),
+            RunStdio::Pty(p) => Some(&mut p.foreground),
+        }
+    }
+}
+
 /// A run on a host-owned PTY ([`RunStdio::Pty`]).
 ///
 /// `#[non_exhaustive]`: built by [`RunOptions::fire_handover`] and the plugin
@@ -2610,11 +2621,15 @@ pub struct Foreground {
     /// layer for a managed driver and by the engine for any other. Never
     /// crosses the plugin seam. See [`Handover`].
     pub handover: Option<Handover>,
-    /// Host-only: what the host does the moment the program has exited, fired
-    /// by the driver that waited on it, right after the wait reaped it and the
-    /// driver's own outcome is settled. Never crosses the plugin seam: a
-    /// cdylib driver never fires it, and the host then marks the exit when the
-    /// run returns. See [`ToolExited`].
+    /// What the host does the moment the program has exited, fired right
+    /// after the wait reaped it and the driver's own outcome is settled: by
+    /// the foreground wait itself, which captured it with
+    /// `ForegroundCommand::with_foreground` (unless the wait was cancelled), or
+    /// by a driver that takes it out first and fires it after its own checks.
+    /// A run that never fires it is marked exited when it returns. The hook
+    /// itself never crosses the plugin seam: a cdylib's `Foreground` carries
+    /// the SDK's, which sends `RunOutFrame.exited` (since 0.21.6), and the
+    /// host fires its own on reading that frame. See [`ToolExited`].
     pub on_exit: Option<ToolExited>,
     /// Host-only: whether the driver that will spawn can take a PTY slave,
     /// which the engine worked out before anything built. Handed to the
@@ -2671,6 +2686,9 @@ impl hcore::process::CallerState for Foreground {
     fn blocked(&self) -> &[Signal] {
         &self.blocked
     }
+    fn on_exit(&self) -> Option<&ToolExited> {
+        self.on_exit.as_ref()
+    }
 }
 
 /// A one-shot hook the host runs when a run in the caller's terminal is about
@@ -2722,31 +2740,9 @@ impl std::fmt::Debug for Handover {
     }
 }
 
-/// A one-shot hook the host runs once the program it handed the terminal to
-/// has exited ([`Foreground::on_exit`]). The driver fires it where it reaps
-/// the program, so a signal heph receives from then on is a late one (R27)
-/// and changes nothing about how heph exits, even while the run is still
-/// tearing down. Firing it only when the run returns would leave a window in
-/// which a TERM, after the tool had already exited, still read as the user
-/// cancelling the tool.
-pub struct ToolExited(Box<dyn FnOnce() + Send + Sync>);
-
-impl ToolExited {
-    pub fn new(f: impl FnOnce() + Send + Sync + 'static) -> Self {
-        Self(Box::new(f))
-    }
-
-    /// Run the hook.
-    pub fn fire(self) {
-        (self.0)();
-    }
-}
-
-impl std::fmt::Debug for ToolExited {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ToolExited")
-    }
-}
+/// [`Foreground::on_exit`]'s hook. In the leaf crate, because the foreground
+/// wait that fires it (`hexecrunner`) does not depend on this one.
+pub use hcore::process::ToolExited;
 
 impl RunOptions {
     /// Fire the [`Foreground::handover`] hook, if this run has one that has
