@@ -398,7 +398,14 @@ pub struct FailureSlots {
     /// file into `file_slots`: a test holds the registration there.
     #[cfg(test)]
     after_file_insert: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The next [`clear`](Self::clear)'s removal of a slot directory, in
+    /// place of `std::fs::remove_dir_all`: a test holds it there.
+    #[cfg(test)]
+    remove_dir_all: std::sync::Mutex<Option<RemoveDirAll>>,
 }
+
+#[cfg(test)]
+type RemoveDirAll = Box<dyn FnOnce(&Path) -> io::Result<()> + Send>;
 
 /// The slot exclusions ([`FailureSlots::slot_lock`]): one per key, the ones
 /// no one holds pruned once the map doubles past its last pruned size.
@@ -451,6 +458,8 @@ impl FailureSlots {
             fills: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             after_file_insert: std::sync::Mutex::default(),
+            #[cfg(test)]
+            remove_dir_all: std::sync::Mutex::default(),
         }
     }
 
@@ -631,7 +640,9 @@ impl FailureSlots {
     /// ([`write_claim`]) lands first, and is then removed with it. The wait
     /// is for that key's claims only. A slot leaves this engine's record
     /// only once it is removed, so a clear dropped while it waits leaves
-    /// the slot for the next one.
+    /// the slot for the next one. One dropped while it removes lets the
+    /// removal finish with the exclusion held, and the key stays recorded:
+    /// a later clear's remove finds nothing.
     ///
     /// A source file's slot goes too when `spec`, the target's resolved
     /// spec, says the file evaluated again ([`FileSlot::cleared_by`]): D5's
@@ -661,7 +672,7 @@ impl FailureSlots {
             .map(|k| (k, spec.as_deref()))
             .chain(target.map(|k| (k, None)));
         for (key, selected_by) in keys {
-            let _excl = loop {
+            let excl = loop {
                 let excl = self.slot_lock(&key).lock_owned().await;
                 // A claim write registered before this clear that has not
                 // taken the exclusion yet: let it land first, then remove it.
@@ -693,9 +704,24 @@ impl FailureSlots {
                 continue;
             }
             let dir = self.root.join(&key);
-            let removed = hcore::blocking::run(move || match std::fs::remove_dir_all(&dir) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                res => res.map_err(|e| (dir, e)),
+            #[cfg(test)]
+            let remove_dir_all = self
+                .remove_dir_all
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap_or_else(|| Box::new(|d| std::fs::remove_dir_all(d)));
+            #[cfg(not(test))]
+            let remove_dir_all = |d: &Path| std::fs::remove_dir_all(d);
+            // The exclusion rides into the job and back: a clear dropped
+            // while the job runs leaves it to finish detached, and nothing
+            // lands in the slot before the removal is done.
+            let (removed, _excl) = hcore::blocking::run(move || {
+                let removed = match remove_dir_all(dir.as_path()) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    res => res.map_err(|e| (dir, e)),
+                };
+                (removed, excl)
             })
             .await;
             match removed {
@@ -761,6 +787,15 @@ impl FailureSlots {
         }
         let key = addr_key(fill.addr);
         let excl = self.slot_lock(&key).lock_owned().await;
+        // Known before the slot is built: a fill dropped while its job runs
+        // leaves the job to finish detached, and the slot it builds is still
+        // one a clear removes. A fill that builds none takes the key back.
+        let known = self.known().await;
+        let added = known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone())
+            .then(|| key.clone());
         let manifest = SlotManifest {
             version: MANIFEST_VERSION,
             addr: fill.addr.format(),
@@ -778,7 +813,9 @@ impl FailureSlots {
             fill.scrub,
         );
         let addr = fill.addr.clone();
-        let filled = hcore::blocking::run(move || {
+        // The exclusion rides into the job and back, as in `clear`.
+        let (filled, excl) = hcore::blocking::run(move || {
+            let filled = 'job: {
             let source = source.and_then(|source| match source {
                 LogSource::File(path) => match resolve_in_roots(&path, &roots) {
                     Ok(p) => p.map(LogSource::File),
@@ -810,7 +847,7 @@ impl FailureSlots {
                 s => (s, None),
             };
             if slot_log.is_none() && out.is_none() && written.is_empty() {
-                return Filled {
+                break 'job Filled {
                     log: memory,
                     ..Filled::default()
                 };
@@ -863,17 +900,19 @@ impl FailureSlots {
                     }
                 }
             }
+            };
+            (filled, excl)
         })
         .await;
-        if let Some(key) = filled.key {
+        if filled.key.is_some() {
             #[cfg(any(test, feature = "test-support"))]
             self.fills
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.known()
-                .await
+        } else if let Some(key) = added {
+            known
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key);
+                .remove(&key);
         }
         drop(excl);
         if let (Some(hplugin::error::FailureFixes::Written { list, .. }), Some(path)) =
@@ -3007,6 +3046,70 @@ mod tests {
             slots.read_file("d/BUILD"),
             None,
             "the failed write left its own registration in file_slots"
+        );
+        Ok(())
+    }
+
+    /// CQ MINOR 2: a clear dropped while its removal runs leaves the removal
+    /// to finish detached, and the exclusion held until it has: a claim of
+    /// the slot that comes after the drop lands once the removal is done,
+    /// rather than under it, where the removal deleted it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clear_dropped_mid_removal_keeps_the_exclusion() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(crate::engine::Engine::new(
+            crate::engine::Config::for_tests(root.path()),
+        )?);
+        let slots = &engine.failure_slots;
+        let a = addr("//p:a");
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            target_claim(&a),
+        );
+        slots.writes_drained().await;
+        assert!(slots.read(&a).is_some());
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        *slots
+            .remove_dir_all
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move |dir| {
+            // A test that went away has nothing to hold.
+            let _: Result<(), _> = reached_tx.send(());
+            let _: Result<(), _> = go_rx.recv();
+            let removed = std::fs::remove_dir_all(dir);
+            let _: Result<(), _> = done_tx.send(());
+            removed
+        }));
+        let clear = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let a = a.clone();
+            async move { engine.failure_slots.clear(&a, || None).await }
+        });
+        tokio::task::spawn_blocking(move || reached_rx.recv()).await??;
+        clear.abort();
+        assert!(clear.await.is_err_and(|e| e.is_cancelled()));
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            target_claim(&a),
+        );
+        // Before the fix the claim lands now, under the removal.
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                slots.writes_drained(),
+            )
+            .await,
+        );
+        go_tx.send(())?;
+        tokio::task::spawn_blocking(move || done_rx.recv()).await??;
+        slots.writes_drained().await;
+        assert!(
+            slots.read(&a).is_some(),
+            "the dropped clear's removal deleted the claim that came after it"
         );
         Ok(())
     }
