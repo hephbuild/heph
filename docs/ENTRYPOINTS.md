@@ -230,7 +230,11 @@ itself received the signal. Three cases differ:
 - A Ctrl-C, TERM or HUP that arrives after the tool exited (R27) only cancels
   what heph is still finishing (uploads); the status stays what the tool's end
   made it. The tool has exited once heph has reaped it, before heph removes its
-  sandbox.
+  sandbox. That holds for every driver that waits through heph's foreground
+  wait, a cdylib plugin's included (it reports the reap over the plugin seam,
+  since ABI 0.21.6). A driver that waits some other way, or a plugin built
+  against an older ABI, is marked exited only when its run returns, so a
+  signal in between still reads as cancelling the tool.
 - In the PTY mode (the default on a terminal), Ctrl-C and Ctrl-\ are bytes the
   tool's PTY turns into signals. heph receives no signal, so a tool they kill
   makes heph exit `1`.
@@ -361,3 +365,11 @@ terminal and the relayed signals). A driver that can spawn on heph's PTY offers 
 with `Entrypoint::with_pty`; without that, a default run inherits and `--shell`
 is refused. A cdylib plugin declares one only on a host
 that advertises the entrypoint capability; the SDK refuses it otherwise.
+
+A driver spawns its tool with `plugin_sdk::foreground` (`spawn_foreground`,
+then `ForegroundChild::wait` or `wait_pty`) and passes the run's `Foreground`
+on with `ForegroundCommand::with_foreground(&fg)`. The wait then marks the tool
+exited on the host the moment it reaps it (R27): in a cdylib the SDK sends
+`RunOutFrame.exited` and the host fires its hook on reading it. The driver
+writes no code for it. A wait whose token was cancelled sends nothing, and the
+host marks the exit when the run returns.

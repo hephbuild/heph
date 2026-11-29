@@ -949,6 +949,57 @@ mod tests {
         );
     }
 
+    /// R27: the hook `with_foreground` captured fires inside the wait, once,
+    /// after the reap (the pid is gone, not a zombie) and before the wait
+    /// returns; a wait whose token was cancelled leaves it unfired, for the
+    /// host to mark at the run's return.
+    #[tokio::test]
+    async fn foreground_wait_fires_the_exit_hook_after_the_reap() {
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+        let pid = std::sync::Arc::new(AtomicI32::new(0));
+        let fires = std::sync::Arc::new(AtomicUsize::new(0));
+        // Whether the tool's pid was gone each time the hook ran.
+        let reaped = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook = ToolExited::new({
+            let (pid, fires, reaped) = (pid.clone(), fires.clone(), reaped.clone());
+            move || {
+                let p = pid.load(Ordering::SeqCst);
+                // SAFETY: signal 0 sends nothing; it only checks the pid.
+                let gone = p > 0 && unsafe { libc::kill(p, 0) } == -1;
+                reaped.lock().expect("lock").push(gone);
+                fires.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let child = spawn(sh("exit 3").with_on_exit(Some(hook.clone()))).await;
+        pid.store(i32::try_from(child.id()).expect("pid"), Ordering::SeqCst);
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let exit = child
+            .wait(rx, &StdCancellationToken::new())
+            .await
+            .expect("wait");
+        assert_eq!(exit, Exit::Code(3));
+        assert_eq!(fires.load(Ordering::SeqCst), 1, "fired inside the wait");
+        assert_eq!(*reaped.lock().expect("lock"), vec![true], "after the reap");
+        // A clone the driver still holds cannot fire it a second time.
+        hook.fire();
+        assert_eq!(fires.load(Ordering::SeqCst), 1, "once across clones");
+
+        // Cancelled: the run is the host's to call cancelled; no mark here.
+        let fired = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook = ToolExited::new({
+            let fired = fired.clone();
+            move || {
+                fired.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let child = spawn(sh("exit 0").with_on_exit(Some(hook))).await;
+        let ctoken = StdCancellationToken::new();
+        ctoken.cancel();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _status = child.wait(rx, &ctoken).await.expect("wait");
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "not after a cancel");
+    }
+
     #[tokio::test]
     async fn foreground_spawn_applies_dispositions() {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
