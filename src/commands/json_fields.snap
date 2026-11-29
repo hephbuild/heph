@@ -17,6 +17,7 @@ auth status	state	"needs_sign_in"	free	default
 auth status	state	"ok"	free	default
 auth status	state	"unavailable"	free	default
 auth status	state	string	free	default
+inspect deps	missing	string?	free	default
 inspect deps	ref	string	free	default
 inspect failure	addr	string?	free	default
 inspect failure	failed_at	number?	free	default

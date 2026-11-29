@@ -129,8 +129,8 @@ it failed — one that never reached its run, such as a dependency that does
 not exist — gets the failure box at the end instead, with the same rows:
 
 ```
-× target failed: //web:e2e
-╰─▶ get_def: //web:e2e: get spec: //web:nope: target not found: //web:nope
+✗ //web:e2e
+  //web:e2e depends on //web:nope, which does not exist (`deps`, declared at web/BUILD:3:10): target not found: //web:nope
   log: none kept
 ```
 
@@ -434,7 +434,7 @@ rerun:
 
 ```
 $ heph log //d:t
-heph: //d:t failed while d/BUILD was evaluated; it never ran. See `heph inspect failure //d:t`
+error: //d:t failed while d/BUILD was evaluated; it never ran. See `heph inspect failure //d:t`
 ```
 
 An evaluation names the file its provider reported (here the buildfile

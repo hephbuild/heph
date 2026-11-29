@@ -9,7 +9,7 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
-use crate::commands::utils::resolve_addr;
+use crate::commands::utils::{require_target, resolve_addr};
 use crate::htaddr::Addr;
 use crate::htmatcher::Matcher;
 use crate::htpkg::{self, PkgBuf};
@@ -71,6 +71,15 @@ async fn execute_async(
         &args.out,
         args.dashboard.dashboard,
         move |engine, rs, ctx| async move {
+            // A target that does not exist has no dependents to answer with:
+            // "nothing depends on it" would read as a pass (GRAPH-12).
+            if let Err(missing) = require_target(&engine, &rs, &addr).await {
+                if json.enabled() {
+                    let none = std::iter::empty::<RevdepRow>();
+                    crate::tui::paused!(ctx, { json.list_iter(none, &|| false) })?;
+                }
+                return Err(missing);
+            }
             // Stream dependents as they are found and print incrementally. Resolving
             // in-scope targets records rich failures in `rs`, which `finalize`
             // prefers over the returned error.

@@ -545,9 +545,9 @@ target(name = "noargs", driver = "exec", entrypoint = True, run = ["/bin/true"])
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}\n{}", describe(&out));
         // A failure is reported once: live as `✗ <addr>` when its block
-        // printed as it failed, otherwise in the end-of-run `×` box.
+        // printed as it failed, otherwise as heph's own `error:` line.
         assert!(
-            stderr.contains('×') || stderr.contains('✗'),
+            stderr.contains("error: ") || stderr.contains('✗'),
             "{args:?}: no failure report\n{}",
             describe(&out)
         );

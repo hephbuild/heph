@@ -9,7 +9,7 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
-use crate::commands::utils::resolve_addr;
+use crate::commands::utils::{require_target, resolve_addr};
 use crate::htaddr::Addr;
 use crate::tui::LogSink;
 
@@ -67,6 +67,15 @@ async fn execute_async(
         &args.out,
         args.dashboard.dashboard,
         move |engine, rs, ctx| async move {
+            for addr in [&a, &b] {
+                if let Err(missing) = require_target(&engine, &rs, addr).await {
+                    if json.enabled() {
+                        let none = std::iter::empty::<PathRow<'_>>();
+                        crate::tui::paused!(ctx, { json.list_iter(none, &|| false) })?;
+                    }
+                    return Err(missing);
+                }
+            }
             // Resolving defs may run provider targets, recording rich failures in
             // `rs`; `finalize` prefers those over the returned error.
             let res = Arc::clone(&engine)

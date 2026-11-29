@@ -131,13 +131,78 @@ pub(crate) fn suggest(
     if !(root || declared) || !rec.diagnostic.hints.is_empty() {
         return rec;
     }
-    let Some(Some(names)) = rs.not_found_listing(&missing.package) else {
+    let Some((message, hints)) = suggestions(rs, missing, root) else {
         return rec;
     };
+    crate::engine::failure_record::suggested(rec, scrub, message, hints)
+}
+
+/// An exact address a read (`inspect`, `log`, `query`) was given that names
+/// no target (D7, GRAPH-13): one shape whichever command asked. Its message
+/// is the headline, `no target `nope` in package //pkg` (or `no package
+/// //libb`), and its hints D4's suggestions for a root.
+#[derive(Debug, Clone)]
+pub struct MissingTarget {
+    pub addr: Addr,
+    pub message: String,
+    pub hints: Vec<Hint>,
+}
+
+impl std::fmt::Display for MissingTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MissingTarget {}
+
+impl Engine {
+    /// `addr` resolved first, for a read that names one exact target: `Some`
+    /// when no provider has it, with the suggestions a root not-found gets;
+    /// `None` when it resolved, or failed some other way (the command's own
+    /// path reports that, from the same memoized spec). Lists `addr`'s
+    /// package only when it is missing, as [`Engine::load_not_found`] does.
+    pub async fn missing_target(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> Option<MissingTarget> {
+        let err = Arc::clone(self)
+            .get_spec(Arc::clone(rs), addr)
+            .await
+            .err()?;
+        let nf = downcast_chain_ref::<TargetNotFoundError>(&err)?;
+        if nf.addr.package != addr.package || nf.addr.name != addr.name {
+            return None;
+        }
+        self.load_not_found(rs, &addr.package).await;
+        let (message, hints) = suggestions(rs, addr, true).unwrap_or_default();
+        let message = message.unwrap_or_else(|| {
+            format!(
+                "no target `{}` in package //{}",
+                hcore::diagnostic::escape_control(&addr.name),
+                addr.package.as_str()
+            )
+        });
+        Some(MissingTarget {
+            addr: addr.clone(),
+            message,
+            hints,
+        })
+    }
+}
+
+/// D4's suggestions for `missing`, from its package's listing: a message of
+/// their own (for the root, "no package //libb") and the hints. `None` when
+/// the package was not listed, or its listing may be short (I4).
+fn suggestions(
+    rs: &RequestState,
+    missing: &Addr,
+    root: bool,
+) -> Option<(Option<String>, Vec<Hint>)> {
+    let names = rs.not_found_listing(&missing.package).flatten()?;
     let (message, hints) = if names.is_empty() {
-        let Some(packages) = absent_packages(rs, &missing.package) else {
-            return rec;
-        };
+        let packages = absent_packages(rs, &missing.package)?;
         let near = hcore::suggest::suggestions(
             missing.package.as_str(),
             packages.iter().map(String::as_str),
@@ -185,9 +250,9 @@ pub(crate) fn suggest(
         (None, hints)
     };
     if message.is_none() && hints.is_empty() {
-        return rec;
+        return None;
     }
-    crate::engine::failure_record::suggested(rec, scrub, message, hints)
+    Some((message, hints))
 }
 
 /// `near`'s hints, each name shown as its `addrs` entry.

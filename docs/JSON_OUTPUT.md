@@ -157,7 +157,7 @@ the document, inside heph: no `jq` needs to be installed.
 |---|---|
 | the command's own | the document was printed; a command's exit code is the same with or without the flags (`auth status` is non-zero unless every row is `ok`, `tool codegen … --check` exits 1 on findings and still prints its record) |
 | 0 | `--fields help`; a reader closed the pipe; `inspect failure` of a target with no recorded failure, which prints `null` (its text form exits 1, the one command whose code differs) |
-| 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran |
+| 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran; an exact address that does not exist, after `[]` or `null` (see "An address that does not exist" under Commands) |
 | 2 | an unknown `--fields` name, or an output flag on a command without JSON (or on a `run` of an entrypoint), all usage errors refused before anything runs |
 | 130 | Ctrl-C stopped a running `--jq` filter, one that never produces included |
 
@@ -460,6 +460,35 @@ file does not evaluate prints `[]`, a closed list, and exits 1 with
 the file's failure box on stderr, as `heph run` does. It does not report a
 selection gap: the address named one package, and that package's file is the
 culprit.
+
+### An address that does not exist
+
+`heph query <addr>` naming an exact address, and every `inspect` command that
+takes one (`spec`, `def`, `deps`, `revdeps`, `path`, `hashin`, `hashout`,
+`outputs`), first checks that the target exists. When it does not, the
+command prints `[]` (a list) or `null` (a record, and `inspect spec` and
+`inspect def`), and exits 1 with `error: no target `x` in package //p` and
+its suggestions on stderr.
+
+So the exit code tells the two empty answers apart: `[]` with exit 1 means
+the address was not found, and `[]` with exit 0 means the target exists and
+has nothing to list (no deps, no dependents). Before contract 2, `query` and
+`inspect revdeps` printed `[]` and exited 0 for a missing target.
+
+### `heph inspect deps`
+
+One element per input the target's def declares, in the order it declares
+them.
+
+| Field | Meaning |
+|---|---|
+| `ref` | the input's reference: the target, with its output group and filters when it names any (`//pkg:name\|out`) |
+| `missing` | why the ref resolves to no target (`no target `x` in package //p`); null when it resolves. Its wording is not contract: branch on null |
+
+A target with a declared dep that does not exist still lists its deps: the
+list holds every ref of the target's own def, with `missing` set on each that
+does not resolve, and is closed. The command then exits 1 with the first
+missing ref's error. Every `missing` is null on a run that exits 0.
 
 ### Commands without JSON
 

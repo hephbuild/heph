@@ -9,8 +9,10 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
-use crate::commands::utils::parse_addr_arg;
+use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::driver::TargetAddr;
+use crate::engine::error::TargetNotFoundError;
+use crate::hmemoizer::downcast_chain_ref;
 use crate::tui::{self, LogSink};
 
 #[derive(clap::Args, Clone)]
@@ -36,6 +38,10 @@ pub struct DepRow<'a> {
     /// The input's reference: the target, with its output group and filters
     /// when it names any (`//pkg:name|out`).
     r#ref: &'a TargetAddr,
+    /// Why the ref resolves to no target (`no target `x` in package //p`);
+    /// null when it resolves. Set only when one of them is missing, and the
+    /// command then exits 1.
+    missing: Option<&'a str>,
 }
 
 pub fn execute(
@@ -72,13 +78,32 @@ async fn execute_async(
         &args.out,
         args.dashboard.dashboard,
         move |engine, rs, ctx| async move {
+            let cancelled = || rs.ctoken().is_cancelled();
+            if let Err(missing) = require_target(&engine, &rs, &addr).await {
+                if json.enabled() {
+                    let none = std::iter::empty::<DepRow<'_>>();
+                    crate::tui::paused!(ctx, { json.list_iter(none, &cancelled) })?;
+                }
+                return Err(missing);
+            }
             // `get_def` may run provider targets, recording rich failures in `rs`;
             // `finalize` prefers those over the returned error and prints on success.
             let res = Arc::clone(&engine).get_def(rs.clone(), &addr).await;
-            let cancelled = || rs.ctoken().is_cancelled();
+            let res = match res {
+                Err(e)
+                    if downcast_chain_ref::<TargetNotFoundError>(&e)
+                        .is_some_and(|nf| nf.addr != addr) =>
+                {
+                    // A declared dep that does not exist fails the def; the
+                    // command that debugs it lists them anyway (GRAPH-17).
+                    return marking_missing(&engine, &rs, &ctx, &addr, &json, e).await;
+                }
+                res => res,
+            };
             crate::commands::errors::finalize(&ctx, &rs, res, None, |def| {
                 let rows = def.target_def.inputs.iter().map(|input| DepRow {
                     r#ref: &input.r#ref,
+                    missing: None,
                 });
                 if json.enabled() {
                     return json.list_iter(rows, &cancelled);
@@ -95,6 +120,64 @@ async fn execute_async(
     .await
 }
 
+/// `inspect deps` of a target one of whose declared deps does not exist
+/// (GRAPH-17): the refs its direct def declares, each that does not resolve
+/// marked with why (`--json`: its `missing`), then the first missing one's
+/// error, exit 1. `err` is `get_def`'s failure, the command's error when the
+/// direct def does not parse either.
+async fn marking_missing(
+    engine: &Arc<crate::engine::Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
+    ctx: &crate::tui::AppContext,
+    addr: &crate::htaddr::Addr,
+    json: &output::JsonArgs<DepRow<'static>>,
+    err: anyhow::Error,
+) -> anyhow::Result<()> {
+    let failed =
+        || crate::commands::errors::finalize(ctx, rs, Err::<(), _>(err), None, |()| Ok(()));
+    let def = match Arc::clone(engine)
+        .get_direct_def(Arc::clone(rs), addr)
+        .await
+    {
+        Ok(def) => def,
+        Err(_) => return failed().await,
+    };
+    let mut missing = Vec::with_capacity(def.target_def.inputs.len());
+    for input in &def.target_def.inputs {
+        missing.push(engine.missing_target(rs, &input.r#ref.r#ref).await);
+    }
+    let rows = def
+        .target_def
+        .inputs
+        .iter()
+        .zip(&missing)
+        .map(|(input, m)| DepRow {
+            r#ref: &input.r#ref,
+            missing: m.as_ref().map(|m| m.message.as_str()),
+        });
+    let cancelled = || rs.ctoken().is_cancelled();
+    crate::tui::paused!(ctx, {
+        if json.enabled() {
+            json.list_iter(rows, &cancelled)?;
+        } else {
+            let mut stdout = std::io::stdout().lock();
+            for row in rows {
+                match row.missing {
+                    Some(why) => writeln!(stdout, "{}   (missing: {why})", row.r#ref),
+                    None => writeln!(stdout, "{}", row.r#ref),
+                }
+                .context("printing the deps")?;
+            }
+        }
+    });
+    match missing.into_iter().flatten().next() {
+        Some(first) => Err(first.into()),
+        // Every declared ref resolved: what failed was another one (a
+        // transitive dep's), so `get_def`'s error is the answer.
+        None => failed().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,7 +189,11 @@ mod tests {
             output: Some("out".into()),
             filters: Vec::new(),
         };
-        output::check_keys(&DepRow { r#ref: &r#ref }).unwrap();
+        output::check_keys(&DepRow {
+            r#ref: &r#ref,
+            missing: Some("no target `b` in package //a"),
+        })
+        .unwrap();
     }
 
     /// `-i` is a terminal UI, so it cannot be asked for as JSON.

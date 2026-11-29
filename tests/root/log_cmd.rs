@@ -215,21 +215,29 @@ fn log_cmd_edges() {
     let out = ws.run(&["log", "-n", "1", "//p:nonl"]);
     assert_eq!(out.stdout, b"b", "{}", describe(&out));
 
-    // Never built, and unknown: the same answer, since nothing is resolved.
-    for addr in ["//p:never", "//p:nope"] {
-        let out = ws.run(&["log", addr]);
-        assert_eq!(out.status.code(), Some(1), "{addr}: {}", describe(&out));
-        assert_eq!(out.stdout, b"", "{addr}: nothing on stdout");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains(&format!("heph: no log for {addr}")),
-            "{addr}: {err}"
-        );
-        assert!(
-            err.contains("HEPH_NO_SESSION=1") && err.contains(&format!("heph run {addr}")),
-            "{addr}: why there may be none, and what to do: {err}"
-        );
-    }
+    // Never built: no log, and why there may be none.
+    let addr = "//p:never";
+    let out = ws.run(&["log", addr]);
+    assert_eq!(out.status.code(), Some(1), "{addr}: {}", describe(&out));
+    assert_eq!(out.stdout, b"", "{addr}: nothing on stdout");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("error: no log for {addr}")),
+        "{addr}: {err}"
+    );
+    assert!(
+        err.contains("HEPH_NO_SESSION=1") && err.contains(&format!("heph run {addr}")),
+        "{addr}: why there may be none, and what to do: {err}"
+    );
+    // Unknown: the address resolves first, as in every `inspect` (GRAPH-13).
+    let out = ws.run(&["log", "//p:nope"]);
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert_eq!(out.stdout, b"", "nothing on stdout");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("error: no target `nope` in package //p") && !err.contains("no log for"),
+        "{err}"
+    );
 
     // `-f` on a target nothing runs: it waits, and ctrl-c stops it with
     // nothing printed, exit 1.
