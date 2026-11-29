@@ -2,9 +2,9 @@ use crate::engine::Engine;
 use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
-use crate::engine::error::{InputDefFailed, MultiError};
+use crate::engine::error::{InputDefFailed, MissingDep, MultiError};
 use crate::engine::invoke::EntrypointAsInput;
-use crate::engine::request_state::{AddrKey, RequestState};
+use crate::engine::request_state::{AddrKey, RequestState, TransitiveDeclarer};
 use crate::engine::result::ExtendedTargetDef;
 use async_recursion::async_recursion;
 use enclose::enclose;
@@ -551,9 +551,20 @@ impl Engine {
                 Ok(def) => def,
                 Err(e) => {
                     let dep = &input.r#ref.r#ref;
-                    let real = transitive
+                    let real = match transitive
                         .then(|| rs.transitive_declarer(declarer, &input.origin_id))
-                        .flatten();
+                        .flatten()
+                    {
+                        Some(TransitiveDeclarer::Found(addr)) => Some(addr),
+                        // Nobody to name: the record says so, and blames
+                        // the consumer as the target it was merged into.
+                        Some(TransitiveDeclarer::Untracked) if MissingDep::names(&e, dep) => {
+                            let origin = transitive_origin(&input.origin_id)
+                                .unwrap_or_else(|| declared_origin(&input.origin_id));
+                            return Err(e.context(MissingDep::untracked(dep, declarer, origin)));
+                        }
+                        Some(TransitiveDeclarer::Untracked) | None => None,
+                    };
                     let declarer = real.as_ref().unwrap_or(declarer);
                     // Boxed: every in-flight edge holds a pointer for this
                     // failure-only path, not the index load's state (FQ r2

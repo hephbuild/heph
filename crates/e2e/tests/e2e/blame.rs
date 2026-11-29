@@ -218,6 +218,7 @@ fn missing_dep(f: &TargetFailure) -> MissingDep {
             changed: loc.stale,
             loc,
         }),
+        declarer_untracked: m.declarer_untracked,
     }
 }
 
@@ -706,6 +707,113 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     assert_eq!(m.declarer.format(), "//c:y");
     assert_eq!(m.origin_id, "transitive.deps");
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
+    Ok(())
+}
+
+/// A def first resolved by a matcher inspecting its candidate is resolved
+/// on a speculative state, which commits no edge (`RequestState::speculative`),
+/// and the run reuses that def. So a missing transitive dep of it cannot be
+/// followed back to its declarer: the record says the declarer is not
+/// tracked, typed, and never names the consumer as the declarer.
+#[tokio::test]
+async fn missing_transitive_dep_after_inspection_says_declarer_untracked() -> anyhow::Result<()> {
+    // `//b:x` writes into its own tree, so `tree_output(b)` inspects its def
+    // to match it, then runs it. The group is what the inspection leaves
+    // unlinked: the run's own walk commits `//b:x → //g:grp` and
+    // `//b:x → //c:y`, never `//g:grp → //c:y`.
+    let b = t("x", r#"deps = ["//g:grp"], codegen = "copy""#);
+    let c = t("y", r#"transitive = {"deps": ["//d:missing"]}"#);
+    let ws = build_ws(&[
+        ("b", b.as_str()),
+        ("c", c.as_str()),
+        ("d", D_PRESENT),
+        (
+            "g",
+            r#"target(name = "grp", driver = "group", deps = ["//c:y"])"#,
+        ),
+    ]);
+    let r = run_matcher(&ws.engine, &Matcher::TreeOutputTo(PkgBuf::from("b"))).await;
+    assert!(r.err.is_some(), "//b:x must fail");
+    let f = r.assert_blames("//b:x");
+    let m = f
+        .record
+        .missing_dep
+        .as_ref()
+        .unwrap_or_else(|| panic!("a missing_dep on {:?}", f.record));
+    assert_eq!(m.dep, "//d:missing");
+    assert_eq!(m.origin_id, "transitive.deps");
+    assert!(
+        m.declarer_untracked,
+        "the declarer is marked untracked: {m:?}"
+    );
+    assert_eq!(m.declarer, "//b:x", "the target it was merged into");
+    let msg = &f.record.diagnostic.message;
+    assert!(
+        !msg.contains("depends on") && !msg.contains("declared at"),
+        "nobody is presented as the declarer: {msg}"
+    );
+    assert!(
+        msg.contains("//b:x inherits //d:missing") && msg.contains("not tracked"),
+        "the message says what is known and why the rest is not: {msg}"
+    );
+    assert_eq!(
+        f.record.diagnostic.location, None,
+        "no declaration to point at"
+    );
+    assert!(
+        f.record.diagnostic.hints.iter().any(|h| h
+            .text
+            .starts_with("`heph inspect hashin //b:x` names the target")),
+        "the next step: {:?}",
+        f.record.diagnostic.hints
+    );
+    assert_not_blamed(&r, &["//g:grp", "//c:y"]);
+
+    // What the hint says holds: `inspect hashin` is `meta` on a fresh,
+    // tracked request (src/commands/inspect/hashin.rs), whose expansion of
+    // the exact address names the declarer; fail-fast, it builds nothing.
+    let rs = ws.engine.new_state_with_events(true, None);
+    let err = Arc::clone(&ws.engine)
+        .meta(rs.clone(), &addr("//b:x"))
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("//b:x's hashin must fail"));
+    let m = downcast_chain_ref::<MissingDep>(&err)
+        .unwrap_or_else(|| panic!("a missing dep in {err:#}"));
+    assert_eq!(m.declarer.format(), "//c:y", "{err:#}");
+    assert!(!m.declarer_untracked, "{err:#}");
+    assert!(m.at.is_some(), "the declaration to point at: {err:#}");
+    assert!(
+        rs.take_failures().is_empty(),
+        "nothing ran to fail: the hashin failed at its expansion"
+    );
+
+    // And the exact address's run names it too.
+    let exact = run(&ws.engine, "//b:x").await;
+    let m = missing_dep(exact.assert_blames("//c:y"));
+    assert_eq!(m.dep.format(), "//d:missing");
+
+    // `run --json` carries the mark typed, on the consumer's record; the
+    // exact address's record, which names the declarer, does not.
+    let json = crate::run_json::run_json(
+        &ws.engine,
+        &Matcher::TreeOutputTo(PkgBuf::from("b")),
+        &["--json"],
+        None,
+    )
+    .await;
+    assert!(json.closed, "{:?}", json.entries);
+    let x = json.entry("//b:x");
+    assert_eq!(x["outcome"], "failed", "{x}");
+    assert_eq!(x["root"], "//b:x", "{x}");
+    assert_eq!(x["declarer_untracked"], true, "{x}");
+    let json =
+        crate::run_json::run_json(&ws.engine, &Matcher::Addr(addr("//b:x")), &["--json"], None)
+            .await;
+    assert!(json.closed, "{:?}", json.entries);
+    let y = json.entry("//c:y");
+    assert_eq!(y["outcome"], "failed", "{y}");
+    assert_eq!(y["declarer_untracked"], false, "{y}");
     Ok(())
 }
 

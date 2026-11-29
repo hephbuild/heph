@@ -127,6 +127,26 @@ fn fixtures(ws: &Path) -> Vec<FailureRecord> {
     vec![ran, file, missing, option, timeout]
 }
 
+/// `declarer_untracked` is the record's missing dep's, typed: true only
+/// when the record carries one whose declarer a query's inspection left
+/// untracked, false with none or with a known declarer.
+#[test]
+fn declarer_untracked_is_the_missing_deps() {
+    let missing = |declarer_untracked| FailureRecord {
+        missing_dep: Some(hcore::failure::MissingDepData {
+            dep: "//d:missing".into(),
+            declarer: "//b:x".into(),
+            origin_id: "transitive.deps".into(),
+            declarer_untracked,
+        }),
+        ..target("//b:x", Diagnostic::new(Stage::Link, "boom"))
+    };
+    assert!(json_facts(&missing(true)).declarer_untracked);
+    assert!(!json_facts(&missing(false)).declarer_untracked);
+    let none = target("//b:x", Diagnostic::new(Stage::Link, "boom"));
+    assert!(!json_facts(&none).declarer_untracked);
+}
+
 /// I3: every fixture answers the Goal's five questions the same in both
 /// text modes and in `--json`'s facts: what (the culprit and its
 /// location), why (the message or status), where (the path), what now (the
@@ -140,7 +160,14 @@ fn golden_facts_equal_across_renderers() {
         let d = &rec.diagnostic;
         // The agent's fields, each present.
         assert_eq!(json["stage"], d.stage.as_str(), "{rec:?}");
-        for key in ["location", "hints", "truncated", "log_replaced", "streamed"] {
+        for key in [
+            "location",
+            "hints",
+            "truncated",
+            "log_replaced",
+            "streamed",
+            "declarer_untracked",
+        ] {
             assert!(json.get(key).is_some(), "{key} missing: {json}");
         }
         assert_eq!(

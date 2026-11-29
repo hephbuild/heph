@@ -58,6 +58,11 @@ pub struct FailureView {
     /// A cap cut something from the record (the message, its causes, a
     /// source line).
     pub truncated: bool,
+    /// A dependency it is missing came from a dependency's `transitive`,
+    /// and the target that declared it is not tracked, because this one was
+    /// resolved while a query inspected candidates. `heph inspect hashin
+    /// <addr>` names the declarer.
+    pub declarer_untracked: bool,
     /// The input hash of the run that failed. It may no longer be the
     /// target's: nothing is resolved to compare. Null for a failure before
     /// the run, which had no run to hash.
@@ -170,33 +175,36 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
     // older slot has no record. A run leaves a revision or a log; a failure
     // before it leaves neither.
     let before_run = file.is_some() || (manifest.hashin.is_none() && log.is_none());
-    let (stage, message, location, hints, truncated, log_replaced) = match &record {
-        Some(rec) => {
-            let facts = crate::tui::failure_report::json_facts(rec);
-            let hints = facts
-                .hints
-                .into_iter()
-                .map(|h| Hint::new(h.kind, line(&h.text, text)))
-                .collect();
-            (
-                facts.stage,
-                line(&message_of(rec), text),
-                facts.location,
-                hints,
-                facts.truncated,
-                facts.log_replaced,
-            )
-        }
-        // A slot from an older heph, which kept no diagnostic.
-        None => (
-            if before_run { Stage::Eval } else { Stage::Run },
-            "no diagnostic kept (the slot is from an older heph)".to_owned(),
-            None,
-            Vec::new(),
-            false,
-            false,
-        ),
-    };
+    let (stage, message, location, hints, truncated, log_replaced, declarer_untracked) =
+        match &record {
+            Some(rec) => {
+                let facts = crate::tui::failure_report::json_facts(rec);
+                let hints = facts
+                    .hints
+                    .into_iter()
+                    .map(|h| Hint::new(h.kind, line(&h.text, text)))
+                    .collect();
+                (
+                    facts.stage,
+                    line(&message_of(rec), text),
+                    facts.location,
+                    hints,
+                    facts.truncated,
+                    facts.log_replaced,
+                    facts.declarer_untracked,
+                )
+            }
+            // A slot from an older heph, which kept no diagnostic.
+            None => (
+                if before_run { Stage::Eval } else { Stage::Run },
+                "no diagnostic kept (the slot is from an older heph)".to_owned(),
+                None,
+                Vec::new(),
+                false,
+                false,
+                false,
+            ),
+        };
     Ok(FailureView {
         addr: file.is_none().then_some(manifest.addr),
         file,
@@ -205,6 +213,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         location,
         hints,
         truncated,
+        declarer_untracked,
         hashin: manifest.hashin.filter(|_| !before_run),
         failed_at: (!before_run).then_some(manifest.failed_at),
         log,
@@ -379,6 +388,30 @@ mod tests {
         assert_eq!(view.failed_at, Some(42));
     }
 
+    /// The slot's record says, as `run --json` does, that the declarer of
+    /// its missing dep is not tracked: read from its typed `missing_dep`.
+    #[test]
+    fn declarer_untracked_comes_from_the_record() {
+        let addr = htaddr::parse_addr("//b:x").expect("addr");
+        let (_home, slots) = slot(&addr, false);
+        let dir = slots.slot_dir(&addr);
+        for untracked in [true, false] {
+            let rec = serde_json::json!({
+                "version": 1,
+                "diagnostic": {"stage": "link", "message": "boom"},
+                "addr": "//b:x",
+                "missing_dep": {
+                    "dep": "//d:missing", "declarer": "//b:x",
+                    "origin_id": "transitive.deps", "declarer_untracked": untracked,
+                },
+            });
+            std::fs::write(dir.join("diagnostic.json"), rec.to_string()).expect("write diagnostic");
+            let view = failure_view(&slots, &addr).expect("read").expect("a slot");
+            assert_eq!(view.message, "boom", "the record was read");
+            assert_eq!(view.declarer_untracked, untracked, "{view:?}");
+        }
+    }
+
     #[test]
     fn failure_prints_slot_paths() {
         let addr = htaddr::parse_addr("//web:lint").expect("addr");
@@ -507,6 +540,7 @@ mod tests {
             location: None,
             hints: Vec::new(),
             truncated: false,
+            declarer_untracked: false,
             hashin: Some("h".into()),
             failed_at: Some(1),
             log: None,
@@ -542,6 +576,7 @@ mod tests {
                 "location": null,
                 "hints": [],
                 "truncated": false,
+                "declarer_untracked": false,
                 "hashin": "h1",
                 "failed_at": 42,
                 "log": dir.join(LOG),

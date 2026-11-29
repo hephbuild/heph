@@ -217,6 +217,19 @@ pub(crate) fn compact(
     if let Some(h) = downcast_chain_ref::<hplugin::error::RunHints>(e) {
         diagnostic.hints.extend(h.hints.iter().cloned());
     }
+    // The declarer a query's inspection left untracked: `inspect hashin` of
+    // the exact address resolves its inputs on a tracked state, so its
+    // failure names it, and it never runs the target itself.
+    if let Some(m) = missing_dep.filter(|m| m.declarer_untracked) {
+        let (consumer, dep) = (m.declarer.format(), m.dep.format());
+        diagnostic.hints.push(hcore::diagnostic::Hint::new(
+            hcore::diagnostic::HintKind::Other,
+            format!(
+                "`heph inspect hashin {consumer}` names the target that declares {dep}: it \
+                 resolves {consumer}'s inputs with every dependency tracked, and does not run it"
+            ),
+        ));
+    }
 
     let mut rec = FailureRecord::new(diagnostic);
     rec.addr = culprit.target().map(Addr::format);
@@ -229,6 +242,7 @@ pub(crate) fn compact(
         dep: m.dep.format(),
         declarer: m.declarer.format(),
         origin_id: m.origin_id.clone(),
+        declarer_untracked: m.declarer_untracked,
     });
 
     (rec.exit, rec.timed_out) = (exit, timed_out);
@@ -895,6 +909,7 @@ mod tests {
             dep: "d".repeat(FILE_CAP),
             declarer: "r".repeat(FILE_CAP),
             origin_id: String::new(),
+            declarer_untracked: false,
         });
         let tf = TargetFailure::new(addr("//p:t")).with_record(Arc::new(inner));
         let rec = of(&anyhow::Error::new(tf));
@@ -934,6 +949,7 @@ mod tests {
             dep: big("d"),
             declarer: big("r"),
             origin_id: big("o"),
+            declarer_untracked: false,
         });
         let tf = TargetFailure::new(addr("//p:t")).with_record(Arc::new(inner));
         let rec = of(&anyhow::Error::new(tf));
@@ -1431,6 +1447,7 @@ mod tests {
                         loc,
                         changed: false,
                     }),
+                declarer_untracked: false,
             }),
             Boundary::GetDef,
             &addr("//d:t"),
@@ -1472,6 +1489,7 @@ mod tests {
                     at: hcore::diagnostic::SourceLoc::checked("d/defs".to_owned(), 4, 5)
                         .ok()
                         .map(|loc| hplugin::provider::DeclAt { loc, changed }),
+                    declarer_untracked: false,
                 }),
                 Boundary::GetDef,
                 &addr("//d:t"),

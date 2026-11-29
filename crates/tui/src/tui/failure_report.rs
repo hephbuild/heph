@@ -132,6 +132,11 @@ pub struct Contract2Fields {
     pub log_replaced: bool,
     /// The run's output reached a terminal while it ran.
     pub streamed: bool,
+    /// A dependency it is missing came from a dependency's `transitive`, and
+    /// the target that declared it is not known: it was resolved while a
+    /// query inspected candidates, which records no edges
+    /// ([`MissingDepData::declarer_untracked`](hcore::failure::MissingDepData::declarer_untracked)).
+    pub declarer_untracked: bool,
 }
 
 /// `rec`'s [`Contract2Fields`]. Reads the slot's manifest, as the box does,
@@ -148,6 +153,10 @@ pub fn json_facts(rec: &FailureRecord) -> Contract2Fields {
                 && matches!(failure_log::open_tail(log, 0, 0), TailRead::Replaced)
         }),
         streamed: rec.streamed,
+        declarer_untracked: rec
+            .missing_dep
+            .as_ref()
+            .is_some_and(|m| m.declarer_untracked),
     }
 }
 

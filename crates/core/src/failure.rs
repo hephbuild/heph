@@ -125,6 +125,13 @@ pub struct MissingDepData {
     /// The id of the declaration the dependency came from (the dep's
     /// `deps`/`tools` origin).
     pub origin_id: String,
+    /// The target that declared the dependency is not known, so `declarer`
+    /// is not it: the dependency was merged from a dependency's
+    /// `transitive`, and `declarer`, the target it was merged into, was
+    /// resolved while a query inspected candidates, which records no edges
+    /// to follow back. Absent (false) otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declarer_untracked: bool,
 }
 
 /// The targets one culprit took down: the first few by name, in the order
@@ -519,9 +526,23 @@ mod tests {
         let back: FailureRecord = serde_json::from_str(&newer).expect("decode");
         assert_eq!(back.boundary.as_deref(), Some("from_the_future"));
         assert_eq!(
-            back.missing_dep.map(|m| m.declarer).as_deref(),
+            back.missing_dep.as_ref().map(|m| m.declarer.as_str()),
             Some("//c:y")
         );
+        assert!(
+            back.missing_dep
+                .as_ref()
+                .is_some_and(|m| !m.declarer_untracked)
+        );
+        // `declarer_untracked` rides only when true, and decodes back.
+        let mut rec = back;
+        if let Some(m) = rec.missing_dep.as_mut() {
+            m.declarer_untracked = true;
+        }
+        let json = serde_json::to_string(&rec).expect("encode");
+        assert!(json.contains(r#""declarer_untracked":true"#), "{json}");
+        let back: FailureRecord = serde_json::from_str(&json).expect("decode");
+        assert_eq!(back, rec);
     }
 
     /// A credential-material run's in-memory tail never rides the wire: the

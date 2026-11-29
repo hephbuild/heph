@@ -385,9 +385,9 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
         .collect();
     assert_eq!(
         keys.len(),
-        15,
-        "addr, file, slot, stage, message, location, hints, truncated, hashin, \
-         failed_at, log, log_lines, log_replaced, out, fixes: {json}"
+        16,
+        "addr, file, slot, stage, message, location, hints, truncated, \
+         declarer_untracked, hashin, failed_at, log, log_lines, log_replaced, out, fixes: {json}"
     );
     assert_eq!(json["stage"], "run", "{json}");
     assert_eq!(json["file"], serde_json::Value::Null, "{json}");

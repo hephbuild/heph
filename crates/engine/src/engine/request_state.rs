@@ -772,6 +772,18 @@ impl TookDown {
     pub const NAMED: usize = 5;
 }
 
+/// Who declared a merged transitive input, as the request's graph answers
+/// it ([`RequestState::transitive_declarer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TransitiveDeclarer {
+    /// The target that declared it: the innermost segment's, else the
+    /// deepest one the graph holds.
+    Found(Addr),
+    /// Not known: the walk stopped at a def a speculative state resolved
+    /// (a query inspecting candidates), which commits no edge.
+    Untracked,
+}
+
 /// One source file's index as its provider gave it, `None` included, loaded
 /// at most once ([`RequestState::load_source_index`]).
 type SourceIndexCell = Arc<tokio::sync::OnceCell<Option<Arc<dyn hplugin::provider::SourceIndex>>>>;
@@ -2015,7 +2027,16 @@ impl RequestState {
     /// the `get_spec` that merged it, so the walk follows them, hashing the
     /// successors of one node per segment. What it finds is kept for the
     /// next failure through the same declarer.
-    pub(crate) fn transitive_declarer(&self, consumer: &Addr, origin_id: &str) -> Option<Addr> {
+    ///
+    /// [`Untracked`](TransitiveDeclarer::Untracked) when the walk stopped
+    /// short at a target whose def a speculative state resolved (the
+    /// consumer itself included): that def committed no edge, so the graph
+    /// cannot say who declared it, and the deepest target found is not it.
+    pub(crate) fn transitive_declarer(
+        &self,
+        consumer: &Addr,
+        origin_id: &str,
+    ) -> Option<TransitiveDeclarer> {
         use crate::engine::expand::TRANSITIVE_PREFIX;
         let hashes: Vec<&str> = origin_id
             .match_indices(TRANSITIVE_PREFIX)
@@ -2026,20 +2047,45 @@ impl RequestState {
             .collect();
         let innermost = *hashes.last()?;
         if let Some(addr) = self.data.transitive_declarers.lock().get(innermost) {
-            return Some(addr.clone());
+            return Some(TransitiveDeclarer::Found(addr.clone()));
         }
-        let (i, addr) = {
+        let found = {
             let dag = self.data.dep_dag.lock();
-            let (i, addr) = dag.follow_hashes(consumer, &hashes)?;
-            (i, addr.clone())
+            dag.follow_hashes(consumer, &hashes)
+                .map(|(i, addr)| (i, addr.clone()))
         };
+        // Where the walk stopped, when it did not reach the innermost
+        // segment: the consumer, or the deepest target it found.
+        let stopped_at = match &found {
+            None => Some(consumer),
+            Some((i, addr)) if *i + 1 < hashes.len() => Some(addr),
+            Some(_) => None,
+        };
+        // Asked of the def the request memoized, which every later `get_def`
+        // reuses: on this path only, so the warm one pays nothing for it.
+        if stopped_at.is_some_and(|at| {
+            matches!(
+                self.data.mem_def.peek(&AddrKey(at.clone())),
+                Some(Ok(def)) if def.speculative
+            )
+        }) {
+            return Some(TransitiveDeclarer::Untracked);
+        }
+        let (i, addr) = found?;
         let hash = hashes.get(i).copied().unwrap_or(innermost);
         self.data
             .transitive_declarers
             .lock()
             .entry(hash.to_owned())
             .or_insert_with(|| addr.clone());
-        Some(addr)
+        Some(TransitiveDeclarer::Found(addr))
+    }
+
+    /// Whether this state is a [`speculative`](Self::speculative) one, which
+    /// commits no edge: a def resolved on it says so
+    /// ([`ExtendedTargetDef::speculative`](crate::engine::result::ExtendedTargetDef::speculative)).
+    pub(crate) fn is_speculative(&self) -> bool {
+        self.speculative
     }
 
     /// Note that `addr` failed only because `root` did. Bounded per root: the
@@ -3174,7 +3220,7 @@ mod tests {
         );
         assert_eq!(
             rs.transitive_declarer(&consumer, &through_group),
-            Some(member.clone())
+            Some(TransitiveDeclarer::Found(member.clone()))
         );
         let past_the_graph = format!(
             "{}_dep_{}_dep_dep||0",
@@ -3183,11 +3229,83 @@ mod tests {
         );
         assert_eq!(
             rs.transitive_declarer(&consumer, &past_the_graph),
-            Some(group.clone())
+            Some(TransitiveDeclarer::Found(group.clone()))
         );
         // Kept: answered from the map, whichever consumer asks (a hash
         // names one address).
-        assert_eq!(rs.transitive_declarer(&other, &not_a_dep), Some(member));
+        assert_eq!(
+            rs.transitive_declarer(&other, &not_a_dep),
+            Some(TransitiveDeclarer::Found(member))
+        );
+        Ok(())
+    }
+
+    /// A walk that stops short at a def a speculative state resolved says
+    /// the declarer is untracked, never the deepest target it found: that
+    /// def committed none of its edges. The consumer's own def counts, and a
+    /// walk that reaches the innermost segment is answered as ever.
+    #[tokio::test]
+    async fn transitive_declarer_is_untracked_past_a_speculative_def() -> anyhow::Result<()> {
+        use crate::engine::expand::transitive_id;
+        use crate::engine::result::ExtendedTargetDef;
+        // `addr`'s def, memoized as `on` resolves it: what `get_def_no_track`
+        // leaves for the rest of the request.
+        async fn memoize_def(rs: &RequestState, on: &RequestState, addr: &Addr) {
+            let def = Arc::new(ExtendedTargetDef {
+                target_def: Arc::default(),
+                applied_transitive: None,
+                driver: String::new(),
+                speculative: on.is_speculative(),
+            });
+            let memoized = rs
+                .data
+                .mem_def
+                .once(AddrKey(addr.clone()), move || async move { Ok(def) })
+                .await;
+            assert!(memoized.is_ok(), "a def that cannot fail");
+        }
+        let (_dir, engine) = test_engine()?;
+        let rs = engine.new_state();
+        let (consumer, group, member) = (addr("c"), addr("g"), addr("m"));
+        let through_group = format!(
+            "{}_dep_{}_dep_dep||0",
+            transitive_id(&group.hash_str(), 1),
+            transitive_id(&member.hash_str(), 0)
+        );
+        // The consumer's def, resolved speculatively: no edge at all.
+        memoize_def(&rs, &rs.speculative(), &consumer).await;
+        assert_eq!(
+            rs.transitive_declarer(&consumer, &through_group),
+            Some(TransitiveDeclarer::Untracked)
+        );
+        // The real walk committed `consumer → group`, but the group's def
+        // was the speculative one: it stops there, and says so.
+        rs.add_dep_for_test(&consumer, &group)?;
+        memoize_def(&rs, &rs.speculative(), &group).await;
+        assert_eq!(
+            rs.transitive_declarer(&consumer, &through_group),
+            Some(TransitiveDeclarer::Untracked)
+        );
+        // A def resolved on a tracked state is no reason to stop.
+        let (other, inner) = (addr("o"), addr("i"));
+        memoize_def(&rs, &rs, &inner).await;
+        let via_inner = format!(
+            "{}_dep_{}_dep_dep||0",
+            transitive_id(&inner.hash_str(), 0),
+            transitive_id(&addr("gone").hash_str(), 0)
+        );
+        rs.add_dep_for_test(&other, &inner)?;
+        assert_eq!(
+            rs.transitive_declarer(&other, &via_inner),
+            Some(TransitiveDeclarer::Found(inner))
+        );
+        // Reaching the innermost segment is an answer, however the
+        // segments' defs were resolved.
+        rs.add_dep_for_test(&group, &member)?;
+        assert_eq!(
+            rs.transitive_declarer(&consumer, &through_group),
+            Some(TransitiveDeclarer::Found(member))
+        );
         Ok(())
     }
 

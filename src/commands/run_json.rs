@@ -175,6 +175,12 @@ pub struct RunEntry {
     pub log_replaced: bool,
     /// On a failed culprit: its run's output reached a terminal as it ran.
     pub streamed: bool,
+    /// On a failed culprit: a dependency it is missing came from a
+    /// dependency's `transitive`, and the target that declared it is not
+    /// tracked, because this one was resolved while a query inspected
+    /// candidates; `root` is the target it was merged into, not its
+    /// declarer. `heph inspect hashin <addr>` names the declarer.
+    pub declarer_untracked: bool,
     /// Its output files, the set `--list-out` prints (narrowed by
     /// `--output`). Selecting it costs what `--list-out` does: a remote
     /// hit's outputs are downloaded, which the default fields never do.
@@ -303,6 +309,7 @@ fn blank(addr: Option<String>, outcome: Outcome) -> RunEntry {
         truncated: false,
         log_replaced: false,
         streamed: false,
+        declarer_untracked: false,
         outputs: None,
         hashin: None,
     }
@@ -363,6 +370,7 @@ impl Fold {
         entry.truncated = facts.truncated;
         entry.log_replaced = facts.log_replaced;
         entry.streamed = facts.streamed;
+        entry.declarer_untracked = facts.declarer_untracked;
     }
 
     /// Fold one event; the entries it completes, in order.
@@ -1237,6 +1245,7 @@ mod tests {
             truncated: true,
             log_replaced: true,
             streamed: true,
+            declarer_untracked: true,
             outputs: Some(vec![PathBuf::from("o.txt")]),
             hashin: Some("h".to_string()),
         })
@@ -1559,7 +1568,12 @@ mod tests {
         assert_eq!(json["stage"], serde_json::Value::Null);
         assert_eq!(json["location"], serde_json::Value::Null);
         assert_eq!(json["hints"], serde_json::json!([]));
-        for flag in ["truncated", "log_replaced", "streamed"] {
+        for flag in [
+            "truncated",
+            "log_replaced",
+            "streamed",
+            "declarer_untracked",
+        ] {
             assert_eq!(json[flag], false, "{flag}");
         }
     }

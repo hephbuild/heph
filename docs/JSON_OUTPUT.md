@@ -267,6 +267,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `truncated` | yes | on a failed culprit: a cap cut something from its record (the message, its causes, a source line); false elsewhere |
 | `log_replaced` | yes | on a failed culprit: a newer failed run filled its failure slot again, so the slot's log is no longer this failure's; false elsewhere |
 | `streamed` | yes | on a failed culprit: its run's output reached a terminal as it ran; false elsewhere |
+| `declarer_untracked` | yes | on a failed culprit: a dependency it is missing came from a dependency's `transitive`, and the target that declared it is not tracked, because this one was resolved while a query inspected candidates (a `label()`, `driver()` or `tree_output()` selection), which records no edges. `root` is then the target the dependency was merged into, not its declarer; `heph inspect hashin <addr>` names the declarer. False elsewhere |
 | `outputs` | no | its output files, the set `--list-out` prints, narrowed by `--output`. Its tier is *free* (no spec, def or hash is added), but selecting it costs what `--list-out` does: a remote hit's outputs are downloaded, which the default fields never do. That is why it is not a default |
 | `hashin` | no (built) | its input hash |
 
@@ -303,6 +304,7 @@ wording of a line is not contract; its field is.
 | `took down: //a:x, //a:y +3 more` | the `skipped` records whose `root` (or `root_file`) is this culprit: those of matched targets only, where the row may also name a dependency between them |
 | `(output not shown here: N lines · heph log //p:t)` | `streamed: true` |
 | `log replaced by a newer failed run` | `log_replaced: true` |
+| `… the target that declares it is not tracked, because //b:x was resolved while a query inspected candidates` | `declarer_untracked: true` |
 | `full log:`, `outputs:`, `fixes written:` | `failure.log`, `failure.out`, `failure.fixes` |
 | `log: heph log //p:t` | the command itself; `failure.log` is the path |
 | `– //a:root skipped: //c:y failed` | a record with `outcome: "skipped"`, `root: "//c:y"` |
@@ -437,6 +439,7 @@ has the example).
 | `location` | `{file, line, col, stale}` in a source file, as on a `run --json` record; null when it names no place |
 | `hints` | `[{kind, text}]`; a hint's wording is not contract |
 | `truncated` | a cap cut something from the record |
+| `declarer_untracked` | the declarer of a missing dependency is not tracked, as on a `run --json` record |
 | `hashin` | the input hash of the run that failed; null for a failure before the run |
 | `failed_at` | when it failed, ms since the Unix epoch; null for a failure before the run |
 | `log` | the run's full process log; null when it kept none, and for a failure before the run |

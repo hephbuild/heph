@@ -362,6 +362,7 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   "location": null,
   "hints": [],
   "truncated": false,
+  "declarer_untracked": false,
   "hashin": "…",
   "failed_at": 1762790400000,
   "log": "/ws/.heph/failures/web_e2e-…/log.txt",
