@@ -2867,6 +2867,45 @@ mod tests {
         Ok(())
     }
 
+    /// Review round 2 (#701): a claim made while its slot's exclusion is
+    /// busy, then a clear of the slot, which queues on the exclusion before
+    /// the claim's task has run. The clear takes the exclusion first, and
+    /// must still land after the claim's write: a clear that removed the
+    /// slot there would leave the claim's write to bring the cleared slot
+    /// back. It waits on the slot's claim count, so the slot stays cleared.
+    #[tokio::test]
+    async fn a_clear_queued_before_a_busy_claim_lands_after_it() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(crate::engine::Engine::new(
+            crate::engine::Config::for_tests(root.path()),
+        )?);
+        let slots = &engine.failure_slots;
+        slots.clear(&addr("//nothing:t"), || None).await;
+        let a = addr("//p:a");
+        let busy = slots.slot_lock(&addr_key(&a)).lock_owned().await;
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            target_claim(&a),
+        );
+        let mut clear = std::pin::pin!(slots.clear(&a, || None));
+        // Queued on the exclusion before the claim's task ever runs.
+        assert!(futures::poll!(clear.as_mut()).is_pending());
+        drop(busy);
+        tokio::time::timeout(std::time::Duration::from_secs(10), clear)
+            .await
+            .map_err(anyhow::Error::from)
+            .context("the clear never finished")?;
+        slots.writes_drained().await;
+        assert_eq!(
+            slots.read(&a),
+            None,
+            "the claim's write brought the cleared slot back"
+        );
+        assert!(!slots.slot_busy(&addr_key(&a)));
+        Ok(())
+    }
+
     /// CQ MINOR: a clear dropped while it waits for a file claim leaves the
     /// file in `file_slots`, so a later clear still removes the slot the
     /// claim wrote.
