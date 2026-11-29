@@ -26,8 +26,8 @@ pub struct DocArgs {
     /// Filter the JSON through a jq expression (implies --json)
     ///
     /// Each result is printed on its own line: a string raw, anything else
-    /// as compact JSON. A filter that fails while it runs exits 2.
-    #[arg(long, value_name = "EXPR", value_parser = Jq::compile, help_heading = "Output")]
+    /// as compact JSON. A filter that fails while it runs exits 1.
+    #[arg(long, value_name = "EXPR", value_parser = crate::args::parse_jq, help_heading = "Output")]
     jq: Option<Jq>,
 }
 

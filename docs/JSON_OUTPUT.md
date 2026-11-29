@@ -139,13 +139,13 @@ the document, inside heph: no `jq` needs to be installed.
   addresses and paths come out ready for `xargs`. A filter that produces
   nothing prints nothing and exits 0.
 - The filter is compiled while the arguments are parsed. A filter that does
-  not parse, or names an unknown function, exits 2 before anything runs, with
+  not parse, or names an unknown function, exits 1 before anything runs, with
   the column of the mistake.
 - The filter is pure. `input`, `inputs`, `env`, `$ENV`, `halt` and
   `halt_error` are not available, so a filter cannot read stdin or the
   environment, or exit the process; naming one is a compile error. `now` and
   `debug` (to stderr) are.
-- A filter that fails while it runs (`error("x")`, `.a` on a string) exits 2,
+- A filter that fails while it runs (`error("x")`, `.a` on a string) exits 1,
   on every command; the results printed before the failure stay on stdout.
 - Ctrl-C stops any filter, one that never produces included, and exits 130.
 
@@ -157,7 +157,8 @@ the document, inside heph: no `jq` needs to be installed.
 |---|---|
 | the command's own | the document was printed; a command's exit code is the same with or without the flags (`auth status` is non-zero unless every row is `ok`, `tool codegen … --check` exits 1 on findings and still prints its record) |
 | 0 | `--fields help`; a reader closed the pipe; `inspect failure` of a target with no recorded failure, which prints `null` (its text form exits 1, the one command whose code differs) |
-| 2 | a bad `--jq` filter, an unknown `--fields` name, or an output flag on a command without JSON (or on a `run` of an entrypoint), all before anything runs; a `--jq` filter that failed while it ran |
+| 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran |
+| 2 | an unknown `--fields` name, or an output flag on a command without JSON (or on a `run` of an entrypoint), all usage errors refused before anything runs |
 | 130 | Ctrl-C stopped a running `--jq` filter, one that never produces included |
 
 Ctrl-C anywhere else (and SIGTERM or SIGHUP, where they cancel) is the
@@ -165,9 +166,10 @@ command's own cancellation, and keeps the exit code the command has without
 the flags: every command that cancels exits 130, where contract 1 exited 1.
 A list it was printing is left without its `]`.
 
-A `--jq` runtime error is 2 even on the codegen commands, where 1 means
-"findings", so the two never read alike. It wins over the command's own exit
-code: a command that failed and whose filter then failed exits 2.
+A `--jq` error exits 1 on every command, as heph's other failures do
+(before this release it exited 2). On the codegen commands, where 1 also
+means "findings", a filter that failed before printing anything leaves
+stdout empty, as every codegen failure does, and says why on stderr.
 
 ## Stability
 

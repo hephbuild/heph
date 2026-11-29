@@ -65,19 +65,21 @@ fn version_jq_and_fields() {
     assert!(table.contains("output_contract"), "{table}");
 }
 
+/// An unknown field is clap's usage error, 2; a filter that does not compile
+/// or fails while it runs is heph's failure, 1 (U15).
 #[test]
-fn version_output_errors_exit_2() {
-    for args in [
-        &["--fields", "nope"][..],
-        &["--jq", ".a |"],
-        &["--jq", "env"],
+fn version_output_errors_exit_2_or_1() {
+    for (args, code) in [
+        (&["--fields", "nope"][..], 2),
+        (&["--jq", ".a |"], 1),
+        (&["--jq", "env"], 1),
         // A runtime error: through `exit_code_for`, not clap.
-        &["--jq", "error(\"boom\")"],
+        (&["--jq", "error(\"boom\")"], 1),
     ] {
         let out = heph(args);
         assert_eq!(
             out.status.code(),
-            Some(2),
+            Some(code),
             "{args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
