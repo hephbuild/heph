@@ -7516,6 +7516,7 @@ impl Engine {
                             e.context(InProvider {
                                 provider: provider.name.clone(),
                                 what: format!("probing package `//{pkg}`"),
+                                target: None,
                             })
                         })?;
                     Ok(Arc::new(res.states))
@@ -7610,6 +7611,7 @@ impl Engine {
                     return Err(e.context(InProvider {
                         provider: provider.name.clone(),
                         what: format!("resolving target `{addr}`"),
+                        target: Some(addr.clone()),
                     }));
                 }
             };

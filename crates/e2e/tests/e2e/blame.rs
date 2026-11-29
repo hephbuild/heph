@@ -854,6 +854,34 @@ async fn deep_get_error_blames_the_input() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// STAGE-01: the provider's `get` of the requested target itself fails.
+/// The record is the root's, its text carries no `get_def:` frame, and the
+/// box a terminal shows names the address once: in its header, not again
+/// in the message.
+#[tokio::test]
+async fn root_get_error_names_root_once() -> anyhow::Result<()> {
+    let ws = stage_ws(
+        Faults {
+            fail_get: vec![addr("//f:root")],
+            ..Default::default()
+        },
+        DriverFaults::default(),
+        |_| {},
+    )?;
+    let r = run(&ws.engine, "//f:root").await;
+    let f = r.assert_blames("//f:root");
+    let text = crate::common::failure_text(f);
+    assert!(!text.contains("get_def:"), "{text}");
+    assert!(text.contains("go list: exit status 1"), "{text}");
+    let rendered = heph::tui::failure_report::render_box(
+        &f.record,
+        &heph::tui::failure_report::RenderCtx::default(),
+    );
+    assert!(!rendered.contains("get_def:"), "{rendered}");
+    assert_eq!(rendered.matches("//f:root").count(), 1, "{rendered}");
+    Ok(())
+}
+
 /// STAGE-03: the probe of `//g:leaf`'s package fails; the target resolved
 /// in it is blamed, not the three above.
 #[tokio::test]

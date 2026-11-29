@@ -412,6 +412,10 @@ pub struct InProvider {
     pub provider: String,
     /// The frame's message, e.g. ``resolving target `//a:b` ``.
     pub what: String,
+    /// The target a `get` was resolving, which `what` names; `None` for a
+    /// package probe. A failure record of that target drops the frame: its
+    /// header names the address already (STAGE-01).
+    pub target: Option<hmodel::htaddr::Addr>,
 }
 
 impl std::fmt::Display for InProvider {
@@ -618,6 +622,7 @@ mod tests {
         let e = err("go list: exit status 1").context(InProvider {
             provider: "go".into(),
             what: "resolving target `//a:b`".into(),
+            target: None,
         });
         assert_eq!(provider_of(&e), "go");
         assert_eq!(e.to_string(), "resolving target `//a:b`");
