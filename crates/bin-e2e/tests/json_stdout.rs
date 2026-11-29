@@ -313,6 +313,56 @@ target(name = "slow", driver = "bash", run = "sleep 60; echo s > $OUT", out = "s
     // the exit is a race, and the open list already says the run stopped.
 }
 
+/// **U15: Ctrl-C stops a `--jq` filter that never produces, and heph exits
+/// 130** (the spec's `jq_ctrl_c_exits_130`). The filter writes a marker to
+/// stderr first, so the signal lands while it runs, not during the query.
+#[test]
+fn jq_ctrl_c_exits_130() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    ws.write("p/BUILD", BUILD).expect("write BUILD");
+    let err_path = ws.root().join(".stderr");
+    let err = std::fs::File::create(&err_path).expect("create stderr file");
+    let child = ws
+        .cmd(
+            &dist,
+            &[
+                "query",
+                "-e",
+                "//p:a",
+                "--jq",
+                r#""jq-started" | stderr | last(repeat(1))"#,
+            ],
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(err)
+        .spawn()
+        .expect("spawn heph");
+    let pid = i32::try_from(child.id()).expect("pid");
+    let started = Instant::now();
+    while !std::fs::read_to_string(&err_path)
+        .unwrap_or_default()
+        .contains("jq-started")
+    {
+        let late = started.elapsed() > DEADLINE;
+        if late {
+            common::signal(pid, libc::SIGKILL);
+        }
+        assert!(
+            !late,
+            "the filter did not start within {DEADLINE:?}\n{}",
+            std::fs::read_to_string(&err_path).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    common::signal(pid, libc::SIGINT);
+    let (code, _) = reap(pid);
+    drop(child);
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    assert_eq!(code, 130, "{stderr}");
+}
+
 /// An entrypoint has no `--json` form: refused once the matcher resolves,
 /// before it runs, naming the target and what to do instead; stdout stays
 /// empty. A usage error: exit 2, as the flags' parse-time refusals.

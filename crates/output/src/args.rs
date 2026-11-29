@@ -62,7 +62,7 @@ struct Flags<R: Record + 'static> {
     /// Filter the JSON through a jq expression (implies --json)
     ///
     /// Each result is printed on its own line: a string raw, anything else
-    /// as compact JSON. A filter that fails while it runs exits 2.
+    /// as compact JSON. A filter that fails while it runs exits 1.
     #[arg(long, value_name = "EXPR", value_parser = parse_jq, help_heading = "Output")]
     jq: Option<Jq>,
 
@@ -284,8 +284,10 @@ pub enum FieldSel {
     Help(&'static [Field]),
 }
 
-fn parse_jq(code: &str) -> Result<Jq, String> {
-    Jq::compile(code)
+/// `--jq`'s value parser: a filter that does not compile is a
+/// [`JqCompileError`](crate::error::JqCompileError), exit 1.
+pub(crate) fn parse_jq(code: &str) -> Result<Jq, crate::error::JqCompileError> {
+    Jq::compile(code).map_err(crate::error::JqCompileError)
 }
 
 /// `--fields`'s value parser: clap's `PossibleValuesParser` over `R::FIELDS`

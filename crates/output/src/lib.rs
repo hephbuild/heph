@@ -90,8 +90,10 @@
 //! # Exit codes
 //!
 //! A command's own exit code is the same with or without the flags. A `--jq`
-//! runtime error is exit 2 and a cancelled filter 130, through
-//! [`exit_code`], which `main` consults first. `--fields help` prints the
+//! runtime error is exit 1 and a cancelled filter 130, through
+//! [`exit_code`], which `main` consults first; a filter that does not
+//! compile is exit 1 too, through [`parse_error_exit_code`], which `main`
+//! consults on a parse error before clap's 2. `--fields help` prints the
 //! field table and exits 0, through [`fields_help`], which `main` checks
 //! right after parsing.
 
@@ -113,7 +115,7 @@ use std::marker::PhantomData;
 
 pub use args::{FieldSel, JsonArgs, fields_help};
 pub use doc::{DocArgs, OutputFlags};
-pub use error::{OutputError, exit_code};
+pub use error::{JqCompileError, OutputError, exit_code, parse_error_exit_code};
 pub use jq::Jq;
 pub use output_derive::{Record, Shape};
 pub use write::{Flow, ListWriter, Printer, Style};

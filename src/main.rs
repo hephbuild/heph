@@ -196,11 +196,21 @@ fn main() -> ExitCode {
     // command, with no per-command list.
     // An output flag on a command without a JSON form gets a tip naming what
     // to use instead, and a mistyped subcommand is offered the nearest name,
-    // never an alias; the exit code stays clap's 2.
+    // never an alias; the exit code stays clap's 2. A `--jq` filter that does
+    // not compile is heph's failure, not a usage error: exit 1.
     let matches = soft_match.unwrap_or_else(|e| {
         let cmd = Cli::command();
         let e = commands::cli_typo::with_subcommand_suggestion(e, &cmd, std::env::args_os());
-        commands::json_contract::with_no_json_hint(e, &cmd, std::env::args_os()).exit()
+        let e = commands::json_contract::with_no_json_hint(e, &cmd, std::env::args_os());
+        if let Some(code) = output::parse_error_exit_code(&e) {
+            // Best effort, as clap's own `exit`: with stderr gone the exit
+            // code is all that is left to say it.
+            if let Err(print_err) = e.print() {
+                drop(print_err);
+            }
+            std::process::exit(code);
+        }
+        e.exit()
     });
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
@@ -352,8 +362,8 @@ fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: boo
             1
         };
     }
-    // `--jq`: a filter that failed while it ran is 2 on every command, so it
-    // never reads as a command's own code; a cancelled one is 130. An output
+    // `--jq`: a filter that failed while it ran is 1, as every failure of
+    // heph's own; a cancelled one is 130. An output
     // flag a command refused after parsing (`tool build-fmt -`) is 2, as
     // clap's refusals are.
     if let Some(code) = output::exit_code(e) {

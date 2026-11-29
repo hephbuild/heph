@@ -34,14 +34,14 @@ fn jq_results() {
 }
 
 #[test]
-fn jq_runtime_error_exits_2() {
+fn jq_runtime_error_exits_1() {
     let (out, r) = jq(
         r#".[] | if . == 2 then error("two") else . end"#,
         "[1, 2, 3]",
     );
     assert_eq!(out, "1\n", "results before the error stay");
     let err = r.unwrap_err();
-    assert_eq!(crate::exit_code(&err), Some(2));
+    assert_eq!(crate::exit_code(&err), Some(1));
     assert!(format!("{err:#}").contains("two"), "{err:#}");
 }
 
@@ -160,7 +160,7 @@ fn compile_errors_name_the_column() {
 }
 
 /// An eval thread that panics mid-filter drops its sender without `Done`:
-/// the results before it stay on stdout, and the run fails with exit 2
+/// the results before it stay on stdout, and the run fails with exit 1
 /// instead of passing a short output off as whole.
 #[test]
 fn jq_eval_panic_is_a_runtime_error() {
@@ -177,7 +177,7 @@ fn jq_eval_panic_is_a_runtime_error() {
         matches!(err.downcast_ref(), Some(OutputError::JqRuntime(m)) if m.contains("panicked")),
         "{err:#}"
     );
-    assert_eq!(crate::exit_code(&err), Some(2));
+    assert_eq!(crate::exit_code(&err), Some(1));
 
     // The control: a filter that ends says so, and the run succeeds.
     let (out, r) = jq(".[]", "[1, 2]");

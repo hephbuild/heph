@@ -1,6 +1,6 @@
 //! `--jq`: a jq filter, through jaq, run on a thread of its own.
 //!
-//! The filter compiles while arguments are parsed, so a bad one exits 2 before
+//! The filter compiles while arguments are parsed, so a bad one exits 1 before
 //! any engine work (I2). The document reaches the filter as the bytes the
 //! compact writer produced, parsed with `jaq_json::read::parse_single`: key
 //! order is kept, and `--jq .` equals `--json | jq .` by construction.

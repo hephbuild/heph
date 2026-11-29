@@ -103,13 +103,20 @@ fn tool_codegen_json_failure_empty_stdout() {
     );
 }
 
+/// A `--jq` runtime error exits 1 like findings; it reads as a failure, not
+/// findings, by its empty stdout and the error on stderr.
 #[test]
-fn a_jq_runtime_error_exits_2_not_findings() {
+fn a_jq_runtime_error_exits_1_with_empty_stdout() {
     let ws = workspace();
     let out = run(
         ws.path(),
         &[&CHECK[..], &["--jq", ".stale | error"]].concat(),
     );
-    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     assert!(out.stdout.is_empty(), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--jq"),
+        "{}",
+        describe(&out)
+    );
 }

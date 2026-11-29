@@ -184,11 +184,15 @@ fn help_lists_fields_with_tiers() {
 #[test]
 fn bad_jq_is_a_parse_error() {
     let err = parse(&["--jq", ".foo | bar"]).err().unwrap();
-    assert_eq!(err.exit_code(), 2);
+    assert_eq!(crate::parse_error_exit_code(&err), Some(1));
     let message = err.to_string();
     assert!(message.contains("unknown function `bar/0`"), "{message}");
     assert!(message.contains("column 8"), "{message}");
-    assert_eq!(parse(&["--jq", "env"]).err().unwrap().exit_code(), 2);
+    let err = parse(&["--jq", "env"]).err().unwrap();
+    assert_eq!(crate::parse_error_exit_code(&err), Some(1));
+    // Any other parse error keeps clap's code.
+    let err = parse(&["--nope"]).err().unwrap();
+    assert_eq!(crate::parse_error_exit_code(&err), None);
 }
 
 #[test]
