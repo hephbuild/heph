@@ -671,6 +671,13 @@ impl<'a> ErrorFrame<'a> {
         self.item
     }
 
+    /// The error whose own chain holds the frame: the walked error, one
+    /// member of an aggregate on it, or what a shared wrapper holds. A
+    /// failure taken alone out of an aggregate, without its siblings.
+    pub fn level(&self) -> &'a anyhow::Error {
+        self.level
+    }
+
     /// The frame as a `T`, whether `T` is the error itself, one of its
     /// sources, or a context added with `.context(T)`.
     ///

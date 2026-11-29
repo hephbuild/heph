@@ -1019,27 +1019,73 @@ async fn cycle_under_input_def_is_a_cycle_not_a_failure() -> anyhow::Result<()> 
 
 /// A cycle beside a second failing input, under keep-going: the two ride
 /// one aggregate, and the cycle is still found in it and propagated as a
-/// cycle, never regrouped into culprits that drop it. The other input's
-/// own failure is still recorded.
+/// cycle, never regrouped into culprits that drop it. The requested target
+/// records the cycle as its own failure (D8), and the other input's own
+/// failure is recorded beside it.
 #[tokio::test]
 async fn cycle_beside_a_failing_input_is_still_a_cycle() -> anyhow::Result<()> {
     let ws = build_ws(&[
         ("a", &t("root", r#"deps = ["//b:x", "//d:bad"]"#)),
         ("b", &t("x", r#"deps = ["//c:y"]"#)),
         ("c", &t("y", r#"deps = ["//b:x"]"#)),
-        (
-            "d",
-            r#"target(name = "bad", driver = "bash", run = "exit 3", out = "o.txt")"#,
-        ),
+        ("d", D_BAD),
     ]);
     let r = run(&ws.engine, "//a:root").await;
-    let err = r.err.as_ref().expect("failed");
-    assert!(
-        hcore::hmemoizer::find::<hplugin::error::CycleError>(err).is_some(),
-        "the cycle is found: {err:#}"
-    );
-    r.assert_blames("//d:bad");
+    assert_eq!(r.culprits(), ["//a:root", "//d:bad"], "{}", r.describe());
+    assert_cycle_recorded_once(&r);
     Ok(())
+}
+
+/// The cycle reached through two inputs of the requested target, beside a
+/// third that fails: the aggregate holds the cycle twice, and the request
+/// still records it once, as `//a:root`'s. Neither record repeats the
+/// other: the cycle's is not `//d:bad`'s failure too.
+#[tokio::test]
+async fn cycle_in_an_aggregate_is_recorded_once() -> anyhow::Result<()> {
+    let ws = build_ws(&[
+        ("a", &t("root", r#"deps = ["//b:x", "//c:y", "//d:bad"]"#)),
+        ("b", &t("x", r#"deps = ["//c:y"]"#)),
+        ("c", &t("y", r#"deps = ["//b:x"]"#)),
+        ("d", D_BAD),
+    ]);
+    let r = run(&ws.engine, "//a:root").await;
+    assert_eq!(r.culprits(), ["//a:root", "//d:bad"], "{}", r.describe());
+    assert_cycle_recorded_once(&r);
+    let ends: Vec<_> = r
+        .ends("//a:root")
+        .into_iter()
+        .filter(|k| matches!(k, BuildEventKind::ResultEnd { error: Some(_), .. }))
+        .collect();
+    assert_eq!(ends.len(), 1, "one failing end of //a:root: {ends:?}");
+    Ok(())
+}
+
+const D_BAD: &str = r#"target(name = "bad", driver = "bash", run = "exit 3", out = "o.txt")"#;
+
+/// Exactly one record says the cycle, and it is `//a:root`'s; `//d:bad`'s
+/// is its own exit, and the cycle's names neither it nor its marker.
+fn assert_cycle_recorded_once(r: &Run) {
+    let texts: Vec<(String, String)> = r
+        .failures
+        .iter()
+        .map(|f| {
+            (
+                f.culprit().to_string(),
+                format!("{:#}", crate::common::failure_text(f)),
+            )
+        })
+        .collect();
+    let cycles: Vec<&str> = texts
+        .iter()
+        .filter(|(_, t)| t.contains("cyclic dependency"))
+        .map(|(c, _)| c.as_str())
+        .collect();
+    assert_eq!(cycles, ["//a:root"], "{}", r.describe());
+    let root = &texts.iter().find(|(c, _)| c == "//a:root").expect("root").1;
+    assert!(
+        !root.contains("//d:bad") && !root.contains("exit status 3"),
+        "the cycle's record is the cycle alone: {root}"
+    );
 }
 
 /// RUN-22: Ctrl-C while `//a:slowtop`'s two deps run is a cancellation:

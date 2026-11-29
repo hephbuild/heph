@@ -2333,6 +2333,18 @@ fn record_culprit(
     culprit: Culprit,
     entry: Addr,
 ) -> (anyhow::Error, bool) {
+    record_culprit_ref(rs, addr, &e, culprit, entry)
+}
+
+/// [`record_culprit`] for a failure borrowed out of a larger error (one
+/// member of an aggregate: [`the_cycle`]).
+fn record_culprit_ref(
+    rs: &RequestState,
+    addr: &Addr,
+    e: &anyhow::Error,
+    culprit: Culprit,
+    entry: Addr,
+) -> (anyhow::Error, bool) {
     // A culprit's failure — this target's own, an input whose def failed, a
     // declarer naming a missing dep, a source file that did not evaluate:
     // record the rich diagnostic once against the culprit (first-writer-wins)
@@ -2343,9 +2355,9 @@ fn record_culprit(
     // wrapper wrote, and each renderer decides what to show.
     // The path alone: an in-memory tail (credential material) reaches
     // renderers scrubbed, through the record's `LogRef` (E2).
-    let log = failure_slot_log(&e).map(|l| l.without_memory());
-    let outputs = failure_slot_out(&e);
-    let slot = downcast_chain_ref::<crate::engine::failure_slot::FailureSlot>(&e);
+    let log = failure_slot_log(e).map(|l| l.without_memory());
+    let outputs = failure_slot_out(e);
+    let slot = downcast_chain_ref::<crate::engine::failure_slot::FailureSlot>(e);
     let fixes = slot.and_then(|s| s.fixes.clone());
     let sandbox = slot.and_then(|s| s.sandbox.clone());
     // The run's slot the claim's diagnostic joins, and whether it is
@@ -2353,7 +2365,7 @@ fn record_culprit(
     // `write_claim_for`).
     let slot_fill = slot.and_then(|s| s.fill_id.clone());
     let material = slot.is_some_and(|s| s.material);
-    let streamed = crate::engine::failure_slot::RunStreamed::on(&e);
+    let streamed = crate::engine::failure_slot::RunStreamed::on(e);
     // Walked before the claim, never under the failures lock (`dep_dag`
     // stays a leaf). Skipped when another caller already holds the claim:
     // this record would be dropped.
@@ -2370,7 +2382,7 @@ fn record_culprit(
     // announced by its caller (its scope's end, or `fail_unscoped`).
     let announce = (unclaimed && !matches!(&culprit, Culprit::Target(c) if c == addr)).then(|| {
         (
-            crate::engine::event::ErrorDetail::for_event(&e, &rs.data),
+            crate::engine::event::ErrorDetail::for_event(e, &rs.data),
             path.clone(),
             entry.clone(),
         )
@@ -2382,7 +2394,7 @@ fn record_culprit(
             Some(c) => rs.scrub_for(&[addr, &entry, c]),
             None => rs.scrub_for(&[addr, &entry]),
         };
-        let mut record = crate::engine::failure_record::compact(&e, &culprit, &entry, &scrub);
+        let mut record = crate::engine::failure_record::compact(e, &culprit, &entry, &scrub);
         record.path = path.iter().map(Addr::format).collect();
         Arc::new(record)
     });
@@ -2418,7 +2430,7 @@ fn record_culprit(
                 .with_fixes(fixes)
                 .with_sandbox(sandbox)
                 .with_streamed(streamed)
-                .with_revision_changed(revision_changed(&e)),
+                .with_revision_changed(revision_changed(e)),
         ),
     );
     if fresh && let Some(claim) = claim {
@@ -3108,29 +3120,51 @@ fn failure_slot_out(e: &anyhow::Error) -> Option<std::path::PathBuf> {
         .clone()
 }
 
-/// At the outermost `result_addr` frame (the directly-requested target, with no
-/// parent), replace the lightweight `UpstreamFailed` marker with a clone of the
-/// rich recorded `TargetFailure` so direct API/library consumers get the real
-/// root cause rather than "dependency failed". The CLI renders from the registry
-/// instead, so this is purely about the value returned to direct callers. No-op
-/// for inner frames and for non-marker errors (cancellation, cycles, …).
 /// A dependency cycle reaching a requested target's own frame (D8,
 /// GRAPH-07). [`failure_fate`] propagates a cycle through every frame of it
 /// unrecorded, so it is reported once: here, at the top, where the request
-/// meets it. A stop is a stop, whatever else the chain holds.
+/// meets it. Found through the walker, as [`failure_fate`] finds it: a cycle
+/// riding one member of an aggregate (beside another failing input) is
+/// still the requested target's to record. Not when the error is only a
+/// stop (U39): a cancel is never recorded.
 fn top_cycle(is_top: bool, e: &anyhow::Error) -> bool {
-    is_top
-        && downcast_chain_ref::<CycleError>(e).is_some()
-        && downcast_chain_ref::<CancelledError>(e).is_none()
+    is_top && hcore::hmemoizer::find::<CycleError>(e).is_some() && !hplugin::error::is_cancelled(e)
 }
 
 /// Record a [`top_cycle`] as the requested target's own failure: the one
 /// root of the cycle the request reports, counted and boxed like any other.
 /// The caller announces it (the scope's end, or `fail_unscoped`'s pair).
 fn record_cycle(rs: &RequestState, addr: &Addr, e: anyhow::Error) -> (anyhow::Error, bool) {
-    record_culprit(rs, addr, e, Culprit::Target(addr.clone()), addr.clone())
+    record_culprit_ref(
+        rs,
+        addr,
+        the_cycle(&e),
+        Culprit::Target(addr.clone()),
+        addr.clone(),
+    )
 }
 
+/// The failure in `e` that carries the cycle, taken alone, so the cycle's
+/// record is the cycle: in an aggregate (the cycle beside another failing
+/// input), its siblings are other culprits' failures, recorded against
+/// them, or stops. The first one in walk order when the cycle rides
+/// several members (reached through two inputs), through nested and
+/// shared aggregates. `e` itself when no aggregate holds it.
+fn the_cycle(e: &anyhow::Error) -> &anyhow::Error {
+    hcore::hmemoizer::walk(e, &mut |f| match f.downcast_ref::<CycleError>() {
+        Some(_) => std::ops::ControlFlow::Break(f.level()),
+        None => std::ops::ControlFlow::Continue(()),
+    })
+    .break_value()
+    .unwrap_or(e)
+}
+
+/// At the outermost `result_addr` frame (the directly-requested target, with no
+/// parent), replace the lightweight `UpstreamFailed` marker with a clone of the
+/// rich recorded `TargetFailure` so direct API/library consumers get the real
+/// root cause rather than "dependency failed". The CLI renders from the registry
+/// instead, so this is purely about the value returned to direct callers. No-op
+/// for inner frames and for non-marker errors (cancellation, cycles, …).
 fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> anyhow::Error {
     // A cycle in an aggregate is propagated as itself (see `failure_fate`),
     // so it is not a marker to swap for a recorded failure either.
@@ -7887,6 +7921,51 @@ mod failure_fate_tests {
                 "shared {share}: {e:#}"
             );
         }
+    }
+
+    /// `top_cycle` finds a cycle as `failure_fate` does, through an
+    /// aggregate's shared members, and a stop is a stop only when it is
+    /// all the error is (U39): a cycle beside a cancel is the requested
+    /// target's to record, a cancelled cycle is not. `the_cycle` keeps the
+    /// cycle's member alone, out of nested aggregates.
+    #[test]
+    fn top_cycle_finds_a_cycle_in_an_aggregate() {
+        let cycle = || -> anyhow::Error {
+            at_input(
+                CycleError {
+                    from: a("//d:t"),
+                    to: a("//c:y"),
+                }
+                .into(),
+                "//d:t",
+                "//c:y",
+                "deps",
+            )
+        };
+        let other = || at_input(not_found("//e:missing"), "//e:missing", "//c:y", "deps");
+        let stop = || anyhow::Error::new(CancelledError);
+
+        let beside: anyhow::Error = MultiError(vec![other(), shared(cycle()).0]).into();
+        assert!(top_cycle(true, &beside), "{beside:#}");
+        assert!(!top_cycle(false, &beside), "only at the top");
+        let with_stop: anyhow::Error = MultiError(vec![stop(), cycle()]).into();
+        assert!(top_cycle(true, &with_stop), "{with_stop:#}");
+        assert!(!top_cycle(true, &cycle().context(CancelledError)));
+        assert!(!top_cycle(true, &other()));
+
+        let nested: anyhow::Error = MultiError(vec![
+            other(),
+            shared(MultiError(vec![stop(), cycle()]).into()).0,
+        ])
+        .into();
+        let alone = the_cycle(&nested);
+        assert!(
+            alone.downcast_ref::<MultiError>().is_none()
+                && downcast_chain_ref::<CycleError>(alone).is_some(),
+            "{alone:#}"
+        );
+        let none: anyhow::Error = MultiError(vec![other(), stop()]).into();
+        assert!(std::ptr::eq(the_cycle(&none), &none), "no cycle: itself");
     }
 
     /// A marker is collateral: its root, never this target, never recorded.
