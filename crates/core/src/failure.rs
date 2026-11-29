@@ -565,13 +565,15 @@ mod tests {
         assert_eq!(rec.text_len(), bare);
     }
 
-    /// U40: a cdylib driver's after-exit failure crosses the ABI as text
-    /// only, so its record carries no typed fact: a streamed one is told in
-    /// full by its line, and what failed after its exit is only in the
-    /// record's message, which `--json` and `heph inspect failure` carry.
-    /// Pinned so closing the gap is a deliberate change (FQ).
+    /// U44: lines after the exit come from typed facts only, never from
+    /// the message's words. A streamed record whose message names what
+    /// failed after the exit, with no typed fact beside it (a driver that
+    /// wrote it into its error's text alone), is told in full by its line;
+    /// the text is only in the record's message, which `--json` and `heph
+    /// inspect failure` carry. A cdylib driver's facts cross typed since
+    /// ABI 0.22.0 (`RunFailure` fields 8 and 9).
     #[test]
-    fn a_text_only_streamed_record_is_told_in_full() {
+    fn a_streamed_record_without_typed_facts_is_told_in_full() {
         let mut rec = FailureRecord::new(Diagnostic::new(
             Stage::Run,
             "failure_out not kept: create output tar: Not a directory: exit status 1",
