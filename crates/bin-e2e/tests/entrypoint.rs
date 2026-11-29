@@ -207,7 +207,7 @@ fn entrypoint_tool_killed_by_signal_exits_1() -> anyhow::Result<()> {
 /// code, and dies of the signal that killed it (without a core of its own),
 /// where a plain run exits 1. A TERM at heph is relayed and kills the tool,
 /// so heph dies of TERM rather than exiting 130. The stderr line still names
-/// the tool's status.
+/// the tool's status. Every signal the plain-run test covers is covered here.
 #[test]
 fn raw_entrypoint_exits_as_the_tool() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -232,7 +232,20 @@ fn raw_entrypoint_exits_as_the_tool() -> anyhow::Result<()> {
             );
         }
     }
-    for (name, number) in [("INT", 2), ("QUIT", 3), ("SEGV", 11), ("TERM", 15)] {
+    // ABRT and SEGV dump core by default: heph must not dump one of its own
+    // (a macOS crash report for heph's ABRT is accepted). KILL, which no
+    // disposition can change, needs no reset before the re-raise. PIPE is ignored
+    // by heph from before `main`: only a reset to the default action before the
+    // re-raise makes heph die of it rather than carry on and exit.
+    for (name, number) in [
+        ("INT", 2),
+        ("QUIT", 3),
+        ("ABRT", 6),
+        ("KILL", 9),
+        ("SEGV", 11),
+        ("PIPE", 13),
+        ("TERM", 15),
+    ] {
         let out = output(via_shell(
             &ws,
             &dist,
