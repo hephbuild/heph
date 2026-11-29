@@ -467,6 +467,15 @@ fn engine_config(
     Ok((file, config))
 }
 
+/// Whether building an engine over `file` warns "no plugins configured": an
+/// empty (or comment-only) `.hephconfig` loads as no plugins, so no BUILD file
+/// is read and every address is "not found" (D7, CLI-08). Not for a helper
+/// engine (completion, credential helpers, the [`BadEnv::Ignore`] callers): a
+/// line on stderr there lands in the middle of a shell prompt (D-19).
+fn warns_no_plugins(file: &config_yaml::ConfigYaml, bad_env: BadEnv) -> bool {
+    file.plugins.is_empty() && bad_env == BadEnv::Refuse
+}
+
 fn new_engine_with(
     global: &super::GlobalOptions,
     bad_env: BadEnv,
@@ -533,6 +542,12 @@ fn new_engine_at(
     // factory above; a `path:`/`url:` resolves a manifest, loads the cdylib, and
     // registers the provider + drivers it exports. The engine owns the resolve +
     // download + load machinery (see `engine::plugin_load`).
+    if warns_no_plugins(&file, bad_env) {
+        tracing::warn!(
+            root = %root.display(),
+            "no plugins configured: `.hephconfig` lists no `plugins:`, so no BUILD file is read and no target can be found; add e.g. `plugins: [{{builtin: buildfile}}]` (`heph tool config-schema` lists every key)"
+        );
+    }
     e.register_plugins(&file.plugins)?;
 
     // Usage telemetry is a built-in, auto-enabled hook: it folds the build-event
@@ -987,6 +1002,30 @@ mod tests {
             ..Default::default()
         };
         assert!(config(&keep).keep_failed_sandboxes);
+    }
+
+    /// An empty `.hephconfig` warns "no plugins configured" for a command's
+    /// engine, never for a helper engine's (completion, credential helpers),
+    /// and a config that lists a plugin warns for neither (D-19). Decided
+    /// here because a helper engine prints no tracing at all, so a test at the
+    /// process boundary would pass whether or not the check holds.
+    #[test]
+    fn no_plugins_warns_only_for_a_command_engine() {
+        let load = |text: &str| {
+            let root = tempfile::tempdir().expect("tempdir");
+            std::fs::write(root.path().join(".hephconfig"), text).expect("write .hephconfig");
+            config_yaml::load_from_root(root.path()).expect("load .hephconfig")
+        };
+        let empty = load("# nothing yet\n");
+        assert!(
+            warns_no_plugins(&empty, BadEnv::Refuse),
+            "a command's engine"
+        );
+        assert!(!warns_no_plugins(&empty, BadEnv::Ignore), "a helper engine");
+        let listed = load("plugins:\n  - builtin: buildfile\n");
+        for bad_env in [BadEnv::Refuse, BadEnv::Ignore] {
+            assert!(!warns_no_plugins(&listed, bad_env), "{bad_env:?}");
+        }
     }
 
     #[test]
