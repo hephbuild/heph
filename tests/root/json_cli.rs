@@ -1,7 +1,7 @@
 //! The output flags at the process boundary, on `heph query`: what reaches
 //! stdout, what reaches stderr, and the exit code, for the cases the spec
 //! pins at the CLI (`bad_jq_fails_before_the_engine`,
-//! `incomplete_list_is_unclosed`, `jq_runtime_error_exits_2`).
+//! `incomplete_list_is_unclosed`, `jq_runtime_error_exits_1`).
 //!
 //! Drives the built `heph` binary: what is under test is `main`'s exit code
 //! and the bytes on each stream. `codegen_json_cli.rs` covers the same rules
@@ -66,9 +66,11 @@ fn describe(out: &Output) -> String {
 }
 
 /// I2: a filter that does not parse, an unknown function, a removed builtin
-/// and an unknown field each exit 2 with stdout empty, before anything
+/// and an unknown field each fail with stdout empty, before anything
 /// starts: the broken BUILD file is never evaluated, and no session is
-/// recorded under `HOME`.
+/// recorded under `HOME`. A filter that does not compile exits 1 (U15, the
+/// spec's `jq_compile_error_exits_1`); an unknown field is clap's usage
+/// error, 2.
 #[test]
 fn bad_jq_fails_before_the_engine() {
     let ws = workspace(true);
@@ -87,18 +89,18 @@ fn bad_jq_fails_before_the_engine() {
     );
 
     let home = tempfile::tempdir().expect("home");
-    for flags in [
-        &["--jq", ".[] | select("][..],
-        &["--jq", "no_such_function"],
-        &["--jq", "env"],
-        &["--jq", "$ENV"],
-        &["--fields", "nope"],
+    for (flags, code) in [
+        (&["--jq", ".[] | select("][..], 1),
+        (&["--jq", "no_such_function"], 1),
+        (&["--jq", "env"], 1),
+        (&["--jq", "$ENV"], 1),
+        (&["--fields", "nope"], 2),
     ] {
         let mut args = vec!["query", "-e", "//..."];
         args.extend(flags);
         let out = run(ws.path(), home.path(), &args);
         let what = format!("{flags:?}\n{}", describe(&out));
-        assert_eq!(out.status.code(), Some(2), "{what}");
+        assert_eq!(out.status.code(), Some(code), "{what}");
         assert!(out.stdout.is_empty(), "{what}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!stderr.contains(BROKEN), "the provider ran: {what}");
@@ -219,10 +221,10 @@ fn fields_help_on_a_closed_pipe_exits_0() {
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }
 
-/// A filter that fails while it runs exits 2, and the results it printed
-/// before the error stay on stdout.
+/// A filter that fails while it runs exits 1 (U15), and the results it
+/// printed before the error stay on stdout.
 #[test]
-fn jq_runtime_error_exits_2() {
+fn jq_runtime_error_exits_1() {
     let ws = workspace(false);
     let home = tempfile::tempdir().expect("home");
     let out = run(
@@ -236,7 +238,7 @@ fn jq_runtime_error_exits_2() {
             r#".[] | if .name == "b" then error("boom") else .addr end"#,
         ],
     );
-    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "//p:a\n",
