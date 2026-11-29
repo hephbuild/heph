@@ -1232,6 +1232,23 @@ impl App for RunApp {
         // already returns `Err` for cancellation and genuine top-level failures;
         // per-addr failures (default, fail-fast off) live in the request's failure registry.
         let outputs = self.args.output_matcher();
+        // An address a composite `-e` names that does not exist fails the
+        // run before anything builds (D7, GRAPH-12); `--json` prints `[]`,
+        // since nothing matched. A lone address fails on its own path.
+        if !matches!(self.matcher, crate::htmatcher::Matcher::Addr(_))
+            && let Err(missing) =
+                crate::commands::utils::require_named_targets(&self.engine, &rs, &self.matcher)
+                    .await
+        {
+            if json_events.is_some() {
+                self.args
+                    .out
+                    .printer()
+                    .start_list()?
+                    .finish(&|| rs.ctoken().is_cancelled())?;
+            }
+            return Err(missing);
+        }
         let run = build(
             Arc::clone(&self.engine),
             Arc::clone(&rs),

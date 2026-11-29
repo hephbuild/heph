@@ -62,6 +62,54 @@ pub(crate) async fn require_target(
     }
 }
 
+/// [`require_target`] for every exact address a selection names, so `-e
+/// '//p:a || //p:typo'` fails on the typo instead of quietly running `//p:a`
+/// (D7, GRAPH-12). The addresses resolve concurrently, as discovery does; the
+/// first missing one in the expression's order is the error, and the rest
+/// are dropped once it is known.
+pub(crate) async fn require_named_targets(
+    engine: &std::sync::Arc<engine::Engine>,
+    rs: &std::sync::Arc<engine::request_state::RequestState>,
+    m: &Matcher,
+) -> anyhow::Result<()> {
+    use futures::StreamExt as _;
+    let mut addrs = Vec::new();
+    named_addrs(m, &mut addrs);
+    // Owned futures: one borrowing `engine`/`rs` through the closure is not
+    // `Send` for every lifetime, which the command's future must be.
+    let owned: Vec<Addr> = addrs.into_iter().cloned().collect();
+    let (engine, rs) = (std::sync::Arc::clone(engine), std::sync::Arc::clone(rs));
+    let mut missing = futures::stream::iter(owned)
+        .map(move |addr: Addr| {
+            let (engine, rs) = (std::sync::Arc::clone(&engine), std::sync::Arc::clone(&rs));
+            async move { engine.missing_target(&rs, &addr).await }
+        })
+        .buffered(engine::fanout::discovery_concurrency());
+    while let Some(found) = missing.next().await {
+        if let Some(missing) = found {
+            return Err(missing.into());
+        }
+    }
+    Ok(())
+}
+
+/// The addresses `m` selects by name. One under a `!` selects nothing, so
+/// excluding a target that does not exist is not an error.
+fn named_addrs<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
+    match m {
+        Matcher::Addr(addr) => out.push(addr),
+        Matcher::Or(terms) | Matcher::And(terms) => {
+            terms.iter().for_each(|t| named_addrs(t, out));
+        }
+        Matcher::Not(_)
+        | Matcher::Label(_)
+        | Matcher::Driver(_)
+        | Matcher::Package(_)
+        | Matcher::PackagePrefix(_)
+        | Matcher::TreeOutputTo(_) => {}
+    }
+}
+
 fn parse_addr_arg_in(input: &str, cwp: &PkgBuf) -> anyhow::Result<Addr> {
     htaddr::parse_addr_with_base(input, cwp).with_context(|| format!("parse {input}"))
 }
@@ -391,6 +439,21 @@ mod tests {
             }
             other => panic!("expected And, got {other:?}"),
         }
+    }
+
+    /// What `-e` names, and so must exist: every address outside a `!`,
+    /// through `||` and `&&` at any depth.
+    #[test]
+    fn named_addrs_skips_negated_terms() {
+        let pkg = PkgBuf::from("");
+        let q = Some(
+            "//p:a || (//q/... && //p:b) || !//p:c || (label(x) && !(//p:d || //p:e))".to_string(),
+        );
+        let m = resolve_matcher(&q, &None, &None, &pkg, true).unwrap();
+        let mut addrs = Vec::new();
+        named_addrs(&m, &mut addrs);
+        let names: Vec<String> = addrs.iter().map(|a| a.format()).collect();
+        assert_eq!(names, ["//p:a", "//p:b"]);
     }
 
     #[test]

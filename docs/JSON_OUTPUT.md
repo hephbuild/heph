@@ -401,7 +401,8 @@ leave it open; `--fail-fast` stopping the walk, a skipped package and a
 cancel do. A cancelled build run (Ctrl-C, SIGTERM or SIGHUP) exits 130, with
 or without `--json`, and so does one that a failure had already failed. A
 selector that matches nothing prints `[]` and fails as it does without
-`--json`.
+`--json`, and so does one that names an address that does not exist
+(`-e '//p:a || //p:typo'`), before anything builds.
 
 When the list cannot be printed whole for a reason of its own:
 
