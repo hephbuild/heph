@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.21.0` = `>=0.21.0, <0.22.0`), compared as semver. A plugin
+   pre-1.0, `^0.22.0` = `>=0.22.0, <0.23.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -240,6 +240,26 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.22.0** (break, wire-only) — a cdylib's create entry can fail.
+  `heph_plugin_create` returns bare `PluginComponents`, with no error slot; a
+  create that fails, or panics, now returns a bundle that exports nothing and
+  carries an encoded `CreateMeta { error }` (envelope.proto) in
+  `PluginComponents.meta`. The host fails the plugin's load with it ("plugin
+  "<name>" failed to create: …", exit 1, message capped and escaped, the
+  diagnostic at the config stage) and keeps none of the components; `meta`
+  bytes it cannot decode fail the load too. The SDK's
+  `plugin_sdk::stabby::create_entry(cfg, build)` is the whole body of a
+  create entry: it decodes the config, runs `build`, and turns an error or a
+  caught panic ("panicked during create: …") into that bundle. Before, a
+  create error was logged with an empty bundle returned (the workspace then
+  failed far away, on "unknown driver") and a create panic was a
+  non-unwinding abort. The layout is unchanged, so stabby's check passes; a
+  0.21 host would ignore `meta` and load the empty bundle, so `MIN_PLUGIN_ABI`
+  rises to 0.22.0 and every plugin is rebuilt. With the minimum raised, every
+  plugin a host loads reports this way, so no host capability gates it. A 0.21
+  plugin is refused at load: "built against a different heph ABI (plugin
+  0.21.x; host 0.22.0, which loads ^0.22.0)". The `LOG_CAPTURE_SINCE` and
+  `CANCEL_KEY_SINCE` gates in `load_stable.rs` are now always true.
 - **0.21.5** (additive patch) — where a target was declared.
   `TargetSpec.source` (7) carries a `SpecSource` (targetdef.proto): a
   workspace-relative file and the declaring call's start and end line:col.
