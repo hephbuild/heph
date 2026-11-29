@@ -145,9 +145,10 @@ where
 /// a run that streamed gets when its process failed (D6.1c), on heph's
 /// stderr: `✗ //t · exit status 1 · heph log //t`. Every renderer leaves
 /// that failure's box out (`FailureRecord::told_streamed`), so this line is
-/// all the run says of it, its paths worded with `text`'s home redaction and
-/// workspace as a box words them (CQ r2). What the wrapper hands back to the
-/// engine.
+/// all the run says of its process, its paths worded with `text`'s home
+/// redaction and workspace as a box words them (CQ r2); what failed after
+/// the exit gets lines of its own later (U43). What the wrapper hands back
+/// to the engine.
 pub async fn finish_run<O, E>(
     tap: &TerminalTap,
     stdout: &mut Tapped<O>,

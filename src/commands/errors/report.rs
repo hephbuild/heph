@@ -64,11 +64,12 @@ impl ReportContext {
     ) -> Self {
         // A target a stop ended did not fail: no box, and no word about it.
         // A process that failed while its output streamed was told then, in
-        // its one line (D6.1c): no box either.
+        // its one line (D6.1c): no box either, only the lines naming what
+        // failed after its exit, when something did (U43).
         let records = failures
             .iter()
             .filter(|f| {
-                !f.record.cancelled && !f.record.told_streamed() && !was_cancelled(&f.addr.format())
+                !f.record.cancelled && !f.record.told_in_full() && !was_cancelled(&f.addr.format())
             })
             .map(|f| Arc::clone(&f.record))
             .collect();

@@ -2865,6 +2865,54 @@ fn streamed_exec_failure_one_line_with_log_pointer() {
     assert_streamed(&b, "//pkg:s", "run-stderr-line");
 }
 
+/// U43: a streamed `in_place` run that wrote fixes and exited 1. Its
+/// streamed line was told as its process exited, before the write-back, so
+/// the fixes get a line of their own below it, and the failure no box. The
+/// terminal is restored after.
+#[test]
+fn streamed_in_place_fixes_line_follows_the_streamed_line() {
+    let build = concat!(
+        "target(name = \"fix\", driver = \"bash\", cache = False,",
+        " out = \"src.txt\", codegen = \"in_place\",",
+        " run = [\"echo fixing-line >&2\", \"printf FIXED > $OUT\", \"exit 1\"])\n",
+    );
+    let b = boxed(build, r#""$HEPH" run //pkg:fix"#);
+    b.assert_failed();
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    assert_streamed(&b, "//pkg:fix", "fixing-line");
+    let rows = b.rows();
+    let at = |what: &dyn Fn(&str) -> bool| rows.iter().position(|r| what(r.trim_end()));
+    let told = at(&|r| r == "✗ //pkg:fix · exit status 1 · heph log //pkg:fix");
+    let fixes = at(&|r| r.starts_with("✗ //pkg:fix · fixes written,"));
+    let (Some(told), Some(fixes)) = (told, fixes) else {
+        panic!("a streamed line and a fixes line\n{}", b.report());
+    };
+    assert!(
+        told < fixes,
+        "the fixes line follows the streamed line\n{}",
+        b.report()
+    );
+    assert!(
+        rows[fixes..].iter().any(|r| r.trim() == "pkg/src.txt"),
+        "the fixes line names what it wrote\n{}",
+        b.report()
+    );
+    assert!(
+        !rows.iter().any(|r| r.contains('│')),
+        "no box\n{}",
+        b.report()
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.ws.root().join("pkg/src.txt"))
+            .ok()
+            .as_deref(),
+        Some("FIXED"),
+        "the fixes were written back\n{}",
+        b.report()
+    );
+    assert_restored(&b.pty, "streamed in_place fixes");
+}
+
 /// RUN-STDERR: the same target with stderr redirected reaches no terminal,
 /// so the box, in the redirected file, carries its tail.
 #[test]

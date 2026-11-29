@@ -15,7 +15,9 @@ use crate::engine::request_state::FailFastStopped;
 use crate::hmemoizer::{chain_frames, downcast_chain_ref};
 use crate::htaddr::Addr;
 use crate::tui::color::stderr_color_enabled as color_enabled;
-use crate::tui::failure_report::{RenderCtx, RenderMode, gap_rows, hint_text, render_box};
+use crate::tui::failure_report::{
+    RenderCtx, RenderMode, gap_rows, hint_text, render_box, render_failure,
+};
 use crate::tui::session::SessionSlot;
 use crate::tui::text::{Redact, WorkspaceRel, message};
 
@@ -35,19 +37,20 @@ pub fn render_failures_to_string(failures: &[Arc<TargetFailure>], color: bool) -
     )
 }
 
-/// Each failure's record drawn by [`render_box`] under `ctx`, a blank line
-/// between two boxes. A process that failed while its output streamed has
-/// no box: its one line said it then (D6.1c).
+/// Each failure's record drawn by [`render_failure`] under `ctx`, a blank
+/// line between two. A process that failed while its output streamed has
+/// no box: its one line said it then (D6.1c), and only what failed after
+/// its exit is told here, in lines of its own (U43).
 fn render_failures<'a>(
     failures: impl Iterator<Item = &'a Arc<TargetFailure>>,
     ctx: &RenderCtx,
 ) -> String {
     let mut out = String::new();
-    for (i, f) in failures.filter(|f| !f.record.told_streamed()).enumerate() {
+    for (i, f) in failures.filter(|f| !f.record.told_in_full()).enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        out.push_str(&render_box(&f.record, ctx));
+        out.push_str(&render_failure(&f.record, ctx));
     }
     out
 }
@@ -597,7 +600,10 @@ async fn take_failure_outcome(
     // live carried that answer then and is not asked again — but it is
     // still taken, so the exit code and telemetry count it.
     // A failure told in its one line after a streamed run gets no box, so
-    // no `log:` row to ask about either.
+    // no `log:` row to ask about either. This only decides which records
+    // are asked: every failure is taken, and one with something that
+    // failed after its exit still gets the lines naming it (U43), which
+    // read no `log_readable`.
     let failures = rs
         .take_failures_with_logs_where(|f| {
             !f.record.told_streamed() && !printed_live.contains(&f.addr)
@@ -1019,11 +1025,9 @@ pub(crate) fn render_anyhow_in(
         ..RenderCtx::default()
     };
     if let Some(tf) = downcast_chain_ref::<TargetFailure>(e) {
-        // Told already, in its one line after the output (D6.1c).
-        if tf.record.told_streamed() {
-            return Some(String::new());
-        }
-        return Some(render_box(&tf.record, &ctx));
+        // Told already, in its one line after the output (D6.1c): only
+        // what failed after its exit is left to tell (U43).
+        return Some(render_failure(&tf.record, &ctx));
     }
     // A frozen-check failure that arrived outside a `TargetFailure` still gets
     // its diff framed, so CI output is legible.
@@ -1291,6 +1295,125 @@ mod tests {
                 .with_record(Arc::new(told)),
         );
         assert_eq!(render_anyhow_to_string(&lone, false).as_deref(), Some(""));
+    }
+
+    /// A failure told in its streamed line whose `failure_out` keep failed
+    /// after the exit (U43): what every renderer has left to say of it.
+    fn told_then_not_kept(addr: &str) -> FailureRecord {
+        let mut r = rec(addr, "exit status 1");
+        r.streamed = true;
+        r.failed_in = FailedIn::Exec;
+        r.left_behind = Some(LeftBehindData {
+            outputs_not_kept: Some("create output tar: Not a directory".to_owned()),
+            ..LeftBehindData::default()
+        });
+        assert!(r.told_after_exit() && !r.told_in_full(), "{r:?}");
+        r
+    }
+
+    /// The lines [`told_then_not_kept`]`(addr)` is told in, and nothing of
+    /// its exec failure, which its streamed line told.
+    fn not_kept_lines(addr: &str) -> String {
+        format!(
+            "✗ {addr} · failure_out not kept: create output tar: Not a directory\n  \
+             this run's failure_out is lost; its log: heph log {addr}\n"
+        )
+    }
+
+    /// U43: what failed after a streamed failure's exit is told at exit, in
+    /// its lines and not its box, from the deferred registry and as a lone
+    /// `TargetFailure` alike; one told in full still gets nothing.
+    #[test]
+    fn render_anyhow_tells_what_failed_after_a_streamed_exit() {
+        let mut told = rec("//p:told", "exit status 1");
+        told.streamed = true;
+        told.failed_in = FailedIn::Exec;
+        let mut after = rec("//p:after", "storing outputs");
+        after.streamed = true;
+        after.failed_in = FailedIn::AfterRun;
+        let e = FailedTargets::deferred(vec![
+            failure("//p:told", told),
+            failure("//p:kept", told_then_not_kept("//p:kept")),
+            failure("//p:after", after),
+        ])
+        .into_error();
+        assert_eq!(
+            render_anyhow_to_string(&e, false),
+            Some(format!(
+                "{}\n✗ //p:after\n  storing outputs\n",
+                not_kept_lines("//p:kept")
+            ))
+        );
+        let lone = anyhow::Error::new(
+            TargetFailure::new(crate::htaddr::parse_addr("//p:kept").expect("addr"))
+                .with_record(Arc::new(told_then_not_kept("//p:kept"))),
+        );
+        assert_eq!(
+            render_anyhow_to_string(&lone, false),
+            Some(not_kept_lines("//p:kept"))
+        );
+    }
+
+    /// U43: the CI end prints the after-exit lines of a streamed failure,
+    /// between the boxes as any failure is, and no box for it.
+    #[test]
+    fn render_failures_tells_what_failed_after_a_streamed_exit() {
+        let failures = [
+            failure("//p:a", rec("//p:a", "boom a")),
+            failure("//p:kept", told_then_not_kept("//p:kept")),
+            failure("//p:b", rec("//p:b", "boom b")),
+        ];
+        assert_eq!(
+            render_failures_to_string(&failures, false),
+            format!(
+                "✗ //p:a\n  boom a\n\n{}\n✗ //p:b\n  boom b\n",
+                not_kept_lines("//p:kept")
+            )
+        );
+    }
+
+    /// U43: `take_failure_outcome` takes a streamed failure told in full and
+    /// one with something that failed after its exit, and the interactive
+    /// report it carries out tells the second in its lines and the first
+    /// not at all; the exit code counts both.
+    #[tokio::test]
+    async fn take_failure_outcome_carries_the_after_exit_lines() -> anyhow::Result<()> {
+        let mut told = rec("//p:told", "exit status 1");
+        told.streamed = true;
+        told.failed_in = FailedIn::Exec;
+        assert!(told.told_in_full());
+        let failures = || {
+            vec![
+                failure("//p:told", told.clone()),
+                failure("//p:kept", told_then_not_kept("//p:kept")),
+            ]
+        };
+
+        let rs = FakeRs::new(failures());
+        let e = take_failure_outcome(&FakeCtx::new(true), &rs, None, false)
+            .await
+            .unwrap_err();
+        let ft = downcast_chain_ref::<FailedTargets>(&e).expect("carried out");
+        assert_eq!(ft.failures().len(), 2, "the exit code counts both");
+        assert_eq!(
+            render_anyhow_to_string(&e, false),
+            Some(format!("\n{}", not_kept_lines("//p:kept")))
+        );
+
+        // The CI end prints them where it takes them, the same lines.
+        let rs = FakeRs::new(failures());
+        let e = take_failure_outcome(&FakeCtx::new(false), &rs, None, false)
+            .await
+            .unwrap_err();
+        let ft = downcast_chain_ref::<FailedTargets>(&e).expect("carried out");
+        assert!(ft.rendered);
+        assert_eq!(ft.failures().len(), 2);
+        assert_eq!(
+            ft.render_to_string(false),
+            not_kept_lines("//p:kept"),
+            "what it printed"
+        );
+        Ok(())
     }
 
     /// U3: a culprit three deep names how the request reached it, under its
@@ -2079,6 +2202,8 @@ mod tests {
         if let Some(l) = r.left_behind.as_mut() {
             l.fixes = Some(FixesData::NotWritten {
                 reason: "killed by signal 9".to_owned(),
+                detail: None,
+                cause: Some(hcore::events::NotWrittenCause::Signal),
             });
         }
         let rendered = render_failures_to_string(&[failure("//web:lint", r.clone())], false);
@@ -2374,6 +2499,8 @@ mod tests {
             None,
             FixesData::NotWritten {
                 reason: "killed by signal 9".to_owned(),
+                detail: None,
+                cause: Some(hcore::events::NotWrittenCause::Signal),
             },
         );
         assert!(

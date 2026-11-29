@@ -20,14 +20,18 @@ use std::sync::Arc;
 /// would print: `took_down`, `was_cancelled` and the home all from the
 /// request, as `finalize` gathers them.
 async fn run_report(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
+    run_report_with(engine, addr, &ResultOptions::default()).await
+}
+
+/// [`run_report`] under `opts`.
+async fn run_report_with(
+    engine: &Arc<Engine>,
+    addr: &str,
+    opts: &ResultOptions,
+) -> anyhow::Result<String> {
     let rs = engine.new_state();
     let res = Arc::clone(engine)
-        .result_addr(
-            rs.clone(),
-            &parse_addr(addr)?,
-            OutputMatcher::All,
-            &ResultOptions::default(),
-        )
+        .result_addr(rs.clone(), &parse_addr(addr)?, OutputMatcher::All, opts)
         .await;
     assert!(res.is_err(), "{addr} must fail");
     let failures = rs.take_failures_with_logs().await;
@@ -386,7 +390,8 @@ async fn failure_report_killed_by_signal() -> anyhow::Result<()> {
     let addr = "//fix:upper";
     let report = run_report(&ws.engine, addr).await?;
     assert!(
-        row(&report, "fixes not written:").ends_with("fixes not written: killed by signal 9"),
+        row(&report, "fixes not written:")
+            .ends_with("fixes not written: killed by signal 9; nothing was written, re-run"),
         "{report}"
     );
     assert!(!report.contains("restore with"), "{report}");
@@ -459,6 +464,281 @@ async fn streamed_then_missing_output_box_without_log() -> anyhow::Result<()> {
     );
     assert!(!report.contains("streamed-line"), "{report}");
     ends_with_log(&report, "//p:t");
+    Ok(())
+}
+
+/// Options whose wrapper lends the run a terminal: its output streams, as
+/// the sole selected target's does.
+fn streaming() -> ResultOptions {
+    streaming_told().0
+}
+
+/// [`streaming`], whose wrapper also renders the streamed line from the
+/// `RunEnd` its run returned, as `terminal_tap::finish_run` does, into the
+/// returned slot: what the terminal was told before the report.
+fn streaming_told() -> (ResultOptions, Arc<std::sync::Mutex<String>>) {
+    let told = Arc::new(std::sync::Mutex::new(String::new()));
+    let slot = Arc::clone(&told);
+    let wrapper: heph::engine::InteractiveWrapper =
+        Arc::new(move |inner: heph::engine::InteractiveInner| {
+            let slot = Arc::clone(&slot);
+            Box::pin(async move {
+                let (mut out, mut err) = (tokio::io::sink(), tokio::io::sink());
+                let end = inner(None, Some(&mut out), Some(&mut err), None).await?;
+                if let Some(rec) = end.exec_failure.as_deref() {
+                    let line = heph::tui::failure_report::streamed_exec_line(
+                        rec,
+                        &heph::tui::failure_report::RenderCtx::default(),
+                    );
+                    let mut told = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    told.push_str(&line);
+                    told.push('\n');
+                }
+                Ok(heph::engine::TerminalUse { streamed: true })
+            })
+        });
+    let opts = ResultOptions {
+        interactive: Some(wrapper),
+        ..ResultOptions::default()
+    };
+    (opts, told)
+}
+
+/// The streamed line `streaming_told` rendered, then the report: all the
+/// terminal says of `addr`'s failure.
+async fn told_then_report(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<(String, String)> {
+    let (opts, told) = streaming_told();
+    let report = run_report_with(engine, addr, &opts).await?;
+    let told = told
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    Ok((told, report))
+}
+
+/// CQ B1: the streamed line is the exec failure's alone, one line: what
+/// failed after the exit is told once, by the report's lines of its own.
+fn told_once(addr: &str, told: &str) {
+    assert_eq!(
+        told,
+        format!("✗ {addr} · exit status 1 · heph log {addr}\n"),
+        "the streamed line tells the exit, nothing after it"
+    );
+}
+
+/// The report of a streamed failure has no box (U43): the streamed line
+/// told the exec failure, so the report holds only the lines naming what
+/// failed after the exit.
+fn no_box(report: &str) {
+    assert!(!report.contains('│'), "no box:\n{report}");
+    assert!(
+        !report.contains("exit status 1"),
+        "the exec failure is not told again:\n{report}"
+    );
+}
+
+/// U43: a streamed `in_place` run that wrote fixes and exited 1. Its
+/// streamed line (`✗ //fix:upper · exit status 1 · heph log`) was told
+/// before the write-back, so it cannot name the fixes: a line of their own
+/// names them, with the restore, and the failure gets no box.
+#[tokio::test]
+async fn streamed_in_place_fixes_get_their_line() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("fix", &in_place_then("exit 1"));
+    ws.write_file("fix/src.txt", "hello");
+
+    let addr = "//fix:upper";
+    let report = run_report_with(&ws.engine, addr, &streaming()).await?;
+    no_box(&report);
+    assert_eq!(
+        listed(&report, &format!("✗ {addr} · fixes written,")),
+        ["fix/src.txt"],
+        "{report}"
+    );
+    let restore = listed(&report, "restore with");
+    assert!(
+        matches!(restore.as_slice(), [git] if git.ends_with("checkout -- fix/src.txt")),
+        "{report}"
+    );
+    assert!(
+        !report.contains("fixed"),
+        "the streamed output is not repeated:\n{report}"
+    );
+    Ok(())
+}
+
+/// U43: a streamed run whose `failure_out` could not be kept (the tar's
+/// directory is a file the run wrote) is told in a line of its own, naming
+/// why, and gets no box.
+#[tokio::test]
+async fn streamed_failure_out_not_kept_gets_its_line() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let blocker = ws
+        .engine
+        .home
+        .join("sandbox/rep/__target_rep/heph-collect-artifacts");
+    ws.write_build_file(
+        "rep",
+        &format!(
+            r#"
+target(
+    name = "rep",
+    driver = "bash",
+    failure_out = "report.txt",
+    run = "printf r > report.txt; echo streamed-out; printf x > {}; exit 1",
+)
+"#,
+            blocker.display()
+        ),
+    );
+
+    let addr = "//rep:rep";
+    let (told, report) = told_then_report(&ws.engine, addr).await?;
+    told_once(addr, &told);
+    no_box(&report);
+    let line = report
+        .lines()
+        .find(|l| l.starts_with(&format!("✗ {addr} · failure_out not kept: ")))
+        .unwrap_or_else(|| panic!("no failure_out line:\n{report}"));
+    assert!(line.contains("create output tar"), "names why: {line}");
+    assert!(
+        report.contains(&format!(
+            "\n  this run's failure_out is lost; its log: heph log {addr}\n"
+        )),
+        "{report}"
+    );
+    assert_eq!(
+        format!("{told}{report}")
+            .matches("create output tar")
+            .count(),
+        1,
+        "told once:\n{told}{report}"
+    );
+    assert!(!report.contains("streamed-out"), "{report}");
+    Ok(())
+}
+
+/// U43: a streamed `in_place` run whose source moved while it ran. The
+/// guard's refusal joins the error after the streamed line was told, so a
+/// line of its own says why nothing was written, and the failure gets no
+/// box.
+#[tokio::test]
+async fn streamed_in_place_moved_source_gets_its_line() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let src = ws.dir.path().join("fix/src.txt");
+    ws.write_build_file(
+        "fix",
+        &in_place_then(&format!(
+            "printf 'edited by someone else' > {}; exit 1",
+            src.display()
+        )),
+    );
+    ws.write_file("fix/src.txt", "hello");
+
+    let addr = "//fix:upper";
+    let report = run_report_with(&ws.engine, addr, &streaming()).await?;
+    assert_eq!(std::fs::read_to_string(&src)?, "edited by someone else");
+    no_box(&report);
+    assert!(
+        report.contains(&format!(
+            "✗ {addr} · fixes not written: an in_place source changed while the target ran; \
+             nothing was written, re-run\n"
+        )),
+        "{report}"
+    );
+    assert!(report.contains("fix/src.txt"), "names the source: {report}");
+    assert!(!report.contains("restore with"), "{report}");
+    Ok(())
+}
+
+/// U43: a streamed `in_place` run whose write-back itself fails (here the
+/// source's directory is read-only). The streamed line was told before the
+/// write, so a line of its own says nothing was written, with the write's
+/// error under it, and the failure gets no box.
+#[tokio::test]
+async fn streamed_in_place_failed_write_gets_its_line() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Workspace::new();
+    ws.write_build_file("fix", &in_place_then("exit 1"));
+    ws.write_file("fix/src.txt", "hello");
+    let dir = ws.dir.path().join("fix");
+    let src = dir.join("src.txt");
+    // A read-only directory refuses the write only to a non-root user: run
+    // as root, the write succeeds and this test fails on "nothing written".
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444))?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))?;
+
+    let addr = "//fix:upper";
+    let report = run_report_with(&ws.engine, addr, &streaming()).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644))?;
+    let report = report?;
+    assert_eq!(std::fs::read_to_string(&src)?, "hello", "nothing written");
+    no_box(&report);
+    // The write's error on the line itself, with no "the error says why"
+    // and no second "fixes not written" (PV).
+    let head = format!("✗ {addr} · fixes not written: the write failed: ");
+    let line = row(&report, &head);
+    assert!(line.len() > head.len(), "the write's error: {report}");
+    assert!(!report.contains("the error says why"), "{report}");
+    assert!(!report.contains("in_place fixes not written"), "{report}");
+    assert!(!report.contains("restore with"), "{report}");
+    assert!(
+        !report.contains("fixed"),
+        "the streamed output is not repeated:\n{report}"
+    );
+    Ok(())
+}
+
+/// U43: a streamed `in_place` run whose managed layer could not collect
+/// its fixes, nor keep its `failure_out` (the tars' directory is a file the
+/// run wrote). Each is told in a line of its own, naming why, and the
+/// failure gets no box: the driver's typed context, not only its text,
+/// reaches the record.
+#[tokio::test]
+async fn streamed_in_place_collect_failure_gets_its_lines() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let blocker = ws
+        .engine
+        .home
+        .join("sandbox/fix/__target_upper/heph-collect-artifacts");
+    ws.write_build_file(
+        "fix",
+        &in_place_then(&format!("printf x > {}; exit 1", blocker.display())),
+    );
+    ws.write_file("fix/src.txt", "hello");
+
+    let addr = "//fix:upper";
+    let (told, report) = told_then_report(&ws.engine, addr).await?;
+    assert_eq!(
+        std::fs::read_to_string(ws.dir.path().join("fix/src.txt"))?,
+        "hello",
+        "nothing written"
+    );
+    told_once(addr, &told);
+    no_box(&report);
+    // Once for each fact: the collect's error, the keep's.
+    assert_eq!(
+        format!("{told}{report}")
+            .matches("create output tar")
+            .count(),
+        2,
+        "told once each:\n{told}{report}"
+    );
+    assert!(
+        row(
+            &report,
+            &format!("✗ {addr} · fixes not written: the write failed: ")
+        )
+        .contains("create output tar"),
+        "the collect's error: {report}"
+    );
+    assert!(!report.contains("in_place fixes not written"), "{report}");
+    let line = row(&report, &format!("✗ {addr} · failure_out not kept: "));
+    assert!(line.contains("create output tar"), "names why: {line}");
+    assert!(!report.contains("restore with"), "{report}");
     Ok(())
 }
 
@@ -594,6 +874,220 @@ async fn failure_report_abandoned_timeout_leaves_sandbox() -> anyhow::Result<()>
         assert!(!report.contains(&needle), "{needle:?} in:\n{report}");
     }
     Ok(())
+}
+
+/// A driver that parses as bash and whose run fails as a process that
+/// exited 1, joining what failed after the exit, as a
+/// driver's own managed layer does inside its run: why its fixes were not
+/// written and, for `both_*`, why its `failure_out` was not kept. Which
+/// kind of fixes fact follows the target's name: `both_*` a failed write,
+/// `unknown_*` one of a kind this build does not know (a newer plugin's).
+struct JoinsAfterExit {
+    bash: heph::pluginexec::Driver,
+    name: &'static str,
+}
+
+#[async_trait::async_trait]
+impl heph::engine::driver_managed::ManagedDriver for JoinsAfterExit {
+    fn config(
+        &self,
+        _req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        Ok(hplugin::driver::ConfigResponse {
+            name: self.name.to_string(),
+        })
+    }
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        heph::engine::driver_managed::ManagedDriver::schema(&self.bash)
+    }
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        heph::engine::driver_managed::ManagedDriver::parse(&self.bash, req, ctoken).await
+    }
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        heph::engine::driver_managed::ManagedDriver::apply_transitive(&self.bash, req, ctoken).await
+    }
+    /// A process that exited 1, without spawning one: the bash driver reads
+    /// its def in process only, and a def crosses the seam as bytes.
+    async fn run<'a, 'io>(
+        &self,
+        req: heph::engine::driver_managed::ManagedRunRequest<'a, 'io>,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<heph::engine::driver_managed::ManagedRunResponse> {
+        use hplugin::error::{FailureOutNotKept, FixesNotWrittenWhy, ProcessFailed};
+        let both = req.request.target.addr.name.starts_with("both");
+        let exited = anyhow::Error::new(ProcessFailed::new(
+            "exit status: 1",
+            Some(hcore::process::Exit::Code(1)),
+        ));
+        Err(if both {
+            exited
+                .context(FixesNotWrittenWhy::WriteFailed("quota exceeded".into()))
+                .context(FailureOutNotKept("pack: disk full".into()))
+        } else {
+            exited.context(FixesNotWrittenWhy::Unknown("quota exceeded".into()))
+        })
+    }
+}
+
+/// U43, item 2 of review round 3: a cdylib driver's after-exit failure
+/// reads as a builtin's. [`JoinsAfterExit`] runs in process (`local`) and
+/// behind the stabby seam a cdylib's driver crosses (`seam`); each streamed
+/// failure's lines after its streamed line are the same, its streamed line
+/// leaves them out, and neither gets a box. A fixes fact of a kind this
+/// build does not know gets the generic row on both, never the
+/// write-failed one.
+#[tokio::test]
+async fn a_cdylib_drivers_after_exit_lines_read_as_a_builtins() -> anyhow::Result<()> {
+    let ws = joins_after_exit_workspace()?;
+    for case in ["both", "unknown"] {
+        let mut told = Vec::new();
+        for driver in ["local", "seam"] {
+            let addr = format!("//p:{case}_{driver}");
+            let (line, report) = told_then_report(&ws.engine, &addr).await?;
+            // The seam's line carries the plugin's message under the exit,
+            // as every cdylib's does: the host shows it unchanged. What
+            // failed after the exit is not in it.
+            let exit = format!("✗ {addr} · exit status 1 · heph log {addr}\n");
+            if driver == "local" {
+                told_once(&addr, &line);
+            } else {
+                assert!(line.starts_with(&exit), "{line}");
+            }
+            for after in ["quota exceeded", "disk full", "not written", "not kept"] {
+                assert!(!line.contains(after), "told once, by its own line:\n{line}");
+            }
+            no_box(&report);
+            assert!(
+                !report.contains("in_place fixes not written"),
+                "told once, by its own line:\n{report}"
+            );
+            told.push(report.replace(&addr, "//p:t"));
+        }
+        let [local, seam] = told.as_slice() else {
+            panic!("two runs");
+        };
+        assert_eq!(local, seam, "{case}: the seam tells it as in process");
+        if case == "both" {
+            assert!(
+                local.contains("✗ //p:t · fixes not written: the write failed: quota exceeded\n"),
+                "{local}"
+            );
+            assert!(
+                local.contains("✗ //p:t · failure_out not kept: pack: disk full\n"),
+                "{local}"
+            );
+        } else {
+            assert!(
+                !local.contains("the write failed: quota exceeded"),
+                "no guess at a known kind:\n{local}"
+            );
+            assert!(local.contains("\n  quota exceeded\n"), "{local}");
+            assert!(!local.contains("failure_out not kept"), "{local}");
+        }
+    }
+    Ok(())
+}
+
+/// What failed after the exit reaches `--json` typed, from the record: a
+/// `failure_out` keep that failed is `failure.not_kept`, the write-back's
+/// failure `failure.fixes_not_written` with its cause's name and its
+/// error, and a cause this build does not know reads `unknown`.
+/// `inspect failure --json` says the same, and a cdylib's driver (`seam`)
+/// reads as a builtin's.
+#[tokio::test]
+async fn after_exit_facts_are_typed_in_json() -> anyhow::Result<()> {
+    let ws = joins_after_exit_workspace()?;
+    for (case, not_kept, not_written) in [
+        (
+            "both",
+            serde_json::json!("pack: disk full"),
+            serde_json::json!({"cause": "write_failed", "detail": "quota exceeded"}),
+        ),
+        (
+            "unknown",
+            serde_json::Value::Null,
+            serde_json::json!({"cause": "unknown", "detail": "quota exceeded"}),
+        ),
+    ] {
+        for driver in ["local", "seam"] {
+            let addr = format!("//p:{case}_{driver}");
+            let run = crate::run_json::run_json(
+                &ws.engine,
+                &heph::htmatcher::Matcher::Addr(parse_addr(&addr)?),
+                &["--json"],
+                None,
+            )
+            .await;
+            assert!(run.res.is_err(), "{addr} must fail");
+            let entry = run.entry(&addr);
+            assert_eq!(entry["failure"]["not_kept"], not_kept, "{entry}");
+            assert_eq!(
+                entry["failure"]["fixes_not_written"], not_written,
+                "{entry}"
+            );
+            let view =
+                heph::commands::inspect::failure::inspect_view(&ws.engine, &parse_addr(&addr)?)?
+                    .expect("a recorded failure");
+            let json = serde_json::to_value(&view)?;
+            assert_eq!(json["not_kept"], not_kept, "{json}");
+            assert_eq!(json["fixes_not_written"], not_written, "{json}");
+        }
+    }
+    Ok(())
+}
+
+/// A workspace with [`JoinsAfterExit`] in process (`local`) and behind the
+/// stabby seam (`seam`), and a `both_*` and an `unknown_*` target on each.
+fn joins_after_exit_workspace() -> anyhow::Result<htestkit::Workspace> {
+    let joins = |name| JoinsAfterExit {
+        bash: heph::pluginexec::Driver::new_bash().with_host_path(),
+        name,
+    };
+    let seam = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(
+        hplugin_sdk::stabby::make_dyn_managed_driver(Arc::new(joins("seam"))),
+        "seam",
+    )?
+    .with_plugin("seamplug");
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(heph::pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(joins("local")))
+        .with_managed_driver(Box::new(seam))
+        .build()?;
+    // An `in_place` run that writes none of its outputs: nothing to write
+    // back, so the fixes fact is the driver's alone. The `run` is for
+    // `parse`; the driver's run spawns nothing.
+    let mut build = String::new();
+    for case in ["both", "unknown"] {
+        for driver in ["local", "seam"] {
+            build.push_str(&format!(
+                r#"
+target(
+    name = "{case}_{driver}",
+    driver = "{driver}",
+    out = "gen.txt",
+    codegen = "in_place",
+    run = "exit 1",
+)
+"#
+            ));
+        }
+    }
+    ws.write_build_file("p", &build);
+    Ok(ws)
 }
 
 /// A driver that parses as bash and whose run fails under its own
