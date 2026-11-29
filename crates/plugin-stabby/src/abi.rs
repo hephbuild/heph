@@ -409,11 +409,13 @@ pub struct NamedRunner {
 /// The plugin reports no name: its manifest names it, and every component is
 /// reachable under that name (`heph.<name>.<fn>`, driver `<name>.<local>`).
 ///
-/// `meta` is reserved, protobuf-encoded return-side metadata (empty today). It exists
-/// so a plugin can later report additive descriptive data (capabilities, abi
-/// minor, …) without changing this struct's layout — a layout change would break
-/// loading of older plugins. The handle fields must stay stabby (they carry the
-/// live native vtables); only the data rides protobuf.
+/// `meta` is protobuf-encoded return-side metadata, a `pb::CreateMeta` (since
+/// 0.22.0; empty bytes are a create that succeeded). A create that failed — an
+/// error, or a panic the SDK's `create_entry` caught — reports it there, and
+/// the host fails the plugin's load with it. Data rides protobuf so a plugin
+/// can report more later without changing this struct's layout, which would
+/// break loading of older plugins. The handle fields must stay stabby (they
+/// carry the live native vtables).
 #[stabby::stabby]
 pub struct PluginComponents {
     /// The exported provider, or `None` for a plugin without one.

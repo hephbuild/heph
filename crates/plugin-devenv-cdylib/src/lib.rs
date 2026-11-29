@@ -12,7 +12,7 @@
 
 use hplugin_devenv::plugindevenv;
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{create_config_from_bytes, named_managed_driver};
+use plugin_sdk::stabby::{CreateConfig, create_entry, named_managed_driver};
 
 /// Stable ABI create entry. `cfg` is the encoded create config; the `bin:`
 /// option is read out of it so a workspace can pin which `devenv` it
@@ -23,18 +23,8 @@ pub extern "C" fn heph_plugin_create(
     cfg: stabby::vec::Vec<u8>,
     _functions: DynFunctionRegistry,
 ) -> PluginComponents {
-    match build(&cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            // The create entry cannot fail across the ABI, and a panic here is a
-            // non-unwinding abort. Report and hand back an empty bundle: the
-            // workspace then fails on the first `devenv_runner` target with
-            // "unknown driver", which names the problem at a place the user can
-            // act on.
-            tracing::error!(error = %format!("{e:#}"), "devenv plugin: bad configuration");
-            PluginComponents::empty()
-        }
-    }
+    // A bad `bin:` option fails the plugin's load, naming the option.
+    create_entry(&cfg, build)
 }
 
 // The supervisor entry matters here: the `devenv shell` this plugin spawns to
@@ -42,8 +32,7 @@ pub extern "C" fn heph_plugin_create(
 // host, and a stray nix evaluation is exactly the child that must not survive.
 plugin_sdk::export_host_entries!();
 
-fn build(cfg: &[u8]) -> anyhow::Result<PluginComponents> {
-    let cfg = create_config_from_bytes(cfg)?;
+fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     let mut drivers = stabby::vec::Vec::new();
     // `home` is where the driver roots the store paths a runner names.
     drivers.push(named_managed_driver(
