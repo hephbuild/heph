@@ -245,10 +245,8 @@ func (st *Stack) Render(in RenderInput, pagePath, outDir string) error {
 	if in.Surface != nil && in.Surface.Format != surfaceFormat {
 		ref.add("surface format %q, want %q", in.Surface.Format, surfaceFormat)
 	}
-	for _, s := range in.Scouts {
-		if s.Format != scoutFormat {
-			ref.add("scout %s: format %q, want %q", s.Agent, s.Format, scoutFormat)
-		}
+	for i := range in.Scouts {
+		checkScoutFormat(&in.Scouts[i], &ref)
 	}
 	if in.Decisions != nil {
 		ref = append(ref, in.Decisions.check(stackKeyOf(st.Pin))...)

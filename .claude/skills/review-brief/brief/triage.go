@@ -520,22 +520,38 @@ func (st *Stack) Validate(t *Triage, surface *Surface, scouts []Scout, weak map[
 	return untriaged, ref
 }
 
-func uncovered(d *LayerData, reads []RangeRef) []*CLine {
+func uncovered(d *LayerData, reads []RangeRef) []*CLine { return uncoveredWithin(d, nil, reads) }
+
+// uncoveredWithin is the layer's live lines that no read covers, limited to
+// the lines within covers when within is not nil (a scout's planned part).
+func uncoveredWithin(d *LayerData, within, reads []RangeRef) []*CLine {
 	var out []*CLine
 	for _, cl := range d.Lines() {
 		if cl.Class != ClassLive {
 			continue
 		}
-		hit := false
-		for _, r := range reads {
-			if r.covers(cl.Loc) {
-				hit = true
-				break
-			}
+		if within != nil && !anyCovers(within, cl.Loc) {
+			continue
 		}
-		if !hit {
+		if !anyCovers(reads, cl.Loc) {
 			out = append(out, cl)
 		}
 	}
 	return out
+}
+
+func anyCovers(rs []RangeRef, l Loc) bool {
+	for _, r := range rs {
+		if r.covers(l) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkScoutFormat is the format check render and check-scout share.
+func checkScoutFormat(s *Scout, ref *Refusals) {
+	if s.Format != scoutFormat {
+		ref.add("scout %s: format %q, want %q", s.Agent, s.Format, scoutFormat)
+	}
 }
