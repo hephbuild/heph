@@ -29,9 +29,9 @@ pub struct Args {
     /// Package matcher (only if first argument is a Label)
     #[arg(value_name = "PACKAGE_MATCHER")]
     pub arg2: Option<String>,
-    /// Select targets with a query expression, e.g. -e '//pkg/... && !//vendor/...'.
-    /// Supports &&, ||, !, parentheses, and the label()/driver()/tree_output() functions.
-    /// Mutually exclusive with the positional TARGET arguments.
+    /// Select targets with a query expression, e.g. -e '//pkg/... && !//vendor/...'
+    ///
+    /// &&, ||, !, parentheses, label(), driver(), tree_output(); not with a positional target. The language is below.
     #[arg(
         short = 'e',
         long = "expr",
@@ -39,12 +39,9 @@ pub struct Args {
         conflicts_with = "arg1"
     )]
     pub expr: Option<String>,
-    /// Print the candidates as providers list them, without resolving each one.
-    /// Faster, but the output may include targets that do not exist.
+    /// Print the candidates as providers list them, without resolving each one: faster, but may list targets that do not exist
     ///
-    /// Under --json the rows are unconfirmed candidates: `addr`, `package`
-    /// and `name` are filled in, and every field read from the target
-    /// (`labels`, `driver`, `deps`, `hashin`) is null.
+    /// Under --json only `addr`, `package` and `name` are filled in; every field read from the target is null.
     #[arg(long)]
     pub candidates: bool,
     #[command(flatten)]

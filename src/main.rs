@@ -36,6 +36,10 @@ static NOTE_INHERITED_SIGPIPE: extern "C" fn() = {
 #[derive(Parser)]
 #[command(name = "heph")]
 #[command(about = "An efficient build system", long_about = None)]
+#[command(
+    after_help = "Exit status: 0 success, 1 any failure, 2 a usage error, 130 cancelled.\n\
+                  Every flag in depth, and the exit status's exceptions: docs/CLI.md."
+)]
 struct Cli {
     #[command(flatten)]
     global: GlobalOptions,

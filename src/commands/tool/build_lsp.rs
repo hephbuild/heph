@@ -17,10 +17,9 @@ use crate::tui::LogSink;
 // already, so without `--explain` they are refused.
 #[command(mut_group("output", |g| g.requires("explain")))]
 pub struct Args {
-    /// Instead of serving, print how the server classifies one position of a
-    /// BUILD file: the site, why heph's answer there would be empty, and what
-    /// a present answer could not do in full. Line and column are 1-based,
-    /// the column counted in characters.
+    /// Instead of serving, print how the server classifies one position of a BUILD file
+    ///
+    /// Line and column are 1-based, the column in characters; see docs/LSP.md.
     #[arg(long, value_name = "FILE:LINE:COL")]
     explain: Option<String>,
 

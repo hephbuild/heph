@@ -262,7 +262,11 @@ path collides with nothing, because empty means *no path*, not the root.
   unconditionally: one whose process is gone is litter, not a cache competing for
   space. Branch scoping means a laptop accumulates a head per branch
   ever built; the sweep collects the merged and abandoned ones.
-- **`heph tool scratch rm`** — always safe, by the contract.
+- **`heph tool scratch rm`** — always safe, by the contract. `heph tool clean
+  --scratch` is the same operation: with an address, that declaration's cache;
+  alone, every one in the workspace. It is a flag of `clean` rather than only a
+  command of its own because `clean` already means "delete what I point at", and
+  a scratch is one more thing you can point at.
 
 The same `heph tool gc` sweeps **failure logs**, which are not scratch but have
 the same problem: nothing else removes them. A failed run copies its log to
@@ -330,6 +334,11 @@ slot, so one there would list as an orphan and be swept as if it were real state
 Per process, so two audits cannot collide and neither can see an ordinary build's
 cache. Dead ones are reclaimed by `heph tool gc` and on the next audit's first
 use, because a killed run cannot clean up after itself.
+
+`--no-scratch` is a build flag rather than a `heph tool scratch` subcommand: it
+modifies a build rather than being one, so it belongs next to `--force`. And it
+is a bool rather than `--scratch=on|off`: there are exactly two states, and
+`off` is the only one anyone types.
 
 It is a bool rather than `--scratch=on|off` for a second reason: a valued flag
 named `scratch` collides on clap's argument *id* with any subcommand wanting a

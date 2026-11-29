@@ -36,20 +36,15 @@ pub struct JsonArgs<R: Record + 'static> {
 #[derive(clap::Args)]
 #[group(id = "output", multiple = true)]
 struct Flags<R: Record + 'static> {
-    /// Print the result as JSON on stdout, and nothing else there
+    /// Print the result as JSON on stdout, and nothing else there: a list as one array, a record as an object or `null`
     ///
-    /// A list-shaped command prints one array and a record-shaped one an
-    /// object (`null` when there is nothing to report). Pretty on a terminal;
-    /// piped, a record is one line and a list one element per line.
+    /// A list cut short is left without its `]`, stderr says why, and the command exits non-zero. See docs/JSON_OUTPUT.md.
     #[arg(long, help_heading = "Output")]
     json: bool,
 
     /// The JSON fields to print (implies --json)
     ///
-    /// `a,b` replaces the default set, `+a,+b` adds to it (a mix of the two
-    /// is refused), `all` is every field, and `help` prints the field table. A field is computed only when
-    /// it is selected; its tier says what it costs: `free` (already computed),
-    /// `resolved` (fetches a spec or def), `built` (builds dependencies).
+    /// `a,b` replaces the default set, `+a,+b` adds to it, `all` is every field; `help` prints the table and what each costs.
     #[arg(
         long,
         value_name = "FIELDS",

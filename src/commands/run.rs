@@ -22,8 +22,10 @@ use crate::engine::{
 use crate::htmatcher::Matcher;
 use crate::tui::{self, App, AppContext, LogSink};
 
-/// Long help shared by `run` and `query`, documenting the `-e` query language.
-pub const QUERY_LANG_HELP: &str = "\
+/// The text of [`QUERY_LANG_HELP`], as a literal so `run` can `concat!` it.
+macro_rules! query_lang_help {
+    () => {
+        "\
 Selecting targets:
   heph run //pkg:name                 a single target address
   heph run <label> //pkg/...          all targets with <label> under //pkg
@@ -69,12 +71,36 @@ Query language (-e / --expr):
   is passed: one bounded only by package paths or a negation, like //pkg,
   //pkg/... or !label(slow). An address, label(), driver() or tree_output()
   joined with && bounds it. `query` never asks for the flag.
-";
+
+  `run` and `query` refuse an expression naming an exact address that does
+  not exist: exit 1, with the nearest names. One under ! need not exist
+  (!//p:gone excludes nothing).
+"
+    };
+}
+
+/// Long help shared by `run` and `query`, documenting the `-e` query language.
+pub const QUERY_LANG_HELP: &str = query_lang_help!();
+
+/// `run`'s long help: the query language, then the exit status.
+const RUN_AFTER_HELP: &str = concat!(
+    query_lang_help!(),
+    "
+Exit status:
+  0    success (an entrypoint: its tool exited 0)
+  1    any failure; an entrypoint's tool status is printed on stderr as
+       `✗ //t · exit status: N` or `✗ //t · killed by signal N (NAME)`
+  2    a usage error (an unknown flag, `--json` of an entrypoint)
+  130  cancelled: Ctrl-C, TERM or HUP reached heph itself
+
+  Every flag in depth, and the exit status's exceptions: docs/CLI.md.
+"
+);
 
 #[derive(Args, Clone)]
 #[command(
     override_usage = "heph run <TARGET_ADDRESS>\n       heph run <LABEL> <PACKAGE_MATCHER>\n       heph run -e <EXPR>",
-    after_long_help = QUERY_LANG_HELP
+    after_long_help = RUN_AFTER_HELP
 )]
 pub struct RunArgs {
     /// Target address (e.g., //pkg:name) OR Label
@@ -83,9 +109,9 @@ pub struct RunArgs {
     /// Package matcher (only if first argument is a Label)
     #[arg(value_name = "PACKAGE_MATCHER")]
     pub arg2: Option<String>,
-    /// Select targets with a query expression, e.g. -e '//pkg/... && !//vendor/...'.
-    /// Supports &&, ||, !, parentheses, and the label()/driver()/tree_output() functions.
-    /// Mutually exclusive with the positional TARGET arguments.
+    /// Select targets with a query expression, e.g. -e '//pkg/... && !//vendor/...'
+    ///
+    /// &&, ||, !, parentheses, label(), driver(), tree_output(); not with a positional target. The language is below.
     #[arg(
         short = 'e',
         long = "expr",
@@ -95,52 +121,17 @@ pub struct RunArgs {
     pub expr: Option<String>,
     /// Allow a selection of every target of whole packages (-e '//pkg', -e '//pkg/...', a negation, or `all <pkg>`)
     ///
-    /// A `-e` expression bounded only by package paths (`//pkg`, `//pkg/...`)
-    /// or by a negation (`!label(slow)`) runs every target in those packages,
-    /// whatever they are; so does the positional `all <PACKAGE_MATCHER>`.
-    /// Without this flag `run` refuses them before anything builds. An
-    /// address, `label()`, `driver()` or `tree_output()` joined with `&&`
-    /// bounds the expression (`-e '//pkg/... && label(test)'`), and needs no
-    /// flag.
+    /// Not needed once an address, label(), driver() or tree_output() is joined with `&&`; see below.
     #[arg(long = "allow-all")]
     pub allow_all: bool,
     /// Force execution, ignoring any cached result
     ///
-    /// Applies to every target the selector matches, wherever the run first
-    /// reaches it, including targets of a matched package that a listing does
-    /// not show. Other dependencies still come from cache.
+    /// Every target the selector matches, wherever the run reaches it; other dependencies still come from cache.
     #[arg(long = "force")]
     pub force: bool,
     /// Drop into an interactive shell in the target's sandbox instead of running it
     ///
-    ///   heph run --shell //pkg:app            enter //pkg:app
-    ///
-    ///   heph run --shell=//pkg:lib //pkg:app   build //pkg:app, enter its dependency //pkg:lib
-    ///
-    ///   heph run --shell=//pkg:lib             same as `--shell //pkg:lib`
-    ///
-    /// Bare `--shell` enters the single target the run names. A group of exactly
-    /// one member *is* that member, so it can be shelled into; a group of two or
-    /// more, or a multi-target selection, names no single target, and the run is
-    /// refused rather than guessing which one you meant.
-    ///
-    /// `--shell=ADDRESS` says which one. ADDRESS may be any address this run
-    /// resolves — a selected target, a member a group inlines, or a dependency of
-    /// either; that is how you shell into a dependency without building it on its
-    /// own. Every other target in the run builds with no terminal. An address the
-    /// run never resolves is warned about, never silently ignored; the build
-    /// still runs.
-    ///
-    /// The target you enter always executes (never a cache hit) and its outputs
-    /// are not cached. Requires a terminal.
-    ///
-    /// The shell opens where the tool would run, and reads no system or personal
-    /// bash config, so your aliases and prompt setup are absent.
-    ///
-    /// The session is neither logged nor redacted, so `env` in it shows any
-    /// credentials the target declares. It is also the only way a build target
-    /// gets stdin: a plain build's action reads /dev/null, since what it would
-    /// read is no part of its cache key.
+    /// `--shell=ADDRESS` enters a selected target, a group member or a dependency; see docs/CLI.md.
     #[arg(
         long = "shell",
         num_args = 0..=1,
@@ -160,70 +151,27 @@ pub struct RunArgs {
     /// Relative paths resolve against the current directory.
     #[arg(long = "copy-out", value_name = "DIR")]
     pub copy_out: Option<String>,
-    /// Restrict --cat-out/--list-out/--copy-out to these output names
-    /// (repeatable). When omitted, all of the target's outputs are considered.
-    /// Under `--json`, also the set the `outputs` field lists.
+    /// Restrict --cat-out/--list-out/--copy-out, and `--json`'s `outputs`, to these output names (repeatable)
     #[arg(long = "output", id = "output_names", value_name = "NAME")]
     pub output: Vec<String>,
     /// Fail if generated output differs from the tree (CI check)
     #[arg(long = "frozen")]
     pub frozen: bool,
-    /// Number of trailing process-log lines to show in a failing target's
-    /// diagnostic box, at most 256 KiB of them. The full log is always saved as
-    /// the `log.txt` artifact.
+    /// Trailing process-log lines in a failing target's box, at most 256 KiB; the full log is in `log.txt`
     #[arg(long = "log-lines", value_name = "N", default_value_t = Engine::DEFAULT_LOG_TAIL_LINES)]
     pub log_lines: usize,
     #[command(flatten)]
     pub dashboard: crate::commands::progress_app::DashboardArgs,
     /// Print only what the target prints: no TUI, no progress, stderr only for failures
     ///
-    /// On an entrypoint, the program runs on your terminal's own fds rather than
-    /// on heph's PTY, with no byte passing through heph. That is what gives it
-    /// real Ctrl-Z and exact terminal behaviour, at the cost of two signal limits:
-    /// see docs/ENTRYPOINTS.md. On a build target it changes only the display:
-    /// the action's output is printed plainly, redacted as in `log.txt`, and
-    /// capture, runners and the cache are unchanged, so a cache hit prints
-    /// nothing. A build target's action reads no stdin with or without this
-    /// flag; only `--shell` gets the keyboard. Refused with `--shell`.
+    /// An entrypoint gets your terminal's own fds; a build target changes only its display. See docs/ENTRYPOINTS.md.
     #[arg(long = "raw", conflicts_with = "output")]
     pub raw: bool,
     #[command(flatten)]
     pub out: output::JsonArgs<crate::commands::run_json::RunEntry>,
-    /// Arguments for an entrypoint (`entrypoint = True`) that declares `args = True`,
-    /// after `--`: appended to its command, verbatim. Everything after `--`
-    /// is the program's, flags included (`heph run //t:go -- --version`).
+    /// Arguments for an entrypoint that declares `args = True`, after `--`: appended to its command, verbatim
     ///
-    /// An entrypoint runs in your directory, with your environment, and the run
-    /// ends as the program does. Its output is not redacted. When stdin, stdout
-    /// and stderr are all your terminal and the run is its foreground job, it
-    /// runs on a PTY of heph's: heph pumps the keyboard and the screen, and
-    /// Ctrl-Z does nothing on a plain tool, since the kernel discards it. A tool
-    /// that stops itself stops heph too, which gives your shell its prompt back;
-    /// the tool shows as stopped after `bg`, so run `fg`.
-    /// Otherwise, or with `--raw`, it inherits heph's fds. Exit status: 0
-    /// when the program exits 0; 130 when the run was cancelled (Ctrl-C,
-    /// TERM or HUP reaching heph); 1 for any other failure, the program's
-    /// own included, whose status is printed as `✗ //t · exit status: N`.
-    /// Nothing but the program writes to stdout.
-    ///
-    /// Until the program starts, the run is like any other: Ctrl-C cancels
-    /// it, TERM and HUP end it. While the program runs, every signal is the
-    /// program's: Ctrl-C, Ctrl-\ and signals sent to the run's own pid reach
-    /// it once (a `kill -INT` of the pid while the run owns the terminal is
-    /// taken for the terminal's own; see docs/ENTRYPOINTS.md), and the run
-    /// acts on none of them, except that an INT, TERM or HUP it received
-    /// makes it a cancel (130) if the program then fails. After it exits,
-    /// Ctrl-C, TERM or HUP cancel what the run is still finishing (cache
-    /// uploads); the exit status stays as the program ended. A program that traps INT and QUIT is
-    /// stopped with `kill -9` on the run's pid; its supervisor then reaps
-    /// the program. `--shell` opens a shell with the same command ready, always
-    /// on a PTY of heph's: `show` prints what `run` would execute. A `--shell`'s
-    /// output is neither logged nor redacted.
-    ///
-    /// To see which of the two a run took and why, set
-    /// `HEPH_LOG=entrypoint_mode=debug`, with `--raw` as well; see "Which mode am
-    /// I in?" in docs/ENTRYPOINTS.md. On a PTY of heph's, your terminal stays raw
-    /// if the run dies without a chance to restore it: after `kill -9`, run `reset`.
+    /// Exits 0, 1 for any failure (the program's status is printed), 130 when cancelled; see docs/ENTRYPOINTS.md.
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<OsString>,
 }

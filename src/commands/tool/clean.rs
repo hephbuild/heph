@@ -30,9 +30,9 @@ pub struct CleanArgs {
     /// Package matcher (only if first argument is a Label)
     #[arg(value_name = "PACKAGE_MATCHER")]
     pub arg2: Option<String>,
-    /// Select targets with a query expression, e.g. -e '//pkg/... && !//vendor/...'.
-    /// Supports &&, ||, !, parentheses, and the label()/driver()/tree_output() functions.
-    /// Mutually exclusive with the positional TARGET arguments.
+    /// Select targets with a query expression, e.g. -e '//pkg/... && !//vendor/...'
+    ///
+    /// &&, ||, !, parentheses, label(), driver(), tree_output(); not with a positional target. The language is below.
     #[arg(
         short = 'e',
         long = "expr",
@@ -40,13 +40,9 @@ pub struct CleanArgs {
         conflicts_with = "arg1"
     )]
     pub expr: Option<String>,
-    /// Also delete persistent scratch caches. With an ADDRESS, only that
-    /// declaration's cache; alone, every one in the workspace.
+    /// Also delete persistent scratch caches: with an ADDRESS that declaration's, alone every one in the workspace
     ///
-    /// A flag rather than its own command because `clean` already means "delete
-    /// what I point at", and a scratch is one more thing you can point at.
-    /// `heph tool scratch rm` is the same operation for someone who is only
-    /// thinking about scratch.
+    /// The same operation as `heph tool scratch rm`; see docs/SCRATCH.md.
     #[arg(long)]
     pub scratch: bool,
     #[command(flatten)]
