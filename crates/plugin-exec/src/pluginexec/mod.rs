@@ -2809,7 +2809,7 @@ impl Driver {
             }
             other => anyhow::bail!("the exec driver cannot run stdio {other:?}"),
         };
-        if let Some(fg) = foreground {
+        if let Some(mut fg) = foreground {
             drop(output_log);
             hcore::hmemoizer::set_phase("pluginexec:spawn");
             let cmd = hexecrunner::foreground::ForegroundCommand::new(
@@ -2831,6 +2831,7 @@ impl Driver {
             let child = spawned.map_err(|e| spawn_error(e, &spawned_as))?;
             clock.start();
             hcore::hmemoizer::set_phase("pluginexec:wait_subprocess");
+            let on_exit = fg.on_exit.take();
             let waited = match pty_channels {
                 Some((stops, continues)) => {
                     child.wait_pty(fg.signals, stops, continues, ctoken).await
@@ -2841,6 +2842,11 @@ impl Driver {
             let exit = waited.context("wait for child process")?;
             if ctoken.is_cancelled() {
                 anyhow::bail!("cancelled");
+            }
+            // Reaped, and this run's outcome is settled: a signal heph gets
+            // from here on is a late one (R27), whatever heph still does.
+            if let Some(on_exit) = on_exit {
+                on_exit.fire();
             }
             if exit != hplugin::error::Exit::Code(0) {
                 // Nothing was captured: no log artifact, never a handle into

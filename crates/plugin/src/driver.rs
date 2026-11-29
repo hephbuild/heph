@@ -2610,6 +2610,12 @@ pub struct Foreground {
     /// layer for a managed driver and by the engine for any other. Never
     /// crosses the plugin seam. See [`Handover`].
     pub handover: Option<Handover>,
+    /// Host-only: what the host does the moment the program has exited, fired
+    /// by the driver that waited on it, right after the wait reaped it and the
+    /// driver's own outcome is settled. Never crosses the plugin seam: a
+    /// cdylib driver never fires it, and the host then marks the exit when the
+    /// run returns. See [`ToolExited`].
+    pub on_exit: Option<ToolExited>,
     /// Host-only: whether the driver that will spawn can take a PTY slave,
     /// which the engine worked out before anything built. Handed to the
     /// [`Handover`], which decides the run's mode. Never crosses the seam.
@@ -2624,8 +2630,14 @@ impl Foreground {
             nofile: None,
             blocked: Vec::new(),
             handover: None,
+            on_exit: None,
             pty_offered: false,
         }
+    }
+
+    pub fn with_on_exit(mut self, on_exit: ToolExited) -> Self {
+        self.on_exit = Some(on_exit);
+        self
     }
 
     pub fn with_pty_offered(mut self, offered: bool) -> Self {
@@ -2707,6 +2719,32 @@ impl Handover {
 impl std::fmt::Debug for Handover {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Handover")
+    }
+}
+
+/// A one-shot hook the host runs once the program it handed the terminal to
+/// has exited ([`Foreground::on_exit`]). The driver fires it where it reaps
+/// the program, so a signal heph receives from then on is a late one (R27)
+/// and changes nothing about how heph exits, even while the run is still
+/// tearing down. Firing it only when the run returns would leave a window in
+/// which a TERM, after the tool had already exited, still read as the user
+/// cancelling the tool.
+pub struct ToolExited(Box<dyn FnOnce() + Send + Sync>);
+
+impl ToolExited {
+    pub fn new(f: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Box::new(f))
+    }
+
+    /// Run the hook.
+    pub fn fire(self) {
+        (self.0)();
+    }
+}
+
+impl std::fmt::Debug for ToolExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolExited")
     }
 }
 

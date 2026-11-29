@@ -790,9 +790,26 @@ impl RunApp {
             }
         });
         // This invocation's transparency: taken at the handover, handed to
-        // `tool_exited` once the tool is done.
+        // `tool_exited` once the tool is done — by the driver that reaped it
+        // (the exit hook below), or here once the run returned when the driver
+        // never fired it (a cdylib's, or a run that failed before the tool).
         let held: Arc<std::sync::Mutex<Option<hcore::shutdown::TransparencyGuard>>> =
             Arc::default();
+        // Whether the request was cancelled when the tool was marked exited: a
+        // TERM after that cancels what heph is finishing (R27), never the
+        // run's own outcome.
+        let cancelled_at_exit: Arc<std::sync::OnceLock<bool>> = Arc::default();
+        let on_exit = crate::engine::driver::ToolExited::new({
+            let held = Arc::clone(&held);
+            let cancelled_at_exit = Arc::clone(&cancelled_at_exit);
+            let rs = Arc::clone(&rs);
+            move || {
+                _ = cancelled_at_exit.set(rs.ctoken().is_cancelled());
+                if let Some(guard) = held.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    hcore::shutdown::tool_exited(guard);
+                }
+            }
+        });
         // The pump, when the handover chose the PTY: started there, finished by
         // the wrapper below once the run returned.
         let session: Arc<std::sync::Mutex<Option<tui::PtySession>>> = Arc::default();
@@ -809,6 +826,7 @@ impl RunApp {
             .with_dispositions(hcore::process::inherited_dispositions().to_vec())
             .with_nofile(hcore::process::inherited_nofile())
             .with_blocked(hcore::process::inherited_blocked().to_vec())
+            .with_on_exit(on_exit)
             .with_handover(crate::engine::driver::Handover::deciding({
                 let held = Arc::clone(&held);
                 let session = Arc::clone(&session);
@@ -881,9 +899,12 @@ impl RunApp {
         });
         req = req.with_wrapper(pause);
         let outcome = self.engine.clone().invoke(rs.clone(), req).await;
-        // Read before the tool is marked exited: a signal after that cancels
-        // only what heph is finishing, never the run's own outcome.
-        let cancelled = rs.ctoken().is_cancelled();
+        // Read as of the tool's exit: a signal after that cancels only what
+        // heph is finishing, never the run's own outcome.
+        let cancelled = cancelled_at_exit
+            .get()
+            .copied()
+            .unwrap_or_else(|| rs.ctoken().is_cancelled());
         let guard = held.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(guard) = guard {
             hcore::shutdown::tool_exited(guard);

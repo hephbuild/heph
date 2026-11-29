@@ -1795,6 +1795,90 @@ target(name = "broken", driver = "exec", entrypoint = True, deps = {"b": ":boom"
     Ok(())
 }
 
+/// The exit hook — where the CLI stops reading a TERM as the user cancelling
+/// the tool (R27, U42) — fires once, from the driver that reaped the tool:
+/// after the tool ended and before the driver's run hands back to anything
+/// heph does next (the wrapper's return, the sandbox teardown). A TERM landing
+/// after the tool's exit but before `invoke` returned once made heph exit 130
+/// instead of 1, because the CLI marked the exit only when `invoke` returned.
+/// A run that fails before the tool never fires it.
+#[tokio::test]
+async fn entrypoint_exit_hook_fires_where_the_tool_is_reaped() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "boom", driver = "bash", run = "exit 1", out = "x")
+target(name = "ends", driver = "exec", entrypoint = True,
+       run = ["/bin/sh", "-c", "printf ended > \"$HEPH_TEST_OUT\"; exit 3"])
+target(name = "broken", driver = "exec", entrypoint = True, deps = {"b": ":boom"},
+       run = ["/bin/true"])
+"#,
+    );
+    let cwd = ws.dir.path().to_path_buf();
+    let out = ws.dir.path().join("out");
+    // What the tool had written when the hook fired: the hook runs once the
+    // tool has exited.
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let hook = {
+        let seen = Arc::clone(&seen);
+        let out = out.clone();
+        hplugin::driver::ToolExited::new(move || {
+            let wrote = std::fs::read_to_string(&out).unwrap_or_default();
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push(wrote);
+        })
+    };
+    // How many times the hook had fired when the driver's run returned to the
+    // wrapper: everything after that is the window a late TERM lands in.
+    let at_return = Arc::new(AtomicUsize::new(usize::MAX));
+    let wrapper: heph::engine::InteractiveWrapper = {
+        let seen = Arc::clone(&seen);
+        let at_return = Arc::clone(&at_return);
+        Arc::new(move |inner: heph::engine::InteractiveInner| {
+            let seen = Arc::clone(&seen);
+            let at_return = Arc::clone(&at_return);
+            Box::pin(async move {
+                let ran = inner(None, None, None, None).await;
+                let fired = seen.lock().unwrap_or_else(|e| e.into_inner()).len();
+                at_return.store(fired, Ordering::SeqCst);
+                ran.map(|_| heph::engine::TerminalUse::default())
+            })
+        })
+    };
+    let req = request("//app:ends", &cwd, &[], &out)?
+        .with_on_exit(hook)
+        .with_wrapper(wrapper);
+    assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(3));
+    assert_eq!(
+        *seen.lock().unwrap_or_else(|e| e.into_inner()),
+        ["ended"],
+        "fired once, after the tool ended"
+    );
+    assert_eq!(
+        at_return.load(Ordering::SeqCst),
+        1,
+        "fired before the driver's run returned"
+    );
+
+    let never: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let hook = {
+        let never = Arc::clone(&never);
+        hplugin::driver::ToolExited::new(move || {
+            never
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(String::new());
+        })
+    };
+    let req = request("//app:broken", &cwd, &[], &out)?.with_on_exit(hook);
+    failed(invoke(&ws.engine, req).await);
+    assert!(
+        never.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "no tool, no exit"
+    );
+    Ok(())
+}
+
 /// A third-party driver as a cdylib would ship it: its own parse declares the
 /// entrypoint (no exec underneath), and its run spawns the tool with the SDK's
 /// `foreground` spawn, honouring every `RunOptions` field it is sent. The tool

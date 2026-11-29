@@ -24,7 +24,7 @@ use crate::engine::Engine;
 use crate::engine::InteractiveWrapper;
 use crate::engine::driver::targetdef::Workdir;
 use crate::engine::driver::{
-    Disposition, Foreground, Handover, RunOptions, RunStdio, Signal, SignalReceiver,
+    Disposition, Foreground, Handover, RunOptions, RunStdio, Signal, SignalReceiver, ToolExited,
 };
 use crate::engine::execute::{SandboxLease, SandboxRun};
 use crate::engine::invoke_sandbox::{BUILD_SANDBOX_PREFIX, InvokeSandbox, invoke_parent};
@@ -74,6 +74,11 @@ pub struct InvokeRequest {
     /// Run once the closure is materialized, right before the driver spawns
     /// the tool: where the CLI stops treating Ctrl-C as "cancel" (R9).
     pub handover: Option<Handover>,
+    /// Run once the tool has exited, by the driver that reaped it
+    /// ([`Foreground::on_exit`]): where the CLI stops reading a signal as the
+    /// user cancelling the tool (R27). A cdylib driver never fires it; the
+    /// caller marks the exit itself once `invoke` returns.
+    pub on_exit: Option<ToolExited>,
 }
 
 impl InvokeRequest {
@@ -93,7 +98,13 @@ impl InvokeRequest {
             blocked: Vec::new(),
             wrapper: None,
             handover: None,
+            on_exit: None,
         }
+    }
+
+    pub fn with_on_exit(mut self, on_exit: ToolExited) -> Self {
+        self.on_exit = Some(on_exit);
+        self
     }
 
     pub fn with_nofile(mut self, nofile: Option<u64>) -> Self {
@@ -152,6 +163,7 @@ impl std::fmt::Debug for InvokeRequest {
             .field("blocked", &self.blocked)
             .field("wrapper", &self.wrapper.is_some())
             .field("handover", &self.handover.is_some())
+            .field("on_exit", &self.on_exit.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -518,6 +530,9 @@ impl Engine {
             .with_pty_offered(pty_offered);
         if let Some(handover) = req.handover {
             foreground = foreground.with_handover(handover);
+        }
+        if let Some(on_exit) = req.on_exit {
+            foreground = foreground.with_on_exit(on_exit);
         }
         let mut options = RunOptions::default()
             .with_base_env(base_env)
