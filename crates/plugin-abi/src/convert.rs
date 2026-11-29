@@ -5523,4 +5523,122 @@ nested: { a: 1, b: [x, y] }
             );
         }
     }
+
+    /// The `call_registered` codec: a cancel or a cycle anywhere on the
+    /// sender's chain crosses as its kind and decodes typed, under the
+    /// sender's own text; anything else stays a plain plugin error.
+    #[test]
+    fn classified_errors_round_trip_typed() {
+        let wire = |err: &anyhow::Error| -> pb::Error {
+            crate::decode(&error_to_pb_classified(err).encode_to_vec()).expect("bytes")
+        };
+
+        let cancel = anyhow::Error::new(hplugin::error::CancelledError).context("calling p.f");
+        assert_eq!(error_kind(&cancel), pb::error::Kind::Cancelled);
+        let back = error_from_pb_of(wire(&cancel), Stage::Eval, Some("p"));
+        assert!(hplugin::error::is_cancelled(&back), "{back:#}");
+        assert!(!is_cycle(&back));
+        assert_eq!(format!("{back:#}"), "calling p.f: cancelled");
+
+        let cycle = anyhow::Error::new(hplugin::error::CycleError { path: Vec::new() })
+            .context("calling p.f");
+        assert_eq!(error_kind(&cycle), pb::error::Kind::Cycle);
+        let back = error_from_pb_of(wire(&cycle), Stage::Eval, Some("p"));
+        assert!(is_cycle(&back), "{back:#}");
+        assert!(!hplugin::error::is_cancelled(&back));
+        assert_eq!(
+            format!("{back:#}"),
+            "calling p.f: cyclic dependency detected"
+        );
+
+        // A bare typed error has no text of its own: no context frame.
+        let back = error_from_pb_of(
+            wire(&anyhow::Error::new(hplugin::error::CancelledError)),
+            Stage::Eval,
+            None,
+        );
+        assert_eq!(back.chain().count(), 1, "{back:#}");
+
+        let other = anyhow::anyhow!("boom");
+        assert_eq!(error_kind(&other), pb::error::Kind::Other);
+        let back = error_from_pb_of(wire(&other), Stage::Eval, Some("p"));
+        assert!(!hplugin::error::is_cancelled(&back) && !is_cycle(&back));
+        assert!(format!("{back:#}").contains("boom"), "{back:#}");
+    }
+
+    /// A cycle that crosses the seam says "cyclic dependency detected" once,
+    /// with its path when the sender's error named one, under the sender's own
+    /// context. Text that does not end in a path it can read stays whole.
+    #[test]
+    fn a_wire_cycle_says_it_once_and_keeps_its_path() {
+        use hplugin::error::CycleError;
+        let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
+        let wire = |err: &anyhow::Error| -> pb::Error {
+            crate::decode(&error_to_pb_classified(err).encode_to_vec()).expect("bytes")
+        };
+        let path = |e: &anyhow::Error| {
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(e)
+                .expect("a cycle")
+                .path
+                .clone()
+        };
+        let through = CycleError::through(addr("//p:b"));
+        let ring = CycleError {
+            path: vec![addr("//p:a"), addr("//p:b"), addr("//p:a")],
+        };
+        for (sent, want) in [
+            (
+                anyhow::Error::new(through.clone()).context("listing via note_dep"),
+                "listing via note_dep: cyclic dependency detected through //p:b",
+            ),
+            (
+                anyhow::Error::new(ring.clone())
+                    .context("resolving //p:a")
+                    .context("listing via query"),
+                "listing via query: resolving //p:a: cyclic dependency detected: //p:a → //p:b → //p:a",
+            ),
+            (
+                anyhow::Error::new(ring.clone()),
+                "cyclic dependency detected: //p:a → //p:b → //p:a",
+            ),
+        ] {
+            let back = error_from_pb_of(wire(&sent), Stage::Eval, Some("p"));
+            assert_eq!(format!("{back:#}"), want);
+            assert_eq!(path(&back), path(&sent), "{want}");
+            assert_eq!(
+                format!("{back:#}").matches(CYCLE_TEXT).count(),
+                1,
+                "{back:#}"
+            );
+        }
+        // A bare cycle has no context frame of its own.
+        assert_eq!(
+            cycle_from_text(&ring.to_string()).chain().count(),
+            1,
+            "a bare cycle"
+        );
+
+        // A tail that is not a path the error writes keeps the text whole,
+        // bounded, over a path-less cycle.
+        for odd in [
+            "cyclic dependency detected through not an addr",
+            "cyclic dependency detected; somewhere",
+            "a loop, said differently",
+        ] {
+            let back = cycle_from_text(odd);
+            assert!(is_cycle(&back), "{odd}");
+            assert!(path(&back).is_empty(), "{odd}");
+            assert_eq!(
+                format!("{back:#}"),
+                format!("{odd}: cyclic dependency detected")
+            );
+        }
+        let long = format!(
+            "x: cyclic dependency detected: {}",
+            vec!["//p:a"; 1000].join(" → ")
+        );
+        let back = cycle_from_text(&long);
+        assert!(path(&back).is_empty(), "a tail over the cap is not parsed");
+        assert!(format!("{back:#}").len() < long.len(), "the text is capped");
+    }
 }
