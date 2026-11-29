@@ -7106,11 +7106,9 @@ impl Engine {
                     if let Some(transitive) = transitive {
                         // `hash_str` digests the whole addr and formats it, so build
                         // the id only once something will actually merge under it.
+                        // A failure of a merged input finds its real
+                        // declarer from this id (`transitive_declarer`).
                         let hash = spec.addr.hash_str();
-                        // The reverse lookup a failure of a merged input
-                        // blames its real declarer through; the id itself,
-                        // which reaches the def hash, is unchanged.
-                        rs.note_transitive_declarer(&hash, &spec.addr);
                         let id = crate::engine::expand::transitive_id(&hash, i);
                         anyhow::Ok(Some((id, transitive)))
                     } else {
