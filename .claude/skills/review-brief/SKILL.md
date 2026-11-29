@@ -197,8 +197,35 @@ One agent per stack writes every tier and every card: `subagent_type: "general-p
 - the spec's Invariants and trust, Decisions and Accepted exemptions sections, as text;
 - the PR descriptions and every layer's commit messages: both are in `index.md` (pinned with
   the brief, so the decider reads the text the brief was cut from);
-- for round 2 and later, `$ST/triage.json` and `$ST/layers/` (the last round's `layer-N.json`):
-  an item whose ranges' `hash` values are unchanged keeps its tier.
+- for round 2 and later, `$SP/carry.md` (below), never last round's whole triage or its
+  `layers/`.
+
+**Round 2 and later: the program carries the unchanged items.** Before the decider starts:
+
+```bash
+"$SP/brief" carry --pin "$SP/pin.json" --last "$ST" --out "$SP" --surface "$SP/surface.json" \
+  --spec-tests "$SP/spec-tests.txt"
+```
+
+It keeps every item of last round (every tier, cards whole, AI-cleared groups, and the
+`not_in_code` points that still apply) whose every range still hashes as it did, moved to where
+its lines are now, in `$SP/carried.json`. `carry.md` lists, per layer, what was carried, what was
+not and why (a range changed or gone, a test gone, a floor raised, a board item gone), and the
+live ranges no carried item covers, with the weakenings and board items no carried card answers.
+That list is the decider's work. Nobody reads `carried.json`; merge does.
+
+Its triage then holds only the new and changed items, and may be empty for a layer everything
+carried. To judge a carried item again, because something new bears on it (a new commit message,
+a new board item, a new weakening), it lists the id in `reopen` and writes the item anew. An item
+id that is a carried one's, not reopened, is refused. Then, every round (round 1 without
+`--carried`):
+
+```bash
+C=(); [ -f "$SP/carried.json" ] && C=(--carried "$SP/carried.json")
+"$SP/brief" carry merge "${C[@]}" --triage "$SP/triage.json" --out "$SP/triage-full.json"
+```
+
+A refusal goes back to the decider. `triage-full.json` is what the stack reviewer and render read.
 
 Its brief states:
 
@@ -262,12 +289,13 @@ Its brief states:
 - **Every option says whether it asks for a change** (`change: true`) or keeps the code as it is
   (`change: false`: accept, ignore, defer). A Scrutinize card has at least one of each, so "it's
   fine" is one click; render refuses it otherwise.
-- Output: `$SP/triage.json`, format `heph-review-brief-triage/3` (FORMAT.md). Return the path.
+- Output: `$SP/triage.json`, format `heph-review-brief-triage/4` (FORMAT.md). Return the path.
 
 ## 6. Stack review
 
 The `stack-review` agent (`.claude/agents/stack-review.md`, Sonnet, pinned) reviews the stack as
-one feature and writes `$SP/audit.json`. Give it `index.md`, `triage.json`, the spec's
+one feature and writes `$SP/audit.json`. Give it `index.md`, `triage-full.json` (carried items
+included: it can promote them like any other), the spec's
 Invariants, Decisions and Accepted exemptions, the PR descriptions and commit messages (in
 `index.md`), and the output path. State
 I11 in the brief as for the decider. It can only promote (I4).
@@ -279,7 +307,7 @@ is pushed.
 ## 7. Render
 
 ```bash
-"$SP/brief" render --pin "$SP/pin.json" --triage "$SP/triage.json" --audit "$SP/audit.json" \
+"$SP/brief" render --pin "$SP/pin.json" --triage "$SP/triage-full.json" --audit "$SP/audit.json" \
   --surface "$SP/surface.json" $(for f in "$SP"/scouts/*.json; do printf -- '--scout %s ' "$f"; done) \
   --spec-tests "$SP/spec-tests.txt" "${DEC[@]}" --page .claude/skills/review-brief/page.html --out "$SP/out" \
   2> "$SP/render.err"; echo "exit=$?"
@@ -351,9 +379,14 @@ then says "freshness unknown", which is the designed answer, never "current".
 Then keep this round for the next one:
 
 ```bash
-cp "$SP/triage.json" "$SP/audit.json" "$SP/plan.json" "$ST/"; mkdir -p "$ST/scouts" "$ST/layers"
+cp "$SP/triage-full.json" "$ST/triage.json"; cp "$SP/audit.json" "$SP/plan.json" "$SP/pin.json" "$ST/"
+rm -rf "$ST/layers"; mkdir -p "$ST/scouts" "$ST/layers"
 cp "$SP"/scouts/*.json "$ST/scouts/"; cp "$SP"/out/layer-*.json "$ST/layers/"
 ```
+
+`$ST/triage.json` is the whole triage, carried items included, and `$ST/layers/` holds the
+hashes the next round's `brief carry` finds them by; `pin.json` tells it which heads and PR
+descriptions moved. Keep the three from the same round.
 
 `plan.json` carries each layer's fingerprint, so the next round's `plan --last "$ST"` keeps the
 scouts of every unchanged layer. A `$ST` from before `brief plan` (a `fingerprints.json` and no

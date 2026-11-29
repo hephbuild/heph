@@ -217,6 +217,9 @@ func (st *Stack) Render(in RenderInput, pagePath, outDir string) error {
 	if t.Format != triageFormat {
 		ref.add("triage format %q, want %q", t.Format, triageFormat)
 	}
+	if len(t.Reopen) > 0 {
+		ref.add("the triage reopens carried items (%s): render the triage `brief carry merge` writes, not the decider's own", strings.Join(t.Reopen, ", "))
+	}
 	for i := range t.Items {
 		if t.Items[i].TieredBy == "" {
 			t.Items[i].TieredBy = "decider"
