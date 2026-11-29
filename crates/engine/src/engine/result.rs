@@ -2430,7 +2430,7 @@ fn record_culprit_ref(
         record.path = path.iter().map(Addr::format).collect();
         if record.diagnostic.location.is_none()
             && let Culprit::Target(c) = &culprit
-            && let Some(at) = culprit_location(rs, c, &e, record.diagnostic.stage)
+            && let Some(at) = culprit_location(rs, c, e, record.diagnostic.stage)
         {
             // A location the text may no longer be at says so, in the
             // message both renderers show, within the caps `compact` kept.
@@ -2454,7 +2454,7 @@ fn record_culprit_ref(
             // The provider whose `get` evaluated the file (H-M3).
             provider: match &culprit {
                 Culprit::File(_) => {
-                    hcore::hmemoizer::innermost::<crate::engine::discovery::InProvider>(&e)
+                    hcore::hmemoizer::innermost::<crate::engine::discovery::InProvider>(e)
                         .map(|p| p.provider.clone())
                 }
                 Culprit::Target(_) => None,
