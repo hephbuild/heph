@@ -271,6 +271,16 @@ skipped in silence.
   read out of the message text; a path over 1024 addresses, or with one that
   does not decode, crosses as a path-less cycle). The `LOG_CAPTURE_SINCE` and
   `CANCEL_KEY_SINCE` gates in `load_stable.rs` are now always true.
+- **0.21.6** (additive patch) — a cdylib's tool exit. `RunOutFrame.exited`
+  (8) is sent by the SDK's foreground wait (`plugin_sdk::foreground`, reached
+  through `ForegroundCommand::with_foreground`) the moment it reaps the tool of
+  a run in the caller's terminal, unless the run's token was cancelled. The
+  host fires the run's exit hook on reading it, so a cdylib entrypoint is
+  marked exited at the reap, as the builtin exec driver is (R27), not when its
+  run returns. A new oneof arm, no layout change: a 0.21.5 host skips it (its
+  `drain_run` ignores an arm it does not know), and a 0.21.5 plugin never sends
+  it. Both skews mark the exit at the run's return, as before. No plugin must
+  be rebuilt.
 - **0.21.5** (additive patch) — where a target was declared.
   `TargetSpec.source` (7) carries a `SpecSource` (targetdef.proto): a
   workspace-relative file and the declaring call's start and end line:col.

@@ -48,6 +48,16 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// host's `call_registered` error and a plugin's `Error` reply carry
 /// `KIND_CANCELLED` / `KIND_CYCLE`, and the host decodes those kinds typed.
 ///
+/// 0.21.6 (additive, a patch): a cdylib's tool exit. `RunOutFrame.exited`
+/// (8), sent by the SDK's foreground wait the moment it reaps the tool of a run
+/// in the caller's terminal (INHERIT or PTY), never after the run's token was
+/// cancelled. The host fires the run's `Foreground::on_exit` on reading it, so a
+/// cdylib entrypoint closes the window in which a signal after the tool's exit
+/// still read as cancelling it (R27), as the builtin exec driver does. The skew,
+/// both ways: a 0.21.5 plugin never sends it, and a 0.21.6 plugin's frame is an
+/// unknown oneof arm a 0.21.5 host skips. Either way the host marks the exit
+/// when the run returns, as before. No plugin must be rebuilt.
+///
 /// 0.21.5 (additive, a patch): where a target was declared.
 /// `TargetSpec.source` (7), a `SpecSource` (targetdef.proto: a
 /// workspace-relative file and the declaring call's start and end line:col),
