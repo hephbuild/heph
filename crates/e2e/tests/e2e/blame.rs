@@ -215,7 +215,7 @@ fn missing_dep(f: &TargetFailure) -> MissingDep {
         declarer: addr(&m.declarer),
         origin_id: m.origin_id.clone(),
         at: f.record.diagnostic.location.clone().map(|loc| DeclAt {
-            changed: f.record.diagnostic.message.contains(DeclAt::CHANGED),
+            changed: loc.stale,
             loc,
         }),
     }
@@ -649,6 +649,7 @@ async fn missing_dep_names_the_declaring_call() -> anyhow::Result<()> {
         ("c/BUILD", 2, col),
         "{at}"
     );
+    assert!(!at.stale, "c/BUILD did not change: {at:?}");
     Ok(())
 }
 

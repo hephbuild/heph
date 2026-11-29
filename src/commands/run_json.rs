@@ -1497,7 +1497,9 @@ mod tests {
     fn failed_culprits_carry_the_records_facts() {
         let mut rec = record("//p:bad", "unknown field");
         rec.diagnostic.stage = Stage::Eval;
-        rec.diagnostic.location = SourceLoc::checked("p/BUILD".into(), 4, 5).ok();
+        rec.diagnostic.location = SourceLoc::checked("p/BUILD".into(), 4, 5)
+            .ok()
+            .map(|loc| SourceLoc { stale: true, ..loc });
         rec.diagnostic.hints = vec![Hint::new(
             hcore::diagnostic::HintKind::DidYouMean,
             "did you mean\n`deps`?",
@@ -1539,6 +1541,7 @@ mod tests {
         let json = serde_json::to_value(bad).expect("json");
         assert_eq!(json["stage"], "eval");
         assert_eq!(json["location"]["line"], 4);
+        assert_eq!(json["location"]["stale"], true);
         assert_eq!(json["hints"][0]["kind"], "did_you_mean");
 
         let file = entries

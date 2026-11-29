@@ -120,21 +120,32 @@ pub struct SourceLoc {
     pub file: String,
     pub line: u32,
     pub col: u32,
+    /// The file changed since it was evaluated, so the text at `line:col`
+    /// may no longer be what the diagnostic is about: the host sets it when
+    /// it locates a declaration (`DeclAt::changed`). Host-side only: the
+    /// plugin wire's location has no such field, and decodes as false.
+    pub stale: bool,
 }
 
-/// A [`SourceLoc`] as decoded, before [`SourceLoc::checked`].
+/// A [`SourceLoc`] as decoded, before [`SourceLoc::checked`]. `stale` is
+/// absent from a record written before it existed, and reads as false.
 #[derive(Deserialize)]
 struct RawSourceLoc {
     file: String,
     line: u32,
     col: u32,
+    #[serde(default)]
+    stale: bool,
 }
 
 impl TryFrom<RawSourceLoc> for SourceLoc {
     type Error = String;
 
     fn try_from(raw: RawSourceLoc) -> Result<Self, String> {
-        Self::checked(raw.file, raw.line, raw.col)
+        Ok(Self {
+            stale: raw.stale,
+            ..Self::checked(raw.file, raw.line, raw.col)?
+        })
     }
 }
 
@@ -164,11 +175,16 @@ fn lenient_location<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Sou
 }
 
 impl SourceLoc {
-    /// `file`, `line`, `col` as a location, or why not: an empty, absolute or
-    /// `..`-climbing file, or one over [`FILE_CAP`].
+    /// `file`, `line`, `col` as a location, not stale, or why not: an empty,
+    /// absolute or `..`-climbing file, or one over [`FILE_CAP`].
     pub fn checked(file: String, line: u32, col: u32) -> Result<Self, String> {
         Self::check_file(&file)?;
-        Ok(Self { file, line, col })
+        Ok(Self {
+            file,
+            line,
+            col,
+            stale: false,
+        })
     }
 
     /// Whether `file` may be a location's file, or why not: see
@@ -234,12 +250,13 @@ impl Span {
             && (self.start_line, self.start_col) <= (self.end_line, self.end_col)
     }
 
-    /// Where the span starts, in `file`.
+    /// Where the span starts, in `file`, not stale.
     pub fn start_in(&self, file: &str) -> SourceLoc {
         SourceLoc {
             file: file.to_owned(),
             line: self.start_line,
             col: self.start_col,
+            stale: false,
         }
     }
 }
@@ -594,6 +611,34 @@ mod tests {
         ] {
             assert!(SourceLoc::checked(bad.into(), 1, 1).is_err(), "{bad:?}");
         }
+    }
+
+    /// `stale` round-trips, and a location written before it existed (a
+    /// failure slot's record from an older heph) decodes as not stale. A
+    /// stale location still goes through `checked`.
+    #[test]
+    fn source_loc_stale_round_trips_and_defaults_to_false() {
+        let mut loc = SourceLoc::checked("p/BUILD".into(), 4, 5).expect("loc");
+        loc.stale = true;
+        let json = serde_json::to_value(&loc).expect("encode");
+        assert_eq!(
+            json,
+            serde_json::json!({"file": "p/BUILD", "line": 4, "col": 5, "stale": true})
+        );
+        assert_eq!(
+            serde_json::from_value::<SourceLoc>(json).expect("decode"),
+            loc
+        );
+        let old: SourceLoc =
+            serde_json::from_value(serde_json::json!({"file": "p/BUILD", "line": 4, "col": 5}))
+                .expect("decode an old location");
+        assert!(!old.stale);
+        assert!(
+            serde_json::from_value::<SourceLoc>(
+                serde_json::json!({"file": "/etc/passwd", "line": 1, "col": 1, "stale": true})
+            )
+            .is_err()
+        );
     }
 
     /// Every stage's spelling, as the plugin wire and `--json` carry it:

@@ -778,6 +778,11 @@ mod tests {
                     "nothing changed: {}",
                     d.message
                 );
+                assert!(
+                    !d.location.as_ref().is_some_and(|l| l.stale),
+                    "nothing changed: {:?}",
+                    d.location
+                );
                 (
                     f.culprit().to_string(),
                     d.location.as_ref().map(|l| (l.file.clone(), l.line, l.col)),
@@ -822,6 +827,9 @@ mod tests {
         assert!(d.message.ends_with(&marker), "{}", d.message);
         assert!(d.message.contains("driver not found: nnn"), "{}", d.message);
         assert!(d.truncated, "the message was cut");
+        // Contract 2's `location.stale`: the typed fact the marker spells.
+        let loc = d.location.as_ref().expect("located at the call");
+        assert!(loc.stale, "{loc:?}");
         Ok(())
     }
 
