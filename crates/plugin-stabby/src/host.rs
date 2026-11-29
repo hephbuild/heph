@@ -551,6 +551,7 @@ impl StableExecutor for HostExecutor {
                 cycle: false,
                 cancelled: false,
                 message: SString::new(),
+                cycle_path: SVec::new(),
             },
             Err(e) => {
                 let f = CallbackFailure::of(&e);
@@ -559,6 +560,7 @@ impl StableExecutor for HostExecutor {
                     cycle: f.cycle,
                     cancelled: f.cancelled,
                     message: f.message,
+                    cycle_path: f.cycle_path,
                 }
             }
         }
@@ -590,6 +592,7 @@ impl StableExecutor for HostExecutor {
                         cycle: false,
                         cancelled: false,
                         message: SString::new(),
+                        cycle_path: SVec::new(),
                         artifacts,
                     }
                 }
@@ -600,6 +603,7 @@ impl StableExecutor for HostExecutor {
                         cycle: f.cycle,
                         cancelled: f.cancelled,
                         message: f.message,
+                        cycle_path: f.cycle_path,
                         artifacts: SVec::new(),
                     }
                 }
@@ -614,6 +618,7 @@ impl StableExecutor for HostExecutor {
                 cycle: false,
                 cancelled: false,
                 message: m.into(),
+                cycle_path: SVec::new(),
                 artifacts: SVec::new(),
             },
         )))
@@ -729,7 +734,7 @@ impl StableExecutor for HostExecutor {
 /// cycle or a cancellation when it is one (so the plugin returns it as
 /// `KIND_CYCLE` / `KIND_CANCELLED`, never as text), and otherwise its whole
 /// chain as the message (the host's own words; the guest names the callback).
-/// A cycle's path crosses typed in `cycle_path`, where the outcome has one.
+/// A cycle's path crosses typed in `cycle_path`, on every outcome.
 struct CallbackFailure {
     cycle: bool,
     cancelled: bool,
@@ -1099,6 +1104,68 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A host cycle in `note_dep` or `result` answers with its whole ring,
+    /// typed in the outcome's `cycle_path` (as `query`'s and
+    /// `states_under`'s do), and the host's chain as its text. Without the
+    /// field the guest knew only the address it asked about.
+    #[test]
+    fn note_dep_and_result_outcomes_carry_the_cycles_ring() {
+        use crate::abi::{StableAddr, StableExecutorDyn};
+        use futures::future::BoxFuture;
+        use hmodel::htaddr::Addr;
+        use hmodel::htpkg::PkgBuf;
+        use hplugin::error::CycleError;
+        use hplugin::provider::ProviderExecutor;
+        use std::sync::Arc;
+
+        fn addr(name: &str) -> Addr {
+            Addr::new(PkgBuf::from("dep"), name.into(), Default::default())
+        }
+        fn ring() -> Vec<Addr> {
+            vec![addr("x"), addr("y"), addr("x")]
+        }
+        fn cycle() -> anyhow::Error {
+            anyhow::Error::new(CycleError { path: ring() }).context("host resolving //dep:x")
+        }
+        struct Cyclic;
+        impl ProviderExecutor for Cyclic {
+            fn note_dep<'a>(&'a self, _addr: &'a Addr) -> BoxFuture<'a, anyhow::Result<()>> {
+                Box::pin(async { Err(cycle()) })
+            }
+            fn result<'a>(
+                &'a self,
+                _addr: &'a Addr,
+            ) -> BoxFuture<'a, anyhow::Result<Arc<hplugin::eresult::EResult>>> {
+                Box::pin(async { Err(cycle()) })
+            }
+            fn query<'a>(
+                &'a self,
+                _m: &'a hmodel::htmatcher::Matcher,
+                _s: &'a [String],
+            ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+        }
+
+        let exec = super::HostExecutor::wrap_inline(Arc::new(Cyclic));
+        let asked = || StableAddr::from(&addr("x"));
+        let text =
+            "host resolving //dep:x: cyclic dependency detected: //dep:x → //dep:y → //dep:x";
+
+        let n = exec.note_dep(asked());
+        assert!(!n.ok && n.cycle && !n.cancelled);
+        let path: Vec<Addr> = n.cycle_path.iter().map(Addr::from).collect();
+        assert_eq!(path, ring(), "note_dep");
+        assert_eq!(&*n.message, text, "note_dep");
+
+        let r = futures::executor::block_on(exec.result(asked()));
+        assert!(!r.ok && r.cycle && !r.cancelled);
+        let path: Vec<Addr> = r.cycle_path.iter().map(Addr::from).collect();
+        assert_eq!(path, ring(), "result");
+        assert_eq!(&*r.message, text, "result");
+        assert!(r.artifacts.is_empty());
     }
 
     /// The host's `wrap` constructors run on the plugin-load path, which is driven

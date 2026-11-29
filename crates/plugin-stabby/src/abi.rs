@@ -74,6 +74,8 @@ pub struct NoteDepOutcome {
     /// The host's error was a cancellation (since 0.22.0).
     pub cancelled: bool,
     pub message: SString,
+    /// `cycle_path` as on [`QueryOutcome`] (since 0.22.0).
+    pub cycle_path: SVec<StableAddr>,
 }
 
 /// A streaming reader over an artifact's bytes. `read_chunk` returns up to an
@@ -112,19 +114,21 @@ pub trait StableArtifactContent {
 /// An owned, ABI-stable artifact handle.
 pub type DynArtifact = stabby::dynptr!(stabby::boxed::Box<dyn StableArtifactContent + Send + Sync>);
 
-/// Outcome of a `result` resolution.
+/// Outcome of a `result` resolution. `cycle` / `cancelled` / `cycle_path` as
+/// on [`QueryOutcome`].
 #[stabby::stabby]
 pub struct ResultOutcome {
     pub ok: bool,
     pub cycle: bool,
     pub cancelled: bool,
     pub message: SString,
+    pub cycle_path: SVec<StableAddr>,
     pub artifacts: SVec<DynArtifact>,
 }
 
-/// Outcome of a `query`. `cycle` / `cancelled` (since 0.22.0, as on
-/// [`ResultOutcome`]) say the host's error was one, so the guest returns it
-/// typed rather than as `message` text.
+/// Outcome of a `query`. `cycle` / `cancelled` (since 0.22.0) say the host's
+/// error was one, so the guest returns it typed rather than as `message`
+/// text.
 #[stabby::stabby]
 pub struct QueryOutcome {
     pub ok: bool,

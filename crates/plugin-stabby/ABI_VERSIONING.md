@@ -260,9 +260,11 @@ skipped in silence.
   plugin is refused at load: "built against a different heph ABI (plugin
   0.21.x; host 0.22.0, which loads ^0.22.0)". In the same break, a host
   callback's cancel or cycle stays typed: `NoteDepOutcome`, `QueryOutcome` and
-  `StatesOutcome` gain `cycle` / `cancelled`, and `QueryOutcome` and
-  `StatesOutcome` a `cycle_path: SVec<StableAddr>` (layout changes stabby's
-  check sees), the host's `call_registered` error and a plugin's `Error` reply
+  `StatesOutcome` gain `cycle` / `cancelled` (`ResultOutcome` had both), and
+  all four a `cycle_path: SVec<StableAddr>`, the host's whole ring (layout
+  changes stabby's check sees; the guest holds it to a wire path's bounds and
+  falls back to a cycle through the asked address for `note_dep` / `result`),
+  the host's `call_registered` error and a plugin's `Error` reply
   carry `KIND_CANCELLED` / `KIND_CYCLE`, `Error` and `GetError` gain
   `repeated Addr path` (4), a `KIND_CYCLE`'s path (a `get`'s empty one read as
   a cycle through the requested address, as before), and each side decodes

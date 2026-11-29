@@ -2108,6 +2108,13 @@ fn cycle_path_from_pb(path: Vec<pb::Addr>) -> Result<Vec<Addr>, Vec<Addr>> {
     else {
         return Err(Vec::new());
     };
+    cycle_path_kept(sent)
+}
+
+/// A cycle's path the other side sent, already decoded: `Ok` it, or `Err` it
+/// when it is not kept, by [`cycle_path_from_pb`]'s bounds (the address
+/// count, a control character, the fields' total bytes).
+fn cycle_path_kept(sent: Vec<Addr>) -> Result<Vec<Addr>, Vec<Addr>> {
     if sent.len() > CYCLE_PATH_CAP || !addrs_within_text_bounds(&sent) {
         return Err(sent);
     }
@@ -2157,7 +2164,24 @@ pub fn cycle_error(path: Vec<Addr>, message: &str) -> anyhow::Error {
 /// says "cyclic dependency detected" once too. The sender's text is rebuilt
 /// from the decoded fields, only when they are no longer than `message`.
 fn wire_cycle_error(path: Vec<pb::Addr>, message: &str, through: Option<&Addr>) -> anyhow::Error {
-    let sent = match cycle_path_from_pb(path) {
+    kept_cycle_error(cycle_path_from_pb(path), message, through)
+}
+
+/// [`wire_cycle_error`] of a path that crossed already decoded (a stabby
+/// callback outcome's `cycle_path`), under the same bounds
+/// ([`cycle_path_kept`]): the typed cycle of `sent` under `message`, or,
+/// when `sent` is not kept or names none, one through `through` or naming no
+/// path.
+pub fn sent_cycle_error(sent: Vec<Addr>, message: &str, through: Option<&Addr>) -> anyhow::Error {
+    kept_cycle_error(cycle_path_kept(sent), message, through)
+}
+
+fn kept_cycle_error(
+    sent: Result<Vec<Addr>, Vec<Addr>>,
+    message: &str,
+    through: Option<&Addr>,
+) -> anyhow::Error {
+    let sent = match sent {
         Ok(path) if !path.is_empty() => return cycle_error(path, message),
         Ok(sent) | Err(sent) => sent,
     };

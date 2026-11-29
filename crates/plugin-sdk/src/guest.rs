@@ -36,12 +36,12 @@ impl GuestExecutor {
         Self { exec, plugin }
     }
 
-    /// The error of `callback`'s failed outcome: `cycle` is the cycle's
-    /// path when the host's error was one.
+    /// The error of `callback`'s failed outcome: `cycle` is the host's cycle
+    /// when its error was one.
     fn failed(
         &self,
         callback: &str,
-        cycle: Option<&[StableAddr]>,
+        cycle: Option<HostCycle<'_>>,
         cancelled: bool,
         message: &str,
     ) -> anyhow::Error {
@@ -93,19 +93,34 @@ pub(crate) fn callback_error(
     anyhow::Error::new(d)
 }
 
+/// The host's cycle on a callback outcome: its `cycle_path`, which crossed
+/// typed, and the address the callback asked about, `through` (`note_dep` and
+/// `result` ask about one). The guest's cycle is that path when it is kept,
+/// or one through `through` (else naming none) when it is empty or over the
+/// bounds a wire path is held to.
+struct HostCycle<'a> {
+    path: &'a [StableAddr],
+    through: Option<&'a Addr>,
+}
+
 /// [`callback_error`] for a callback that answered with its flags and text.
 /// A cycle is the host's path, which crossed typed, under the host's text as
-/// its context ([`cycle_error`](plugin_abi::convert::cycle_error)); nothing
-/// is read out of the text.
+/// its context
+/// ([`sent_cycle_error`](plugin_abi::convert::sent_cycle_error), the same
+/// bounds as a wire path); nothing is read out of the text.
 fn callback_failed(
     callback: &str,
     plugin: Option<&str>,
-    cycle: Option<&[StableAddr]>,
+    cycle: Option<HostCycle<'_>>,
     cancelled: bool,
     message: &str,
 ) -> anyhow::Error {
-    if let Some(path) = cycle {
-        plugin_abi::convert::cycle_error(path.iter().map(Addr::from).collect(), message)
+    if let Some(c) = cycle {
+        plugin_abi::convert::sent_cycle_error(
+            c.path.iter().map(Addr::from).collect(),
+            message,
+            c.through,
+        )
     } else if cancelled {
         anyhow::Error::new(hplugin::error::CancelledError)
     } else {
@@ -120,12 +135,12 @@ impl ProviderExecutor for GuestExecutor {
         Box::pin(async move {
             if r.ok {
                 Ok(())
-            } else if r.cycle {
-                Err(anyhow::Error::new(hplugin::error::CycleError::through(
-                    addr.clone(),
-                )))
             } else {
-                Err(self.failed("note_dep", None, r.cancelled, &r.message))
+                let cycle = r.cycle.then_some(HostCycle {
+                    path: &r.cycle_path[..],
+                    through: Some(addr),
+                });
+                Err(self.failed("note_dep", cycle, r.cancelled, &r.message))
             }
         })
     }
@@ -146,12 +161,12 @@ impl ProviderExecutor for GuestExecutor {
                     support_artifacts: vec![],
                     artifacts_meta: meta,
                 }))
-            } else if r.cycle {
-                Err(anyhow::Error::new(hplugin::error::CycleError::through(
-                    addr.clone(),
-                )))
             } else {
-                Err(self.failed("result", None, r.cancelled, &r.message))
+                let cycle = r.cycle.then_some(HostCycle {
+                    path: &r.cycle_path[..],
+                    through: Some(addr),
+                });
+                Err(self.failed("result", cycle, r.cancelled, &r.message))
             }
         })
     }
@@ -173,7 +188,10 @@ impl ProviderExecutor for GuestExecutor {
                 }
                 Ok(out)
             } else {
-                let cycle = r.cycle.then_some(&r.cycle_path[..]);
+                let cycle = r.cycle.then_some(HostCycle {
+                    path: &r.cycle_path[..],
+                    through: None,
+                });
                 Err(self.failed("query", cycle, r.cancelled, &r.message))
             }
         })
@@ -194,7 +212,10 @@ impl ProviderExecutor for GuestExecutor {
                 }
                 Ok(out)
             } else {
-                let cycle = r.cycle.then_some(&r.cycle_path[..]);
+                let cycle = r.cycle.then_some(HostCycle {
+                    path: &r.cycle_path[..],
+                    through: None,
+                });
                 Err(self.failed("states_under", cycle, r.cancelled, &r.message))
             }
         })

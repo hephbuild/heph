@@ -44,7 +44,8 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// rebuilt. With the minimum raised, every plugin a host loads reports this
 /// way, so no host capability gates it. In the same break, a host callback's
 /// cancel or cycle stays typed (E10): `NoteDepOutcome`, `QueryOutcome` and
-/// `StatesOutcome` gain `cycle` / `cancelled` flags (a layout change), the
+/// `StatesOutcome` gain `cycle` / `cancelled` flags and all four outcomes a
+/// typed `cycle_path` (a layout change), the
 /// host's `call_registered` error and a plugin's `Error` reply carry
 /// `KIND_CANCELLED` / `KIND_CYCLE`, and the host decodes those kinds typed.
 ///

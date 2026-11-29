@@ -213,12 +213,12 @@ fn callback_cycle_returns_as_kind_cycle() {
     }
 }
 
-/// A cycle behind a context of the host's own keeps both through `query`
-/// and `states_under`, the callbacks whose answer carries the host's path
-/// and text rather than the addr the guest asked for (CQ-4). The path
-/// crosses typed both ways (the callback's `cycle_path`, the reply's
-/// `Error.path`), so an address whose text does not parse back as one
-/// (`//dep:not an addr`) is still on it (U44).
+/// A cycle behind a context of the host's own keeps both through every
+/// callback: the guest's error names the host's whole ring under the host's
+/// text, not only the address it asked for (CQ-4; `note_dep` and `result`
+/// since review round 3). The path crosses typed both ways (the callback's
+/// `cycle_path`, the reply's `Error.path`), so an address whose text does
+/// not parse back as one (`//dep:not an addr`) is still on it (U44).
 #[test]
 fn callback_cycle_keeps_the_hosts_chain() {
     fn b() -> Addr {
@@ -243,7 +243,7 @@ fn callback_cycle_keeps_the_hosts_chain() {
         })
         .context("host resolving //dep:x")
     }
-    for callback in ["query", "states_under"] {
+    for callback in CALLBACKS {
         let err = list_error(callback, host);
         assert_eq!(
             format!("{err:#}"),
@@ -264,5 +264,46 @@ fn callback_cycle_keeps_the_hosts_chain() {
             1,
             "{callback}: {err:#}"
         );
+    }
+}
+
+/// A host ring is held to a wire path's bounds on the guest too
+/// (`cycle_path_from_pb`'s): one with a control character in an address, or
+/// over the address cap, is not kept. `note_dep` and `result` then name the
+/// address they asked about; `query` and `states_under` asked about none, so
+/// their cycle names no path. Either way the host's context stays and the
+/// cycle is said once.
+#[test]
+fn callback_cycle_ring_out_of_bounds_is_not_kept() {
+    fn ctl() -> anyhow::Error {
+        let bad = Addr::new(PkgBuf::from("dep"), "y\nz".to_string(), Default::default());
+        anyhow::Error::new(CycleError {
+            path: vec![dep(), bad, dep()],
+        })
+        .context("host resolving //dep:x")
+    }
+    fn long() -> anyhow::Error {
+        anyhow::Error::new(CycleError {
+            path: vec![dep(); plugin_abi::convert::CYCLE_PATH_CAP + 1],
+        })
+        .context("host resolving //dep:x")
+    }
+    for host in [ctl as fn() -> anyhow::Error, long] {
+        for callback in CALLBACKS {
+            let err = list_error(callback, host);
+            let cycle =
+                hcore::hmemoizer::downcast_chain_ref::<CycleError>(&err).expect("the cycle");
+            let (path, said) = match callback {
+                "note_dep" | "result" => {
+                    (vec![dep()], "cyclic dependency detected through //dep:x")
+                }
+                _ => (vec![], "cyclic dependency detected"),
+            };
+            assert_eq!(cycle.path, path, "{callback}: {err:#}");
+            assert_eq!(
+                format!("{err:#}"),
+                format!("listing via {callback}: host resolving //dep:x: {said}"),
+            );
+        }
     }
 }
