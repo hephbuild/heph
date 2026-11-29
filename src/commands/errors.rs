@@ -409,11 +409,13 @@ pub fn require_complete_selection(gaps: &crate::engine::Gaps) -> anyhow::Result<
     .into_error())
 }
 
-/// True when the error chain carries a Ctrl-C cancellation. A cancellation is
-/// never recorded as a [`TargetFailure`]; it aborts the build but is not a target
-/// fault, so commands surface it separately from the failure registry.
+/// True when the error is a cancel: every failure it carries is a
+/// `CancelledError` (U39, [`hplugin::error::is_cancelled`], the one rule the
+/// engine records by and `main` exits by). A cancellation is never recorded
+/// as a [`TargetFailure`]; it aborts the build but is not a target fault, so
+/// commands surface it separately from the failure registry.
 pub fn is_cancelled(e: &anyhow::Error) -> bool {
-    downcast_chain_ref::<CancelledError>(e).is_some()
+    hplugin::error::is_cancelled(e)
 }
 
 /// Fold a keep-going batch into the single `res` that [`finalize`] expects.
