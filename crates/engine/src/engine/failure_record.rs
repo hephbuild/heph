@@ -216,7 +216,7 @@ pub(crate) fn compact(
             // The declaration the message names, for a renderer to point at.
             d.location = missing_dep
                 .and_then(|m| m.at.as_ref())
-                .map(|at| at.loc.clone());
+                .map(hplugin::provider::DeclAt::location);
             d
         }
     };
@@ -584,7 +584,12 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
     opt(addr);
     opt(snippet);
     opt(plugin);
-    if let Some(hcore::diagnostic::SourceLoc { file, at: _ }) = location {
+    if let Some(hcore::diagnostic::SourceLoc {
+        file,
+        at: _,
+        stale: _,
+    }) = location
+    {
         *file = clean(file);
     }
     for hcore::diagnostic::Hint { kind: _, text } in hints {
@@ -630,10 +635,11 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
 /// Parse-stage failure is about: the location set and, when the file
 /// changed since evaluation, ` (file changed since evaluation)` after the
 /// message, still within [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP)
-/// and [`RECORD_CAP`]. The message is cut to make room, never the marker
-/// (CQ r2): a re-bound after appending could cut the marker itself.
+/// and [`RECORD_CAP`], and the location `stale`. The message is cut to make
+/// room, never the marker (CQ r2): a re-bound after appending could cut the
+/// marker itself.
 pub(crate) fn locate(rec: &mut FailureRecord, at: hplugin::provider::DeclAt) {
-    rec.diagnostic.location = Some(at.loc);
+    rec.diagnostic.location = Some(at.location());
     let marker = at
         .changed
         .then(|| format!(" ({})", hplugin::provider::DeclAt::CHANGED));
@@ -1210,6 +1216,7 @@ mod tests {
         hcore::diagnostic::SourceLoc {
             file,
             at: Some(hcore::diagnostic::LineCol { line: 1, col: 1 }),
+            stale: false,
         }
     }
 
@@ -1608,6 +1615,7 @@ mod tests {
         d.location = Some(hcore::diagnostic::SourceLoc {
             file: s("file"),
             at: Some(hcore::diagnostic::LineCol { line: 1, col: 1 }),
+            stale: false,
         });
         d = d.with_hint(Hint::new(HintKind::Other, s("hint")));
         let mut inner = FailureRecord::new(d);
@@ -1978,5 +1986,33 @@ mod tests {
             rec.missing_dep.as_ref().map(|m| m.dep.as_str()),
             Some("//d:missing")
         );
+    }
+
+    /// Contract 2's `location.stale`: a missing dep declared in a file that
+    /// changed since evaluation is located there, stale, and one in a file
+    /// that did not is not.
+    #[test]
+    fn a_missing_dep_in_a_changed_file_is_located_stale() {
+        use hplugin::diagnostic::{Boundary, with_stage};
+        for changed in [false, true] {
+            let e = with_stage(
+                anyhow::Error::new(hplugin::error::TargetNotFoundError {
+                    addr: addr("//d:missing"),
+                })
+                .context(MissingDep {
+                    dep: addr("//d:missing"),
+                    declarer: addr("//d:t"),
+                    option: Some("deps"),
+                    at: hcore::diagnostic::SourceLoc::checked("d/defs".to_owned(), 4, 5)
+                        .ok()
+                        .map(|loc| hplugin::provider::DeclAt { loc, changed }),
+                }),
+                Boundary::GetDef,
+                &addr("//d:t"),
+            );
+            let rec = compact(&e, &target("//d:t"), &addr("//d:t"), &Scrub::default());
+            let at = rec.diagnostic.location.as_ref().expect("a location");
+            assert_eq!(at.stale, changed, "{at:?}");
+        }
     }
 }

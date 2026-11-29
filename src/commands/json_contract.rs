@@ -524,6 +524,7 @@ mod tests {
                 (".file", "string"),
                 (".line", "number?"),
                 (".col", "number?"),
+                (".stale", "bool"),
             ]),
             "Hint" => Hand(&[(".kind", "@HintKind"), (".text", "string")]),
             "HintKind" => Hand(&[
@@ -830,6 +831,7 @@ mod tests {
                 // Both null on a location that names the file alone.
                 ("location.line", "number?"),
                 ("location.col", "number?"),
+                ("location.stale", "bool"),
                 ("hints", "[object]"),
                 ("hints[].kind", "\"did_you_mean\""),
                 ("hints[].text", "string"),
