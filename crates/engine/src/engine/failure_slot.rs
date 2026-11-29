@@ -2931,39 +2931,60 @@ mod tests {
         Ok(())
     }
 
-    /// CQ MINOR: a clear dropped while it waits for a file claim leaves the
-    /// file in `file_slots`, so a later clear still removes the slot the
-    /// claim wrote.
+    /// CQ MINOR: a clear dropped while it waits for a claim forgets nothing,
+    /// so a later clear still removes the slot. The slot is a run's, and the
+    /// claim writes its diagnostic into it (its `fill_id` is the run's): its
+    /// landing builds no slot and records nothing, so only what the clear
+    /// left recorded still names the slot. (Review round 2: a file claim's
+    /// landing records its file again, so a version of this test on a file
+    /// slot passed with the bug put back.)
     #[tokio::test]
-    async fn a_cancelled_clear_keeps_the_file_slot() -> anyhow::Result<()> {
+    async fn a_cancelled_clear_keeps_the_slot_it_waited_for() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
         let engine = Arc::new(crate::engine::Engine::new(
             crate::engine::Config::for_tests(root.path()),
         )?);
         let slots = &engine.failure_slots;
         slots.clear(&addr("//nothing:t"), || None).await;
-        let d = addr("//d:t");
-        let busy = slots.slot_lock(&file_key("d/BUILD")).lock_owned().await;
+        let a = addr("//p:a");
+        let err = with_failure_artifacts(anyhow::anyhow!("boom"), vec![raw_log(b"log\n")]);
+        let filled = slots
+            .fill(Fill {
+                addr: &a,
+                hashin: "h",
+                roots: vec![],
+                err: &err,
+                lines: 10,
+                material: false,
+                fixes: None,
+                keep_log: true,
+                scrub: Default::default(),
+            })
+            .await;
+        let fill_id = filled.fill_id.context("the run filled no slot")?;
+        let busy = slots.slot_lock(&addr_key(&a)).lock_owned().await;
         write_claim(
             Arc::clone(&engine),
             PendingCounter::default(),
-            d_build_claim(),
+            ClaimWrite {
+                fill_id: Some(fill_id),
+                ..target_claim(&a)
+            },
         );
         let cancelled = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            slots.clear(&d, || resolved("bf", Some("d/BUILD"))),
+            slots.clear(&a, || None),
         )
         .await;
         assert!(cancelled.is_err(), "the clear did not wait for the claim");
         drop(busy);
         slots.writes_drained().await;
-        assert!(slots.read_file("d/BUILD").is_some(), "the claim landed");
-        slots.clear(&d, || resolved("bf", Some("d/BUILD"))).await;
-        assert_eq!(
-            slots.read_file("d/BUILD"),
-            None,
-            "the cancelled clear lost the file"
+        assert!(
+            slots.slot_dir(&a).join(DIAGNOSTIC).is_file(),
+            "the claim did not write into the run's slot"
         );
+        slots.clear(&a, || None).await;
+        assert_eq!(slots.read(&a), None, "the cancelled clear lost the slot");
         Ok(())
     }
 
