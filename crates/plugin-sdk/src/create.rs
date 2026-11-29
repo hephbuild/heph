@@ -92,6 +92,48 @@ mod tests {
         );
     }
 
+    /// A create error carrying a [`Diagnostic`] arrives typed: every field
+    /// the plugin set, at [`Stage::Config`] and blamed on the name the host
+    /// loaded it under, whatever stage and plugin the plugin wrote.
+    ///
+    /// [`Diagnostic`]: hplugin::diagnostic::Diagnostic
+    /// [`Stage::Config`]: hplugin::diagnostic::Stage::Config
+    #[test]
+    fn a_create_errors_diagnostic_reaches_the_host_typed() {
+        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage, find_diagnostic};
+        let loc = || SourceLoc::checked(".hephconfig".into(), 7, 3).expect("relative");
+        let c = create_entry(&cfg(), |_| {
+            let mut d = Diagnostic::new(Stage::Run, "option `walk_db` takes a bool")
+                .with_location(loc())
+                .with_snippet("  7 |   walk_db: 3")
+                .with_hint(Hint::new(HintKind::DidYouMean, "true"))
+                .with_hint(Hint::new(HintKind::SeeLog, "see the plugin docs"))
+                .with_plugin("impostor");
+            d.truncated = true;
+            Err(anyhow::Error::new(d).context("decoding options"))
+        });
+        let err = create_error_from_meta(&c.meta, "p")
+            .expect("meta decodes")
+            .expect("an error");
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("no diagnostic: {err:#}"));
+        assert_eq!(d.stage, Stage::Config);
+        assert_eq!(d.plugin.as_deref(), Some("p"));
+        assert_eq!(d.message, "option `walk_db` takes a bool");
+        assert_eq!(d.location, Some(loc()));
+        assert_eq!(d.snippet.as_deref(), Some("  7 |   walk_db: 3"));
+        assert_eq!(
+            d.hints,
+            vec![
+                Hint::new(HintKind::DidYouMean, "true"),
+                Hint::new(HintKind::SeeLog, "see the plugin docs"),
+            ]
+        );
+        assert!(d.truncated);
+        let text = hcore::hmemoizer::chain_message(&err);
+        assert!(text.contains("decoding options"), "{text}");
+        assert_eq!(text.matches("takes a bool").count(), 1, "{text}");
+    }
+
     #[test]
     fn a_create_panic_is_caught_and_reported() {
         let c = create_entry(&cfg(), |_| panic!("boom"));
