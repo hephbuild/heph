@@ -434,7 +434,9 @@ impl StableFunctionRegistry for HostFunctionRegistry {
             };
             match res {
                 Ok(resp) => frame_bytes(Body::from(resp)),
-                Err(e) => frame_bytes(error_body(format!("{e:#}"))),
+                // Typed when it is a cancel or a cycle, like an executor
+                // callback's (`CallbackFailure`).
+                Err(e) => frame_bytes(Body::from(convert::error_to_pb_classified(&e))),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -538,41 +540,36 @@ impl HostExecutor {
     }
 }
 
-/// Reconstruct an `Addr` from the seam's parts — no `//pkg:name` parse.
-fn addr_from_stable(a: &StableAddr) -> Addr {
-    let args = a
-        .args
-        .iter()
-        .map(|arg| (arg.key.to_string(), arg.val.to_string()))
-        .collect();
-    Addr::new(
-        PkgBuf::from(a.package.to_string()),
-        a.name.to_string(),
-        args,
-    )
-}
-
 impl StableExecutor for HostExecutor {
     extern "C" fn note_dep(&self, addr: StableAddr) -> NoteDepOutcome {
-        let parsed = addr_from_stable(&addr);
+        let parsed = Addr::from(&addr);
         // The engine's note_dep is a synchronous DepDag insert wrapped in a
         // ready future; drive it to completion without boxing a stabby future.
         match futures::executor::block_on(self.inner.note_dep(&parsed)) {
             Ok(()) => NoteDepOutcome {
                 ok: true,
                 cycle: false,
+                cancelled: false,
                 message: SString::new(),
+                cycle_path: SVec::new(),
+                context: SString::new(),
             },
-            Err(e) => NoteDepOutcome {
-                ok: false,
-                cycle: convert::is_cycle(&e),
-                message: e.to_string().into(),
-            },
+            Err(e) => {
+                let f = CallbackFailure::of(&e);
+                NoteDepOutcome {
+                    ok: false,
+                    cycle: f.cycle,
+                    cancelled: f.cancelled,
+                    message: f.message,
+                    cycle_path: f.cycle_path,
+                    context: f.context,
+                }
+            }
         }
     }
 
     extern "C" fn result<'a>(&'a self, addr: StableAddr) -> DynFuture<'a, ResultOutcome> {
-        let parsed = addr_from_stable(&addr);
+        let parsed = Addr::from(&addr);
         // An `Addr` clone is a refcount bump; its text is needed only if the
         // callback panics.
         let key = parsed.clone();
@@ -597,16 +594,23 @@ impl StableExecutor for HostExecutor {
                         cycle: false,
                         cancelled: false,
                         message: SString::new(),
+                        cycle_path: SVec::new(),
+                        context: SString::new(),
                         artifacts,
                     }
                 }
-                Err(e) => ResultOutcome {
-                    ok: false,
-                    cycle: convert::is_cycle(&e),
-                    cancelled: hplugin::error::is_cancelled(&e),
-                    message: e.to_string().into(),
-                    artifacts: SVec::new(),
-                },
+                Err(e) => {
+                    let f = CallbackFailure::of(&e);
+                    ResultOutcome {
+                        ok: false,
+                        cycle: f.cycle,
+                        cancelled: f.cancelled,
+                        message: f.message,
+                        cycle_path: f.cycle_path,
+                        context: f.context,
+                        artifacts: SVec::new(),
+                    }
+                }
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -618,6 +622,8 @@ impl StableExecutor for HostExecutor {
                 cycle: false,
                 cancelled: false,
                 message: m.into(),
+                cycle_path: SVec::new(),
+                context: SString::new(),
                 artifacts: SVec::new(),
             },
         )))
@@ -638,7 +644,11 @@ impl StableExecutor for HostExecutor {
                 Err(e) => {
                     return QueryOutcome {
                         ok: false,
+                        cycle: false,
+                        cancelled: false,
                         message: format!("matcher decode: {e:#}").into(),
+                        cycle_path: SVec::new(),
+                        context: SString::new(),
                         addrs: SVec::new(),
                     };
                 }
@@ -647,14 +657,25 @@ impl StableExecutor for HostExecutor {
             match inner.query(&matcher, &skip).await {
                 Ok(addrs) => QueryOutcome {
                     ok: true,
+                    cycle: false,
+                    cancelled: false,
                     message: SString::new(),
+                    cycle_path: SVec::new(),
+                    context: SString::new(),
                     addrs: addrs.iter().map(|a| a.to_string().into()).collect(),
                 },
-                Err(e) => QueryOutcome {
-                    ok: false,
-                    message: e.to_string().into(),
-                    addrs: SVec::new(),
-                },
+                Err(e) => {
+                    let f = CallbackFailure::of(&e);
+                    QueryOutcome {
+                        ok: false,
+                        cycle: f.cycle,
+                        cancelled: f.cancelled,
+                        message: f.message,
+                        cycle_path: f.cycle_path,
+                        context: f.context,
+                        addrs: SVec::new(),
+                    }
+                }
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -663,7 +684,11 @@ impl StableExecutor for HostExecutor {
             fut,
             |m| QueryOutcome {
                 ok: false,
+                cycle: false,
+                cancelled: false,
                 message: m.into(),
+                cycle_path: SVec::new(),
+                context: SString::new(),
                 addrs: SVec::new(),
             },
         )))
@@ -676,17 +701,28 @@ impl StableExecutor for HostExecutor {
             match inner.states_under(&pkg).await {
                 Ok(states) => StatesOutcome {
                     ok: true,
+                    cycle: false,
+                    cancelled: false,
                     message: SString::new(),
+                    cycle_path: SVec::new(),
+                    context: SString::new(),
                     states: states
                         .iter()
                         .map(|s| encode_svec(&convert::state_to_pb(s)))
                         .collect(),
                 },
-                Err(e) => StatesOutcome {
-                    ok: false,
-                    message: e.to_string().into(),
-                    states: SVec::new(),
-                },
+                Err(e) => {
+                    let f = CallbackFailure::of(&e);
+                    StatesOutcome {
+                        ok: false,
+                        cycle: f.cycle,
+                        cancelled: f.cancelled,
+                        message: f.message,
+                        cycle_path: f.cycle_path,
+                        context: f.context,
+                        states: SVec::new(),
+                    }
+                }
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -695,10 +731,50 @@ impl StableExecutor for HostExecutor {
             fut,
             |m| StatesOutcome {
                 ok: false,
+                cycle: false,
+                cancelled: false,
                 message: m.into(),
+                cycle_path: SVec::new(),
+                context: SString::new(),
                 states: SVec::new(),
             },
         )))
+    }
+}
+
+/// How an executor callback's error crosses back to the guest: typed as a
+/// cycle or a cancellation when it is one (so the plugin returns it as
+/// `KIND_CYCLE` / `KIND_CANCELLED`, never as text), and otherwise its whole
+/// chain as the message (the host's own words; the guest names the callback).
+/// A cycle's path crosses typed in `cycle_path`, on every outcome, and the
+/// host's own context above the cycle in `context`
+/// ([`own_context`](plugin_abi::convert::own_context): each frame's own
+/// text, untrimmed), so the guest never cuts it out of `message`.
+struct CallbackFailure {
+    cycle: bool,
+    cancelled: bool,
+    message: SString,
+    cycle_path: SVec<StableAddr>,
+    context: SString,
+}
+
+impl CallbackFailure {
+    fn of(e: &anyhow::Error) -> Self {
+        let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(e);
+        Self {
+            cycle: cycle.is_some(),
+            cancelled: hplugin::error::is_cancelled(e),
+            message: hcore::hmemoizer::chain_message(e).into(),
+            cycle_path: cycle
+                .map(|c| c.path.iter().map(StableAddr::from).collect())
+                .unwrap_or_default(),
+            context: cycle
+                .and_then(|_| {
+                    plugin_abi::convert::own_context(e, plugin_abi::convert::Typed::Cycle)
+                })
+                .unwrap_or_default()
+                .into(),
+        }
     }
 }
 
@@ -1050,6 +1126,74 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A host cycle in `note_dep` or `result` answers with its whole ring,
+    /// typed in the outcome's `cycle_path` (as `query`'s and
+    /// `states_under`'s do), the host's chain as its text, and the host's own
+    /// context above the cycle in `context`, apart from the cycle's cause
+    /// below it. Without the field the guest knew only the address it asked
+    /// about.
+    #[test]
+    fn note_dep_and_result_outcomes_carry_the_cycles_ring() {
+        use crate::abi::{StableAddr, StableExecutorDyn};
+        use futures::future::BoxFuture;
+        use hmodel::htaddr::Addr;
+        use hmodel::htpkg::PkgBuf;
+        use hplugin::error::CycleError;
+        use hplugin::provider::ProviderExecutor;
+        use std::sync::Arc;
+
+        fn addr(name: &str) -> Addr {
+            Addr::new(PkgBuf::from("dep"), name.into(), Default::default())
+        }
+        fn ring() -> Vec<Addr> {
+            vec![addr("x"), addr("y"), addr("x")]
+        }
+        fn cycle() -> anyhow::Error {
+            anyhow::anyhow!("io: refused")
+                .context(CycleError { path: ring() })
+                .context("host resolving //dep:x")
+        }
+        struct Cyclic;
+        impl ProviderExecutor for Cyclic {
+            fn note_dep<'a>(&'a self, _addr: &'a Addr) -> BoxFuture<'a, anyhow::Result<()>> {
+                Box::pin(async { Err(cycle()) })
+            }
+            fn result<'a>(
+                &'a self,
+                _addr: &'a Addr,
+            ) -> BoxFuture<'a, anyhow::Result<Arc<hplugin::eresult::EResult>>> {
+                Box::pin(async { Err(cycle()) })
+            }
+            fn query<'a>(
+                &'a self,
+                _m: &'a hmodel::htmatcher::Matcher,
+                _s: &'a [String],
+            ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+        }
+
+        let exec = super::HostExecutor::wrap_inline(Arc::new(Cyclic));
+        let asked = || StableAddr::from(&addr("x"));
+        let text = "host resolving //dep:x: cyclic dependency detected: //dep:x → //dep:y → //dep:x: io: refused";
+        let context = "host resolving //dep:x";
+
+        let n = exec.note_dep(asked());
+        assert!(!n.ok && n.cycle && !n.cancelled);
+        let path: Vec<Addr> = n.cycle_path.iter().map(Addr::from).collect();
+        assert_eq!(path, ring(), "note_dep");
+        assert_eq!(&*n.message, text, "note_dep");
+        assert_eq!(&*n.context, context, "note_dep");
+
+        let r = futures::executor::block_on(exec.result(asked()));
+        assert!(!r.ok && r.cycle && !r.cancelled);
+        let path: Vec<Addr> = r.cycle_path.iter().map(Addr::from).collect();
+        assert_eq!(path, ring(), "result");
+        assert_eq!(&*r.message, text, "result");
+        assert_eq!(&*r.context, context, "result");
+        assert!(r.artifacts.is_empty());
     }
 
     /// The host's `wrap` constructors run on the plugin-load path, which is driven

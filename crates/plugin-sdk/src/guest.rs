@@ -21,50 +21,136 @@ use std::sync::Arc;
 /// Forwards `ProviderExecutor` calls to the host over the stable ABI.
 pub struct GuestExecutor {
     exec: DynExecutor,
+    /// The plugin whose call this executor serves, named in a callback's
+    /// error. `None` for a component wrapped without a plugin name.
+    plugin: Option<Arc<str>>,
 }
 
 impl GuestExecutor {
     pub fn new(exec: DynExecutor) -> Self {
-        Self { exec }
+        Self::of_plugin(exec, None)
+    }
+
+    /// [`new`](Self::new) for a call of `plugin`'s component.
+    pub fn of_plugin(exec: DynExecutor, plugin: Option<Arc<str>>) -> Self {
+        Self { exec, plugin }
+    }
+
+    /// The error of `callback`'s failed outcome: `cycle` is the host's cycle
+    /// when its error was one.
+    fn failed(
+        &self,
+        callback: &str,
+        cycle: Option<HostCycle<'_>>,
+        cancelled: bool,
+        message: &str,
+    ) -> anyhow::Error {
+        callback_failed(callback, self.plugin.as_deref(), cycle, cancelled, message)
     }
 }
 
-/// Build the seam's [`StableAddr`] from an `Addr` — no `//pkg:name` format.
-fn stable_addr(a: &Addr) -> StableAddr {
-    StableAddr {
-        package: a.package.as_str().into(),
-        name: a.name.clone().into(),
-        args: a
-            .args
-            .iter()
-            .map(|(k, v)| hplugin_stabby::abi::StableArg {
-                key: k.clone().into(),
-                val: v.clone().into(),
-            })
-            .collect(),
+#[cfg(test)]
+mod callback_errors;
+
+/// What a host callback's error hint says, so a plugin's error that is really
+/// the host's reads as one.
+pub(crate) const CALLBACK_HINT: &str =
+    "the failure is in heph, not in the plugin: fix the cause named above";
+
+/// The error a host callback named `callback` returns to plugin code, for the
+/// host's error `host`, `plugin` being the plugin whose call made it.
+///
+/// A cancel or a cycle stays typed, so the plugin's reply carries it as
+/// `KIND_CANCELLED` / `KIND_CYCLE`. Anything else becomes a [`Diagnostic`]
+/// whose text keeps the host's message under the plugin's and the callback's
+/// names (`plugin `go`: host callback `note_dep` failed: …`), with a hint
+/// that the failure is heph's (and the host's own location and hints when
+/// it sent a diagnostic). The host caps and escapes it on decode, like any
+/// plugin diagnostic.
+///
+/// [`Diagnostic`]: hplugin::diagnostic::Diagnostic
+pub(crate) fn callback_error(
+    callback: &str,
+    plugin: Option<&str>,
+    host: anyhow::Error,
+) -> anyhow::Error {
+    use hplugin::diagnostic::{Diagnostic, Hint, HintKind, Stage, find_diagnostic};
+    if plugin_abi::convert::is_cycle(&host) || hplugin::error::is_cancelled(&host) {
+        return host;
+    }
+    let chain = hcore::hmemoizer::chain_message(&host);
+    let message = match plugin {
+        Some(p) => format!("plugin `{p}`: host callback `{callback}` failed: {chain}"),
+        None => format!("host callback `{callback}` failed: {chain}"),
+    };
+    // The stage is the host's to give on decode; `Spec` is what a callback
+    // during `get` / `list` mostly is.
+    let mut d = find_diagnostic(&host)
+        .cloned()
+        .unwrap_or_else(|| Diagnostic::new(Stage::Spec, String::new()));
+    d.message = message;
+    d.hints.push(Hint::new(HintKind::Other, CALLBACK_HINT));
+    anyhow::Error::new(d)
+}
+
+/// The host's cycle on a callback outcome: its `cycle_path`, which crossed
+/// typed, the host's own `context` above it, and the address the callback
+/// asked about, `through` (`note_dep` and `result` ask about one). The
+/// guest's cycle is that path when it is kept, or one through `through`
+/// (else naming none) when it is empty or over the bounds a wire path is held
+/// to.
+struct HostCycle<'a> {
+    path: &'a [StableAddr],
+    through: Option<&'a Addr>,
+    context: &'a str,
+}
+
+/// [`callback_error`] for a callback that answered with its flags and text.
+/// A cycle is the host's path, which crossed typed, under the host's own
+/// context, which crossed apart from its text
+/// ([`sent_cycle_error`](plugin_abi::convert::sent_cycle_error), the same
+/// bounds as a wire path); nothing is read out of the text.
+fn callback_failed(
+    callback: &str,
+    plugin: Option<&str>,
+    cycle: Option<HostCycle<'_>>,
+    cancelled: bool,
+    message: &str,
+) -> anyhow::Error {
+    if let Some(c) = cycle {
+        plugin_abi::convert::sent_cycle_error(
+            c.path.iter().map(Addr::from).collect(),
+            c.context,
+            c.through,
+        )
+    } else if cancelled {
+        anyhow::Error::new(hplugin::error::CancelledError)
+    } else {
+        callback_error(callback, plugin, anyhow::Error::msg(message.to_owned()))
     }
 }
 
 impl ProviderExecutor for GuestExecutor {
     fn note_dep<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, Result<()>> {
         // Synchronous stable call — no boxed future across the seam.
-        let r = self.exec.note_dep(stable_addr(addr));
+        let r = self.exec.note_dep(StableAddr::from(addr));
         Box::pin(async move {
             if r.ok {
                 Ok(())
-            } else if r.cycle {
-                Err(anyhow::Error::new(hplugin::error::CycleError::through(
-                    addr.clone(),
-                )))
             } else {
-                anyhow::bail!("{}", r.message)
+                let cycle = r.cycle.then_some(HostCycle {
+                    path: &r.cycle_path[..],
+                    through: Some(addr),
+                    context: &r.context,
+                });
+                Err(self.failed("note_dep", cycle, r.cancelled, &r.message))
             }
         })
     }
 
     fn result<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, Result<Arc<EResult>>> {
         Box::pin(async move {
-            let r = self.exec.result(stable_addr(addr)).await;
+            let r = self.exec.result(StableAddr::from(addr)).await;
             if r.ok {
                 let mut artifacts: Vec<Arc<dyn Content>> = Vec::with_capacity(r.artifacts.len());
                 let mut meta = Vec::with_capacity(r.artifacts.len());
@@ -78,14 +164,13 @@ impl ProviderExecutor for GuestExecutor {
                     support_artifacts: vec![],
                     artifacts_meta: meta,
                 }))
-            } else if r.cycle {
-                Err(anyhow::Error::new(hplugin::error::CycleError::through(
-                    addr.clone(),
-                )))
-            } else if r.cancelled {
-                Err(anyhow::Error::new(hplugin::error::CancelledError))
             } else {
-                anyhow::bail!("{}", r.message)
+                let cycle = r.cycle.then_some(HostCycle {
+                    path: &r.cycle_path[..],
+                    through: Some(addr),
+                    context: &r.context,
+                });
+                Err(self.failed("result", cycle, r.cancelled, &r.message))
             }
         })
     }
@@ -107,7 +192,12 @@ impl ProviderExecutor for GuestExecutor {
                 }
                 Ok(out)
             } else {
-                anyhow::bail!("{}", r.message)
+                let cycle = r.cycle.then_some(HostCycle {
+                    path: &r.cycle_path[..],
+                    through: None,
+                    context: &r.context,
+                });
+                Err(self.failed("query", cycle, r.cancelled, &r.message))
             }
         })
     }
@@ -127,7 +217,12 @@ impl ProviderExecutor for GuestExecutor {
                 }
                 Ok(out)
             } else {
-                anyhow::bail!("{}", r.message)
+                let cycle = r.cycle.then_some(HostCycle {
+                    path: &r.cycle_path[..],
+                    through: None,
+                    context: &r.context,
+                });
+                Err(self.failed("states_under", cycle, r.cancelled, &r.message))
             }
         })
     }

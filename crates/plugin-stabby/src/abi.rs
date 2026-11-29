@@ -1,7 +1,8 @@
 //! The stable wire-ABI surface: stabby-stable types + traits that cross the
-//! cdylib boundary. Pure stabby — no domain deps — so both host and guest depend
-//! on the exact same layout. Conversions to/from the engine's native types live
-//! in [`crate::host`] / [`crate::guest`].
+//! cdylib boundary. Pure stabby — no domain deps but the model's `Addr` — so
+//! both host and guest depend on the exact same layout. The one conversion
+//! both ends share, `Addr` ↔ [`StableAddr`], is here, so the two ends of the
+//! codec cannot drift apart; the others live with the side that needs them.
 //!
 //! Every `Dyn…` handle below must be built with [`crate::vtable::dynify`], never a
 //! bare `.into()`: stabby's process-global vtable registry corrupts if one thread
@@ -30,13 +31,52 @@ pub struct StableAddr {
     pub args: SVec<StableArg>,
 }
 
+/// The seam's parts of `a`, as they are: no `//pkg:name` format.
+impl From<&hmodel::htaddr::Addr> for StableAddr {
+    fn from(a: &hmodel::htaddr::Addr) -> Self {
+        Self {
+            package: a.package.as_str().into(),
+            name: a.name.as_str().into(),
+            args: a
+                .args
+                .iter()
+                .map(|(k, v)| StableArg {
+                    key: k.as_str().into(),
+                    val: v.as_str().into(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The `Addr` of the seam's parts, as they are: no `//pkg:name` parse.
+impl From<&StableAddr> for hmodel::htaddr::Addr {
+    fn from(a: &StableAddr) -> Self {
+        let args = a
+            .args
+            .iter()
+            .map(|arg| (arg.key.to_string(), arg.val.to_string()))
+            .collect();
+        Self::new(
+            hmodel::htpkg::PkgBuf::from(a.package.to_string()),
+            a.name.to_string(),
+            args,
+        )
+    }
+}
+
 /// Outcome of a `note_dep` dep-edge registration.
 #[stabby::stabby]
 pub struct NoteDepOutcome {
     pub ok: bool,
     /// The edge closed a dependency cycle (typed, not message-matched).
     pub cycle: bool,
+    /// The host's error was a cancellation (since 0.22.0).
+    pub cancelled: bool,
     pub message: SString,
+    /// `cycle_path` and `context` as on [`QueryOutcome`] (since 0.22.0).
+    pub cycle_path: SVec<StableAddr>,
+    pub context: SString,
 }
 
 /// A streaming reader over an artifact's bytes. `read_chunk` returns up to an
@@ -75,32 +115,51 @@ pub trait StableArtifactContent {
 /// An owned, ABI-stable artifact handle.
 pub type DynArtifact = stabby::dynptr!(stabby::boxed::Box<dyn StableArtifactContent + Send + Sync>);
 
-/// Outcome of a `result` resolution.
+/// Outcome of a `result` resolution. `cycle` / `cancelled` / `cycle_path` /
+/// `context` as on [`QueryOutcome`].
 #[stabby::stabby]
 pub struct ResultOutcome {
     pub ok: bool,
     pub cycle: bool,
     pub cancelled: bool,
     pub message: SString,
+    pub cycle_path: SVec<StableAddr>,
+    pub context: SString,
     pub artifacts: SVec<DynArtifact>,
 }
 
-/// Outcome of a `query`.
+/// Outcome of a `query`. `cycle` / `cancelled` (since 0.22.0) say the host's
+/// error was one, so the guest returns it typed rather than as `message`
+/// text.
 #[stabby::stabby]
 pub struct QueryOutcome {
     pub ok: bool,
+    pub cycle: bool,
+    pub cancelled: bool,
     pub message: SString,
+    /// With `cycle`, the cycle's path, typed (since 0.22.0): the guest's
+    /// `CycleError` is built from it, never from `message`. Empty otherwise.
+    pub cycle_path: SVec<StableAddr>,
+    /// With `cycle`, the host's own context above its cycle (since 0.22.0),
+    /// as `Error.context` is on the wire: the guest's `CycleError` sits under
+    /// it, and nothing is cut out of `message`. Empty otherwise.
+    pub context: SString,
     /// Canonical `//pkg:name` addr strings.
     pub addrs: SVec<SString>,
 }
 
 /// Outcome of a `states_under` call. `State` has no canonical string form, so
 /// each state crosses as protobuf-encoded `pb::State` bytes — mirroring how
-/// `query`'s matcher crosses as `SVec<u8>`.
+/// `query`'s matcher crosses as `SVec<u8>`. `cycle` / `cancelled` /
+/// `cycle_path` / `context` as on [`QueryOutcome`].
 #[stabby::stabby]
 pub struct StatesOutcome {
     pub ok: bool,
+    pub cycle: bool,
+    pub cancelled: bool,
     pub message: SString,
+    pub cycle_path: SVec<StableAddr>,
+    pub context: SString,
     /// Each entry is a protobuf-encoded `pb::State`.
     pub states: SVec<SVec<u8>>,
 }

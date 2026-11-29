@@ -285,16 +285,6 @@ fn err_message(e: &anyhow::Error) -> String {
     hcore::hmemoizer::chain_message(e)
 }
 
-fn get_error_kind(e: &anyhow::Error) -> pb::get_error::Kind {
-    if convert::is_cycle(e) {
-        pb::get_error::Kind::Cycle
-    } else if hplugin::error::is_cancelled(e) {
-        pb::get_error::Kind::Cancelled
-    } else {
-        pb::get_error::Kind::Other
-    }
-}
-
 /// Wrap a real provider as an ABI-stable [`hplugin_stabby::abi::DynProvider`] handle
 /// (in-process; the cdylib entry produces the same handle across the boundary).
 pub fn make_dyn_provider(provider: Arc<dyn Provider>) -> hplugin_stabby::abi::DynProvider {
@@ -674,9 +664,10 @@ async fn provider_list_stream(
     provider: Arc<dyn Provider>,
     req: pb::ListRequest,
     exec: DynExecutor,
+    plugin: Option<Arc<str>>,
 ) -> DynItemStream {
     let tok = StdCancellationToken::new();
-    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::new(exec));
+    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::of_plugin(exec, plugin));
     let lreq = (|| -> Result<ListRequest> {
         Ok(ListRequest {
             request_id: required(req.request_id, "ListRequest.request_id")?,
@@ -730,9 +721,10 @@ async fn provider_get(
     provider: Arc<dyn Provider>,
     req: pb::GetRequest,
     exec: DynExecutor,
+    plugin: Option<Arc<str>>,
     cancels: Arc<CancelRegistry>,
 ) -> SVec<u8> {
-    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::new(exec));
+    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::of_plugin(exec, plugin));
     let greq = (|| -> Result<GetRequest> {
         Ok(GetRequest {
             request_id: required(req.request_id, "GetRequest.request_id")?,
@@ -752,10 +744,7 @@ async fn provider_get(
             ..Default::default()
         }),
         Err(GetError::NotFound) => get_err(pb::get_error::Kind::NotFound, String::new()),
-        Err(GetError::Other(e)) => Body::from(pb::GetError {
-            diagnostic: convert::diagnostic_to_pb(&e),
-            ..get_error(get_error_kind(&e), err_message(&e))
-        }),
+        Err(GetError::Other(e)) => Body::from(convert::get_error_to_pb(&e)),
     };
     frame_bytes(body)
 }
@@ -1123,7 +1112,7 @@ impl StableProvider for StableProviderImpl {
                     &self.label,
                     "list",
                     key,
-                    provider_list_stream(provider, req, exec),
+                    provider_list_stream(provider, req, exec, self.label.plugin_shared()),
                     error_item_stream,
                 )))
             }
@@ -1170,7 +1159,13 @@ impl StableProvider for StableProviderImpl {
                     &self.label,
                     "get",
                     key,
-                    provider_get(provider, req, exec, Arc::clone(&self.cancels)),
+                    provider_get(
+                        provider,
+                        req,
+                        exec,
+                        self.label.plugin_shared(),
+                        Arc::clone(&self.cancels),
+                    ),
                     // A panic/abort is a GetErr (not a bare Error) so the host's
                     // `get` decode surfaces the message as-is.
                     |m| frame_bytes(get_err(pb::get_error::Kind::Other, m)),
@@ -1214,7 +1209,13 @@ impl FunctionCaller for GuestFunctions {
         let bytes = self.reg.call_registered(encode_svec(&pb_req)).await;
         match decode_req::<pb::Frame>(&bytes[..], "the call_registered reply")?.body {
             Some(Body::CallFunctionResp(r)) => convert::fn_outcome_from_pb(*r),
-            Some(Body::Error(e)) => anyhow::bail!("{}", e.message.unwrap_or_default()),
+            // The calling plugin is not known here: the registry proxy is
+            // shared by every function of the cdylib.
+            Some(Body::Error(e)) => Err(crate::guest::callback_error(
+                &format!("{plugin}.{name}"),
+                None,
+                convert::error_from_pb_of(*e, hplugin::diagnostic::Stage::Eval, None),
+            )),
             other => anyhow::bail!("unexpected call_registered response: {other:?}"),
         }
     }
@@ -1222,15 +1223,17 @@ impl FunctionCaller for GuestFunctions {
 
 fn stream_err(e: &anyhow::Error) -> Body {
     Body::from(pb::StreamEnd {
-        error: convert::error_to_pb(pb::error::Kind::Other, e).into(),
+        error: convert::error_to_pb_classified(e).into(),
         ..Default::default()
     })
 }
 
-/// The `Error{Other}` reply for `e`: its whole chain, and its
-/// [`Diagnostic`](hplugin::diagnostic::Diagnostic) when it carries one.
+/// The `Error` reply for `e`: its whole chain, its
+/// [`Diagnostic`](hplugin::diagnostic::Diagnostic) when it carries one, and
+/// its [`error_kind`](convert::error_kind), so a cancel or a cycle (a host
+/// callback's included) reaches the host typed.
 fn err_body(e: &anyhow::Error) -> Body {
-    Body::from(convert::error_to_pb(pb::error::Kind::Other, e))
+    Body::from(convert::error_to_pb_classified(e))
 }
 
 /// Wraps an author `ManagedDriver` as a [`StableManagedDriver`].
@@ -2891,6 +2894,354 @@ mod tests {
             Err(e) => assert_diag_crossed(&e, "apply_transitive", DIAG_PLUGIN),
             Ok(_) => panic!("apply_transitive fails"),
         }
+    }
+
+    /// The cycle every [`CycleProvider`], [`CycleDriver`] and [`CycleFn`]
+    /// call fails with, `//a:x → //b:x → //a:x`.
+    fn cycle_path() -> Vec<hmodel::htaddr::Addr> {
+        ["a", "b", "a"]
+            .map(|p| hmodel::htaddr::Addr::new(PkgBuf::from(p), "x".into(), Default::default()))
+            .to_vec()
+    }
+
+    /// A [`CycleError`](hplugin::error::CycleError) of [`cycle_path`] under
+    /// a context, as a plugin's call that hit one chains it.
+    fn cycle_err(method: &str) -> anyhow::Error {
+        anyhow::Error::new(hplugin::error::CycleError { path: cycle_path() })
+            .context(format!("in {method}"))
+    }
+
+    /// `err`, as the other side decoded it, is a typed cycle of `path` (read
+    /// from the wire `Error.path`, never from text), under its sender's
+    /// context, saying "cyclic dependency detected" once.
+    fn assert_cycle_crossed(err: &anyhow::Error, method: &str, path: &[hmodel::htaddr::Addr]) {
+        let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(err)
+            .unwrap_or_else(|| panic!("{method}: no typed cycle: {err:#}"));
+        assert_eq!(cycle.path, path, "{method}: {err:#}");
+        let text = hcore::hmemoizer::chain_message(err);
+        assert!(text.contains(&format!("in {method}")), "{method}: {text}");
+        assert_eq!(
+            text.matches("cyclic dependency detected").count(),
+            1,
+            "{method}: {text}"
+        );
+    }
+
+    /// A provider whose every call fails with [`cycle_err`].
+    struct CycleProvider;
+    impl Provider for CycleProvider {
+        fn config(&self, _req: ConfigRequest) -> Result<ConfigResponse> {
+            Ok(ConfigResponse {
+                name: "cycle".into(),
+            })
+        }
+        fn list<'a>(
+            &'a self,
+            _req: ListRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<Box<dyn Iterator<Item = Result<ListResponse>> + Send>>,
+        > {
+            Box::pin(async { Err(cycle_err("list")) })
+        }
+        fn list_packages<'a>(
+            &'a self,
+            _req: ListPackagesRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<Box<dyn Iterator<Item = Result<ListPackageResponse>> + Send>>,
+        > {
+            Box::pin(async {
+                let items: Vec<Result<ListPackageResponse>> = vec![Err(cycle_err("list_packages"))];
+                Ok(Box::new(items.into_iter()) as Box<_>)
+            })
+        }
+        fn get<'a>(
+            &'a self,
+            _req: GetRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<'a, std::result::Result<GetResponse, GetError>> {
+            Box::pin(async { Err(GetError::Other(cycle_err("get"))) })
+        }
+        fn probe<'a>(
+            &'a self,
+            _req: ProbeRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<'a, Result<ProbeResponse>> {
+            Box::pin(async { Err(cycle_err("probe")) })
+        }
+    }
+
+    fn cycle_provider_host() -> hplugin_stabby::load_stable::StableRemoteProvider {
+        let dynp = make_dyn_provider(Arc::new(CycleProvider) as Arc<dyn Provider>);
+        hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, "cycle").expect("load")
+    }
+
+    /// U44: a provider's `list` that cycles crosses typed with its path (the
+    /// host's `StreamEnd` decode).
+    #[test]
+    fn a_list_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_provider_host();
+        let ct = StdCancellationToken::new();
+        let listed = futures::executor::block_on(host.list(
+            ListRequest {
+                request_id: String::new(),
+                package: PkgBuf::from("p"),
+                states: vec![],
+                executor: Arc::new(hplugin::provider::NoopExecutor),
+            },
+            &ct,
+        ));
+        let err = match listed {
+            Err(e) => e,
+            Ok(mut iter) => match iter.next() {
+                Some(Err(e)) => e,
+                Some(Ok(_)) => panic!("list yields no item"),
+                None => panic!("list ends with its error"),
+            },
+        };
+        assert_cycle_crossed(&err, "list", &cycle_path());
+    }
+
+    /// U44: a `list_packages` item that cycles crosses typed with its path.
+    #[test]
+    fn a_list_packages_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_provider_host();
+        let ct = StdCancellationToken::new();
+        let mut iter = futures::executor::block_on(host.list_packages(
+            ListPackagesRequest {
+                prefix: PkgBuf::from(""),
+            },
+            &ct,
+        ))
+        .expect("the stream opens");
+        let err = match iter.next() {
+            Some(Err(e)) => e,
+            _ => panic!("the first item is the error"),
+        };
+        assert_cycle_crossed(&err, "list_packages", &cycle_path());
+    }
+
+    /// U44: a `get` that cycles crosses as `GetError` `KIND_CYCLE` with its
+    /// path (`GetError.path`, since 0.22.0) and the plugin's context, not as
+    /// a cycle known only to pass through the address the host asked for.
+    #[test]
+    fn a_get_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_provider_host();
+        let ct = StdCancellationToken::new();
+        let got = futures::executor::block_on(host.get(
+            GetRequest {
+                request_id: String::new(),
+                addr: hmodel::htaddr::Addr::new(PkgBuf::from("p"), "t".into(), Default::default()),
+                states: vec![],
+                executor: Arc::new(hplugin::provider::NoopExecutor),
+            },
+            &ct,
+        ));
+        let err = match got {
+            Err(GetError::Other(e)) => e,
+            Err(GetError::NotFound) => panic!("get cycles, not NotFound"),
+            Ok(_) => panic!("get fails"),
+        };
+        assert_cycle_crossed(&err, "get", &cycle_path());
+    }
+
+    /// U44: a `probe` that cycles crosses typed with its path.
+    #[test]
+    fn a_probe_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_provider_host();
+        let ct = StdCancellationToken::new();
+        let probed = futures::executor::block_on(host.probe(
+            ProbeRequest {
+                request_id: String::new(),
+                package: PkgBuf::from("p"),
+            },
+            &ct,
+        ));
+        match probed {
+            Err(e) => assert_cycle_crossed(&e, "probe", &cycle_path()),
+            Ok(_) => panic!("probe fails"),
+        }
+    }
+
+    /// A managed driver whose `parse` and `apply_transitive` fail with
+    /// [`cycle_err`].
+    struct CycleDriver;
+    #[async_trait::async_trait]
+    impl ManagedDriver for CycleDriver {
+        fn config(
+            &self,
+            _r: hplugin::driver::ConfigRequest,
+        ) -> Result<hplugin::driver::ConfigResponse> {
+            Ok(hplugin::driver::ConfigResponse {
+                name: "cycledrv".into(),
+            })
+        }
+        fn schema(&self) -> hplugin::driver::DriverSchema {
+            hplugin::driver::DriverSchema::default()
+        }
+        async fn parse(
+            &self,
+            _r: hplugin::driver::ParseRequest,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hplugin::driver::ParseResponse> {
+            Err(cycle_err("parse"))
+        }
+        async fn apply_transitive(
+            &self,
+            _r: hplugin::driver::ApplyTransitiveRequest,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hplugin::driver::ApplyTransitiveResponse> {
+            Err(cycle_err("apply_transitive"))
+        }
+        async fn run<'a, 'io>(
+            &self,
+            _r: hdriver_support::driver_managed::ManagedRunRequest<'a, 'io>,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    fn cycle_driver_host() -> hplugin_stabby::load_stable::StableRemoteManagedDriver {
+        let dynd = make_dyn_managed_driver(Arc::new(CycleDriver) as Arc<dyn ManagedDriver>);
+        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "cycledrv").expect("load")
+    }
+
+    /// U44: a driver's `parse` that cycles crosses typed with its path.
+    #[test]
+    fn a_parse_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_driver_host();
+        let ct = StdCancellationToken::new();
+        match futures::executor::block_on(host.parse(parse_request(), &ct)) {
+            Err(e) => assert_cycle_crossed(&e, "parse", &cycle_path()),
+            Ok(_) => panic!("parse fails"),
+        }
+    }
+
+    /// U44: a driver's `apply_transitive` that cycles crosses typed with its
+    /// path.
+    #[test]
+    fn an_apply_transitive_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_driver_host();
+        let ct = StdCancellationToken::new();
+        let req = hplugin::driver::ApplyTransitiveRequest {
+            request_id: "r".into(),
+            target_def: convert::target_def_from_pb(wire_target()).expect("def"),
+            sandbox: Default::default(),
+        };
+        match futures::executor::block_on(host.apply_transitive(req, &ct)) {
+            Err(e) => assert_cycle_crossed(&e, "apply_transitive", &cycle_path()),
+            Ok(_) => panic!("apply_transitive fails"),
+        }
+    }
+
+    /// Fails with [`cycle_err`] when its one argument is `cycle`, else with
+    /// a host diagnostic carrying every field ([`host_diag_err`]).
+    struct FailFn;
+    #[async_trait::async_trait]
+    impl PluginFn for FailFn {
+        async fn call(&self, _ctx: &FnCallContext<'_>, args: FnArgs) -> Result<FnOutcome> {
+            match args.positional.first() {
+                Some(Value::String(s)) if s == "cycle" => Err(cycle_err("call_function")),
+                _ => Err(host_diag_err()),
+            }
+        }
+    }
+
+    fn fail_def() -> PluginFnDef {
+        PluginFnDef {
+            name: "fail".into(),
+            signature: FnSignature {
+                positional: vec![Param::required("how", ParamType::String)],
+                named: vec![],
+                variadic: None,
+                returns: ParamType::String,
+            },
+            doc: String::new(),
+            func: Arc::new(FailFn),
+        }
+    }
+
+    /// The host's error for a function a plugin calls back into: a
+    /// diagnostic with a location, snippet and hint, under a context.
+    fn host_diag_err() -> anyhow::Error {
+        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
+        let d = Diagnostic::new(Stage::Eval, "no file matches `*.c`")
+            .with_location(SourceLoc::checked("p/BUILD".into(), 7, 3).expect("relative"))
+            .with_snippet("  7 | glob(\"*.c\")")
+            .with_hint(Hint::new(HintKind::ValidValues, "*.h"));
+        anyhow::Error::new(d).context("globbing")
+    }
+
+    /// U44: a plugin function that cycles crosses typed with its path
+    /// (`call_function`'s `Error`).
+    #[test]
+    fn a_function_cycle_crosses_the_seam_with_its_path() {
+        let defs = through_the_seam("mock", vec![fail_def()]);
+        let err =
+            call(&defs[0], "p", vec![Value::String("cycle".into())]).expect_err("the call fails");
+        assert_cycle_crossed(&err, "call_function", &cycle_path());
+    }
+
+    /// `call_registered` the other way: a host function a plugin calls fails,
+    /// and the plugin gets the host's diagnostic back typed (location,
+    /// snippet, hints, with heph blamed in a hint of its own) or the host's
+    /// cycle with its path.
+    #[test]
+    fn a_host_functions_diagnostic_and_cycle_reach_the_plugin() {
+        use hplugin::diagnostic::{Hint, HintKind, SourceLoc, Stage, find_diagnostic};
+        let mut reg = FunctionRegistry::default();
+        reg.insert("host", vec![fail_def()]).expect("insert");
+        let reg = Arc::new(reg);
+        let guest = guest_functions(hplugin_stabby::host::HostFunctionRegistry::wrap_inline(
+            FunctionSlot::sealed(&reg),
+        ));
+        let root = std::path::PathBuf::from("/ws");
+        let ctx = FnCallContext {
+            pkg: "p",
+            root: Path::new(&root),
+        };
+        let call_with = |how: &str| {
+            futures::executor::block_on(guest.call(
+                "host",
+                "fail",
+                &ctx,
+                FnArgs {
+                    positional: vec![Value::String(how.into())],
+                    named: Default::default(),
+                },
+            ))
+            .expect_err("the host function fails")
+        };
+
+        let err = call_with("diag");
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("no diagnostic: {err:#}"));
+        assert_eq!(d.stage, Stage::Eval);
+        assert!(
+            d.message.starts_with("host callback `host.fail` failed: ")
+                && d.message.contains("globbing")
+                && d.message.contains("no file matches `*.c`"),
+            "{}",
+            d.message
+        );
+        assert_eq!(
+            d.location,
+            Some(SourceLoc::checked("p/BUILD".into(), 7, 3).expect("relative"))
+        );
+        assert_eq!(d.snippet.as_deref(), Some("  7 | glob(\"*.c\")"));
+        assert_eq!(
+            d.hints,
+            vec![
+                Hint::new(HintKind::ValidValues, "*.h"),
+                Hint::new(HintKind::Other, crate::guest::CALLBACK_HINT),
+            ]
+        );
+
+        let err = call_with("cycle");
+        assert_cycle_crossed(&err, "call_function", &cycle_path());
     }
 
     struct EchoFn;

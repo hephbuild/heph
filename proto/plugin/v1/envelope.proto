@@ -72,6 +72,17 @@ message Error {
   // The error's user-facing diagnostic, when the plugin raised one (since
   // 0.21.4). `message` still carries the whole flattened chain.
   Diagnostic diagnostic = 3;
+  // A `KIND_CYCLE` error's cycle, in order (since 0.22.0): one address for a
+  // cycle known only to pass through it, empty when it names none. Empty on
+  // every other kind. The receiver builds its typed cycle from this, never
+  // from `message`.
+  repeated Addr path = 4;
+  // The sender's own context above the typed error this carries (since
+  // 0.22.0): the frames over its `diagnostic`, its `KIND_CYCLE` cycle or its
+  // `KIND_CANCELLED` cancel, as its chain printer writes them; absent when
+  // there are none. The receiver puts it over the typed error as is and never
+  // cuts it out of `message`, which stays the whole chain.
+  string context = 5;
 }
 
 // What a cdylib's create entry reports beside its components, encoded in

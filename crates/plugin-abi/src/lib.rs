@@ -42,7 +42,17 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// meaning of `meta` is new, and a 0.21 host ignores it, so this is a
 /// wire-only break: `MIN_PLUGIN_ABI` rises to 0.22.0 and every plugin is
 /// rebuilt. With the minimum raised, every plugin a host loads reports this
-/// way, so no host capability gates it.
+/// way, so no host capability gates it. In the same break, a host callback's
+/// cancel or cycle stays typed (E10): `NoteDepOutcome`, `QueryOutcome` and
+/// `StatesOutcome` gain `cycle` / `cancelled` flags and all four outcomes a
+/// typed `cycle_path` and the host's `context` above its cycle (a layout
+/// change), the host's `call_registered` error and a plugin's `Error` reply
+/// carry `KIND_CANCELLED` / `KIND_CYCLE`, and the host decodes those kinds
+/// typed. `Error.context` (5), `GetError.context` (5) and
+/// `RunFailure.context` (7) carry the sender's own context above the typed
+/// error it sends (its diagnostic, its cycle, its cancel), so the receiver
+/// puts it over the typed error as is and never cuts it out of `message` by
+/// matching the typed error's text.
 ///
 /// 0.21.6 (additive, a patch): a cdylib's tool exit. `RunOutFrame.exited`
 /// (8), sent by the SDK's foreground wait the moment it reaps the tool of a run

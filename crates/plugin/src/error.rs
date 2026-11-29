@@ -314,9 +314,9 @@ impl std::error::Error for ShellNeedsSingleTarget {}
 ///
 /// `path` follows the dependency edges and ends on the member it starts
 /// from: `[w, x, y, z, w]`, or `[a, a]` for a target that depends on itself.
-/// A path of one member, [`CycleError::through`], is a cycle reported across
-/// the plugin seam, which carries no path: that member is in it, the rest is
-/// not known.
+/// A path of one member, [`CycleError::through`], is a cycle known only to
+/// pass through that member, the rest not known: a plugin's `get` whose cycle
+/// crossed the seam naming no path, for one.
 #[derive(Debug, Clone)]
 pub struct CycleError {
     pub path: Vec<Addr>,

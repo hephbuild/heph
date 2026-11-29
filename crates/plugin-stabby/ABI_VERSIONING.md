@@ -258,7 +258,32 @@ skipped in silence.
   rises to 0.22.0 and every plugin is rebuilt. With the minimum raised, every
   plugin a host loads reports this way, so no host capability gates it. A 0.21
   plugin is refused at load: "built against a different heph ABI (plugin
-  0.21.x; host 0.22.0, which loads ^0.22.0)". The `LOG_CAPTURE_SINCE` and
+  0.21.x; host 0.22.0, which loads ^0.22.0)". In the same break, a host
+  callback's cancel or cycle stays typed: `NoteDepOutcome`, `QueryOutcome` and
+  `StatesOutcome` gain `cycle` / `cancelled` (`ResultOutcome` had both), and
+  all four a `cycle_path: SVec<StableAddr>`, the host's whole ring (layout
+  changes stabby's check sees; the guest holds it to a wire path's bounds and
+  falls back to a cycle through the asked address for `note_dep` / `result`),
+  the host's `call_registered` error and a plugin's `Error` reply
+  carry `KIND_CANCELLED` / `KIND_CYCLE`, `Error` and `GetError` gain
+  `repeated Addr path` (4), a `KIND_CYCLE`'s path (a `get`'s empty one read as
+  a cycle through the requested address, as before), and each side decodes
+  those two kinds as a
+  `CancelledError` / a `CycleError` of the path that crossed typed (none is
+  read out of the message text; a path over 1024 addresses, or with one that
+  does not decode, crosses as a path-less cycle). The sender's own context
+  above the typed error it sends crosses as its own field: `Error.context`
+  (5), `GetError.context` (5) and `RunFailure.context` (7), the frames over
+  its diagnostic, cycle or cancel, each its own text, untrimmed, joined with
+  `": "`, and `context: SString` on all four callback outcomes, over the
+  host's cycle. The receiver puts it over the typed error as is (capped and
+  escaped). No side compares an error's text with another's: nothing is cut
+  out of `message` or `context` by matching the typed error's text, so a
+  frame that embeds that text says it twice on the receiver, which is
+  accepted. The cut this replaces kept the whole chain (the typed error said
+  twice, its cause above it) when the chain did not end with
+  that text. The frames below the typed error, its own cause, stay in
+  `message` only. The `LOG_CAPTURE_SINCE` and
   `CANCEL_KEY_SINCE` gates in `load_stable.rs` are now always true.
 - **0.21.6** (additive patch) — a cdylib's tool exit. `RunOutFrame.exited`
   (8) is sent by the SDK's foreground wait (`plugin_sdk::foreground`, reached
