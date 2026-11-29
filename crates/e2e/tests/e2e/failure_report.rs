@@ -485,6 +485,47 @@ async fn streamed_in_place_moved_source_gets_its_box() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// U37: a streamed `in_place` run whose write-back itself fails (here the
+/// source's directory is read-only). The streamed line was told before the
+/// write, so the failure gets its box: the write's error, and the "fixes
+/// not written" row.
+#[tokio::test]
+async fn streamed_in_place_failed_write_gets_its_box() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Workspace::new();
+    ws.write_build_file("fix", &in_place_then("exit 1"));
+    ws.write_file("fix/src.txt", "hello");
+    let dir = ws.dir.path().join("fix");
+    let src = dir.join("src.txt");
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444))?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))?;
+
+    let addr = "//fix:upper";
+    let report = run_report_with(&ws.engine, addr, &streaming()).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644))?;
+    let report = report?;
+    assert_eq!(std::fs::read_to_string(&src)?, "hello", "nothing written");
+    assert!(
+        report.contains(&format!("✗ {addr} · exit status 1")),
+        "{report}"
+    );
+    assert!(
+        report.contains("in_place fixes not written:"),
+        "the write's error: {report}"
+    );
+    assert!(
+        row(&report, "fixes not written:").contains("the write failed"),
+        "{report}"
+    );
+    assert!(!report.contains("restore with"), "{report}");
+    assert!(
+        !report.contains(" │ fixed"),
+        "the streamed output is not repeated:\n{report}"
+    );
+    Ok(())
+}
+
 /// U6, D6.1c "failed before it ran", through the real bash driver: an
 /// option the driver refuses fails the parse, under a wrapper that would
 /// have streamed. The process never ran, so the record is `BeforeRun`, not

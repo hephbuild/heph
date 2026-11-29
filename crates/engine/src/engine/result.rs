@@ -1361,6 +1361,19 @@ pub(crate) struct WriteBackOnFailure {
     pub error: Option<String>,
 }
 
+impl WriteBackOnFailure {
+    /// The write-back failed (I7): the error line, and `WriteFailed` in the
+    /// fixes, so a streamed run's failure still gets its box (U37).
+    fn write_failed(e: &anyhow::Error) -> Self {
+        Self {
+            fixes: Some(hplugin::error::FailureFixes::NotWritten(
+                hplugin::error::FixesNotWritten::WriteFailed,
+            )),
+            error: Some(format!("in_place fixes not written: {e:#}")),
+        }
+    }
+}
+
 /// The moved-source guard's refusal (I5): an `in_place` source changed while
 /// the run read it. Typed so a failed run's write-back can tell it from the
 /// guard failing to run at all — listing the inputs, re-reading one, a
@@ -1429,10 +1442,7 @@ impl FailureWriteBackRan {
             },
             Self::Failed(e) => {
                 log_write_back_failed(addr, e, scrub);
-                WriteBackOnFailure {
-                    fixes: None,
-                    error: Some(format!("in_place fixes not written: {e:#}")),
-                }
+                WriteBackOnFailure::write_failed(e)
             }
         }
     }
@@ -5765,11 +5775,12 @@ impl Engine {
     /// Never fails: a guard refusal — a source that really moved — is
     /// [`FixesNotWritten::MovedSource`] plus the guard's message in
     /// [`WriteBackOnFailure::error`], which the caller joins to the tool's
-    /// error (I5); a write error, or a guard that could not run, is a `warn!`
-    /// and the same error line (I7).
+    /// error (I5); a write error, or a guard that could not run, is a `warn!`,
+    /// [`FixesNotWritten::WriteFailed`] and the same error line (I7, U37).
     ///
     /// [`FailureWriteBack`]: hplugin::error::FailureWriteBack
     /// [`FixesNotWritten::MovedSource`]: hplugin::error::FixesNotWritten::MovedSource
+    /// [`FixesNotWritten::WriteFailed`]: hplugin::error::FixesNotWritten::WriteFailed
     pub(crate) async fn materialize_codegen_on_failure(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -5864,10 +5875,7 @@ impl Engine {
         if let Err(e) = entered {
             let e = unwrap_arc_err(e);
             log_write_back_failed(&def.target.addr, &e, &rs.scrub_for(&[&def.target.addr]));
-            return WriteBackOnFailure {
-                fixes: None,
-                error: Some(format!("in_place fixes not written: {e:#}")),
-            };
+            return WriteBackOnFailure::write_failed(&e);
         }
         match ran.get() {
             // A passing frame of this addr already wrote the tree this request.
@@ -19044,14 +19052,21 @@ mod tests {
 
     /// Only a source that really moved reads as `MovedSource`. A guard that
     /// could not run — here, listing the inputs of an addr no provider knows —
-    /// is a failed write: no fixes, and a context line on the tool's error.
+    /// is a failed write: `WriteFailed` in the fixes (U37), and a context line
+    /// on the tool's error.
     #[tokio::test]
     async fn a_guard_that_cannot_run_is_not_a_moved_source() -> anyhow::Result<()> {
         let (root, engine, def, err) = failed_in_place_run()?;
         let got = engine
             .materialize_codegen_on_failure(&engine.new_state(), &def, false, &err)
             .await;
-        assert_eq!(got.fixes, None, "{got:?}");
+        assert_eq!(
+            got.fixes,
+            Some(hplugin::error::FailureFixes::NotWritten(
+                hplugin::error::FixesNotWritten::WriteFailed
+            )),
+            "{got:?}"
+        );
         let line = got.error.expect("a context line");
         assert!(
             line.starts_with("in_place fixes not written: listing the inputs of //pkg:fix"),

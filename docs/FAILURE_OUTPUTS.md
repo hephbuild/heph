@@ -159,7 +159,9 @@ prints one line right after that output, `✗ //t · exit status 1 · heph log
 the log's tail is not repeated, since the user just saw it. `--json` and
 `heph inspect failure` still carry its record (`streamed: true`). A failure
 after such a run (storing its outputs, say) is not the process's own, and
-gets its box, with the pointer in place of the log.
+gets its box, with the pointer in place of the log. So does an `in_place`
+run's write-back on failure, whether it wrote fixes, refused to, or failed:
+the line was printed before it, and cannot say what happened to the tree.
 
 A script reading either shape can rely on the order of the rows and on their
 labels (`full log:`, `outputs:`, `took down:`, `fixes written:`, …): those
@@ -486,7 +488,12 @@ When nothing was written, the box says why:
   fixes not written: exit 137 (128+, treated as a signal)
   fixes not written: an in_place source changed while the target ran
   fixes not written: --frozen checks the tree, it never writes it
+  fixes not written: the write failed: the error says why
 ```
+
+The last one is a write-back that failed: a write error, or a moved-source
+guard that could not run. The failure's message carries why, as
+`in_place fixes not written: <error>`.
 
 ### A tool that truncates before it fails
 
