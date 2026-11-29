@@ -235,9 +235,10 @@ async fn fail_after_edit(src: &str, edited: &str) -> Arc<TargetFailure> {
 
 /// `f` points at `//c:y`'s call as evaluated, line 2 of `c/BUILD`, and says
 /// the file changed since, in the message the record and both renderers
-/// carry.
+/// carry and in contract 2's `location.stale`.
 fn at_call_changed(f: &Arc<TargetFailure>) {
     assert_eq!(triple(loc(f)), ("c/BUILD".to_owned(), 2, 1), "{}", text(f));
+    assert!(loc(f).stale, "{:?}", loc(f));
     assert!(
         f.record
             .diagnostic
@@ -299,6 +300,7 @@ async fn deleted_file_falls_back_to_call_line() {
         "{}",
         text(&f)
     );
+    assert!(loc(&f).stale, "{:?}", loc(&f));
     assert!(
         text(&f).contains("file changed since evaluation"),
         "{}",
@@ -311,6 +313,7 @@ async fn deleted_file_falls_back_to_call_line() {
 async fn an_unchanged_file_is_not_called_changed() {
     let (ws, _) = ws_with("bogus = 1");
     let f = fail(&ws, "//c:y").await;
+    assert!(!loc(&f).stale, "{:?}", loc(&f));
     assert!(
         !text(&f).contains("file changed since evaluation"),
         "{}",

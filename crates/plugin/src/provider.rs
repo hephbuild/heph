@@ -585,6 +585,15 @@ impl DeclAt {
     /// What a message says of a location in a file that changed.
     pub const CHANGED: &'static str = "file changed since evaluation";
 
+    /// The location a diagnostic about the declaration carries: `loc`,
+    /// [`stale`](hcore::diagnostic::SourceLoc::stale) when the file changed.
+    pub fn location(&self) -> hcore::diagnostic::SourceLoc {
+        hcore::diagnostic::SourceLoc {
+            stale: self.changed,
+            ..self.loc.clone()
+        }
+    }
+
     /// Where `located` points in `source`'s file.
     pub fn new(source: &SpecSource, located: Located) -> Self {
         match located {

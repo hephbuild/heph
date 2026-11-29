@@ -514,7 +514,12 @@ mod tests {
                 ("", "\"config\""),
                 ("", "\"cli\""),
             ]),
-            "SourceLoc" => Hand(&[(".file", "string"), (".line", "number"), (".col", "number")]),
+            "SourceLoc" => Hand(&[
+                (".file", "string"),
+                (".line", "number"),
+                (".col", "number"),
+                (".stale", "bool"),
+            ]),
             "Hint" => Hand(&[(".kind", "@HintKind"), (".text", "string")]),
             "HintKind" => Hand(&[
                 ("", "\"did_you_mean\""),
@@ -817,6 +822,7 @@ mod tests {
                 ("location.file", "string"),
                 ("location.line", "number"),
                 ("location.col", "number"),
+                ("location.stale", "bool"),
                 ("hints", "[object]"),
                 ("hints[].kind", "\"did_you_mean\""),
                 ("hints[].text", "string"),

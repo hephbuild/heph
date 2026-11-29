@@ -5373,7 +5373,8 @@ nested: { a: 1, b: [x, y] }
                 Some(SourceLoc {
                     file: file.into(),
                     line: 1,
-                    col: 2
+                    col: 2,
+                    stale: false,
                 }),
                 "{file:?} is workspace-relative"
             );
