@@ -96,20 +96,24 @@ pub struct QueryOutcome {
     pub cycle: bool,
     pub cancelled: bool,
     pub message: SString,
+    /// With `cycle`, the cycle's path, typed (since 0.22.0): the guest's
+    /// `CycleError` is built from it, never from `message`. Empty otherwise.
+    pub cycle_path: SVec<StableAddr>,
     /// Canonical `//pkg:name` addr strings.
     pub addrs: SVec<SString>,
 }
 
 /// Outcome of a `states_under` call. `State` has no canonical string form, so
 /// each state crosses as protobuf-encoded `pb::State` bytes — mirroring how
-/// `query`'s matcher crosses as `SVec<u8>`. `cycle` / `cancelled` as on
-/// [`QueryOutcome`].
+/// `query`'s matcher crosses as `SVec<u8>`. `cycle` / `cancelled` /
+/// `cycle_path` as on [`QueryOutcome`].
 #[stabby::stabby]
 pub struct StatesOutcome {
     pub ok: bool,
     pub cycle: bool,
     pub cancelled: bool,
     pub message: SString,
+    pub cycle_path: SVec<StableAddr>,
     /// Each entry is a protobuf-encoded `pb::State`.
     pub states: SVec<SVec<u8>>,
 }

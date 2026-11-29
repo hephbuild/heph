@@ -213,15 +213,33 @@ fn callback_cycle_returns_as_kind_cycle() {
     }
 }
 
-/// A cycle whose path the host's text names, behind a context of the host's
-/// own, keeps both through `query` and `states_under`, the callbacks whose
-/// answer carries only a flag and the host's text (CQ-4).
+/// A cycle behind a context of the host's own keeps both through `query`
+/// and `states_under`, the callbacks whose answer carries the host's path
+/// and text rather than the addr the guest asked for (CQ-4). The path
+/// crosses typed both ways (the callback's `cycle_path`, the reply's
+/// `Error.path`), so an address whose text does not parse back as one
+/// (`//dep:not an addr`) is still on it (U44).
 #[test]
 fn callback_cycle_keeps_the_hosts_chain() {
+    fn b() -> Addr {
+        Addr::new(PkgBuf::from("dep"), "y".to_string(), Default::default())
+    }
+    fn odd() -> Addr {
+        Addr::new(
+            PkgBuf::from("dep"),
+            "not an addr".to_string(),
+            Default::default(),
+        )
+    }
     fn host() -> anyhow::Error {
-        let b = Addr::new(PkgBuf::from("dep"), "y".to_string(), Default::default());
         anyhow::Error::new(CycleError {
-            path: vec![dep(), b, dep()],
+            path: vec![dep(), b(), dep()],
+        })
+        .context("host resolving //dep:x")
+    }
+    fn host_odd() -> anyhow::Error {
+        anyhow::Error::new(CycleError {
+            path: vec![dep(), odd(), dep()],
         })
         .context("host resolving //dep:x")
     }
@@ -234,6 +252,17 @@ fn callback_cycle_keeps_the_hosts_chain() {
             ),
         );
         let cycle = hcore::hmemoizer::downcast_chain_ref::<CycleError>(&err).expect("the cycle");
-        assert_eq!(cycle.path.len(), 3, "{callback}: {err:#}");
+        assert_eq!(cycle.path, [dep(), b(), dep()], "{callback}: {err:#}");
+
+        let err = list_error(callback, host_odd);
+        let cycle = hcore::hmemoizer::downcast_chain_ref::<CycleError>(&err).expect("the cycle");
+        assert_eq!(cycle.path, [dep(), odd(), dep()], "{callback}: {err:#}");
+        assert_eq!(
+            format!("{err:#}")
+                .matches("cyclic dependency detected")
+                .count(),
+            1,
+            "{callback}: {err:#}"
+        );
     }
 }

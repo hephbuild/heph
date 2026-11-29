@@ -2024,12 +2024,26 @@ fn split_diagnostic(message: &str, d: Diagnostic) -> (String, Diagnostic) {
 }
 
 /// A wire `Error` of `kind` for `err`: its whole chain as the message, and its
-/// [`Diagnostic`] when it carries one.
+/// [`Diagnostic`] when it carries one. A `Cycle` carries the chain's
+/// [`CycleError`](hplugin::error::CycleError) path, typed.
 pub fn error_to_pb(kind: pb::error::Kind, err: &anyhow::Error) -> pb::Error {
+    let path = match kind {
+        pb::error::Kind::Cycle => cycle_path_to_pb(err),
+        _ => Vec::new(),
+    };
     pb::Error {
         diagnostic: diagnostic_to_pb(err),
+        path,
         ..crate::wire_error(kind, hcore::hmemoizer::chain_message(err))
     }
+}
+
+/// The path of the [`CycleError`](hplugin::error::CycleError) on `err`'s
+/// chain, as wire addresses; empty when there is none.
+fn cycle_path_to_pb(err: &anyhow::Error) -> Vec<pb::Addr> {
+    hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(err)
+        .map(|c| c.path.iter().map(addr_to_pb).collect())
+        .unwrap_or_default()
 }
 
 /// The wire kind of `err`: a dependency cycle or a cancellation anywhere on
@@ -2055,10 +2069,10 @@ pub fn error_to_pb_classified(err: &anyhow::Error) -> pb::Error {
 /// error with no text, an honest default unlike a missing kind.
 ///
 /// `Cancelled` and `Cycle` come back typed, so a cancel stays a cancel and a
-/// cycle a cycle: a `CancelledError`, or a `CycleError` as
-/// [`cycle_from_text`] reads it, under the sender's own text when it has more
-/// than the typed error's (`{:#}` reads as the sender wrote it). The
-/// diagnostic is dropped there: what the kind says is the whole of it.
+/// cycle a cycle: a `CancelledError`, or a `CycleError` of the wire `path`
+/// ([`cycle_error`]), under the sender's own text when it has more than the
+/// typed error's (`{:#}` reads as the sender wrote it). The diagnostic is
+/// dropped there: what the kind says is the whole of it.
 pub fn error_from_pb_of(e: pb::Error, stage: Stage, plugin: Option<&str>) -> anyhow::Error {
     let message = e.message.unwrap_or_default();
     let typed = match e.kind {
@@ -2066,11 +2080,39 @@ pub fn error_from_pb_of(e: pb::Error, stage: Stage, plugin: Option<&str>) -> any
             anyhow::Error::new(hplugin::error::CancelledError)
         }
         Some(buffa::EnumValue::Known(pb::error::Kind::Cycle)) => {
-            return cycle_from_text(&message);
+            return cycle_error(cycle_path_from_pb(e.path), &message);
         }
         _ => return plugin_error_of(message, e.diagnostic, stage, plugin),
     };
     let own = hcore::hmemoizer::own_part(&message, &typed.to_string());
+    under_own_text(typed, own)
+}
+
+/// The most addresses a cycle's path keeps from the other side of the seam.
+/// A longer one crosses as a cycle that names no path, its text kept bounded.
+pub const CYCLE_PATH_CAP: usize = 1024;
+
+/// A wire cycle's path, decoded: empty when it is over [`CYCLE_PATH_CAP`] or
+/// an address in it does not decode, rather than a path with a gap in it.
+fn cycle_path_from_pb(path: Vec<pb::Addr>) -> Vec<Addr> {
+    if path.len() > CYCLE_PATH_CAP {
+        return Vec::new();
+    }
+    path.into_iter()
+        .map(addr_from_pb)
+        .collect::<anyhow::Result<_>>()
+        .unwrap_or_default()
+}
+
+/// The typed cycle the other side of the seam sent: a `CycleError` of
+/// `path`, which it carried typed, under `message`, its whole chain, cut to
+/// the sender's own context. The text never says "cyclic dependency
+/// detected" twice: the context is `message` without its trailing copy of the
+/// cycle's own text. Nothing is read back out of `message`; it is bounded as
+/// any text from the other side is.
+pub fn cycle_error(path: Vec<Addr>, message: &str) -> anyhow::Error {
+    let typed = anyhow::Error::new(hplugin::error::CycleError { path });
+    let own = hcore::hmemoizer::own_part(message, &typed.to_string());
     under_own_text(typed, own)
 }
 
@@ -2087,53 +2129,6 @@ fn under_own_text(typed: anyhow::Error, own: &str) -> anyhow::Error {
             &mut cut,
         ))
     }
-}
-
-/// What [`CycleError`](hplugin::error::CycleError) writes before its path.
-const CYCLE_TEXT: &str = "cyclic dependency detected";
-
-/// The typed cycle for `message`, the whole chain of an error that the other
-/// side of the seam flagged as a dependency cycle. The text never says
-/// "cyclic dependency detected" twice.
-///
-/// It is cut at its last "cyclic dependency detected", the cycle's own text.
-/// What is before that (without the `: ` separator) is the sender's context.
-/// What is after it is the cycle's path as the error writes it
-/// (` through //p:b`, `: //a → //b → //a`), parsed back, so the typed error
-/// names its path again. A tail that does not parse as a path keeps the whole
-/// text as the context, over a path-less cycle. Bounded as any text from the
-/// other side is.
-pub fn cycle_from_text(message: &str) -> anyhow::Error {
-    let (own, path) = message
-        .rsplit_once(CYCLE_TEXT)
-        .and_then(|(head, tail)| Some((trim_separator(head), cycle_path(tail)?)))
-        .unwrap_or((message, Vec::new()));
-    under_own_text(anyhow::Error::new(hplugin::error::CycleError { path }), own)
-}
-
-/// `head` without its trailing `: ` (or ` - `) separator.
-fn trim_separator(head: &str) -> &str {
-    let head = head.trim_end();
-    head.strip_suffix([':', '-']).unwrap_or(head).trim_end()
-}
-
-/// The path a `CycleError`'s text writes after [`CYCLE_TEXT`]: nothing,
-/// ` through <addr>`, or `: <addr> → <addr> …`. `None` for anything else, an
-/// address that does not parse, or a tail over the message cap.
-fn cycle_path(tail: &str) -> Option<Vec<Addr>> {
-    if tail.is_empty() {
-        return Some(Vec::new());
-    }
-    if tail.len() > hcore::diagnostic::MESSAGE_CAP {
-        return None;
-    }
-    if let Some(only) = tail.strip_prefix(" through ") {
-        return hmodel::htaddr::parse_addr(only).ok().map(|a| vec![a]);
-    }
-    tail.strip_prefix(": ")?
-        .split(" → ")
-        .map(|a| hmodel::htaddr::parse_addr(a).ok())
-        .collect()
 }
 
 /// [`error_from_pb_of`] for a caller that does not know the plugin's name.
@@ -5568,7 +5563,8 @@ nested: { a: 1, b: [x, y] }
 
     /// A cycle that crosses the seam says "cyclic dependency detected" once,
     /// with its path when the sender's error named one, under the sender's own
-    /// context. Text that does not end in a path it can read stays whole.
+    /// context. The path crosses typed, in `Error.path`: nothing is read back
+    /// out of the message (U44).
     #[test]
     fn a_wire_cycle_says_it_once_and_keeps_its_path() {
         use hplugin::error::CycleError;
@@ -5602,43 +5598,76 @@ nested: { a: 1, b: [x, y] }
                 "cyclic dependency detected: //p:a → //p:b → //p:a",
             ),
         ] {
-            let back = error_from_pb_of(wire(&sent), Stage::Eval, Some("p"));
+            let pb = wire(&sent);
+            assert_eq!(
+                pb.path,
+                path(&sent).iter().map(addr_to_pb).collect::<Vec<_>>(),
+                "the path is on the wire, typed: {want}"
+            );
+            let back = error_from_pb_of(pb, Stage::Eval, Some("p"));
             assert_eq!(format!("{back:#}"), want);
             assert_eq!(path(&back), path(&sent), "{want}");
             assert_eq!(
-                format!("{back:#}").matches(CYCLE_TEXT).count(),
+                format!("{back:#}")
+                    .matches("cyclic dependency detected")
+                    .count(),
                 1,
                 "{back:#}"
             );
         }
         // A bare cycle has no context frame of its own.
         assert_eq!(
-            cycle_from_text(&ring.to_string()).chain().count(),
+            cycle_error(ring.path.clone(), &ring.to_string())
+                .chain()
+                .count(),
             1,
             "a bare cycle"
         );
 
-        // A tail that is not a path the error writes keeps the text whole,
-        // bounded, over a path-less cycle.
-        for odd in [
-            "cyclic dependency detected through not an addr",
-            "cyclic dependency detected; somewhere",
-            "a loop, said differently",
-        ] {
-            let back = cycle_from_text(odd);
-            assert!(is_cycle(&back), "{odd}");
-            assert!(path(&back).is_empty(), "{odd}");
-            assert_eq!(
-                format!("{back:#}"),
-                format!("{odd}: cyclic dependency detected")
-            );
-        }
-        let long = format!(
-            "x: cyclic dependency detected: {}",
-            vec!["//p:a"; 1000].join(" → ")
+        let cycle_pb = |message: &str, path: Vec<pb::Addr>| pb::Error {
+            path,
+            ..crate::wire_error(pb::error::Kind::Cycle, message.to_owned())
+        };
+        // A message that reads as a path names none when the wire carries
+        // none: the text is context, never parsed.
+        let text = "listing: cyclic dependency detected: //p:a → //p:b → //p:a";
+        let back = error_from_pb_of(cycle_pb(text, Vec::new()), Stage::Eval, None);
+        assert!(is_cycle(&back), "{back:#}");
+        assert!(path(&back).is_empty(), "{back:#}");
+        assert_eq!(
+            format!("{back:#}"),
+            format!("{text}: cyclic dependency detected")
         );
-        let back = cycle_from_text(&long);
-        assert!(path(&back).is_empty(), "a tail over the cap is not parsed");
-        assert!(format!("{back:#}").len() < long.len(), "the text is capped");
+        // A path with text that says otherwise keeps the path, and the text
+        // as the sender's context.
+        let back = error_from_pb_of(
+            cycle_pb("a loop, said differently", vec![addr_to_pb(&addr("//p:b"))]),
+            Stage::Eval,
+            None,
+        );
+        assert_eq!(path(&back), [addr("//p:b")]);
+        assert_eq!(
+            format!("{back:#}"),
+            "a loop, said differently: cyclic dependency detected through //p:b"
+        );
+
+        // A path over the cap, or with an address that does not decode,
+        // crosses as a path-less cycle, its text kept and bounded.
+        let long = vec![addr_to_pb(&addr("//p:a")); CYCLE_PATH_CAP + 1];
+        let text = format!(
+            "x: cyclic dependency detected: {}",
+            vec!["//p:a"; CYCLE_PATH_CAP + 1].join(" → ")
+        );
+        let back = error_from_pb_of(cycle_pb(&text, long), Stage::Eval, None);
+        assert!(is_cycle(&back) && path(&back).is_empty(), "over the cap");
+        assert!(format!("{back:#}").len() < text.len(), "the text is capped");
+        let broken = vec![addr_to_pb(&addr("//p:a")), pb::Addr::default()];
+        let back = error_from_pb_of(cycle_pb("x", broken), Stage::Eval, None);
+        assert!(is_cycle(&back) && path(&back).is_empty(), "{back:#}");
+        assert_eq!(format!("{back:#}"), "x: cyclic dependency detected");
+
+        // Every other kind carries no path.
+        let other = anyhow::Error::new(ring).context("boom");
+        assert!(error_to_pb(pb::error::Kind::Other, &other).path.is_empty());
     }
 }

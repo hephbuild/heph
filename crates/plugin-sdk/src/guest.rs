@@ -36,9 +36,32 @@ impl GuestExecutor {
         Self { exec, plugin }
     }
 
-    fn failed(&self, callback: &str, cycle: bool, cancelled: bool, message: &str) -> anyhow::Error {
+    /// The error of `callback`'s failed outcome: `cycle` is the cycle's
+    /// path when the host's error was one.
+    fn failed(
+        &self,
+        callback: &str,
+        cycle: Option<&[StableAddr]>,
+        cancelled: bool,
+        message: &str,
+    ) -> anyhow::Error {
         callback_failed(callback, self.plugin.as_deref(), cycle, cancelled, message)
     }
+}
+
+/// The `Addr` of a seam [`StableAddr`], its parts as they are: the inverse of
+/// [`stable_addr`] (the host has its own copy).
+fn addr_from_stable(a: &StableAddr) -> Addr {
+    let args = a
+        .args
+        .iter()
+        .map(|arg| (arg.key.to_string(), arg.val.to_string()))
+        .collect();
+    Addr::new(
+        PkgBuf::from(a.package.to_string()),
+        a.name.to_string(),
+        args,
+    )
 }
 
 /// Build the seam's [`StableAddr`] from an `Addr` — no `//pkg:name` format.
@@ -102,17 +125,18 @@ pub(crate) fn callback_error(
 }
 
 /// [`callback_error`] for a callback that answered with its flags and text.
-/// A cycle keeps the host's text, with the cycle's path when it names one
-/// ([`cycle_from_text`](plugin_abi::convert::cycle_from_text)).
+/// A cycle is the host's path, which crossed typed, under the host's text as
+/// its context ([`cycle_error`](plugin_abi::convert::cycle_error)); nothing
+/// is read out of the text.
 fn callback_failed(
     callback: &str,
     plugin: Option<&str>,
-    cycle: bool,
+    cycle: Option<&[StableAddr]>,
     cancelled: bool,
     message: &str,
 ) -> anyhow::Error {
-    if cycle {
-        plugin_abi::convert::cycle_from_text(message)
+    if let Some(path) = cycle {
+        plugin_abi::convert::cycle_error(path.iter().map(addr_from_stable).collect(), message)
     } else if cancelled {
         anyhow::Error::new(hplugin::error::CancelledError)
     } else {
@@ -132,7 +156,7 @@ impl ProviderExecutor for GuestExecutor {
                     addr.clone(),
                 )))
             } else {
-                Err(self.failed("note_dep", false, r.cancelled, &r.message))
+                Err(self.failed("note_dep", None, r.cancelled, &r.message))
             }
         })
     }
@@ -158,7 +182,7 @@ impl ProviderExecutor for GuestExecutor {
                     addr.clone(),
                 )))
             } else {
-                Err(self.failed("result", false, r.cancelled, &r.message))
+                Err(self.failed("result", None, r.cancelled, &r.message))
             }
         })
     }
@@ -180,7 +204,8 @@ impl ProviderExecutor for GuestExecutor {
                 }
                 Ok(out)
             } else {
-                Err(self.failed("query", r.cycle, r.cancelled, &r.message))
+                let cycle = r.cycle.then_some(&r.cycle_path[..]);
+                Err(self.failed("query", cycle, r.cancelled, &r.message))
             }
         })
     }
@@ -200,7 +225,8 @@ impl ProviderExecutor for GuestExecutor {
                 }
                 Ok(out)
             } else {
-                Err(self.failed("states_under", r.cycle, r.cancelled, &r.message))
+                let cycle = r.cycle.then_some(&r.cycle_path[..]);
+                Err(self.failed("states_under", cycle, r.cancelled, &r.message))
             }
         })
     }

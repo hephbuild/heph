@@ -651,6 +651,7 @@ impl StableExecutor for HostExecutor {
                         cycle: false,
                         cancelled: false,
                         message: format!("matcher decode: {e:#}").into(),
+                        cycle_path: SVec::new(),
                         addrs: SVec::new(),
                     };
                 }
@@ -662,6 +663,7 @@ impl StableExecutor for HostExecutor {
                     cycle: false,
                     cancelled: false,
                     message: SString::new(),
+                    cycle_path: SVec::new(),
                     addrs: addrs.iter().map(|a| a.to_string().into()).collect(),
                 },
                 Err(e) => {
@@ -671,6 +673,7 @@ impl StableExecutor for HostExecutor {
                         cycle: f.cycle,
                         cancelled: f.cancelled,
                         message: f.message,
+                        cycle_path: f.cycle_path,
                         addrs: SVec::new(),
                     }
                 }
@@ -685,6 +688,7 @@ impl StableExecutor for HostExecutor {
                 cycle: false,
                 cancelled: false,
                 message: m.into(),
+                cycle_path: SVec::new(),
                 addrs: SVec::new(),
             },
         )))
@@ -700,6 +704,7 @@ impl StableExecutor for HostExecutor {
                     cycle: false,
                     cancelled: false,
                     message: SString::new(),
+                    cycle_path: SVec::new(),
                     states: states
                         .iter()
                         .map(|s| encode_svec(&convert::state_to_pb(s)))
@@ -712,6 +717,7 @@ impl StableExecutor for HostExecutor {
                         cycle: f.cycle,
                         cancelled: f.cancelled,
                         message: f.message,
+                        cycle_path: f.cycle_path,
                         states: SVec::new(),
                     }
                 }
@@ -726,6 +732,7 @@ impl StableExecutor for HostExecutor {
                 cycle: false,
                 cancelled: false,
                 message: m.into(),
+                cycle_path: SVec::new(),
                 states: SVec::new(),
             },
         )))
@@ -736,19 +743,42 @@ impl StableExecutor for HostExecutor {
 /// cycle or a cancellation when it is one (so the plugin returns it as
 /// `KIND_CYCLE` / `KIND_CANCELLED`, never as text), and otherwise its whole
 /// chain as the message (the host's own words; the guest names the callback).
+/// A cycle's path crosses typed in `cycle_path`, where the outcome has one.
 struct CallbackFailure {
     cycle: bool,
     cancelled: bool,
     message: SString,
+    cycle_path: SVec<StableAddr>,
 }
 
 impl CallbackFailure {
     fn of(e: &anyhow::Error) -> Self {
+        let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(e);
         Self {
-            cycle: convert::is_cycle(e),
+            cycle: cycle.is_some(),
             cancelled: hplugin::error::is_cancelled(e),
             message: hcore::hmemoizer::chain_message(e).into(),
+            cycle_path: cycle
+                .map(|c| c.path.iter().map(stable_addr).collect())
+                .unwrap_or_default(),
         }
+    }
+}
+
+/// The seam's [`StableAddr`] for `a`, its parts as they are: the inverse of
+/// [`addr_from_stable`] (the guest SDK has its own copy).
+fn stable_addr(a: &Addr) -> StableAddr {
+    StableAddr {
+        package: a.package.as_str().into(),
+        name: a.name.clone().into(),
+        args: a
+            .args
+            .iter()
+            .map(|(k, v)| crate::abi::StableArg {
+                key: k.clone().into(),
+                val: v.clone().into(),
+            })
+            .collect(),
     }
 }
 
