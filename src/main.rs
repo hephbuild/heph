@@ -5,7 +5,7 @@ use heph::log;
 use heph::tui::session::{SessionRoot, SessionSlot};
 use std::process::ExitCode;
 use std::sync::Arc;
-use tracing::error;
+use tracing::{error, warn};
 
 use heph::diag;
 mod pprof_dump;
@@ -216,10 +216,23 @@ fn main() -> ExitCode {
         }
         e.exit()
     });
-    let cli = match Cli::from_arg_matches(&matches) {
+    let mut cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    // A build flag on a command that builds nothing is accepted for one
+    // release: named in a warning, then dropped, so `-j 4 --resource cpu=8`
+    // or `--pprof-cpu` does nothing there (D7).
+    if let Some((command, given)) = cli.command.ignored_build_flags() {
+        // Once per flag: `given` holds each flag once, however often it
+        // was repeated. stderr only, so a `--json` stdout stays a document.
+        for flag in given {
+            warn!(
+                "`{flag}` has no effect on `heph {command}` and will be refused in a future release"
+            );
+        }
+        cli.global = GlobalOptions::unset();
+    }
     // `--fields help`: the command's field table on stdout, exit 0, before
     // anything starts. clap cannot print it from the value parser (its help
     // errors are rendered with an `error:` prefix).
