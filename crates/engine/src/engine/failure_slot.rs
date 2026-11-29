@@ -373,7 +373,8 @@ pub struct FailureSlots {
     known: tokio::sync::OnceCell<std::sync::Mutex<HashSet<String>>>,
     /// Each source file's slot (`file:` manifests), known or with a claim
     /// write in flight: the packages and provider it lists. Filled with
-    /// `known`, and by [`write_claim`] when it registers (CQ-4); a target
+    /// `known`, and by [`write_claim`] when it registers (CQ-4), then set to
+    /// what is on disk once it has written ([`Self::follow_disk`]); a target
     /// that says the file evaluated again ([`FileSlot::cleared_by`]) clears
     /// it ([`clear`](Self::clear)).
     file_slots: std::sync::Mutex<HashMap<String, FileSlot>>,
@@ -598,30 +599,28 @@ impl FailureSlots {
         }
     }
 
-    /// Undo a file claim's `file_slots` entry when its write built no slot:
-    /// nothing is on disk to clear, and the entry would defeat `clear`'s
-    /// empty fast path. Kept when the file has a slot this engine knows of,
-    /// or when another claim of it is still in flight (this one is still
-    /// counted: the caller holds its [`Claimed`]).
+    /// Set the file key `key`'s `file_slots` entry to the slot on disk
+    /// (`on_disk`, `None` when there is none), after a claim of the file
+    /// wrote under the slot's exclusion. The entry was the last registered
+    /// claim's, and the disk is the last written one's: they differ when
+    /// claims take the exclusion in another order than they registered, or
+    /// when a write fails over an older slot. No entry for no slot keeps
+    /// `clear`'s empty fast path.
     ///
-    /// One case keeps an entry with nothing on disk: a clear that ran while
-    /// this claim was registered keeps the key in `known`
-    /// ([`Self::forget_removed`] sees the claim busy), so a write that then fails leaves both entries.
-    /// The cost is one remove that finds nothing on a later clear, so it is
-    /// accepted rather than tracked with a flag.
-    fn forget_file_claim(&self, key: &str) {
-        let known = self
-            .known
-            .get()
-            .map(|k| k.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        if known.as_ref().is_some_and(|k| k.contains(key)) {
-            return;
-        }
+    /// Left as it is while another claim of the file is registered (this
+    /// one is still counted: the caller holds its [`Claimed`]). That claim
+    /// writes after this one, and sets the entry when it has; until then
+    /// the entry is its registration, which a clear can already find
+    /// (CQ-4).
+    fn follow_disk(&self, key: &str, on_disk: Option<FileSlot>) {
         let mut files = self.lock_file_slots();
         if self.lock_claims().get(key).is_some_and(|c| c.n > 1) {
             return;
         }
-        files.remove(key);
+        match on_disk {
+            Some(slot) => files.insert(key.to_owned(), slot),
+            None => files.remove(key),
+        };
     }
 
     /// Remove `addr`'s slot, if this engine knows of one. The first call lists
@@ -1006,7 +1005,14 @@ pub(crate) fn write_claim(
 ) {
     let key = claim.key();
     let slots = &engine.failure_slots;
-    let is_file = matches!(claim.culprit, hplugin::error::Culprit::File(_));
+    let file_slot = match &claim.culprit {
+        hplugin::error::Culprit::File(rel) => Some(FileSlot {
+            file: rel.clone(),
+            packages: claim.packages.clone(),
+            provider: claim.provider.clone(),
+        }),
+        hplugin::error::Culprit::Target(_) => None,
+    };
     // Counted before the file goes into `file_slots`: a clear that finds the
     // file there finds it busy too, and a clear that comes after the insert
     // sees a write pending, so its empty fast path does not skip it.
@@ -1014,15 +1020,8 @@ pub(crate) fn write_claim(
     let claimed = Claimed::new(Arc::clone(&slots.claims), key.clone());
     // A file's slot is clearable from now, not from when it lands: a clear
     // that comes first finds it, and waits for it (CQ-4).
-    if let hplugin::error::Culprit::File(rel) = &claim.culprit {
-        slots.lock_file_slots().insert(
-            key.clone(),
-            FileSlot {
-                file: rel.clone(),
-                packages: claim.packages.clone(),
-                provider: claim.provider.clone(),
-            },
-        );
+    if let Some(slot) = &file_slot {
+        slots.lock_file_slots().insert(key.clone(), slot.clone());
         #[cfg(test)]
         if let Some(hook) = slots
             .after_file_insert
@@ -1046,9 +1045,14 @@ pub(crate) fn write_claim(
                 // Lowered first, while the exclusion is still held.
                 let _claimed = claimed;
                 let root = engine.failure_slots.root.clone();
-                let (new_slot, key) =
-                    hcore::blocking::run(move || (write_claim_logged(&root, &key, &claim), key))
-                        .await;
+                let (new_slot, on_disk, key) = hcore::blocking::run(move || {
+                    let (new_slot, on_disk) = write_claim_landed(&root, &key, &claim, file_slot);
+                    (new_slot, on_disk, key)
+                })
+                .await;
+                if let Some(on_disk) = on_disk {
+                    engine.failure_slots.follow_disk(&key, on_disk);
+                }
                 if new_slot {
                     engine
                         .failure_slots
@@ -1057,8 +1061,6 @@ pub(crate) fn write_claim(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(key);
-                } else if is_file {
-                    engine.failure_slots.forget_file_claim(&key);
                 }
             });
         }
@@ -1066,18 +1068,39 @@ pub(crate) fn write_claim(
             let _registered = registered;
             let _excl = held.unwrap_or_else(|| lock.blocking_lock_owned());
             let _claimed = claimed;
-            if write_claim_logged(&slots.root, &key, &claim) {
-                if let Some(known) = slots.known.get() {
-                    known
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(key);
-                }
-            } else if is_file {
-                slots.forget_file_claim(&key);
+            let (new_slot, on_disk) = write_claim_landed(&slots.root, &key, &claim, file_slot);
+            if let Some(on_disk) = on_disk {
+                slots.follow_disk(&key, on_disk);
+            }
+            if new_slot && let Some(known) = slots.known.get() {
+                known
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(key);
             }
         }
     }
+}
+
+/// [`write_claim_logged`], and for a file claim (`file`, its own slot) the
+/// file slot the write leaves on disk ([`FailureSlots::follow_disk`]): its
+/// own when it built one, else whatever older slot is still there. Never
+/// fails: it logs.
+fn write_claim_landed(
+    root: &Path,
+    key: &str,
+    claim: &ClaimWrite,
+    file: Option<FileSlot>,
+) -> (bool, Option<Option<FileSlot>>) {
+    let new_slot = write_claim_logged(root, key, claim);
+    let on_disk = file.map(|own| {
+        if new_slot {
+            Some(own)
+        } else {
+            read_any_manifest(&root.join(key)).and_then(file_slot_of)
+        }
+    });
+    (new_slot, on_disk)
 }
 
 /// [`write_claim_files`], under the slot's exclusion. Never fails: it logs.
@@ -1673,20 +1696,21 @@ fn list_slots(root: &Path) -> (HashSet<String>, HashMap<String, FileSlot>) {
     let files = slots
         .iter()
         .filter(|n| n.starts_with("file_"))
-        .filter_map(|n| {
-            let m = read_any_manifest(&root.join(n))?;
-            let file = m.addr.strip_prefix(FILE_ADDR_PREFIX)?;
-            (!m.packages.is_empty()).then(|| {
-                let slot = FileSlot {
-                    file: file.into(),
-                    packages: m.packages,
-                    provider: m.provider,
-                };
-                (n.clone(), slot)
-            })
-        })
+        .filter_map(|n| Some((n.clone(), file_slot_of(read_any_manifest(&root.join(n))?)?)))
         .collect();
     (slots, files)
+}
+
+/// What a clear needs of a source file slot's manifest `m`. `None` when it
+/// is not a file's, or lists no package: no target's clear can take it
+/// (it is gc's).
+fn file_slot_of(m: SlotManifest) -> Option<FileSlot> {
+    let file = m.addr.strip_prefix(FILE_ADDR_PREFIX)?;
+    (!m.packages.is_empty()).then(|| FileSlot {
+        file: file.into(),
+        packages: m.packages,
+        provider: m.provider,
+    })
 }
 
 #[cfg(test)]
@@ -2890,6 +2914,99 @@ mod tests {
             slots.read_file("d/BUILD").map(|m| m.packages),
             Some(vec!["b".to_owned()]),
             "the clear through //a removed the slot //b's claim wrote"
+        );
+        Ok(())
+    }
+
+    /// CQ MINOR 3: two claims of a file that write in another order than
+    /// they registered. The first registers while the exclusion is held, so
+    /// it queues only when its task runs; the second takes the free
+    /// exclusion at once and writes first. The disk is then the first
+    /// claim's (`a`), and `file_slots` follows it: a target of `a` clears
+    /// the slot.
+    #[tokio::test]
+    async fn file_slots_follow_claims_written_out_of_order() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(crate::engine::Engine::new(
+            crate::engine::Config::for_tests(root.path()),
+        )?);
+        let slots = &engine.failure_slots;
+        slots.clear(&addr("//nothing:t"), || None).await;
+        let busy = slots.slot_lock(&file_key("d/BUILD")).lock_owned().await;
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            d_build_claim_of("a"),
+        );
+        drop(busy);
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            d_build_claim_of("b"),
+        );
+        slots.writes_drained().await;
+        assert_eq!(
+            slots.read_file("d/BUILD").map(|m| m.packages),
+            Some(vec!["a".to_owned()]),
+            "the claims did not write out of order"
+        );
+        slots
+            .clear(&addr("//a:t"), || resolved("bf", Some("a/BUILD")))
+            .await;
+        assert_eq!(
+            slots.read_file("d/BUILD"),
+            None,
+            "file_slots kept the last registered claim, not the slot on disk"
+        );
+        Ok(())
+    }
+
+    /// CQ MINOR 3: a file claim whose write fails over an older slot of the
+    /// file puts back that slot's entry: the older slot is what is on disk,
+    /// and a target of its package clears it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_file_claim_write_restores_the_slot_on_disk() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(crate::engine::Engine::new(
+            crate::engine::Config::for_tests(root.path()),
+        )?);
+        let slots = &engine.failure_slots;
+        slots.clear(&addr("//nothing:t"), || None).await;
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            d_build_claim_of("a"),
+        );
+        slots.writes_drained().await;
+        assert!(slots.read_file("d/BUILD").is_some());
+        // No new slot can be built in a read-only `failures/`.
+        let perms = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(slots.root(), perms(0o555))?;
+        if std::fs::create_dir(slots.root().join(".probe")).is_ok() {
+            std::fs::set_permissions(slots.root(), perms(0o755))?;
+            eprintln!("skipped: a read-only directory is writable here (root?)");
+            return Ok(());
+        }
+        write_claim(
+            Arc::clone(&engine),
+            PendingCounter::default(),
+            d_build_claim_of("b"),
+        );
+        slots.writes_drained().await;
+        std::fs::set_permissions(slots.root(), perms(0o755))?;
+        assert_eq!(
+            slots.read_file("d/BUILD").map(|m| m.packages),
+            Some(vec!["a".to_owned()])
+        );
+        slots
+            .clear(&addr("//a:t"), || resolved("bf", Some("a/BUILD")))
+            .await;
+        assert_eq!(
+            slots.read_file("d/BUILD"),
+            None,
+            "the failed write left its own registration in file_slots"
         );
         Ok(())
     }
