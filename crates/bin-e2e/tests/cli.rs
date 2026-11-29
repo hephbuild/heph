@@ -412,7 +412,10 @@ fn log_follow_dies_of_sigterm() {
         while let Ok(n @ 1..) = stdout.read(&mut buf) {
             seen.extend_from_slice(buf.get(..n).unwrap_or_default());
             if seen.starts_with(b"started\n") {
-                drop(tx.send(()));
+                // The test may have stopped waiting; keep draining anyway.
+                if tx.send(()).is_err() {
+                    continue;
+                }
             }
         }
     });
