@@ -13,20 +13,17 @@ use crate::tui::{self, App, AppContext, LogSink};
 
 #[derive(clap::Args, Clone)]
 pub struct GcArgs {
-    /// Cap the total size of persistent scratch caches, e.g. `50GiB`. Least
-    /// recently used caches are dropped whole until the store fits.
+    /// Cap the total size of persistent scratch caches, e.g. `50GiB`
     ///
-    /// Whole caches, never partial trims: heph cannot know which of a foreign
-    /// tool's entries are hot, and guessing would degrade a cache while claiming
-    /// to manage it. The next build repopulates what it actually needs.
+    /// Least recently used caches are dropped whole until the store fits; see docs/SCRATCH.md.
     #[arg(long = "scratch-max-size", value_name = "SIZE")]
     pub scratch_max_size: Option<String>,
     /// Drop scratch caches untouched for longer than this many days.
     #[arg(long = "scratch-max-age-days", value_name = "DAYS")]
     pub scratch_max_age_days: Option<u64>,
-    /// Drop a target's last-failure log (`<home>/failures/`) older than this
-    /// many days. `0` drops every failure log. Logs of targets that no longer
-    /// exist are dropped whatever their age.
+    /// Drop a target's last-failure log (`<home>/failures/`) older than this many days; `0` drops all
+    ///
+    /// Logs of targets that no longer exist are dropped whatever their age.
     #[arg(
         long = "failure-max-age-days",
         value_name = "DAYS",
