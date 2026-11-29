@@ -369,8 +369,13 @@ pub(crate) struct Fill<'a> {
 pub struct FailureSlots {
     root: PathBuf,
     /// Slot names this engine knows exist: what `failures/` held when it was
-    /// first listed, plus the slots filled since. Listed on first use.
-    known: tokio::sync::OnceCell<std::sync::Mutex<HashSet<String>>>,
+    /// first listed ([`listed`](Self::listed)), plus the slots filled before
+    /// or after that. Read only once listed ([`known`](Self::known)); a
+    /// write lands whenever it comes, so a slot written while the listing
+    /// runs is never lost between the two.
+    known: std::sync::Mutex<HashSet<String>>,
+    /// Set once `failures/` is listed into `known`, on first use.
+    listed: tokio::sync::OnceCell<()>,
     /// Each source file's slot (`file:` manifests), known or with a claim
     /// write in flight: the packages and provider it lists. Filled with
     /// `known`, and by [`write_claim`] when it registers (CQ-4), then set to
@@ -449,7 +454,8 @@ impl FailureSlots {
     pub fn new(home: &Path) -> Self {
         Self {
             root: home.join(FAILURES_DIR),
-            known: tokio::sync::OnceCell::new(),
+            known: std::sync::Mutex::default(),
+            listed: tokio::sync::OnceCell::new(),
             file_slots: std::sync::Mutex::default(),
             writes: PendingCounter::default(),
             claims: Arc::default(),
@@ -572,7 +578,7 @@ impl FailureSlots {
 
     /// The slots this engine knows of, listing `failures/` on first use.
     async fn known(&self) -> &std::sync::Mutex<HashSet<String>> {
-        self.known
+        self.listed
             .get_or_init(|| async {
                 let root = self.root.clone();
                 let (slots, files) = hcore::blocking::run(move || list_slots(&root)).await;
@@ -582,9 +588,13 @@ impl FailureSlots {
                     map.entry(k).or_insert(f);
                 }
                 drop(map);
-                std::sync::Mutex::new(slots)
+                self.known
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(slots);
             })
-            .await
+            .await;
+        &self.known
     }
 
     fn lock_file_slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, FileSlot>> {
@@ -600,19 +610,23 @@ impl FailureSlots {
     /// file map until [`clear`](Self::clear) has removed them. With them, the
     /// spec they were selected by, which `clear` checks each one against
     /// again before it removes it.
+    ///
+    /// `spec` is asked with none of the slots' locks held: it reads the
+    /// request's spec memo, which has locks of its own. What changes in the
+    /// file map meanwhile is the recheck's.
     fn files_of(
         &self,
         package: &str,
         spec: impl FnOnce() -> Option<Arc<EngineTargetSpec>>,
     ) -> (Vec<String>, Option<Arc<EngineTargetSpec>>) {
-        let files = self.lock_file_slots();
-        if files.is_empty() {
+        if self.lock_file_slots().is_empty() {
             return (Vec::new(), None);
         }
         let Some(spec) = spec() else {
             return (Vec::new(), None);
         };
-        let keys = files
+        let keys = self
+            .lock_file_slots()
             .iter()
             .filter(|(_, f)| f.cleared_by(&spec, package))
             .map(|(k, _)| k.clone())
@@ -663,8 +677,12 @@ impl FailureSlots {
     /// lookup, never a syscall. Best-effort: a failure to remove is logged.
     ///
     /// A claim write registered for the slot before this call
-    /// ([`write_claim`]) lands first, and is then removed with it. The wait
-    /// is for that key's claims only. A slot leaves this engine's record
+    /// ([`write_claim`]) lands first, and is then removed with it; so is
+    /// every claim of the key that registers while the clear waits, since
+    /// the wait lasts until none is registered ([`Self::exclusive`]). A
+    /// source file's slot that a claim replaced meanwhile is removed only
+    /// if it still says the file evaluated again. The wait is for the
+    /// clear's own keys' claims only. A slot leaves this engine's record
     /// only once it is removed, so a clear dropped while it waits leaves
     /// the slot for the next one. One dropped while it removes lets the
     /// removal finish with the exclusion held, and the key stays recorded:
@@ -678,7 +696,7 @@ impl FailureSlots {
         let known = self.known().await;
         let pending = self.writes.load(std::sync::atomic::Ordering::Acquire) > 0;
         let package = addr.package.as_str();
-        let (files, spec, target) = {
+        let target = {
             let set = known
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -686,11 +704,10 @@ impl FailureSlots {
             if set.is_empty() && !pending {
                 return;
             }
-            let (files, spec) = self.files_of(package, spec);
             let key = addr_key(addr);
-            let target = (set.contains(&key) || (pending && self.slot_busy(&key))).then_some(key);
-            (files, spec, target)
+            (set.contains(&key) || (pending && self.slot_busy(&key))).then_some(key)
         };
+        let (files, spec) = self.files_of(package, spec);
         // A file key with the spec that selected it; the target's own key
         // with none.
         let keys = files
@@ -1123,8 +1140,11 @@ pub(crate) fn write_claim(
             if let Some(on_disk) = on_disk {
                 slots.follow_disk(&key, on_disk);
             }
-            if new_slot && let Some(known) = slots.known.get() {
-                known
+            // Listed or not: a listing that runs now merges into the same
+            // set, so neither loses the key.
+            if new_slot {
+                slots
+                    .known
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(key);
