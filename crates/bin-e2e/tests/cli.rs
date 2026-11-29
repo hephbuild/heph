@@ -85,8 +85,10 @@ fn hcore_dev_version() -> &'static str {
 /// A target that exits non-zero must make `heph` exit non-zero. The mapping
 /// from a failed build to `ExitCode` lives in `main`, past the last function an
 /// in-process test can call.
+///
+/// U8, F7, D7: exit 1, whatever the target's own code (3 here).
 #[test]
-fn failing_target_exits_nonzero() {
+fn target_failure_exits_1() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
     ws.write(
@@ -97,9 +99,10 @@ fn failing_target_exits_nonzero() {
 
     let out = ws.run(&dist, &["run", "//pkg:boom"]).expect("run");
 
-    assert!(
-        !out.status.success(),
-        "a failing target must not exit 0: {}",
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a failing target exits 1: {}",
         describe(&out)
     );
 }
@@ -369,6 +372,222 @@ fn sigterm_cancels_when_sighup_inherited_ignored() {
     common::signal(run.pid(), libc::SIGTERM);
     let status = run.wait();
     assert_eq!(status.code(), Some(130), "{}", run.stderr());
+}
+
+/// `abc` exists; the tests below misspell it `abd`.
+const NEAR_MISS_BUILD: &str = "target(name = \"abc\", driver = \"bash\", run = \"true\")\n";
+
+/// A workspace whose `pkg` holds `NEAR_MISS_BUILD`.
+fn near_miss_ws() -> Workspace {
+    let ws = Workspace::new().expect("workspace");
+    ws.write("pkg/BUILD", NEAR_MISS_BUILD).expect("write BUILD");
+    ws
+}
+
+/// D7, GRAPH-12: `heph query` of an exact address that names no target is
+/// an error, exit 1, with the did-you-mean, not an empty answer that exits 0.
+#[test]
+fn query_missing_exact_addr_exits_1_with_suggestion() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    let out = ws.run(&dist, &["query", "//pkg:abd"]).expect("query");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(out.stdout.is_empty(), "{}", describe(&out));
+    assert!(
+        stderr.contains("error: no target `abd` in package //pkg")
+            && stderr.contains("did you mean `//pkg:abc`?"),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// The same under `--json`: `[]` on stdout, since nothing matched, and
+/// exit 1.
+#[test]
+fn query_json_missing_prints_empty_list_exits_1() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    let out = ws
+        .run(&dist, &["query", "--json", "//pkg:abd"])
+        .expect("query");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", describe(&out)));
+    assert!(rows.is_empty(), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("error: no target `abd`"),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// `inspect revdeps` of a target that does not exist fails up front
+/// instead of listing no referrers, exit 0.
+#[test]
+fn inspect_revdeps_missing_exits_1() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    let out = ws
+        .run(&dist, &["inspect", "revdeps", "//pkg:abd"])
+        .expect("inspect revdeps");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(out.stdout.is_empty(), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("did you mean `//pkg:abc`?"),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// An address that a composite `-e` names fails `run` and `query` when it
+/// names no target; it used to be dropped, and the rest ran, exit 0. One
+/// under a `!` excludes nothing and is not an error.
+#[test]
+fn unmatched_e_term_exits_1() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    for cmd in ["run", "query"] {
+        let out = ws
+            .run(&dist, &[cmd, "-e", "//pkg:abc || //pkg:abd"])
+            .expect(cmd);
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {}", describe(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("error: no target `abd` in package //pkg"),
+            "{cmd}: {}",
+            describe(&out)
+        );
+        // `--json`: `[]`, a whole list, since nothing matched.
+        let out = ws
+            .run(&dist, &[cmd, "--json", "-e", "//pkg:abc || //pkg:abd"])
+            .expect(cmd);
+        assert_eq!(out.status.code(), Some(1), "{cmd}: {}", describe(&out));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim_end(),
+            "[]",
+            "{cmd}: {}",
+            describe(&out)
+        );
+    }
+    let out = ws
+        .run(&dist, &["run", "-e", "//pkg:abc && !//pkg:abd"])
+        .expect("run");
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+}
+
+/// U15, D7: a plugin that does not load fails the command, exit 1, naming
+/// it; never a workspace with that plugin's targets silently missing.
+#[test]
+fn plugin_load_failure_exits_1() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    ws.config(&format!(
+        "{}  - path: ./nope-plugin.json\n",
+        common::BASE_CONFIG
+    ))
+    .expect("config");
+    let out = ws.run(&dist, &["run", "//pkg:abc"]).expect("run");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nope-plugin.json"),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// Clap's own usage errors keep their 2: the one code D7 does not flatten.
+#[test]
+fn clap_usage_error_exits_2() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    let out = ws
+        .run(&dist, &["run", "--no-such-flag", "//pkg:abc"])
+        .expect("run");
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+}
+
+/// U8, F7: a BUILD file that does not evaluate fails the run, exit 1.
+#[test]
+fn eval_error_exits_1() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    ws.write("d/BUILD", BROKEN_BUILD).expect("write BUILD");
+    let out = ws.run(&dist, &["run", "//d:t"]).expect("run");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+}
+
+/// U8, F7: `heph run` of a target that does not exist, exit 1.
+#[test]
+fn not_found_exits_1() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    let out = ws.run(&dist, &["run", "//pkg:abd"]).expect("run");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+}
+
+/// U8, F7: a `.hephconfig` that does not parse, exit 1 (not clap's 2).
+#[test]
+fn bad_config_exits_1() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    ws.config("pluginz: []\n").expect("config");
+    let out = ws.run(&dist, &["run", "//pkg:abc"]).expect("run");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pluginz"),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// U8, F7: a command that needs a workspace, run outside one, exit 1.
+#[test]
+fn no_workspace_exits_1() {
+    let dist = Dist::locate();
+    let ws = near_miss_ws();
+    let outside = tempfile::tempdir().expect("tempdir");
+    let child = ws
+        .cmd(&dist, &["run", "//pkg:abc"])
+        .current_dir(outside.path())
+        .env("HEPH_CWD", outside.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn heph");
+    let out = common::wait_output(child, common::RUN_DEADLINE).expect("run");
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+}
+
+/// U19: a builtin utility is the tool a target's script runs, not heph, so
+/// its own exit code reaches the shell, through both entry points: `false`
+/// exits 1, and a program `env` cannot find exits 127. A name that is no
+/// utility is 127 under `__coreutils` (the shell's "not found"), and heph's
+/// own error, 1, under `tool coreutils run`.
+#[test]
+fn coreutils_applet_keeps_its_exit_code() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    for (args, code) in [
+        (&["__coreutils", "false"][..], 1),
+        (&["__coreutils", "env", "/nonexistent/prog"], 127),
+        (&["__coreutils", "nosuch"], 127),
+        (&["tool", "coreutils", "run", "false"], 1),
+        (
+            &["tool", "coreutils", "run", "env", "/nonexistent/prog"],
+            127,
+        ),
+        (&["tool", "coreutils", "run", "nosuch"], 1),
+    ] {
+        let out = ws.run(&dist, args).expect("run");
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args:?}: {}",
+            describe(&out)
+        );
+    }
 }
 
 /// `heph run <addr>` started with SIGHUP ignored, as `nohup` starts it.
