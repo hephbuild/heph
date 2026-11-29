@@ -55,8 +55,9 @@ fn describe(out: &Output) -> String {
 #[test]
 fn missing_target_same_message_in_every_inspect_and_log() {
     let ws = workspace(CONFIG);
-    let commands: [&[&str]; 9] = [
+    let commands: [&[&str]; 10] = [
         &["inspect", "spec", "//p:abd"],
+        &["inspect", "failure", "//p:abd"],
         &["inspect", "def", "//p:abd"],
         &["inspect", "deps", "//p:abd"],
         &["inspect", "hashin", "//p:abd"],
@@ -83,6 +84,30 @@ fn missing_target_same_message_in_every_inspect_and_log() {
             Some(first) => assert_eq!(&stderr, first, "{what}"),
         }
     }
+}
+
+/// `inspect failure --json`'s `null` is told apart by the exit code: 1 with
+/// `error: no target …` for a target that does not exist, 0 with nothing on
+/// stderr for one that exists and has no recorded failure.
+#[test]
+fn inspect_failure_json_null_exit_tells_missing_from_no_record() {
+    let ws = workspace(CONFIG);
+    let out = run(ws.path(), &["inspect", "failure", "--json", "//p:abd"]);
+    let what = describe(&out);
+    assert_eq!(out.status.code(), Some(1), "{what}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "null\n", "{what}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("error: no target `abd` in package //p\n")
+            && stderr.contains("did you mean `//p:abc`?"),
+        "{what}"
+    );
+
+    let out = run(ws.path(), &["inspect", "failure", "--json", "//p:abc"]);
+    let what = describe(&out);
+    assert_eq!(out.status.code(), Some(0), "{what}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "null\n", "{what}");
+    assert!(out.stderr.is_empty(), "{what}");
 }
 
 /// GRAPH-17: `inspect deps` of a target with a missing dep lists its refs,
