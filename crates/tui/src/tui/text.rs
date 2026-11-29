@@ -838,6 +838,25 @@ mod tests {
                 false,
                 "\\x1b[31mred\\x1b[0m",
             ),
+            // The colours targets print, each kept as it is on a tty.
+            (
+                "bold red kept",
+                "\x1b[1;31mred",
+                true,
+                "\x1b[1;31mred\x1b[0m",
+            ),
+            (
+                "256 colour kept",
+                "\x1b[38;5;196mred",
+                true,
+                "\x1b[38;5;196mred\x1b[0m",
+            ),
+            (
+                "truecolor kept",
+                "\x1b[38;2;255;128;0morange",
+                true,
+                "\x1b[38;2;255;128;0morange\x1b[0m",
+            ),
             ("cr escaped", "10%\r20%\r30%\n", true, "10%\\r20%\\r30%\n"),
             (
                 "alternate screen escaped",
