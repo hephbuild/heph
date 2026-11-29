@@ -52,12 +52,12 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverSchema,
     ParseRequest, ParseResponse, Resources, RunStdio, TargetAddr,
 };
-use plugin_sdk::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
 use hplugin::provider::{
     ConfigRequest as ProviderConfigRequest, ConfigResponse as ProviderConfigResponse, GetError,
     GetRequest, GetResponse, ListPackageResponse, ListPackagesRequest, ListRequest, ListResponse,
     ProbeRequest, ProbeResponse, Provider,
 };
+use plugin_sdk::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
 use plugin_sdk::stabby::{create_entry, make_dyn_plugin_provider, named_managed_driver};
 use std::ffi::OsString;
