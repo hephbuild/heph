@@ -3084,9 +3084,12 @@ impl CIAppView for CiProgressView {
                 let block = match failure {
                     // A process that failed while its output streamed: the
                     // CLI's wrapper printed its one line right after that
-                    // output (D6.1c). It is still a culprit for the totals.
-                    Some(rec) if rec.told_streamed() => String::new(),
-                    Some(rec) => crate::tui::failure_report::render_box(rec, &self.render_ctx()),
+                    // output (D6.1c), so only what failed after its exit is
+                    // printed, no box (U43). It is still a culprit for the
+                    // totals.
+                    Some(rec) => {
+                        crate::tui::failure_report::render_failure(rec, &self.render_ctx())
+                    }
                     None => with_left_behind(
                         live_failure_block(
                             addr,
@@ -5143,7 +5146,9 @@ mod tests {
     /// its output streamed was told in the CLI's one line, so the view prints
     /// no box for it, yet still counts it in the totals line. One that
     /// streamed and then failed after the run (its outputs, the cache store)
-    /// gets its box, and so does one that failed before it ran.
+    /// gets its box, and so does one that failed before it ran. One whose
+    /// failure_out was not kept after the exit gets the line naming that,
+    /// and no box (U43).
     #[test]
     fn ci_view_told_streamed_no_box_but_counted() {
         let run = |events: &[BuildEventKind]| -> Vec<String> {
@@ -5169,18 +5174,83 @@ mod tests {
             rec.failed_in = failed_in;
             failed_end_with(addr, rec)
         };
+        // U43: a streamed exec failure whose failure_out was not kept: its
+        // line of its own, still no box.
+        let not_kept = {
+            let mut rec = record_of("//a:kept", "//a:kept message");
+            rec.streamed = true;
+            rec.failed_in = hcore::events::FailedIn::Exec;
+            rec.left_behind = Some(hcore::events::LeftBehindData {
+                outputs_not_kept: Some("create output tar: Not a directory".into()),
+                ..hcore::events::LeftBehindData::default()
+            });
+            failed_end_with("//a:kept", rec)
+        };
+        // FQ: and one whose in_place write-back wrote fixes, one that wrote
+        // none and says why: each its lines, no box.
+        let with_fixes = |addr: &str, fixes| {
+            let mut rec = record_of(addr, &format!("{addr} message"));
+            rec.streamed = true;
+            rec.failed_in = hcore::events::FailedIn::Exec;
+            rec.left_behind = Some(hcore::events::LeftBehindData {
+                fixes: Some(fixes),
+                ..hcore::events::LeftBehindData::default()
+            });
+            failed_end_with(addr, rec)
+        };
+        let written = with_fixes(
+            "//a:fixed",
+            hcore::events::FixesData::Written {
+                root: "/w".into(),
+                paths: vec!["a/src.txt".into()],
+                list: None,
+                paths_more: 0,
+            },
+        );
+        let not_written = with_fixes(
+            "//a:unfixed",
+            hcore::events::FixesData::NotWritten {
+                reason: hcore::events::WRITE_FAILED_REASON.into(),
+                detail: Some("permission denied".into()),
+            },
+        );
         let lines = run(&[
             streamed("//a:exec", hcore::events::FailedIn::Exec),
             streamed("//a:after", hcore::events::FailedIn::AfterRun),
             streamed("//a:before", hcore::events::FailedIn::BeforeRun),
+            not_kept,
+            written,
+            not_written,
         ]);
         let all = lines.concat();
         assert!(!all.contains("//a:exec message"), "a told box: {lines:#?}");
         assert!(all.contains("//a:after message"), "{lines:#?}");
         assert!(all.contains("//a:before message"), "{lines:#?}");
+        assert!(
+            all.contains("✗ //a:kept · failure_out not kept: create output tar: Not a directory\n"),
+            "{lines:#?}"
+        );
+        assert!(!all.contains("//a:kept message"), "a told box: {lines:#?}");
+        assert!(
+            all.contains("✗ //a:fixed · fixes written, target still failed"),
+            "{lines:#?}"
+        );
+        assert!(all.contains("\n    a/src.txt\n"), "{lines:#?}");
+        assert!(
+            all.contains(
+                "✗ //a:unfixed · fixes not written: the write failed: permission denied\n"
+            ),
+            "{lines:#?}"
+        );
+        for told in ["//a:fixed message", "//a:unfixed message"] {
+            assert!(!all.contains(told), "a told box: {lines:#?}");
+        }
         assert_eq!(
             lines.last().map(String::as_str),
-            Some("3 failed: //a:exec, //a:after, //a:before\n"),
+            Some(
+                "6 failed: //a:exec, //a:after, //a:before, //a:kept, //a:fixed +1 more \
+                 (heph inspect failure --json <addr>)\n"
+            ),
             "{lines:#?}"
         );
     }

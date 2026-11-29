@@ -980,6 +980,67 @@ pub fn failure_out_tar(err: &anyhow::Error) -> Option<&OutputArtifact> {
     })
 }
 
+/// Keeping a failed run's `failure_out` matches failed (I7): the one
+/// context line its error gets, `failure_out not kept: <why>`, from the
+/// managed layer's pack or the engine's unpack into the slot. Typed so the
+/// failure's record carries why
+/// ([`LeftBehindData::outputs_not_kept`](hcore::events::LeftBehindData::outputs_not_kept)),
+/// which a streamed run tells in a line of its own (U43). Never hashed.
+#[derive(Debug, Clone)]
+pub struct FailureOutNotKept(pub String);
+
+impl fmt::Display for FailureOutNotKept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "failure_out not kept: {}", self.0)
+    }
+}
+
+/// Why `err`'s `failure_out` matches were not kept, when keeping them
+/// failed ([`FailureOutNotKept`]).
+pub fn failure_out_not_kept(err: &anyhow::Error) -> Option<&str> {
+    hcore::hmemoizer::downcast_chain_ref::<FailureOutNotKept>(err).map(|n| n.0.as_str())
+}
+
+/// The line an `in_place` write-back on failure joins to the run's error
+/// when it wrote nothing (I5, I7): the moved-source guard's refusal, or why
+/// the write failed. Typed so the failure's record carries it beside the
+/// reason ([`FixesData::NotWritten`](hcore::events::FixesData::NotWritten)'s
+/// `detail`), which a streamed run tells in a line of its own (U43). Never
+/// hashed.
+#[derive(Debug, Clone)]
+pub enum FixesNotWrittenWhy {
+    /// The moved-source guard's refusal (I5), its own sentence. `Display`
+    /// says it as it is.
+    Refused(String),
+    /// Why the write, or the managed layer's collect of the fixes, failed
+    /// (I7). `Display` says it as `in_place fixes not written: <why>`, so
+    /// the box's message names what the error is about.
+    WriteFailed(String),
+}
+
+impl FixesNotWrittenWhy {
+    /// The line under "fixes not written" a streamed run's line of its own
+    /// shows: the refusal, or the write's error, without the box's prefix
+    /// (the line above says the fixes were not written).
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Refused(why) | Self::WriteFailed(why) => why,
+        }
+    }
+}
+
+impl fmt::Display for FixesNotWrittenWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(why) => f.write_str(why),
+            Self::WriteFailed(why) => write!(f, "in_place fixes not written: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for FixesNotWrittenWhy {}
+impl std::error::Error for FailureOutNotKept {}
+
 impl fmt::Display for RemoteProcessFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
@@ -1153,21 +1214,27 @@ pub enum FixesNotWritten {
     /// `--frozen`: the run verifies the tree, it never writes it.
     Frozen,
     /// The write-back itself failed: a write error, or a guard that could
-    /// not run (I7). Why is a context line on the tool's error; this only
-    /// says so in the box, which a streamed run would otherwise leave out
-    /// (U37).
+    /// not run (I7), the managed layer's collect of the fixes among them.
+    /// Why is a context line on the tool's error ([`FixesNotWrittenWhy`]);
+    /// this says so in the box, and in the line a streamed run gets for it
+    /// (U43).
     WriteFailed,
 }
 
-/// Why nothing was written, as the box and the report say it.
+/// Why nothing was written, as the box and the report say it. A run cut
+/// off, or one whose source moved, says the tree was left as it was and
+/// that a re-run writes the fixes (PV).
 impl fmt::Display for FixesNotWritten {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const RERUN: &str = "; nothing was written, re-run";
         match self {
-            Self::Signal(sig) => write!(f, "killed by signal {sig}"),
-            Self::HighExit(code) => write!(f, "exit {code} (128+, treated as a signal)"),
-            Self::MovedSource => f.write_str("an in_place source changed while the target ran"),
+            Self::Signal(sig) => write!(f, "killed by signal {sig}{RERUN}"),
+            Self::HighExit(code) => write!(f, "exit {code} (128+, treated as a signal){RERUN}"),
+            Self::MovedSource => {
+                write!(f, "an in_place source changed while the target ran{RERUN}")
+            }
             Self::Frozen => f.write_str("--frozen checks the tree, it never writes it"),
-            Self::WriteFailed => f.write_str("the write failed: the error says why"),
+            Self::WriteFailed => f.write_str(hcore::events::WRITE_FAILED_REASON),
         }
     }
 }
@@ -1311,6 +1378,9 @@ pub fn left_behind(
             other => Some(other.to_string()),
         }),
         outputs: outputs.map(|p| p.display().to_string()),
+        // Read off the run's error chain, which only the engine's record
+        // has ([`failure_out_not_kept`]).
+        outputs_not_kept: None,
         fixes: fixes.map(|f| match f {
             FailureFixes::Written { root, paths, list } => hcore::events::FixesData::Written {
                 root: root.to_string_lossy().into_owned(),
@@ -1320,6 +1390,8 @@ pub fn left_behind(
             },
             FailureFixes::NotWritten(reason) => hcore::events::FixesData::NotWritten {
                 reason: reason.to_string(),
+                // Likewise off the error chain ([`FixesNotWrittenWhy`]).
+                detail: None,
             },
         }),
         log_readable,

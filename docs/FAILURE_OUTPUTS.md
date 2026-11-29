@@ -159,9 +159,55 @@ prints one line right after that output, `✗ //t · exit status 1 · heph log
 the log's tail is not repeated, since the user just saw it. `--json` and
 `heph inspect failure` still carry its record (`streamed: true`). A failure
 after such a run (storing its outputs, say) is not the process's own, and
-gets its box, with the pointer in place of the log. So does an `in_place`
-run's write-back on failure, whether it wrote fixes, refused to, or failed:
-the line was printed before it, and cannot say what happened to the tree.
+gets its box, with the pointer in place of the log.
+
+What fails after the process's exit is told in lines of its own, naming it,
+and never brings the box back: the streamed line was printed before it.
+These lines come at the end of the run, where a box would have been:
+
+```
+✗ //t · failure_out not kept: <why>
+  this run's failure_out is lost; its log: heph log //t
+✗ //t · fixes written, target still failed (re-run to verify; codegen = "in_place_on_success" opts out):
+    web/a.ts
+  restore with (…):
+    git -C /ws --literal-pathspecs checkout -- web/a.ts
+✗ //t · fixes not written: an in_place source changed while the target ran; nothing was written, re-run
+  web/a.ts changed while //t ran
+✗ //t · fixes not written: the write failed: <the write's error>
+```
+
+- `failure_out not kept` is a `failure_out` keep that failed (I7): this run's
+  matches are gone, and its log is the record of what happened.
+- `fixes written` or `fixes not written` is an `in_place` run's write-back on
+  failure. A refusal (the moved-source guard) is told under its reason. A
+  write that failed is told on the line itself, as `the write failed: <its
+  error>`. The error's first line goes on the line, and any further lines
+  go under it.
+
+Where the line stops and the box starts:
+
+- **Lines only** (`told_after_exit` on the record): the process failed while
+  its output streamed, and then its `failure_out` was not kept, or its
+  write-back wrote fixes, or it says why it wrote none.
+- **Nothing more** (`told_in_full`): the process failed while its output
+  streamed, and nothing failed after its exit. The streamed line said it
+  all.
+- **A box**, as before: everything else. That covers a failure that did
+  not stream, and a failure of heph's own after a streamed run, such as
+  storing its outputs in the cache.
+
+The reason and the error are heph's text about the failure. They are scrubbed
+of the request's secrets first, then capped at 512 bytes each, as a box's
+cause is, and their control bytes are shown escaped when printed. They live on the failure's record, in the session's
+events and records, and nowhere else. `--json` (contract 2) and `heph
+inspect failure --json` do not read them, and nothing about them reaches a
+hash.
+
+A cdylib driver's failure crosses the plugin ABI as text only (U40), with no
+typed fact the host could tell apart. A cdylib driver's after-exit failure
+therefore gets no lines of its own. Its text is in the failure's message,
+under the streamed line, and in `--json` and `heph inspect failure`.
 
 A script reading either shape can rely on the order of the rows and on their
 labels (`full log:`, `outputs:`, `took down:`, `fixes written:`, …): those
@@ -508,16 +554,18 @@ the hint reads the full list:
 When nothing was written, the box says why:
 
 ```
-  fixes not written: killed by signal 9
-  fixes not written: exit 137 (128+, treated as a signal)
-  fixes not written: an in_place source changed while the target ran
+  fixes not written: killed by signal 9; nothing was written, re-run
+  fixes not written: exit 137 (128+, treated as a signal); nothing was written, re-run
+  fixes not written: an in_place source changed while the target ran; nothing was written, re-run
   fixes not written: --frozen checks the tree, it never writes it
   fixes not written: the write failed: the error says why
 ```
 
 The last one is a write-back that failed: a write error, or a moved-source
 guard that could not run. The failure's message carries why, as
-`in_place fixes not written: <error>`.
+`in_place fixes not written: <error>`. A failure whose output streamed has no
+box, and its line drops that prefix: `fixes not written: the write failed:
+<error>` (see "A failure whose output streamed to the terminal gets no box").
 
 ### A tool that truncates before it fails
 

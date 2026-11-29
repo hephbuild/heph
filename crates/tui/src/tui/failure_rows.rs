@@ -74,7 +74,7 @@ pub fn left_behind_rows_in(
         }
     }
     if let Some(fixes) = &left.fixes {
-        fixes_rows(&mut out, fixes, (!paths).then_some(addr));
+        fixes_rows(&mut out, "  ", fixes, (!paths).then_some(addr));
     }
     let LogRow::Show(why) = log_row else {
         return out;
@@ -329,8 +329,11 @@ fn push_full_list(out: &mut String, more: usize, where_: &str) {
 
 /// The write-back's rows. `inspect` is the failure's address on a screen
 /// that names no path into heph's home (I9): the slot's fixes list is then
-/// named by the command that prints it, never by its path.
-fn fixes_rows(out: &mut String, fixes: &FixesData, inspect: Option<&str>) {
+/// named by the command that prints it, never by its path. `head_indent`
+/// starts the first row: the box's two spaces, or nothing when the rows
+/// follow a streamed failure's `✗ <addr> · ` (U43). The rows under it keep
+/// their indent.
+pub fn fixes_rows(out: &mut String, head_indent: &str, fixes: &FixesData, inspect: Option<&str>) {
     const RESTORE: &str =
         "  restore with (takes the index version; uncommitted edits to these files are lost):\n";
     match fixes {
@@ -342,8 +345,9 @@ fn fixes_rows(out: &mut String, fixes: &FixesData, inspect: Option<&str>) {
             paths_more,
         } => {
             let git = format!("git -C {} --literal-pathspecs checkout", shell_quote(root));
+            out.push_str(head_indent);
             out.push_str(
-                "  fixes written, target still failed (re-run to verify; \
+                "fixes written, target still failed (re-run to verify; \
                  codegen = \"in_place_on_success\" opts out):\n",
             );
             for p in paths.iter().take(FIXES_SHOWN) {
@@ -387,8 +391,8 @@ fn fixes_rows(out: &mut String, fixes: &FixesData, inspect: Option<&str>) {
                 }
             }
         }
-        FixesData::NotWritten { reason } => {
-            out.push_str(&format!("  fixes not written: {reason}\n"));
+        FixesData::NotWritten { reason, .. } => {
+            out.push_str(&format!("{head_indent}fixes not written: {reason}\n"));
         }
     }
 }
@@ -484,6 +488,7 @@ mod tests {
             outputs: Some("/h/failures/p/out".into()),
             fixes: Some(FixesData::NotWritten {
                 reason: "--frozen checks the tree, it never writes it".into(),
+                detail: None,
             }),
             log_readable: Some(true),
             ..LeftBehindData::default()

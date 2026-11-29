@@ -966,6 +966,10 @@ pub struct LeftBehindData {
     /// The slot's `out/`, when the run kept `failure_out` matches there.
     #[serde(default)]
     pub outputs: Option<String>,
+    /// Why the run's `failure_out` matches were not kept, when keeping them
+    /// failed (I7): what a streamed run's line of its own says (U43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_not_kept: Option<String>,
     /// What a failed `in_place` run's write-back did.
     #[serde(default)]
     pub fixes: Option<FixesData>,
@@ -1031,8 +1035,22 @@ pub enum FixesData {
         paths_more: u32,
     },
     /// Nothing was written, and why, in words.
-    NotWritten { reason: String },
+    NotWritten {
+        reason: String,
+        /// The line the refusal or the failed write joined to the run's
+        /// error (I5, I7), when it joined one: the box shows it as part of
+        /// the message, a streamed run's line of its own under the reason
+        /// (U43).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
+
+/// [`FixesData::NotWritten`]'s reason when the write-back itself failed, as
+/// the box says it: the box's message says why. A streamed run's line of
+/// its own says `the write failed: <the error>` instead, the error being
+/// the `detail` (U43).
+pub const WRITE_FAILED_REASON: &str = "the write failed: the error says why";
 
 /// A run stopped at its target's `timeout`, carried on `ResultEnd`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2918,5 +2936,66 @@ mod tests {
         })
         .expect("encode");
         assert!(!json.contains("cache"), "{json}");
+    }
+
+    /// U43's two fields are additive both ways: a frame from before them
+    /// decodes with both `None`; a `None` is left out of what this build
+    /// writes, so an older reader sees the frame it always did; and a frame
+    /// that sets both decodes into the older shape, which lacks them.
+    #[test]
+    fn after_exit_fields_are_additive() {
+        let old =
+            r#"{"outputs":"/h/out","fixes":{"kind":"not_written","reason":"killed by signal 9"}}"#;
+        let left: LeftBehindData = serde_json::from_str(old).expect("old frame must decode");
+        assert_eq!(left.outputs_not_kept, None);
+        assert_eq!(
+            left.fixes,
+            Some(FixesData::NotWritten {
+                reason: "killed by signal 9".into(),
+                detail: None,
+            })
+        );
+        let json = serde_json::to_string(&left).expect("encode");
+        assert!(!json.contains("outputs_not_kept"), "{json}");
+        assert!(!json.contains("detail"), "{json}");
+
+        /// [`LeftBehindData`] and [`FixesData`] as a reader before U43
+        /// declares them.
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct OldLeft {
+            #[serde(default)]
+            outputs: Option<String>,
+            #[serde(default)]
+            fixes: Option<OldFixes>,
+        }
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldFixes {
+            NotWritten { reason: String },
+        }
+        let new = LeftBehindData {
+            outputs: Some("/h/out".into()),
+            outputs_not_kept: Some("create output tar: Not a directory".into()),
+            fixes: Some(FixesData::NotWritten {
+                reason: "the write failed".into(),
+                detail: Some("permission denied".into()),
+            }),
+            ..LeftBehindData::default()
+        };
+        let json = serde_json::to_string(&new).expect("encode");
+        assert!(
+            json.contains("outputs_not_kept") && json.contains("detail"),
+            "{json}"
+        );
+        let old: OldLeft = serde_json::from_str(&json).expect("an older reader decodes it");
+        assert_eq!(
+            old,
+            OldLeft {
+                outputs: Some("/h/out".into()),
+                fixes: Some(OldFixes::NotWritten {
+                    reason: "the write failed".into()
+                }),
+            }
+        );
     }
 }

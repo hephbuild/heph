@@ -168,25 +168,54 @@ impl FailureRecord {
     /// out; `--json` still carries it. A failure after a streamed run (its
     /// outputs, the cache store) is not: it gets its box, without the log.
     ///
-    /// Nor is an `in_place` run's write-back on failure (CQ r2): the line was
-    /// told before it, so it cannot name the fixes written, their restore,
-    /// or why none were (the moved-source guard's refusal among them). A
-    /// record that carries `left_behind.fixes` gets its box, without the log.
+    /// What came after the exit of a process told so is not in that line,
+    /// which was told before it: an `in_place` write-back on failure, a
+    /// `failure_out` keep that failed. It is told in lines of its own, never
+    /// by the box (U43, superseding U37): see [`Self::told_after_exit`].
     pub fn told_streamed(&self) -> bool {
-        self.streamed
-            && self.failed_in == FailedIn::Exec
-            && !self.cancelled
-            && self.left_behind.as_ref().is_none_or(|l| l.fixes.is_none())
+        self.streamed && self.failed_in == FailedIn::Exec && !self.cancelled
+    }
+
+    /// A failure [`told_streamed`](Self::told_streamed) that still has
+    /// something to say, in lines of its own after its streamed line (U43):
+    /// its `failure_out` was not kept, or its `in_place` write-back wrote
+    /// fixes or says why it wrote none. False for any other failure.
+    pub fn told_after_exit(&self) -> bool {
+        self.told_streamed()
+            && self.left_behind.as_ref().is_some_and(|l| {
+                l.outputs_not_kept.is_some()
+                    || l.fixes.as_ref().is_some_and(|f| match f {
+                        crate::events::FixesData::Written { paths, .. } => !paths.is_empty(),
+                        crate::events::FixesData::NotWritten { .. } => true,
+                    })
+            })
+    }
+
+    /// The streamed line said all there is to say: every renderer prints
+    /// nothing for it ([`told_streamed`](Self::told_streamed) and not
+    /// [`told_after_exit`](Self::told_after_exit)).
+    pub fn told_in_full(&self) -> bool {
+        self.told_streamed() && !self.told_after_exit()
     }
 
     /// The bytes of text the record holds, as [`RECORD_CAP`] counts them:
-    /// every text it would print about the failure. Not the path (its depth
-    /// is the graph's, bounded where the request keeps it), not what was left
-    /// behind (paths on disk), and not the log, whose in-memory tail has a
-    /// cap of its own.
+    /// every text it would print about the failure, the error text of what
+    /// failed after the exit among it (U43). Not the path (its depth is the
+    /// graph's, bounded where the request keeps it), not the paths left
+    /// behind (on disk), and not the log, whose in-memory tail has a cap of
+    /// its own.
     pub fn text_len(&self) -> usize {
         let d = &self.diagnostic;
         let opt = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let after_exit = self.left_behind.as_ref().map_or(0, |l| {
+            opt(&l.outputs_not_kept)
+                + match &l.fixes {
+                    Some(crate::events::FixesData::NotWritten { reason, detail }) => {
+                        reason.len() + opt(detail)
+                    }
+                    Some(crate::events::FixesData::Written { .. }) | None => 0,
+                }
+        });
         d.message.len()
             + opt(&d.addr)
             + opt(&d.snippet)
@@ -204,6 +233,7 @@ impl FailureRecord {
                 .missing_dep
                 .as_ref()
                 .map_or(0, |m| m.dep.len() + m.declarer.len() + m.origin_id.len())
+            + after_exit
     }
 
     /// How the failed process ended, in the words every renderer uses: its
@@ -451,23 +481,104 @@ mod tests {
         assert_eq!(back, full);
     }
 
-    /// A streamed exec failure is told in its line, unless its write-back
-    /// on failure left something the line could not say (CQ r2).
+    /// U43: a streamed exec failure is told in its line, box left out,
+    /// whatever came after the exit. What its line could not say (the
+    /// fixes, a failure_out not kept) is told in lines of its own; with
+    /// nothing such, the line is all.
     #[test]
-    fn told_streamed_unless_fixes_were_reported() {
+    fn told_streamed_with_lines_for_what_came_after_the_exit() {
+        use crate::events::{FixesData, LeftBehindData};
         let mut rec = FailureRecord::new(Diagnostic::new(Stage::Run, "exit status 1"));
         rec.failed_in = FailedIn::Exec;
         rec.streamed = true;
-        assert!(rec.told_streamed());
-        rec.left_behind = Some(crate::events::LeftBehindData::default());
-        assert!(rec.told_streamed(), "nothing about fixes");
-        rec.left_behind = Some(crate::events::LeftBehindData {
-            fixes: Some(crate::events::FixesData::NotWritten {
-                reason: "the source changed while it ran".to_owned(),
+        assert!(rec.told_streamed() && rec.told_in_full());
+        rec.left_behind = Some(LeftBehindData::default());
+        assert!(rec.told_in_full(), "nothing came after the exit");
+        let written = |paths: Vec<String>| FixesData::Written {
+            root: "/w".into(),
+            paths,
+            list: None,
+            paths_more: 0,
+        };
+        rec.left_behind = Some(LeftBehindData {
+            fixes: Some(written(Vec::new())),
+            ..Default::default()
+        });
+        assert!(
+            rec.told_in_full(),
+            "fixes that matched the tree: nothing to say"
+        );
+        for left in [
+            LeftBehindData {
+                outputs_not_kept: Some("create output tar: not a directory".into()),
+                ..Default::default()
+            },
+            LeftBehindData {
+                fixes: Some(FixesData::NotWritten {
+                    reason: "an in_place source changed while the target ran".into(),
+                    detail: None,
+                }),
+                ..Default::default()
+            },
+            LeftBehindData {
+                fixes: Some(written(vec!["a.go".into()])),
+                ..Default::default()
+            },
+        ] {
+            rec.left_behind = Some(left);
+            assert!(rec.told_streamed(), "no box: {:?}", rec.left_behind);
+            assert!(rec.told_after_exit(), "{:?}", rec.left_behind);
+            assert!(!rec.told_in_full(), "{:?}", rec.left_behind);
+        }
+        // Not streamed: the box says it all, and no line is told.
+        rec.streamed = false;
+        assert!(!rec.told_streamed() && !rec.told_after_exit() && !rec.told_in_full());
+    }
+
+    /// The error text of what failed after the exit is text the record
+    /// prints, so [`RECORD_CAP`] counts it; written paths are not.
+    #[test]
+    fn text_len_counts_what_failed_after_the_exit() {
+        use crate::events::{FixesData, LeftBehindData};
+        let mut rec = FailureRecord::new(Diagnostic::new(Stage::Run, "exit status 1"));
+        let bare = rec.text_len();
+        rec.left_behind = Some(LeftBehindData {
+            outputs_not_kept: Some("abcd".into()),
+            fixes: Some(FixesData::NotWritten {
+                reason: "ef".into(),
+                detail: Some("ghi".into()),
             }),
             ..Default::default()
         });
-        assert!(!rec.told_streamed());
+        assert_eq!(rec.text_len(), bare + 4 + 2 + 3);
+        rec.left_behind = Some(LeftBehindData {
+            fixes: Some(FixesData::Written {
+                root: "/w".into(),
+                paths: vec!["a.go".into()],
+                list: None,
+                paths_more: 0,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(rec.text_len(), bare);
+    }
+
+    /// U40: a cdylib driver's after-exit failure crosses the ABI as text
+    /// only, so its record carries no typed fact: a streamed one is told in
+    /// full by its line, and what failed after its exit is only in the
+    /// record's message, which `--json` and `heph inspect failure` carry.
+    /// Pinned so closing the gap is a deliberate change (FQ).
+    #[test]
+    fn a_text_only_streamed_record_is_told_in_full() {
+        let mut rec = FailureRecord::new(Diagnostic::new(
+            Stage::Run,
+            "failure_out not kept: create output tar: Not a directory: exit status 1",
+        ));
+        rec.failed_in = FailedIn::Exec;
+        rec.streamed = true;
+        rec.left_behind = Some(crate::events::LeftBehindData::default());
+        assert!(rec.told_in_full(), "{rec:?}");
+        assert!(!rec.told_after_exit());
     }
 
     /// A newer host's `failed_in` decodes: an older plugin-gh's event stream
