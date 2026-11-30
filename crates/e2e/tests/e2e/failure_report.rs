@@ -718,3 +718,46 @@ async fn a_multi_line_cause_is_one_row() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// R6-3: a BUILD file that fails outside starlark (a plugin function that
+/// does not exist) is located at the file alone. The box's header names the
+/// file, its message says the file did not evaluate, the error's own frame
+/// is the cause, with its path relative to the workspace, and no `at` row
+/// repeats the file the header names.
+#[tokio::test]
+async fn a_non_starlark_eval_failure_shows_its_cause_relative() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", "heph.nope.x()\n");
+    let report = run_report(&ws.engine, "//p:t").await?;
+    let lines: Vec<&str> = report
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some("✗ p/BUILD"),
+        "the header names the file:\n{report}"
+    );
+    assert!(lines.contains(&"evaluation failed"), "{report}");
+    let causes: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("- "))
+        .collect();
+    let [cause] = causes.as_slice() else {
+        panic!("one cause row:\n{report}");
+    };
+    assert!(cause.starts_with("- p/BUILD:1:"), "{report}");
+    assert!(
+        cause.contains("heph.nope.x: no plugin named \"nope\""),
+        "{report}"
+    );
+    let root = htestkit::root(&ws).display().to_string();
+    assert!(!report.contains(&root), "no absolute path:\n{report}");
+    assert!(
+        !lines.iter().any(|l| l.starts_with("at ")),
+        "no `at` row:\n{report}"
+    );
+    Ok(())
+}
