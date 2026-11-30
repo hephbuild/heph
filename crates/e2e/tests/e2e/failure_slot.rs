@@ -11,6 +11,7 @@ use crate::common::Workspace;
 use hcore::failure::LogRef;
 use hcore::failure_log::{TailRead, open_tail};
 use heph::engine::error::TargetFailure;
+use heph::engine::failure_slot::SlotFor;
 use heph::engine::{Config, Engine, OutputMatcher, RemoteCacheDef, ResultOptions};
 use heph::htaddr::parse_addr;
 use heph::{pluginbuildfile, pluginexec};
@@ -405,9 +406,8 @@ async fn rerun_failing_without_output_replaces_the_slot() -> anyhow::Result<()> 
     assert!(!render(&f).contains("first-marker"), "{}", render(&f));
     let addr = parse_addr("//p:t")?;
     let slots = ws.engine.failure_slots();
-    // With no `log.txt`, the slot reads as complete once its
-    // `diagnostic.json` lands.
-    slots.writes_drained().await;
+    // Its manifest says the run wrote nothing: complete with no other file,
+    // read with no wait for the claim's `diagnostic.json`.
     assert!(slots.read(&addr).is_some(), "the rerun filled the slot");
     assert_eq!(slot_log(&ws.engine, "//p:t"), None);
     assert_eq!(
@@ -449,8 +449,14 @@ async fn failure_slot_per_variant() -> anyhow::Result<()> {
     let slots = ws.engine.failure_slots();
     let (plain, variant) = (parse_addr("//p:t")?, parse_addr("//p:t@v=1")?);
     assert_ne!(slots.slot_dir(&plain), slots.slot_dir(&variant));
-    assert_eq!(slots.read(&plain).map(|m| m.addr), Some(plain.format()));
-    assert_eq!(slots.read(&variant).map(|m| m.addr), Some(variant.format()));
+    assert_eq!(
+        slots.read(&plain).map(|m| m.slot_for),
+        Some(SlotFor::target(&plain))
+    );
+    assert_eq!(
+        slots.read(&variant).map(|m| m.slot_for),
+        Some(SlotFor::target(&variant))
+    );
     Ok(())
 }
 
@@ -873,7 +879,7 @@ async fn eval_failure_leaves_a_slot_with_diagnostic_json() -> anyhow::Result<()>
     ws.engine.failure_slots().writes_drained().await;
     let slots = ws.engine.failure_slots();
     let m = slots.read_file("d/BUILD").expect("the file's slot");
-    assert_eq!(m.addr, "file:d/BUILD");
+    assert_eq!(m.slot_for, SlotFor::file("d/BUILD"));
     assert_eq!(m.hashin, None);
     assert_eq!(m.packages, ["d"]);
     let rec = hcore::failure_log::read_diagnostic(&slots.file_slot_dir("d/BUILD"))
@@ -950,16 +956,16 @@ async fn empty_log_failure_fills_a_slot() -> anyhow::Result<()> {
         .expect("the failure");
     assert!(f.record.log.is_none(), "{f:?}");
     assert!(f.log.is_none(), "{f:?}");
-    // With no `log.txt`, the slot reads as complete once its
-    // `diagnostic.json` lands.
-    ws.engine.failure_slots().writes_drained().await;
+    // Its manifest says the run wrote nothing: read with no wait for the
+    // claim's `diagnostic.json`.
     let slot = ws
         .engine
         .failure_slots()
         .read(&parse_addr("//p:t")?)
         .expect("a filled slot");
-    assert!(slot.fill_id.is_some(), "{slot:?}");
+    assert!(slot.fill_id.is_some() && slot.wrote_nothing, "{slot:?}");
     assert_eq!(slot_log(&ws.engine, "//p:t"), None);
+    ws.engine.failure_slots().writes_drained().await;
     assert!(
         hcore::failure_log::read_diagnostic(
             &ws.engine.failure_slots().slot_dir(&parse_addr("//p:t")?)

@@ -14,7 +14,7 @@ use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::utils::parse_addr_arg;
 use crate::engine::Engine;
-use crate::engine::failure_slot::{FILE_ADDR_PREFIX, FIXES, FailureSlots, LOG, OUT, SlotManifest};
+use crate::engine::failure_slot::{FIXES, FailureSlots, LOG, OUT, SlotFor, SlotManifest};
 use crate::htaddr::Addr;
 use crate::tui::LogSink;
 use crate::tui::text::{Redact, WorkspaceRel};
@@ -165,10 +165,10 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
                 .with_context(|| format!("counting the lines of {}", p.display()))
         })
         .transpose()?;
-    let file = manifest
-        .addr
-        .strip_prefix(FILE_ADDR_PREFIX)
-        .map(str::to_owned);
+    let (addr, file) = match &manifest.slot_for {
+        SlotFor::Target { .. } => (manifest.slot_for.addr().map(|a| a.format()), None),
+        SlotFor::File { path } => (None, Some(path.clone())),
+    };
     let record = hcore::failure_log::read_diagnostic(&slot).map(|mut rec| {
         // The record's log is the slot's, at the fill the manifest names:
         // `json_facts` tells, as `run --json` does, whether it was replaced.
@@ -219,7 +219,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         .and_then(|r| r.message_without_end.as_deref())
         .map(|w| line(w, text));
     Ok(FailureView {
-        addr: file.is_none().then_some(manifest.addr),
+        addr,
         file,
         stage,
         message,
@@ -369,10 +369,43 @@ mod tests {
             std::fs::write(dir.join(FIXES), "web/a.ts\n").expect("write fixes");
         }
         let manifest = serde_json::json!({
-            "version": 1, "addr": addr.format(), "hashin": "h1", "failed_at": 42,
+            "version": 1, "slot_for": SlotFor::target(addr), "hashin": "h1", "failed_at": 42,
         });
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("write manifest");
         (home, slots)
+    }
+
+    /// The view names a target or a file by the manifest's typed field, never
+    /// by its text: the target `//file:d` is a target, and the file at
+    /// `//p:t` (a path that reads like an address) is a file.
+    #[test]
+    fn view_names_the_slot_by_its_manifest() {
+        let target = htaddr::parse_addr("//file:d").expect("addr");
+        let (_home, slots) = slot(&target, false);
+        let view = failure_view(&slots, &target)
+            .expect("read")
+            .expect("a slot");
+        assert_eq!(
+            (view.addr.as_deref(), view.file.as_deref()),
+            (Some("//file:d"), None)
+        );
+        assert!(!view.before_run(), "{view:?}");
+
+        let dir = slots.file_slot_dir("//p:t");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join(LOG), "boom\n").expect("write log");
+        let manifest = serde_json::json!({
+            "version": 1, "slot_for": SlotFor::file("//p:t"), "failed_at": 42,
+            "packages": ["p"],
+        });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("write manifest");
+        let (dir, m) = slots.read_file_of_package("p").expect("the file's slot");
+        let view = slot_view(&dir, m, &ViewText::default()).expect("view");
+        assert_eq!(
+            (view.addr.as_deref(), view.file.as_deref()),
+            (None, Some("//p:t"))
+        );
+        assert!(view.before_run(), "a file's failure is before any run");
     }
 
     /// "Before the run" is the slot's to say, not the record's (compat F2):

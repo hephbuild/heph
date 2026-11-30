@@ -157,6 +157,26 @@ async fn inspect_failure_after_empty_log_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// RUN-19: the slot of a run that wrote nothing holds only its manifest
+/// until the claim's `diagnostic.json` lands. Its manifest says the run
+/// wrote nothing, so `inspect failure` reads it as soon as the run has
+/// ended, with no wait for that write: never as no slot.
+#[tokio::test]
+async fn inspect_failure_reads_an_empty_runs_slot_before_its_diagnostic() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "d",
+        r#"target(name = "t", driver = "bash", run = "exit 3", cache = False)"#,
+    );
+    fail(&ws.engine, "//d:t").await?;
+    let v = view(&ws.engine, "//d:t")?.expect("the slot reads with no drain");
+    assert!(!v.before_run(), "{v:?}");
+    assert!(v.hashin.as_deref().is_some_and(|h| !h.is_empty()), "{v:?}");
+    assert_eq!(v.log, None, "{v:?}");
+    assert_eq!(v.log_lines, None, "{v:?}");
+    Ok(())
+}
+
 /// A dependency failed and took its consumer down.
 async fn skipped_consumer() -> anyhow::Result<Workspace> {
     let ws = Workspace::new();

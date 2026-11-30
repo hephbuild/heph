@@ -42,7 +42,7 @@ filename-safe, followed by a digest. A slot can hold:
 
 | Part | What | Written when |
 | --- | --- | --- |
-| `manifest.json` | The address, the revision, when it failed, the fill's id | Always, last: a slot is complete exactly when it exists |
+| `manifest.json` | What the slot is for, the revision, when it failed, the fill's id | Always, last: a slot is complete exactly when it exists |
 | `log.txt` | The run's full process log | The run had a log, an empty one included (never for credential material) |
 | `out/` | The `failure_out` matches | The run exited non-zero and a declared path matched |
 | `fixes.txt` | Every path an `in_place` write-back changed, one per line | Fixes were written back on failure |
@@ -56,6 +56,16 @@ There is one slot per address (per variant). It has no history:
 - `heph tool gc --failure-max-age-days N` drops old slots, 7 days by default.
 
 ### The manifest and the diagnostic
+
+The manifest says what the slot is for as a typed field, `slot_for`, written
+when the slot is made: `{"kind": "target", "package", "name", "args"}` for a
+target (the address's fields, the variant's arguments included), or
+`{"kind": "file", "path"}` for a source file. Every reader (`heph inspect
+failure`, `heph log`, a run's clear, `heph tool gc`) tells the two apart by
+`kind` alone; nothing reads it from the directory name or from any text. A
+manifest without `slot_for`, such as one an earlier build of this unreleased
+format wrote with an `addr` string, does not read, and its slot is treated as
+absent: gc removes it as litter once it is old enough.
 
 Each fill of a slot mints a **fill id** (a uuid) and writes it into the
 manifest. A failure's record names its log by that id, so a reader holding an
@@ -83,8 +93,8 @@ with no revision and `diagnostic.json`. That covers a def that does not
 parse, a missing dependency, a run that failed and kept nothing, and a source
 file that did not evaluate: a file its provider reported, such as the
 buildfile provider's `d/BUILD`. A file's slot is keyed by the file, not by
-a target: `<home>/failures/file_<path>-<digest>/`, its manifest's `addr` is
-`file:<path>` (workspace-relative), and it lists the packages whose targets
+a target: `<home>/failures/file_<path>-<digest>/`, its manifest's `slot_for`
+is `{"kind": "file", "path": "<path>"}` (workspace-relative), and it lists the packages whose targets
 were reached through the file. It is cleared when a target of any package it
 lists next resolves, as a target's own slot is: the file evaluated again, so
 `heph inspect failure` and `heph log` stop showing the old failure. Until
@@ -102,6 +112,9 @@ bytes (0), never by its text. Its slot is still filled (the manifest and
 `diagnostic.json`; for credential material, which would get neither of
 those, none is), so an older run's log is never read as this one's, and
 nothing points at a log: no `full log:` or `log:` row, `null` in `--json`.
+The manifest says so, as the typed field `wrote_nothing`, and that field is
+what makes a slot with no other file in it complete: it reads as soon as the
+run ends, before its `diagnostic.json` lands, and if that write never does.
 
 `log.txt` is the engine's own copy of the run's output. A plugin streams its
 output into the engine's live run log (`<home>/runs/<id>/<n>.log`, see

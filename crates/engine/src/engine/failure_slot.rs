@@ -3,8 +3,9 @@
 //! When a target's run fails, the engine copies the log the driver returned
 //! (its `Log` failure artifact, [`hplugin::error::failure_log`]) into
 //! `<home>/failures/<addr-key>/`: a `log.txt`, and a `manifest.json` written
-//! **last** naming the address, the revision (none for a failure before the
-//! run), when it failed and the fill's own id (P12). The failure box
+//! **last** saying what the slot is for ([`SlotFor`]: the target's address as
+//! fields, or a source file's path), the revision (none for a failure before
+//! the run), when it failed and the fill's own id (P12). The failure box
 //! renders the tail from the copy and points at it (`full log: <path>`).
 //!
 //! When the run kept `failure_out` matches (the managed layer packed them into
@@ -38,7 +39,8 @@
 //! - **Atomic.** The slot is built in a `.tmp-` directory beside it and renamed
 //!   into place, so a reader sees the old slot, the new one or none, never a
 //!   partial one. A slot without a manifest, or with an unknown version, or
-//!   naming another address, reads as absent.
+//!   for another target or file, reads as absent. What a slot is for is read
+//!   from its manifest's typed [`SlotFor`] only, never from its directory name.
 //! - **Cleared when the target next resolves**: on a cache hit, under its result
 //!   lock, and when its next run starts, under its execute lock. To keep a warm
 //!   run free of a syscall per target, an engine lists `failures/` once and
@@ -61,7 +63,7 @@ use crate::engine::driver::outputartifact::{Content, OutputArtifact, Type as Art
 use crate::engine::sandbox_cleaner::PendingCounter;
 use hmodel::htaddr::Addr;
 use hplugin::error::{FailureLog, LogTail};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -99,31 +101,35 @@ const READABLE_MAX: usize = 48;
 /// the hasher back to back with no separator, so `//a:bc` and `//ab:c` get
 /// the same digest. The fields are length-prefixed here.
 pub fn addr_key(addr: &Addr) -> String {
+    target_key(addr.package.as_str(), &addr.name, &addr.args)
+}
+
+/// [`addr_key`], over an address's fields.
+fn target_key(package: &str, name: &str, args: &BTreeMap<String, String>) -> String {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let mut field = |s: &str| {
         h.update(&(s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
     };
-    field(addr.package.as_str());
-    field(&addr.name);
-    for (k, v) in &addr.args {
+    field(package);
+    field(name);
+    for (k, v) in args {
         field(k);
         field(v);
     }
     let digest = h.digest128();
     key_name(
-        addr.package
-            .as_str()
+        package
             .chars()
             .chain(std::iter::once(':'))
-            .chain(addr.name.chars()),
+            .chain(name.chars()),
         digest,
     )
 }
 
-/// The prefix of a source file's slot address in its manifest: the slot of the
-/// file at workspace-relative `rel` names `file:<rel>`.
-pub const FILE_ADDR_PREFIX: &str = "file:";
+/// What [`file_key`] hashes and shows before a source file's path. Only a name
+/// is ever made from it; nothing reads it back.
+const FILE_KEY_DOMAIN: &str = "file:";
 
 /// The directory name of the slot of the source file at workspace-relative
 /// `rel`, which a provider reported as not evaluating: as [`addr_key`], over `file:<rel>`. Its
@@ -131,9 +137,93 @@ pub const FILE_ADDR_PREFIX: &str = "file:";
 /// `file:` read as one is far past any name.
 pub fn file_key(rel: &str) -> String {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
-    h.update(FILE_ADDR_PREFIX.as_bytes());
+    h.update(FILE_KEY_DOMAIN.as_bytes());
     h.update(rel.as_bytes());
-    key_name(FILE_ADDR_PREFIX.chars().chain(rel.chars()), h.digest128())
+    key_name(FILE_KEY_DOMAIN.chars().chain(rel.chars()), h.digest128())
+}
+
+/// What a slot keeps the failure of, recorded in its manifest when the slot
+/// is made. It is the only thing a reader tells a target's slot from a source
+/// file's by: never the directory name, never the text of another field.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SlotFor {
+    /// A target, by its address's fields, variant arguments included.
+    Target {
+        package: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        args: BTreeMap<String, String>,
+    },
+    /// A source file a provider reported as not evaluating, at this
+    /// workspace-relative path.
+    File { path: String },
+}
+
+impl SlotFor {
+    /// The slot of `addr`.
+    pub fn target(addr: &Addr) -> Self {
+        Self::Target {
+            package: addr.package.as_str().to_owned(),
+            name: addr.name.clone(),
+            args: addr.args.clone(),
+        }
+    }
+
+    /// The slot of the source file at workspace-relative `rel`.
+    pub fn file(rel: impl Into<String>) -> Self {
+        Self::File { path: rel.into() }
+    }
+
+    /// The slot of a claim's culprit.
+    fn culprit(culprit: &hplugin::error::Culprit) -> Self {
+        match culprit {
+            hplugin::error::Culprit::Target(a) => Self::target(a),
+            hplugin::error::Culprit::File(rel) => Self::file(rel.as_ref()),
+        }
+    }
+
+    /// The target's address, for a target's slot.
+    pub fn addr(&self) -> Option<Addr> {
+        match self {
+            Self::Target {
+                package,
+                name,
+                args,
+            } => Some(Addr::new(
+                package.as_str().into(),
+                name.clone(),
+                args.clone(),
+            )),
+            Self::File { .. } => None,
+        }
+    }
+
+    /// The source file's workspace-relative path, for a file's slot.
+    pub fn file_path(&self) -> Option<&str> {
+        match self {
+            Self::File { path } => Some(path),
+            Self::Target { .. } => None,
+        }
+    }
+
+    /// Whether this is `addr`'s slot, field by field.
+    pub fn is_target(&self, addr: &Addr) -> bool {
+        matches!(self, Self::Target { package, name, args }
+            if package == addr.package.as_str() && *name == addr.name && *args == addr.args)
+    }
+
+    /// The directory name this slot lives under ([`addr_key`], [`file_key`]).
+    pub fn key(&self) -> String {
+        match self {
+            Self::Target {
+                package,
+                name,
+                args,
+            } => target_key(package, name, args),
+            Self::File { path } => file_key(path),
+        }
+    }
 }
 
 /// A slot's directory name: the readable part `chars` gives, then `digest`.
@@ -157,9 +247,9 @@ fn key_name(chars: impl Iterator<Item = char>, digest: u128) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SlotManifest {
     pub version: u32,
-    /// The full address, variant included — the only place a reader takes it
-    /// from; the directory name is not parsed.
-    pub addr: String,
+    /// What the slot is for: the only place a reader takes the target or the
+    /// file from; the directory name is not read for it.
+    pub slot_for: SlotFor,
     /// The run's revision; `None` for a failure before the run, which has
     /// none, and for an invocation, which is never hashed.
     #[serde(default)]
@@ -171,7 +261,7 @@ pub struct SlotManifest {
     /// `None` in a slot from an older heph. Never hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_id: Option<String>,
-    /// For a source file's slot (`addr` is `file:<path>`): the packages whose
+    /// For a source file's slot ([`SlotFor::File`]): the packages whose
     /// targets were reached through it, so `inspect failure //d:t` finds the
     /// file's slot when `//d:t` has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -182,6 +272,14 @@ pub struct SlotManifest {
     /// which any provider's target clears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// The run wrote nothing: its log was 0 bytes long, by the file's
+    /// length, so the slot keeps no `log.txt` (RUN-19). What the slot holds
+    /// is this manifest's to say: a slot whose manifest says so is complete
+    /// with no other file in it ([`read_any_manifest`]), and is never read as
+    /// absent while its `diagnostic.json` is still being written, or when
+    /// that write is skipped or fails. Never hashed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrote_nothing: bool,
 }
 
 /// What a source file's slot is cleared by ([`FailureSlots::clear`]): the
@@ -546,25 +644,27 @@ impl FailureSlots {
     /// The manifest of the slot of the source file at `rel`, `None` when there
     /// is no complete slot for it.
     pub fn read_file(&self, rel: &str) -> Option<SlotManifest> {
-        read_any_manifest(&self.file_slot_dir(rel))
-            .filter(|m| m.addr.strip_prefix(FILE_ADDR_PREFIX) == Some(rel))
+        read_any_manifest(&self.file_slot_dir(rel)).filter(|m| m.slot_for.file_path() == Some(rel))
     }
 
     /// The newest complete slot of a source file whose manifest lists
     /// `package`, with its directory: what `inspect failure //d:t` answers
     /// when `d/BUILD` did not evaluate and `//d:t` has no slot of its own.
-    /// Lists `failures/`; for a command, not a build.
+    /// Lists `failures/` and reads every slot's manifest, which says whether
+    /// it is a file's; for a command, not a build.
     pub fn read_file_of_package(&self, package: &str) -> Option<(PathBuf, SlotManifest)> {
         std::fs::read_dir(&self.root)
             .ok()?
             .filter_map(|e| {
-                let name = e.ok()?.file_name().into_string().ok()?;
-                name.starts_with("file_").then(|| self.root.join(name))
-            })
-            .filter_map(|dir| {
+                let e = e.ok()?;
+                let dir = e.path();
                 let m = read_any_manifest(&dir)?;
-                (m.addr.starts_with(FILE_ADDR_PREFIX) && m.packages.iter().any(|p| p == package))
-                    .then_some((dir, m))
+                // In its own directory: a manifest under another key is not
+                // that slot's.
+                (matches!(m.slot_for, SlotFor::File { .. })
+                    && e.file_name().to_str() == Some(m.slot_for.key().as_str())
+                    && m.packages.iter().any(|p| p == package))
+                .then_some((dir, m))
             })
             .max_by_key(|(_, m)| m.failed_at)
     }
@@ -843,12 +943,14 @@ impl FailureSlots {
             .then(|| key.clone());
         let manifest = SlotManifest {
             version: MANIFEST_VERSION,
-            addr: fill.addr.format(),
+            slot_for: SlotFor::target(fill.addr),
             hashin: (!fill.hashin.is_empty()).then(|| fill.hashin.to_owned()),
             failed_at: crate::engine::event::now_unix_ms(),
             fill_id: Some(new_fill_id()),
             packages: Vec::new(),
             provider: None,
+            // Known only once the job has looked at the log.
+            wrote_nothing: false,
         };
         let (root, lines, material, roots, scrub) = (
             self.root.clone(),
@@ -908,6 +1010,12 @@ impl FailureSlots {
                     ..Filled::default()
                 };
             }
+            // The manifest says the slot holds no log because there was
+            // none, so it reads as complete with nothing else in it.
+            let manifest = SlotManifest {
+                wrote_nothing,
+                ..manifest
+            };
             let built = fill_slot(
                 &root,
                 &key,
@@ -1277,15 +1385,13 @@ fn write_claim_files(root: &Path, key: &str, claim: &ClaimWrite) -> anyhow::Resu
                 .context("encoding the failure's diagnostic")?;
             let manifest = SlotManifest {
                 version: MANIFEST_VERSION,
-                addr: match &claim.culprit {
-                    hplugin::error::Culprit::Target(a) => a.format(),
-                    hplugin::error::Culprit::File(rel) => format!("{FILE_ADDR_PREFIX}{rel}"),
-                },
+                slot_for: SlotFor::culprit(&claim.culprit),
                 hashin: None,
                 failed_at: crate::engine::event::now_unix_ms(),
                 fill_id: Some(fill_id),
                 packages: claim.packages.clone(),
                 provider: claim.provider.clone(),
+                wrote_nothing: false,
             };
             fill_slot(
                 root,
@@ -1749,7 +1855,7 @@ fn copy_fd(from: &std::fs::File, to: &Path) -> io::Result<()> {
 /// The manifest of the slot at `dir`, if it is complete, of a version this
 /// heph reads, and for `addr`. Anything else reads as no slot.
 pub fn read_manifest(dir: &Path, addr: &Addr) -> Option<SlotManifest> {
-    read_any_manifest(dir).filter(|m| m.addr == addr.format())
+    read_any_manifest(dir).filter(|m| m.slot_for.is_target(addr))
 }
 
 /// The manifest of the slot at `dir`, if it is complete and of a version this
@@ -1758,12 +1864,15 @@ pub fn read_manifest(dir: &Path, addr: &Addr) -> Option<SlotManifest> {
 /// `fixes.txt`, a `diagnostic.json` (a failure before the run keeps only
 /// that), or any of them together. A `diagnostic.json` of a version this heph
 /// does not read still makes the slot complete; it reads as no diagnostic
-/// ([`hcore::failure_log::read_diagnostic`]).
+/// ([`hcore::failure_log::read_diagnostic`]). A slot whose manifest says the
+/// run wrote nothing ([`SlotManifest::wrote_nothing`]) is complete by what
+/// the manifest declares, whichever other files it holds.
 pub(crate) fn read_any_manifest(dir: &Path) -> Option<SlotManifest> {
     let bytes = std::fs::read(dir.join(MANIFEST)).ok()?;
     let m: SlotManifest = serde_json::from_slice(&bytes).ok()?;
     (m.version == MANIFEST_VERSION
-        && (dir.join(LOG).is_file()
+        && (m.wrote_nothing
+            || dir.join(LOG).is_file()
             || dir.join(OUT).is_dir()
             || dir.join(FIXES).is_file()
             || dir.join(DIAGNOSTIC).is_file()))
@@ -1779,12 +1888,13 @@ pub(crate) fn write_test_slot(root: &Path, addr: &Addr, failed_at: u64, log: &[u
     std::fs::write(dir.join(LOG), log).expect("write log");
     let m = SlotManifest {
         version: MANIFEST_VERSION,
-        addr: addr.format(),
+        slot_for: SlotFor::target(addr),
         hashin: Some("h".into()),
         failed_at,
         fill_id: Some(new_fill_id()),
         packages: Vec::new(),
         provider: None,
+        wrote_nothing: false,
     };
     std::fs::write(dir.join(MANIFEST), serde_json::to_vec(&m).expect("json")).expect("manifest");
     dir
@@ -1805,20 +1915,22 @@ pub(crate) fn write_test_file_slot(root: &Path, rel: &str, failed_at: u64) -> Pa
     std::fs::write(dir.join(DIAGNOSTIC), diag).expect("write diagnostic");
     let m = SlotManifest {
         version: MANIFEST_VERSION,
-        addr: format!("{FILE_ADDR_PREFIX}{rel}"),
+        slot_for: SlotFor::file(rel),
         hashin: None,
         failed_at,
         fill_id: Some(fill_id),
         packages: Vec::new(),
         provider: None,
+        wrote_nothing: false,
     };
     std::fs::write(dir.join(MANIFEST), serde_json::to_vec(&m).expect("json")).expect("manifest");
     dir
 }
 
 /// The slot names under `root`; temporaries are not slots. With them, each
-/// source file slot's name and the packages its manifest lists: a file key's
-/// readable part starts `file_`, so only those manifests are read.
+/// source file slot's name and the packages its manifest lists. Whether a
+/// slot is a file's is its manifest's [`SlotFor`], so every slot's manifest
+/// is read, once per engine; the name says nothing about it.
 fn list_slots(root: &Path) -> (HashSet<String>, HashMap<String, FileSlot>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Default::default();
@@ -1829,8 +1941,12 @@ fn list_slots(root: &Path) -> (HashSet<String>, HashMap<String, FileSlot>) {
         .collect();
     let files = slots
         .iter()
-        .filter(|n| n.starts_with("file_"))
-        .filter_map(|n| Some((n.clone(), file_slot_of(read_any_manifest(&root.join(n))?)?)))
+        .filter_map(|n| {
+            // In its own directory: a manifest under another key is not
+            // that slot's.
+            let m = read_any_manifest(&root.join(n)).filter(|m| m.slot_for.key() == *n)?;
+            Some((n.clone(), file_slot_of(m)?))
+        })
         .collect();
     (slots, files)
 }
@@ -1839,7 +1955,7 @@ fn list_slots(root: &Path) -> (HashSet<String>, HashMap<String, FileSlot>) {
 /// is not a file's, or lists no package: no target's clear can take it
 /// (it is gc's).
 fn file_slot_of(m: SlotManifest) -> Option<FileSlot> {
-    (m.addr.starts_with(FILE_ADDR_PREFIX) && !m.packages.is_empty()).then_some(FileSlot {
+    (matches!(m.slot_for, SlotFor::File { .. }) && !m.packages.is_empty()).then_some(FileSlot {
         packages: m.packages,
         provider: m.provider,
     })
@@ -1901,12 +2017,13 @@ mod tests {
     fn manifest_for(a: &Addr) -> SlotManifest {
         SlotManifest {
             version: MANIFEST_VERSION,
-            addr: a.format(),
+            slot_for: SlotFor::target(a),
             hashin: Some("h".into()),
             failed_at: 1,
             fill_id: Some("f".into()),
             packages: Vec::new(),
             provider: None,
+            wrote_nothing: false,
         }
     }
 
@@ -2071,6 +2188,106 @@ mod tests {
         assert_eq!(slots.read(&a), Some(manifest_for(&a)));
     }
 
+    /// A complete slot holding `m` in its own directory, under `root`.
+    fn put_slot(root: &Path, m: &SlotManifest) -> PathBuf {
+        let dir = root.join(m.slot_for.key());
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join(LOG), "x").expect("log");
+        std::fs::write(dir.join(MANIFEST), serde_json::to_vec(m).expect("json")).expect("m");
+        dir
+    }
+
+    /// Both kinds of slot round-trip through their manifest as typed fields,
+    /// and a manifest that names its slot any other way (an older
+    /// `"addr": "file:…"` string) reads as no slot.
+    #[test]
+    fn slot_manifest_round_trips_both_kinds() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let slots = FailureSlots::new(home.path());
+        let t = addr("//p:t@os=linux");
+        let target = manifest_for(&t);
+        let file = SlotManifest {
+            slot_for: SlotFor::file("d/BUILD"),
+            hashin: None,
+            packages: vec!["d".into()],
+            provider: Some("buildfile".into()),
+            ..manifest_for(&t)
+        };
+        for m in [&target, &file] {
+            let json = serde_json::to_value(m).expect("json");
+            let back: SlotManifest = serde_json::from_value(json).expect("back");
+            assert_eq!(&back, m);
+        }
+        assert_eq!(
+            serde_json::to_value(&file.slot_for).expect("json"),
+            serde_json::json!({"kind": "file", "path": "d/BUILD"})
+        );
+        assert_eq!(
+            serde_json::to_value(&target.slot_for).expect("json"),
+            serde_json::json!({"kind": "target", "package": "p", "name": "t", "args": {"os": "linux"}})
+        );
+        assert_eq!(target.slot_for.addr(), Some(t.clone()));
+        assert_eq!(target.slot_for.key(), addr_key(&t));
+        assert_eq!(file.slot_for.key(), file_key("d/BUILD"));
+
+        put_slot(slots.root(), &target);
+        put_slot(slots.root(), &file);
+        assert_eq!(slots.read(&t), Some(target.clone()));
+        assert_eq!(slots.read_file("d/BUILD"), Some(file.clone()));
+        assert_eq!(
+            slots.read_file_of_package("d").map(|(_, m)| m),
+            Some(file.clone())
+        );
+
+        let dir = slots.file_slot_dir("d/BUILD");
+        let mut old = serde_json::to_value(&file).expect("json");
+        let o = old.as_object_mut().expect("object");
+        o.remove("slot_for");
+        o.insert("addr".into(), "file:d/BUILD".into());
+        std::fs::write(dir.join(MANIFEST), old.to_string()).expect("m");
+        assert_eq!(slots.read_file("d/BUILD"), None, "an older manifest");
+        assert_eq!(slots.read_file_of_package("d"), None);
+    }
+
+    /// What a slot is for is its manifest's typed field, never its name nor
+    /// any text: the target `//file:d`, whose key reads `file_d-…` like a
+    /// file's, is a target's, though its manifest lists a package; and the
+    /// file at `p:t`, whose path reads like an address, is a file's.
+    #[test]
+    fn slot_kind_is_the_manifests_not_the_names() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let slots = FailureSlots::new(home.path());
+        let t = addr("//file:d");
+        let target = SlotManifest {
+            packages: vec!["file".into()],
+            ..manifest_for(&t)
+        };
+        assert!(target.slot_for.key().starts_with("file_d-"));
+        put_slot(slots.root(), &target);
+        let file = SlotManifest {
+            slot_for: SlotFor::file("p:t"),
+            packages: vec!["p".into()],
+            ..manifest_for(&t)
+        };
+        let file_dir = put_slot(slots.root(), &file);
+
+        let (names, files) = list_slots(slots.root());
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            [&file_key("p:t")],
+            "only the file's slot is a file's"
+        );
+        assert_eq!(slots.read(&t), Some(target));
+        assert_eq!(slots.read(&addr("//p:t")), None);
+        assert_eq!(slots.read_file_of_package("file"), None);
+        assert_eq!(
+            slots.read_file_of_package("p"),
+            Some((file_dir, file.clone()))
+        );
+        assert_eq!(slots.read_file("p:t"), Some(file));
+    }
+
     /// A file's key is readable, filesystem-safe, its own per path, and never
     /// an address's, even one spelled like the path.
     #[test]
@@ -2098,17 +2315,15 @@ mod tests {
         let dir = slots.slot_dir(&a);
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join(LOG), "x").expect("log");
-        let old = format!(
-            r#"{{"version":1,"addr":"{}","hashin":"h","failed_at":7}}"#,
-            a.format()
-        );
+        let slot_for = r#""slot_for":{"kind":"target","package":"p","name":"a"}"#;
+        let old = format!(r#"{{"version":1,{slot_for},"hashin":"h","failed_at":7}}"#);
         std::fs::write(dir.join(MANIFEST), old).expect("m");
         let m = slots.read(&a).expect("an older heph's slot reads");
         assert_eq!(
             (m.hashin.as_deref(), m.fill_id, m.failed_at),
             (Some("h"), None, 7)
         );
-        let pre_run = format!(r#"{{"version":1,"addr":"{}","failed_at":8}}"#, a.format());
+        let pre_run = format!(r#"{{"version":1,{slot_for},"failed_at":8}}"#);
         std::fs::write(dir.join(MANIFEST), pre_run).expect("m");
         let m = slots.read(&a).expect("a slot with no revision reads");
         assert_eq!((m.hashin, m.failed_at), (None, 8));
@@ -2137,6 +2352,44 @@ mod tests {
         assert_eq!(slots.read(&a), Some(m));
         let read = hcore::failure_log::read_diagnostic(&dir).expect("the diagnostic reads");
         assert_eq!(read.diagnostic.message, "no such dep");
+    }
+
+    /// RUN-19: a run that wrote nothing fills a slot holding only its
+    /// manifest, which says so. The slot reads at once, before any
+    /// `diagnostic.json` is written (or if none ever is), never as absent.
+    #[tokio::test]
+    async fn a_run_that_wrote_nothing_fills_a_slot_that_reads_at_once() {
+        let home = tempfile::tempdir().expect("home");
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let slots = FailureSlots::new(home.path());
+        let a = addr("//p:a");
+        let err = anyhow::anyhow!("boom");
+        let slot = slots
+            .fill_with(
+                Fill {
+                    addr: &a,
+                    hashin: "h",
+                    roots: vec![sandbox.path().to_path_buf()],
+                    err: &err,
+                    lines: 10,
+                    material: false,
+                    fixes: None,
+                    keep_log: true,
+                    scrub: Default::default(),
+                },
+                Some(Some(tempfile::tempfile().expect("an empty live log"))),
+                SlotIo::REAL,
+            )
+            .await;
+        assert!(slot.wrote_nothing && slot.log.is_none(), "{slot:?}");
+        let dir = slots.slot_dir(&a);
+        assert!(!dir.join(LOG).exists(), "no log.txt");
+        assert!(!dir.join(DIAGNOSTIC).exists(), "no claim was written");
+        let m = slots
+            .read(&a)
+            .expect("the slot reads with only its manifest");
+        assert!(m.wrote_nothing, "{m:?}");
+        assert_eq!(m.fill_id, slot.fill_id);
     }
 
     /// A `diagnostic.json` of a version this heph does not know still makes
@@ -2649,7 +2902,10 @@ mod tests {
             std::fs::read_to_string(dir.join(FIXES)).expect("fixes.txt"),
             "p/a.go\np/sub/b.go\n"
         );
-        assert_eq!(slots.read(&a).map(|m| m.addr), Some(a.format()));
+        assert_eq!(
+            slots.read(&a).map(|m| m.slot_for),
+            Some(SlotFor::target(&a))
+        );
 
         let b = addr("//p:b");
         let slot = slots
@@ -3350,7 +3606,10 @@ mod tests {
         );
         assert!(!dir.join(LOG).exists());
         assert!(!staged_tar.exists(), "the owned tar is freed once unpacked");
-        assert_eq!(slots.read(&a).map(|m| m.addr), Some(a.format()));
+        assert_eq!(
+            slots.read(&a).map(|m| m.slot_for),
+            Some(SlotFor::target(&a))
+        );
         slots.clear(&a, || None).await;
         assert!(!dir.exists(), "cleared with its out/");
         assert_eq!(slots.read(&a), None);
@@ -3525,7 +3784,10 @@ mod tests {
         );
         assert!(!dir.join(OUT).exists(), "no partial out/");
         assert!(!dir.join(LOG).exists(), "a material log never reaches disk");
-        assert_eq!(slots.read(&a).map(|m| m.addr), Some(a.format()));
+        assert_eq!(
+            slots.read(&a).map(|m| m.slot_for),
+            Some(SlotFor::target(&a))
+        );
     }
 
     /// The tar's files are unpacked, a link member is not, and the owned tar

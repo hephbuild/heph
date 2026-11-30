@@ -29,7 +29,7 @@
 //! the slot is skipped. Under the lock the manifest is read again, and a slot a
 //! run refilled since the scan is kept.
 //!
-//! A source file's slot (its manifest names `file:<path>`, keyed by
+//! A source file's slot (its manifest's [`SlotFor::File`], keyed by
 //! [`file_key`]) is live while that file exists under the workspace root, and
 //! aged out like any other. A run clears it when a target of a package its
 //! manifest lists resolves ([`FailureSlots::clear`]). It has no execute lock: it is removed after its manifest is read again, kept
@@ -38,17 +38,16 @@
 //! Never fatal: every error is a `warn!` and a count in [`FailureGcStats`].
 //!
 //! [`failure_slot`]: crate::engine::failure_slot
+//! [`file_key`]: crate::engine::failure_slot::file_key
 //! [`FailureSlots::clear`]: crate::engine::failure_slot::FailureSlots::clear
 
 use crate::engine::Engine;
 use crate::engine::error::TargetNotFoundError;
-use crate::engine::failure_slot::{
-    FILE_ADDR_PREFIX, TEMP_PREFIX, addr_key, file_key, read_any_manifest, temp_name,
-};
+use crate::engine::failure_slot::{SlotFor, TEMP_PREFIX, read_any_manifest, temp_name};
 use crate::engine::gc::bounded_join;
 use crate::engine::request_state::RequestState;
 use hcore::hmemoizer::downcast_chain_ref;
-use hmodel::htaddr::{Addr, parse_addr};
+use hmodel::htaddr::Addr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -434,22 +433,19 @@ fn scan(root: &Path, now: SystemTime) -> Scan {
         }
         let slot = read_any_manifest(&path).and_then(|m| {
             // A manifest under another key reads as absent for its address.
-            let (key, of) = match m.addr.strip_prefix(FILE_ADDR_PREFIX) {
+            let of = match &m.slot_for {
                 // Only a path heph writes: relative, nothing but names.
-                Some(rel)
+                SlotFor::File { path: rel }
                     if Path::new(rel)
                         .components()
                         .all(|c| matches!(c, std::path::Component::Normal(_))) =>
                 {
-                    (file_key(rel), SlotOf::File(rel.to_owned()))
+                    SlotOf::File(rel.clone())
                 }
-                Some(_) => return None,
-                None => {
-                    let addr = parse_addr(&m.addr).ok()?;
-                    (addr_key(&addr), SlotOf::Target(addr))
-                }
+                SlotFor::File { .. } => return None,
+                SlotFor::Target { .. } => SlotOf::Target(m.slot_for.addr()?),
             };
-            (key == name).then_some(Slot {
+            (m.slot_for.key() == name).then_some(Slot {
                 dir: path.clone(),
                 of,
                 failed_at: m.failed_at,
@@ -553,9 +549,10 @@ fn tree_size(dir: &Path) -> u64 {
 mod tests {
     use super::*;
     use crate::engine::Config;
-    use crate::engine::failure_slot::{write_test_file_slot, write_test_slot};
+    use crate::engine::failure_slot::{addr_key, write_test_file_slot, write_test_slot};
     use crate::engine::fault_provider::{FaultProvider, Faults};
     use hcore::hasync::StdCancellationToken;
+    use hmodel::htaddr::parse_addr;
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -798,6 +795,27 @@ mod tests {
             engine.failure_slots().read_file("d/BUILD").is_some(),
             "the slot reads by its file"
         );
+    }
+
+    /// gc tells a target's slot from a file's by the manifest's typed field
+    /// alone: the target `//file:d` (its key reads `file_d-…`) is a target
+    /// that no longer resolves, and goes; the file at `file:d` (its manifest
+    /// spelled `file:file:d` once) still exists, and stays.
+    #[tokio::test]
+    async fn gc_classifies_a_slot_by_its_manifest() {
+        let (engine, dir) = engine();
+        let now = SystemTime::now();
+        let root = root(&engine);
+        std::fs::write(dir.path().join("file:d"), "broken(").expect("file");
+        let target = write_test_slot(&root, &addr("//file:d"), ms(now), b"x");
+        let file = write_test_file_slot(&root, "file:d", ms(now));
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert!(
+            !target.exists(),
+            "the target's slot is a target's: {stats:?}"
+        );
+        assert!(file.exists(), "the file's slot is a file's: {stats:?}");
+        assert_eq!((stats.removed, stats.kept), (1, 1), "{stats:?}");
     }
 
     /// Call `at` at each [`GcStep`] of a sweep of `engine`'s failure slots,
