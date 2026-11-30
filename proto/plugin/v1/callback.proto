@@ -49,9 +49,12 @@ message NoteDepRequest {
   Addr addr = 3;
 }
 message NoteDepResponse {
+  // `bool cycle` and `string message` before 0.22.0: a cycle is `error`'s
+  // typed arm, and its text is `error`'s frames.
+  reserved 2, 3;
+  reserved cycle, message;
   bool ok = 1;
-  bool cycle = 2;
-  string message = 3;
+  Error error = 4;
 }
 
 // executor.query(matcher, extra_skip).

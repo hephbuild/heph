@@ -82,9 +82,11 @@ impl ExecRunner for PluginRunner {
             .await;
         match RunnerReply::decode(&reply)? {
             RunnerReply::Ok(rewrite) => Ok(rewrite),
-            // The plugin's own message, raised here unchanged so a failure reads
-            // the same whether the runner is builtin or exported.
-            RunnerReply::Err(msg) => Err(anyhow::anyhow!(msg)),
+            // The plugin's own chain, rebuilt frame for frame so a failure
+            // reads the same whether the runner is builtin or exported.
+            RunnerReply::Err(frames) => {
+                Err(plugin_abi::convert::ChainFrames::untyped(frames).rebuild())
+            }
         }
     }
 
@@ -102,5 +104,85 @@ impl ExecRunner for PluginRunner {
                 "plugin exec runner panicked during shutdown"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PluginRunner;
+    use crate::abi::StableRunner;
+    use crate::vtable::dynify;
+    use hexecrunner::SpecRewrite;
+    use hexecrunner::registry::{ExecRunner, RunnerCtx};
+    use hexecrunner::wire::RunnerReply;
+    use stabby::future::DynFutureUnsync as DynFuture;
+    use stabby::vec::Vec as SVec;
+
+    /// A plugin runner that answers every `prepare` with `reply`.
+    struct Replies(RunnerReply);
+
+    impl StableRunner for Replies {
+        extern "C" fn prepare<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let bytes = SVec::from(self.0.encode().as_slice());
+            dynify(stabby::boxed::Box::new(async move { bytes }))
+        }
+        extern "C" fn supplies_environment(&self) -> bool {
+            false
+        }
+        extern "C" fn shutdown(&self) {}
+    }
+
+    fn rewrite() -> SpecRewrite {
+        SpecRewrite {
+            program: "/bin/true".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: "/".into(),
+        }
+    }
+
+    fn prepare(reply: RunnerReply) -> anyhow::Result<SpecRewrite> {
+        let runner = PluginRunner::new("r".into(), dynify(stabby::boxed::Box::new(Replies(reply))));
+        let config = serde_json::Value::Null;
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx {
+            addr: "//tools:runner",
+            fingerprint: "f",
+            config: &config,
+            ctoken: &ctoken,
+            tty: false,
+        };
+        futures::executor::block_on(runner.prepare(&ctx, rewrite()))
+    }
+
+    /// A plugin runner's error comes back as its frames, one context each
+    /// (the empty one included), not one joined text; its rewrite, whole.
+    #[test]
+    fn a_plugin_runners_reply_crosses_frame_for_frame() {
+        let frames = vec![
+            "outer".to_string(),
+            "a: b".to_string(),
+            String::new(),
+            "io: refused".to_string(),
+        ];
+        let err = prepare(RunnerReply::Err(frames.clone())).expect_err("the runner failed");
+        let back: Vec<String> = hcore::hmemoizer::frames(&err)
+            .iter()
+            .map(|f| f.error().to_string())
+            .collect();
+        assert_eq!(back, frames);
+
+        assert_eq!(
+            prepare(RunnerReply::Ok(rewrite())).expect("the runner answered"),
+            rewrite()
+        );
+    }
+
+    /// An error reply with no frame is still a failure, never a success,
+    /// and says that nothing was said.
+    #[test]
+    fn an_error_reply_with_no_frame_is_an_unspecified_error() {
+        let err = prepare(RunnerReply::Err(vec![])).expect_err("an Err is a failure");
+        assert_eq!(err.to_string(), plugin_abi::convert::UNSPECIFIED_ERROR);
     }
 }

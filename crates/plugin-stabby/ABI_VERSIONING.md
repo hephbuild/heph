@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.21.0` = `>=0.21.0, <0.22.0`), compared as semver. A plugin
+   pre-1.0, `^0.22.0` = `>=0.22.0, <0.23.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -88,8 +88,11 @@ anything `get_stabbied` would reject:
   `StableHook`, `StableLogSink`, `StableSupervisor`, `StableRunnerHost`,
   `StableRunner`.
 - Add, remove, or reorder a field on a `#[stabby::stabby]` struct: `StableAddr`,
-  `StableArg`, `NoteDepOutcome`, `ResultOutcome`, `QueryOutcome`, `NamedDriver`,
-  `NamedFunction`, `NamedHook`, `NamedRunner`, `PluginComponents`.
+  `StableArg`, `CallbackFailure`, `NamedDriver`, `NamedFunction`, `NamedHook`,
+  `NamedRunner`, `PluginComponents`.
+- Add, remove, or reorder a variant, or a variant's field, on a
+  `#[stabby::stabby]` enum: `NoteDepOutcome`, `ResultOutcome`, `QueryOutcome`,
+  `StatesOutcome`, `CallbackTyped`.
 - Change a `dynptr!` / type-alias: `DynRead`, `DynArtifact`, `DynItemStream`,
   `DynExecutor`, `DynProvider`, `DynManagedDriver`, `DynFunctionRegistry`,
   `DynPluginFunctions`, `DynHook`, `DynLogSink`, `DynSupervisor`, `DynRunnerHost`,
@@ -240,16 +243,70 @@ skipped in silence.
 
 ## History of breaks
 
-- **0.21.4** (additive patch) — diagnostics on errors.
-  `Error.diagnostic` (3), `GetError.diagnostic` (3) and `RunFailure.diagnostic`
-  (6) carry a `Diagnostic` (common.proto: stage, message, location, snippet,
-  hints, plugin, truncated) beside the unchanged flattened `message`. The host
-  decodes it leniently: every text capped and escaped, a location whose file
-  is empty, absolute or contains `..` dropped (the rest kept), an unknown stage
-  read as the failed call's, an unknown hint kind as `other`. Nothing in it
-  fails a decode or reaches a hash. Both skews degrade to 0.21.3's behaviour:
-  an older plugin sends none, a newer plugin's is skipped by an older host,
-  whose message still holds its text. No plugin must be rebuilt.
+- **0.22.0** (break, layout and wire) — every error crosses the seam as its
+  chain's frames, never as joined text, and a host callback's cancel or cycle
+  stays typed (E10):
+  - `Error` (now in common.proto) loses `message` (2) and the kinds
+    `KIND_CANCELLED` / `KIND_CYCLE`. Its `oneof typed` carries the typed
+    error the chain holds, which crosses as itself and never also as a
+    frame: the `Diagnostic` (3), a `Cycle { repeated Addr path }` (8) or a
+    `Cancelled {}` (9). `frames` (6) are the frames above it, outermost
+    first, and the whole chain when `typed` is absent; `causes` (7) are the
+    frames below it. Each is one error's own text, an empty one included:
+    nothing is joined, split, trimmed or matched against another error's
+    text. The receiver rebuilds the chain from them, capped and escaped, and
+    builds its `CancelledError` / `CycleError` from the arm, never from a
+    frame. A cycle path over 1024 addresses, or with one that does not
+    decode, crosses as a path-less cycle.
+  - What the receiver keeps of a chain, whichever side sent it and over
+    whichever carrier (an `Error`, a `CallbackFailure`, the supervisor's and
+    a runner's frame lists): every decode ends in one rebuild
+    (`convert::rebuild_chain`), which holds each list (`frames`, `causes`)
+    to `CHAIN_FRAMES_CAP` (64). A longer list keeps its 32 outermost and 32
+    innermost frames, with a typed `hplugin::error::FramesElided { count }`
+    frame between them (`… N frames elided`). The texts come to at most
+    `CHAIN_BYTES_CAP` (256 KiB) in all; over it, each text is cut to an
+    equal share, marked `…`. A `hexecrunner::wire` reply whose frame count
+    is larger than its bytes could hold is refused before anything is
+    allocated. An error with no frame and no typed arm is never a success,
+    nor an empty text: it rebuilds as `convert::UNSPECIFIED_ERROR`
+    ("unspecified error: the plugin seam carried no text"). A sender needs
+    nothing of this; it is how a host or an SDK of this version reads what
+    the other side sent.
+  - `GetError` is `oneof outcome { NotFound not_found = 6; Error error = 7 }`,
+    with its old `kind` and `message` (1, 2) gone. An absent outcome is an
+    error, never a not-found, and a cycle that names no path is read as one
+    through the requested address, as before.
+  - `RunFailure` carries its error as `Error error` (10), in place of
+    `message` (1).
+  - A `Diagnostic` (common.proto: stage, message, location, snippet, hints,
+    plugin, truncated, `restates_source`) is the typed arm of an `Error`.
+    The host decodes it leniently: every text capped and escaped, a location
+    whose file is empty, absolute or climbs out with `..` dropped (the rest
+    kept), an unknown hint kind read as `other`, and its stage and plugin
+    set by the host to the failed call's and the name it loaded the plugin
+    under. Nothing in it fails a decode or reaches a hash.
+    `restates_source` (8) says the diagnostic says all of the error under
+    it, so the host shows none of the frames under it as its causes.
+  - The four executor callback outcomes (`NoteDepOutcome`, `ResultOutcome`,
+    `QueryOutcome`, `StatesOutcome`) are `#[repr(C, u8)]` enums, `Ok { .. }`
+    or `Err(CallbackFailure)`. A `CallbackFailure` is a wire `Error` in
+    stabby types: `typed: CallbackTyped` (`Untyped`, `Cycle { path }` or
+    `Cancelled`), `frames` and `causes`. The guest holds a cycle's path to a
+    wire path's bounds, and falls back to a cycle through the asked address
+    for `note_dep` / `result`.
+  - The supervisor's `track`, `untrack` and `register_fuse_root` reply with
+    the error's frames (`SVec<SString>`, empty on success), and a runner's
+    `PrepareReply::Err` / `RunnerReply::Err` carry its frames (a count, then
+    each frame).
+
+  The outcomes and the supervisor's replies are layout changes stabby's
+  check sees. A 0.21 plugin's error would decode as an empty chain, so
+  `MIN_PLUGIN_ABI` rises to 0.22.0 and every plugin is rebuilt. A 0.21
+  plugin is refused at load: "built against a different heph ABI (plugin
+  0.21.x; host 0.22.0, which loads ^0.22.0)". With the minimum raised, every
+  plugin the host loads reads `cancel_key` (0.19.1) and `log_capture`
+  (0.21.1), so the host sends both without checking the plugin's ABI.
 - **0.21.3** (additive patch) — host paths.
   `RunResponse.host_paths` and `ManagedRunResponse.host_paths` (2, `repeated
   string`) list host paths whose nix closures cover what a run's outputs name;

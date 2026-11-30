@@ -83,9 +83,12 @@ impl RunnerHost for HostForwarder {
                 rewrite,
                 supplies_environment,
             }),
-            // The host's error text, re-raised here so the driver's diagnostic
-            // reads the same whether it ran in the binary or in a plugin.
-            PrepareReply::Err(msg) => Err(anyhow::anyhow!(msg)),
+            // The host's chain, rebuilt frame for frame so the driver's
+            // diagnostic reads the same whether it ran in the binary or in a
+            // plugin.
+            PrepareReply::Err(frames) => {
+                Err(plugin_abi::convert::ChainFrames::untyped(frames).rebuild())
+            }
         }
     }
 }
@@ -123,7 +126,7 @@ impl hplugin_stabby::abi::StableRunner for GuestRunner {
         let fut = async move {
             let reply = match run_guest_prepare(runner.as_ref(), &req).await {
                 Ok(rewrite) => RunnerReply::Ok(rewrite),
-                Err(e) => RunnerReply::Err(format!("{e:#}")),
+                Err(e) => RunnerReply::Err(plugin_abi::convert::chain_frames(&e, None).frames),
             };
             SVec::from(reply.encode().as_slice())
         };

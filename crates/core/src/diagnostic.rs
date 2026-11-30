@@ -213,10 +213,16 @@ pub struct Diagnostic {
     /// Source lines around `location`, as the producer framed them.
     pub snippet: Option<String>,
     pub hints: Vec<Hint>,
-    /// Which plugin or driver raised it.
+    /// Which plugin or driver raised it. For a plugin's diagnostic, the host
+    /// sets it (the plugin's own claim is not kept).
     pub plugin: Option<String>,
     /// A cap cut something ([`Diagnostic::bounded`]).
     pub truncated: bool,
+    /// It says, in its own words, all of the error under it on the chain (a
+    /// typed refusal heph restates: an unknown option, a driver not found).
+    /// The frames under it are then not its causes: a reader showing them
+    /// would say the refusal twice.
+    pub restates_source: bool,
 }
 
 impl Diagnostic {
@@ -230,6 +236,7 @@ impl Diagnostic {
             hints: Vec::new(),
             plugin: None,
             truncated: false,
+            restates_source: false,
         }
     }
 
@@ -302,8 +309,8 @@ impl fmt::Display for Diagnostic {
 impl std::error::Error for Diagnostic {}
 
 /// `s` with control escaped and cut to `cap` bytes at a char boundary, `…`
-/// marking the cut; `cut` set when it was.
-fn bound_text(s: &str, cap: usize, cut: &mut bool) -> String {
+/// marking the cut (within `cap`); `cut` set when it was.
+pub fn bound_text(s: &str, cap: usize, cut: &mut bool) -> String {
     let escaped = escape_control(s);
     if escaped.len() <= cap {
         return escaped.into_owned();

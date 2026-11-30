@@ -596,6 +596,23 @@ impl fmt::Display for RemoteProcessFailed {
 
 impl std::error::Error for RemoteProcessFailed {}
 
+/// Where frames of a chain that crossed the plugin seam were left out: the
+/// chain was over the count or byte cap its receiver keeps, so it kept the
+/// outermost and the innermost frames and this one in their place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramesElided {
+    /// How many frames were left out here.
+    pub count: usize,
+}
+
+impl fmt::Display for FramesElided {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "… {} frames elided", self.count)
+    }
+}
+
+impl std::error::Error for FramesElided {}
+
 /// The structured exit status anywhere in `err`'s chain: a [`ProcessFailed`]
 /// from an in-process driver, or a [`RemoteProcessFailed`] from a cdylib.
 /// `None` when no process exit is behind the failure, or the driver that

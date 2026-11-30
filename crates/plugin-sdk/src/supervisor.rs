@@ -13,10 +13,11 @@
 use hplugin_stabby::abi::{DynSupervisor, StableSupervisorDyn};
 use hproc::process_supervisor::SupervisorSink;
 use stabby::string::String as SString;
+use stabby::vec::Vec as SVec;
 
 /// Forwards tracker calls to the host across the stable ABI. The host encodes an
-/// error as a non-empty string (empty = success); it is re-inflated here so the
-/// plugin-side warning carries the host's real context.
+/// error as its chain's frames (none = success); they are rebuilt here, one
+/// context each, so the plugin-side warning carries the host's real context.
 struct HostSink {
     sup: DynSupervisor,
 }
@@ -27,13 +28,16 @@ impl std::fmt::Debug for HostSink {
     }
 }
 
-/// Turn an ABI reply into a `Result`: empty string is success.
-fn decode(reply: SString) -> anyhow::Result<()> {
-    let msg = reply.to_string();
-    if msg.is_empty() {
+/// Turn an ABI reply into a `Result`: no frame is success, and the host's
+/// frames are its error's chain, rebuilt frame for frame.
+fn decode(reply: SVec<SString>) -> anyhow::Result<()> {
+    if reply.is_empty() {
         return Ok(());
     }
-    Err(anyhow::anyhow!(msg))
+    Err(
+        plugin_abi::convert::ChainFrames::untyped(reply.iter().map(|f| f.to_string()).collect())
+            .rebuild(),
+    )
 }
 
 impl SupervisorSink for HostSink {
@@ -74,23 +78,21 @@ mod tests {
     use std::sync::Mutex;
 
     /// Stands in for the host: records the calls that crossed the seam, and can be
-    /// told to answer with an error (the host's tracker failing).
+    /// told to answer with an error (the host's tracker failing), as its
+    /// chain's frames.
     struct RecordingSupervisor {
         calls: &'static Mutex<Vec<String>>,
-        error: Option<&'static str>,
+        error: &'static [&'static str],
     }
 
     impl RecordingSupervisor {
-        fn reply(&self) -> SString {
-            match self.error {
-                None => SString::new(),
-                Some(e) => SString::from(e),
-            }
+        fn reply(&self) -> SVec<SString> {
+            self.error.iter().map(|f| SString::from(*f)).collect()
         }
     }
 
     impl StableSupervisor for RecordingSupervisor {
-        extern "C" fn track(&self, pgid: i32) -> SString {
+        extern "C" fn track(&self, pgid: i32) -> SVec<SString> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -98,7 +100,7 @@ mod tests {
             self.reply()
         }
 
-        extern "C" fn untrack(&self, pgid: i32) -> SString {
+        extern "C" fn untrack(&self, pgid: i32) -> SVec<SString> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -106,7 +108,7 @@ mod tests {
             self.reply()
         }
 
-        extern "C" fn register_fuse_root(&self, root: SString) -> SString {
+        extern "C" fn register_fuse_root(&self, root: SString) -> SVec<SString> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -124,7 +126,7 @@ mod tests {
         static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let sink = supervisor_sink(wrap(RecordingSupervisor {
             calls: &CALLS,
-            error: None,
+            error: &[],
         }));
 
         sink.track(4242).expect("track");
@@ -147,10 +149,16 @@ mod tests {
         static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let sink = supervisor_sink(wrap(RecordingSupervisor {
             calls: &CALLS,
-            error: Some("process supervisor unavailable"),
+            error: &["tracking pgid 7", "", "process supervisor unavailable"],
         }));
 
+        // The host's chain comes back frame for frame, an empty frame
+        // included: one context each, nothing joined.
         let err = sink.track(7).expect_err("host error must surface");
-        assert_eq!(err.to_string(), "process supervisor unavailable");
+        let chain: Vec<String> = err.chain().map(|e| e.to_string()).collect();
+        assert_eq!(
+            chain,
+            ["tracking pgid 7", "", "process supervisor unavailable"]
+        );
     }
 }

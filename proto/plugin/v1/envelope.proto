@@ -54,25 +54,8 @@ message Cancel {
   uint64 request_id = 1;
 }
 
-message Error {
-  enum Kind {
-    KIND_UNSPECIFIED = 0;
-    KIND_OTHER = 1;
-    KIND_CANCELLED = 2;
-    KIND_NOT_FOUND = 3;
-    KIND_CYCLE = 4;
-    // The plugin does not implement the dispatched method id. Returned by a
-    // plugin built against an older ABI minor when a newer host calls a method
-    // it predates — the host treats it as "capability absent" and falls back,
-    // never a hard failure. This is what makes added dispatch methods additive.
-    KIND_UNIMPLEMENTED = 5;
-  }
-  Kind kind = 1;
-  string message = 2;
-  // The error's user-facing diagnostic, when the plugin raised one (since
-  // 0.21.4). `message` still carries the whole flattened chain.
-  Diagnostic diagnostic = 3;
-}
+// `Error` is in common.proto (since 0.22.0): `GetError` and `RunFailure` embed
+// it, and this file imports theirs.
 
 // One element of a streamed response (e.g. an encoded ListResponse, or a chunk
 // of artifact bytes from OpenArtifact), correlated by the frame id.

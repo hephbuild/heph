@@ -11,83 +11,196 @@ use hmodel::htpkg::PkgBuf;
 use hplugin::eresult::{ArtifactMeta, EResult};
 use hplugin::provider::{ProviderExecutor, State};
 use hplugin_stabby::abi::{
-    DynArtifact, DynExecutor, DynRead, StableAddr, StableArtifactContentDyn, StableExecutorDyn,
-    StableReadDyn,
+    CallbackFailure, CallbackTyped, DynArtifact, DynExecutor, DynRead, NoteDepOutcome,
+    QueryOutcome, ResultOutcome, StableAddr, StableArtifactContentDyn, StableExecutorDyn,
+    StableReadDyn, StatesOutcome,
 };
 use hplugin_stabby::seam::encode_svec;
+use stabby::string::String as SString;
+use stabby::vec::Vec as SVec;
 use std::io::Read;
 use std::sync::Arc;
 
 /// Forwards `ProviderExecutor` calls to the host over the stable ABI.
 pub struct GuestExecutor {
     exec: DynExecutor,
+    /// The plugin whose call this executor serves, named in a callback's
+    /// error. `None` for a component wrapped without a plugin name.
+    plugin: Option<Arc<str>>,
 }
 
 impl GuestExecutor {
     pub fn new(exec: DynExecutor) -> Self {
-        Self { exec }
+        Self::of_plugin(exec, None)
+    }
+
+    /// [`new`](Self::new) for a call of `plugin`'s component.
+    pub fn of_plugin(exec: DynExecutor, plugin: Option<Arc<str>>) -> Self {
+        Self { exec, plugin }
+    }
+
+    /// The error of `callback`'s failed outcome, `failure`, the callback
+    /// having asked about `through` ([`callback_failed`]).
+    fn failed(
+        &self,
+        callback: &str,
+        through: Option<&Addr>,
+        failure: CallbackFailure,
+    ) -> anyhow::Error {
+        callback_failed(callback, self.plugin.as_deref(), through, failure)
     }
 }
 
-/// Build the seam's [`StableAddr`] from an `Addr` — no `//pkg:name` format.
-fn stable_addr(a: &Addr) -> StableAddr {
-    StableAddr {
-        package: a.package.as_str().into(),
-        name: a.name.clone().into(),
-        args: a
-            .args
-            .iter()
-            .map(|(k, v)| hplugin_stabby::abi::StableArg {
-                key: k.clone().into(),
-                val: v.clone().into(),
-            })
-            .collect(),
+#[cfg(test)]
+mod callback_errors;
+
+/// What a host callback's error hint says, so a plugin's error that is really
+/// the host's reads as one.
+pub(crate) const CALLBACK_HINT: &str =
+    "the failure is in heph, not in the plugin: fix the cause named above";
+
+/// The error a host callback named `callback` returns to plugin code, for the
+/// host's error `host`, `plugin` being the plugin whose call made it.
+///
+/// A cancel or a cycle stays typed, so the plugin's reply carries it as
+/// itself. Anything else becomes a [`Diagnostic`] that names only the plugin
+/// and the callback (`plugin `go`: host callback `note_dep` failed`), with a
+/// hint that the failure is heph's, over the host's chain: the host's frames
+/// stay frames below it, so the plugin's reply sends them as the
+/// diagnostic's causes and the failure box shows them under it. A
+/// diagnostic the host sent (a host function's, through `call_registered`)
+/// becomes the guest's, its location, snippet and hints kept, and only its
+/// message stays among the causes, where it was on the chain. The host caps
+/// and escapes it all on decode, like any plugin diagnostic.
+///
+/// [`Diagnostic`]: hplugin::diagnostic::Diagnostic
+pub(crate) fn callback_error(
+    callback: &str,
+    plugin: Option<&str>,
+    host: anyhow::Error,
+) -> anyhow::Error {
+    use hplugin::diagnostic::{Diagnostic, Hint, HintKind, Stage, find_diagnostic};
+    if plugin_abi::convert::is_cycle(&host) || hplugin::error::is_cancelled(&host) {
+        return host;
     }
+    let message = match plugin {
+        Some(p) => format!("plugin `{p}`: host callback `{callback}` failed"),
+        None => format!("host callback `{callback}` failed"),
+    };
+    let hint = Hint::new(HintKind::Other, CALLBACK_HINT);
+    let Some(sent) = find_diagnostic(&host) else {
+        // The stage is the host's to give on decode; `Spec` is what a
+        // callback during `get` / `list` mostly is.
+        let d = Diagnostic::new(Stage::Spec, message).with_hint(hint);
+        return host.context(d);
+    };
+    // The host's diagnostic becomes the guest's, its location, snippet and
+    // hints kept, so its place in the causes is its message alone: they
+    // are the frames above it, its message, then the frames below it.
+    use plugin_abi::convert::{
+        ChainFrames, Rebuild, Typed, TypedError, chain_frames, rebuild_chain,
+    };
+    let mut d = sent.clone();
+    let ChainFrames { frames, causes } = chain_frames(&host, Some(Typed::Diagnostic));
+    // The guest's message restates nothing: the host's is now a cause. A
+    // host diagnostic that restated its source says the frames under it
+    // already, so they are not causes of their own.
+    let below = if sent.restates_source {
+        Vec::new()
+    } else {
+        causes
+    };
+    d.restates_source = false;
+    let causes = frames
+        .into_iter()
+        .chain(std::iter::once(std::mem::replace(&mut d.message, message)))
+        .chain(below)
+        .collect();
+    d.hints.push(hint);
+    let chain = ChainFrames {
+        frames: Vec::new(),
+        causes,
+    };
+    rebuild_chain(Some(TypedError::Diagnostic(d)), chain, Rebuild::default())
+}
+
+/// [`callback_error`] for a callback whose outcome failed with `failure`,
+/// the host's error as it crossed: its typed error and its chain's frames.
+/// The chain is rebuilt frame for frame
+/// ([`rebuild_chain`](plugin_abi::convert::rebuild_chain)) around the typed
+/// error. A cycle is the host's path's ends, which crossed typed, under the
+/// same bounds as a wire path; when that path is empty or not kept it is one
+/// through `through`, the address the callback asked about (`note_dep` and
+/// `result` ask about one), else it is not typed and the frames are all
+/// there is. Nothing is read out of a frame's text.
+fn callback_failed(
+    callback: &str,
+    plugin: Option<&str>,
+    through: Option<&Addr>,
+    failure: CallbackFailure,
+) -> anyhow::Error {
+    use plugin_abi::convert::{ChainFrames, Rebuild, TypedError, rebuild_chain, sent_cycle};
+    let CallbackFailure {
+        typed,
+        frames,
+        causes,
+    } = failure;
+    let texts = |v: SVec<SString>| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let chain = ChainFrames {
+        frames: texts(frames),
+        causes: texts(causes),
+    };
+    let typed = match typed {
+        CallbackTyped::Untyped => {
+            return callback_error(callback, plugin, chain.rebuild());
+        }
+        CallbackTyped::Cycle { path } => {
+            match sent_cycle(path.iter().map(Addr::from).collect(), through) {
+                Some(cycle) => TypedError::Cycle(cycle),
+                // No address to name it by: the frames alone, untyped.
+                None => return callback_error(callback, plugin, chain.rebuild()),
+            }
+        }
+        CallbackTyped::Cancelled => TypedError::Cancelled,
+    };
+    // The frames around a typed error are bounded, as a wire error's are.
+    let how = Rebuild {
+        bound: true,
+        ..Rebuild::default()
+    };
+    rebuild_chain(Some(typed), chain, how)
 }
 
 impl ProviderExecutor for GuestExecutor {
     fn note_dep<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, Result<()>> {
         // Synchronous stable call — no boxed future across the seam.
-        let r = self.exec.note_dep(stable_addr(addr));
+        let r = self.exec.note_dep(StableAddr::from(addr));
         Box::pin(async move {
-            if r.ok {
-                Ok(())
-            } else if r.cycle {
-                Err(anyhow::Error::new(hplugin::error::CycleError {
-                    from: addr.clone(),
-                    to: addr.clone(),
-                }))
-            } else {
-                anyhow::bail!("{}", r.message)
+            match r {
+                NoteDepOutcome::Ok => Ok(()),
+                NoteDepOutcome::Err(f) => Err(self.failed("note_dep", Some(addr), f)),
             }
         })
     }
 
     fn result<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, Result<Arc<EResult>>> {
         Box::pin(async move {
-            let r = self.exec.result(stable_addr(addr)).await;
-            if r.ok {
-                let mut artifacts: Vec<Arc<dyn Content>> = Vec::with_capacity(r.artifacts.len());
-                let mut meta = Vec::with_capacity(r.artifacts.len());
-                for a in r.artifacts {
-                    let hashout = a.hashout().to_string();
-                    artifacts.push(Arc::new(StableContent { handle: a }) as Arc<dyn Content>);
-                    meta.push(ArtifactMeta { hashout });
+            match self.exec.result(StableAddr::from(addr)).await {
+                ResultOutcome::Ok { artifacts: sent } => {
+                    let mut artifacts: Vec<Arc<dyn Content>> = Vec::with_capacity(sent.len());
+                    let mut meta = Vec::with_capacity(sent.len());
+                    for a in sent {
+                        let hashout = a.hashout().to_string();
+                        artifacts.push(Arc::new(StableContent { handle: a }) as Arc<dyn Content>);
+                        meta.push(ArtifactMeta { hashout });
+                    }
+                    Ok(Arc::new(EResult {
+                        artifacts,
+                        support_artifacts: vec![],
+                        artifacts_meta: meta,
+                    }))
                 }
-                Ok(Arc::new(EResult {
-                    artifacts,
-                    support_artifacts: vec![],
-                    artifacts_meta: meta,
-                }))
-            } else if r.cycle {
-                Err(anyhow::Error::new(hplugin::error::CycleError {
-                    from: addr.clone(),
-                    to: addr.clone(),
-                }))
-            } else if r.cancelled {
-                Err(anyhow::Error::new(hplugin::error::CancelledError))
-            } else {
-                anyhow::bail!("{}", r.message)
+                ResultOutcome::Err(f) => Err(self.failed("result", Some(addr), f)),
             }
         })
     }
@@ -101,35 +214,35 @@ impl ProviderExecutor for GuestExecutor {
             let matcher_pb = encode_svec(&plugin_abi::convert::matcher_to_pb(m));
             let skip: stabby::vec::Vec<stabby::string::String> =
                 extra_skip.iter().map(|s| s.clone().into()).collect();
-            let r = self.exec.query(matcher_pb, skip).await;
-            if r.ok {
-                let mut out = Vec::with_capacity(r.addrs.len());
-                for a in r.addrs.iter() {
-                    out.push(hmodel::htaddr::parse_addr(a)?);
+            match self.exec.query(matcher_pb, skip).await {
+                QueryOutcome::Ok { addrs } => {
+                    let mut out = Vec::with_capacity(addrs.len());
+                    for a in addrs.iter() {
+                        out.push(hmodel::htaddr::parse_addr(a)?);
+                    }
+                    Ok(out)
                 }
-                Ok(out)
-            } else {
-                anyhow::bail!("{}", r.message)
+                QueryOutcome::Err(f) => Err(self.failed("query", None, f)),
             }
         })
     }
 
     fn states_under<'a>(&'a self, prefix: &'a PkgBuf) -> BoxFuture<'a, Result<Vec<State>>> {
         Box::pin(async move {
-            let r = self.exec.states_under(prefix.as_str().into()).await;
-            if r.ok {
-                let mut out = Vec::with_capacity(r.states.len());
-                for b in r.states.iter() {
-                    let pb = plugin_abi::decode::<plugin_abi::pb::State>(&b[..])
-                        .context("decoding pb::State from host states_under callback")?;
-                    out.push(
-                        plugin_abi::convert::state_from_pb(pb)
-                            .context("decoding a state from the host states_under callback")?,
-                    );
+            match self.exec.states_under(prefix.as_str().into()).await {
+                StatesOutcome::Ok { states } => {
+                    let mut out = Vec::with_capacity(states.len());
+                    for b in states.iter() {
+                        let pb = plugin_abi::decode::<plugin_abi::pb::State>(&b[..])
+                            .context("decoding pb::State from host states_under callback")?;
+                        out.push(
+                            plugin_abi::convert::state_from_pb(pb)
+                                .context("decoding a state from the host states_under callback")?,
+                        );
+                    }
+                    Ok(out)
                 }
-                Ok(out)
-            } else {
-                anyhow::bail!("{}", r.message)
+                StatesOutcome::Err(f) => Err(self.failed("states_under", None, f)),
             }
         })
     }

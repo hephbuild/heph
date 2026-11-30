@@ -270,29 +270,6 @@ fn unimplemented_item_stream(method: u32) -> DynItemStream {
     item_stream(std::iter::once(frame_bytes(body)))
 }
 
-/// Serialize an error for transmission across the ABI boundary. Uses anyhow's
-/// alternate (`{:#}`) form so the FULL cause chain crosses, not just the
-/// outermost context — the host reconstructs a single-message error from this
-/// string, so a bare `to_string()` would silently drop every underlying cause
-/// (e.g. `compute embedcfg` without the `//go:embed pattern(s) matched no
-/// files: …` that explains it).
-///
-/// A frame that renders empty — a [`hplugin::error::FailureArtifacts`] context —
-/// is skipped, so it never leaves a `: :` in the message.
-fn err_message(e: &anyhow::Error) -> String {
-    hcore::hmemoizer::chain_message(e)
-}
-
-fn get_error_kind(e: &anyhow::Error) -> pb::get_error::Kind {
-    if convert::is_cycle(e) {
-        pb::get_error::Kind::Cycle
-    } else if hplugin::error::is_cancelled(e) {
-        pb::get_error::Kind::Cancelled
-    } else {
-        pb::get_error::Kind::Other
-    }
-}
-
 /// Wrap a real provider as an ABI-stable [`hplugin_stabby::abi::DynProvider`] handle
 /// (in-process; the cdylib entry produces the same handle across the boundary).
 pub fn make_dyn_provider(provider: Arc<dyn Provider>) -> hplugin_stabby::abi::DynProvider {
@@ -672,7 +649,7 @@ async fn provider_get(
     })();
     let greq = match greq {
         Ok(r) => r,
-        Err(e) => return frame_bytes(get_err(pb::get_error::Kind::Other, err_message(&e))),
+        Err(e) => return frame_bytes(Body::from(convert::get_error_to_pb(&e))),
     };
     let guard = cancels.enter(&greq.request_id);
     let body = match provider.get(greq, guard.token()).await {
@@ -680,25 +657,22 @@ async fn provider_get(
             target_spec: convert::target_spec_to_pb(&gr.target_spec).into(),
             ..Default::default()
         }),
-        Err(GetError::NotFound) => get_err(pb::get_error::Kind::NotFound, String::new()),
-        Err(GetError::Other(e)) => Body::from(pb::GetError {
-            diagnostic: convert::diagnostic_to_pb(&e),
-            ..get_error(get_error_kind(&e), err_message(&e))
-        }),
+        Err(GetError::NotFound) => Body::from(convert::get_not_found_pb()),
+        Err(GetError::Other(e)) => Body::from(convert::get_error_to_pb(&e)),
     };
     frame_bytes(body)
 }
 
-fn get_error(kind: pb::get_error::Kind, message: String) -> pb::GetError {
-    pb::GetError {
-        kind: Some(kind.into()),
-        message: Some(message),
+/// The `GetError` reply failing a `get` with `text`, one frame: a panic's
+/// payload, or a message the seam wrote itself.
+fn get_err_text(text: String) -> Body {
+    Body::from(pb::GetError {
+        outcome: Some(pb::get_error::Outcome::Error(Box::new(wire_error(
+            pb::error::Kind::Other,
+            text,
+        )))),
         ..Default::default()
-    }
-}
-
-fn get_err(kind: pb::get_error::Kind, message: String) -> Body {
-    Body::from(get_error(kind, message))
+    })
 }
 
 async fn provider_probe(
@@ -896,9 +870,8 @@ impl StablePluginFunctions for StablePluginFunctionsImpl {
                     match decode_req::<pb::CallFunctionRequest>(&req[..], "CallFunctionRequest") {
                         Ok(r) => r,
                         Err(e) => {
-                            let body = frame_bytes(error_body(format!(
-                                "decoding the call of function {name:?}: {e:#}"
-                            )));
+                            let e = e.context(format!("decoding the call of function {name:?}"));
+                            let body = frame_bytes(Body::from(convert::error_to_pb(&e)));
                             return ready(body);
                         }
                     };
@@ -1055,8 +1028,7 @@ impl StableProvider for StableProviderImpl {
                 let req = match decode_req::<pb::GetRequest>(&req[..], "GetRequest") {
                     Ok(r) => r,
                     Err(e) => {
-                        let body =
-                            frame_bytes(get_err(pb::get_error::Kind::Other, err_message(&e)));
+                        let body = frame_bytes(Body::from(convert::get_error_to_pb(&e)));
                         return ready(body);
                     }
                 };
@@ -1068,7 +1040,7 @@ impl StableProvider for StableProviderImpl {
                     provider_get(provider, req, exec, Arc::clone(&self.cancels)),
                     // A panic/abort is a GetErr (not a bare Error) so the host's
                     // `get` decode surfaces the message as-is.
-                    |m| frame_bytes(get_err(pb::get_error::Kind::Other, m)),
+                    |m| frame_bytes(get_err_text(m)),
                 )))
             }
             _ => ready(unimplemented(method)),
@@ -1109,7 +1081,13 @@ impl FunctionCaller for GuestFunctions {
         let bytes = self.reg.call_registered(encode_svec(&pb_req)).await;
         match decode_req::<pb::Frame>(&bytes[..], "the call_registered reply")?.body {
             Some(Body::CallFunctionResp(r)) => convert::fn_outcome_from_pb(*r),
-            Some(Body::Error(e)) => anyhow::bail!("{}", e.message.unwrap_or_default()),
+            // The calling plugin is not known here: the registry proxy is
+            // shared by every function of the cdylib.
+            Some(Body::Error(e)) => Err(crate::guest::callback_error(
+                &format!("{plugin}.{name}"),
+                None,
+                convert::error_from_pb_of(*e, hplugin::diagnostic::Stage::Eval, None),
+            )),
             other => anyhow::bail!("unexpected call_registered response: {other:?}"),
         }
     }
@@ -1117,15 +1095,17 @@ impl FunctionCaller for GuestFunctions {
 
 fn stream_err(e: &anyhow::Error) -> Body {
     Body::from(pb::StreamEnd {
-        error: convert::error_to_pb(pb::error::Kind::Other, e).into(),
+        error: convert::error_to_pb(e).into(),
         ..Default::default()
     })
 }
 
-/// The `Error{Other}` reply for `e`: its whole chain, and its
-/// [`Diagnostic`](hplugin::diagnostic::Diagnostic) when it carries one.
+/// The `Error` reply for `e` ([`convert::error_to_pb`]): a cancel, a cycle
+/// (a host callback's included) or a
+/// [`Diagnostic`](hplugin::diagnostic::Diagnostic) reaches the host typed,
+/// with the rest of its chain as frames.
 fn err_body(e: &anyhow::Error) -> Body {
-    Body::from(convert::error_to_pb(pb::error::Kind::Other, e))
+    Body::from(convert::error_to_pb(e))
 }
 
 /// Wraps an author `ManagedDriver` as a [`StableManagedDriver`].
@@ -1339,13 +1319,6 @@ fn make_channel_item_stream(mut rx: tokio::sync::mpsc::Receiver<SVec<u8>>) -> Dy
     item_stream(std::iter::from_fn(move || rx.blocking_recv()))
 }
 
-fn run_out_err(msg: String) -> pb::RunOutFrame {
-    run_out_failure_frame(pb::RunFailure {
-        message: Some(msg),
-        ..Default::default()
-    })
-}
-
 fn run_out_failure_frame(failure: pb::RunFailure) -> pb::RunOutFrame {
     pb::RunOutFrame {
         msg: Some(pb::run_out_frame::Msg::Failure(Box::new(failure))),
@@ -1353,9 +1326,10 @@ fn run_out_failure_frame(failure: pb::RunFailure) -> pb::RunOutFrame {
     }
 }
 
-/// A run response stream that fails immediately (one `RunOutFrame{failure}`).
-fn run_error_stream(msg: String) -> DynItemStream {
-    item_stream(std::iter::once(encode_svec(&run_out_err(msg))))
+/// A run response stream that fails immediately with `e` (one
+/// `RunOutFrame{failure}`).
+fn run_error_stream(e: &anyhow::Error) -> DynItemStream {
+    item_stream(std::iter::once(encode_svec(&run_out_failure(e))))
 }
 
 /// The run request a run's start frame carries, with what names it.
@@ -1425,11 +1399,11 @@ async fn run_bidi(
         start,
     } = match pull_run_start(&req) {
         Ok(s) => s,
-        Err(e) => return run_error_stream(err_message(&e)),
+        Err(e) => return run_error_stream(&e),
     };
     let mut start = match RunStart::from_pb(start) {
         Ok(s) => s,
-        Err(e) => return run_error_stream(err_message(&e)),
+        Err(e) => return run_error_stream(&e),
     };
     // A run with its own cancel key registers it HERE, before this dispatch
     // returns, not in the spawned body: the host sends a cancel for the key only
@@ -1440,7 +1414,7 @@ async fn run_bidi(
     let call_guard = match cancel_key.as_deref().map(|k| cancels.enter_call(k)) {
         None => None,
         Some(Ok(g)) => Some(g),
-        Some(Err(e)) => return run_error_stream(err_message(&e)),
+        Some(Err(e)) => return run_error_stream(&e),
     };
     // A run in the caller's terminal keeps reading the request stream for the
     // signals the host relays. Only that run: a captured one has nothing more to
@@ -1551,11 +1525,12 @@ fn read_signal_frames(
     }
 }
 
-/// A run's terminal failure frame: the message, plus the process's exit status
-/// when the failure is a process's exit ([`hplugin::error::ProcessFailed`]) and
-/// the [`hplugin::error::FailureArtifacts`] riding the error, whatever it is.
+/// A run's terminal failure frame ([`convert::run_failure_to_pb`]): the error,
+/// plus the process's exit status when the failure is a process's exit
+/// ([`hplugin::error::ProcessFailed`]) and the
+/// [`hplugin::error::FailureArtifacts`] riding the error, whatever it is.
 fn run_out_failure(e: &anyhow::Error) -> pb::RunOutFrame {
-    run_out_failure_frame(convert::run_failure_to_pb(e, err_message(e)))
+    run_out_failure_frame(convert::run_failure_to_pb(e))
 }
 
 /// An `AsyncWrite` that turns everything written to it into `RunOutFrame`s on the
@@ -1777,7 +1752,7 @@ async fn run_once(
                 })),
                 ..Default::default()
             },
-            Err(e) => run_out_err(err_message(&e)),
+            Err(e) => run_out_failure(&e),
         },
         Err(e) => run_out_failure(&e),
     }
@@ -2021,6 +1996,27 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Write as _;
 
+    /// What the host makes of a run's wire failure, as `{:#}` renders it.
+    fn failure_text(f: pb::RunFailure) -> String {
+        format!("{:#}", convert::run_failure_from_pb(f))
+    }
+
+    /// What the host makes of a wire `Error` reply, as `{:#}` renders it.
+    fn error_text(e: pb::Error) -> String {
+        format!(
+            "{:#}",
+            convert::error_from_pb(e, hplugin::diagnostic::Stage::Eval)
+        )
+    }
+
+    /// The frames of a run's wire failure, outermost first.
+    fn failure_frames(f: &pb::RunFailure) -> Vec<String> {
+        f.error
+            .as_option()
+            .map(|e| e.frames.clone())
+            .unwrap_or_default()
+    }
+
     /// `list_path` is absent for a Support input (which has none) and names
     /// the file list for a Dep one; a present-but-empty one is malformed, not a
     /// second spelling of "none".
@@ -2121,7 +2117,7 @@ mod tests {
     ) -> pb::RunOutFrame {
         match RunStart::from_pb(req) {
             Ok(start) => run_once(driver, request_id, start, out, ct).await,
-            Err(e) => run_out_err(err_message(&e)),
+            Err(e) => run_out_failure(&e),
         }
     }
 
@@ -2186,7 +2182,7 @@ mod tests {
         ));
         match frame.msg {
             Some(pb::run_out_frame::Msg::Failure(f)) => {
-                let msg = f.message.unwrap_or_default();
+                let msg = failure_text(*f);
                 assert!(
                     msg.contains("missing field ManagedRunRequest.sandbox_dir"),
                     "{msg}"
@@ -2357,7 +2353,10 @@ mod tests {
     impl PluginFn for DiagnosticFn {
         async fn call(&self, _ctx: &FnCallContext<'_>, _args: FnArgs) -> Result<FnOutcome> {
             use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
-            let mut d = Diagnostic::new(Stage::Eval, "no image named `bse`")
+            // It claims another stage and another plugin: the host keeps
+            // neither.
+            let mut d = Diagnostic::new(Stage::Run, "no image named `bse`")
+                .with_plugin("impostor")
                 .with_location(
                     SourceLoc::checked("p/BUILD".into(), 3, 9).map_err(anyhow::Error::msg)?,
                 )
@@ -2368,7 +2367,7 @@ mod tests {
         }
     }
 
-    /// D2 (0.21.4): the diagnostic a plugin's error carries crosses the seam
+    /// D2 (0.22.0): the diagnostic a plugin's error carries crosses the seam
     /// on the plugin's side (`Error.diagnostic`) and comes back on the host's
     /// error chain, where `find_diagnostic` finds it, while the error's text
     /// stays the plugin's chain with the diagnostic's text once.
@@ -2391,7 +2390,10 @@ mod tests {
         );
         let err = call(&defs[0], "p", vec![]).expect_err("the call fails");
         let d = find_diagnostic(&err).expect("the diagnostic crossed");
+        // The loader names the stage of the call (a function: Eval) and the
+        // plugin it loaded, whatever the plugin wrote.
         assert_eq!(d.stage, Stage::Eval);
+        assert_eq!(d.plugin.as_deref(), Some("mock"));
         assert_eq!(d.message, "no image named `bse`");
         assert_eq!(
             d.location,
@@ -2410,23 +2412,21 @@ mod tests {
 
     /// The error every [`DiagProvider`] and [`DiagDriver`] call fails with: a
     /// [`Diagnostic`](hplugin::diagnostic::Diagnostic) for `method` under a
-    /// context, as a plugin's error chains. Every field is set: the stage of
-    /// the call and [`DIAG_CLAIMED`] as the plugin.
+    /// context, as a plugin's error chains. Every field is set, and two are
+    /// set wrong on purpose: another call's stage and another plugin, which
+    /// the host replaces with its own.
     fn diag_err(method: &str) -> anyhow::Error {
-        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc};
+        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
         let loc = SourceLoc::checked("p/BUILD".into(), 4, 2).expect("relative");
-        let mut d = Diagnostic::new(call_stage(method), format!("{method} refused `x`"))
+        let mut d = Diagnostic::new(Stage::Eval, format!("{method} refused `x`"))
             .with_location(loc)
             .with_snippet("  4 | x()")
             .with_hint(Hint::new(HintKind::DidYouMean, "y"))
             .with_hint(Hint::new(HintKind::SeeLog, "see p/log.txt"))
-            .with_plugin(DIAG_CLAIMED);
+            .with_plugin("impostor");
         d.truncated = true;
         anyhow::Error::new(d).context(format!("in {method}"))
     }
-
-    /// The plugin [`diag_err`]'s diagnostic claims to come from.
-    const DIAG_CLAIMED: &str = "claimed";
 
     /// The stage the host gives a failure of `method`'s call.
     fn call_stage(method: &str) -> hplugin::diagnostic::Stage {
@@ -2440,14 +2440,15 @@ mod tests {
     }
 
     /// `err`, as the host decoded it, carries [`diag_err`]'s diagnostic for
-    /// `method` on its chain, whole: the stage and plugin it claims, the
-    /// location, snippet, both hints and the truncation flag; its context in
-    /// the text, and the diagnostic's text once.
-    fn assert_diag_crossed(err: &anyhow::Error, method: &str) {
+    /// `method` on its chain, whole: the stage of the call, `plugin` (the
+    /// name the host loaded it under) as its blame, the location, snippet,
+    /// both hints and the truncation flag; its context in the text, and the
+    /// diagnostic's text once.
+    fn assert_diag_crossed(err: &anyhow::Error, method: &str, plugin: &str) {
         use hplugin::diagnostic::{Hint, HintKind, SourceLoc, find_diagnostic};
         let d = find_diagnostic(err).unwrap_or_else(|| panic!("{method}: no diagnostic: {err:#}"));
         assert_eq!(d.stage, call_stage(method), "{method}");
-        assert_eq!(d.plugin.as_deref(), Some(DIAG_CLAIMED), "{method}");
+        assert_eq!(d.plugin.as_deref(), Some(plugin), "{method}");
         assert_eq!(d.message, format!("{method} refused `x`"));
         assert_eq!(
             d.location,
@@ -2521,9 +2522,13 @@ mod tests {
         }
     }
 
+    /// The name [`diag_provider_host`] loads [`DiagProvider`] under, which
+    /// the host blames its diagnostics on.
+    const DIAG_PROVIDER: &str = "diag";
+
     fn diag_provider_host() -> hplugin_stabby::load_stable::StableRemoteProvider {
         let dynp = make_dyn_provider(Arc::new(DiagProvider) as Arc<dyn Provider>);
-        hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, "diag").expect("load")
+        hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, DIAG_PROVIDER).expect("load")
     }
 
     /// D2: a provider's `list` that fails crosses with its diagnostic (the
@@ -2549,7 +2554,7 @@ mod tests {
                 None => panic!("list ends with its error"),
             },
         };
-        assert_diag_crossed(&err, "list");
+        assert_diag_crossed(&err, "list", DIAG_PROVIDER);
     }
 
     /// D2: a `list_packages` item that fails mid-stream crosses with its
@@ -2571,7 +2576,7 @@ mod tests {
             Some(Err(e)) => e,
             _ => panic!("the second item is the error"),
         };
-        assert_diag_crossed(&err, "list_packages");
+        assert_diag_crossed(&err, "list_packages", DIAG_PROVIDER);
     }
 
     /// D2: a `get` that fails crosses as a `GetError` with its diagnostic.
@@ -2589,7 +2594,7 @@ mod tests {
             &ct,
         ));
         match got {
-            Err(GetError::Other(e)) => assert_diag_crossed(&e, "get"),
+            Err(GetError::Other(e)) => assert_diag_crossed(&e, "get", DIAG_PROVIDER),
             Err(GetError::NotFound) => panic!("get fails with its error, not NotFound"),
             Ok(_) => panic!("get fails"),
         }
@@ -2608,7 +2613,7 @@ mod tests {
             &ct,
         ));
         match probed {
-            Err(e) => assert_diag_crossed(&e, "probe"),
+            Err(e) => assert_diag_crossed(&e, "probe", DIAG_PROVIDER),
             Ok(_) => panic!("probe fails"),
         }
     }
@@ -2662,9 +2667,14 @@ mod tests {
         }
     }
 
+    /// The plugin [`diag_driver_host`] loads [`DiagDriver`] under.
+    const DIAG_PLUGIN: &str = "diagplug";
+
     fn diag_driver_host() -> hplugin_stabby::load_stable::StableRemoteManagedDriver {
         let dynd = make_dyn_managed_driver(Arc::new(DiagDriver) as Arc<dyn ManagedDriver>);
-        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "diagdrv").expect("load")
+        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "diagdrv")
+            .expect("load")
+            .with_plugin(DIAG_PLUGIN)
     }
 
     /// D2: a driver's `parse` that fails crosses with its diagnostic.
@@ -2673,7 +2683,7 @@ mod tests {
         let host = diag_driver_host();
         let ct = StdCancellationToken::new();
         match futures::executor::block_on(host.parse(parse_request(), &ct)) {
-            Err(e) => assert_diag_crossed(&e, "parse"),
+            Err(e) => assert_diag_crossed(&e, "parse", DIAG_PLUGIN),
             Ok(_) => panic!("parse fails"),
         }
     }
@@ -2699,7 +2709,7 @@ mod tests {
             match futures::executor::block_on(host.run(req, &ct)) {
                 Err(e) => {
                     assert_eq!(hplugin::error::process_exit(&e), exit, "{hashin}: {e:#}");
-                    assert_diag_crossed(&e, "run");
+                    assert_diag_crossed(&e, "run", DIAG_PLUGIN);
                 }
                 Ok(_) => panic!("{hashin}: run fails"),
             }
@@ -2718,9 +2728,404 @@ mod tests {
             sandbox: Default::default(),
         };
         match futures::executor::block_on(host.apply_transitive(req, &ct)) {
-            Err(e) => assert_diag_crossed(&e, "apply_transitive"),
+            Err(e) => assert_diag_crossed(&e, "apply_transitive", DIAG_PLUGIN),
             Ok(_) => panic!("apply_transitive fails"),
         }
+    }
+
+    /// The cycle every [`CycleProvider`], [`CycleDriver`] and [`CycleFn`]
+    /// call fails with, `//a:x → //b:x`, as its ends.
+    fn cycle_path() -> Vec<hmodel::htaddr::Addr> {
+        ["a", "b"]
+            .map(|p| hmodel::htaddr::Addr::new(PkgBuf::from(p), "x".into(), Default::default()))
+            .to_vec()
+    }
+
+    /// A [`CycleError`](hplugin::error::CycleError) of [`cycle_path`] under
+    /// a context, as a plugin's call that hit one chains it.
+    fn cycle_err(method: &str) -> anyhow::Error {
+        let [from, to] = <[_; 2]>::try_from(cycle_path()).expect("two ends");
+        anyhow::Error::new(hplugin::error::CycleError { from, to }).context(format!("in {method}"))
+    }
+
+    /// `err`, as the other side decoded it, is a typed cycle of `path` (read
+    /// from the wire `Error.path`, never from text), under its sender's
+    /// context, saying "cyclic dependency detected" once.
+    fn assert_cycle_crossed(err: &anyhow::Error, method: &str, path: &[hmodel::htaddr::Addr]) {
+        let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(err)
+            .unwrap_or_else(|| panic!("{method}: no typed cycle: {err:#}"));
+        assert_eq!(
+            [&cycle.from, &cycle.to],
+            [&path[0], &path[1]],
+            "{method}: {err:#}"
+        );
+        let text = hcore::hmemoizer::chain_message(err);
+        assert!(text.contains(&format!("in {method}")), "{method}: {text}");
+        assert_eq!(
+            text.matches("cyclic dependency detected").count(),
+            1,
+            "{method}: {text}"
+        );
+    }
+
+    /// A provider whose every call fails with [`cycle_err`].
+    struct CycleProvider;
+    impl Provider for CycleProvider {
+        fn config(&self, _req: ConfigRequest) -> Result<ConfigResponse> {
+            Ok(ConfigResponse {
+                name: "cycle".into(),
+            })
+        }
+        fn list<'a>(
+            &'a self,
+            _req: ListRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<Box<dyn Iterator<Item = Result<ListResponse>> + Send>>,
+        > {
+            Box::pin(async { Err(cycle_err("list")) })
+        }
+        fn list_packages<'a>(
+            &'a self,
+            _req: ListPackagesRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<Box<dyn Iterator<Item = Result<ListPackageResponse>> + Send>>,
+        > {
+            Box::pin(async {
+                let items: Vec<Result<ListPackageResponse>> = vec![Err(cycle_err("list_packages"))];
+                Ok(Box::new(items.into_iter()) as Box<_>)
+            })
+        }
+        fn get<'a>(
+            &'a self,
+            _req: GetRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<'a, std::result::Result<GetResponse, GetError>> {
+            Box::pin(async { Err(GetError::Other(cycle_err("get"))) })
+        }
+        fn probe<'a>(
+            &'a self,
+            _req: ProbeRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<'a, Result<ProbeResponse>> {
+            Box::pin(async { Err(cycle_err("probe")) })
+        }
+    }
+
+    fn cycle_provider_host() -> hplugin_stabby::load_stable::StableRemoteProvider {
+        let dynp = make_dyn_provider(Arc::new(CycleProvider) as Arc<dyn Provider>);
+        hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, "cycle").expect("load")
+    }
+
+    /// U44: a provider's `list` that cycles crosses typed with its path (the
+    /// host's `StreamEnd` decode).
+    #[test]
+    fn a_list_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_provider_host();
+        let ct = StdCancellationToken::new();
+        let listed = futures::executor::block_on(host.list(
+            ListRequest {
+                request_id: String::new(),
+                package: PkgBuf::from("p"),
+                states: vec![],
+                executor: Arc::new(hplugin::provider::NoopExecutor),
+            },
+            &ct,
+        ));
+        let err = match listed {
+            Err(e) => e,
+            Ok(mut iter) => match iter.next() {
+                Some(Err(e)) => e,
+                Some(Ok(_)) => panic!("list yields no item"),
+                None => panic!("list ends with its error"),
+            },
+        };
+        assert_cycle_crossed(&err, "list", &cycle_path());
+    }
+
+    /// U44: a `list_packages` item that cycles crosses typed with its path.
+    #[test]
+    fn a_list_packages_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_provider_host();
+        let ct = StdCancellationToken::new();
+        let mut iter = futures::executor::block_on(host.list_packages(
+            ListPackagesRequest {
+                prefix: PkgBuf::from(""),
+            },
+            &ct,
+        ))
+        .expect("the stream opens");
+        let err = match iter.next() {
+            Some(Err(e)) => e,
+            _ => panic!("the first item is the error"),
+        };
+        assert_cycle_crossed(&err, "list_packages", &cycle_path());
+    }
+
+    /// U44: a `get` that cycles crosses as `GetError` `KIND_CYCLE` with its
+    /// path (`GetError.path`, since 0.22.0) and the plugin's context, not as
+    /// a cycle known only to pass through the address the host asked for.
+    #[test]
+    fn a_get_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_provider_host();
+        let ct = StdCancellationToken::new();
+        let got = futures::executor::block_on(host.get(
+            GetRequest {
+                request_id: String::new(),
+                addr: hmodel::htaddr::Addr::new(PkgBuf::from("p"), "t".into(), Default::default()),
+                states: vec![],
+                executor: Arc::new(hplugin::provider::NoopExecutor),
+            },
+            &ct,
+        ));
+        let err = match got {
+            Err(GetError::Other(e)) => e,
+            Err(GetError::NotFound) => panic!("get cycles, not NotFound"),
+            Ok(_) => panic!("get fails"),
+        };
+        assert_cycle_crossed(&err, "get", &cycle_path());
+    }
+
+    /// U44: a `probe` that cycles crosses typed with its path.
+    #[test]
+    fn a_probe_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_provider_host();
+        let ct = StdCancellationToken::new();
+        let probed = futures::executor::block_on(host.probe(
+            ProbeRequest {
+                request_id: String::new(),
+                package: PkgBuf::from("p"),
+            },
+            &ct,
+        ));
+        match probed {
+            Err(e) => assert_cycle_crossed(&e, "probe", &cycle_path()),
+            Ok(_) => panic!("probe fails"),
+        }
+    }
+
+    /// A managed driver whose `parse` and `apply_transitive` fail with
+    /// [`cycle_err`].
+    struct CycleDriver;
+    #[async_trait::async_trait]
+    impl ManagedDriver for CycleDriver {
+        fn config(
+            &self,
+            _r: hplugin::driver::ConfigRequest,
+        ) -> Result<hplugin::driver::ConfigResponse> {
+            Ok(hplugin::driver::ConfigResponse {
+                name: "cycledrv".into(),
+            })
+        }
+        fn schema(&self) -> hplugin::driver::DriverSchema {
+            hplugin::driver::DriverSchema::default()
+        }
+        async fn parse(
+            &self,
+            _r: hplugin::driver::ParseRequest,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hplugin::driver::ParseResponse> {
+            Err(cycle_err("parse"))
+        }
+        async fn apply_transitive(
+            &self,
+            _r: hplugin::driver::ApplyTransitiveRequest,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hplugin::driver::ApplyTransitiveResponse> {
+            Err(cycle_err("apply_transitive"))
+        }
+        async fn run<'a, 'io>(
+            &self,
+            _r: hdriver_support::driver_managed::ManagedRunRequest<'a, 'io>,
+            _c: &(dyn Cancellable + Send + Sync),
+        ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    fn cycle_driver_host() -> hplugin_stabby::load_stable::StableRemoteManagedDriver {
+        let dynd = make_dyn_managed_driver(Arc::new(CycleDriver) as Arc<dyn ManagedDriver>);
+        hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "cycledrv").expect("load")
+    }
+
+    /// U44: a driver's `parse` that cycles crosses typed with its path.
+    #[test]
+    fn a_parse_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_driver_host();
+        let ct = StdCancellationToken::new();
+        match futures::executor::block_on(host.parse(parse_request(), &ct)) {
+            Err(e) => assert_cycle_crossed(&e, "parse", &cycle_path()),
+            Ok(_) => panic!("parse fails"),
+        }
+    }
+
+    /// U44: a driver's `apply_transitive` that cycles crosses typed with its
+    /// path.
+    #[test]
+    fn an_apply_transitive_cycle_crosses_the_seam_with_its_path() {
+        let host = cycle_driver_host();
+        let ct = StdCancellationToken::new();
+        let req = hplugin::driver::ApplyTransitiveRequest {
+            request_id: "r".into(),
+            target_def: convert::target_def_from_pb(wire_target()).expect("def"),
+            sandbox: Default::default(),
+        };
+        match futures::executor::block_on(host.apply_transitive(req, &ct)) {
+            Err(e) => assert_cycle_crossed(&e, "apply_transitive", &cycle_path()),
+            Ok(_) => panic!("apply_transitive fails"),
+        }
+    }
+
+    /// Fails with [`cycle_err`] when its one argument is `cycle`, else with
+    /// a host diagnostic carrying every field ([`host_diag_err`]).
+    struct FailFn;
+    #[async_trait::async_trait]
+    impl PluginFn for FailFn {
+        async fn call(&self, _ctx: &FnCallContext<'_>, args: FnArgs) -> Result<FnOutcome> {
+            match args.positional.first() {
+                Some(Value::String(s)) if s == "cycle" => Err(cycle_err("call_function")),
+                Some(Value::String(s)) if s == "restating" => Err(host_restating_err()),
+                _ => Err(host_diag_err()),
+            }
+        }
+    }
+
+    fn fail_def() -> PluginFnDef {
+        PluginFnDef {
+            name: "fail".into(),
+            signature: FnSignature {
+                positional: vec![Param::required("how", ParamType::String)],
+                named: vec![],
+                variadic: None,
+                returns: ParamType::String,
+            },
+            doc: String::new(),
+            func: Arc::new(FailFn),
+        }
+    }
+
+    /// The host's error for a function a plugin calls back into: a
+    /// diagnostic with a location, snippet and hint, under a context.
+    fn host_diag_err() -> anyhow::Error {
+        use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
+        let d = Diagnostic::new(Stage::Eval, "no file matches `*.c`")
+            .with_location(SourceLoc::checked("p/BUILD".into(), 7, 3).expect("relative"))
+            .with_snippet("  7 | glob(\"*.c\")")
+            .with_hint(Hint::new(HintKind::ValidValues, "*.h"));
+        anyhow::Error::new(d).context("globbing")
+    }
+
+    /// The host's error as a diagnostic that restates its source: what is
+    /// under it is said in its message already.
+    fn host_restating_err() -> anyhow::Error {
+        use hplugin::diagnostic::{Diagnostic, Stage};
+        let mut d = Diagnostic::new(Stage::Eval, "bad pattern `[`: unclosed class");
+        d.restates_source = true;
+        anyhow::anyhow!("unclosed class")
+            .context(d)
+            .context("globbing")
+    }
+
+    /// U44: a plugin function that cycles crosses typed with its path
+    /// (`call_function`'s `Error`).
+    #[test]
+    fn a_function_cycle_crosses_the_seam_with_its_path() {
+        let defs = through_the_seam("mock", vec![fail_def()]);
+        let err =
+            call(&defs[0], "p", vec![Value::String("cycle".into())]).expect_err("the call fails");
+        assert_cycle_crossed(&err, "call_function", &cycle_path());
+    }
+
+    /// `call_registered` the other way: a host function a plugin calls fails,
+    /// and the plugin gets the host's diagnostic back typed (location,
+    /// snippet, hints, with heph blamed in a hint of its own), with the
+    /// host's chain under it as its causes, or the host's cycle with its
+    /// path.
+    #[test]
+    fn a_host_functions_diagnostic_and_cycle_reach_the_plugin() {
+        use hplugin::diagnostic::{Hint, HintKind, SourceLoc, Stage, find_diagnostic};
+        let mut reg = FunctionRegistry::default();
+        reg.insert("host", vec![fail_def()]).expect("insert");
+        let reg = Arc::new(reg);
+        let guest = guest_functions(hplugin_stabby::host::HostFunctionRegistry::wrap_inline(
+            FunctionSlot::sealed(&reg),
+        ));
+        let root = std::path::PathBuf::from("/ws");
+        let ctx = FnCallContext {
+            pkg: "p",
+            root: Path::new(&root),
+        };
+        let call_with = |how: &str| {
+            futures::executor::block_on(guest.call(
+                "host",
+                "fail",
+                &ctx,
+                FnArgs {
+                    positional: vec![Value::String(how.into())],
+                    named: Default::default(),
+                },
+            ))
+            .expect_err("the host function fails")
+        };
+
+        let err = call_with("diag");
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("no diagnostic: {err:#}"));
+        assert_eq!(d.stage, Stage::Eval);
+        // The guest's diagnostic names the callback alone; the host's chain
+        // is under it, frame for frame, as its causes, the host diagnostic's
+        // place in it its message alone (its location is on the guest's).
+        assert_eq!(d.message, "host callback `host.fail` failed");
+        let chain = convert::chain_frames(&err, Some(convert::Typed::Diagnostic));
+        assert_eq!(
+            chain,
+            convert::ChainFrames {
+                frames: vec![],
+                causes: vec![
+                    "host function `host.fail` called from a plugin".into(),
+                    "globbing".into(),
+                    "no file matches `*.c`".into(),
+                ],
+            }
+        );
+        assert_eq!(
+            d.location,
+            Some(SourceLoc::checked("p/BUILD".into(), 7, 3).expect("relative"))
+        );
+        assert_eq!(d.snippet.as_deref(), Some("  7 | glob(\"*.c\")"));
+        assert_eq!(
+            d.hints,
+            vec![
+                Hint::new(HintKind::ValidValues, "*.h"),
+                Hint::new(HintKind::Other, crate::guest::CALLBACK_HINT),
+            ]
+        );
+
+        // A host diagnostic that restates its source: its message moves into
+        // the causes, so the guest's diagnostic restates nothing and shows
+        // it; the frames under it, which it said already, are not causes.
+        let err = call_with("restating");
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("no diagnostic: {err:#}"));
+        assert_eq!(d.message, "host callback `host.fail` failed");
+        assert!(!d.restates_source);
+        // `restates_source` crossed: the frame under the host's diagnostic
+        // (`unclosed class`) is not a cause.
+        assert_eq!(
+            convert::chain_frames(&err, Some(convert::Typed::Diagnostic)),
+            convert::ChainFrames {
+                frames: vec![],
+                causes: vec![
+                    "host function `host.fail` called from a plugin".into(),
+                    "globbing".into(),
+                    "bad pattern `[`: unclosed class".into(),
+                ],
+            }
+        );
+
+        let err = call_with("cycle");
+        assert_cycle_crossed(&err, "call_function", &cycle_path());
     }
 
     struct EchoFn;
@@ -3093,15 +3498,13 @@ mod tests {
         ));
         match frame.msg {
             Some(pb::run_out_frame::Msg::Failure(f)) => {
-                let msg = f.message.unwrap_or_default();
-                assert!(
-                    msg.contains("compute embedcfg"),
-                    "top context present: {msg}"
+                // Each frame crosses as itself, the deepest cause included.
+                assert_eq!(
+                    failure_frames(&f),
+                    ["compute embedcfg", "//go:embed matched no files"]
                 );
-                assert!(
-                    msg.contains("//go:embed matched no files"),
-                    "deepest cause must survive the seam: {msg}"
-                );
+                let msg = failure_text(*f);
+                assert_eq!(msg, "compute embedcfg: //go:embed matched no files");
             }
             other => panic!("expected error frame, got {other:?}"),
         }
@@ -3265,7 +3668,16 @@ mod tests {
 
         let frame = pb::RunOutFrame::decode_from_slice(&frames[0][..]).expect("decode RunOutFrame");
         let msg = match frame.msg {
-            Some(pb::run_out_frame::Msg::Failure(f)) => f.message.unwrap_or_default(),
+            Some(pb::run_out_frame::Msg::Failure(f)) => {
+                assert_eq!(
+                    failure_frames(&f),
+                    [
+                        "compute embedcfg",
+                        "//go:embed pattern(s) matched no files: ui_dist/*"
+                    ]
+                );
+                failure_text(*f)
+            }
             other => panic!("expected a Failure frame, got {other:?}"),
         };
         // Both the outermost context AND the underlying cause must be present.
@@ -3605,7 +4017,7 @@ mod tests {
     // A caller that predates the capability (ABI < 0.15.0) sends no
     // `accepts_declarations`, which reads as false. A declaring function must
     // then fail the call: the old caller would skip the declaration fields, and
-    // build a target-less package from a BUILD file that asked for one. The
+    // build a target-less package from a source file that asked for one. The
     // plugin's functions handle is driven directly, since the host-side proxy
     // always advertises support.
     #[test]
@@ -3635,7 +4047,7 @@ mod tests {
             .body
         {
             Some(Body::Error(e)) => {
-                let msg = e.message.unwrap_or_default();
+                let msg = error_text(*e);
                 // Names what was about to be lost, which side is old, and the
                 // remedy — the plugin author cannot fix the host's version.
                 assert!(msg.contains("declared 1 target"), "{msg}");
@@ -3669,7 +4081,7 @@ mod tests {
             .body
         {
             Some(Body::Error(e)) => {
-                let msg = e.message.unwrap_or_default();
+                let msg = error_text(*e);
                 assert!(
                     msg.contains("missing field CallFunctionRequest.root"),
                     "{msg}"
@@ -4535,9 +4947,8 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<String>,
     );
 
-    /// The host proxy over [`WaitDriver`] through the real stable seam, for a
-    /// plugin reporting ABI `plugin_abi`.
-    fn wait_harness(plugin_abi: &str) -> WaitHarness {
+    /// The host proxy over [`WaitDriver`] through the real stable seam.
+    fn wait_harness() -> WaitHarness {
         let release_b = Arc::new(tokio::sync::Notify::new());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let dynd = make_dyn_managed_driver(Arc::new(WaitDriver {
@@ -4545,8 +4956,7 @@ mod tests {
             entered: tx,
         }) as Arc<dyn ManagedDriver>);
         let host = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "waitdrv")
-            .expect("load")
-            .with_plugin_abi(Some(plugin_abi));
+            .expect("load");
         (host, release_b, rx)
     }
 
@@ -4578,12 +4988,11 @@ mod tests {
 
     /// B2 through the seam: two runs of one cdylib driver under ONE request id,
     /// each with its own token (a timed run's). Cancelling the first's token
-    /// stops it and leaves the second running, which then finishes uncancelled.
-    /// Before 0.19.1 the cancel crossed as `cancel(request_id)` and stopped
-    /// both (see the 0.19.0 test below).
+    /// stops it and leaves the second running, which then finishes uncancelled:
+    /// every run is cancelled by its own `cancel_key`, never by its request id.
     #[test]
     fn cancelling_one_run_leaves_its_sibling_running() {
-        let (host, release_b, mut entered) = wait_harness(plugin_abi::ABI_SEMVER);
+        let (host, release_b, mut entered) = wait_harness();
         let target = convert::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let (ct_a, ct_b) = (StdCancellationToken::new(), StdCancellationToken::new());
@@ -4625,7 +5034,7 @@ mod tests {
     /// its sibling, cancelled plainly a moment later, does not.
     #[test]
     fn a_timeout_crosses_the_seam_as_a_timeout() {
-        let (host, _release_b, mut entered) = wait_harness(plugin_abi::ABI_SEMVER);
+        let (host, _release_b, mut entered) = wait_harness();
         let target = convert::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let (ct_a, ct_b) = (StdCancellationToken::new(), StdCancellationToken::new());
@@ -4661,7 +5070,7 @@ mod tests {
     /// each run's cancel fires and each is cancelled by its own key.
     #[test]
     fn a_request_cancel_reaches_every_run() {
-        let (host, _release_b, mut entered) = wait_harness(plugin_abi::ABI_SEMVER);
+        let (host, _release_b, mut entered) = wait_harness();
         let target = convert::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let request = StdCancellationToken::new();
@@ -4696,7 +5105,7 @@ mod tests {
     /// its cancel only after, so whichever side wins, the run stops.
     #[test]
     fn a_cancel_racing_the_runs_entry_is_not_lost() {
-        let (host, _release_b, _entered) = wait_harness(plugin_abi::ABI_SEMVER);
+        let (host, _release_b, _entered) = wait_harness();
         let target = convert::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let rt = host_runtime();
@@ -4722,36 +5131,6 @@ mod tests {
                 t.join().expect("canceller");
             }
         }
-    }
-
-    /// The skew with a 0.19.0 plugin: the host sends it no key (it would not
-    /// read one) and cancels a run by its request id, as before 0.19.1 — so
-    /// one run's cancel stops its sibling too. Such a plugin cannot declare a
-    /// timeout, so its runs are cancelled only with their request, where that
-    /// is right.
-    #[test]
-    fn a_0_19_0_plugin_is_cancelled_by_request_id() {
-        let (host, _release_b, mut entered) = wait_harness("0.19.0");
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
-        let id = "req-1".to_string();
-        let (ct_a, ct_b) = (StdCancellationToken::new(), StdCancellationToken::new());
-        host_runtime().block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                let fa = host.run(wait_run(&id, &target, "a"), &ct_a);
-                let fb = host.run(wait_run(&id, &target, "b"), &ct_b);
-                let cancel = async {
-                    entered.recv().await;
-                    entered.recv().await;
-                    ct_a.cancel();
-                };
-                let (ra, rb, ()) = tokio::join!(fa, fb, cancel);
-                assert!(ra.is_err(), "a is cancelled");
-                let err = rb.err().expect("b is cancelled with it, by request id");
-                assert!(format!("{err:#}").contains("run b cancelled"), "{err:#}");
-            })
-            .await
-            .expect("runs ended in time");
-        });
     }
 
     /// A cdylib driver that reports the `log_capture` it was handed, then
@@ -4810,10 +5189,8 @@ mod tests {
         }
     }
 
-    /// The host proxy over [`LogDriver`] through the real stable seam, for a
-    /// plugin reporting ABI `plugin_abi`.
+    /// The host proxy over [`LogDriver`] through the real stable seam.
     fn log_harness(
-        plugin_abi: &str,
         chunks: usize,
     ) -> (
         hplugin_stabby::load_stable::StableRemoteManagedDriver,
@@ -4825,8 +5202,7 @@ mod tests {
             saw_log_capture: tx,
         }) as Arc<dyn ManagedDriver>);
         let host = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "logdrv")
-            .expect("load")
-            .with_plugin_abi(Some(plugin_abi));
+            .expect("load");
         (host, rx)
     }
 
@@ -4873,20 +5249,13 @@ mod tests {
         }
     }
 
-    /// `log_capture` crosses the seam to a plugin from
-    /// [`plugin_abi::LOG_CAPTURE_SINCE`] on, and only when the host set it; a
-    /// 0.21.0 plugin is never sent it, so it keeps writing its own log.
+    /// `log_capture` crosses the seam exactly as the host set it.
     #[test]
-    fn log_capture_reaches_only_a_plugin_that_reads_it() {
+    fn log_capture_crosses_the_seam_as_the_host_set_it() {
         let target = convert::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
-        for (abi, set, seen) in [
-            (plugin_abi::LOG_CAPTURE_SINCE, true, true),
-            (plugin_abi::ABI_SEMVER, true, true),
-            (plugin_abi::LOG_CAPTURE_SINCE, false, false),
-            ("0.21.0", true, false),
-        ] {
-            let (host, mut saw) = log_harness(abi, 1);
+        for set in [true, false] {
+            let (host, mut saw) = log_harness(1);
             let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
             let mut req = wait_run(&id, &target, "a");
             req.request.stdout = Some(&mut out);
@@ -4899,33 +5268,8 @@ mod tests {
                     .expect("run ended in time")
                     .expect("run succeeds");
             });
-            assert_eq!(saw.try_recv().ok(), Some(seen), "abi {abi}, set {set}");
+            assert_eq!(saw.try_recv().ok(), Some(set), "set {set}");
         }
-    }
-
-    /// The host proxy says its driver streams its log exactly when the plugin
-    /// reads `log_capture`: a 0.21.0 plugin does not, so a reader of its live
-    /// log says "this target's driver does not stream its log" until the run
-    /// ends.
-    #[test]
-    fn a_plugin_streams_its_log_from_log_capture_on() {
-        for (abi, streams) in [
-            ("0.21.0", false),
-            (plugin_abi::LOG_CAPTURE_SINCE, true),
-            ("0.21.1", true),
-            (plugin_abi::ABI_SEMVER, true),
-        ] {
-            let (host, _saw) = log_harness(abi, 1);
-            assert_eq!(host.streams_log(), streams, "abi {abi}");
-        }
-        let dynd = make_dyn_managed_driver(Arc::new(LogDriver {
-            chunks: 1,
-            saw_log_capture: tokio::sync::mpsc::unbounded_channel().0,
-        }) as Arc<dyn ManagedDriver>);
-        let unreported = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(dynd, "x")
-            .expect("load")
-            .with_plugin_abi(None);
-        assert!(!unreported.streams_log(), "no reported ABI");
     }
 
     /// Every chunk the plugin wrote before its terminal frame reaches the
@@ -4934,7 +5278,7 @@ mod tests {
     #[test]
     fn the_relay_delivers_every_chunk_before_the_run_returns() {
         const CHUNKS: usize = 2_000;
-        let (host, _saw) = log_harness(plugin_abi::ABI_SEMVER, CHUNKS);
+        let (host, _saw) = log_harness(CHUNKS);
         let target = convert::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let (mut out, mut err) = (SlowSink::default(), SlowSink::default());
@@ -4985,7 +5329,7 @@ mod tests {
             }
         }
         const CHUNKS: usize = 200;
-        let (host, _saw) = log_harness(plugin_abi::ABI_SEMVER, CHUNKS);
+        let (host, _saw) = log_harness(CHUNKS);
         let target = convert::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let (mut out, mut err) = (Vec::<u8>::new(), Broken);
