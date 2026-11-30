@@ -675,7 +675,8 @@ mod tests {
             let mut out = format!(
                 "# contract {}\n\
                  # Every JSON path of every `--json` record: command, path, kind, tier, default.\n\
-                 # A line is never removed or changed (I3); `HEPH_UPDATE_FIELD_SNAPSHOT=1` only adds.\n",
+                 # A line is never removed or changed within a contract (I3); `HEPH_UPDATE_FIELD_SNAPSHOT=1` only adds.\n\
+                 # A contract bump may drop or change lines; docs/JSON_OUTPUT.md lists each change (\"Migrating from contract N\").\n",
                 output::OUTPUT_CONTRACT
             );
             for l in &shipped {
