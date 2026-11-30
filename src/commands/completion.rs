@@ -178,19 +178,26 @@ fn filter_map_dedup(
     )
 }
 
-/// List the target names defined in a single package.
+/// List the target names defined in a single package: what `heph query
+/// //<pkg>:` prints, not what `--candidates` prints. A provider's listing is
+/// a candidate set (go lists `test` in every package; only `go list` knows
+/// whether there are tests), so each candidate is resolved and one that does
+/// not exist is dropped rather than offered. That costs a `get` per target
+/// in the package; a name the shell offers must be one `heph run` accepts.
 async fn targets_in(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
     pkg: &PkgBuf,
 ) -> anyhow::Result<Vec<String>> {
     let m = Matcher::Package(pkg.clone());
-    // A shell completion offers what it found and never fails a keystroke; the
-    // sink is dropped and nothing is printed.
+    // A shell completion offers what it found and never fails a keystroke: a
+    // candidate that fails to resolve is skipped like one that does not exist,
+    // and the sink is dropped with nothing printed.
     let gaps = crate::engine::Gaps::new(String::new());
-    let stream = engine
-        .clone()
-        .query(rs.clone(), &m, crate::engine::Discovery::KeepGoing(gaps));
+    let stream =
+        engine
+            .clone()
+            .query_existing(rs.clone(), &m, crate::engine::Discovery::KeepGoing(gaps));
     tokio::pin!(stream);
 
     let mut names = Vec::new();
@@ -394,6 +401,58 @@ mod tests {
             .expect("candidates");
 
         assert_eq!(got, vec!["./sub:subtgt".to_string()]);
+    }
+
+    /// A provider that lists `//foo:test` and `//foo:broken` but cannot
+    /// resolve either, beside a real `//foo:bar`.
+    fn engine_with_unresolvable_candidates() -> (tempfile::TempDir, Arc<Engine>) {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use crate::htaddr::parse_addr;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut e = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(root.path())
+        })
+        .expect("engine");
+        let provider = FaultProvider::new(
+            vec![hbuiltins::pluginstatictarget::Target {
+                addr: "//foo:bar".to_string(),
+                driver: "d".to_string(),
+                ..Default::default()
+            }],
+            Faults {
+                vanished: vec![(parse_addr("//foo:test").expect("addr"), vec![])],
+                broken: vec![parse_addr("//foo:broken").expect("addr")],
+                ..Default::default()
+            },
+        )
+        .expect("fault provider");
+        e.register_provider(move |_| Box::new(provider))
+            .expect("register provider");
+        (root, Arc::new(e))
+    }
+
+    /// The name part resolves each listed candidate, as `heph query` does: a
+    /// target `get` says does not exist, or fails to resolve, is not offered.
+    #[tokio::test]
+    async fn target_names_are_resolved_not_just_listed() {
+        let (_root, engine) = engine_with_unresolvable_candidates();
+
+        let got = addr_candidates(&engine, &PkgBuf::from(""), "//foo:")
+            .await
+            .expect("candidates");
+        assert_eq!(got, vec!["//foo:bar".to_string()]);
+
+        let got = addr_candidates(&engine, &PkgBuf::from("foo"), ":")
+            .await
+            .expect("candidates");
+        assert_eq!(got, vec![":bar".to_string()]);
+
+        let got = addr_candidates(&engine, &PkgBuf::from("foo"), "")
+            .await
+            .expect("candidates");
+        assert_eq!(got, vec!["bar".to_string()]);
     }
 
     #[tokio::test]
