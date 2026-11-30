@@ -670,10 +670,6 @@ async fn missing_dep_names_the_declaring_call() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let f = r.assert_blames("//c:y");
     let text = crate::common::failure_text(f);
-    assert!(
-        text.contains("//c:y depends on //d:missing, which no provider defines"),
-        "{text}"
-    );
     // At the `deps` option of the declaring call, not the call's start.
     let col = c
         .lines()
@@ -681,13 +677,20 @@ async fn missing_dep_names_the_declaring_call() -> anyhow::Result<()> {
         .and_then(|l| l.find("deps"))
         .expect("deps on line 2")
         + 1;
-    assert!(
-        text.contains(&format!("(`deps`, declared at c/BUILD:2:{col}")),
+    // The declarer's words alone: no dependent's internal option id
+    // (`dep||0` of //b:x), and not the not-found again after them.
+    assert_eq!(
+        f.record.diagnostic.message,
+        format!(
+            "//c:y depends on //d:missing, which no provider defines \
+             (`deps`, declared at c/BUILD:2:{col})"
+        ),
         "{text}"
     );
     let at = f.record.diagnostic.location.as_ref().expect("a location");
+    let pos = at.at.expect("a position");
     assert_eq!(
-        (at.file.as_str(), at.line, at.col as usize),
+        (at.file.as_str(), pos.line, pos.col as usize),
         ("c/BUILD", 2, col),
         "{at}"
     );

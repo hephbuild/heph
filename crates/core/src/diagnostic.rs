@@ -296,8 +296,10 @@ impl Span {
     pub fn start_in(&self, file: &str) -> SourceLoc {
         SourceLoc {
             file: file.to_owned(),
-            line: self.start_line,
-            col: self.start_col,
+            at: Some(LineCol {
+                line: self.start_line,
+                col: self.start_col,
+            }),
             stale: false,
         }
     }

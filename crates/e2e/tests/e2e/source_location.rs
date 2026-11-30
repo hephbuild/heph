@@ -103,7 +103,8 @@ fn at(file: &str, src: &str, needle: &str) -> (String, u32, u32) {
 }
 
 fn triple(l: &SourceLoc) -> (String, u32, u32) {
-    (l.file.clone(), l.line, l.col)
+    let at = l.at.expect("a position");
+    (l.file.clone(), at.line, at.col)
 }
 
 /// A one-target `c/BUILD` (a comment line first, so the call is on line 2)

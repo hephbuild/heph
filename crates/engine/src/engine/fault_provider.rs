@@ -784,7 +784,10 @@ mod tests {
                 );
                 (
                     f.culprit().to_string(),
-                    d.location.as_ref().map(|l| (l.file.clone(), l.line, l.col)),
+                    d.location.as_ref().map(|l| {
+                        let at = l.at.expect("a position");
+                        (l.file.clone(), at.line, at.col)
+                    }),
                 )
             })
             .collect();
@@ -878,8 +881,11 @@ mod tests {
             .expect("a MissingDep");
         let at = missing.at.as_ref().expect("a location");
         assert_eq!(
-            (at.loc.file.as_str(), at.loc.line, at.loc.col),
-            ("a/BUILD", 4, 9)
+            (at.loc.file.as_str(), at.loc.at),
+            (
+                "a/BUILD",
+                Some(hcore::diagnostic::LineCol { line: 4, col: 9 })
+            )
         );
         assert_eq!(rs.source_index_loads(), 1);
         Ok(())
