@@ -1358,12 +1358,17 @@ pub(crate) fn kept_groups(out: &Path, package: &str) -> (Vec<hcore::events::Kept
             let name = entry.file_name().to_string_lossy().into_owned();
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 let files = count_files(entry.path());
-                (files > 0).then(|| KeptGroup {
-                    name: format!("{name}/"),
+                (files > 0).then_some(KeptGroup {
+                    name,
+                    dir: true,
                     files,
                 })
             } else {
-                Some(KeptGroup { name, files: 1 })
+                Some(KeptGroup {
+                    name,
+                    dir: false,
+                    files: 1,
+                })
             }
         })
         .collect();
@@ -1870,8 +1875,18 @@ mod tests {
         }
         std::fs::create_dir_all(pkg.join("empty")).expect("mkdir");
         let (groups, more) = kept_groups(dir.path(), "web");
-        let named: Vec<_> = groups.iter().map(|g| (g.name.as_str(), g.files)).collect();
-        assert_eq!(named, [("a.txt", 1), ("report/", 3), ("z.txt", 1)]);
+        let named: Vec<_> = groups
+            .iter()
+            .map(|g| (g.name.as_str(), g.dir, g.files))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("a.txt", false, 1),
+                ("report", true, 3),
+                ("z.txt", false, 1)
+            ]
+        );
         assert_eq!(more, 0);
 
         for i in 0..7 {

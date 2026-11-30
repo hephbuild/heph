@@ -582,7 +582,8 @@ mod tests {
             left_behind: Some(LeftBehindData {
                 sandbox: Some("x (kept)".into()),
                 kept: vec![crate::events::KeptGroup {
-                    name: "report/".into(),
+                    name: "report".into(),
+                    dir: true,
                     files: 3,
                 }],
                 kept_more: 2,

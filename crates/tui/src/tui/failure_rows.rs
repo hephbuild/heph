@@ -95,11 +95,11 @@ fn kept_groups(left: &LeftBehindData) -> String {
         .iter()
         .map(|g| {
             let name = crate::tui::text::clean_inline(&g.name);
-            match g.files {
-                1 if !name.ends_with('/') => name.into_owned(),
-                1 => format!("{name} (1 file)"),
-                n => format!(
-                    "{name} ({} files)",
+            match (g.dir, g.files) {
+                (false, _) => name.into_owned(),
+                (true, 1) => format!("{name}/ (1 file)"),
+                (true, n) => format!(
+                    "{name}/ ({} files)",
                     hcore::units::thousands(usize::try_from(n).unwrap_or(usize::MAX))
                 ),
             }

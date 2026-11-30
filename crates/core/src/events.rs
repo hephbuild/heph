@@ -1011,8 +1011,12 @@ pub const KEPT_GROUPS_CAP: usize = 5;
 /// One group of a failed run's kept `failure_out` files.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeptGroup {
-    /// A directory (ending in `/`) or a top-level file.
+    /// The directory's or the top-level file's name, as the filesystem
+    /// names it: no `/` added.
     pub name: String,
+    /// Whether it is a directory; a renderer reads this, never the name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dir: bool,
     /// How many files are under it; 1 for a file.
     pub files: u64,
 }

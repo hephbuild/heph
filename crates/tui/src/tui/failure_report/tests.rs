@@ -733,8 +733,9 @@ fn none_kept_says_why_for_credential_material() {
 /// culprit took down, and the kept `failure_out` groups, in both modes.
 #[test]
 fn box_shows_took_down_and_kept_groups_in_both_modes() {
-    let group = |name: &str, files| hcore::events::KeptGroup {
+    let group = |name: &str, dir, files| hcore::events::KeptGroup {
         name: name.into(),
+        dir,
         files,
     };
     let rec = FailureRecord {
@@ -745,7 +746,13 @@ fn box_shows_took_down_and_kept_groups_in_both_modes() {
         }),
         left_behind: Some(LeftBehindData {
             outputs: Some("/h/failures/k/out".into()),
-            kept: vec![group("a.txt", 1), group("one/", 1), group("report/", 3)],
+            // A directory says so typed: `a.txt` and `one` read the same
+            // but for `dir`, and only `dir` gives `one` its slash and count.
+            kept: vec![
+                group("a.txt", false, 1),
+                group("one", true, 1),
+                group("report", true, 3),
+            ],
             kept_more: 2,
             ..LeftBehindData::default()
         }),
