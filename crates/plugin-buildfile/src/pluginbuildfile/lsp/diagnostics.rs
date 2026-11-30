@@ -448,6 +448,12 @@ mod tests {
         fn provider_options(&self, _name: &str) -> hplugin::config::Options {
             Default::default()
         }
+        fn list_packages(&self, _prefix: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn list_targets(&self, _package: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
     }
 
     /// Validate `content` the way the server does: its tokens and overlay

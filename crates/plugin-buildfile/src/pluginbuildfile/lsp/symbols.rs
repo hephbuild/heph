@@ -7,9 +7,12 @@
 //! range is the declaring call's span, so a child always lies inside its
 //! parent.
 //!
-//! A document that did not evaluate has no declaring calls, and answers `[]`
-//! rather than the last good evaluation's spans, which no longer match its
-//! text.
+//! A document that did not evaluate has no declaring calls, and answers no
+//! call-site symbols rather than the last good evaluation's spans, which no
+//! longer match its text.
+//!
+//! A BUILD file also gets [`listed_container`]: the targets the engine lists
+//! in its package that no call in it declared.
 
 use super::index::{DocIndex, Span};
 use super::position::{self, Encoding};
@@ -46,6 +49,48 @@ pub(crate) fn document_symbols(index: &DocIndex, enc: Encoding) -> Vec<DocumentS
             }
         })
         .collect()
+}
+
+/// Name of the container that holds a package's listed targets.
+pub(crate) const LISTED_CONTAINER: &str = "Listed targets";
+
+/// The targets listed in `pkg` (`listed`, the engine's names, sorted) that no
+/// call in `index`'s document declared, as one [`SymbolKind::NAMESPACE`]
+/// symbol with one child per address, sorted; `None` when there are none.
+///
+/// They have no place in the buffer (another provider lists them, another
+/// BUILD file in the package declares them, or the buffer did not evaluate),
+/// so the container and every child span the document's first position.
+pub(crate) fn listed_container(
+    index: &DocIndex,
+    pkg: &str,
+    listed: &[String],
+) -> Option<DocumentSymbol> {
+    let declared: std::collections::HashSet<&str> = index
+        .declaring_calls
+        .iter()
+        .flat_map(|call| call.addrs.iter().map(String::as_str))
+        .collect();
+    let range = Range::default();
+    let mut children: Vec<DocumentSymbol> = listed
+        .iter()
+        .map(|name| format!("//{pkg}:{name}"))
+        .filter(|addr| !declared.contains(addr.as_str()))
+        .map(|addr| symbol(addr, None, SymbolKind::OBJECT, range, None))
+        .collect();
+    if children.is_empty() {
+        return None;
+    }
+    children.sort_by(|a, b| a.name.cmp(&b.name));
+    children.dedup_by(|a, b| a.name == b.name);
+    let detail = format!("{} targets", children.len());
+    Some(symbol(
+        LISTED_CONTAINER.to_string(),
+        Some(detail),
+        SymbolKind::NAMESPACE,
+        range,
+        Some(children),
+    ))
 }
 
 fn symbol(

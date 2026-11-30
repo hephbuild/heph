@@ -1597,25 +1597,12 @@ impl Engine {
     }
 }
 
-impl hplugin::lsp::LspEngine for Engine {
-    fn root(&self) -> &std::path::Path {
-        &self.cfg.root
-    }
-
-    fn function_registry(&self) -> Arc<FunctionRegistry> {
-        Engine::function_registry(self)
-    }
-
-    fn driver_schema(&self, name: &str) -> Option<crate::engine::driver::DriverSchema> {
-        Engine::driver_schema(self, name)
-    }
-
-    fn driver_names(&self) -> Vec<String> {
-        Engine::driver_names(self)
-    }
-
-    fn driver_schemas(&self) -> hplugin::driver::DriverSchemas {
-        // The set the plugins read (`PluginInit.drivers`), sealed on demand.
+/// What the BUILD-file LSP reads off the registry; [`crate::engine::lsp`]
+/// serves it.
+impl Engine {
+    /// The driver schemas the plugins read (`PluginInit.drivers`), sealed on
+    /// demand.
+    pub(crate) fn sealed_driver_schemas(&self) -> hplugin::driver::DriverSchemas {
         self.seal_functions();
         self.driver_schema_slot
             .get()
@@ -1623,7 +1610,8 @@ impl hplugin::lsp::LspEngine for Engine {
             .unwrap_or_default()
     }
 
-    fn provider_names(&self) -> Vec<String> {
+    /// The registered providers that declare a state schema, sorted.
+    pub(crate) fn state_provider_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .providers_by_name
             .iter()
@@ -1634,11 +1622,8 @@ impl hplugin::lsp::LspEngine for Engine {
         names
     }
 
-    fn provider_state_schema(&self, name: &str) -> Option<provider::StateSchema> {
-        Engine::provider_state_schema(self, name)
-    }
-
-    fn provider_options(&self, name: &str) -> hplugin::config::Options {
+    /// The `options:` a builtin plugin's config entry gives it; empty if absent.
+    pub(crate) fn builtin_options(&self, name: &str) -> hplugin::config::Options {
         // Built-in providers carry their options on the matching `builtin:` plugin
         // entry. (cdylib-plugin providers self-describe and aren't keyed by name
         // in config, so they fall through to defaults here.)

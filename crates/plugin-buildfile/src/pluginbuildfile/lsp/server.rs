@@ -49,12 +49,17 @@ pub struct RunOptions {
     /// before answering anyway; until it lands, heph answers with the stock
     /// results and `reason: providers_loading`.
     pub registry_wait: Duration,
+    /// How long an engine listing (a package's targets, a directory's
+    /// packages) is reused before the engine is asked again. A save in the
+    /// package drops it sooner.
+    pub listing_ttl: Duration,
 }
 
 impl Default for RunOptions {
     fn default() -> RunOptions {
         RunOptions {
             registry_wait: Duration::from_secs(5),
+            listing_ttl: super::listing::LISTING_TTL,
         }
     }
 }
@@ -208,7 +213,21 @@ pub fn run_with(
         Err(RecvTimeoutError::Timeout) => RegistryState::Loading(rx),
         Err(RecvTimeoutError::Disconnected) => RegistryState::Failed,
     };
-    let ctx = HephLspContext::new(engine);
+    let create_progress = init
+        .capabilities
+        .window
+        .as_ref()
+        .and_then(|w| w.work_done_progress)
+        .unwrap_or(false);
+    let progress_sender = connection.sender.clone();
+    let progress = super::listing::Progress::new(
+        // The client hung up: the loop sees the closed channel next.
+        move |msg| {
+            let _sent = progress_sender.send(msg);
+        },
+        create_progress,
+    );
+    let ctx = HephLspContext::new(engine, options.listing_ttl, progress);
     if let RegistryState::Ready(r) = &registry {
         ctx.set_drivers(r.driver_source.clone());
     }
@@ -295,6 +314,16 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
             trigger_characters: Some(triggers),
             ..stock.completion_provider.clone().unwrap_or_default()
         }),
+        // `save`, so the client sends `didSave`: it drops the saved
+        // package's cached listing.
+        text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Options(
+            lsp_types::TextDocumentSyncOptions {
+                open_close: Some(true),
+                change: Some(lsp_types::TextDocumentSyncKind::FULL),
+                save: Some(lsp_types::TextDocumentSyncSaveOptions::Supported(true)),
+                ..lsp_types::TextDocumentSyncOptions::default()
+            },
+        )),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         ..stock
@@ -314,6 +343,14 @@ fn parse<T: DeserializeOwned>(req: &Request) -> Result<T, Response> {
             format!("invalid params for `{}`: {e}", req.method),
         )
     })
+}
+
+/// The params of `heph/packageTargets`. Its `workDoneToken` is read with
+/// every request's, in [`Server::request`].
+#[derive(Debug, serde::Deserialize)]
+struct PackageTargetsParams {
+    /// A file or a folder.
+    uri: Uri,
 }
 
 fn uri_key(uri: &Uri) -> Option<LspUri> {
@@ -380,7 +417,28 @@ impl Server<'_> {
             );
         }
         let id = req.id.clone();
-        let result = match req.method.as_str() {
+        // An engine listing this request runs reports progress on the
+        // client's token, when it sent one.
+        let token = req
+            .params
+            .get("workDoneToken")
+            .and_then(|t| serde_json::from_value::<lsp_types::ProgressToken>(t.clone()).ok());
+        let progress = self.backend.context.listing().progress();
+        progress.set_request_token(token);
+        let result = self.dispatch(req);
+        self.backend
+            .context
+            .listing()
+            .progress()
+            .set_request_token(None);
+        match result {
+            Ok(value) => Response::new_ok(id, value),
+            Err(resp) => resp,
+        }
+    }
+
+    fn dispatch(&mut self, req: Request) -> Result<Value, Response> {
+        match req.method.as_str() {
             "shutdown" => {
                 self.shutting_down = true;
                 Ok(Value::Null)
@@ -390,6 +448,7 @@ impl Server<'_> {
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
             "textDocument/formatting" => Ok(self.formatting(&req.params)),
             "textDocument/documentSymbol" => parse(&req).map(|p| self.document_symbol(p)),
+            "heph/packageTargets" => self.package_targets(&req),
             #[cfg(feature = "test-support")]
             "heph/documents" => Ok(serde_json::json!({
                 "documents": self.documents.len(),
@@ -406,10 +465,6 @@ impl Server<'_> {
                 ErrorCode::MethodNotFound as i32,
                 format!("unhandled method `{other}`"),
             )),
-        };
-        match result {
-            Ok(value) => Response::new_ok(id, value),
-            Err(resp) => resp,
         }
     }
 
@@ -427,6 +482,16 @@ impl Server<'_> {
                 {
                     // Full sync: the last change carries the whole text.
                     self.update(p.text_document.uri, change.text, p.text_document.version);
+                }
+            }
+            // What is on disk changed: the engine lists this package anew.
+            "textDocument/didSave" => {
+                if let Ok(p) =
+                    serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(n.params)
+                    && let Some(LspUri::File(path)) = uri_key(&p.text_document.uri)
+                {
+                    let pkg = handlers::pkg_of(&self.shared.root, &path);
+                    self.backend.context.listing().saved(&pkg);
                 }
             }
             "textDocument/didClose" => {
@@ -832,13 +897,28 @@ impl Server<'_> {
         })
     }
 
-    /// The targets the document declares, from its last evaluation; `[]` for
-    /// a document that is not open or did not evaluate.
+    /// The targets the document declares, from its last evaluation, after a
+    /// BUILD file's `Listed targets` container: what the engine lists in its
+    /// package (from disk, not the buffer) that no call in it declared. `[]`
+    /// for a document that is not open.
     fn document_symbol(&self, params: DocumentSymbolParams) -> Value {
         let started = Instant::now();
-        let symbols = uri_key(&params.text_document.uri)
-            .and_then(|key| self.shared.index(&key))
-            .map(|index| symbols::document_symbols(&index, self.encoding))
+        let key = uri_key(&params.text_document.uri);
+        let symbols = key
+            .as_ref()
+            .and_then(|key| Some((key, self.shared.index(key)?)))
+            .map(|(key, index)| {
+                let mut symbols = Vec::new();
+                if let LspUri::File(path) = key
+                    && self.is_build_file(path)
+                {
+                    let pkg = handlers::pkg_of(&self.shared.root, path);
+                    let listed = self.backend.context.listing().targets(&pkg);
+                    symbols.extend(symbols::listed_container(&index, &pkg, &listed));
+                }
+                symbols.extend(symbols::document_symbols(&index, self.encoding));
+                symbols
+            })
             .unwrap_or_default();
         tracing::debug!(
             method = "documentSymbol",
@@ -847,6 +927,60 @@ impl Server<'_> {
             "lsp: answered"
         );
         serde_json::to_value(symbols).unwrap_or_else(|_| serde_json::json!([]))
+    }
+
+    /// `heph/packageTargets`: every provider's targets in the package a file
+    /// or folder URI names (a folder is the package directory, a file its
+    /// parent), as `{ package, targets: ["//pkg:name", …] }`, sorted. The
+    /// package need not have a BUILD file. A URI that names no package under
+    /// the root is `InvalidParams`; a listing that fails is an error, never
+    /// an empty list. See `docs/LSP.md`, "Custom requests".
+    fn package_targets(&self, req: &Request) -> Result<Value, Response> {
+        let params: PackageTargetsParams = parse(req)?;
+        let invalid = |message: String| {
+            Response::new_err(req.id.clone(), ErrorCode::InvalidParams as i32, message)
+        };
+        let uri = params.uri.as_str();
+        let path = uri_to_file_path(&params.uri)
+            .ok_or_else(|| invalid(format!("`{uri}` is not a local `file:` URI")))?;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| invalid(format!("`{}` cannot be read: {e}", path.display())))?;
+        let dir = if meta.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().unwrap_or(&path)
+        };
+        let root = &self.shared.root;
+        let package = handlers::pkg_of_dir(root, dir).ok_or_else(|| {
+            invalid(format!(
+                "`{}` is outside the heph root `{}`",
+                path.display(),
+                root.display()
+            ))
+        })?;
+        let names = self
+            .backend
+            .context
+            .listing()
+            .try_targets(&package)
+            .map_err(|e| {
+                Response::new_err(
+                    req.id.clone(),
+                    ErrorCode::RequestFailed as i32,
+                    format!("listing //{package}: {e:#}"),
+                )
+            })?;
+        let targets: Vec<String> = names.iter().map(|n| format!("//{package}:{n}")).collect();
+        Ok(serde_json::json!({ "package": package, "targets": targets }))
+    }
+
+    /// `path`'s file name matches the buildfile provider's patterns: it is a
+    /// package's BUILD file, not a `.star` file loaded from one.
+    fn is_build_file(&self, path: &std::path::Path) -> bool {
+        path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            self.shared.patterns.iter().any(|p| p.matches(&name))
+        })
     }
 
     fn definition(&mut self, params: GotoDefinitionParams) -> Value {

@@ -44,4 +44,18 @@ pub trait LspEngine: Send + Sync {
     /// The raw `options:` map a provider was configured with (for the LSP to
     /// read e.g. the buildfile provider's filename patterns). Empty if absent.
     fn provider_options(&self, name: &str) -> Options;
+    /// Every package any provider lists whose path starts with `prefix` (no
+    /// leading `//`; a string prefix, so `li` matches `lib`), sorted and
+    /// deduped. A package another provider owns is listed whether or not it
+    /// has a BUILD file (for `//` address completion).
+    ///
+    /// Blocks until the providers have walked the workspace, which can take
+    /// seconds. The caller runs it on a thread that has entered a tokio
+    /// runtime and is not one of its workers: the walk spawns on it.
+    fn list_packages(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
+    /// The names of the targets every provider lists in `package` (no leading
+    /// `//`), sorted and deduped: what `heph query //<package>:` would print
+    /// (for `//pkg:` completion and the document symbols). Reads the files on
+    /// disk. Same blocking contract as [`Self::list_packages`].
+    fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>>;
 }
