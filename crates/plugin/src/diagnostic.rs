@@ -175,9 +175,9 @@ pub fn find_diagnostic(e: &anyhow::Error) -> Option<&Diagnostic> {
 }
 
 /// `e`'s cause as text frames, outermost first: every frame but the
-/// [`StageFrame`]s, an empty frame (data riding the chain) dropped, and a frame
-/// that ends with its source's text cut back to its own part (as
-/// `hcore::hmemoizer::chain_frames` does). `e`'s own [`Diagnostic`]
+/// [`StageFrame`]s and an empty frame (data riding the chain), each other frame
+/// whole (as `hcore::hmemoizer::chain_frames` writes it), so a frame that
+/// embeds its source's text repeats it. `e`'s own [`Diagnostic`]
 /// ([`find_diagnostic`]) is printed alone: when there is one, it is the only
 /// frame. A [`MultiError`] is one frame listing each member's cause, so every
 /// member is shown, each as this function shows it.
@@ -185,7 +185,7 @@ pub fn cause_frames(e: &anyhow::Error) -> Vec<String> {
     if let Some(d) = find_diagnostic(e) {
         return vec![d.to_string()];
     }
-    let texts: Vec<String> = hcore::hmemoizer::frames(e)
+    hcore::hmemoizer::frames(e)
         .into_iter()
         .filter(|f| f.downcast_ref::<StageFrame>().is_none())
         .map(|f| match f.downcast_ref::<MultiError>() {
@@ -193,8 +193,7 @@ pub fn cause_frames(e: &anyhow::Error) -> Vec<String> {
             None => f.error().to_string(),
         })
         .filter(|s| !s.is_empty())
-        .collect();
-    hcore::hmemoizer::own_parts(texts)
+        .collect()
 }
 
 /// A [`MultiError`]'s text with each member's [`cause_frames`] in place of its

@@ -967,16 +967,17 @@ mod tests {
         }
     }
 
-    /// The CLI's own renderers write a cause its wrapper already repeats once,
-    /// as `chain_message` does.
+    /// The CLI's own renderers write every frame whole, as `chain_message`
+    /// does: a cause its wrapper already embeds is written again after it,
+    /// since no renderer cuts a frame against its source's text.
     #[test]
-    fn a_cause_its_wrapper_repeats_is_rendered_once() {
+    fn a_cause_its_wrapper_embeds_is_rendered_whole() {
         let embedded = || Embeds("Generic GCS error", anyhow::anyhow!("token refused"));
         let e = anyhow::Error::new(embedded()).context("open remote object k");
         let out = render_anyhow_to_string(&e, false).expect("rendered");
         assert_eq!(
             out,
-            "× open remote object k\n╰─▶ Generic GCS error: token refused\n"
+            "× open remote object k\n╰─▶ Generic GCS error: token refused: token refused\n"
         );
 
         let a = crate::htaddr::parse_addr("//p:a").unwrap();
@@ -985,7 +986,10 @@ mod tests {
             hplugin::diagnostic::Boundary::Execute,
             &a,
         );
-        assert_eq!(cause_chain(&e), "Generic GCS error: token refused");
+        assert_eq!(
+            cause_chain(&e),
+            "Generic GCS error: token refused: token refused"
+        );
     }
 
     #[test]

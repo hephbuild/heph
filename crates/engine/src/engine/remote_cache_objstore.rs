@@ -1695,26 +1695,25 @@ mod tests {
         );
     }
 
-    /// A real object_store refusal whose body nothing parses: its text appears
-    /// once in the rendered chain — object_store's error embeds its source,
-    /// which `{:#}` printed again — and the warning keeps it on one line.
+    /// A real object_store refusal whose body nothing parses: the rendered
+    /// chain writes every frame whole, as `{:#}` does — object_store's error
+    /// embeds its source, so the body repeats, since no renderer cuts a frame
+    /// against its source's text — and the warning keeps it on one line.
     #[tokio::test]
-    async fn an_unparsed_refusal_body_is_rendered_once_on_one_line() {
+    async fn an_unparsed_refusal_body_is_rendered_whole_on_one_line() {
         let endpoint = canned_http_server("403 Forbidden", "denied\nby policy").await;
         let e = s3_backend(&endpoint, None)
             .open_read("k")
             .await
             .err()
             .expect("403");
-        assert!(
-            format!("{e:#}").matches("by policy").count() > 1,
-            "the chain no longer repeats the body, so this no longer tests the dedup: {e:#}"
-        );
+        let whole = format!("{e:#}").matches("by policy").count();
+        assert!(whole > 1, "the chain no longer embeds the body: {e:#}");
         let chain = hcore::hmemoizer::chain_message(&e);
-        assert_eq!(chain.matches("by policy").count(), 1, "{chain}");
+        assert_eq!(chain.matches("by policy").count(), whole, "{chain}");
         let msg = crate::engine::remote_cache::auth_warning("c", &e, None);
         assert!(!msg.contains('\n'), "{msg}");
-        assert_eq!(msg.matches("by policy").count(), 1, "{msg}");
+        assert!(msg.contains("denied by policy"), "{msg}");
     }
 
     /// Azure's refusal of a request it could not authenticate.
