@@ -1061,6 +1061,16 @@ impl fmt::Display for FixesNotWrittenWhy {
 impl std::error::Error for FixesNotWrittenWhy {}
 impl std::error::Error for FailureOutNotKept {}
 
+/// A frame naming what failed after the process's exit
+/// ([`FailureOutNotKept`], [`FixesNotWrittenWhy`]), which the record tells
+/// in lines of its own (U43): so never a diagnostic's cause, never a frame
+/// of a `RunFailure`'s error (which carries both in fields of their own),
+/// and never in a streamed line. A typed downcast, never a text match.
+pub fn is_after_exit_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
+    f.downcast_ref::<FailureOutNotKept>().is_some()
+        || f.downcast_ref::<FixesNotWrittenWhy>().is_some()
+}
+
 impl fmt::Display for RemoteProcessFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
@@ -1625,6 +1635,36 @@ impl FailureLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U43: what failed after the exit is never a diagnostic's cause, even
+    /// under it: the record tells it in a line of its own, and a `- ` cause
+    /// row would say it twice. The other frames under it stay causes.
+    #[test]
+    fn an_after_exit_fact_is_never_a_diagnostic_cause() {
+        use hcore::diagnostic::{Diagnostic, Stage};
+        let e = anyhow::anyhow!("exit status: 1")
+            .context(FixesNotWrittenWhy::WriteFailed("permission denied".into()))
+            .context("collecting")
+            .context(FailureOutNotKept("pack failed".into()))
+            .context(Diagnostic::new(Stage::Run, "bad flag `-x`"));
+        assert_eq!(
+            crate::diagnostic::diagnostic_causes(&e),
+            ["collecting", "exit status: 1"]
+        );
+        let frames = hcore::hmemoizer::frames(&e);
+        let facts: Vec<String> = frames
+            .iter()
+            .filter(|f| is_after_exit_frame(f))
+            .map(|f| f.error().to_string())
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                "failure_out not kept: pack failed",
+                "in_place fixes not written: permission denied"
+            ]
+        );
+    }
 
     /// D4: an unknown driver names the nearest registered one, in its text
     /// (what a `{:#}` log shows) and as a hint on its diagnostic; a name

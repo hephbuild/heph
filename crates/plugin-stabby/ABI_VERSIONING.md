@@ -270,8 +270,8 @@ skipped in silence.
     decode, crosses as a path-less cycle.
   - What the receiver keeps of a chain, whichever side sent it and over
     whichever carrier (an `Error` in a frame, or one encoded alone in a
-    callback outcome, a supervisor's or a runner's reply): every decode ends
-    in one rebuild
+    callback outcome, a supervisor's or a runner's reply, a `CreateMeta`):
+    every decode ends in one rebuild
     (`convert::rebuild_chain`), which holds each list (`frames`, `causes`)
     to `CHAIN_FRAMES_CAP` (64). A longer list keeps its 32 outermost and 32
     innermost frames, with a typed `hplugin::error::FramesElided { count }`
@@ -292,6 +292,20 @@ skipped in silence.
     through the requested address, as before.
   - `RunFailure` carries its error as `Error error` (10), in place of
     `message` (1).
+  - A run's failure says what failed after the process's exit typed, in
+    two fields a failure may both carry: `failure_out_not_kept` (8, the
+    `failure_out not kept: <why>` context's why) and `fixes_not_written`
+    (9, a `FixesNotWritten` of kind `REFUSED` or `WRITE_FAILED` and its
+    `why`). The SDK fills them from the same `FailureOutNotKept` and
+    `FixesNotWrittenWhy` contexts a builtin driver joins, and leaves those
+    frames out of the error's `frames` and `causes` (a typed downcast). The
+    host puts them back over the rebuilt error as those contexts, so a
+    cdylib driver's after-exit failure gets its lines of their own as a
+    builtin's does, each fact said once (U43). An absent, unspecified or
+    unknown kind is a fact of no known kind, which the record tells in its
+    generic row with the cause `unknown`; it keeps its `why`, which is why
+    `FixesNotWritten` is a kind and one sentence, not a oneof. An absent
+    field, or an empty why, is no fact. Error text only, never hashed.
   - A `Diagnostic` (common.proto: stage, message, location, snippet, hints,
     plugin, truncated, `restates_source`) is the typed arm of an `Error`.
     The host decodes it leniently: every text capped and escaped, a location
@@ -348,6 +362,22 @@ skipped in silence.
     marked exited at the reap, as the builtin exec driver is (R27), not when
     its run returns. A new oneof arm, no layout change. A run that sends none
     is marked exited at its return, as before.
+  - A cdylib's create entry can fail. `heph_plugin_create` returns bare
+    `PluginComponents`, with no error slot; a create that fails, or panics,
+    now returns a bundle that exports nothing and carries an encoded
+    `CreateMeta { error }` (envelope.proto) in `PluginComponents.meta`. The
+    host fails the plugin's load with it ("plugin "<name>" failed to create:
+    …", exit 1, message capped and escaped, the diagnostic at the config
+    stage) and keeps none of the components; `meta` bytes it cannot decode
+    fail the load too. The SDK's `plugin_sdk::stabby::create_entry(cfg,
+    build)` is the whole body of a create entry: it decodes the config, runs
+    `build`, and turns an error or a caught panic ("panicked during create:
+    …") into that bundle. Before, a create error was logged with an empty
+    bundle returned (the workspace then failed far away, on "unknown
+    driver") and a create panic was a non-unwinding abort. The create
+    entry's layout is unchanged, so stabby's check passes on it. With the
+    minimum raised, every plugin a host loads reports this way, so no host
+    capability gates it.
 
   The outcomes and the supervisor's replies are layout changes stabby's
   check sees. A 0.21 plugin's error would decode as an empty chain, so
