@@ -296,7 +296,11 @@ skipped in silence.
     two fields a failure may both carry: `failure_out_not_kept` (8, the
     `failure_out not kept: <why>` context's why) and `fixes_not_written`
     (9, a `FixesNotWritten` of kind `REFUSED` or `WRITE_FAILED` and its
-    `why`). The SDK fills them from the same `FailureOutNotKept` and
+    `why`). Each why is a `repeated string`: the error's chain, one error's
+    own text per frame, outermost first, as `Error.frames` carries a chain,
+    and the host holds it to `Error.frames`' caps (frame count, with an
+    elided frame, and bytes); a receiver joins the frames only to print.
+    The SDK fills them from the same `FailureOutNotKept` and
     `FixesNotWrittenWhy` contexts a builtin driver joins, and leaves those
     frames out of the error's `frames` and `causes` (a typed downcast). The
     host puts them back over the rebuilt error as those contexts, so a
@@ -304,8 +308,8 @@ skipped in silence.
     builtin's does, each fact said once (U43). An absent, unspecified or
     unknown kind is a fact of no known kind, which the record tells in its
     generic row with the cause `unknown`; it keeps its `why`, which is why
-    `FixesNotWritten` is a kind and one sentence, not a oneof. An absent
-    field, or an empty why, is no fact. Error text only, never hashed.
+    `FixesNotWritten` is a kind and one chain, not a oneof. An absent
+    field, or a why with no frame, is no fact. Error text only, never hashed.
   - A `Diagnostic` (common.proto: stage, message, location, snippet, hints,
     plugin, truncated, `restates_source`) is the typed arm of an `Error`.
     The host decodes it leniently: every text capped and escaped, a location

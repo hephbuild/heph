@@ -1409,9 +1409,9 @@ impl WriteBackOnFailure {
             fixes: Some(hplugin::error::FailureFixes::NotWritten(
                 hplugin::error::FixesNotWritten::WriteFailed,
             )),
-            error: Some(hplugin::error::FixesNotWrittenWhy::WriteFailed(format!(
-                "{e:#}"
-            ))),
+            error: Some(hplugin::error::FixesNotWrittenWhy::WriteFailed(
+                hplugin::error::error_frames(e),
+            )),
         }
     }
 }
@@ -1480,9 +1480,9 @@ impl FailureWriteBackRan {
             }
             Self::Refused(e) => WriteBackOnFailure {
                 fixes: Some(FailureFixes::NotWritten(FixesNotWritten::MovedSource)),
-                error: Some(hplugin::error::FixesNotWrittenWhy::Refused(format!(
-                    "{e:#}"
-                ))),
+                error: Some(hplugin::error::FixesNotWrittenWhy::Refused(
+                    hplugin::error::error_frames(e),
+                )),
             },
             Self::Failed(e) => {
                 log_write_back_failed(addr, e, scrub);
@@ -19548,7 +19548,9 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.detail().starts_with("listing the inputs of //pkg:fix"),
+            line.detail()
+                .first()
+                .is_some_and(|f| f.starts_with("listing the inputs of //pkg:fix")),
             "the detail drops the box's prefix: {line}"
         );
         assert!(!root.path().join("pkg/a.go").exists(), "nothing written");
@@ -19564,11 +19566,15 @@ mod tests {
                 hplugin::error::FixesNotWritten::MovedSource
             ))
         );
+        // The guard's chain, frame by frame, never joined into one text.
         assert!(
-            moved
-                .error
-                .is_some_and(|e| e.to_string().contains("changed while it ran")),
-            "the guard's own sentence"
+            matches!(
+                &moved.error,
+                Some(hplugin::error::FixesNotWrittenWhy::Refused(frames))
+                    if *frames == ["guarding", "it changed while it ran"]
+            ),
+            "{:?}",
+            moved.error
         );
         Ok(())
     }

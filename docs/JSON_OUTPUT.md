@@ -391,8 +391,8 @@ does not evaluate still leaves that package a gap.
   evaluated, so `line` and `col` may no longer point at the place.
 - `failure` gains `not_kept` and `fixes_not_written`, and so does `heph
   inspect failure --json`: why a `failure_out` was not kept, and why an
-  `in_place` write-back wrote nothing, typed. Neither is in `error` or
-  `message`.
+  `in_place` write-back wrote nothing, typed, each error a string array of
+  its chain's frames. Neither is in `error` or `message`.
 - A culprit the selector did not match is now written, with
   `selected: false`. A consumer that wants only what it asked for filters on
   `.selected`.
@@ -512,9 +512,9 @@ has the example).
 | `log_lines` | how many lines `log` holds; null with no log |
 | `log_replaced` | a newer failed run filled the slot again while it was read |
 | `out` | the `failure_out` matches; null when none matched |
-| `not_kept` | why the `failure_out` matches were not kept, on one line; null when they were kept or there were none to keep. Its wording is not contract |
+| `not_kept` | why the `failure_out` matches were not kept: the keep's error chain as a string array, one frame per error, outermost first, each on one line; null when they were kept or there were none to keep. Its wording is not contract |
 | `fixes` | the list of files an `in_place` write-back changed; null when none |
-| `fixes_not_written` | `{cause, detail}`: why the `in_place` write-back wrote nothing; null when it wrote, or had nothing to write. `cause` is `signal`, `high_exit`, `moved_source`, `frozen`, `write_failed`, or `unknown` (a cause this heph does not know, or a record that kept none). `detail` is what the refusal or the failed write said, on one line, null when it said nothing; its wording is not contract |
+| `fixes_not_written` | `{cause, detail}`: why the `in_place` write-back wrote nothing; null when it wrote, or had nothing to write. `cause` is `signal`, `high_exit`, `moved_source`, `frozen`, `write_failed`, or `unknown` (a cause this heph does not know, or a record that kept none). `detail` is what the refusal or the failed write said: its error chain as a string array, one frame per error, outermost first, each on one line; null when it said nothing. Its wording is not contract |
 
 `heph inspect failure //d:t` for a target whose source file did not evaluate
 answers with the file's record: `addr` null, `file` `d/BUILD`. It answers for

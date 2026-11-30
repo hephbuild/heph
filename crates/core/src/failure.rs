@@ -267,7 +267,7 @@ impl FailureRecord {
     pub fn told_after_exit(&self) -> bool {
         self.told_streamed()
             && self.left_behind.as_ref().is_some_and(|l| {
-                l.outputs_not_kept.is_some()
+                !l.outputs_not_kept.is_empty()
                     || l.fixes.as_ref().is_some_and(|f| match f {
                         crate::events::FixesData::Written { paths, .. } => !paths.is_empty(),
                         crate::events::FixesData::NotWritten { .. } => true,
@@ -291,11 +291,12 @@ impl FailureRecord {
     pub fn text_len(&self) -> usize {
         let d = &self.diagnostic;
         let opt = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let frames = |f: &[String]| f.iter().map(String::len).sum::<usize>();
         let after_exit = self.left_behind.as_ref().map_or(0, |l| {
-            opt(&l.outputs_not_kept)
+            frames(&l.outputs_not_kept)
                 + match &l.fixes {
                     Some(crate::events::FixesData::NotWritten { reason, detail, .. }) => {
-                        reason.len() + opt(detail)
+                        reason.len() + frames(detail)
                     }
                     Some(crate::events::FixesData::Written { .. }) | None => 0,
                 }
@@ -781,13 +782,13 @@ mod tests {
         );
         for left in [
             LeftBehindData {
-                outputs_not_kept: Some("create output tar: not a directory".into()),
+                outputs_not_kept: vec!["create output tar".into(), "not a directory".into()],
                 ..Default::default()
             },
             LeftBehindData {
                 fixes: Some(FixesData::NotWritten {
                     reason: "an in_place source changed while the target ran".into(),
-                    detail: None,
+                    detail: Vec::new(),
                     cause: Some(crate::events::NotWrittenCause::MovedSource),
                 }),
                 ..Default::default()
@@ -815,10 +816,10 @@ mod tests {
         let mut rec = FailureRecord::new(Diagnostic::new(Stage::Run, "exit status 1"));
         let bare = rec.text_len();
         rec.left_behind = Some(LeftBehindData {
-            outputs_not_kept: Some("abcd".into()),
+            outputs_not_kept: vec!["ab".into(), "cd".into()],
             fixes: Some(FixesData::NotWritten {
                 reason: "ef".into(),
-                detail: Some("ghi".into()),
+                detail: vec!["g".into(), "hi".into()],
                 cause: None,
             }),
             ..Default::default()

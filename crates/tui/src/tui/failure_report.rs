@@ -460,8 +460,10 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     // Two spaces, where the box indents by four: these lines have no box
     // rule to clear. They hang off a `✗ //t` header, and two columns is the
     // width of its `✗ `, so a further line starts under the culprit's name.
-    let told = |out: &mut String, what: &str, text: &str| {
-        let text = message(text, &ctx.redact, &ctx.rel);
+    // A fact's frames are joined here, to print, and only here.
+    let told = |out: &mut String, what: &str, frames: &[String]| {
+        let text = hcore::events::JoinedFrames(frames).to_string();
+        let text = message(&text, &ctx.redact, &ctx.rel);
         let mut lines = text.lines();
         out.push_str(&head);
         out.push_str(" · ");
@@ -474,8 +476,8 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
             out.push('\n');
         }
     };
-    if let Some(why) = &left.outputs_not_kept {
-        told(&mut out, "failure_out not kept: ", why);
+    if !left.outputs_not_kept.is_empty() {
+        told(&mut out, "failure_out not kept: ", &left.outputs_not_kept);
         out.push_str("  this run's failure_out is lost; its log: heph log ");
         out.push_str(&shell_quote(log_addr(rec)));
         out.push('\n');
@@ -486,10 +488,10 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
         // the typed cause, never the reason's words (U44): a record from
         // before the cause gets the generic row below.
         Some(hcore::events::FixesData::NotWritten {
-            detail: Some(detail),
+            detail,
             cause: Some(hcore::events::NotWrittenCause::WriteFailed),
             ..
-        }) => {
+        }) if !detail.is_empty() => {
             told(&mut out, "fixes not written: the write failed: ", detail);
         }
         Some(fixes) => {
@@ -501,12 +503,11 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
                 out.push_str(" · ");
                 out.push_str(&rows);
             }
-            if let hcore::events::FixesData::NotWritten {
-                detail: Some(detail),
-                ..
-            } = fixes
+            if let hcore::events::FixesData::NotWritten { detail, .. } = fixes
+                && !detail.is_empty()
             {
-                for l in message(detail, &ctx.redact, &ctx.rel).lines() {
+                let detail = hcore::events::JoinedFrames(detail).to_string();
+                for l in message(&detail, &ctx.redact, &ctx.rel).lines() {
                     out.push_str("  ");
                     out.push_str(l);
                     out.push('\n');
@@ -582,7 +583,9 @@ pub fn render_report<'a>(
 /// the cap. `None` when the failure_out was kept or no fixes are told
 /// ([`after_exit_lines`]' cases, from the typed fields).
 fn fixes_after_not_kept(rec: &FailureRecord) -> Option<&'static str> {
-    rec.left_behind.as_ref()?.outputs_not_kept.as_ref()?;
+    if rec.left_behind.as_ref()?.outputs_not_kept.is_empty() {
+        return None;
+    }
     fixes_fact(rec)
 }
 
@@ -619,7 +622,7 @@ pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let not_kept = rec
         .left_behind
         .as_ref()
-        .and_then(|l| l.outputs_not_kept.as_ref())
+        .filter(|l| !l.outputs_not_kept.is_empty())
         .map(|_| "failure_out not kept");
     for fact in not_kept.into_iter().chain(fixes_fact(rec)) {
         line.push_str(" · ");

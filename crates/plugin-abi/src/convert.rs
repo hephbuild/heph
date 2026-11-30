@@ -2699,27 +2699,49 @@ pub fn run_failure_to_pb(err: &anyhow::Error) -> pb::RunFailure {
     if let Some(wb) = hplugin::error::failure_write_back(err) {
         failure.write_back = failure_artifacts_to_pb(&wb.0);
     }
-    failure.failure_out_not_kept = hplugin::error::failure_out_not_kept(err).map(str::to_owned);
+    if let Some(why) = hplugin::error::failure_out_not_kept(err) {
+        failure.failure_out_not_kept = why.to_vec();
+    }
     if let Some(why) =
         hcore::hmemoizer::downcast_chain_ref::<hplugin::error::FixesNotWrittenWhy>(err)
     {
         use hplugin::error::FixesNotWrittenWhy;
         use pb::fixes_not_written::Kind;
-        let (kind, why) = match why {
-            FixesNotWrittenWhy::Refused(why) => (Kind::Refused, why),
-            FixesNotWrittenWhy::WriteFailed(why) => (Kind::WriteFailed, why),
+        let kind = match why {
+            FixesNotWrittenWhy::Refused(_) => Kind::Refused,
+            FixesNotWrittenWhy::WriteFailed(_) => Kind::WriteFailed,
             // One this build read from a newer peer: forwarded as no kind,
             // which the receiver reads back as unknown.
-            FixesNotWrittenWhy::Unknown(why) => (Kind::Unspecified, why),
+            FixesNotWrittenWhy::Unknown(_) => Kind::Unspecified,
         };
         failure.fixes_not_written = pb::FixesNotWritten {
             kind: Some(EnumValue::Known(kind)),
-            why: Some(why.clone()),
+            why: why.detail().to_vec(),
             ..Default::default()
         }
         .into();
     }
     failure
+}
+
+/// An after-exit fact's frames as the other side sent them (`RunFailure`
+/// fields 8 and 9), held to a chain's caps as [`rebuild_chain`] holds
+/// `Error.frames`: at most [`CHAIN_FRAMES_CAP`] frames (the outermost half
+/// and the innermost half, a
+/// [`FramesElided`](hplugin::error::FramesElided) frame between them, said
+/// as a chain says it), and at most [`CHAIN_BYTES_CAP`] bytes of text in
+/// all. Kept as sent otherwise, as a run failure's chain is: the record
+/// scrubs and bounds each frame when it takes them.
+fn after_exit_frames_from_pb(frames: Vec<String>) -> Vec<String> {
+    let mut links = capped_links(frames, |s| s);
+    cap_link_bytes(&mut links, &mut []);
+    links
+        .into_iter()
+        .map(|l| match l {
+            Link::Text(t) => t,
+            Link::Elided(count) => hplugin::error::FramesElided { count }.to_string(),
+        })
+        .collect()
 }
 
 /// Each of `artifacts` that can cross; one that cannot is dropped with a
@@ -2797,11 +2819,11 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
     // Absent — what every plugin before 0.21.0 sends — is no write-back.
     let err = hplugin::error::with_failure_write_back(err, failure_artifacts_from_pb(write_back));
     // What failed after the exit, joined as the managed layer joins it in
-    // process: the write-back's line, then the failure_out's over it. An
-    // empty text is no fact.
+    // process: the write-back's line, then the failure_out's over it. No
+    // frame is no fact; the frames are held to a chain's caps.
     let err = match fixes_not_written
         .into_option()
-        .and_then(|w| Some((w.kind, w.why.filter(|s| !s.is_empty())?)))
+        .and_then(|w| (!w.why.is_empty()).then(|| (w.kind, after_exit_frames_from_pb(w.why))))
     {
         None => err,
         // Each known kind as itself. An absent, unspecified or unknown one
@@ -2817,10 +2839,12 @@ pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> 
             _ => hplugin::error::FixesNotWrittenWhy::Unknown(why),
         }),
     };
-    match failure_out_not_kept.filter(|s| !s.is_empty()) {
-        Some(why) => err.context(hplugin::error::FailureOutNotKept(why)),
-        None => err,
+    if failure_out_not_kept.is_empty() {
+        return err;
     }
+    err.context(hplugin::error::FailureOutNotKept(
+        after_exit_frames_from_pb(failure_out_not_kept),
+    ))
 }
 
 /// [`run_failure_from_pb_of`] for a caller that does not know the plugin's
@@ -4845,7 +4869,7 @@ nested: { a: 1, b: [x, y] }
     /// contexts in the order it joins them.
     fn exited_with_after_exit(
         fixes: Option<hplugin::error::FixesNotWrittenWhy>,
-        not_kept: Option<&str>,
+        not_kept: &[&str],
     ) -> anyhow::Error {
         let mut err = anyhow::Error::new(hplugin::error::ProcessFailed::new(
             "exit status: 1",
@@ -4854,10 +4878,15 @@ nested: { a: 1, b: [x, y] }
         if let Some(why) = fixes {
             err = err.context(why);
         }
-        if let Some(why) = not_kept {
-            err = err.context(hplugin::error::FailureOutNotKept(why.to_owned()));
+        if !not_kept.is_empty() {
+            err = err.context(hplugin::error::FailureOutNotKept(frames_of(not_kept)));
         }
         err
+    }
+
+    /// `texts` as an after-exit fact's frames.
+    fn frames_of(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|&s| s.to_owned()).collect()
     }
 
     /// The process's exit as `exited_with_after_exit`'s error frames it, and
@@ -4873,21 +4902,21 @@ nested: { a: 1, b: [x, y] }
 
     /// U43: `RunFailure.failure_out_not_kept` (8) crosses typed: the host's
     /// error carries the same `FailureOutNotKept` context with the same
-    /// text, the error's frames do not say it a second time, and a failure
-    /// without it (an empty one among them) carries none.
+    /// frames, one per error of the keep's chain (one embedding `": "`, one
+    /// empty: a frame is never split or dropped), the error's frames do not
+    /// say it a second time, and a failure without it (an empty list among
+    /// them) carries none.
     #[test]
     fn run_failure_failure_out_not_kept_roundtrip() {
-        let err = exited_with_after_exit(None, Some("create output tar: Not a directory"));
+        let chain = ["create output tar", "open a: b", "", "Not a directory"];
+        let err = exited_with_after_exit(None, &chain);
         let wire = run_failure_to_pb(&err);
-        assert_eq!(
-            wire.failure_out_not_kept.as_deref(),
-            Some("create output tar: Not a directory")
-        );
+        assert_eq!(wire.failure_out_not_kept, chain);
         only_the_exit_frame(&wire);
         let back = run_failure_from_pb(via_bytes(&wire));
         assert_eq!(
             hplugin::error::failure_out_not_kept(&back),
-            Some("create output tar: Not a directory")
+            Some(frames_of(&chain).as_slice())
         );
         assert_eq!(
             hcore::hmemoizer::chain_message(&back),
@@ -4896,15 +4925,66 @@ nested: { a: 1, b: [x, y] }
         );
         assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(1)));
 
-        let bare = exited_with_after_exit(None, None);
+        let bare = exited_with_after_exit(None, &[]);
         let wire = run_failure_to_pb(&bare);
-        assert_eq!(wire.failure_out_not_kept, None);
-        let mut empty = wire.clone();
-        empty.failure_out_not_kept = Some(String::new());
-        for wire in [wire, empty] {
-            let back = run_failure_from_pb(via_bytes(&wire));
-            assert_eq!(hplugin::error::failure_out_not_kept(&back), None);
+        assert!(wire.failure_out_not_kept.is_empty());
+        let back = run_failure_from_pb(via_bytes(&wire));
+        assert_eq!(hplugin::error::failure_out_not_kept(&back), None);
+    }
+
+    /// Fields 8 and 9 are held to a chain's caps on decode, as
+    /// `Error.frames` is: over [`CHAIN_FRAMES_CAP`] frames, the outermost
+    /// and innermost halves with an elided frame between them; over
+    /// [`CHAIN_BYTES_CAP`] bytes, each frame cut to its share, every frame
+    /// kept.
+    #[test]
+    fn run_failure_after_exit_frames_are_held_to_the_chain_caps() {
+        use hplugin::error::FixesNotWrittenWhy as Why;
+        let half = CHAIN_FRAMES_CAP / 2;
+        let many: Vec<String> = (0..CHAIN_FRAMES_CAP + 3).map(|i| format!("f{i}")).collect();
+        let mut wire = run_failure_to_pb(&exited_with_after_exit(None, &[]));
+        wire.failure_out_not_kept = many.clone();
+        wire.fixes_not_written = pb::FixesNotWritten {
+            kind: Some(EnumValue::Known(pb::fixes_not_written::Kind::WriteFailed)),
+            why: many.clone(),
+            ..Default::default()
         }
+        .into();
+        let back = run_failure_from_pb(via_bytes(&wire));
+        let mut capped: Vec<String> = many.get(..half).expect("head").to_vec();
+        capped.push(hplugin::error::FramesElided { count: 3 }.to_string());
+        capped.extend_from_slice(many.get(many.len() - half..).expect("tail"));
+        assert_eq!(
+            hplugin::error::failure_out_not_kept(&back),
+            Some(capped.as_slice())
+        );
+        assert!(matches!(
+            hcore::hmemoizer::downcast_chain_ref::<Why>(&back),
+            Some(Why::WriteFailed(w)) if *w == capped
+        ));
+
+        // At the cap, nothing is elided.
+        let at: Vec<String> = many.get(..CHAIN_FRAMES_CAP).expect("cap").to_vec();
+        wire.failure_out_not_kept = at.clone();
+        let back = run_failure_from_pb(via_bytes(&wire));
+        assert_eq!(
+            hplugin::error::failure_out_not_kept(&back),
+            Some(at.as_slice())
+        );
+
+        // Over the byte cap: every frame stays, each cut to its share.
+        let big = vec![
+            "é".repeat(CHAIN_BYTES_CAP / 2),
+            "x".into(),
+            "y".repeat(CHAIN_BYTES_CAP),
+        ];
+        wire.failure_out_not_kept = big.clone();
+        let back = run_failure_from_pb(via_bytes(&wire));
+        let kept = hplugin::error::failure_out_not_kept(&back).expect("kept");
+        assert_eq!(kept.len(), big.len(), "{kept:?}");
+        assert!(kept.iter().map(String::len).sum::<usize>() <= CHAIN_BYTES_CAP);
+        assert_eq!(kept.get(1).map(String::as_str), Some("x"));
+        assert!(kept.first().is_some_and(|f| f.ends_with('…')), "{kept:?}");
     }
 
     /// U43: `RunFailure.fixes_not_written` (9) crosses typed, each kind as
@@ -4924,14 +5004,23 @@ nested: { a: 1, b: [x, y] }
         };
         for (why, kind) in [
             (
-                Why::Refused("src.txt changed while //p:t ran".into()),
+                Why::Refused(frames_of(&["src.txt changed while //p:t ran"])),
                 "refused",
             ),
-            (Why::WriteFailed("permission denied".into()), "write_failed"),
+            (
+                Why::WriteFailed(frames_of(&["write p/a.txt", "", "permission denied"])),
+                "write_failed",
+            ),
         ] {
-            let err = exited_with_after_exit(Some(why), Some("pack failed"));
+            let frames = why.detail().to_vec();
+            let err = exited_with_after_exit(Some(why), &["pack failed"]);
             let wire = run_failure_to_pb(&err);
             only_the_exit_frame(&wire);
+            assert_eq!(
+                wire.fixes_not_written.as_option().map(|w| w.why.clone()),
+                Some(frames),
+                "{kind}: frame for frame"
+            );
             let back = run_failure_from_pb(via_bytes(&wire));
             assert_eq!(kind_of(&back), kind_of(&err), "{kind}");
             assert_eq!(
@@ -4941,7 +5030,7 @@ nested: { a: 1, b: [x, y] }
             );
         }
 
-        let err = exited_with_after_exit(Some(Why::Refused("moved".into())), None);
+        let err = exited_with_after_exit(Some(Why::Refused(frames_of(&["moved"]))), &[]);
         let mut wire = run_failure_to_pb(&err);
         for kind in [
             None,
@@ -4954,7 +5043,7 @@ nested: { a: 1, b: [x, y] }
             let back = run_failure_from_pb(via_bytes(&wire));
             assert_eq!(
                 kind_of(&back),
-                Some(("unknown", "moved".to_owned())),
+                Some(("unknown", frames_of(&["moved"]))),
                 "{kind:?}"
             );
             // Forwarded again, it stays of no known kind.
@@ -4962,16 +5051,16 @@ nested: { a: 1, b: [x, y] }
             only_the_exit_frame(&again);
             assert_eq!(
                 kind_of(&run_failure_from_pb(via_bytes(&again))),
-                Some(("unknown", "moved".to_owned())),
+                Some(("unknown", frames_of(&["moved"]))),
                 "{kind:?}, forwarded"
             );
         }
         if let Some(w) = wire.fixes_not_written.as_option_mut() {
-            w.why = Some(String::new());
+            w.why = Vec::new();
         }
         assert_eq!(kind_of(&run_failure_from_pb(via_bytes(&wire))), None);
         // A peer that never sets field 9: no fact.
-        let bare = exited_with_after_exit(None, None);
+        let bare = exited_with_after_exit(None, &[]);
         let wire = run_failure_to_pb(&bare);
         assert!(wire.fixes_not_written.as_option().is_none());
         let back = run_failure_from_pb(via_bytes(&wire));
@@ -4988,8 +5077,12 @@ nested: { a: 1, b: [x, y] }
         use hplugin::error::FixesNotWrittenWhy as Why;
         let err = anyhow::Error::new(Diagnostic::new(Stage::Run, "bad flag `-x`"))
             .context("running the formatter")
-            .context(Why::Refused("src.txt changed while //p:t ran".into()))
-            .context(hplugin::error::FailureOutNotKept("pack failed".into()));
+            .context(Why::Refused(frames_of(&[
+                "src.txt changed while //p:t ran",
+            ])))
+            .context(hplugin::error::FailureOutNotKept(frames_of(&[
+                "pack failed",
+            ])));
         let wire = run_failure_to_pb(&err);
         let back = run_failure_from_pb(via_bytes(&wire));
         let text = hcore::hmemoizer::chain_message(&back);
@@ -4999,7 +5092,7 @@ nested: { a: 1, b: [x, y] }
         }
         assert_eq!(
             hplugin::error::failure_out_not_kept(&back),
-            Some("pack failed")
+            Some(frames_of(&["pack failed"]).as_slice())
         );
         assert!(hplugin::diagnostic::find_diagnostic(&back).is_some());
         assert_eq!(wire.error.frames, ["running the formatter"]);
@@ -5035,8 +5128,10 @@ nested: { a: 1, b: [x, y] }
         .context(Diagnostic::new(Stage::Run, "bad flag `-x`"))
         .context("")
         .context("running fmt: in //p:t")
-        .context(Why::WriteFailed("permission denied".into()))
-        .context(hplugin::error::FailureOutNotKept("pack failed".into()));
+        .context(Why::WriteFailed(frames_of(&["permission denied"])))
+        .context(hplugin::error::FailureOutNotKept(frames_of(&[
+            "pack failed",
+        ])));
         let wire = run_failure_to_pb(&err);
 
         assert!(matches!(
@@ -5048,13 +5143,13 @@ nested: { a: 1, b: [x, y] }
             wire.error.causes,
             ["process exited with status: exit status: 2"]
         );
-        assert_eq!(wire.failure_out_not_kept.as_deref(), Some("pack failed"));
+        assert_eq!(wire.failure_out_not_kept, ["pack failed"]);
         let fixes = wire.fixes_not_written.as_option().expect("field 9");
         assert_eq!(
             fixes.kind,
             Some(EnumValue::Known(pb::fixes_not_written::Kind::WriteFailed))
         );
-        assert_eq!(fixes.why.as_deref(), Some("permission denied"));
+        assert_eq!(fixes.why, ["permission denied"]);
 
         let back = run_failure_from_pb(via_bytes(&wire));
         // Frame for frame, the facts included, at the same place.
@@ -5071,11 +5166,11 @@ nested: { a: 1, b: [x, y] }
         );
         assert_eq!(
             hplugin::error::failure_out_not_kept(&back),
-            Some("pack failed")
+            Some(frames_of(&["pack failed"]).as_slice())
         );
         assert!(matches!(
             hcore::hmemoizer::downcast_chain_ref::<Why>(&back),
-            Some(Why::WriteFailed(w)) if w == "permission denied"
+            Some(Why::WriteFailed(w)) if *w == ["permission denied"]
         ));
         assert_eq!(
             hplugin::diagnostic::find_diagnostic(&back).map(|d| d.message.as_str()),

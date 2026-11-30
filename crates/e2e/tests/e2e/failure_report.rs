@@ -927,12 +927,16 @@ impl heph::engine::driver_managed::ManagedDriver for JoinsAfterExit {
             "exit status: 1",
             Some(hcore::process::Exit::Code(1)),
         ));
+        // The keep's error a chain of two frames, so each crosses the seam
+        // as a frame of its own.
         Err(if both {
             exited
-                .context(FixesNotWrittenWhy::WriteFailed("quota exceeded".into()))
-                .context(FailureOutNotKept("pack: disk full".into()))
+                .context(FixesNotWrittenWhy::WriteFailed(vec![
+                    "quota exceeded".into(),
+                ]))
+                .context(FailureOutNotKept(vec!["pack".into(), "disk full".into()]))
         } else {
-            exited.context(FixesNotWrittenWhy::Unknown("quota exceeded".into()))
+            exited.context(FixesNotWrittenWhy::Unknown(vec!["quota exceeded".into()]))
         })
     }
 }
@@ -997,9 +1001,10 @@ async fn a_cdylib_drivers_after_exit_lines_read_as_a_builtins() -> anyhow::Resul
 }
 
 /// What failed after the exit reaches `--json` typed, from the record: a
-/// `failure_out` keep that failed is `failure.not_kept`, the write-back's
-/// failure `failure.fixes_not_written` with its cause's name and its
-/// error, and a cause this build does not know reads `unknown`.
+/// `failure_out` keep that failed is `failure.not_kept`, its error chain's
+/// frames, the write-back's failure `failure.fixes_not_written` with its
+/// cause's name and its error's frames, and a cause this build does not
+/// know reads `unknown`.
 /// `inspect failure --json` says the same, and a cdylib's driver (`seam`)
 /// reads as a builtin's.
 #[tokio::test]
@@ -1008,13 +1013,13 @@ async fn after_exit_facts_are_typed_in_json() -> anyhow::Result<()> {
     for (case, not_kept, not_written) in [
         (
             "both",
-            serde_json::json!("pack: disk full"),
-            serde_json::json!({"cause": "write_failed", "detail": "quota exceeded"}),
+            serde_json::json!(["pack", "disk full"]),
+            serde_json::json!({"cause": "write_failed", "detail": ["quota exceeded"]}),
         ),
         (
             "unknown",
             serde_json::Value::Null,
-            serde_json::json!({"cause": "unknown", "detail": "quota exceeded"}),
+            serde_json::json!({"cause": "unknown", "detail": ["quota exceeded"]}),
         ),
     ] {
         for driver in ["local", "seam"] {

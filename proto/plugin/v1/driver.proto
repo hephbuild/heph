@@ -387,9 +387,11 @@ message RunFailure {
   // never hashed.
   //
   // Why keeping the run's `failure_out` matches failed: the
-  // `failure_out not kept: <why>` context's <why>. Absent or empty is no
-  // such fact.
-  string failure_out_not_kept = 8;
+  // `failure_out not kept: <why>` context's <why>, as the keep's error
+  // chain, one error's own text per frame, outermost first, as `Error.frames`
+  // carries a chain (the receiver joins them only to print). The host holds
+  // them to `Error.frames`' caps. Empty is no such fact.
+  repeated string failure_out_not_kept = 8;
   // Why the in_place write-back on failure wrote nothing, when it joined
   // a line to the run's error. Absent, or with an empty `why`, is no such
   // fact.
@@ -398,8 +400,8 @@ message RunFailure {
 
 // An in_place write-back on failure that wrote nothing, as the run's error
 // says it (hplugin's FixesNotWrittenWhy). An enum and one `why`, not a
-// oneof: every kind carries the same one sentence, and an unknown kind (a
-// newer plugin's) keeps its text, which a oneof's unknown arm would drop.
+// oneof: every kind carries the same chain, and an unknown kind (a newer
+// plugin's) keeps its frames, which a oneof's unknown arm would drop.
 message FixesNotWritten {
   enum Kind {
     KIND_UNSPECIFIED = 0;
@@ -411,8 +413,10 @@ message FixesNotWritten {
     // kind: the record's generic row, its cause `unknown`.
   }
   Kind kind = 1;
-  // The refusal, or the write's error.
-  string why = 2;
+  // The refusal, or the write's error: its chain, one error's own text per
+  // frame, outermost first, as `Error.frames` carries a chain (the receiver
+  // joins them only to print). The host holds them to `Error.frames`' caps.
+  repeated string why = 2;
 }
 
 message RunOutFrame {

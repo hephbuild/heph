@@ -7,6 +7,7 @@
 
 use crate::codegen_index_write::{copy_target, must_row, run_on, status};
 use crate::common;
+use anyhow::Context as _;
 
 use common::Workspace;
 use heph::engine::error::{FailureFixes, FixesNotWritten, TargetFailure};
@@ -174,16 +175,21 @@ async fn resolve_failing(
     })
 }
 
-/// The line the record carries under "fixes not written" (U43).
-fn not_written_detail(f: &TargetFailure) -> &str {
+/// The error chain the record carries under "fixes not written" (U43), a
+/// frame per error.
+fn not_written_detail(f: &TargetFailure) -> &[String] {
     match f.record.left_behind.as_ref().and_then(|l| l.fixes.as_ref()) {
-        Some(hcore::events::FixesData::NotWritten {
-            detail: Some(detail),
-            ..
-        }) => Some(detail.as_str()),
+        Some(hcore::events::FixesData::NotWritten { detail, .. }) if !detail.is_empty() => {
+            Some(detail.as_slice())
+        }
         _ => None,
     }
     .expect("a fixes-not-written detail")
+}
+
+/// Whether one of `frames` says `needle`.
+fn says(frames: &[String], needle: &str) -> bool {
+    frames.iter().any(|f| f.contains(needle))
 }
 
 fn slot_dir(engine: &Engine, addr: &str) -> PathBuf {
@@ -423,8 +429,8 @@ async fn write_back_on_failure_respects_moved_source_guard() -> anyhow::Result<(
     // (U43).
     let detail = not_written_detail(failed.of(ADDR));
     assert!(
-        detail.contains("changed while it ran"),
-        "the guard's error is reported: {detail}"
+        says(detail, "changed while it ran"),
+        "the guard's error is reported: {detail:?}"
     );
     assert!(
         !failed.error.contains("changed while it ran"),
@@ -473,10 +479,11 @@ async fn write_back_refusal_is_typed_in_json() -> anyhow::Result<()> {
         failure["fixes_not_written"]["cause"], "moved_source",
         "{entry}"
     );
-    let detail = failure["fixes_not_written"]["detail"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(detail.contains("changed while it ran"), "{entry}");
+    // The guard's error chain, a string per frame.
+    let detail: Vec<String> =
+        serde_json::from_value(failure["fixes_not_written"]["detail"].clone())
+            .with_context(|| format!("detail is a string array: {entry}"))?;
+    assert!(says(&detail, "changed while it ran"), "{entry}");
     assert!(failure["not_kept"].is_null(), "{entry}");
 
     let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &parse_addr(ADDR)?)?
@@ -567,8 +574,8 @@ target(
     // The refusal is the record's typed detail, never in its message (U43).
     let detail = not_written_detail(failed.of("//p:t"));
     assert!(
-        detail.contains("codegen keep") && detail.contains("p/src.txt"),
-        "the refusal names the path and the way out: {detail}"
+        says(detail, "codegen keep") && says(detail, "p/src.txt"),
+        "the refusal names the path and the way out: {detail:?}"
     );
     assert!(!failed.error.contains("codegen keep"), "{}", failed.error);
     // A failed write, which the box says (U37).

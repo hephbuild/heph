@@ -5327,7 +5327,7 @@ mod tests {
             rec.streamed = true;
             rec.failed_in = hcore::events::FailedIn::Exec;
             rec.left_behind = Some(hcore::events::LeftBehindData {
-                outputs_not_kept: Some("create output tar: Not a directory".into()),
+                outputs_not_kept: vec!["create output tar".into(), "Not a directory".into()],
                 ..hcore::events::LeftBehindData::default()
             });
             failed_end_with("//a:kept", rec)
@@ -5357,7 +5357,7 @@ mod tests {
             "//a:unfixed",
             hcore::events::FixesData::NotWritten {
                 reason: hcore::events::WRITE_FAILED_REASON.into(),
-                detail: Some("permission denied".into()),
+                detail: vec!["permission denied".into()],
                 cause: Some(hcore::events::NotWrittenCause::WriteFailed),
             },
         );

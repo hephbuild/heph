@@ -869,11 +869,12 @@ mod tests {
                 ("credential_walk.sources[].hint", "string"),
                 // What failed after the exit, typed (U44), on the slot's
                 // object: `inspect failure`'s own keys below.
-                ("failure.not_kept", "string?"),
+                // Each why is an error chain, a frame per error.
+                ("failure.not_kept", "[string]?"),
                 ("failure.fixes_not_written", "object?"),
                 ("failure.fixes_not_written.cause", "\"moved_source\""),
                 ("failure.fixes_not_written.cause", "\"write_failed\""),
-                ("failure.fixes_not_written.detail", "string?"),
+                ("failure.fixes_not_written.detail", "[string]?"),
             ] {
                 assert!(
                     kinds(lines, "run", field).iter().any(|k| k == kind),
@@ -881,10 +882,10 @@ mod tests {
                 );
             }
             for (field, kind) in [
-                ("not_kept", "string?"),
+                ("not_kept", "[string]?"),
                 ("fixes_not_written", "object?"),
                 ("fixes_not_written.cause", "\"moved_source\""),
-                ("fixes_not_written.detail", "string?"),
+                ("fixes_not_written.detail", "[string]?"),
             ] {
                 assert!(
                     kinds(lines, "inspect failure", field)

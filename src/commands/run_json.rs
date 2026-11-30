@@ -94,10 +94,10 @@ pub struct RunFailure {
     /// Its `failure_out` matches; null when none matched.
     #[serde(serialize_with = "output::ser::opt_path")]
     pub out: Option<PathBuf>,
-    /// Why its `failure_out` matches were not kept, on one line; null when
-    /// they were kept or there were none to keep. Its wording is not
-    /// contract.
-    pub not_kept: Option<String>,
+    /// Why its `failure_out` matches were not kept: the keep's error chain,
+    /// one line per error, outermost first; null when they were kept or
+    /// there were none to keep. Its wording is not contract.
+    pub not_kept: Option<Vec<String>>,
     /// The list of files an `in_place` write-back changed; null when none.
     #[serde(serialize_with = "output::ser::opt_path")]
     pub fixes: Option<PathBuf>,

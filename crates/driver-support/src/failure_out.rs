@@ -254,10 +254,11 @@ pub async fn keep_failure_write_back(
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "collecting in_place fixes of a failed run");
             // Typed, so the engine reports the fixes as not written and a
-            // streamed run tells this line after its own (U43).
-            err.context(hplugin::error::FixesNotWrittenWhy::WriteFailed(format!(
-                "{e:#}"
-            )))
+            // streamed run tells this line after its own (U43). The
+            // collect's chain, frame by frame.
+            err.context(hplugin::error::FixesNotWrittenWhy::WriteFailed(
+                hplugin::error::error_frames(&e),
+            ))
         }
     }
 }
@@ -316,7 +317,9 @@ pub async fn keep_failure_outputs(
         }
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "keeping failure_out");
-            err.context(hplugin::error::FailureOutNotKept(format!("{e:#}")))
+            err.context(hplugin::error::FailureOutNotKept(
+                hplugin::error::error_frames(&e),
+            ))
         }
     }
 }

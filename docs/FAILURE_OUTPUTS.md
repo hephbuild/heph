@@ -243,19 +243,25 @@ says each one once. A failure past the report's cap gets one line, and it
 names them from those fields after its message: `✗ //t · exit status 1 ·
 failure_out not kept · fixes not written`.
 
-The reason and the error are heph's text about the failure. They are scrubbed
-of the request's secrets first, then capped at 512 bytes each, as a box's
-cause is, and their control bytes are shown escaped when printed. They live on the failure's record, in the session's
+The reason and the error are heph's text about the failure. Each error is
+kept as its chain: a list of frames, one per error, outermost first, as
+every other error crossing the plugin seam is. A renderer joins the frames
+with `: `, as `{e:#}` prints a chain, only to print them. They are scrubbed
+of the request's secrets first, frame by frame. Then each fact is held to
+its outermost and innermost 8 frames, with one frame between them saying
+how many were left out, and to 512 bytes in all, as a box's cause is:
+when its frames come to more, each is cut to an equal share. Their control
+bytes are shown escaped when printed. They live on the failure's record, in the session's
 events and records, and in `--json`. `heph run --json`'s `failure` and
 `heph inspect failure --json` carry them, from the record's fields:
-`not_kept` is the `failure_out` error, and `fixes_not_written` is
+`not_kept` is the `failure_out` error's frames, and `fixes_not_written` is
 `{"cause", "detail"}`, with `cause` named as below (`unknown` when the
-record has none). Their `error` and `message` never say them. Nothing
-about them reaches a hash.
+record has none) and `detail` the error's frames. Their `error` and
+`message` never say them. Nothing about them reaches a hash.
 
 In those events and records, the write-back's `fixes` object is
 `{"kind": "not_written", "reason", "detail", "cause"}` when nothing was
-written. `cause` is why, typed: `signal`, `high_exit`, `moved_source`,
+written, `detail` a list of frames. `cause` is why, typed: `signal`, `high_exit`, `moved_source`,
 `frozen` or `write_failed`. The line `the write failed: <its error>` is
 chosen by `cause`, never by the reason's words. `detail` and `cause` are
 left out when absent. A record written before `cause` existed has none. A
@@ -462,7 +468,8 @@ A failure before the run adds `location:` and `hint:` lines when it has them,
 and `run: never (it failed before running)`. What failed after the exit gets
 a line each, last, from the record's fields: `failure_out not kept: <its
 error>`, and `fixes not written: <cause>` with `: <detail>` when there is
-one (`cause` named as in `--json`).
+one (`cause` named as in `--json`). Each error's frames are joined by `: `
+on its line.
 
 `--json` prints one object (pretty on a terminal, as here; one line when
 piped). Paths are absolute, and an absent part is `null`. `--fields` picks

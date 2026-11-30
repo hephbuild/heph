@@ -998,19 +998,37 @@ pub fn failure_out_tar(err: &anyhow::Error) -> Option<&OutputArtifact> {
 /// failure's record carries why
 /// ([`LeftBehindData::outputs_not_kept`](hcore::events::LeftBehindData::outputs_not_kept)),
 /// which a streamed run tells in a line of its own (U43). Never hashed.
+///
+/// Why is the failed keep's error chain, a frame per error, outermost first
+/// ([`error_frames`]): `Display` joins them only to print.
 #[derive(Debug, Clone)]
-pub struct FailureOutNotKept(pub String);
+pub struct FailureOutNotKept(pub Vec<String>);
 
 impl fmt::Display for FailureOutNotKept {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "failure_out not kept: {}", self.0)
+        write!(
+            f,
+            "failure_out not kept: {}",
+            hcore::events::JoinedFrames(&self.0)
+        )
     }
 }
 
 /// Why `err`'s `failure_out` matches were not kept, when keeping them
-/// failed ([`FailureOutNotKept`]).
-pub fn failure_out_not_kept(err: &anyhow::Error) -> Option<&str> {
-    hcore::hmemoizer::downcast_chain_ref::<FailureOutNotKept>(err).map(|n| n.0.as_str())
+/// failed ([`FailureOutNotKept`]): the keep's frames.
+pub fn failure_out_not_kept(err: &anyhow::Error) -> Option<&[String]> {
+    hcore::hmemoizer::downcast_chain_ref::<FailureOutNotKept>(err).map(|n| n.0.as_slice())
+}
+
+/// `e`'s chain as frames, outermost first, each one error's own text
+/// ([`hcore::hmemoizer::frames`], which sees through shared memoizer
+/// errors): what an after-exit fact ([`FailureOutNotKept`],
+/// [`FixesNotWrittenWhy`]) carries, never `e` flattened to one string.
+pub fn error_frames(e: &anyhow::Error) -> Vec<String> {
+    hcore::hmemoizer::frames(e)
+        .iter()
+        .map(|f| f.error().to_string())
+        .collect()
 }
 
 /// The line an `in_place` write-back on failure joins to the run's error
@@ -1019,28 +1037,31 @@ pub fn failure_out_not_kept(err: &anyhow::Error) -> Option<&str> {
 /// reason ([`FixesData::NotWritten`](hcore::events::FixesData::NotWritten)'s
 /// `detail`), which a streamed run tells in a line of its own (U43). Never
 /// hashed.
+///
+/// Each kind carries its error chain, a frame per error, outermost first
+/// ([`error_frames`]): `Display` joins them only to print.
 #[derive(Debug, Clone)]
 pub enum FixesNotWrittenWhy {
     /// The moved-source guard's refusal (I5), its own sentence. `Display`
     /// says it as it is.
-    Refused(String),
+    Refused(Vec<String>),
     /// Why the write, or the managed layer's collect of the fixes, failed
     /// (I7). `Display` says it as `in_place fixes not written: <why>`, so
     /// the box's message names what the error is about.
-    WriteFailed(String),
+    WriteFailed(Vec<String>),
     /// A kind this build does not know, from a newer plugin across the ABI
     /// (`RunFailure.fixes_not_written`). Nothing was written; the record
     /// gets the generic row, its cause
     /// [`Unknown`](hcore::events::NotWrittenCause::Unknown). `Display` says
     /// it as [`WriteFailed`](Self::WriteFailed) does.
-    Unknown(String),
+    Unknown(Vec<String>),
 }
 
 impl FixesNotWrittenWhy {
-    /// The line under "fixes not written" a streamed run's line of its own
-    /// shows: the refusal, or the write's error, without the box's prefix
-    /// (the line above says the fixes were not written).
-    pub fn detail(&self) -> &str {
+    /// The frames under "fixes not written" a streamed run's line of its
+    /// own shows: the refusal, or the write's error, without the box's
+    /// prefix (the line above says the fixes were not written).
+    pub fn detail(&self) -> &[String] {
         match self {
             Self::Refused(why) | Self::WriteFailed(why) | Self::Unknown(why) => why,
         }
@@ -1049,9 +1070,10 @@ impl FixesNotWrittenWhy {
 
 impl fmt::Display for FixesNotWrittenWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let why = hcore::events::JoinedFrames(self.detail());
         match self {
-            Self::Refused(why) => f.write_str(why),
-            Self::WriteFailed(why) | Self::Unknown(why) => {
+            Self::Refused(_) => write!(f, "{why}"),
+            Self::WriteFailed(_) | Self::Unknown(_) => {
                 write!(f, "in_place fixes not written: {why}")
             }
         }
@@ -1457,7 +1479,7 @@ pub fn left_behind(
         outputs: outputs.map(|p| p.display().to_string()),
         // Read off the run's error chain, which only the engine's record
         // has ([`failure_out_not_kept`]).
-        outputs_not_kept: None,
+        outputs_not_kept: Vec::new(),
         fixes: fixes.map(|f| match f {
             FailureFixes::Written { root, paths, list } => hcore::events::FixesData::Written {
                 root: root.to_string_lossy().into_owned(),
@@ -1468,7 +1490,7 @@ pub fn left_behind(
             FailureFixes::NotWritten(reason) => hcore::events::FixesData::NotWritten {
                 reason: reason.to_string(),
                 // Likewise off the error chain ([`FixesNotWrittenWhy`]).
-                detail: None,
+                detail: Vec::new(),
                 cause: Some(reason.cause()),
             },
         }),
@@ -1643,9 +1665,12 @@ mod tests {
     fn an_after_exit_fact_is_never_a_diagnostic_cause() {
         use hcore::diagnostic::{Diagnostic, Stage};
         let e = anyhow::anyhow!("exit status: 1")
-            .context(FixesNotWrittenWhy::WriteFailed("permission denied".into()))
+            .context(FixesNotWrittenWhy::WriteFailed(vec![
+                "write p/a".into(),
+                "permission denied".into(),
+            ]))
             .context("collecting")
-            .context(FailureOutNotKept("pack failed".into()))
+            .context(FailureOutNotKept(vec!["pack failed".into()]))
             .context(Diagnostic::new(Stage::Run, "bad flag `-x`"));
         assert_eq!(
             crate::diagnostic::diagnostic_causes(&e),
@@ -1661,7 +1686,23 @@ mod tests {
             facts,
             [
                 "failure_out not kept: pack failed",
-                "in_place fixes not written: permission denied"
+                "in_place fixes not written: write p/a: permission denied"
+            ]
+        );
+    }
+
+    /// An after-exit fact carries its error's chain frame by frame, through
+    /// a shared memoizer error too, never the chain flattened to one text.
+    #[test]
+    fn error_frames_are_the_chain_one_error_each() {
+        let inner = anyhow::anyhow!("Not a directory").context("create output tar");
+        let shared = hcore::hmemoizer::nest(inner).context("keeping failure_out");
+        assert_eq!(
+            error_frames(&shared),
+            [
+                "keeping failure_out",
+                "create output tar",
+                "Not a directory"
             ]
         );
     }

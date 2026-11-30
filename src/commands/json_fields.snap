@@ -43,7 +43,7 @@ inspect failure	fixes_not_written.cause	"signal"	free	default
 inspect failure	fixes_not_written.cause	"unknown"	free	default
 inspect failure	fixes_not_written.cause	"write_failed"	free	default
 inspect failure	fixes_not_written.cause	string	free	default
-inspect failure	fixes_not_written.detail	string?	free	default
+inspect failure	fixes_not_written.detail	[string]?	free	default
 inspect failure	hashin	string?	free	default
 inspect failure	hints	[object]	free	default
 inspect failure	hints[].kind	"credential_source"	free	default
@@ -65,7 +65,7 @@ inspect failure	log_replaced	bool	free	default
 inspect failure	message	string	free	default
 inspect failure	message_is_end	bool	free	default
 inspect failure	message_without_end	string?	free	default
-inspect failure	not_kept	string?	free	default
+inspect failure	not_kept	[string]?	free	default
 inspect failure	out	string?	free	default
 inspect failure	slot	string	free	default
 inspect failure	stage	"cache"	free	default
@@ -135,9 +135,9 @@ run	failure.fixes_not_written.cause	"signal"	free	default
 run	failure.fixes_not_written.cause	"unknown"	free	default
 run	failure.fixes_not_written.cause	"write_failed"	free	default
 run	failure.fixes_not_written.cause	string	free	default
-run	failure.fixes_not_written.detail	string?	free	default
+run	failure.fixes_not_written.detail	[string]?	free	default
 run	failure.log	string?	free	default
-run	failure.not_kept	string?	free	default
+run	failure.not_kept	[string]?	free	default
 run	failure.out	string?	free	default
 run	file	string?	free	default
 run	hashin	string?	built	opt-in

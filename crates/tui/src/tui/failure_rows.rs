@@ -56,12 +56,13 @@ pub fn left_behind_rows_in(
     log_row: LogRow<'_>,
     word: impl Fn(&str) -> String,
 ) -> String {
-    let not_kept = left.outputs_not_kept.as_deref().map(&word);
+    // Each fact's frames are joined here, to print, and only here.
+    let joined = |frames: &[String]| {
+        (!frames.is_empty()).then(|| word(&hcore::events::JoinedFrames(frames).to_string()))
+    };
+    let not_kept = joined(&left.outputs_not_kept);
     let fixes_detail = match &left.fixes {
-        Some(FixesData::NotWritten {
-            detail: Some(detail),
-            ..
-        }) => Some(word(detail)),
+        Some(FixesData::NotWritten { detail, .. }) => joined(detail),
         _ => None,
     };
     let mut out = String::new();
@@ -458,22 +459,24 @@ mod tests {
 
     /// What failed after the exit is read from what the run left behind, so
     /// a caller cannot leave it out, and each text is worded by the caller.
+    /// A fact of several frames is joined only here, to print, as `{e:#}`
+    /// prints a chain.
     #[test]
     fn the_after_exit_facts_come_from_what_was_left_behind() {
         let left = LeftBehindData {
-            outputs_not_kept: Some("disk full\nretry".into()),
+            outputs_not_kept: vec!["create output tar".into(), "disk full\nretry".into()],
             fixes: Some(FixesData::NotWritten {
                 reason: "the write failed".into(),
-                detail: Some("permission denied".into()),
+                detail: vec!["write p/a".into(), "permission denied".into()],
                 cause: Some(hcore::events::NotWrittenCause::WriteFailed),
             }),
             ..LeftBehindData::default()
         };
         assert_eq!(
             left_behind_rows_in("//p:x", &left, true, LogRow::Omit, |s| s.to_uppercase()),
-            "  failure_out not kept: DISK FULL\n\
+            "  failure_out not kept: CREATE OUTPUT TAR: DISK FULL\n\
              \x20   RETRY\n\
-             \x20 fixes not written: the write failed: PERMISSION DENIED\n"
+             \x20 fixes not written: the write failed: WRITE P/A: PERMISSION DENIED\n"
         );
     }
 
@@ -564,7 +567,7 @@ mod tests {
             outputs: Some("/h/failures/p/out".into()),
             fixes: Some(FixesData::NotWritten {
                 reason: "--frozen checks the tree, it never writes it".into(),
-                detail: None,
+                detail: Vec::new(),
                 cause: Some(hcore::events::NotWrittenCause::Frozen),
             }),
             log_readable: Some(true),

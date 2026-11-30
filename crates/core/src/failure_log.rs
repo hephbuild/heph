@@ -495,7 +495,7 @@ pub fn encode_diagnostic(
         let fixes = l
             .fixes
             .filter(|f| matches!(f, crate::events::FixesData::NotWritten { .. }));
-        (l.outputs_not_kept.is_some() || fixes.is_some()).then(|| crate::events::LeftBehindData {
+        (!l.outputs_not_kept.is_empty() || fixes.is_some()).then(|| crate::events::LeftBehindData {
             outputs_not_kept: l.outputs_not_kept,
             fixes,
             ..crate::events::LeftBehindData::default()
@@ -875,10 +875,12 @@ mod tests {
         assert_eq!(back.left_behind, None);
         assert_eq!(back.diagnostic, rec.diagnostic);
 
-        // What failed after the exit is kept, the slot's own files are not.
+        // What failed after the exit is kept, frame by frame; the slot's
+        // own files are not.
+        let not_kept: Vec<String> = vec!["create output tar".into(), "Not a directory".into()];
         let not_written = crate::events::FixesData::NotWritten {
             reason: "an in_place source changed while the target ran".into(),
-            detail: Some("p/src.txt changed".into()),
+            detail: vec!["p/src.txt changed".into()],
             cause: Some(crate::events::NotWrittenCause::MovedSource),
         };
         for (fixes, kept) in [
@@ -896,7 +898,7 @@ mod tests {
             rec.left_behind = Some(crate::events::LeftBehindData {
                 log_path: Some("/h/log.txt".into()),
                 outputs: Some("/h/out".into()),
-                outputs_not_kept: Some("create output tar: Not a directory".into()),
+                outputs_not_kept: not_kept.clone(),
                 fixes,
                 ..crate::events::LeftBehindData::default()
             });
@@ -909,7 +911,7 @@ mod tests {
             assert_eq!(
                 back.left_behind,
                 Some(crate::events::LeftBehindData {
-                    outputs_not_kept: Some("create output tar: Not a directory".into()),
+                    outputs_not_kept: not_kept.clone(),
                     fixes: kept,
                     ..crate::events::LeftBehindData::default()
                 })

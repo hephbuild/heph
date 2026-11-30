@@ -1748,7 +1748,7 @@ fn line_box_rows_tail_full_log_fixes_then_log_last() {
             log_readable: Some(true),
             fixes: Some(hcore::events::FixesData::NotWritten {
                 reason: "killed by signal 9".to_owned(),
-                detail: None,
+                detail: Vec::new(),
                 cause: Some(NotWrittenCause::Signal),
             }),
             ..LeftBehindData::default()
@@ -1990,7 +1990,7 @@ fn report_box_fixes_rows() {
     let killed = render_box(
         &with(hcore::events::FixesData::NotWritten {
             reason: "killed by signal 9".to_owned(),
-            detail: None,
+            detail: Vec::new(),
             cause: Some(NotWrittenCause::Signal),
         }),
         &c,
@@ -2035,15 +2035,16 @@ fn streamed_failure_tells_only_what_failed_after_the_exit() {
     };
     let not_kept = streamed_with(LeftBehindData {
         log_readable: Some(true),
-        outputs_not_kept: Some(format!(
-            "create output tar in {h}/sandbox/p/heph-collect-artifacts: Not a directory"
-        )),
+        outputs_not_kept: vec![
+            format!("create output tar in {h}/sandbox/p/heph-collect-artifacts"),
+            "Not a directory".into(),
+        ],
         ..LeftBehindData::default()
     });
     let refused = streamed_with(LeftBehindData {
         fixes: Some(FixesData::NotWritten {
             reason: "an in_place source changed while the target ran".into(),
-            detail: Some(format!("{w}/p/src.txt changed while //p:t ran")),
+            detail: vec![format!("{w}/p/src.txt changed while //p:t ran")],
             cause: Some(NotWrittenCause::MovedSource),
         }),
         ..LeftBehindData::default()
@@ -2158,9 +2159,10 @@ fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
         failed_in: FailedIn::Exec,
         left_behind: Some(LeftBehindData {
             log_readable: Some(true),
-            outputs_not_kept: Some(format!(
-                "create output tar in {h}/sandbox/p: Not a directory"
-            )),
+            outputs_not_kept: vec![
+                format!("create output tar in {h}/sandbox/p"),
+                "Not a directory".into(),
+            ],
             fixes: Some(fixes),
             ..LeftBehindData::default()
         }),
@@ -2168,12 +2170,12 @@ fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
     };
     let failed = FixesData::NotWritten {
         reason: hcore::events::WRITE_FAILED_REASON.into(),
-        detail: Some("permission denied".into()),
+        detail: vec!["permission denied".into()],
         cause: Some(NotWrittenCause::WriteFailed),
     };
     let refused = FixesData::NotWritten {
         reason: "an in_place source changed while the target ran".into(),
-        detail: Some(format!("{w}/p/src.txt changed while //p:t ran")),
+        detail: vec![format!("{w}/p/src.txt changed while //p:t ran")],
         cause: Some(NotWrittenCause::MovedSource),
     };
     let not_kept_row = "  failure_out not kept: create output tar in <heph home>/sandbox/p: \
@@ -2261,7 +2263,7 @@ fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
 #[test]
 fn report_overflow_line_of_a_streamed_failure() {
     let not_kept = streamed_with(LeftBehindData {
-        outputs_not_kept: Some("create output tar: Not a directory".into()),
+        outputs_not_kept: vec!["create output tar".into(), "Not a directory".into()],
         ..LeftBehindData::default()
     });
     let mut recs = vec![target("//p:t", Diagnostic::new(Stage::Run, "boom")); BOX_CAP];
@@ -2311,7 +2313,7 @@ fn report_overflow_line_of_a_streamed_failure() {
     };
     let not_written = FixesData::NotWritten {
         reason: "the source moved".into(),
-        detail: None,
+        detail: Vec::new(),
         cause: None,
     };
     for (fixes, said) in [
@@ -2320,7 +2322,7 @@ fn report_overflow_line_of_a_streamed_failure() {
     ] {
         assert_eq!(
             overflow(LeftBehindData {
-                outputs_not_kept: Some("create output tar: Not a directory".into()),
+                outputs_not_kept: vec!["create output tar".into(), "Not a directory".into()],
                 fixes: Some(fixes),
                 ..LeftBehindData::default()
             }),
@@ -2375,10 +2377,10 @@ fn after_exit_lines_escape_control_bytes_and_indent_lines() {
     use hcore::events::FixesData;
     let ctx = RenderCtx::default();
     let hostile = streamed_with(LeftBehindData {
-        outputs_not_kept: Some("tar \x1b[2J cleared".into()),
+        outputs_not_kept: vec!["tar \x1b[2J cleared".into()],
         fixes: Some(FixesData::NotWritten {
             reason: "an in_place source changed while the target ran".into(),
-            detail: Some("src \x1b[2J moved".into()),
+            detail: vec!["src \x1b[2J moved".into()],
             cause: Some(NotWrittenCause::MovedSource),
         }),
         ..LeftBehindData::default()
@@ -2388,10 +2390,10 @@ fn after_exit_lines_escape_control_bytes_and_indent_lines() {
     assert_eq!(drawn.matches("[2J").count(), 2, "{drawn:?}");
 
     let multi = streamed_with(LeftBehindData {
-        outputs_not_kept: Some("a\nb\nc\n".into()),
+        outputs_not_kept: vec!["a\nb\nc\n".into()],
         fixes: Some(FixesData::NotWritten {
             reason: "an in_place source changed while the target ran".into(),
-            detail: Some("d\ne\nf\n".into()),
+            detail: vec!["d\ne\nf\n".into()],
             cause: Some(NotWrittenCause::MovedSource),
         }),
         ..LeftBehindData::default()
@@ -2410,7 +2412,7 @@ fn after_exit_lines_escape_control_bytes_and_indent_lines() {
     let failed = streamed_with(LeftBehindData {
         fixes: Some(FixesData::NotWritten {
             reason: hcore::events::WRITE_FAILED_REASON.into(),
-            detail: Some("g\nh\n".into()),
+            detail: vec!["g\nh\n".into()],
             cause: Some(NotWrittenCause::WriteFailed),
         }),
         ..LeftBehindData::default()
@@ -2427,12 +2429,12 @@ fn after_exit_lines_escape_control_bytes_and_indent_lines() {
 #[test]
 fn after_exit_lines_tell_both_facts_in_order() {
     use hcore::events::FixesData;
-    let not_kept = Some("create output tar: Not a directory".to_owned());
+    let not_kept = vec!["create output tar".to_owned(), "Not a directory".to_owned()];
     let refused = streamed_with(LeftBehindData {
         outputs_not_kept: not_kept.clone(),
         fixes: Some(FixesData::NotWritten {
             reason: hcore::events::WRITE_FAILED_REASON.into(),
-            detail: Some("permission denied".into()),
+            detail: vec!["write p/a.go".into(), "permission denied".into()],
             cause: Some(NotWrittenCause::WriteFailed),
         }),
         ..LeftBehindData::default()
@@ -2455,7 +2457,7 @@ fn after_exit_lines_tell_both_facts_in_order() {
         for (rec, second, fixes_heads) in [
             (
                 &refused,
-                "✗ //p:t · fixes not written: the write failed: permission denied",
+                "✗ //p:t · fixes not written: the write failed: write p/a.go: permission denied",
                 1,
             ),
             (&written, "✗ //p:t · fixes written, target still failed", 0),
@@ -2499,7 +2501,7 @@ fn after_exit_lines_of_frozen_and_signal() {
         let rec = streamed_with(LeftBehindData {
             fixes: Some(FixesData::NotWritten {
                 reason: reason.into(),
-                detail: None,
+                detail: Vec::new(),
                 cause: Some(cause),
             }),
             ..LeftBehindData::default()
@@ -2529,7 +2531,7 @@ fn after_exit_write_failed_line_follows_the_cause_not_the_reason() {
         streamed_with(LeftBehindData {
             fixes: Some(FixesData::NotWritten {
                 reason: reason.into(),
-                detail: Some("permission denied".into()),
+                detail: vec!["permission denied".into()],
                 cause: Some(cause),
             }),
             ..LeftBehindData::default()
@@ -2570,7 +2572,7 @@ fn after_exit_write_failed_line_follows_the_cause_not_the_reason() {
 /// when the reason is the write-failed one.
 #[test]
 fn after_exit_line_of_a_record_without_a_cause_is_the_generic_row() {
-    let old = r#"{"kind":"not_written","reason":"the write failed: the error says why","detail":"permission denied"}"#;
+    let old = r#"{"kind":"not_written","reason":"the write failed: the error says why","detail":["permission denied"]}"#;
     for json in [
         old.to_owned(),
         old.replace('}', r#","cause":"from_the_future"}"#),

@@ -1304,7 +1304,7 @@ mod tests {
         r.streamed = true;
         r.failed_in = FailedIn::Exec;
         r.left_behind = Some(LeftBehindData {
-            outputs_not_kept: Some("create output tar: Not a directory".to_owned()),
+            outputs_not_kept: vec!["create output tar".to_owned(), "Not a directory".to_owned()],
             ..LeftBehindData::default()
         });
         assert!(r.told_after_exit() && !r.told_in_full(), "{r:?}");
@@ -2202,7 +2202,7 @@ mod tests {
         if let Some(l) = r.left_behind.as_mut() {
             l.fixes = Some(FixesData::NotWritten {
                 reason: "killed by signal 9".to_owned(),
-                detail: None,
+                detail: Vec::new(),
                 cause: Some(hcore::events::NotWrittenCause::Signal),
             });
         }
@@ -2499,7 +2499,7 @@ mod tests {
             None,
             FixesData::NotWritten {
                 reason: "killed by signal 9".to_owned(),
-                detail: None,
+                detail: Vec::new(),
                 cause: Some(hcore::events::NotWrittenCause::Signal),
             },
         );

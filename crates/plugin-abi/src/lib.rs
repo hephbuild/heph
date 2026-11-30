@@ -56,7 +56,8 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// `NotFound` (6) and `Error` (7); `RunFailure` carries its error as
 /// `Error error` (10) in place of `message` (1), and what failed after the
 /// exit typed, never as a frame: `failure_out_not_kept` (8) and
-/// `fixes_not_written` (9), which a failure may both carry. A `Diagnostic` (common.proto:
+/// `fixes_not_written` (9), which a failure may both carry, each why a
+/// `repeated string` of its error's chain held to `frames`' caps. A `Diagnostic` (common.proto:
 /// stage, message, location, snippet, hints, plugin, truncated,
 /// `restates_source`) is decoded leniently: capped and escaped
 /// (`Diagnostic::bounded`), a location whose file is empty, absolute or climbs

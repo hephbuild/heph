@@ -977,9 +977,11 @@ pub struct LeftBehindData {
     #[serde(default)]
     pub outputs: Option<String>,
     /// Why the run's `failure_out` matches were not kept, when keeping them
-    /// failed (I7): what a streamed run's line of its own says (U43).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outputs_not_kept: Option<String>,
+    /// failed (I7): what a streamed run's line of its own says (U43). The
+    /// keep's error chain, a frame per error, outermost first; a renderer
+    /// joins them only to print ([`JoinedFrames`]). Empty is no such fact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs_not_kept: Vec<String>,
     /// What a failed `in_place` run's write-back did.
     #[serde(default)]
     pub fixes: Option<FixesData>,
@@ -1007,6 +1009,24 @@ pub struct LeftBehindData {
 
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
+}
+
+/// An error chain's frames as one line, the way `{e:#}` prints a chain:
+/// each frame's text, outermost first, joined by `": "`. For printing
+/// only: the frames are the fact, and nothing reads the joined text back.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinedFrames<'a>(pub &'a [String]);
+
+impl std::fmt::Display for JoinedFrames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, frame) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(": ")?;
+            }
+            f.write_str(frame)?;
+        }
+        Ok(())
+    }
 }
 
 /// How many [`KeptGroup`]s a [`LeftBehindData`] names.
@@ -1054,9 +1074,11 @@ pub enum FixesData {
         /// The line the refusal or the failed write joined to the run's
         /// error (I5, I7), when it joined one: the box shows it as part of
         /// the message, a streamed run's line of its own under the reason
-        /// (U43).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
+        /// (U43). Its error chain, a frame per error, outermost first,
+        /// joined only to print ([`JoinedFrames`]); empty when it joined
+        /// none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        detail: Vec<String>,
         /// Why, typed: what a renderer matches on, never `reason`'s words
         /// (U44). Absent in a record from before it, which every renderer
         /// tells by its `reason` alone.
@@ -3108,12 +3130,12 @@ mod tests {
         let old =
             r#"{"outputs":"/h/out","fixes":{"kind":"not_written","reason":"killed by signal 9"}}"#;
         let left: LeftBehindData = serde_json::from_str(old).expect("old frame must decode");
-        assert_eq!(left.outputs_not_kept, None);
+        assert!(left.outputs_not_kept.is_empty());
         assert_eq!(
             left.fixes,
             Some(FixesData::NotWritten {
                 reason: "killed by signal 9".into(),
-                detail: None,
+                detail: Vec::new(),
                 cause: None,
             })
         );
@@ -3151,10 +3173,10 @@ mod tests {
         }
         let new = LeftBehindData {
             outputs: Some("/h/out".into()),
-            outputs_not_kept: Some("create output tar: Not a directory".into()),
+            outputs_not_kept: vec!["create output tar".into(), "Not a directory".into()],
             fixes: Some(FixesData::NotWritten {
                 reason: "the write failed".into(),
-                detail: Some("permission denied".into()),
+                detail: vec!["permission denied".into()],
                 cause: Some(NotWrittenCause::WriteFailed),
             }),
             ..LeftBehindData::default()
@@ -3176,6 +3198,17 @@ mod tests {
                 }),
             }
         );
+    }
+
+    /// A fact's frames print as `{e:#}` prints a chain, and only print: the
+    /// record keeps each frame as itself.
+    #[test]
+    fn joined_frames_print_as_a_chain_does() {
+        let chain = anyhow::anyhow!("Not a directory").context("create output tar");
+        let frames: Vec<String> = chain.chain().map(ToString::to_string).collect();
+        assert_eq!(JoinedFrames(&frames).to_string(), format!("{chain:#}"));
+        assert_eq!(JoinedFrames(&[]).to_string(), "");
+        assert_eq!(JoinedFrames(&["".into(), "b".into()]).to_string(), ": b");
     }
 
     /// A cause's text name is its JSON name.
