@@ -193,7 +193,10 @@ impl ProviderExecutor for GuestExecutor {
             }
             let mut out = Vec::with_capacity(addrs.len());
             for a in addrs.iter() {
-                out.push(hmodel::htaddr::parse_addr(a)?);
+                let a = a.as_str();
+                out.push(hmodel::htaddr::parse_addr(a).with_context(|| {
+                    format!("parsing the address {a:?} the host's query callback returned")
+                })?);
             }
             Ok(out)
         })

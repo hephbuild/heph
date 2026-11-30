@@ -312,7 +312,10 @@ skipped in silence.
   plugin is refused at load: "built against a different heph ABI (plugin
   0.21.x; host 0.22.0, which loads ^0.22.0)". With the minimum raised, every
   plugin the host loads reads `cancel_key` (0.19.1) and `log_capture`
-  (0.21.1), so the host sends both without checking the plugin's ABI.
+  (0.21.1), so the host sends both without checking the plugin's ABI, and
+  `plugin_abi::LOG_CAPTURE_SINCE` and `plugin_abi::CANCEL_KEY_SINCE` are
+  removed from plugin-abi's public API: an out-of-tree crate that named
+  them no longer compiles.
 - **0.21.3** (additive patch) — host paths.
   `RunResponse.host_paths` and `ManagedRunResponse.host_paths` (2, `repeated
   string`) list host paths whose nix closures cover what a run's outputs name;

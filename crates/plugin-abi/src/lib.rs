@@ -56,7 +56,9 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// plugin's error would decode as an empty chain, so `MIN_PLUGIN_ABI` rises to
 /// 0.22.0 and every plugin is rebuilt. Every plugin the host now loads reads
 /// `cancel_key` (0.19.1) and `log_capture` (0.21.1), so the host sends both
-/// unconditionally and no longer checks the plugin's ABI for them.
+/// unconditionally and no longer checks the plugin's ABI for them;
+/// `LOG_CAPTURE_SINCE` and `CANCEL_KEY_SINCE` are removed from this crate's
+/// public API (an in-source break for a crate that named them).
 ///
 /// 0.21.3 (additive, a patch): host paths.
 /// `RunResponse.host_paths` / `ManagedRunResponse.host_paths` (2, `repeated
