@@ -473,6 +473,56 @@ impl Redact {
         }
         out
     }
+
+    /// [`Redact::apply`] for a log's raw text, which may hold terminal
+    /// escape sequences: each run of text between two is redacted on its
+    /// own, so a path a tool coloured (`ESC[1m/h/.heph/x`) starts where the
+    /// sequence ends, not after its final `m`. The sequences are kept as
+    /// they are, for [`escape_log_tail`] to keep or escape.
+    pub fn apply_log<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        if self.roots.is_empty() || !s.chars().any(is_control) {
+            return self.apply(s);
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find(is_control) {
+            let (text, from) = rest.split_at(i);
+            out.push_str(&self.apply(text));
+            let (seq, after) = from.split_at(escape_len(from));
+            out.push_str(seq);
+            rest = after;
+        }
+        out.push_str(&self.apply(rest));
+        Cow::Owned(out)
+    }
+}
+
+/// The length in bytes of the escape sequence `s` starts with, `s` starting
+/// with a control: a CSI (`ESC [` or U+009B) through its final byte, `ESC`
+/// and the one character after it, or the control alone.
+fn escape_len(s: &str) -> usize {
+    let Some(c) = s.chars().next() else {
+        return 0;
+    };
+    let body = match (c, s.get(1..2)) {
+        ('\u{9b}', _) => c.len_utf8(),
+        ('\x1b', Some("[")) => 2,
+        ('\x1b', Some(next)) if next.bytes().all(|b| (0x20..0x7f).contains(&b)) => {
+            return 2;
+        }
+        _ => return c.len_utf8(),
+    };
+    // Parameter and intermediate bytes, then one final byte.
+    let rest = s.get(body..).unwrap_or("");
+    let params = rest
+        .bytes()
+        .take_while(|b| (0x20..=0x3f).contains(b))
+        .count();
+    let fin = rest
+        .as_bytes()
+        .get(params)
+        .is_some_and(|b| (0x40..=0x7e).contains(b));
+    body + params + usize::from(fin)
 }
 
 /// The workspace root, as heph's own messages name paths under it: relative
@@ -1115,5 +1165,31 @@ mod tests {
         }
         assert!(matches!(r.apply("no path"), Cow::Borrowed(_)));
         assert_eq!(Redact::default().apply("/h/.heph"), "/h/.heph");
+    }
+
+    /// I9 in a log: a path right after an escape sequence (a tool's colour,
+    /// a cursor move, a C1 CSI, a two-byte escape) is a whole path; the
+    /// sequences stay as they were; a near miss still stays.
+    #[test]
+    fn redact_log_reads_a_path_after_an_escape_as_whole() {
+        let r = Redact::of([std::path::PathBuf::from("/h/.heph")]);
+        let cases = [
+            (
+                "\x1b[1m/h/.heph\x1b[0m/sandbox/x",
+                "\x1b[1m<heph home>\x1b[0m/sandbox/x",
+            ),
+            ("\x1b[2J/h/.heph/x", "\x1b[2J<heph home>/x"),
+            ("\u{9b}31m/h/.heph/x", "\u{9b}31m<heph home>/x"),
+            ("\x1bM/h/.heph/x", "\x1bM<heph home>/x"),
+            ("\x1b]8;;/h/.heph/x\x07l", "\x1b]8;;<heph home>/x\x07l"),
+            ("\x1b[1m/x/h/.heph", "\x1b[1m/x/h/.heph"),
+            ("\x1b[1m/h/.heph2", "\x1b[1m/h/.heph2"),
+            ("\x1b", "\x1b"),
+            ("\x1b[", "\x1b["),
+            ("a /h/.heph b", "a <heph home> b"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(r.apply_log(input), want, "{input:?}");
+        }
     }
 }

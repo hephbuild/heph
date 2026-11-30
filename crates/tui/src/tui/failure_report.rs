@@ -50,8 +50,8 @@ use crate::tui::failure_rows::{
     shell_quote, tail_rows, took_down_row,
 };
 use crate::tui::text::{
-    ELLIPSIS, Redact, WorkspaceRel, clean_inline, cut_right, escape_control, escape_log_tail,
-    expand_tabs, message, sgr_len, width,
+    ELLIPSIS, Redact, TAB_STOP, WorkspaceRel, clean_inline, cut_right, escape_control,
+    escape_log_tail, expand_tabs, message, sgr_len, width,
 };
 
 /// How many failures the report draws as full boxes; each further one gets
@@ -780,6 +780,28 @@ fn styled_width(s: &str) -> usize {
     units(s).map(|(_, w)| w).sum()
 }
 
+/// A shown log line's tabs as spaces up to the next [`TAB_STOP`], columns
+/// counted as the terminal shows them: a kept SGR takes none. Display only:
+/// the log keeps its tabs.
+fn expand_log_tabs(line: &str) -> Cow<'_, str> {
+    if !line.contains('\t') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len() + TAB_STOP);
+    let mut col = 0;
+    for (unit, w) in units(line) {
+        if unit == "\t" {
+            let pad = TAB_STOP - col % TAB_STOP;
+            out.extend(std::iter::repeat_n(' ', pad));
+            col += pad;
+        } else {
+            out.push_str(unit);
+            col += w;
+        }
+    }
+    Cow::Owned(out)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Tone {
     Plain,
@@ -974,6 +996,11 @@ impl<'a> BoxWriter<'a> {
         let mut bytes = Vec::new();
         match open.stream(&mut bytes) {
             Ok(stats) => {
+                // The stream leaves off the last line's newline; put it back
+                // so a last line that is empty is still counted and shown.
+                if stats.lines > 0 {
+                    bytes.push(b'\n');
+                }
                 let start = usize::try_from(stats.start_line).unwrap_or(usize::MAX);
                 self.tail(
                     addr,
@@ -998,7 +1025,7 @@ impl<'a> BoxWriter<'a> {
     /// The tail `text`, whose first line is line `start` of the log, as
     /// [`tail_rows`] decides, in a `log · N lines` frame.
     fn tail(&mut self, addr: &str, text: &str, start: usize, streamed: bool, readable: bool) {
-        let text = self.ctx.redact.apply(text);
+        let text = self.ctx.redact.apply_log(text);
         let rows = tail_rows(addr, &text, start, streamed, readable, self.ctx.log_lines);
         let total = log_line_count(&text, start);
         let label = format!(
@@ -1084,8 +1111,8 @@ impl Frame {
 /// What is shown is `rows`' ([`tail_rows`]): a note with no line (a
 /// streamed tail's pointer) is one dim row and no frame; the
 /// earlier-lines note opens the frame. The lines go through
-/// [`escape_log_tail`] (D6.1b), keeping their SGR colours with `color`, and
-/// wrap at `width` when given.
+/// [`escape_log_tail`] (D6.1b), keeping their SGR colours with `color`,
+/// their tabs expanded to [`TAB_STOP`], and wrap at `width` when given.
 ///
 /// ```text
 ///      ╭─[log]
@@ -1116,7 +1143,8 @@ pub fn render_log_box(
         frame.line(out, None, &note, Tone::Dim, width);
     }
     for (i, line) in lines.iter().enumerate() {
-        frame.line(out, Some(rows.first_line + i), line, Tone::Plain, width);
+        let line = expand_log_tabs(line);
+        frame.line(out, Some(rows.first_line + i), &line, Tone::Plain, width);
     }
     frame.close(out);
 }
