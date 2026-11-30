@@ -413,6 +413,9 @@ impl Tally {
                 left_behind: _,
                 duplicate,
             } => {
+                // Rows are keyed by `ResultStart`'s string, the same
+                // canonical form.
+                let addr = &addr.format();
                 // Another end announced this culprit: close the row, count
                 // nothing (one root per culprit).
                 if *duplicate {
@@ -611,7 +614,7 @@ impl Tally {
                 // The report names no path: the job log's block has it.
                 path: _,
             } => self.record_root(
-                entry,
+                &entry.format(),
                 Failure {
                     file: Some(file.as_str()),
                     message: error,
@@ -1063,7 +1066,7 @@ mod tests {
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: addr.into(),
+                addr: hcore::events::test_support::addr(addr),
                 error: None,
                 upstream_of: None,
                 exit_status: None,
@@ -1087,7 +1090,7 @@ mod tests {
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//base:proto".into(),
+                addr: hcore::events::test_support::addr("//base:proto"),
                 error: Some("execute //base:proto: process exited with status 1".into()),
                 upstream_of: None,
                 exit_status: None,
@@ -1105,7 +1108,7 @@ mod tests {
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//services/api:t{i}"),
+                    addr: hcore::events::test_support::addr(&format!("//services/api:t{i}")),
                     error: Some("dependency failed".into()),
                     upstream_of: Some("//base:proto".into()),
                     exit_status: None,
@@ -1150,7 +1153,7 @@ mod tests {
             10,
             BuildEventKind::FileFailed {
                 file: "d/BUILD".into(),
-                entry: "//d:t1".into(),
+                entry: hcore::events::test_support::addr("//d:t1"),
                 error: "evaluating d/BUILD: name 'nope' is not defined".into(),
                 path: vec!["//d:t1".into()],
             },
@@ -1163,7 +1166,7 @@ mod tests {
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: addr.into(),
+                addr: hcore::events::test_support::addr(addr),
                 error: Some("evaluating d/BUILD: name 'nope' is not defined".into()),
                 upstream_of: upstream_of.map(str::to_owned),
                 exit_status: None,
@@ -1240,7 +1243,7 @@ mod tests {
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: "//a:x".into(),
+                    addr: hcore::events::test_support::addr("//a:x"),
                     error: Some("boom".into()),
                     upstream_of: None,
                     exit_status: None,
@@ -1910,7 +1913,7 @@ mod tests {
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:x".into(),
+                addr: hcore::events::test_support::addr("//a:x"),
                 error: Some("boom".into()),
                 upstream_of: None,
                 exit_status: None,
@@ -1934,7 +1937,7 @@ mod tests {
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//a:t{i}"),
+                    addr: hcore::events::test_support::addr(&format!("//a:t{i}")),
                     error: Some("boom".into()),
                     upstream_of: None,
                     exit_status: None,
@@ -1962,7 +1965,7 @@ mod tests {
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: addr.into(),
+                    addr: hcore::events::test_support::addr(addr),
                     error: Some("boom".into()),
                     upstream_of: None,
                     exit_status: None,
@@ -1989,7 +1992,7 @@ mod tests {
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//services/api:test".into(),
+                addr: hcore::events::test_support::addr("//services/api:test"),
                 error: Some("target failed: //services/api:test".into()),
                 upstream_of: None,
                 exit_status: Some("exit status: 1".into()),
@@ -2041,7 +2044,7 @@ mod tests {
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:x".into(),
+                addr: hcore::events::test_support::addr("//a:x"),
                 error: None,
                 upstream_of: None,
                 exit_status: None,

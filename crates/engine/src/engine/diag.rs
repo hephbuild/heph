@@ -970,7 +970,8 @@ impl hplugin::hook::Hook for DiagHook {
                 duplicate,
                 ..
             } => {
-                s.op_end(Op::Result, addr, now);
+                // The in-flight table is keyed by `ResultStart`'s string.
+                s.op_end(Op::Result, &addr.format(), now);
                 s.done.fetch_add(1, Ordering::Relaxed);
                 // An end that lost the culprit's claim: another counted it.
                 if error.is_some() && !duplicate {
@@ -3098,7 +3099,7 @@ mod tests {
             duplicate: false,
             left_behind: None,
             cancelled: false,
-            addr: "//a:b".into(),
+            addr: hmodel::htaddr::parse_addr("//a:b").expect("addr"),
             error: Some("boom".into()),
             upstream_of: None,
             upstream_file: None,

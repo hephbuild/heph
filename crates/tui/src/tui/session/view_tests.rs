@@ -61,7 +61,7 @@ fn result_end(addr: &str, error: Option<&str>) -> BuildEventKind {
         path: Vec::new(),
         left_behind: None,
         cancelled: false,
-        addr: addr.into(),
+        addr: hcore::events::test_support::addr(addr),
         error: error.map(Into::into),
         upstream_of: None,
         exit_status: None,

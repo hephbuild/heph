@@ -446,7 +446,9 @@ async fn fail_fast_siblings_are_cancelled_and_listed() {
                 cancelled,
                 upstream_of,
                 ..
-            } if addr == "//p:slow" => Some((*cancelled, upstream_of.clone())),
+            } if *addr == parse_addr("//p:slow").expect("addr") => {
+                Some((*cancelled, upstream_of.clone()))
+            }
             _ => None,
         })
         .collect();

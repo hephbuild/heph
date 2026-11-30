@@ -2,8 +2,13 @@
 //! the TUI + telemetry. Shared here (the lowest crate) so neither consumer needs
 //! to depend on the engine.
 //!
-//! Events are serde-serializable. They carry the target address as a `String`
-//! (`//pkg:name`), never the internal `Arc`-backed `Addr`. The server (engine)
+//! Events are serde-serializable. Most carry the target address as a `String`
+//! (`//pkg:name`). A failure's end ([`BuildEventKind::ResultEnd`]'s `addr`,
+//! [`BuildEventKind::FileFailed`]'s `entry`) carries the typed [`Addr`]
+//! instead, so a consumer keying failures by target (the line backend's
+//! printed set, `run --json`) never parses the address back: it is the same
+//! canonical string on the wire, written and read by `Addr`'s own serde, so
+//! the JSON is unchanged and a frame from any host decodes. The server (engine)
 //! stamps every event with a wall-clock timestamp at emit time (`at_unix_ms`).
 //! The `emit_scope` helper that pairs Start/End events lives in the engine (it
 //! needs the engine's `RequestState`).
@@ -94,6 +99,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::capacity::Unit;
+pub use hmodel::htaddr::Addr;
 
 /// An amount of a pool, as a person reads it, by the pool's unit: `cpu` in
 /// CPUs (`4`, `0.5`), `bytes` in binary units (`2.0 GiB`), `count` as the
@@ -348,7 +354,10 @@ pub enum BuildEventKind {
         groups: Vec<OutputGroupSummary>,
     },
     ResultEnd {
-        addr: String,
+        /// The target, typed: the canonical `//pkg:name@args` string on the
+        /// wire, as every host has written it, decoded by `Addr`'s own
+        /// `Deserialize` (see the module docs).
+        addr: Addr,
         /// The failure, flattened by `format!("{e:#}")` — the whole cause chain
         /// on one line. Unchanged in type and meaning; the fields below add
         /// structure alongside it rather than replacing it, because retyping
@@ -823,9 +832,10 @@ pub enum BuildEventKind {
         #[serde(default)]
         file: String,
         /// The address that led into the file: a requested target in it, or
-        /// the innermost input that lives in it.
+        /// the innermost input that lives in it. Typed as `ResultEnd::addr`
+        /// is: the line backend keys its printed set by it.
         #[serde(default)]
-        entry: String,
+        entry: Addr,
         /// The failure, flattened like `ResultEnd::error`.
         #[serde(default)]
         error: String,
@@ -1198,6 +1208,23 @@ pub mod test_support {
     /// with no remote consulted.
     pub const CACHE_STREAM_EXPECTED: (u64, u64, u64, u64) = (2, 1, 4, 2);
 
+    /// A test's address literal, for the typed fields
+    /// (`ResultEnd::addr`, `FileFailed::entry`).
+    pub fn addr(s: &str) -> super::Addr {
+        hmodel::htaddr::parse_addr(s).expect("test addr")
+    }
+
+    /// `//<package>:<name>` built without the parser, so `name` can carry
+    /// what the parser refuses (control bytes, `://`): for the tests that
+    /// check a renderer escapes what an event names.
+    pub fn addr_unparsed(package: &str, name: &str) -> super::Addr {
+        super::Addr::new(
+            hmodel::htpkg::PkgBuf::from(package),
+            name.to_owned(),
+            std::collections::BTreeMap::new(),
+        )
+    }
+
     /// The events one request emits for the targets above, in the engine's
     /// order: tier events, the outcome, `ExecuteStart` for whatever builds,
     /// and an outcome kind from a newer host that must be ignored.
@@ -1228,7 +1255,7 @@ pub mod test_support {
         };
         let end = |addr: &str| BuildEventKind::ResultEnd {
             left_behind: None,
-            addr: addr.to_string(),
+            addr: self::addr(addr),
             error: None,
             upstream_of: None,
             upstream_file: None,
@@ -1373,6 +1400,11 @@ pub fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
 
+    /// A test's address literal.
+    fn addr_of(s: &str) -> Addr {
+        hmodel::htaddr::parse_addr(s).expect("test addr")
+    }
+
     /// A frame from a host *older* than this build: the sibling fields are absent
     /// from the JSON entirely.
     ///
@@ -1399,7 +1431,7 @@ mod tests {
                 duplicate,
                 left_behind,
             } => {
-                assert_eq!(addr, "//a:x");
+                assert_eq!(addr, addr_of("//a:x"));
                 assert!(!cancelled, "an older host's stop reads as a failure");
                 assert!(!duplicate, "an older host's end is the one announcing it");
                 assert_eq!(error.as_deref(), Some("boom"));
@@ -1414,6 +1446,47 @@ mod tests {
             }
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    /// `ResultEnd::addr` and `FileFailed::entry` are typed, and spelled on
+    /// the wire as the string fields they replaced were: the canonical
+    /// address, args included. A frame those fields wrote decodes to the
+    /// typed address, and encoding it writes the same bytes back, so an old
+    /// `events.ndjson` and a version-skewed plugin read and write as before.
+    #[test]
+    fn a_typed_addr_keeps_the_string_wire() {
+        let frames = [
+            (
+                r#"{"at_unix_ms":1,"kind":{"type":"FileFailed","file":"d/BUILD","entry":"//d:t@arch=arm64,os=linux","error":"boom","path":["//a:a","//d:t@arch=arm64,os=linux"]}}"#,
+                "//d:t@arch=arm64,os=linux",
+            ),
+            (
+                r#"{"at_unix_ms":1,"kind":{"type":"FileFailed","file":"d/BUILD","entry":"//d:t@msg=\"a b\"","error":"boom","path":[]}}"#,
+                "//d:t@msg=\"a b\"",
+            ),
+        ];
+        for (old, want) in frames {
+            let ev: BuildEvent = serde_json::from_str(old).expect("old frame must decode");
+            let BuildEventKind::FileFailed { entry, .. } = &ev.kind else {
+                panic!("wrong variant: {ev:?}");
+            };
+            assert_eq!(*entry, addr_of(want));
+            assert_eq!(serde_json::to_string(&ev).expect("encode"), old);
+        }
+
+        // An end with args: decodes, and the field encodes as the string.
+        let old = r#"{"at_unix_ms":1,"kind":{"type":"ResultEnd","addr":"//p:t@os=linux","error":"boom"}}"#;
+        let ev: BuildEvent = serde_json::from_str(old).expect("old frame must decode");
+        let BuildEventKind::ResultEnd { addr, .. } = &ev.kind else {
+            panic!("wrong variant: {ev:?}");
+        };
+        assert_eq!(*addr, addr_of("//p:t@os=linux"));
+        assert_ne!(*addr, addr_of("//p:t"), "the args are kept");
+        let json: serde_json::Value = serde_json::to_value(&ev).expect("encode");
+        assert_eq!(json["kind"]["addr"], "//p:t@os=linux");
+        let again: BuildEvent =
+            serde_json::from_str(&serde_json::to_string(&ev).expect("encode")).expect("decode");
+        assert_eq!(serde_json::to_value(&again).expect("encode"), json);
     }
 
     /// The wait row names cleanup as the cause only when removals are
@@ -2029,7 +2102,7 @@ mod tests {
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
                 duplicate: false,
-                addr: "//a:x".into(),
+                addr: addr_of("//a:x"),
                 error: Some("target failed".into()),
                 upstream_of: Some("//base:proto".into()),
                 upstream_file: Some("base/BUILD".into()),
@@ -2087,7 +2160,7 @@ mod tests {
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
                 duplicate: true,
-                addr: "//d:t2".into(),
+                addr: addr_of("//d:t2"),
                 error: Some("evaluating d/BUILD: boom".into()),
                 upstream_of: None,
                 upstream_file: Some("d/BUILD".into()),
@@ -2403,7 +2476,7 @@ mod tests {
             at_unix_ms: 4,
             kind: BuildEventKind::FileFailed {
                 file: "d/BUILD".into(),
-                entry: "//d:t".into(),
+                entry: addr_of("//d:t"),
                 error: "evaluating d/BUILD: boom".into(),
                 path: vec!["//a:a".into(), "//d:t".into()],
             },
@@ -2414,7 +2487,7 @@ mod tests {
             matches!(
                 &back.kind,
                 BuildEventKind::FileFailed { file, entry, path, .. }
-                    if file == "d/BUILD" && entry == "//d:t" && path.len() == 2
+                    if file == "d/BUILD" && *entry == addr_of("//d:t") && path.len() == 2
             ),
             "{back:?}"
         );

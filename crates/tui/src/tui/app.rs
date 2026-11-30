@@ -59,7 +59,7 @@ pub struct AppContext {
 
 /// A [`AppContext::failures_printed`] query: the backend folds what is queued,
 /// then answers with [`CIAppView::failures_printed`].
-pub(crate) type PrintedQuery = oneshot::Sender<std::collections::HashSet<String>>;
+pub(crate) type PrintedQuery = oneshot::Sender<std::collections::HashSet<hcore::events::Addr>>;
 
 impl AppContext {
     pub(crate) fn direct(
@@ -99,7 +99,7 @@ impl AppContext {
     /// of a CI run leaves out of its failure boxes — only what was printed,
     /// never what was merely expected to be. Empty on the interactive backend
     /// and when the backend cannot answer, so nothing is left out.
-    pub async fn failures_printed(&self) -> std::collections::HashSet<String> {
+    pub async fn failures_printed(&self) -> std::collections::HashSet<hcore::events::Addr> {
         let Some(tx) = &self.printed else {
             return std::collections::HashSet::new();
         };
@@ -598,7 +598,7 @@ pub trait CIAppView: Send {
     /// The addrs whose failure this view has printed as it failed, with the
     /// rows the end-of-run box would have carried: the box leaves them out
     /// ([`AppContext::failures_printed`]). A view that prints none says so.
-    fn failures_printed(&self) -> std::collections::HashSet<String> {
+    fn failures_printed(&self) -> std::collections::HashSet<hcore::events::Addr> {
         std::collections::HashSet::new()
     }
 }

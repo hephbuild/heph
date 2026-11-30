@@ -496,7 +496,8 @@ impl Model {
             }
             self.fold_op(id, op, boundary, at);
         }
-        if let Some(addr) = Details::addr_of(&ev.kind) {
+        let routed = Details::addr_of(&ev.kind);
+        if let Some(addr) = &routed {
             let id = self.touch(addr);
             self.details.fold(id, &ev.kind, at);
         }
@@ -591,7 +592,6 @@ impl Model {
                 }
             }
             BuildEventKind::ResultEnd {
-                addr,
                 error,
                 upstream_of,
                 upstream_file,
@@ -613,7 +613,8 @@ impl Model {
                     ),
                     _ => None,
                 };
-                let id = self.touch(addr);
+                // `routed` is this end's row key (`Details::addr_of`).
+                let id = self.touch(routed.as_deref().unwrap_or_default());
                 // A culprit blamed after its own scope ended ok: the blame's
                 // end makes the row the failure it is. Any other second end
                 // (a duplicate's, a stop's) leaves the row as it ended.
@@ -671,7 +672,7 @@ impl Model {
             BuildEventKind::FileFailed {
                 file, entry, error, ..
             } => {
-                let id = self.touch(entry);
+                let id = self.touch(&entry.format());
                 if !self.file_rows.contains_key(file.as_str()) {
                     self.file_rows.insert(file.as_str().into(), id);
                 }
@@ -1202,7 +1203,7 @@ mod tests {
             path: Vec::new(),
             left_behind: None,
             cancelled: false,
-            addr: "//a:c".into(),
+            addr: hcore::events::test_support::addr("//a:c"),
             error: error.map(str::to_owned),
             upstream_of: None,
             exit_status: None,
@@ -1365,7 +1366,7 @@ mod tests {
                     path: Vec::new(),
                     left_behind: None,
                     cancelled,
-                    addr: addr(rng),
+                    addr: hcore::events::test_support::addr(&addr(rng)),
                     error,
                     upstream_of,
                     exit_status: None,

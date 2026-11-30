@@ -292,8 +292,8 @@ target(name = "tool", driver = "bash", cache = False,
         let resolved: BTreeSet<String> = events
             .iter()
             .filter_map(|e| match &e.kind {
-                BuildEventKind::ResultEnd { addr, .. } if cacheable.contains(addr) => {
-                    Some(addr.clone())
+                BuildEventKind::ResultEnd { addr, .. } if cacheable.contains(&addr.format()) => {
+                    Some(addr.format())
                 }
                 _ => None,
             })

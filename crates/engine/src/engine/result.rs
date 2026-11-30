@@ -2430,7 +2430,7 @@ fn announce_culprit(
     match culprit {
         Culprit::File(file) => rs.emit(BuildEventKind::FileFailed {
             file: file.to_string(),
-            entry: entry.format(),
+            entry: entry.clone(),
             error: detail.message,
             path,
         }),
@@ -2446,9 +2446,10 @@ fn announce_culprit(
                 .mem_locked_result
                 .peek(&AddrKey(addr.clone()))
                 .is_some();
-            let addr = addr.format();
             if !opened {
-                rs.emit(BuildEventKind::ResultStart { addr: addr.clone() });
+                rs.emit(BuildEventKind::ResultStart {
+                    addr: addr.format(),
+                });
             }
             rs.emit(result_end_event(
                 rs,
@@ -2544,7 +2545,7 @@ fn upstream_addr(rs: &RequestState, root: &Culprit) -> Option<String> {
 /// called collateral damage a root failure.
 fn result_end_event(
     rs: &RequestState,
-    addr: String,
+    addr: &Addr,
     error: Option<crate::engine::event::ErrorDetail>,
     blame: EndBlame,
     log_readable: Option<bool>,
@@ -2562,16 +2563,17 @@ fn result_end_event(
                 }
                 EndBlame::Culprit { path } => (None, path),
             };
-            let cancelled = rs.end_is_cancelled(&addr, &d);
+            let addr_str = addr.format();
+            let cancelled = rs.end_is_cancelled(&addr_str, &d);
             // The final report's `took down:` row reads the same
             // `upstream_of` the event carries.
             if let Some(root) = &d.upstream_of
                 && !cancelled
             {
-                rs.record_took_down(root, &addr);
+                rs.record_took_down(root, &addr_str);
             }
             crate::engine::event::BuildEventKind::ResultEnd {
-                addr,
+                addr: addr.clone(),
                 error: Some(d.message),
                 upstream_of: d.upstream_of,
                 upstream_file,
@@ -2592,7 +2594,7 @@ fn result_end_event(
         None => crate::engine::event::BuildEventKind::ResultEnd {
             cancelled: false,
             duplicate: false,
-            addr,
+            addr: addr.clone(),
             error: None,
             upstream_of: None,
             upstream_file: None,
@@ -3047,24 +3049,22 @@ impl Engine {
         if let Some(end) = skipped
             && let Some(detail) = detail
         {
-            let addr_str = addr.format();
             rs.emit(crate::engine::event::BuildEventKind::ResultStart {
-                addr: addr_str.clone(),
+                addr: addr.format(),
             });
-            rs.emit(result_end_event(rs, addr_str, Some(detail), end, None));
+            rs.emit(result_end_event(rs, addr, Some(detail), end, None));
         } else if let Some(detail) = detail
             && own
             && fresh
         {
-            let addr_str = addr.format();
             rs.emit(crate::engine::event::BuildEventKind::ResultStart {
-                addr: addr_str.clone(),
+                addr: addr.format(),
             });
             let readable = self.log_readable(addr).await;
             let path = rs.culprit_path_strings(addr);
             rs.emit(result_end_event(
                 rs,
-                addr_str,
+                addr,
                 Some(detail),
                 EndBlame::Culprit { path },
                 Some(readable),
@@ -3873,7 +3873,7 @@ impl Engine {
             let detail = ErrorDetail::from_error(&e);
             let end = EndBlame::of(rs, &addr, &failure_fate(&addr, &e));
             let (marker, _) = classify_failure_fresh(rs, &addr, e);
-            rs.emit(result_end_event(rs, addr_str, Some(detail), end, None));
+            rs.emit(result_end_event(rs, &addr, Some(detail), end, None));
             gaps.withdraw(
                 crate::engine::discovery::Stage::Probe,
                 &format!("//{}", addr.package),
@@ -3921,6 +3921,7 @@ impl Engine {
         opts: &ResultOptions,
     ) -> anyhow::Result<(MemoResult, Option<Arc<ResultReadGuard>>)> {
         let addr_str = addr.format();
+        let end_addr = addr.clone();
         let end_rs = Arc::clone(&rs);
         // Whether `heph log` would find this target's log, asked when its own
         // failure ends the scope: `ResultEnd` carries the answer, so a
@@ -3947,7 +3948,13 @@ impl Engine {
             // belong.
             move |error| {
                 let blame = std::mem::take(&mut *end_blame.lock());
-                result_end_event(&end_rs, addr_str, error, blame, end_readable.get().copied())
+                result_end_event(
+                    &end_rs,
+                    &end_addr,
+                    error,
+                    blame,
+                    end_readable.get().copied(),
+                )
             },
             |e| {
                 let fate = failure_fate(addr, &e);
@@ -12463,13 +12470,7 @@ mod tests {
         let e = e.context(slot).context("execute //pkg:a");
 
         let detail = crate::engine::event::ErrorDetail::from_error(&e);
-        let end = result_end_event(
-            &rs,
-            addr.format(),
-            Some(detail),
-            EndBlame::Unknown,
-            Some(true),
-        );
+        let end = result_end_event(&rs, &addr, Some(detail), EndBlame::Unknown, Some(true));
         let crate::engine::event::BuildEventKind::ResultEnd {
             log_tail,
             left_behind,
@@ -12638,7 +12639,7 @@ mod tests {
         // as `exit_code`, read structured rather than parsed from the text.
         let detail = crate::engine::event::ErrorDetail::from_error(&e);
         assert_eq!(detail.exit_status.as_deref(), Some("exit status: 1"));
-        let end = result_end_event(&rs, addr.format(), Some(detail), EndBlame::Unknown, None);
+        let end = result_end_event(&rs, &addr, Some(detail), EndBlame::Unknown, None);
         let crate::engine::event::BuildEventKind::ResultEnd { exit_code, .. } = end else {
             panic!("not a ResultEnd: {end:?}");
         };
@@ -12910,7 +12911,7 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(
                 &e.kind,
-                BuildEventKind::ResultEnd { addr, error: None, .. } if addr == "//pkg:a"
+                BuildEventKind::ResultEnd { addr: a, error: None, .. } if *a == addr
             )),
             "expected ResultEnd{{error:None}}, got {events:?}"
         );
@@ -13525,7 +13526,7 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(
                 &e.kind,
-                BuildEventKind::ResultEnd { addr, error: Some(_), .. } if addr == "//pkg:a"
+                BuildEventKind::ResultEnd { addr: a, error: Some(_), .. } if *a == addr
             )),
             "ResultEnd must carry the error, got {events:?}"
         );
@@ -13587,10 +13588,11 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let rs = engine.new_state_with_events(true, Some(tx));
         assert!(hook.0.set(rs.ctoken().clone()).is_ok(), "token set once");
+        let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
         let res = Arc::clone(&engine)
             .result_addr(
                 rs.clone(),
-                &hmodel::htaddr::parse_addr("//pkg:a")?,
+                &addr,
                 OutputMatcher::All,
                 &ResultOptions::default(),
             )
@@ -13601,9 +13603,9 @@ mod tests {
         let mut ends = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             if let BuildEventKind::ResultEnd {
-                addr, cancelled, ..
+                addr: a, cancelled, ..
             } = ev.kind
-                && addr == "//pkg:a"
+                && a == addr
             {
                 ends.push(cancelled);
             }

@@ -97,7 +97,7 @@ pub struct RunFailure {
 pub struct RunEntry {
     /// The target's address; null for a BUILD file that did not evaluate
     /// (`file` names it). Read `.addr // .file`.
-    pub addr: Option<String>,
+    pub addr: Option<Addr>,
     /// The workspace-relative BUILD or `.bzl` file that did not evaluate;
     /// null on every other record.
     pub file: Option<String>,
@@ -247,7 +247,7 @@ struct Fold {
 }
 
 /// A record for `addr` with nothing in it yet.
-fn blank(addr: Option<String>, outcome: Outcome) -> RunEntry {
+fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
     RunEntry {
         addr,
         file: None,
@@ -377,16 +377,19 @@ impl Fold {
                 duplicate,
                 ..
             } => {
-                let live = self.live.remove(addr).unwrap_or_default();
+                // The fold's sets are keyed by the string every other event
+                // names a target with (`Matched`, `ResultStart`).
+                let key = addr.format();
+                let live = self.live.remove(&key).unwrap_or_default();
                 // A record already out is final, except an ok one whose
                 // target is then blamed as a culprit: its failing end is
                 // written too (`place`), as the dashboard reopens the row.
-                if self.done.contains(addr) {
+                if self.done.contains(&key) {
                     let blamed = error.is_some()
                         && upstream_of.is_none()
                         && !*cancelled
                         && !*duplicate
-                        && self.ok.contains(addr);
+                        && self.ok.contains(&key);
                     if !blamed {
                         return Vec::new();
                     }
@@ -399,10 +402,10 @@ impl Fold {
                     if let Some(file) = upstream_file {
                         let held = Held {
                             entry: blank(Some(addr.clone()), Outcome::Skipped),
-                            of: addr.clone(),
+                            of: key.clone(),
                             file: Some(file.clone()),
                         };
-                        self.hold(addr, held);
+                        self.hold(&key, held);
                     }
                     return Vec::new();
                 }
@@ -418,7 +421,7 @@ impl Fold {
                 // a culprit's.
                 if self.matched_complete
                     && outcome != Outcome::Failed
-                    && !self.pending.contains(addr)
+                    && !self.pending.contains(&key)
                 {
                     return Vec::new();
                 }
@@ -443,15 +446,13 @@ impl Fold {
                             of: of.clone(),
                             file: upstream_file.clone(),
                         };
-                        self.hold(addr, held);
+                        self.hold(&key, held);
                         Vec::new()
                     }
                     (Outcome::Failed, _) => {
-                        let failure = crate::htaddr::parse_addr(addr)
-                            .ok()
-                            .and_then(|a| culprits.failure(&Culprit::Target(a)));
+                        let failure = culprits.failure(&Culprit::Target(addr.clone()));
                         if let Some(f) = &failure {
-                            entry.root = Some(addr.clone());
+                            entry.root = Some(key.clone());
                             entry.path = Some(if path.is_empty() {
                                 f.path.iter().map(Addr::format).collect()
                             } else {
@@ -459,11 +460,11 @@ impl Fold {
                             });
                         }
                         entry.error = self.culprit_line(failure.as_deref(), error.as_deref());
-                        self.place(addr, entry)
+                        self.place(&key, entry)
                     }
                     _ => {
                         entry.error = error.as_deref().map(|e| self.line(e));
-                        self.place(addr, entry)
+                        self.place(&key, entry)
                     }
                 }
             }
@@ -488,13 +489,14 @@ impl Fold {
                     rec.error = self.culprit_line(failure.as_deref(), Some(error));
                     ready.push(rec);
                 }
-                if !self.done.contains(entry) {
+                let key = entry.format();
+                if !self.done.contains(&key) {
                     let held = Held {
                         entry: blank(Some(entry.clone()), Outcome::Skipped),
-                        of: entry.clone(),
+                        of: key.clone(),
                         file: Some(file.clone()),
                     };
-                    self.hold(entry, held);
+                    self.hold(&key, held);
                 }
                 ready
             }
@@ -602,15 +604,7 @@ impl Fold {
             self.early_culprits()
         };
         let held = std::mem::take(&mut self.held);
-        let addrs: Vec<Option<Addr>> = held
-            .iter()
-            .map(|h| {
-                h.entry
-                    .addr
-                    .as_deref()
-                    .and_then(|a| crate::htaddr::parse_addr(a).ok())
-            })
-            .collect();
+        let addrs: Vec<Option<Addr>> = held.iter().map(|h| h.entry.addr.clone()).collect();
         let report = if held.is_empty() {
             SkippedReport::default()
         } else {
@@ -667,7 +661,7 @@ impl Iterator for Finish {
             }
             // Not in the graph the pass walks: what the end named.
             None => {
-                let me = entry.addr.clone().unwrap_or_default();
+                let me = entry.addr.as_ref().map(Addr::format).unwrap_or_default();
                 entry.path = Some(if me == h.of {
                     vec![me]
                 } else {
@@ -708,7 +702,7 @@ impl Sources<'_> {
     async fn complete(&self, entry: &mut RunEntry) -> anyhow::Result<()> {
         // A file's record has no target to read anything of (its failure
         // slot is PR 4's).
-        let Some(addr) = &entry.addr else {
+        let Some(addr) = entry.addr.clone() else {
             return Ok(());
         };
         let failed = entry.outcome == Outcome::Failed;
@@ -718,8 +712,6 @@ impl Sources<'_> {
         if !(failed && self.out.wants(RunEntry::FAILURE)) && !wants_outputs && !wants_hashin {
             return Ok(());
         }
-        let addr =
-            crate::htaddr::parse_addr(addr).with_context(|| format!("parsing {addr} back"))?;
         if failed && self.out.wants(RunEntry::FAILURE) {
             entry.failure = failure_of(self.engine, &addr)?;
         }
@@ -1020,7 +1012,7 @@ mod tests {
             duplicate: false,
             upstream_file: None,
             path: Vec::new(),
-            addr: addr.to_string(),
+            addr: at(addr),
             error: error.map(str::to_string),
             upstream_of: upstream_of.map(str::to_string),
             exit_status: error.map(|_| "exit status: 3".to_string()),
@@ -1098,23 +1090,28 @@ mod tests {
     fn file_failed(file: &str, entry: &str, path: &[&str]) -> BuildEventKind {
         BuildEventKind::FileFailed {
             file: file.to_string(),
-            entry: entry.to_string(),
+            entry: at(entry),
             error: "d/BUILD:3:1: fail: boom\nTraceback (most recent call last):".to_string(),
             path: path.iter().map(|a| (*a).to_string()).collect(),
         }
     }
 
-    fn addrs(entries: &[RunEntry]) -> Vec<(Option<&str>, Outcome, bool)> {
+    fn addrs(entries: &[RunEntry]) -> Vec<(Option<Addr>, Outcome, bool)> {
         entries
             .iter()
-            .map(|e| (e.addr.as_deref(), e.outcome, e.selected))
+            .map(|e| (e.addr.clone(), e.outcome, e.selected))
             .collect()
+    }
+
+    /// A test's address literal.
+    fn at(s: &str) -> Addr {
+        crate::htaddr::parse_addr(s).expect("addr")
     }
 
     #[test]
     fn record_keys_subset_of_fields() {
         output::check_keys(&RunEntry {
-            addr: Some("//p:t".to_string()),
+            addr: Some(at("//p:t")),
             file: Some("p/BUILD".to_string()),
             outcome: Outcome::Failed,
             cache: Some(CacheTier::Remote),
@@ -1187,7 +1184,7 @@ mod tests {
             .iter()
             .map(|e| {
                 (
-                    e.addr.as_deref().expect("a target"),
+                    e.addr.clone().expect("a target"),
                     e.outcome,
                     e.cache,
                     e.remote.as_deref(),
@@ -1201,7 +1198,7 @@ mod tests {
             got,
             vec![
                 (
-                    "//p:hit",
+                    at("//p:hit"),
                     Outcome::Cached,
                     Some(CacheTier::Remote),
                     Some("r2"),
@@ -1210,7 +1207,7 @@ mod tests {
                     None
                 ),
                 (
-                    "//p:ran",
+                    at("//p:ran"),
                     Outcome::Ran,
                     Some(CacheTier::Miss),
                     None,
@@ -1219,7 +1216,7 @@ mod tests {
                     None
                 ),
                 (
-                    "//p:bad",
+                    at("//p:bad"),
                     Outcome::Failed,
                     None,
                     None,
@@ -1235,8 +1232,12 @@ mod tests {
         assert_eq!(bad.more, None, "more is a skipped record's");
         assert_eq!(bad.error.as_deref(), Some("process exited"));
         assert!(entries[0].root.is_none() && entries[0].path.is_none());
-        let held: Vec<_> = f.held.iter().map(|h| h.entry.addr.as_deref()).collect();
-        assert_eq!(held, [Some("//p:blk")], "skipped: held for the request end");
+        let held: Vec<_> = f.held.iter().map(|h| h.entry.addr.clone()).collect();
+        assert_eq!(
+            held,
+            [Some(at("//p:blk"))],
+            "skipped: held for the request end"
+        );
         assert_eq!(f.held[0].entry.duration_ms, 1);
         assert!(f.held[0].entry.error.is_none(), "{:?}", f.held[0].entry);
     }
@@ -1275,9 +1276,9 @@ mod tests {
         assert_eq!(
             addrs(&entries),
             [
-                (Some("//p:c2"), Outcome::Failed, false),
-                (Some("//p:c1"), Outcome::Failed, false),
-                (Some("//p:c3"), Outcome::Failed, false),
+                (Some(at("//p:c2")), Outcome::Failed, false),
+                (Some(at("//p:c1")), Outcome::Failed, false),
+                (Some(at("//p:c3")), Outcome::Failed, false),
             ]
         );
         assert_eq!(entries[1].duration_ms, 1, "its own live state");
@@ -1335,13 +1336,13 @@ mod tests {
         let held: Vec<_> = f
             .held
             .iter()
-            .map(|h| (h.entry.addr.as_deref(), h.of.as_str(), h.file.as_deref()))
+            .map(|h| (h.entry.addr.clone(), h.of.as_str(), h.file.as_deref()))
             .collect();
         assert_eq!(
             held,
             [
-                (Some("//d:t1"), "//d:t1", Some("d/BUILD")),
-                (Some("//d:t3"), "//d:t3", Some("d/BUILD"))
+                (Some(at("//d:t1")), "//d:t1", Some("d/BUILD")),
+                (Some(at("//d:t3")), "//d:t3", Some("d/BUILD"))
             ]
         );
     }
@@ -1399,7 +1400,7 @@ mod tests {
             .iter()
             .map(|e| {
                 (
-                    e.addr.as_deref(),
+                    e.addr.clone(),
                     e.outcome,
                     e.root.as_deref(),
                     e.root_file.as_deref(),
@@ -1414,7 +1415,7 @@ mod tests {
             got,
             [
                 (
-                    Some("//p:a"),
+                    Some(at("//p:a")),
                     Outcome::Skipped,
                     Some("//p:c"),
                     None,
@@ -1423,7 +1424,7 @@ mod tests {
                     true
                 ),
                 (
-                    Some("//d:t"),
+                    Some(at("//d:t")),
                     Outcome::Skipped,
                     None,
                     Some("d/BUILD"),
@@ -1483,14 +1484,14 @@ mod tests {
             got,
             [
                 (
-                    o("//a:x"),
+                    Some(at("//a:x")),
                     Outcome::Skipped,
                     o("//c:y"),
                     None,
                     p(&["//a:x", "//c:y"])
                 ),
                 (
-                    o("//b:z"),
+                    Some(at("//b:z")),
                     Outcome::Skipped,
                     None,
                     o("d/BUILD"),
@@ -1638,7 +1639,7 @@ mod tests {
         );
         assert_eq!(
             addrs(&entries),
-            [(Some("//p:c"), Outcome::Failed, false)],
+            [(Some(at("//p:c")), Outcome::Failed, false)],
             "{entries:?}"
         );
         assert_eq!(entries[0].root.as_deref(), Some("//p:c"));
@@ -1672,8 +1673,8 @@ mod tests {
         assert_eq!(
             addrs(&entries),
             [
-                (Some("//p:c"), Outcome::Cached, true),
-                (Some("//p:c"), Outcome::Failed, true),
+                (Some(at("//p:c")), Outcome::Cached, true),
+                (Some(at("//p:c")), Outcome::Failed, true),
             ],
             "{entries:?}"
         );
@@ -1693,7 +1694,7 @@ mod tests {
         ]);
         assert_eq!(
             addrs(&entries),
-            [(Some("//p:a"), Outcome::Failed, true)],
+            [(Some(at("//p:a")), Outcome::Failed, true)],
             "{entries:?}"
         );
     }
@@ -1941,12 +1942,14 @@ mod tests {
     #[tokio::test]
     async fn collect_field_error_keeps_building() {
         let mut buf = Vec::new();
+        // `//p:a`'s outputs cannot be listed (no provider has it); `//p:b`
+        // failed, so its record reads no outputs.
         let events = vec![
-            matched(&["not an addr", "//p:b"], true),
-            end("not an addr", None, None),
-            end("//p:b", None, None),
+            matched(&["//p:a", "//p:b"], true),
+            end("//p:a", None, None),
+            end("//p:b", Some("boom"), None),
         ];
-        let (c, cancelled) = collect_over(&["--fields", "+hashin"], events, &mut buf).await;
+        let (c, cancelled) = collect_over(&["--fields", "+outputs"], events, &mut buf).await;
         assert!(c.field_error.is_some(), "the unreadable entry's error");
         assert!(c.write_error.is_none(), "{:?}", c.write_error);
         assert!(!cancelled, "the build goes on");
@@ -1954,7 +1957,7 @@ mod tests {
         assert!(!c.may_close(&crate::engine::Gaps::new("t")), "left open");
         let text = String::from_utf8(buf).expect("utf-8");
         assert!(text.contains("//p:b"), "{text}");
-        assert!(!text.contains("not an addr"), "{text}");
+        assert!(!text.contains("//p:a"), "{text}");
     }
 
     /// A skipped record is written once the run returned, after its

@@ -540,7 +540,7 @@ mod tests {
             path: Vec::new(),
             left_behind: None,
             cancelled: false,
-            addr: addr(),
+            addr: hcore::events::Addr::default(),
             error: None,
             upstream_of: None,
             exit_status: None,

@@ -289,7 +289,9 @@ mod tests {
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//very/long/package/path/number{i}:some-broken-target"),
+                    addr: hcore::events::test_support::addr(&format!(
+                        "//very/long/package/path/number{i}:some-broken-target"
+                    )),
                     error: Some(msg.clone()),
                     upstream_of: None,
                     exit_status: Some("exit status: 1".into()),
@@ -312,7 +314,7 @@ mod tests {
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//svc:t{i}"),
+                    addr: hcore::events::test_support::addr(&format!("//svc:t{i}")),
                     error: Some("dependency failed".into()),
                     upstream_of: Some("//very/long/package/path/number0:some-broken-target".into()),
                     exit_status: None,
@@ -423,7 +425,7 @@ mod tests {
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:x".into(),
+                addr: hcore::events::test_support::addr("//a:x"),
                 error: Some("boom".into()),
                 upstream_of: None,
                 exit_status: None,

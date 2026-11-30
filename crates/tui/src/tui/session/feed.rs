@@ -144,7 +144,9 @@ impl SessionFeed {
                 // Not streamed: over for a reader once its result is
                 // (`run_logs.rs`'s rule).
                 BuildEventKind::ResultEnd { addr, .. } => {
-                    self.lock().not_streamed.remove(addr);
+                    // Keyed by `ExecuteStart`'s string, the same
+                    // canonical form.
+                    self.lock().not_streamed.remove(&addr.format());
                 }
                 _ => {}
             }

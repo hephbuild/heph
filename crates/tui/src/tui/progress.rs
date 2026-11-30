@@ -286,7 +286,7 @@ pub struct BuildState {
     /// Targets whose row a non-announcing `ResultEnd` closed before the
     /// announcing one arrived: that one counts the root. Bounded by the
     /// roots, and only filled when a scope loses a culprit's claim.
-    root_pending: HashSet<String>,
+    root_pending: HashSet<hcore::events::Addr>,
     /// heph's home, redacted from every error text this state keeps (I9).
     redact: crate::tui::text::Redact,
     /// The dashboard's fold: one record per target in per-state buckets,
@@ -512,27 +512,36 @@ impl BuildState {
         // The op timeline is the model's (one record per target); what this
         // state keeps of it is the spotlight's run order, which follows the
         // record's open op across the fold. A `ResultEnd` closes it too.
+        // A failure's end carries its address typed; the rows are keyed by
+        // the string its `ResultStart` carried, the same canonical form.
+        let end_key = match &ev.kind {
+            BuildEventKind::ResultEnd { addr, .. } => Some(addr.format()),
+            BuildEventKind::FileFailed { entry, .. } => Some(entry.format()),
+            _ => None,
+        };
         let op_addr = match &ev.kind {
-            BuildEventKind::ResultEnd { addr, .. } => Some(addr.as_str()),
+            BuildEventKind::ResultEnd { .. } => end_key.as_deref(),
             kind => event_op_boundary(kind).map(|(addr, ..)| addr),
         };
         let open_before = op_addr.and_then(|addr| self.dash.open_since(addr));
         // Counted once per started target: the model clears the bit below.
-        let was_in_flight = match &ev.kind {
-            BuildEventKind::ResultEnd { addr, .. } => self.dash.in_flight(addr),
+        let was_in_flight = match (&ev.kind, &end_key) {
+            (BuildEventKind::ResultEnd { .. }, Some(key)) => self.dash.in_flight(key),
             _ => false,
         };
         // A culprit blamed after its own scope ended ok: the model reopens
         // the row as failed, and the counts move it from done to errored.
         // `Some(true)` when the ok end was counted done.
-        let reopened = match &ev.kind {
-            BuildEventKind::ResultEnd {
-                addr,
-                error: Some(_),
-                duplicate: false,
-                cancelled: false,
-                ..
-            } => self.dash.ok_end(addr),
+        let reopened = match (&ev.kind, &end_key) {
+            (
+                BuildEventKind::ResultEnd {
+                    error: Some(_),
+                    duplicate: false,
+                    cancelled: false,
+                    ..
+                },
+                Some(key),
+            ) => self.dash.ok_end(key),
             _ => None,
         };
         self.dash.apply(ev, &self.redact);
@@ -569,6 +578,7 @@ impl BuildState {
                 duplicate,
                 ..
             } => {
+                let key = end_key.as_deref().unwrap_or_default();
                 // A root failure — one no dependency caused — takes the
                 // spotlight until a newer one does. Collateral ones never do,
                 // nor a stop: Ctrl-C is not a failure to explain, nor an end
@@ -581,11 +591,11 @@ impl BuildState {
                         .spot
                         .root_failure
                         .as_ref()
-                        .is_none_or(|f| f.is_replaced_by(ev.at_unix_ms, addr))
+                        .is_none_or(|f| f.is_replaced_by(ev.at_unix_ms, key))
                 {
                     self.spot.root_failure = Some(spotlight::RootFailure {
                         at_ms: ev.at_unix_ms,
-                        addr: addr.clone(),
+                        addr: key.to_owned(),
                         reason: spotlight::RootFailure::reason(
                             err,
                             exit_status.as_deref(),
@@ -636,18 +646,19 @@ impl BuildState {
             }
             // A BUILD file that did not evaluate: one failure and one root,
             // on the row of the address that led into it (folded by `dash`).
-            BuildEventKind::FileFailed { entry, error, .. } => {
+            BuildEventKind::FileFailed { error, .. } => {
+                let key = end_key.as_deref().unwrap_or_default();
                 self.errored += 1;
                 self.root_failed += 1;
                 if self
                     .spot
                     .root_failure
                     .as_ref()
-                    .is_none_or(|f| f.is_replaced_by(ev.at_unix_ms, entry))
+                    .is_none_or(|f| f.is_replaced_by(ev.at_unix_ms, key))
                 {
                     self.spot.root_failure = Some(spotlight::RootFailure {
                         at_ms: ev.at_unix_ms,
-                        addr: entry.clone(),
+                        addr: key.to_owned(),
                         reason: spotlight::RootFailure::reason(error, None, None, &self.redact),
                     });
                 }
@@ -2930,8 +2941,9 @@ pub struct CiProgressView {
     /// fails (`--log-lines`).
     log_lines: usize,
     /// Root failures already printed: a same-addr `ResultEnd` double-fire
-    /// prints one block, not two.
-    failures_printed: HashSet<String>,
+    /// prints one block, not two. Keyed by the typed address the end (or a
+    /// `FileFailed`'s `entry`) carries, never by its text.
+    failures_printed: HashSet<hcore::events::Addr>,
 }
 
 /// `heph run --log-lines`' default: how many tail lines a failure prints live
@@ -2987,7 +2999,7 @@ impl CIAppView for CiProgressView {
         self.core.state.name_lock_holders(names);
     }
 
-    fn failures_printed(&self) -> HashSet<String> {
+    fn failures_printed(&self) -> HashSet<hcore::events::Addr> {
         self.failures_printed.clone()
     }
 
@@ -3077,9 +3089,11 @@ impl CIAppView for CiProgressView {
                 left_behind,
             } if !self.failures_printed.contains(addr) => {
                 self.failures_printed.insert(addr.clone());
+                // The box's heading: the address as a person reads it.
+                let shown = addr.format();
                 let block = with_left_behind(
                     live_failure_block(
-                        addr,
+                        &shown,
                         error,
                         exit_status.as_deref(),
                         timed_out.as_ref(),
@@ -3089,7 +3103,7 @@ impl CIAppView for CiProgressView {
                         self.log_lines,
                         &self.core.state.redact,
                     ),
-                    addr,
+                    &shown,
                     left_behind.as_deref(),
                 );
                 tracing::error!("{block}");
@@ -3384,7 +3398,7 @@ mod tests {
             path: Vec::new(),
             left_behind: None,
             cancelled: false,
-            addr: addr.into(),
+            addr: hcore::events::test_support::addr(addr),
             error,
             upstream_of: None,
             exit_status: None,
@@ -4759,7 +4773,7 @@ mod tests {
             upstream_file: None,
             path: Vec::new(),
             left_behind: None,
-            addr: addr.into(),
+            addr: hcore::events::test_support::addr(addr),
             error: Some(format!("{addr}: exit status: 1")),
             upstream_of: upstream_of.map(Into::into),
             exit_status: Some("exit status: 1".into()),
@@ -4854,7 +4868,7 @@ mod tests {
             duplicate: false,
             upstream_file: None,
             path: Vec::new(),
-            addr: "//a:b".into(),
+            addr: hcore::events::test_support::addr("//a:b"),
             error: Some("//a:b: exit status: 1".into()),
             upstream_of: None,
             exit_status: Some("exit status: 1".into()),
@@ -4893,7 +4907,10 @@ mod tests {
         ] {
             view.apply(&ev(1_000, kind));
         }
-        assert_eq!(view.failures_printed(), HashSet::from(["//a:b".to_owned()]));
+        assert_eq!(
+            view.failures_printed(),
+            HashSet::from([hcore::events::test_support::addr("//a:b")])
+        );
     }
 
     /// A same-addr `ResultEnd` double-fire prints one block.
@@ -4902,6 +4919,28 @@ mod tests {
         let end = failed_end("//a:b", None, false, Some(TAIL));
         let log = ci_live_log(1, &[end.clone(), end]);
         assert_eq!(log.matches('✗').count(), 1, "{log}");
+    }
+
+    /// The printed set is keyed by the end's typed address, args included:
+    /// a variant's second end prints nothing, a sibling variant prints its
+    /// own block, and the set holds both addresses as the ends named them.
+    #[test]
+    fn ci_view_prints_a_variant_once_by_its_typed_addr() {
+        use hcore::events::test_support::addr;
+        let linux = failed_end("//a:b@os=linux", None, false, Some(TAIL));
+        let darwin = failed_end("//a:b@os=darwin", None, false, Some(TAIL));
+        let ends = [linux.clone(), linux, darwin];
+        let log = ci_live_log(1, &ends);
+        assert_eq!(log.matches('✗').count(), 2, "{log}");
+
+        let mut view = CiProgressView::new("Running");
+        for kind in ends {
+            view.apply(&ev(1_000, kind));
+        }
+        assert_eq!(
+            view.failures_printed(),
+            HashSet::from([addr("//a:b@os=linux"), addr("//a:b@os=darwin")])
+        );
     }
 
     /// An end that lost the culprit's claim prints no box, even when it
@@ -4937,7 +4976,7 @@ mod tests {
 
         let file = BuildEventKind::FileFailed {
             file: "d/BUILD".into(),
-            entry: "//d:t".into(),
+            entry: hcore::events::test_support::addr("//d:t"),
             error: "evaluating d/BUILD: boom".into(),
             path: vec!["//d:t".into()],
         };
@@ -4957,7 +4996,7 @@ mod tests {
         use crate::tui::dashboard::RowState;
         let file = BuildEventKind::FileFailed {
             file: "d/BUILD".into(),
-            entry: "//d:t1".into(),
+            entry: hcore::events::test_support::addr("//d:t1"),
             error: "evaluating d/BUILD: boom".into(),
             path: vec!["//d:t1".into()],
         };
@@ -5026,7 +5065,7 @@ mod tests {
 
         let file = BuildEventKind::FileFailed {
             file: "d/BUILD".into(),
-            entry: "//d:t".into(),
+            entry: hcore::events::test_support::addr("//d:t"),
             error: "boom".into(),
             path: vec!["//a:root".into(), "//c:y".into(), "//d:t".into()],
         };
@@ -5059,7 +5098,7 @@ mod tests {
             upstream_file: None,
             path: Vec::new(),
             left_behind: None,
-            addr: "//e2e:it".into(),
+            addr: hcore::events::test_support::addr("//e2e:it"),
             error: Some("timed out".into()),
             upstream_of: None,
             exit_status: None,
@@ -5096,7 +5135,7 @@ mod tests {
             upstream_file: None,
             path: Vec::new(),
             left_behind: None,
-            addr: "//a:\x1b[2Jb".into(),
+            addr: hcore::events::test_support::addr("//a:\x1b[2Jb"),
             error: Some("staging\x1b[2J failed".into()),
             upstream_of: None,
             exit_status: None,
@@ -6434,7 +6473,7 @@ mod tests {
                 path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
-                addr: a,
+                addr: hcore::events::test_support::addr(&a),
                 error: None,
                 upstream_of: None,
                 exit_status: None,
@@ -6454,6 +6493,10 @@ mod tests {
     #[test]
     fn heap_at_100k_targets() {
         const BUDGET: isize = 25 * 1024 * 1024;
+        // A `ResultEnd` carries a typed `Addr`, interned in a process-wide
+        // table that outlives the view: intern the build's addresses first,
+        // so the count is the view's own heap.
+        fold_100k(&mut |_| {});
         let (state, end, peak) = live_bytes_during(|| {
             let mut s = BuildState::new();
             fold_100k(&mut |e| s.apply(e));

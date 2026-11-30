@@ -1,10 +1,12 @@
 //! Build-progress event stream emitted by the engine core.
 //!
 //! Events are serde-serializable and transport-ready for a future client/server
-//! process split. They carry the target address as a `String` (`//pkg:name`),
-//! never the internal `Arc`-backed `Addr`. The server (engine) stamps every event
-//! with a wall-clock timestamp at emit time (`at_unix_ms`), so elapsed times stay
-//! correct even when the client and server are split across a channel.
+//! process split. Most carry the target address as a `String` (`//pkg:name`);
+//! a failure's end (`ResultEnd`'s `addr`, `FileFailed`'s `entry`) carries the
+//! typed `Addr`, which serializes as that same canonical string. The server
+//! (engine) stamps every event with a wall-clock timestamp at emit time
+//! (`at_unix_ms`), so elapsed times stay correct even when the client and
+//! server are split across a channel.
 
 use crate::engine::request_state::{RequestState, RequestStateData};
 use std::future::Future;
@@ -298,7 +300,7 @@ mod tests {
             duplicate: false,
             left_behind: None,
             cancelled: false,
-            addr: "//a:b".into(),
+            addr: hmodel::htaddr::parse_addr("//a:b").expect("addr"),
             error: error.map(ErrorDetail::into_message),
             upstream_of: None,
             upstream_file: None,

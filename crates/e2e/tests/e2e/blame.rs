@@ -78,10 +78,11 @@ impl Run {
 
     /// The `ResultEnd` events of `a`.
     fn ends(&self, a: &str) -> Vec<&BuildEventKind> {
+        let want = addr(a);
         self.events
             .iter()
             .map(|e| &e.kind)
-            .filter(|k| matches!(k, BuildEventKind::ResultEnd { addr, .. } if addr == a))
+            .filter(|k| matches!(k, BuildEventKind::ResultEnd { addr: end, .. } if *end == want))
             .collect()
     }
 
@@ -154,7 +155,7 @@ async fn run_matcher(engine: &Arc<Engine>, m: &Matcher) -> Run {
                 upstream_of: Some(_),
                 cancelled: false,
                 ..
-            } => Some(addr(a)),
+            } => Some(a.clone()),
             _ => None,
         })
         .collect();
@@ -522,15 +523,15 @@ async fn walk_into_broken_package_no_named_address_is_in_blames_none() -> anyhow
         "//a:x is no file's entry:\n{}\nerr: {err:#}",
         r.describe()
     );
-    let entered: Vec<&str> = r
+    let entered: Vec<&Addr> = r
         .events
         .iter()
         .filter_map(|e| match &e.kind {
-            BuildEventKind::FileFailed { entry, .. } => Some(entry.as_str()),
+            BuildEventKind::FileFailed { entry, .. } => Some(entry),
             _ => None,
         })
         .collect();
-    assert!(!entered.contains(&"//a:x"), "{entered:?}");
+    assert!(!entered.contains(&&addr("//a:x")), "{entered:?}");
     // The same as the package alone.
     let pure = run_matcher(&ws.engine, &Matcher::PackagePrefix(PkgBuf::from("d"))).await;
     assert_eq!(r.culprits(), pure.culprits(), "{}", r.describe());
@@ -675,7 +676,7 @@ async fn culprit_that_already_ended_gets_no_second_start() -> anyhow::Result<()>
         .iter()
         .filter_map(|e| match &e.kind {
             BuildEventKind::ResultStart { addr } if addr == "//c:y" => Some("start"),
-            BuildEventKind::ResultEnd { addr, error, .. } if addr == "//c:y" => {
+            BuildEventKind::ResultEnd { addr: a, error, .. } if *a == addr("//c:y") => {
                 Some(if error.is_some() { "failed" } else { "ok" })
             }
             _ => None,
@@ -1052,7 +1053,7 @@ async fn cancel_during_deps_is_cancelled_not_self_blamed() -> anyhow::Result<()>
                     rs.ctoken().cancel();
                 }
             }
-            let end = matches!(&ev.kind, BuildEventKind::ResultEnd { addr, .. } if *addr == "//a:slowtop");
+            let end = matches!(&ev.kind, BuildEventKind::ResultEnd { addr: a, .. } if *a == addr("//a:slowtop"));
             events.push(ev);
             if end {
                 break;
@@ -1084,7 +1085,7 @@ async fn cancel_during_deps_is_cancelled_not_self_blamed() -> anyhow::Result<()>
             addr, upstream_of, ..
         } = &ev.kind
         {
-            assert_ne!(upstream_of.as_deref(), Some(addr.as_str()), "{ev:?}");
+            assert_ne!(upstream_of.as_deref(), Some(&*addr.format()), "{ev:?}");
         }
     }
     Ok(())
@@ -1601,18 +1602,22 @@ target(name = "other", driver = "bash", run = "echo ok > $OUT", out = "o.txt", d
     );
     for ev in &second.events {
         if let BuildEventKind::ResultEnd {
-            addr,
+            addr: a,
             upstream_of,
             path,
             ..
         } = &ev.kind
         {
-            assert_ne!(addr, "//a:top", "nothing of the first request ends again");
+            assert_ne!(
+                *a,
+                addr("//a:top"),
+                "nothing of the first request ends again"
+            );
             assert!(
                 !path.iter().any(|p| p == "//a:top"),
-                "{addr}: a path through the first request's root: {path:?}"
+                "{a}: a path through the first request's root: {path:?}"
             );
-            if addr == "//a:other" {
+            if *a == addr("//a:other") {
                 assert_eq!(upstream_of.as_deref(), Some("//a:c"));
             }
         }
@@ -1622,11 +1627,11 @@ target(name = "other", driver = "bash", run = "echo ok > $OUT", out = "o.txt", d
 
 /// Every `ResultStart` of `r` has a `ResultEnd` of the same address.
 fn assert_every_start_ends(r: &Run) {
-    let mut open: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    let mut open: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     for e in &r.events {
         match &e.kind {
-            BuildEventKind::ResultStart { addr } => *open.entry(addr).or_default() += 1,
-            BuildEventKind::ResultEnd { addr, .. } => *open.entry(addr).or_default() -= 1,
+            BuildEventKind::ResultStart { addr } => *open.entry(addr.clone()).or_default() += 1,
+            BuildEventKind::ResultEnd { addr, .. } => *open.entry(addr.format()).or_default() -= 1,
             _ => {}
         }
     }
@@ -1635,7 +1640,7 @@ fn assert_every_start_ends(r: &Run) {
 }
 
 /// The announcing failed ends of `r`: what a renderer boxes and counts.
-fn announcing_ends(r: &Run) -> Vec<&str> {
+fn announcing_ends(r: &Run) -> Vec<&Addr> {
     r.events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -1646,7 +1651,7 @@ fn announcing_ends(r: &Run) -> Vec<&str> {
                 cancelled: false,
                 duplicate: false,
                 ..
-            } => Some(addr.as_str()),
+            } => Some(addr),
             _ => None,
         })
         .collect()
@@ -1673,7 +1678,12 @@ async fn losing_scope_ends_non_announcing() -> anyhow::Result<()> {
     .await;
     assert_every_start_ends(&r);
     assert_eq!(r.culprits(), ["//a:x"], "{}", r.describe());
-    assert_eq!(announcing_ends(&r), ["//a:x"], "one box: {:#?}", r.events);
+    assert_eq!(
+        announcing_ends(&r),
+        [&addr("//a:x")],
+        "one box: {:#?}",
+        r.events
+    );
     let own: Vec<_> = r
         .ends("//a:x")
         .into_iter()
@@ -1712,7 +1722,7 @@ async fn file_culprit_rides_its_own_event_kind() -> anyhow::Result<()> {
         .filter_map(|e| match &e.kind {
             BuildEventKind::FileFailed {
                 file, entry, path, ..
-            } => Some((file.as_str(), entry.as_str(), path.clone())),
+            } => Some((file.as_str(), entry.clone(), path.clone())),
             _ => None,
         })
         .collect();
@@ -1720,7 +1730,7 @@ async fn file_culprit_rides_its_own_event_kind() -> anyhow::Result<()> {
         files,
         [(
             "d/BUILD",
-            "//d:t",
+            addr("//d:t"),
             vec!["//a:t".to_owned(), "//b:t".to_owned(), "//d:t".to_owned()]
         )],
         "{:#?}",
@@ -1735,7 +1745,7 @@ async fn file_culprit_rides_its_own_event_kind() -> anyhow::Result<()> {
             addr, upstream_of, ..
         } = &e.kind
         {
-            for a in std::iter::once(addr).chain(upstream_of) {
+            for a in std::iter::once(addr.format()).chain(upstream_of.iter().cloned()) {
                 assert!(
                     a.starts_with("//") && !a.contains("BUILD"),
                     "a path in an addr: {a}"

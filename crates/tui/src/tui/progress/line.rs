@@ -676,7 +676,7 @@ mod tests {
         use crate::tui::app::TUIAppView;
         use crate::tui::approval::ApprovalCenter;
         use crate::tui::progress::TuiProgressView;
-        use crate::tui::progress::test_events::{T0, at, end, start};
+        use crate::tui::progress::test_events::{T0, at, end_of, start};
 
         let hostile = [
             "\x1b[?1049l",
@@ -691,14 +691,16 @@ mod tests {
             "\u{7f}",
         ];
         for bad in hostile {
-            let addr = format!("//c:a{bad}b");
+            // Built without the parser, which refuses some of these.
+            let typed = hcore::events::test_support::addr_unparsed("c", &format!("a{bad}b"));
+            let addr = typed.format();
             let center = ApprovalCenter::new();
             let mut v =
                 TuiProgressView::new(format!("Running {bad}//c:...")).with_approval(center.clone());
             v.apply(&at(0, start(&addr)));
             v.apply(&at(
                 10,
-                end(&addr, Some(&format!("boom{bad} 10%\r20%")), None),
+                end_of(typed, Some(&format!("boom{bad} 10%\r20%")), None),
             ));
             let build = center.build();
             let _ticket = center.request(&build, format!("//c:gate{bad}"), Vec::new());
@@ -740,7 +742,7 @@ mod tests {
                 path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
-                addr: "//p:fail".into(),
+                addr: hcore::events::test_support::addr("//p:fail"),
                 error: Some(format!("exec failed\n{SANDBOX}/run.sh: exit status: 101")),
                 upstream_of: None,
                 exit_status: Some("exit status: 101".into()),
@@ -811,7 +813,7 @@ mod tests {
                 path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
-                addr: addr.into(),
+                addr: hcore::events::test_support::addr(addr),
                 error: Some(error),
                 upstream_of: upstream_of.map(str::to_owned),
                 exit_status: None,
@@ -868,7 +870,7 @@ mod tests {
             upstream_file: None,
             path: Vec::new(),
             left_behind: None,
-            addr: addr.into(),
+            addr: hcore::events::test_support::addr(addr),
             error: Some(if cancelled { "cancelled" } else { "boom" }.into()),
             upstream_of: upstream_of.map(str::to_owned),
             exit_status: (!cancelled && upstream_of.is_none()).then(|| "exit status: 1".into()),

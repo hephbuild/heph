@@ -214,7 +214,7 @@ async fn try_run(ws: &Ws, m: &Matcher) -> Result<Run, Unresolved> {
             BuildEventKind::ResultEnd {
                 addr, error: None, ..
             } => {
-                ok.insert(addr);
+                ok.insert(addr.format());
             }
             _ => {}
         }

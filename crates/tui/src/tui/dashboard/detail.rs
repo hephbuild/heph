@@ -175,15 +175,17 @@ impl Details {
         self.shapes.get(i as usize)
     }
 
-    /// The address of an event this folds (besides op boundaries).
-    pub(super) fn addr_of(kind: &BuildEventKind) -> Option<&str> {
+    /// The row key of an event this folds (besides op boundaries): the
+    /// address string, a `ResultEnd`'s typed address in the same canonical
+    /// form its `ResultStart` carried.
+    pub(super) fn addr_of(kind: &BuildEventKind) -> Option<std::borrow::Cow<'_, str>> {
         match kind {
             BuildEventKind::ExecuteStart { addr, .. }
             | BuildEventKind::CacheOutcome { addr, .. }
             | BuildEventKind::CacheHitRebuilt { addr, .. }
             | BuildEventKind::ResultLockWaitStart { addr, .. }
-            | BuildEventKind::ResultLockWaitEnd { addr }
-            | BuildEventKind::ResultEnd { addr, .. } => Some(addr),
+            | BuildEventKind::ResultLockWaitEnd { addr } => Some(addr.as_str().into()),
+            BuildEventKind::ResultEnd { addr, .. } => Some(addr.format().into()),
             _ => None,
         }
     }

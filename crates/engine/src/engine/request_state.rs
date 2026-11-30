@@ -3263,7 +3263,7 @@ mod tests {
 
         #[derive(Default)]
         struct Rec {
-            ends: Mutex<Vec<String>>,
+            ends: Mutex<Vec<Addr>>,
         }
         impl Hook for Rec {
             fn name(&self) -> String {
@@ -3298,7 +3298,7 @@ mod tests {
                 duplicate: false,
                 left_behind: None,
                 cancelled: false,
-                addr: "//a:b".into(),
+                addr: hmodel::htaddr::parse_addr("//a:b").expect("addr"),
                 error: error.map(crate::engine::event::ErrorDetail::into_message),
                 upstream_of: None,
                 upstream_file: None,
@@ -3314,7 +3314,7 @@ mod tests {
 
         assert_eq!(
             rec.ends.lock().clone(),
-            vec!["//a:b".to_string()],
+            vec![hmodel::htaddr::parse_addr("//a:b").expect("addr")],
             "the *End event must reach the hook even with no renderer channel"
         );
         Ok(())

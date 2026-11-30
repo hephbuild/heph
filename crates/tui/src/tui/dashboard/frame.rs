@@ -98,7 +98,7 @@ mod tests {
             path: Vec::new(),
             left_behind: None,
             cancelled: false,
-            addr: "//a:one".into(),
+            addr: hcore::events::test_support::addr("//a:one"),
             error: None,
             upstream_of: None,
             exit_status: None,

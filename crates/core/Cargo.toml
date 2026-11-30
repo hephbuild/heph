@@ -12,6 +12,8 @@ test-support = []
 
 [dependencies]
 anyhow = "1.0.104"
+# `Addr`, typed on the failure events (`ResultEnd::addr`, `FileFailed::entry`).
+hmodel = { package = "model", path = "../model" }
 serde = { version = "1", features = ["derive"] }
 tar = "0.4"
 wax = "0.7"
