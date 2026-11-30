@@ -575,8 +575,8 @@ enum Chunk {
 ///
 /// `on_exit` is the run's [`Foreground::on_exit`](hplugin::driver::Foreground::on_exit),
 /// fired here, on reading the plugin's `exited` frame: the earliest the host
-/// learns its tool was reaped. A plugin that never sends one (before 0.21.6,
-/// or a driver that waits some other way) leaves the mark to the run's return.
+/// learns its tool was reaped. A driver that waits some other way never sends
+/// one, and leaves the mark to the run's return.
 fn drain_run(
     stream: DynItemStream,
     chunks: &tokio::sync::mpsc::Sender<Chunk>,
@@ -1113,7 +1113,7 @@ impl StableRemoteManagedDriver {
         // ownership leaves with the message: held here until right before
         // `invoke_bidi`, so anything that bails first closes it.
         // Its exit hook stays here, fired when the plugin's `exited` frame
-        // arrives (0.21.6): the hook itself never crosses.
+        // arrives (0.22.0): the hook itself never crosses.
         let (signals, on_exit, pty) = match std::mem::take(&mut req.request.options.stdio) {
             RunStdio::Captured => (None, None, None),
             RunStdio::Inherit(fg) => (Some(fg.signals), fg.on_exit, None),

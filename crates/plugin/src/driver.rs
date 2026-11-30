@@ -2822,7 +2822,7 @@ pub struct Foreground {
     /// by a driver that takes it out first and fires it after its own checks.
     /// A run that never fires it is marked exited when it returns. The hook
     /// itself never crosses the plugin seam: a cdylib's `Foreground` carries
-    /// the SDK's, which sends `RunOutFrame.exited` (since 0.21.6), and the
+    /// the SDK's, which sends `RunOutFrame.exited` (since 0.22.0), and the
     /// host fires its own on reading that frame. See [`ToolExited`].
     pub on_exit: Option<ToolExited>,
     /// Host-only: whether the driver that will spawn can take a PTY slave,

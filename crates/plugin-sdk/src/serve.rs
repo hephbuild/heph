@@ -1609,7 +1609,7 @@ async fn run_bidi(
 }
 
 /// A cdylib run's [`Foreground::on_exit`](hplugin::driver::Foreground::on_exit):
-/// sends `RunOutFrame.exited` (0.21.6) on the run's response channel, so the
+/// sends `RunOutFrame.exited` (0.22.0) on the run's response channel, so the
 /// host fires its own hook. The foreground wait fires it synchronously at the
 /// reap, so it never waits: a full channel hands the send to a task. Should
 /// that send land after the run's result, the host has already marked the
@@ -4657,7 +4657,7 @@ mod tests {
     /// `plugin_sdk::foreground` with `with_foreground(&fg)` marks the tool
     /// exited on the host right where its wait reaps it — after the reap, and
     /// before the run returns — with no code of its own (`RunOutFrame.exited`,
-    /// 0.21.6). The driver holds its run open until the host's hook has run,
+    /// 0.22.0). The driver holds its run open until the host's hook has run,
     /// so a frame that only arrived with the run's result would never return.
     #[test]
     fn a_cdylib_tool_exit_reaches_the_host_hook_before_the_run_returns() {

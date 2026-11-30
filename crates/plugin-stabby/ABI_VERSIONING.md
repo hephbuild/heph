@@ -340,6 +340,14 @@ skipped in silence.
     In source, it is a break for an out-of-tree plugin crate: a
     `TargetSpec { .. }` literal needs `source` (or `..Default::default()`),
     and `MissingDep` gained `at`.
+  - A cdylib's tool exit: `RunOutFrame.exited` (8) is sent by the SDK's
+    foreground wait (`plugin_sdk::foreground`, reached through
+    `ForegroundCommand::with_foreground`) the moment it reaps the tool of a
+    run in the caller's terminal, unless the run's token was cancelled. The
+    host fires the run's exit hook on reading it, so a cdylib entrypoint is
+    marked exited at the reap, as the builtin exec driver is (R27), not when
+    its run returns. A new oneof arm, no layout change. A run that sends none
+    is marked exited at its return, as before.
 
   The outcomes and the supervisor's replies are layout changes stabby's
   check sees. A 0.21 plugin's error would decode as an empty chain, so

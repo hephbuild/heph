@@ -232,9 +232,9 @@ itself received the signal. Three cases differ:
   made it. The tool has exited once heph has reaped it, before heph removes its
   sandbox. That holds for every driver that waits through heph's foreground
   wait, a cdylib plugin's included (it reports the reap over the plugin seam,
-  since ABI 0.21.6). A driver that waits some other way, or a plugin built
-  against an older ABI, is marked exited only when its run returns, so a
-  signal in between still reads as cancelling the tool.
+  since ABI 0.22.0). A driver that waits some other way is marked exited
+  only when its run returns, so a signal in between still reads as
+  cancelling the tool.
 - In the PTY mode (the default on a terminal), Ctrl-C and Ctrl-\ are bytes the
   tool's PTY turns into signals. heph receives no signal, so a tool they kill
   makes heph exit `1`.
