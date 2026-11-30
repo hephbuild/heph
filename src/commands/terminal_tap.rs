@@ -294,6 +294,7 @@ mod tests {
             signal: None,
             status: "exit status: 1".into(),
         });
+        rec.message_is_end = true;
         crate::engine::RunEnd {
             exec_failure: Some(Box::new(rec)),
         }

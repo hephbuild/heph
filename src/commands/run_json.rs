@@ -181,6 +181,16 @@ pub struct RunEntry {
     pub log_replaced: bool,
     /// On a failed culprit: its run's output reached a terminal as it ran.
     pub streamed: bool,
+    /// On a failed culprit: its `error` says how its process ended and
+    /// nothing else (`exit_code` and `timed_out` hold that end, typed);
+    /// false elsewhere. Known from where the error was made, never from its
+    /// words.
+    pub error_is_end: bool,
+    /// On a failed culprit whose `error` says how its process ended beside
+    /// other words (what a wrapper said: a remedy, a refused write-back):
+    /// those words without the end, on one line, as the text box shows them
+    /// under its header. Null elsewhere. Its wording is not contract.
+    pub error_without_end: Option<String>,
     /// Its output files, the set `--list-out` prints (narrowed by
     /// `--output`). Selecting it costs what `--list-out` does: a remote
     /// hit's outputs are downloaded, which the default fields never do.
@@ -310,6 +320,8 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         truncated: false,
         log_replaced: false,
         streamed: false,
+        error_is_end: false,
+        error_without_end: None,
         outputs: None,
         hashin: None,
     }
@@ -363,6 +375,8 @@ impl Fold {
         entry.truncated = facts.truncated;
         entry.log_replaced = facts.log_replaced;
         entry.streamed = facts.streamed;
+        entry.error_is_end = rec.message_is_end;
+        entry.error_without_end = rec.message_without_end.as_deref().map(|w| self.line(w));
     }
 
     /// Fold one event; the entries it completes, in order.
@@ -1235,6 +1249,8 @@ mod tests {
             truncated: true,
             log_replaced: true,
             streamed: true,
+            error_is_end: true,
+            error_without_end: Some("a remedy".to_string()),
             outputs: Some(vec![PathBuf::from("o.txt")]),
             hashin: Some("h".to_string()),
         })

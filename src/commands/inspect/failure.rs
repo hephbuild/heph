@@ -63,6 +63,15 @@ pub struct FailureView {
     /// A cap cut something from the record (the message, its causes, a
     /// source line).
     pub truncated: bool,
+    /// `message` says how the process ended and nothing else, as `run
+    /// --json`'s `error_is_end`. Known from where the message was made,
+    /// never from its words.
+    pub message_is_end: bool,
+    /// When `message` says how the process ended beside other words (what a
+    /// wrapper said: a remedy, a refused write-back): those words without
+    /// the end, on one line, as `run --json`'s `error_without_end`. Null
+    /// otherwise. Its wording is not contract.
+    pub message_without_end: Option<String>,
     /// The input hash of the run that failed. It may no longer be the
     /// target's: nothing is resolved to compare. Null for a failure before
     /// the run, which had no run to hash.
@@ -204,6 +213,11 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
             false,
         ),
     };
+    let message_is_end = record.as_ref().is_some_and(|r| r.message_is_end);
+    let message_without_end = record
+        .as_ref()
+        .and_then(|r| r.message_without_end.as_deref())
+        .map(|w| line(w, text));
     Ok(FailureView {
         addr: file.is_none().then_some(manifest.addr),
         file,
@@ -213,6 +227,8 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         hints,
         causes,
         truncated,
+        message_is_end,
+        message_without_end,
         hashin: manifest.hashin.filter(|_| !before_run),
         failed_at: (!before_run).then_some(manifest.failed_at),
         log,
@@ -532,6 +548,8 @@ mod tests {
             hints: Vec::new(),
             causes: Vec::new(),
             truncated: false,
+            message_is_end: false,
+            message_without_end: None,
             hashin: Some("h".into()),
             failed_at: Some(1),
             log: None,
@@ -568,6 +586,8 @@ mod tests {
                 "hints": [],
                 "causes": [],
                 "truncated": false,
+                "message_is_end": false,
+                "message_without_end": null,
                 "hashin": "h1",
                 "failed_at": 42,
                 "log": dir.join(LOG),

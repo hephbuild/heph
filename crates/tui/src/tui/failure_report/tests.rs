@@ -989,11 +989,15 @@ fn raised_diagnostic_with_exit_is_shown() {
          run go vet ./... locally"
     );
 
-    // Said only by the header: no row, no second line.
-    let status_only = exit(target(
-        "//p:t",
-        Diagnostic::new(Stage::Run, "exit status 1"),
-    ));
+    // Said only by the header: no row, no second line. Compact says so
+    // typed (`message_is_end`), never by the message's words.
+    let status_only = FailureRecord {
+        message_is_end: true,
+        ..exit(target(
+            "//p:t",
+            Diagnostic::new(Stage::Run, "exit status 1"),
+        ))
+    };
     let b = render_box(&status_only, &ctx);
     assert_eq!(b.matches("exit status 1").count(), 1, "{b}");
     assert_eq!(one_line(&status_only, &ctx), "✗ //p:t · exit status 1");
@@ -1003,14 +1007,19 @@ fn raised_diagnostic_with_exit_is_shown() {
     );
 
     // PV r2 M1: a remedy kept beside the exit frame is shown without the
-    // `: exit status 1` the header already says.
-    let remedy = exit(target(
-        "//app:img",
-        Diagnostic::new(
-            Stage::Run,
-            "select a builder with `builder = \"heph\"`: exit status 1",
-        ),
-    ));
+    // `: exit status 1` the header already says: compact carries the
+    // remedy's words apart (`message_without_end`), and nothing is cut from
+    // the message's text.
+    let remedy = FailureRecord {
+        message_without_end: Some("select a builder with `builder = \"heph\"`".into()),
+        ..exit(target(
+            "//app:img",
+            Diagnostic::new(
+                Stage::Run,
+                "select a builder with `builder = \"heph\"`: exit status 1",
+            ),
+        ))
+    };
     let b = render_box(&remedy, &ctx);
     assert_eq!(b.matches("exit status 1").count(), 1, "{b}");
     assert!(
@@ -1028,6 +1037,20 @@ fn raised_diagnostic_with_exit_is_shown() {
     );
     // The record keeps the whole message, for `--json`.
     assert!(remedy.diagnostic.message.ends_with(": exit status 1"));
+
+    // R6-7/R6-9: a message that reads as the status, with neither typed
+    // field set (a cdylib's own text, a driver's diagnostic), is the
+    // driver's words and is shown, whole: the box compares no text.
+    let plugin_words = exit(target(
+        "//p:cd",
+        Diagnostic::new(Stage::Run, "build failed: exit status 1"),
+    ));
+    let b = render_box(&plugin_words, &ctx);
+    assert!(b.contains("\n  build failed: exit status 1\n"), "{b}");
+    assert_eq!(
+        one_line(&plugin_words, &ctx),
+        "✗ //p:cd · exit status 1 · build failed: exit status 1"
+    );
 }
 
 #[test]
@@ -1204,6 +1227,7 @@ fn totals_skipped_fail_fast_and_streamed_lines() {
             status: "exit status: 1".into(),
         }),
         // As compact records a process failure with no diagnostic.
+        message_is_end: true,
         ..target("//p:a b", Diagnostic::new(Stage::Run, "exit status 1"))
     };
     assert_eq!(

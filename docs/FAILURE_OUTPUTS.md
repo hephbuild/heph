@@ -364,6 +364,8 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   "hints": [],
   "causes": [],
   "truncated": false,
+  "message_is_end": true,
+  "message_without_end": null,
   "hashin": "…",
   "failed_at": 1762790400000,
   "log": "/ws/.heph/failures/web_e2e-…/log.txt",
@@ -381,6 +383,10 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   hints' wording are not contract.
 - `location` is where in a source file it was raised, the file
   workspace-relative. `truncated` says a cap cut something from the record.
+- `message_is_end` says the message is how the process ended and nothing
+  else; `message_without_end` holds the message's other words when it says
+  the end beside them (a driver's remedy over `exit status 1`). Both are set
+  where the message is made, never read back from its text.
 - `failed_at` is in milliseconds since the Unix epoch. `hashin` is the input
   hash of the run that failed, which may no longer be the target's. Both are
   `null` for every failure before the run (a def that does not parse, a

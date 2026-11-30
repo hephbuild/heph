@@ -268,6 +268,8 @@ Each record is output contract 2 (`heph version --json` reports
 | `truncated` | yes | on a failed culprit: a cap cut something from its record (the message, its causes, a source line); false elsewhere |
 | `log_replaced` | yes | on a failed culprit: a newer failed run filled its failure slot again, so the slot's log is no longer this failure's; false elsewhere |
 | `streamed` | yes | on a failed culprit: its run's output reached a terminal as it ran; false elsewhere |
+| `error_is_end` | yes | on a failed culprit: its `error` says how its process ended and nothing else (`exit status 1`; `exit_code` and `timed_out` hold that end, typed), so the text box leaves it out under a header that says it; false elsewhere. Known from where the error was made, never read from its words |
+| `error_without_end` | yes | on a failed culprit whose `error` says how its process ended beside other words (what a wrapper said: a remedy, a refused write-back): those words without the end, on one line, as the text box shows them under its header; null elsewhere. Its wording is not contract |
 | `outputs` | no | its output files, the set `--list-out` prints, narrowed by `--output`. Its tier is *free* (no spec, def or hash is added), but selecting it costs what `--list-out` does: a remote hit's outputs are downloaded, which the default fields never do. That is why it is not a default |
 | `hashin` | no (built) | its input hash |
 
@@ -300,6 +302,8 @@ wording of a line is not contract; its field is.
 | its source excerpt (`d/BUILD:4:5`) | `location` |
 | a hint row | `hints[].text`, with its `kind` |
 | `exit status: 1`, `timed out after 1s (its timeout)` | `exit_code`, `timed_out` |
+| a box with no message under its `exit status 1` header | `error_is_end: true` |
+| the box's message under an `exit status 1` header, when its `error` also says the end | `error_without_end` |
 | `reached by: //a:root → //p:mid → //p:t` | `path` |
 | `took down: //a:x, //a:y +3 more` | the `skipped` records whose `root` (or `root_file`) is this culprit: those of matched targets only, where the row may also name a dependency between them |
 | `(output not shown here: N lines · heph log //p:t)` | `streamed: true` |
@@ -439,6 +443,8 @@ has the example).
 | `hints` | `[{kind, text}]`; a hint's wording is not contract |
 | `causes` | what `message` rests on, each on one line, as on a `run --json` record; a cause's wording is not contract |
 | `truncated` | a cap cut something from the record |
+| `message_is_end` | `message` says how the process ended and nothing else, as `run --json`'s `error_is_end`; false on a slot from an older heph |
+| `message_without_end` | when `message` says how the process ended beside other words, those words without the end, on one line, as `run --json`'s `error_without_end`; null otherwise. Its wording is not contract |
 | `hashin` | the input hash of the run that failed; null for a failure before the run |
 | `failed_at` | when it failed, ms since the Unix epoch; null for a failure before the run |
 | `log` | the run's full process log; null when it kept none, for a run that wrote nothing, and for a failure before the run |

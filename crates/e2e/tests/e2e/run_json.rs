@@ -28,12 +28,14 @@ target(name = "blk", driver = "bash", run = "echo b > $OUT", out = "blk.txt", de
 "#;
 
 /// The default fields: every `free` one but `outputs`.
-const DEFAULT_KEYS: [&str; 22] = [
+const DEFAULT_KEYS: [&str; 24] = [
     "addr",
     "cache",
     "causes",
     "duration_ms",
     "error",
+    "error_is_end",
+    "error_without_end",
     "exit_code",
     "failure",
     "file",

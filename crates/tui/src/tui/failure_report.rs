@@ -210,24 +210,16 @@ fn message_in_header(rec: &FailureRecord) -> bool {
 
 /// The message a renderer shows under its header, or `None` when the
 /// header's status says all of it ([`message_in_header`]). A message that
-/// ends with the status the header carries (`<remedy>: exit status 1`:
-/// compact keeps a wrapper's words beside the exit frame) is shown without
-/// that `: <status>`, which the header already says (PV r2 M1). The record,
-/// and so `--json`, keeps the whole message.
+/// says the status the header carries beside a wrapper's words
+/// (`<remedy>: exit status 1`) is shown as those words alone
+/// ([`FailureRecord::message_beside_status`], PV r2 M1): the record carries
+/// them apart, so nothing is cut from the message's text. The record, and
+/// so `--json`'s `error`, keeps the whole message.
 fn shown_message(rec: &FailureRecord) -> Option<&str> {
     if message_in_header(rec) {
         return None;
     }
-    let m = rec.diagnostic.message.as_str();
-    let Some(end) = rec.process_end_message() else {
-        return Some(m);
-    };
-    Some(
-        m.trim_end()
-            .strip_suffix(end.trim())
-            .and_then(|head| head.strip_suffix(": "))
-            .unwrap_or(m),
-    )
+    Some(rec.message_beside_status())
 }
 
 /// A hint as a row: a near-miss name as the question it answers, any other

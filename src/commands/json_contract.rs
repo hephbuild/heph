@@ -825,6 +825,8 @@ mod tests {
                 ("truncated", "bool"),
                 ("log_replaced", "bool"),
                 ("streamed", "bool"),
+                ("error_is_end", "bool"),
+                ("error_without_end", "string?"),
             ] {
                 assert!(
                     kinds(lines, "run", field).iter().any(|k| k == kind),

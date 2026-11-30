@@ -77,6 +77,23 @@ pub struct FailureRecord {
     /// The run outlasted its `timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed_out: Option<TimedOutData>,
+    /// The message is how the process ended and nothing else: the engine
+    /// said a process failure whose driver raised no diagnostic as
+    /// [`process_end_message`](Self::process_end_message), with no other
+    /// frame's words beside it. Set where the message is made, never read
+    /// back from its text: a renderer whose header says the end leaves the
+    /// message out ([`message_is_status`](Self::message_is_status)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub message_is_end: bool,
+    /// The message without the process end, when the engine said the end
+    /// beside other frames' words (what a wrapper said about the failure: a
+    /// driver's remedy, a refused write-back): those words, each frame
+    /// whole, joined as the message joins them. What a renderer whose header
+    /// says the end shows in place of the message. `None` when the message
+    /// does not say the end, or says only it
+    /// ([`message_is_end`](Self::message_is_end)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_without_end: Option<String>,
     /// A `--frozen` check's diff (generated output against the tree), as
     /// typed lines, capped like a snippet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +168,8 @@ impl FailureRecord {
             failed_in: FailedIn::default(),
             exit: None,
             timed_out: None,
+            message_is_end: false,
+            message_without_end: None,
             frozen_diff: None,
             cancelled: false,
             surface_top: false,
@@ -188,6 +207,7 @@ impl FailureRecord {
             + d.location.as_ref().map_or(0, |l| l.file.len())
             + d.hints.iter().map(|h| h.text.len()).sum::<usize>()
             + self.causes.iter().map(String::len).sum::<usize>()
+            + opt(&self.message_without_end)
             + opt(&self.addr)
             + opt(&self.file)
             + self.entry.len()
@@ -236,17 +256,24 @@ impl FailureRecord {
         })
     }
 
-    /// The message says only how the process ended (the record's message
-    /// was replaced by [`process_end_message`](Self::process_end_message)),
-    /// or nothing: a renderer whose header says the status leaves it out.
-    /// A driver's own diagnostic beside an exit (`go vet found 2 issues`,
-    /// a cdylib's `--- FAIL` lines) is not, and is shown.
+    /// The message says only how the process ended
+    /// ([`message_is_end`](Self::message_is_end)), or nothing: a renderer
+    /// whose header says the status leaves it out. A driver's own diagnostic
+    /// beside an exit (`go vet found 2 issues`, a cdylib's `--- FAIL`
+    /// lines) is not, and is shown. Read from the typed flag, never by
+    /// comparing the message with the status's words.
     pub fn message_is_status(&self) -> bool {
-        let m = self.diagnostic.message.trim();
-        m.is_empty()
-            || self
-                .process_end_message()
-                .is_some_and(|end| end.trim() == m)
+        self.message_is_end || self.diagnostic.message.is_empty()
+    }
+
+    /// The message a renderer whose header says how the process ended
+    /// shows under it: [`message_without_end`](Self::message_without_end)
+    /// when the engine said the end beside other words, else the whole
+    /// message. Nothing is cut from the message's text.
+    pub fn message_beside_status(&self) -> &str {
+        self.message_without_end
+            .as_deref()
+            .unwrap_or(&self.diagnostic.message)
     }
 }
 
@@ -544,6 +571,8 @@ mod tests {
                 timeout_ms: 1000,
                 abandoned: true,
             }),
+            message_is_end: true,
+            message_without_end: Some("its remedy".into()),
             frozen_diff: Some(FrozenDiff::from_iter([
                 DiffLine::new(DiffOp::Removed, "-a"),
                 DiffLine::new(DiffOp::Added, "+b"),
@@ -581,8 +610,40 @@ mod tests {
         assert!(json.contains(r#""stage":"parse""#), "{json}");
         assert!(json.contains(r#""kind":"did_you_mean""#), "{json}");
         assert!(json.contains(r#""failed_in":"exec""#), "{json}");
+        assert!(json.contains(r#""message_is_end":true"#), "{json}");
+        assert!(
+            json.contains(r#""message_without_end":"its remedy""#),
+            "{json}"
+        );
         let back: FailureRecord = serde_json::from_str(&json).expect("decode");
         assert_eq!(back, full);
+    }
+
+    /// R6-7/R6-9: whether the message is the status, and what is shown
+    /// beside the status, are read from the typed fields the engine set,
+    /// never by comparing the message with the status's words.
+    #[test]
+    fn message_beside_status_reads_typed_fields() {
+        let mut rec = FailureRecord::new(Diagnostic::new(Stage::Run, "exit status 1"));
+        rec.exit = Some(ExitData {
+            code: Some(1),
+            signal: None,
+            status: "exit status: 1".into(),
+        });
+        // Words that read as the status, with no flag: a driver's own.
+        assert!(!rec.message_is_status());
+        assert_eq!(rec.message_beside_status(), "exit status 1");
+        rec.message_is_end = true;
+        assert!(rec.message_is_status());
+
+        let mut rec = FailureRecord::new(Diagnostic::new(Stage::Run, "fix it: exit status 1"));
+        assert!(!rec.message_is_status());
+        assert_eq!(rec.message_beside_status(), "fix it: exit status 1");
+        rec.message_without_end = Some("fix it".into());
+        assert_eq!(rec.message_beside_status(), "fix it");
+        assert!(!rec.message_is_status());
+
+        assert!(FailureRecord::new(Diagnostic::new(Stage::Run, "")).message_is_status());
     }
 
     /// A newer host's `failed_in` decodes: an older plugin-gh's event stream

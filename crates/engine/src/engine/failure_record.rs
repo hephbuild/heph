@@ -163,6 +163,7 @@ pub(crate) fn compact(
 
     let mut causes = Vec::new();
     let mut more_causes = 0;
+    let mut end_in = EndIn::Absent;
     let found = find_diagnostic(e);
     let raised = found.is_some();
     let (exit, timed_out) = exec_facts(e);
@@ -207,8 +208,9 @@ pub(crate) fn compact(
                     Culprit::Target(_) => Stage::Run,
                 })
             };
-            let message = own_message(e, culprit, &mut causes, &mut more_causes, end.as_deref());
-            Diagnostic::new(stage, message)
+            let own = own_message(e, culprit, &mut causes, &mut more_causes, end.as_deref());
+            end_in = own.end;
+            Diagnostic::new(stage, own.message)
         }
     };
     if diagnostic.addr.is_none()
@@ -223,6 +225,11 @@ pub(crate) fn compact(
     rec.entry = entry.format();
     rec.causes = causes;
     rec.more_causes = more_causes;
+    match end_in {
+        EndIn::Absent => {}
+        EndIn::Alone => rec.message_is_end = true,
+        EndIn::Beside(words) => rec.message_without_end = Some(words),
+    }
     rec.boundary = frame.map(|f| f.boundary.as_str().to_owned());
     rec.missing_dep = missing_dep.map(|m| hcore::failure::MissingDepData {
         dep: m.dep.format(),
@@ -342,6 +349,8 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
     let mut rec = FailureRecord::new(full.diagnostic);
     rec.exit = full.exit;
     rec.timed_out = full.timed_out;
+    rec.message_is_end = full.message_is_end;
+    rec.message_without_end = full.message_without_end;
     rec.failed_in = FailedIn::Exec;
     rec.entry = full.entry;
     rec.addr = full.addr;
@@ -373,7 +382,7 @@ fn own_message(
     causes: &mut Vec<String>,
     more: &mut u32,
     end: Option<&str>,
-) -> String {
+) -> OwnMessage {
     let frames: Vec<(String, bool)> = hcore::hmemoizer::frames(e)
         .into_iter()
         .filter(|f| !hplugin::diagnostic::is_internal_frame(f) && !MissingDep::says(e, f))
@@ -400,6 +409,9 @@ fn own_message(
         .collect();
     let mut said_end = false;
     let mut parts = Vec::with_capacity(frames.len());
+    // The same words without the end, kept apart as the message is made:
+    // what a renderer whose header says the end shows (R6-9).
+    let mut beside_end = Vec::with_capacity(frames.len());
     for (text, is_end) in &frames {
         if *is_end && let Some(end) = end {
             // A second exit frame (a timeout over the killed child's
@@ -414,8 +426,37 @@ fn own_message(
         // again, beside the source's own frame. Nothing is cut by comparing
         // one frame's text with another's.
         parts.push(text);
+        beside_end.push(text.as_str());
     }
-    parts.join(": ")
+    let end = match (said_end, beside_end.is_empty()) {
+        (false, _) => EndIn::Absent,
+        (true, true) => EndIn::Alone,
+        (true, false) => EndIn::Beside(beside_end.join(": ")),
+    };
+    OwnMessage {
+        message: parts.join(": "),
+        end,
+    }
+}
+
+/// What [`own_message`] said: the message, and where the process end is in
+/// it, known from the frame the end replaced, never read back from the text.
+struct OwnMessage {
+    message: String,
+    end: EndIn,
+}
+
+/// Where the process end is in an [`OwnMessage`].
+enum EndIn {
+    /// The message does not say it: no end was given, or no exit frame was
+    /// on the chain.
+    Absent,
+    /// The message is the end and nothing else
+    /// ([`FailureRecord::message_is_end`]).
+    Alone,
+    /// The end beside other frames' words: those words, joined as the
+    /// message joins them ([`FailureRecord::message_without_end`]).
+    Beside(String),
 }
 
 /// Every text `rec` holds, scrubbed. Runs before any cap ([`bound`]).
@@ -440,6 +481,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         more_causes: _,
         failed_in: _,
         timed_out: _,
+        message_is_end: _,
         cancelled: _,
         surface_top: _,
         streamed: _,
@@ -448,6 +490,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         left_behind: _,
         diagnostic,
         causes,
+        message_without_end,
         frozen_diff,
         exit,
         log,
@@ -481,6 +524,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
     for cause in causes {
         *cause = clean(cause);
     }
+    opt(message_without_end);
     // Line by line: a diff's lines each start with a marker, so a value
     // spanning lines never stood whole in its text either.
     if let Some(hcore::failure::FrozenDiff {
@@ -519,12 +563,17 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
 /// end kept), each identity field within [`FILE_CAP`] and the exit status
 /// within [`HINT_CAP`], and then the whole within [`RECORD_CAP`] — dropping
 /// causes from the end, then the snippet, the frozen diff and the hints,
-/// then cutting the message, and last cutting the identity fields, least
-/// telling first.
+/// then cutting the message, then its words without the end
+/// ([`FailureRecord::message_without_end`], within the message's cap
+/// already), and last cutting the identity fields, least telling first.
 fn bound(mut rec: FailureRecord) -> FailureRecord {
     rec.diagnostic = rec.diagnostic.bounded();
     // Causes `compact` counted rather than formatted were cut already.
     let mut cut = rec.more_causes > 0;
+    // The message's own words, said without the end: the message's cap.
+    if let Some(words) = &mut rec.message_without_end {
+        *words = bound_text(words, hcore::diagnostic::MESSAGE_CAP, &mut cut);
+    }
     for field in identity(&mut rec) {
         *field = bound_text(field, FILE_CAP, &mut cut);
     }
@@ -569,9 +618,13 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
         rec.diagnostic.message = bound_text(message, room, &mut cut);
     }
     // Only fields no per-field cap reaches together can still be over: the
-    // identity fields, each within its own cap, and the exit status.
+    // message's words without the end (cut with the message), the identity
+    // fields, each within its own cap, and the exit status.
     let mut over = rec.text_len().saturating_sub(RECORD_CAP);
     if over > 0 {
+        if let Some(words) = &mut rec.message_without_end {
+            over = shed(words, over, &mut cut);
+        }
         if let Some(exit) = &mut rec.exit {
             over = shed(&mut exit.status, over, &mut cut);
         }
@@ -1088,10 +1141,11 @@ mod tests {
                 .context(hplugin::diagnostic::DriverCall("driver run"))
                 .context(FailureSlot::default())
         };
-        assert_eq!(
-            of(&local(Exit::Code(3))).diagnostic.message,
-            "exit status 3"
-        );
+        let code = of(&local(Exit::Code(3)));
+        assert_eq!(code.diagnostic.message, "exit status 3");
+        // R6-7: said typed, where the message is made.
+        assert!(code.message_is_end && code.message_is_status(), "{code:?}");
+        assert_eq!(code.message_without_end, None);
         assert_eq!(
             of(&local(Exit::Signal(9))).diagnostic.message,
             "killed by signal 9 (SIGKILL)"
@@ -1099,7 +1153,9 @@ mod tests {
 
         let raised = anyhow::Error::new(Diagnostic::new(Stage::Run, "go vet found 2 issues"))
             .context(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))));
-        assert_eq!(of(&raised).diagnostic.message, "go vet found 2 issues");
+        let rec = of(&raised);
+        assert_eq!(rec.diagnostic.message, "go vet found 2 issues");
+        assert!(!rec.message_is_end && rec.message_without_end.is_none());
 
         let remote = anyhow::Error::new(RemoteProcessFailed::new(
             "--- FAIL: TestX\nexit status: 1".into(),
@@ -1108,6 +1164,8 @@ mod tests {
         let rec = of(&remote);
         assert_eq!(rec.diagnostic.message, "--- FAIL: TestX\nexit status: 1");
         assert_eq!(rec.exit.and_then(|x| x.code), Some(1));
+        // A cdylib's own text is the plugin's words, never the engine's end.
+        assert!(!rec.message_is_end && rec.message_without_end.is_none());
     }
 
     /// Only the exit frame is reworded: what a driver layered over the exit
@@ -1128,6 +1186,16 @@ mod tests {
              docker_build //app:img: select a builder with `builder = \"heph\"`: exit status 1"
         );
         assert!(!rec.message_is_status(), "{rec:?}");
+        // R6-9: the wrappers' words, apart from the end, as the message
+        // joins them: what a box under an `exit status 1` header shows.
+        assert_eq!(
+            rec.message_without_end.as_deref(),
+            Some(
+                "//fix:upper rewrites //fix:src in place, and it changed while it ran: \
+                 docker_build //app:img: select a builder with `builder = \"heph\"`"
+            )
+        );
+        assert!(!rec.message_is_end);
         assert_eq!(rec.exit.and_then(|x| x.code), Some(1));
 
         // A revision of the culprit's own that changed is said without its
@@ -1151,9 +1219,34 @@ mod tests {
             abandoned_after: None,
         })
         .context("its fixes were not written");
+        let rec = of(&timeout);
         assert_eq!(
-            of(&timeout).diagnostic.message,
+            rec.diagnostic.message,
             "its fixes were not written: timed out after 1s (its timeout)"
+        );
+        assert_eq!(
+            rec.message_without_end.as_deref(),
+            Some("its fixes were not written")
+        );
+    }
+
+    /// The words without the end are text the record holds: scrubbed as the
+    /// message is, and counted by [`FailureRecord::text_len`].
+    #[test]
+    fn message_without_end_is_scrubbed_and_counted() {
+        let e = anyhow::Error::new(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))))
+            .context("token SECRET-VALUE-1 refused");
+        let scrub = Scrub::new(["SECRET-VALUE-1".to_owned()]);
+        let rec = compact(&e, &target("//p:t"), &addr("//p:t"), &scrub);
+        assert_eq!(
+            rec.message_without_end.as_deref(),
+            Some("token [redacted] refused")
+        );
+        let mut bare = rec.clone();
+        bare.message_without_end = None;
+        assert_eq!(
+            rec.text_len(),
+            bare.text_len() + "token [redacted] refused".len()
         );
     }
 
@@ -1406,6 +1499,7 @@ mod tests {
         d = d.with_hint(Hint::new(HintKind::Other, s("hint")));
         let mut inner = FailureRecord::new(d);
         inner.causes = vec![s("cause")];
+        inner.message_without_end = Some(s("without_end"));
         inner.frozen_diff = Some(FrozenDiff::from_iter([DiffLine::new(
             DiffOp::Added,
             s("diff"),
@@ -1423,7 +1517,7 @@ mod tests {
         });
         // The fixture has teeth: every field holds the secret going in.
         let planted = format!("{inner:?}").matches(secret).count();
-        assert_eq!(planted, 10, "{inner:?}");
+        assert_eq!(planted, 11, "{inner:?}");
 
         let tf = TargetFailure::new(addr("//p:t")).with_record(Arc::new(inner));
         let rec = compact(

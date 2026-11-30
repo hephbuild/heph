@@ -1113,6 +1113,7 @@ mod tests {
         .expect("log");
         // As compact records a process failure with no diagnostic.
         let mut r = rec(addr, "exit status 1");
+        r.message_is_end = true;
         r.failed_in = FailedIn::Exec;
         r.exit = Some(ExitData {
             code: Some(1),

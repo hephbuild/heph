@@ -384,11 +384,15 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
         .collect();
     assert_eq!(
         keys.len(),
-        16,
-        "addr, file, slot, stage, message, location, hints, causes, truncated, hashin, \
-         failed_at, log, log_lines, log_replaced, out, fixes: {json}"
+        18,
+        "addr, file, slot, stage, message, location, hints, causes, truncated, \
+         message_is_end, message_without_end, hashin, failed_at, log, log_lines, \
+         log_replaced, out, fixes: {json}"
     );
     assert_eq!(json["stage"], "run", "{json}");
+    // A plain exit's message is its end, said typed (R6-7).
+    assert_eq!(json["message_is_end"], true, "{json}");
+    assert!(json["message_without_end"].is_null(), "{json}");
     assert_eq!(json["file"], serde_json::Value::Null, "{json}");
     assert!(json["fixes"].is_null(), "{json}");
 
