@@ -638,6 +638,13 @@ impl Lsp {
         self.request("textDocument/definition", params)
     }
 
+    fn document_symbols(&mut self, uri: &str) -> Value {
+        self.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": uri}}),
+        )
+    }
+
     /// The resolver's classification of the cursor (test support).
     fn explain(&mut self, doc: &Doc) -> Value {
         let params = self.at(doc);
@@ -1284,13 +1291,12 @@ fn driver_kwargs_document_evaluates_with_no_diagnostic() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
     // Each answer below needs the file to evaluate: the open document's
-    // provenance, the listing, and the declaring call.
-    let hover_doc = lsp.open(
-        "tools/BUILD",
-        &KWARGS_BUILD.replace("lib(\"a\"", "li│b(\"a\""),
-    );
-    let text = hover_text(&lsp.hover(&hover_doc));
-    assert!(text.contains("//tools:a"), "the call's targets: {text}");
+    // symbols, the listing, and the declaring call.
+    let names: Vec<String> = syms(&lsp.document_symbols(&doc.uri))
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["//tools:a"], "the call's targets");
     let doc = lsp.open("user/BUILD", "x = [\"//tools:│\"]\n");
     assert_eq!(labels(&lsp.completion(&doc)), vec!["//tools:a"]);
     let doc = lsp.open("user/BUILD", "x = [\"//tools:│a\"]\n");
@@ -1349,8 +1355,11 @@ fn driver_kwargs_reach_evaluation_when_the_registry_lands_late() {
     );
     let diagnostics = lsp.last_diagnostics(&early).expect("diagnostics published");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let text = hover_text(&lsp.hover(&early));
-    assert!(text.contains("//tools:a"), "the call's targets: {text}");
+    let names: Vec<String> = syms(&lsp.document_symbols(&early.uri))
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["//tools:a"], "the call's targets");
 }
 
 #[test]
@@ -1569,10 +1578,169 @@ fn initialize_keeps_stock_capabilities_and_adds_formatting() {
         "{caps}"
     );
     assert_eq!(caps["positionEncoding"], json!("utf-16"), "{caps}");
-    assert!(
-        caps.get("documentSymbolProvider").is_none(),
-        "off until implemented"
+    assert_eq!(caps["documentSymbolProvider"], json!(true), "{caps}");
+}
+
+/// A document symbol reduced to what an editor shows.
+#[derive(Debug, PartialEq)]
+struct Sym {
+    name: String,
+    detail: String,
+    kind: u64,
+    /// `[start line, start char, end line, end char]`.
+    range: [u64; 4],
+    children: Vec<String>,
+}
+
+fn sym(name: &str, detail: &str, kind: u64, range: [u64; 4], children: &[&str]) -> Sym {
+    Sym {
+        name: name.to_string(),
+        detail: detail.to_string(),
+        kind,
+        range,
+        children: children.iter().map(|c| c.to_string()).collect(),
+    }
+}
+
+fn syms(result: &Value) -> Vec<Sym> {
+    let num = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("a number: {v}"));
+    let text = |v: &Value| {
+        v.as_str()
+            .unwrap_or_else(|| panic!("a string: {v}"))
+            .to_string()
+    };
+    result
+        .as_array()
+        .unwrap_or_else(|| panic!("an array of symbols: {result}"))
+        .iter()
+        .map(|s| {
+            let (start, end) = (&s["range"]["start"], &s["range"]["end"]);
+            assert_eq!(s["range"], s["selectionRange"], "{s}");
+            let children = s["children"]
+                .as_array()
+                .map(|cs| {
+                    cs.iter()
+                        .map(|c| {
+                            assert_eq!(c["range"], s["range"], "inside its parent: {c}");
+                            text(&c["name"])
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Sym {
+                name: text(&s["name"]),
+                detail: text(&s["detail"]),
+                kind: num(&s["kind"]),
+                range: [
+                    num(&start["line"]),
+                    num(&start["character"]),
+                    num(&end["line"]),
+                    num(&end["character"]),
+                ],
+                children,
+            }
+        })
+        .collect()
+}
+
+const FUNCTION: u64 = 12;
+const OBJECT: u64 = 19;
+
+#[test]
+fn document_symbols_list_each_declared_target() {
+    let mut lsp = Lsp::start();
+    // The loaded `target()` call sits on line 1 of its own file: it must not
+    // show up as a symbol of the BUILD file.
+    lsp.write(
+        "defs/rules.star",
+        "def tool(name):\n    return target(name = name, driver = \"exec\")\n",
     );
+    let doc = lsp.open(
+        "app/BUILD",
+        "load(\"//defs/rules.star\", \"tool\")\n\
+         \n\
+         def pair(prefix):\n    \
+             target(name = prefix + \"_a\", driver = \"exec\")\n    \
+             target(name = prefix + \"_b\", driver = \"exec\")\n\
+         \n\
+         pair(\"p\")\n\
+         tool(\"go\")\n\
+         s = \"🙂\"; target(name = \"emoji\", driver = \"exec\")\n\
+         for n in [\"x\", \"y\"]:\n    \
+             target(name = n, driver = \"exec\")\n\
+         target(\n    name = \"multi\",\n    driver = \"exec\",\n)\n",
+    );
+    assert_eq!(
+        syms(&lsp.document_symbols(&doc.uri)),
+        vec![
+            // A macro that declared two targets: grouped under the call.
+            sym(
+                "pair(\"p\")",
+                "2 targets",
+                FUNCTION,
+                [6, 0, 6, 9],
+                &["//app:p_a", "//app:p_b"],
+            ),
+            // A loaded macro that declared one: flat, named by the address.
+            sym("//app:go", "tool(\"go\")", OBJECT, [7, 0, 7, 10], &[]),
+            // The emoji is two UTF-16 units: the range is in the client's.
+            sym(
+                "//app:emoji",
+                "target(name = \"emoji\", driver = \"exec\")",
+                OBJECT,
+                [8, 10, 8, 49],
+                &[],
+            ),
+            // A loop: one call site, two targets.
+            sym(
+                "target(name = n, driver = \"exec\")",
+                "2 targets",
+                FUNCTION,
+                [10, 4, 10, 37],
+                &["//app:x", "//app:y"],
+            ),
+            // A call over several lines: its label on one.
+            sym(
+                "//app:multi",
+                "target(name = \"multi\", driver = \"exec\")",
+                OBJECT,
+                [11, 0, 14, 1],
+                &[],
+            ),
+        ]
+    );
+}
+
+/// A document that does not evaluate answers `[]`, not the last good
+/// evaluation's spans; fixing it brings the symbols back. A document that is
+/// not open has none.
+#[test]
+fn document_symbols_follow_the_last_evaluation() {
+    let mut lsp = Lsp::start();
+    let doc = lsp.open("BUILD", "target(name = \"a\", driver = \"exec\")\n");
+    assert_eq!(syms(&lsp.document_symbols(&doc.uri)).len(), 1);
+
+    let broken = lsp.change(
+        &doc,
+        "fail(\"boom\")\ntarget(name = \"a\", driver = \"exec\")\n",
+    );
+    assert_eq!(lsp.document_symbols(&broken.uri), json!([]));
+
+    let fixed = lsp.change(
+        &broken,
+        "target(name = \"a\", driver = \"exec\")\ntarget(name = \"b\", driver = \"exec\")\n",
+    );
+    let names: Vec<String> = syms(&lsp.document_symbols(&fixed.uri))
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["//:a", "//:b"]);
+
+    lsp.close(&fixed);
+    assert_eq!(lsp.document_symbols(&fixed.uri), json!([]));
+    lsp.write("other/BUILD", "target(name = \"c\", driver = \"exec\")\n");
+    let unopened = lsp.uri("other/BUILD");
+    assert_eq!(lsp.document_symbols(&unopened), json!([]));
 }
 
 #[test]

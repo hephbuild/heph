@@ -398,8 +398,10 @@ impl LspContext for HephLspContext {
         // diagnostics (they would be noisy while typing).
         let pkg = pkg_of(&self.root, &path);
         if let Ok(result) = eval_parsed(ast.clone(), &pkg, &self.loader()) {
-            self.shared
-                .set_index(uri.clone(), DocIndex::build(&result, &pkg, content));
+            self.shared.set_index(
+                uri.clone(),
+                DocIndex::build(&result, &pkg, &filename, content),
+            );
         } else {
             self.shared
                 .set_index(uri.clone(), DocIndex::unevaluated(content));
@@ -679,7 +681,7 @@ mod tests {
 
         let index = ctx.shared.index(&uri).expect("index");
         assert!(
-            index.call_targets.is_empty(),
+            index.declaring_calls.is_empty(),
             "a failed eval yields no provenance"
         );
         // The loaded names come from the parse, not the evaluation.
