@@ -88,11 +88,9 @@ anything `get_stabbied` would reject:
   `StableHook`, `StableLogSink`, `StableSupervisor`, `StableRunnerHost`,
   `StableRunner`.
 - Add, remove, or reorder a field on a `#[stabby::stabby]` struct: `StableAddr`,
-  `StableArg`, `CallbackFailure`, `NamedDriver`, `NamedFunction`, `NamedHook`,
-  `NamedRunner`, `PluginComponents`.
-- Add, remove, or reorder a variant, or a variant's field, on a
-  `#[stabby::stabby]` enum: `NoteDepOutcome`, `ResultOutcome`, `QueryOutcome`,
-  `StatesOutcome`, `CallbackTyped`.
+  `StableArg`, `NoteDepOutcome`, `ResultOutcome`, `QueryOutcome`,
+  `StatesOutcome`, `NamedDriver`, `NamedFunction`, `NamedHook`, `NamedRunner`,
+  `PluginComponents`.
 - Change a `dynptr!` / type-alias: `DynRead`, `DynArtifact`, `DynItemStream`,
   `DynExecutor`, `DynProvider`, `DynManagedDriver`, `DynFunctionRegistry`,
   `DynPluginFunctions`, `DynHook`, `DynLogSink`, `DynSupervisor`, `DynRunnerHost`,
@@ -259,16 +257,18 @@ skipped in silence.
     frame. A cycle path over 1024 addresses, or with one that does not
     decode, crosses as a path-less cycle.
   - What the receiver keeps of a chain, whichever side sent it and over
-    whichever carrier (an `Error`, a `CallbackFailure`, the supervisor's and
-    a runner's frame lists): every decode ends in one rebuild
+    whichever carrier (an `Error` in a frame, or one encoded alone in a
+    callback outcome, a supervisor's or a runner's reply): every decode ends
+    in one rebuild
     (`convert::rebuild_chain`), which holds each list (`frames`, `causes`)
     to `CHAIN_FRAMES_CAP` (64). A longer list keeps its 32 outermost and 32
     innermost frames, with a typed `hplugin::error::FramesElided { count }`
     frame between them (`… N frames elided`). The texts come to at most
     `CHAIN_BYTES_CAP` (256 KiB) in all; over it, each text is cut to an
-    equal share, marked `…`. A `hexecrunner::wire` reply whose frame count
+    equal share, marked `…`. A `hexecrunner::wire` reply whose error length
     is larger than its bytes could hold is refused before anything is
-    allocated. An error with no frame and no typed arm is never a success,
+    allocated, and encoded bytes that do not decode are an error that says
+    so, never a success. An error with no frame and no typed arm is never a success,
     nor an empty text: it rebuilds as `convert::UNSPECIFIED_ERROR`
     ("unspecified error: the plugin seam carried no text"). A sender needs
     nothing of this; it is how a host or an SDK of this version reads what
@@ -289,16 +289,18 @@ skipped in silence.
     `restates_source` (8) says the diagnostic says all of the error under
     it, so the host shows none of the frames under it as its causes.
   - The four executor callback outcomes (`NoteDepOutcome`, `ResultOutcome`,
-    `QueryOutcome`, `StatesOutcome`) are `#[repr(C, u8)]` enums, `Ok { .. }`
-    or `Err(CallbackFailure)`. A `CallbackFailure` is a wire `Error` in
-    stabby types: `typed: CallbackTyped` (`Untyped`, `Cycle { path }` or
-    `Cancelled`), `frames` and `causes`. The guest holds a cycle's path to a
-    wire path's bounds, and falls back to a cycle through the asked address
+    `QueryOutcome`, `StatesOutcome`) are `{ ok, error, <payload> }`, their
+    `cycle`, `cancelled` and `message` fields gone: `error` (`SVec<u8>`,
+    empty when `ok`) is a protobuf-encoded `Error`, decoded as any wire
+    error is, so a cycle (with its path) and a cancel cross as themselves.
+    A host diagnostic is not sent typed through a callback: the guest names
+    the callback in a diagnostic of its own, with the host's chain as its
+    causes. A cycle whose path is not kept is one through the asked address
     for `note_dep` / `result`.
   - The supervisor's `track`, `untrack` and `register_fuse_root` reply with
-    the error's frames (`SVec<SString>`, empty on success), and a runner's
-    `PrepareReply::Err` / `RunnerReply::Err` carry its frames (a count, then
-    each frame).
+    an encoded `Error` (`SVec<u8>`, empty on success), and a runner's
+    `PrepareReply::Err` / `RunnerReply::Err` carry an encoded `Error` (its
+    length, then its bytes; opaque to `hexecrunner`).
 
   The outcomes and the supervisor's replies are layout changes stabby's
   check sees. A 0.21 plugin's error would decode as an empty chain, so

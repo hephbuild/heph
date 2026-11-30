@@ -218,8 +218,8 @@ fn callback_cycle_returns_as_kind_cycle() {
 /// A cycle behind a context of the host's own keeps both through every
 /// callback: the guest's error names both of the host's ends under the
 /// host's text, not only the address it asked for (CQ-4). The path crosses
-/// typed both ways (the callback outcome's `CallbackTyped::Cycle`, the
-/// reply's `Error` cycle arm), so an address whose text does not parse back
+/// typed both ways (the cycle arm of the callback outcome's wire `Error` and
+/// of the reply's), so an address whose text does not parse back
 /// as one (`//dep:not an addr`) is still on it (U44).
 #[test]
 fn callback_cycle_keeps_the_hosts_chain() {
@@ -333,31 +333,34 @@ fn callback_cycle_out_of_bounds_is_not_kept() {
 /// themselves, with the host's frames above and below them as they came.
 #[test]
 fn a_callback_failure_crosses_on_frame_for_frame() {
-    use hplugin_stabby::abi::{CallbackFailure, CallbackTyped, StableAddr};
-    use plugin_abi::convert::{ChainFrames, Typed, chain_frames, error_from_pb_of, error_to_pb};
+    use plugin_abi::convert::{
+        ChainFrames, Typed, addr_to_pb, chain_frames, error_from_pb_of, error_to_pb,
+    };
+    use plugin_abi::pb;
     use plugin_abi::pb::error::Typed as WireTyped;
-    fn svec(v: &[&str]) -> stabby::vec::Vec<stabby::string::String> {
-        v.iter().map(|s| stabby::string::String::from(*s)).collect()
-    }
     fn texts(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
     }
+    // The host's wire error, encoded as an outcome carries it.
     let failed = |typed, frames: &[&str], causes: &[&str]| {
+        let sent = pb::Error {
+            kind: Some(pb::error::Kind::Other.into()),
+            typed,
+            frames: texts(frames),
+            causes: texts(causes),
+            ..Default::default()
+        };
         super::callback_failed(
             "note_dep",
             Some("cb"),
             Some(&dep()),
-            CallbackFailure {
-                typed,
-                frames: svec(frames),
-                causes: svec(causes),
-            },
+            &buffa::Message::encode_to_vec(&sent),
         )
     };
 
     // Untyped: the host sends its whole chain as frames.
     let host = ["host resolving //dep:x", "", "io: refused"];
-    let err = failed(CallbackTyped::Untyped, &host, &[]);
+    let err = failed(None, &host, &[]);
     let wire = error_to_pb(&err);
     assert!(
         matches!(wire.typed, Some(WireTyped::Diagnostic(_))),
@@ -378,10 +381,12 @@ fn a_callback_failure_crosses_on_frame_for_frame() {
     );
 
     // Cycle: the path crosses typed, the frames around it as they came.
-    let ends = [dep(), dep_y()];
-    let path = ends.iter().map(StableAddr::from).collect();
+    let path = [dep(), dep_y()].iter().map(addr_to_pb).collect();
     let err = failed(
-        CallbackTyped::Cycle { path },
+        Some(WireTyped::Cycle(Box::new(pb::error::Cycle {
+            path,
+            ..Default::default()
+        }))),
         &["host resolving //dep:x"],
         &["", "io: refused"],
     );
@@ -396,7 +401,11 @@ fn a_callback_failure_crosses_on_frame_for_frame() {
     assert_eq!(wire.causes, ["", "io: refused"]);
 
     // Cancelled: typed, its frames kept.
-    let err = failed(CallbackTyped::Cancelled, &["waiting on //dep:x"], &[""]);
+    let err = failed(
+        Some(WireTyped::Cancelled(Box::default())),
+        &["waiting on //dep:x"],
+        &[""],
+    );
     assert!(is_cancelled(&err), "{err:#}");
     assert!(find_diagnostic(&err).is_none(), "{err:#}");
     let wire = error_to_pb(&err);

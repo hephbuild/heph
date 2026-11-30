@@ -37,18 +37,17 @@ pub struct PrepareRequest {
     pub tty: bool,
 }
 
-/// The reply. An error crosses as its chain's frames, each one frame's own
-/// text, outermost first, rather than as a type: the plugin rebuilds the
-/// chain from them, one context per frame, and nothing on either side
-/// matches on it. No frame is joined, split or dropped, an empty one
-/// included.
+/// The reply. An error crosses as a protobuf-encoded `plugin.v1.Error`, the
+/// shape every error crosses the plugin seam in; to this crate it is opaque
+/// bytes, which the receiver decodes as it decodes any wire error (its
+/// typed error as itself, its frames one for one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareReply {
     Ok {
         rewrite: SpecRewrite,
         supplies_environment: bool,
     },
-    Err(Vec<String>),
+    Err(Vec<u8>),
 }
 
 /// One `prepare` on a **plugin-exported runner**, crossing the seam the other
@@ -76,12 +75,12 @@ pub struct RunnerRequest {
 }
 
 /// The reply. `supplies_environment` is not here: it is a separate sync ABI
-/// method, constant per runner rather than per exec. An error crosses as its
-/// chain's frames, as [`PrepareReply::Err`]'s does.
+/// method, constant per runner rather than per exec. An error crosses as an
+/// encoded `plugin.v1.Error`, as [`PrepareReply::Err`]'s does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerReply {
     Ok(SpecRewrite),
-    Err(Vec<String>),
+    Err(Vec<u8>),
 }
 
 impl RunnerRequest {
@@ -117,9 +116,9 @@ impl RunnerReply {
                 out.push(1);
                 put_rewrite(&mut out, rewrite);
             }
-            Self::Err(frames) => {
+            Self::Err(error) => {
                 out.push(0);
-                put_frames(&mut out, frames);
+                put(&mut out, error);
             }
         }
         out
@@ -130,38 +129,9 @@ impl RunnerReply {
         if r.bool()? {
             Ok(Self::Ok(read_rewrite(&mut r)?))
         } else {
-            Ok(Self::Err(read_frames(&mut r)?))
+            Ok(Self::Err(r.bytes()?.to_vec()))
         }
     }
-}
-
-/// An error's frames: a count, then each frame.
-fn put_frames(out: &mut Vec<u8>, frames: &[String]) {
-    put_u32(out, frames.len());
-    for f in frames {
-        put(out, f.as_bytes());
-    }
-}
-
-/// The frames as sent, every one: a count the bytes left cannot hold (each
-/// frame is at least its 4-byte length) is refused before anything is
-/// allocated, so the list is never larger than the buffer it came in. The
-/// count and byte caps are the rebuild's (`plugin_abi::convert::rebuild_chain`,
-/// where every reply's frames end): it keeps the outermost and innermost
-/// frames and counts the rest in a typed marker.
-fn read_frames(r: &mut Reader<'_>) -> anyhow::Result<Vec<String>> {
-    let n = r.u32()?;
-    if n > r.left() / 4 {
-        anyhow::bail!(
-            "exec-runner wire: {n} frames announced, {} bytes left",
-            r.left()
-        );
-    }
-    let mut frames = Vec::with_capacity(n);
-    for _ in 0..n {
-        frames.push(r.string()?);
-    }
-    Ok(frames)
 }
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -188,11 +158,6 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, at: 0 }
-    }
-
-    /// The bytes not read yet.
-    fn left(&self) -> usize {
-        self.buf.len().saturating_sub(self.at)
     }
 
     fn take(&mut self, n: usize) -> anyhow::Result<&'a [u8]> {
@@ -319,9 +284,9 @@ impl PrepareReply {
                 put_rewrite(&mut out, rewrite);
                 out.push(u8::from(*supplies_environment));
             }
-            Self::Err(frames) => {
+            Self::Err(error) => {
                 out.push(0);
-                put_frames(&mut out, frames);
+                put(&mut out, error);
             }
         }
         out
@@ -337,7 +302,7 @@ impl PrepareReply {
                 supplies_environment,
             })
         } else {
-            Ok(Self::Err(read_frames(&mut r)?))
+            Ok(Self::Err(r.bytes()?.to_vec()))
         }
     }
 }
@@ -444,16 +409,9 @@ mod tests {
             supplies_environment: true,
         };
         assert_eq!(PrepareReply::decode(&ok.encode()).expect("decode"), ok);
-        for frames in [
-            vec![],
-            vec!["boom".to_string()],
-            vec![
-                "preparing //p:r".to_string(),
-                String::new(),
-                "a: b".to_string(),
-            ],
-        ] {
-            let err = PrepareReply::Err(frames);
+        // The error is opaque bytes here, any of them, a NUL included.
+        for error in [vec![], vec![8, 1], vec![0, 0xff, b'a', 0]] {
+            let err = PrepareReply::Err(error);
             assert_eq!(PrepareReply::decode(&err.encode()).expect("decode"), err);
         }
     }
@@ -474,16 +432,8 @@ mod tests {
     fn a_runner_reply_round_trips_both_ways() {
         let ok = RunnerReply::Ok(rewrite());
         assert_eq!(RunnerReply::decode(&ok.encode()).expect("decode"), ok);
-        for frames in [
-            vec![],
-            vec!["no such image".to_string()],
-            vec![
-                "pulling x".to_string(),
-                String::new(),
-                "registry: denied".to_string(),
-            ],
-        ] {
-            let err = RunnerReply::Err(frames);
+        for error in [vec![], vec![8, 1], vec![0, 0xff, b'a', 0]] {
+            let err = RunnerReply::Err(error);
             assert_eq!(RunnerReply::decode(&err.encode()).expect("decode"), err);
         }
     }
@@ -507,14 +457,14 @@ mod tests {
         }
     }
 
-    /// An error reply cut short, or announcing more frames than its bytes
-    /// hold, is refused, both ways, before the frames are allocated.
+    /// An error reply cut short, or announcing more bytes than it holds, is
+    /// refused, both ways, before anything is allocated.
     #[test]
     fn a_truncated_error_reply_is_refused() {
-        let frames = vec!["pulling x".to_string(), "registry: denied".to_string()];
+        let error = b"an encoded error".to_vec();
         let replies = [
-            PrepareReply::Err(frames.clone()).encode(),
-            RunnerReply::Err(frames).encode(),
+            PrepareReply::Err(error.clone()).encode(),
+            RunnerReply::Err(error).encode(),
         ];
         for full in &replies {
             for cut in [1, 4, full.len() / 2, full.len() - 1] {
@@ -525,12 +475,11 @@ mod tests {
                 );
             }
         }
-        // A count far over the bytes: an `Err` tag, then u32::MAX frames
-        // with nothing after.
+        // A length far over the bytes: an `Err` tag, then u32::MAX bytes
+        // announced with nothing after.
         let mut lying = vec![0u8];
         lying.extend_from_slice(&u32::MAX.to_le_bytes());
-        let err = PrepareReply::decode(&lying).expect_err("refused");
-        assert!(format!("{err:#}").contains("frames announced"), "{err:#}");
+        PrepareReply::decode(&lying).expect_err("refused");
         RunnerReply::decode(&lying).expect_err("refused");
     }
 }

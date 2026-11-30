@@ -16,8 +16,9 @@ use stabby::string::String as SString;
 use stabby::vec::Vec as SVec;
 
 /// Forwards tracker calls to the host across the stable ABI. The host encodes an
-/// error as its chain's frames (none = success); they are rebuilt here, one
-/// context each, so the plugin-side warning carries the host's real context.
+/// error as a wire `Error` (no bytes = success); it is decoded here as any wire
+/// error is, its chain rebuilt one context per frame, so the plugin-side
+/// warning carries the host's real context.
 struct HostSink {
     sup: DynSupervisor,
 }
@@ -28,16 +29,19 @@ impl std::fmt::Debug for HostSink {
     }
 }
 
-/// Turn an ABI reply into a `Result`: no frame is success, and the host's
-/// frames are its error's chain, rebuilt frame for frame.
-fn decode(reply: SVec<SString>) -> anyhow::Result<()> {
+/// Turn an ABI reply into a `Result`: no bytes is success, and any others are
+/// the host's encoded wire `Error`
+/// ([`error_from_bytes`](plugin_abi::convert::error_from_bytes)).
+fn decode(reply: SVec<u8>) -> anyhow::Result<()> {
     if reply.is_empty() {
         return Ok(());
     }
-    Err(
-        plugin_abi::convert::ChainFrames::untyped(reply.iter().map(|f| f.to_string()).collect())
-            .rebuild(),
-    )
+    Err(plugin_abi::convert::error_from_bytes(
+        &reply,
+        hplugin::diagnostic::Stage::Run,
+        None,
+        None,
+    ))
 }
 
 impl SupervisorSink for HostSink {
@@ -78,21 +82,24 @@ mod tests {
     use std::sync::Mutex;
 
     /// Stands in for the host: records the calls that crossed the seam, and can be
-    /// told to answer with an error (the host's tracker failing), as its
-    /// chain's frames.
+    /// told to answer with an error (the host's tracker failing), as an
+    /// encoded wire `Error`.
     struct RecordingSupervisor {
         calls: &'static Mutex<Vec<String>>,
-        error: &'static [&'static str],
+        error: Option<fn() -> anyhow::Error>,
     }
 
     impl RecordingSupervisor {
-        fn reply(&self) -> SVec<SString> {
-            self.error.iter().map(|f| SString::from(*f)).collect()
+        fn reply(&self) -> SVec<u8> {
+            match self.error {
+                None => SVec::new(),
+                Some(error) => SVec::from(plugin_abi::convert::error_bytes(&error()).as_slice()),
+            }
         }
     }
 
     impl StableSupervisor for RecordingSupervisor {
-        extern "C" fn track(&self, pgid: i32) -> SVec<SString> {
+        extern "C" fn track(&self, pgid: i32) -> SVec<u8> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -100,7 +107,7 @@ mod tests {
             self.reply()
         }
 
-        extern "C" fn untrack(&self, pgid: i32) -> SVec<SString> {
+        extern "C" fn untrack(&self, pgid: i32) -> SVec<u8> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -108,7 +115,7 @@ mod tests {
             self.reply()
         }
 
-        extern "C" fn register_fuse_root(&self, root: SString) -> SVec<SString> {
+        extern "C" fn register_fuse_root(&self, root: SString) -> SVec<u8> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -126,7 +133,7 @@ mod tests {
         static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let sink = supervisor_sink(wrap(RecordingSupervisor {
             calls: &CALLS,
-            error: &[],
+            error: None,
         }));
 
         sink.track(4242).expect("track");
@@ -149,7 +156,11 @@ mod tests {
         static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let sink = supervisor_sink(wrap(RecordingSupervisor {
             calls: &CALLS,
-            error: &["tracking pgid 7", "", "process supervisor unavailable"],
+            error: Some(|| {
+                anyhow::anyhow!("process supervisor unavailable")
+                    .context("")
+                    .context("tracking pgid 7")
+            }),
         }));
 
         // The host's chain comes back frame for frame, an empty frame

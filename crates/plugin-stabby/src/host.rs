@@ -2,10 +2,10 @@
 //! a loaded plugin can call back via direct stabby vtable dispatch.
 
 use crate::abi::{
-    CallbackFailure, CallbackTyped, DynArtifact, DynExecutor, DynFunctionRegistry, DynLogSink,
-    DynRead, DynRunnerHost, DynSupervisor, NoteDepOutcome, QueryOutcome, ResultOutcome, StableAddr,
-    StableArtifactContent, StableExecutor, StableFunctionRegistry, StableLogSink, StableRead,
-    StableRunnerHost, StableSupervisor, StatesOutcome,
+    DynArtifact, DynExecutor, DynFunctionRegistry, DynLogSink, DynRead, DynRunnerHost,
+    DynSupervisor, NoteDepOutcome, QueryOutcome, ResultOutcome, StableAddr, StableArtifactContent,
+    StableExecutor, StableFunctionRegistry, StableLogSink, StableRead, StableRunnerHost,
+    StableSupervisor, StatesOutcome,
 };
 use crate::seam::{encode_svec, panic_text};
 use crate::vtable::dynify;
@@ -143,39 +143,26 @@ impl HostSupervisor {
     }
 }
 
-/// Each of `frames` as a stable string, in order.
-fn stable_frames(frames: Vec<String>) -> SVec<SString> {
-    frames.iter().map(|f| SString::from(f.as_str())).collect()
-}
-
 /// Encode a supervisor call's outcome for the seam: empty on success, else
-/// the error's frames, each its own text
-/// ([`chain_frames`](convert::chain_frames)). An error is never empty, so
-/// never read as success: a chain with no frame is sent as
-/// [`UNSPECIFIED_ERROR`](convert::UNSPECIFIED_ERROR).
-fn sup_result(r: anyhow::Result<()>) -> SVec<SString> {
+/// the error as an encoded wire `Error` ([`error_bytes`](convert::error_bytes)),
+/// which is never empty, so never read as success.
+fn sup_result(r: anyhow::Result<()>) -> SVec<u8> {
     match r {
         Ok(()) => SVec::new(),
-        Err(e) => {
-            let mut frames = convert::chain_frames(&e, None).frames;
-            if frames.is_empty() {
-                frames.push(convert::UNSPECIFIED_ERROR.to_owned());
-            }
-            stable_frames(frames)
-        }
+        Err(e) => SVec::from(convert::error_bytes(&e).as_slice()),
     }
 }
 
 impl StableSupervisor for HostSupervisor {
-    extern "C" fn track(&self, pgid: i32) -> SVec<SString> {
+    extern "C" fn track(&self, pgid: i32) -> SVec<u8> {
         sup_result(hproc::process_supervisor::tracker().track(pgid))
     }
 
-    extern "C" fn untrack(&self, pgid: i32) -> SVec<SString> {
+    extern "C" fn untrack(&self, pgid: i32) -> SVec<u8> {
         sup_result(hproc::process_supervisor::tracker().untrack(pgid))
     }
 
-    extern "C" fn register_fuse_root(&self, root: SString) -> SVec<SString> {
+    extern "C" fn register_fuse_root(&self, root: SString) -> SVec<u8> {
         sup_result(
             hproc::process_supervisor::tracker()
                 .register_fuse_root(std::path::PathBuf::from(root.to_string())),
@@ -445,8 +432,8 @@ impl StableFunctionRegistry for HostFunctionRegistry {
             };
             match res {
                 Ok(resp) => frame_bytes(Body::from(resp)),
-                // Typed when it is a cancel or a cycle, like an executor
-                // callback's (`CallbackFailure`).
+                // The wire `Error`, typed when it is a cancel, a cycle or a
+                // diagnostic.
                 Err(e) => frame_bytes(Body::from(convert::error_to_pb(&e))),
             }
         };
@@ -495,9 +482,7 @@ impl StableRunnerHost for HostRunnerHost {
         let fut = async move {
             let reply = match run_prepare(bytes).await {
                 Ok(outcome) => hexecrunner::wire::PrepareReply::ok(outcome),
-                Err(e) => {
-                    hexecrunner::wire::PrepareReply::Err(convert::chain_frames(&e, None).frames)
-                }
+                Err(e) => hexecrunner::wire::PrepareReply::Err(convert::error_bytes(&e)),
             };
             SVec::from(reply.encode().as_slice())
         };
@@ -507,7 +492,7 @@ impl StableRunnerHost for HostRunnerHost {
             fut,
             |m| {
                 SVec::from(
-                    hexecrunner::wire::PrepareReply::Err(vec![m])
+                    hexecrunner::wire::PrepareReply::Err(text_error_bytes(m))
                         .encode()
                         .as_slice(),
                 )
@@ -559,14 +544,58 @@ impl HostExecutor {
     }
 }
 
+/// An encoded wire `Error` of one frame, `text`: a callback's panic payload.
+fn text_error_bytes(text: String) -> Vec<u8> {
+    buffa::Message::encode_to_vec(&plugin_abi::wire_error(pb::error::Kind::Other, text))
+}
+
+/// An executor callback's error as its outcome carries it: the encoded wire
+/// `Error` ([`callback_error_bytes`](convert::callback_error_bytes)).
+fn callback_error(e: &anyhow::Error) -> SVec<u8> {
+    SVec::from(convert::callback_error_bytes(e).as_slice())
+}
+
+/// A failed `result` outcome carrying `error`.
+fn result_failed(error: SVec<u8>) -> ResultOutcome {
+    ResultOutcome {
+        ok: false,
+        error,
+        artifacts: SVec::new(),
+    }
+}
+
+/// A failed `query` outcome carrying `error`.
+fn query_failed(error: SVec<u8>) -> QueryOutcome {
+    QueryOutcome {
+        ok: false,
+        error,
+        addrs: SVec::new(),
+    }
+}
+
+/// A failed `states_under` outcome carrying `error`.
+fn states_failed(error: SVec<u8>) -> StatesOutcome {
+    StatesOutcome {
+        ok: false,
+        error,
+        states: SVec::new(),
+    }
+}
+
 impl StableExecutor for HostExecutor {
     extern "C" fn note_dep(&self, addr: StableAddr) -> NoteDepOutcome {
         let parsed = Addr::from(&addr);
         // The engine's note_dep is a synchronous DepDag insert wrapped in a
         // ready future; drive it to completion without boxing a stabby future.
         match futures::executor::block_on(self.inner.note_dep(&parsed)) {
-            Ok(()) => NoteDepOutcome::Ok,
-            Err(e) => NoteDepOutcome::Err(CallbackFailure::of(&e)),
+            Ok(()) => NoteDepOutcome {
+                ok: true,
+                error: SVec::new(),
+            },
+            Err(e) => NoteDepOutcome {
+                ok: false,
+                error: callback_error(&e),
+            },
         }
     }
 
@@ -591,16 +620,20 @@ impl StableExecutor for HostExecutor {
                             }));
                         artifacts.push(handle);
                     }
-                    ResultOutcome::Ok { artifacts }
+                    ResultOutcome {
+                        ok: true,
+                        error: SVec::new(),
+                        artifacts,
+                    }
                 }
-                Err(e) => ResultOutcome::Err(CallbackFailure::of(&e)),
+                Err(e) => result_failed(callback_error(&e)),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
             "result",
             key,
             fut,
-            |m| ResultOutcome::Err(CallbackFailure::text(&m)),
+            |m| result_failed(SVec::from(text_error_bytes(m).as_slice())),
         )))
     }
 
@@ -616,23 +649,23 @@ impl StableExecutor for HostExecutor {
                 .and_then(plugin_abi::convert::matcher_from_pb)
             {
                 Ok(m) => m,
-                Err(e) => {
-                    return QueryOutcome::Err(CallbackFailure::of(&e.context("matcher decode")));
-                }
+                Err(e) => return query_failed(callback_error(&e.context("matcher decode"))),
             };
             let skip: Vec<String> = extra_skip.iter().map(|s| s.to_string()).collect();
             match inner.query(&matcher, &skip).await {
-                Ok(addrs) => QueryOutcome::Ok {
+                Ok(addrs) => QueryOutcome {
+                    ok: true,
+                    error: SVec::new(),
                     addrs: addrs.iter().map(|a| a.to_string().into()).collect(),
                 },
-                Err(e) => QueryOutcome::Err(CallbackFailure::of(&e)),
+                Err(e) => query_failed(callback_error(&e)),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
             "query",
             "",
             fut,
-            |m| QueryOutcome::Err(CallbackFailure::text(&m)),
+            |m| query_failed(SVec::from(text_error_bytes(m).as_slice())),
         )))
     }
 
@@ -641,60 +674,23 @@ impl StableExecutor for HostExecutor {
         let inner = Arc::clone(&self.inner);
         let fut = async move {
             match inner.states_under(&pkg).await {
-                Ok(states) => StatesOutcome::Ok {
+                Ok(states) => StatesOutcome {
+                    ok: true,
+                    error: SVec::new(),
                     states: states
                         .iter()
                         .map(|s| encode_svec(&convert::state_to_pb(s)))
                         .collect(),
                 },
-                Err(e) => StatesOutcome::Err(CallbackFailure::of(&e)),
+                Err(e) => states_failed(callback_error(&e)),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
             "states_under",
             prefix,
             fut,
-            |m| StatesOutcome::Err(CallbackFailure::text(&m)),
+            |m| states_failed(SVec::from(text_error_bytes(m).as_slice())),
         )))
-    }
-}
-
-impl CallbackFailure {
-    /// How an executor callback's error crosses back to the guest: typed as
-    /// a cycle (with its path) or a cancellation when it is one
-    /// ([`Typed::of`](convert::Typed::of)), so the plugin returns it as
-    /// itself, never as text; and the host's chain around it as frames and
-    /// causes ([`chain_frames`](convert::chain_frames)), each frame's own
-    /// text, so the guest never cuts anything out of a joined message. A
-    /// diagnostic is not typed here: the guest names the callback in its own
-    /// and puts the host's chain under it.
-    pub(crate) fn of(e: &anyhow::Error) -> Self {
-        use convert::Typed;
-        let typed = Typed::of(e).filter(|t| *t != Typed::Diagnostic);
-        // The cycle's path is read from the frame the chain is split at: its
-        // two ends, or one address for a target that depends on itself.
-        let (chain, path) = convert::chain_frames_with(e, typed, |f| {
-            f.downcast_ref::<hplugin::error::CycleError>().map(|c| {
-                let mut path = stabby::vec::Vec::new();
-                path.push(StableAddr::from(&c.from));
-                if c.to != c.from {
-                    path.push(StableAddr::from(&c.to));
-                }
-                path
-            })
-        });
-        let typed = match typed {
-            Some(Typed::Cycle) => CallbackTyped::Cycle {
-                path: path.flatten().unwrap_or_default(),
-            },
-            Some(Typed::Cancelled) => CallbackTyped::Cancelled,
-            Some(Typed::Diagnostic) | None => CallbackTyped::Untyped,
-        };
-        Self {
-            typed,
-            frames: stable_frames(chain.frames),
-            causes: stable_frames(chain.causes),
-        }
     }
 }
 
@@ -1073,16 +1069,13 @@ mod tests {
     }
 
     /// A host cycle in `note_dep` or `result` answers with its ends, typed in
-    /// the outcome's `Cycle { path }` (as `query`'s and `states_under`'s do),
-    /// the host's own frames above the cycle in `frames` and the cycle's cause
-    /// below it in `causes`. Without the path the guest knew only the address
-    /// it asked about.
+    /// the outcome's wire error as a `Cycle { path }` (as `query`'s and
+    /// `states_under`'s do), the host's own frames above the cycle in
+    /// `frames` and the cycle's cause below it in `causes`. Without the path
+    /// the guest knew only the address it asked about.
     #[test]
     fn note_dep_and_result_outcomes_carry_the_cycles_ends() {
-        use crate::abi::{
-            CallbackFailure, CallbackTyped, NoteDepOutcome, ResultOutcome, StableAddr,
-            StableExecutorDyn,
-        };
+        use crate::abi::{NoteDepOutcome, ResultOutcome, StableAddr, StableExecutorDyn};
         use futures::future::BoxFuture;
         use hmodel::htaddr::Addr;
         use hmodel::htpkg::PkgBuf;
@@ -1126,28 +1119,18 @@ mod tests {
 
         let exec = super::HostExecutor::wrap_inline(Arc::new(Cyclic));
         let asked = || StableAddr::from(&addr("x"));
-        let check = |f: &CallbackFailure, what: &str| {
-            match &f.typed {
-                CallbackTyped::Cycle { path } => {
-                    let path: Vec<Addr> = path.iter().map(Addr::from).collect();
-                    assert_eq!(path, ends(), "{what}");
-                }
-                CallbackTyped::Untyped | CallbackTyped::Cancelled => {
-                    panic!("{what}: expected a cycle")
-                }
-            }
-            assert_eq!(strings(&f.frames), ["host resolving //dep:x"], "{what}");
-            assert_eq!(strings(&f.causes), ["io: refused"], "{what}");
+        let check = |ok: bool, error: &SVec<u8>, what: &str| {
+            assert!(!ok, "{what}: expected the cycle");
+            let e = wire(error);
+            assert_eq!(cycle_path(&e, what), ends(), "{what}");
+            assert_eq!(e.frames, ["host resolving //dep:x"], "{what}");
+            assert_eq!(e.causes, ["io: refused"], "{what}");
         };
 
-        match exec.note_dep(asked()) {
-            NoteDepOutcome::Err(f) => check(&f, "note_dep"),
-            NoteDepOutcome::Ok => panic!("note_dep: expected the cycle"),
-        }
-        match futures::executor::block_on(exec.result(asked())) {
-            ResultOutcome::Err(f) => check(&f, "result"),
-            ResultOutcome::Ok { .. } => panic!("result: expected the cycle"),
-        }
+        let NoteDepOutcome { ok, error } = exec.note_dep(asked());
+        check(ok, &error, "note_dep");
+        let ResultOutcome { ok, error, .. } = futures::executor::block_on(exec.result(asked()));
+        check(ok, &error, "result");
     }
 
     /// The host's `wrap` constructors run on the plugin-load path, which is driven
@@ -1258,57 +1241,59 @@ mod tests {
         typed.context("").context("a: b").context("outer")
     }
 
-    /// The guest's side of a [`CallbackFailure`]: the typed error rebuilt as
+    /// The wire `Error` an outcome's or a reply's `error` bytes encode.
+    fn wire(error: &[u8]) -> plugin_abi::pb::Error {
+        plugin_abi::decode(error).expect("the error decodes as a wire Error")
+    }
+
+    /// The path of the cycle `e` is typed as.
+    fn cycle_path(e: &plugin_abi::pb::Error, what: &str) -> Vec<hmodel::htaddr::Addr> {
+        match &e.typed {
+            Some(plugin_abi::pb::error::Typed::Cycle(c)) => c
+                .path
+                .iter()
+                .cloned()
+                .map(|a| plugin_abi::convert::addr_from_pb(a).expect("a cycle's addr decodes"))
+                .collect(),
+            other => panic!("{what}: expected a cycle, got {other:?}"),
+        }
+    }
+
+    /// The guest's side of an outcome's `error`: the typed error rebuilt as
     /// itself and the host's frames around it, one context each.
-    fn rebuilt(f: &crate::abi::CallbackFailure) -> anyhow::Error {
-        use crate::abi::CallbackTyped;
-        use plugin_abi::convert::{ChainFrames, Rebuild, TypedError, rebuild_chain, sent_cycle};
-        let typed = match &f.typed {
-            CallbackTyped::Untyped => None,
-            CallbackTyped::Cycle { path } => {
-                sent_cycle(path.iter().map(hmodel::htaddr::Addr::from).collect(), None)
-                    .map(TypedError::Cycle)
-            }
-            CallbackTyped::Cancelled => Some(TypedError::Cancelled),
-        };
-        rebuild_chain(
-            typed,
-            ChainFrames {
-                frames: strings(&f.frames),
-                causes: strings(&f.causes),
-            },
-            Rebuild::default(),
-        )
+    fn rebuilt(error: &[u8]) -> anyhow::Error {
+        plugin_abi::convert::error_from_bytes(error, hplugin::diagnostic::Stage::Spec, None, None)
     }
 
     /// A callback's error crosses as `fail` typed, the frames above it and
     /// the causes below it each one for one (the empty ones included), and
     /// comes back as the same chain.
-    fn check_failure(fail: Fail, what: &str, f: &crate::abi::CallbackFailure) {
-        use crate::abi::CallbackTyped;
+    fn check_failure(fail: Fail, what: &str, ok: bool, error: &[u8]) {
+        use plugin_abi::pb::error::Typed;
+        assert!(!ok, "{what}: expected {fail:?}");
         let sent = around(fail);
-        match (fail, &f.typed) {
-            (Fail::Untyped, CallbackTyped::Untyped) => {
+        let e = wire(error);
+        match (fail, &e.typed) {
+            (Fail::Untyped, None) => {
                 assert_eq!(
-                    strings(&f.frames),
+                    e.frames,
                     ["outer", "a: b", "", "boom", "", "io: refused"],
                     "{what}"
                 );
-                assert!(f.causes.is_empty(), "{what}");
+                assert!(e.causes.is_empty(), "{what}");
             }
-            (Fail::Cycle, CallbackTyped::Cycle { path }) => {
-                let path: Vec<_> = path.iter().map(hmodel::htaddr::Addr::from).collect();
-                assert_eq!(path, ends(), "{what}");
+            (Fail::Cycle, Some(Typed::Cycle(_))) => {
+                assert_eq!(cycle_path(&e, what), ends(), "{what}");
             }
-            (Fail::Cancelled, CallbackTyped::Cancelled) => {}
+            (Fail::Cancelled, Some(Typed::Cancelled(_))) => {}
             (fail, _) => panic!("{what}: expected {fail:?}"),
         }
         if !matches!(fail, Fail::Untyped) {
-            assert_eq!(strings(&f.frames), ["outer", "a: b", ""], "{what} {fail:?}");
-            assert_eq!(strings(&f.causes), ["", "io: refused"], "{what} {fail:?}");
+            assert_eq!(e.frames, ["outer", "a: b", ""], "{what} {fail:?}");
+            assert_eq!(e.causes, ["", "io: refused"], "{what} {fail:?}");
         }
 
-        let back = rebuilt(f);
+        let back = rebuilt(error);
         assert_eq!(chain_texts(&back), chain_texts(&sent), "{what} {fail:?}");
         match fail {
             Fail::Untyped => {
@@ -1401,80 +1386,73 @@ mod tests {
             )
         };
 
-        // Ok: each arm carries its payload.
+        // Ok: each outcome carries its payload, and no error.
         let exec = super::HostExecutor::wrap_inline(Arc::new(Exec(None)));
-        assert!(matches!(exec.note_dep(asked()), NoteDepOutcome::Ok));
-        match block_on(exec.result(asked())) {
-            ResultOutcome::Ok { artifacts } => {
-                assert_eq!(artifacts.len(), 1);
-                assert_eq!(artifacts[0].hashout().to_string(), "h");
-                assert_eq!(artifacts[0].path().to_string(), "/cache/out");
-            }
-            ResultOutcome::Err(f) => panic!("result: {:?}", strings(&f.frames)),
-        }
-        match block_on(exec.query(matcher(), SVec::new())) {
-            QueryOutcome::Ok { addrs } => assert_eq!(strings(&addrs), ["//dep:x", "//dep:y"]),
-            QueryOutcome::Err(f) => panic!("query: {:?}", strings(&f.frames)),
-        }
-        match block_on(exec.states_under("dep".into())) {
-            StatesOutcome::Ok { states } => {
-                let back: Vec<plugin_abi::pb::State> = states
-                    .iter()
-                    .map(|b| plugin_abi::decode(&b[..]).expect("a state decodes"))
-                    .collect();
-                assert_eq!(back, [plugin_abi::convert::state_to_pb(&state())]);
-            }
-            StatesOutcome::Err(f) => panic!("states_under: {:?}", strings(&f.frames)),
-        }
+        let NoteDepOutcome { ok, error } = exec.note_dep(asked());
+        assert!(ok && error.is_empty(), "note_dep: {:?}", rebuilt(&error));
+        let ResultOutcome {
+            ok,
+            error,
+            artifacts,
+        } = block_on(exec.result(asked()));
+        assert!(ok && error.is_empty(), "result: {:?}", rebuilt(&error));
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].hashout().to_string(), "h");
+        assert_eq!(artifacts[0].path().to_string(), "/cache/out");
+        let QueryOutcome { ok, error, addrs } = block_on(exec.query(matcher(), SVec::new()));
+        assert!(ok && error.is_empty(), "query: {:?}", rebuilt(&error));
+        assert_eq!(strings(&addrs), ["//dep:x", "//dep:y"]);
+        let StatesOutcome { ok, error, states } = block_on(exec.states_under("dep".into()));
+        assert!(
+            ok && error.is_empty(),
+            "states_under: {:?}",
+            rebuilt(&error)
+        );
+        let back: Vec<plugin_abi::pb::State> = states
+            .iter()
+            .map(|b| plugin_abi::decode(&b[..]).expect("a state decodes"))
+            .collect();
+        assert_eq!(back, [plugin_abi::convert::state_to_pb(&state())]);
 
-        // Err: each arm, each typed error.
+        // Err: each outcome, each typed error.
         for fail in [Fail::Untyped, Fail::Cycle, Fail::Cancelled] {
             let exec = super::HostExecutor::wrap_inline(Arc::new(Exec(Some(fail))));
-            match exec.note_dep(asked()) {
-                NoteDepOutcome::Err(f) => check_failure(fail, "note_dep", &f),
-                NoteDepOutcome::Ok => panic!("note_dep: expected {fail:?}"),
-            }
-            match block_on(exec.result(asked())) {
-                ResultOutcome::Err(f) => check_failure(fail, "result", &f),
-                ResultOutcome::Ok { .. } => panic!("result: expected {fail:?}"),
-            }
-            match block_on(exec.query(matcher(), SVec::new())) {
-                QueryOutcome::Err(f) => check_failure(fail, "query", &f),
-                QueryOutcome::Ok { .. } => panic!("query: expected {fail:?}"),
-            }
-            match block_on(exec.states_under("dep".into())) {
-                StatesOutcome::Err(f) => check_failure(fail, "states_under", &f),
-                StatesOutcome::Ok { .. } => panic!("states_under: expected {fail:?}"),
-            }
+            let NoteDepOutcome { ok, error } = exec.note_dep(asked());
+            check_failure(fail, "note_dep", ok, &error);
+            let ResultOutcome { ok, error, .. } = block_on(exec.result(asked()));
+            check_failure(fail, "result", ok, &error);
+            let QueryOutcome { ok, error, .. } = block_on(exec.query(matcher(), SVec::new()));
+            check_failure(fail, "query", ok, &error);
+            let StatesOutcome { ok, error, .. } = block_on(exec.states_under("dep".into()));
+            check_failure(fail, "states_under", ok, &error);
         }
     }
 
     /// A supervisor call answers nothing on success, and on failure its
-    /// error's frames, one for one (the empty ones included), from which the
-    /// guest rebuilds the same chain.
+    /// error as an encoded wire `Error`: its frames one for one (the empty
+    /// ones included), from which the guest rebuilds the same chain.
     #[test]
     fn a_supervisor_failure_crosses_as_its_frames() {
-        use plugin_abi::convert::ChainFrames;
-
         assert!(super::sup_result(Ok(())).is_empty());
 
         let sent = around(Fail::Untyped);
-        let frames = strings(&super::sup_result(Err(around(Fail::Untyped))));
-        assert_eq!(frames, ["outer", "a: b", "", "boom", "", "io: refused"]);
-        let back = ChainFrames::untyped(frames).rebuild();
-        assert_eq!(chain_texts(&back), chain_texts(&sent));
-
-        // An error with no text still answers a frame: an empty answer is
-        // success, so an error must never be one.
+        let reply = super::sup_result(Err(around(Fail::Untyped)));
         assert_eq!(
-            strings(&super::sup_result(Err(anyhow::anyhow!("")))),
-            [""],
-            "an Err is never read as success"
+            wire(&reply).frames,
+            ["outer", "a: b", "", "boom", "", "io: refused"]
         );
+        assert_eq!(chain_texts(&rebuilt(&reply)), chain_texts(&sent));
+
+        // An error with no text still answers bytes: an empty answer is
+        // success, so an error must never be one.
+        let reply = super::sup_result(Err(anyhow::anyhow!("")));
+        assert!(!reply.is_empty(), "an Err is never read as success");
+        assert_eq!(wire(&reply).frames, [""]);
     }
 
     /// A host `prepare` that fails answers a `PrepareReply::Err` of its
-    /// error's frames, not one joined text.
+    /// error as an encoded wire `Error`, frame for frame, not one joined
+    /// text.
     #[test]
     fn a_failed_runner_prepare_replies_its_frames() {
         use crate::abi::StableRunnerHostDyn;
@@ -1507,7 +1485,10 @@ mod tests {
         let host = super::HostRunnerHost::wrap_inline();
         let reply = futures::executor::block_on(host.prepare(SVec::from(req.encode().as_slice())));
         match PrepareReply::decode(&reply).expect("the reply decodes") {
-            PrepareReply::Err(frames) => assert_eq!(frames, chain_texts(&expected)),
+            PrepareReply::Err(error) => {
+                assert_eq!(wire(&error).frames, chain_texts(&expected));
+                assert_eq!(chain_texts(&rebuilt(&error)), chain_texts(&expected));
+            }
             PrepareReply::Ok { .. } => panic!("expected the host's error"),
         }
     }

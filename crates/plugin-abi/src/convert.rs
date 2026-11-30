@@ -2157,8 +2157,9 @@ pub struct Rebuild {
 /// typed error). An empty chain with no typed error is an error that says so
 /// ([`UNSPECIFIED_ERROR`]), never a success and never one with no text.
 ///
-/// Every decode of an error from the other side (a wire `Error`, a stabby
-/// callback failure, a supervisor or runner reply) ends here, so this is
+/// Every decode of an error from the other side (a wire `Error`, in a frame
+/// or encoded alone: a host callback's, a supervisor's or a runner's reply,
+/// [`error_from_bytes`]) ends here, so this is
 /// where the chain is held to its caps: each of `frames` and `causes` keeps
 /// at most [`CHAIN_FRAMES_CAP`] frames (the outermost half and the innermost
 /// half, a typed [`FramesElided`](hplugin::error::FramesElided) between
@@ -2360,13 +2361,6 @@ fn cycle_path_from_pb(path: Vec<pb::Addr>) -> Option<Vec<Addr>> {
         .map(addr_from_pb)
         .collect::<anyhow::Result<Vec<_>>>()
         .ok()?;
-    cycle_path_kept(sent)
-}
-
-/// A cycle's path the other side sent, already decoded: it, or `None` when it
-/// is not kept, by [`cycle_path_from_pb`]'s bounds (the address count, a
-/// control character, the fields' total bytes).
-fn cycle_path_kept(sent: Vec<Addr>) -> Option<Vec<Addr>> {
     (sent.len() <= CYCLE_PATH_CAP && addrs_within_text_bounds(&sent)).then_some(sent)
 }
 
@@ -2410,12 +2404,44 @@ fn kept_cycle(
     Some(hplugin::error::CycleError { from, to })
 }
 
-/// The cycle of a path that crossed already decoded (a stabby callback
-/// outcome's), under the bounds a wire path is held to
-/// ([`cycle_path_kept`]): `sent`'s, or, when it is not kept or names none, one
-/// through `through`; `None` when there is neither ([`kept_cycle`]).
-pub fn sent_cycle(sent: Vec<Addr>, through: Option<&Addr>) -> Option<hplugin::error::CycleError> {
-    kept_cycle(cycle_path_kept(sent), through)
+/// `err` as a host callback sends it back to the plugin: the encoded wire
+/// `Error` ([`callback_error_to_pb`]), the shape every seam error crosses in.
+/// Never empty: the error always carries its kind.
+pub fn callback_error_bytes(err: &anyhow::Error) -> Vec<u8> {
+    buffa::Message::encode_to_vec(&callback_error_to_pb(err))
+}
+
+/// The wire `Error` a host callback (an executor's) sends back for `err`:
+/// a cycle (with its path) or a cancellation crosses as itself, so the
+/// plugin returns it as itself; a [`Diagnostic`] is not sent typed, since
+/// the guest names the callback in a diagnostic of its own and puts the
+/// host's chain under it.
+pub fn callback_error_to_pb(err: &anyhow::Error) -> pb::Error {
+    error_to_pb_as(err, Typed::of(err).filter(|t| *t != Typed::Diagnostic))
+}
+
+/// `err` as an encoded wire `Error` ([`error_to_pb`]): a supervisor's or a
+/// runner's reply. Never empty: the error always carries its kind.
+pub fn error_bytes(err: &anyhow::Error) -> Vec<u8> {
+    buffa::Message::encode_to_vec(&error_to_pb(err))
+}
+
+/// The error for an encoded wire `Error` the other side sent outside a
+/// `Frame` (a host callback's outcome, a supervisor's or a runner's reply):
+/// decoded as any wire error is ([`error_from_pb_of`] at `stage`, for
+/// `plugin`, with the same caps), a cycle whose path is not kept being one
+/// through `through` (the address a callback asked about). Bytes that do not
+/// decode are an error that says so, never a success.
+pub fn error_from_bytes(
+    bytes: &[u8],
+    stage: Stage,
+    plugin: Option<&str>,
+    through: Option<&Addr>,
+) -> anyhow::Error {
+    match crate::decode::<pb::Error>(bytes) {
+        Ok(e) => error_from_pb_with(e, stage, plugin, through, Rebuild::default()),
+        Err(e) => anyhow::Error::new(e).context("decoding an error sent across the plugin seam"),
+    }
 }
 
 /// The wire `GetError` of a plugin's `get` that failed with `err` (not a

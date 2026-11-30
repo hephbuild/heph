@@ -11,13 +11,10 @@ use hmodel::htpkg::PkgBuf;
 use hplugin::eresult::{ArtifactMeta, EResult};
 use hplugin::provider::{ProviderExecutor, State};
 use hplugin_stabby::abi::{
-    CallbackFailure, CallbackTyped, DynArtifact, DynExecutor, DynRead, NoteDepOutcome,
-    QueryOutcome, ResultOutcome, StableAddr, StableArtifactContentDyn, StableExecutorDyn,
-    StableReadDyn, StatesOutcome,
+    DynArtifact, DynExecutor, DynRead, NoteDepOutcome, QueryOutcome, ResultOutcome, StableAddr,
+    StableArtifactContentDyn, StableExecutorDyn, StableReadDyn, StatesOutcome,
 };
 use hplugin_stabby::seam::encode_svec;
-use stabby::string::String as SString;
-use stabby::vec::Vec as SVec;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -39,15 +36,11 @@ impl GuestExecutor {
         Self { exec, plugin }
     }
 
-    /// The error of `callback`'s failed outcome, `failure`, the callback
-    /// having asked about `through` ([`callback_failed`]).
-    fn failed(
-        &self,
-        callback: &str,
-        through: Option<&Addr>,
-        failure: CallbackFailure,
-    ) -> anyhow::Error {
-        callback_failed(callback, self.plugin.as_deref(), through, failure)
+    /// The error of `callback`'s failed outcome, `error` (an encoded wire
+    /// `Error`), the callback having asked about `through`
+    /// ([`callback_failed`]).
+    fn failed(&self, callback: &str, through: Option<&Addr>, error: &[u8]) -> anyhow::Error {
+        callback_failed(callback, self.plugin.as_deref(), through, error)
     }
 }
 
@@ -124,84 +117,64 @@ pub(crate) fn callback_error(
     rebuild_chain(Some(TypedError::Diagnostic(d)), chain, Rebuild::default())
 }
 
-/// [`callback_error`] for a callback whose outcome failed with `failure`,
-/// the host's error as it crossed: its typed error and its chain's frames.
-/// The chain is rebuilt frame for frame
-/// ([`rebuild_chain`](plugin_abi::convert::rebuild_chain)) around the typed
-/// error. A cycle is the host's path's ends, which crossed typed, under the
-/// same bounds as a wire path; when that path is empty or not kept it is one
-/// through `through`, the address the callback asked about (`note_dep` and
-/// `result` ask about one), else it is not typed and the frames are all
-/// there is. Nothing is read out of a frame's text.
+/// [`callback_error`] for a callback whose outcome failed with `error`, the
+/// host's error as it crossed: an encoded wire `Error`, decoded as any wire
+/// error is ([`error_from_bytes`](plugin_abi::convert::error_from_bytes)):
+/// its typed error as itself, its chain rebuilt frame for frame around it,
+/// under the same caps. A cycle is the host's path's ends; when that path is
+/// empty or not kept it is one through `through`, the address the callback
+/// asked about (`note_dep` and `result` ask about one), else it is not typed
+/// and the frames are all there is. Nothing is read out of a frame's text.
 fn callback_failed(
     callback: &str,
     plugin: Option<&str>,
     through: Option<&Addr>,
-    failure: CallbackFailure,
+    error: &[u8],
 ) -> anyhow::Error {
-    use plugin_abi::convert::{ChainFrames, Rebuild, TypedError, rebuild_chain, sent_cycle};
-    let CallbackFailure {
-        typed,
-        frames,
-        causes,
-    } = failure;
-    let texts = |v: SVec<SString>| v.iter().map(|f| f.to_string()).collect::<Vec<_>>();
-    let chain = ChainFrames {
-        frames: texts(frames),
-        causes: texts(causes),
-    };
-    let typed = match typed {
-        CallbackTyped::Untyped => {
-            return callback_error(callback, plugin, chain.rebuild());
-        }
-        CallbackTyped::Cycle { path } => {
-            match sent_cycle(path.iter().map(Addr::from).collect(), through) {
-                Some(cycle) => TypedError::Cycle(cycle),
-                // No address to name it by: the frames alone, untyped.
-                None => return callback_error(callback, plugin, chain.rebuild()),
-            }
-        }
-        CallbackTyped::Cancelled => TypedError::Cancelled,
-    };
-    // The frames around a typed error are bounded, as a wire error's are.
-    let how = Rebuild {
-        bound: true,
-        ..Rebuild::default()
-    };
-    rebuild_chain(Some(typed), chain, how)
+    let host = plugin_abi::convert::error_from_bytes(
+        error,
+        hplugin::diagnostic::Stage::Spec,
+        None,
+        through,
+    );
+    callback_error(callback, plugin, host)
 }
 
 impl ProviderExecutor for GuestExecutor {
     fn note_dep<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, Result<()>> {
         // Synchronous stable call — no boxed future across the seam.
-        let r = self.exec.note_dep(StableAddr::from(addr));
+        let NoteDepOutcome { ok, error } = self.exec.note_dep(StableAddr::from(addr));
         Box::pin(async move {
-            match r {
-                NoteDepOutcome::Ok => Ok(()),
-                NoteDepOutcome::Err(f) => Err(self.failed("note_dep", Some(addr), f)),
+            if ok {
+                Ok(())
+            } else {
+                Err(self.failed("note_dep", Some(addr), &error))
             }
         })
     }
 
     fn result<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, Result<Arc<EResult>>> {
         Box::pin(async move {
-            match self.exec.result(StableAddr::from(addr)).await {
-                ResultOutcome::Ok { artifacts: sent } => {
-                    let mut artifacts: Vec<Arc<dyn Content>> = Vec::with_capacity(sent.len());
-                    let mut meta = Vec::with_capacity(sent.len());
-                    for a in sent {
-                        let hashout = a.hashout().to_string();
-                        artifacts.push(Arc::new(StableContent { handle: a }) as Arc<dyn Content>);
-                        meta.push(ArtifactMeta { hashout });
-                    }
-                    Ok(Arc::new(EResult {
-                        artifacts,
-                        support_artifacts: vec![],
-                        artifacts_meta: meta,
-                    }))
-                }
-                ResultOutcome::Err(f) => Err(self.failed("result", Some(addr), f)),
+            let ResultOutcome {
+                ok,
+                error,
+                artifacts: sent,
+            } = self.exec.result(StableAddr::from(addr)).await;
+            if !ok {
+                return Err(self.failed("result", Some(addr), &error));
             }
+            let mut artifacts: Vec<Arc<dyn Content>> = Vec::with_capacity(sent.len());
+            let mut meta = Vec::with_capacity(sent.len());
+            for a in sent {
+                let hashout = a.hashout().to_string();
+                artifacts.push(Arc::new(StableContent { handle: a }) as Arc<dyn Content>);
+                meta.push(ArtifactMeta { hashout });
+            }
+            Ok(Arc::new(EResult {
+                artifacts,
+                support_artifacts: vec![],
+                artifacts_meta: meta,
+            }))
         })
     }
 
@@ -214,36 +187,35 @@ impl ProviderExecutor for GuestExecutor {
             let matcher_pb = encode_svec(&plugin_abi::convert::matcher_to_pb(m));
             let skip: stabby::vec::Vec<stabby::string::String> =
                 extra_skip.iter().map(|s| s.clone().into()).collect();
-            match self.exec.query(matcher_pb, skip).await {
-                QueryOutcome::Ok { addrs } => {
-                    let mut out = Vec::with_capacity(addrs.len());
-                    for a in addrs.iter() {
-                        out.push(hmodel::htaddr::parse_addr(a)?);
-                    }
-                    Ok(out)
-                }
-                QueryOutcome::Err(f) => Err(self.failed("query", None, f)),
+            let QueryOutcome { ok, error, addrs } = self.exec.query(matcher_pb, skip).await;
+            if !ok {
+                return Err(self.failed("query", None, &error));
             }
+            let mut out = Vec::with_capacity(addrs.len());
+            for a in addrs.iter() {
+                out.push(hmodel::htaddr::parse_addr(a)?);
+            }
+            Ok(out)
         })
     }
 
     fn states_under<'a>(&'a self, prefix: &'a PkgBuf) -> BoxFuture<'a, Result<Vec<State>>> {
         Box::pin(async move {
-            match self.exec.states_under(prefix.as_str().into()).await {
-                StatesOutcome::Ok { states } => {
-                    let mut out = Vec::with_capacity(states.len());
-                    for b in states.iter() {
-                        let pb = plugin_abi::decode::<plugin_abi::pb::State>(&b[..])
-                            .context("decoding pb::State from host states_under callback")?;
-                        out.push(
-                            plugin_abi::convert::state_from_pb(pb)
-                                .context("decoding a state from the host states_under callback")?,
-                        );
-                    }
-                    Ok(out)
-                }
-                StatesOutcome::Err(f) => Err(self.failed("states_under", None, f)),
+            let StatesOutcome { ok, error, states } =
+                self.exec.states_under(prefix.as_str().into()).await;
+            if !ok {
+                return Err(self.failed("states_under", None, &error));
             }
+            let mut out = Vec::with_capacity(states.len());
+            for b in states.iter() {
+                let pb = plugin_abi::decode::<plugin_abi::pb::State>(&b[..])
+                    .context("decoding pb::State from host states_under callback")?;
+                out.push(
+                    plugin_abi::convert::state_from_pb(pb)
+                        .context("decoding a state from the host states_under callback")?,
+                );
+            }
+            Ok(out)
         })
     }
 }

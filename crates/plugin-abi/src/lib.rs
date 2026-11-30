@@ -48,10 +48,10 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the name it loaded the plugin under; nothing in it fails the decode or
 /// reaches a hash. `restates_source` says the diagnostic says all of the error
 /// under it, so the frames under it are not shown as its causes. A host
-/// callback's cancel or cycle stays typed (E10): the four executor callback
-/// outcomes become enums whose error arm is a `CallbackFailure` (its typed
-/// error, its frames, its causes), the supervisor's replies are frames, and a
-/// runner `prepare` reply's error is its frames (a layout change). A 0.21
+/// callback's cancel or cycle stays typed (E10): each executor callback
+/// outcome, the supervisor's replies and a runner `prepare` reply carry the
+/// error as an encoded `Error`, the one shape every seam error crosses in
+/// (a layout change). A 0.21
 /// plugin's error would decode as an empty chain, so `MIN_PLUGIN_ABI` rises to
 /// 0.22.0 and every plugin is rebuilt. Every plugin the host now loads reads
 /// `cancel_key` (0.19.1) and `log_capture` (0.21.1), so the host sends both

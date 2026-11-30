@@ -82,11 +82,15 @@ impl ExecRunner for PluginRunner {
             .await;
         match RunnerReply::decode(&reply)? {
             RunnerReply::Ok(rewrite) => Ok(rewrite),
-            // The plugin's own chain, rebuilt frame for frame so a failure
+            // The plugin's wire error, decoded as any is: its typed error as
+            // itself and its own chain rebuilt frame for frame, so a failure
             // reads the same whether the runner is builtin or exported.
-            RunnerReply::Err(frames) => {
-                Err(plugin_abi::convert::ChainFrames::untyped(frames).rebuild())
-            }
+            RunnerReply::Err(error) => Err(plugin_abi::convert::error_from_bytes(
+                &error,
+                hplugin::diagnostic::Stage::Run,
+                None,
+                None,
+            )),
         }
     }
 
@@ -155,22 +159,31 @@ mod tests {
         futures::executor::block_on(runner.prepare(&ctx, rewrite()))
     }
 
-    /// A plugin runner's error comes back as its frames, one context each
-    /// (the empty one included), not one joined text; its rewrite, whole.
+    /// A plugin runner's error comes back as its wire error's frames, one
+    /// context each (the empty one included), not one joined text; a cancel
+    /// as a cancel; its rewrite, whole.
     #[test]
     fn a_plugin_runners_reply_crosses_frame_for_frame() {
-        let frames = vec![
-            "outer".to_string(),
-            "a: b".to_string(),
-            String::new(),
-            "io: refused".to_string(),
-        ];
-        let err = prepare(RunnerReply::Err(frames.clone())).expect_err("the runner failed");
-        let back: Vec<String> = hcore::hmemoizer::frames(&err)
-            .iter()
-            .map(|f| f.error().to_string())
-            .collect();
-        assert_eq!(back, frames);
+        let sent = anyhow::anyhow!("io: refused")
+            .context("")
+            .context("a: b")
+            .context("outer");
+        let texts = |e: &anyhow::Error| -> Vec<String> {
+            hcore::hmemoizer::frames(e)
+                .iter()
+                .map(|f| f.error().to_string())
+                .collect()
+        };
+        let err = prepare(RunnerReply::Err(plugin_abi::convert::error_bytes(&sent)))
+            .expect_err("the runner failed");
+        assert_eq!(texts(&err), ["outer", "a: b", "", "io: refused"]);
+
+        let cancelled = anyhow::Error::new(hplugin::error::CancelledError).context("pulling x");
+        let err = prepare(RunnerReply::Err(plugin_abi::convert::error_bytes(
+            &cancelled,
+        )))
+        .expect_err("the runner was cancelled");
+        assert!(hplugin::error::is_cancelled(&err), "{err:#}");
 
         assert_eq!(
             prepare(RunnerReply::Ok(rewrite())).expect("the runner answered"),
@@ -178,11 +191,14 @@ mod tests {
         );
     }
 
-    /// An error reply with no frame is still a failure, never a success,
-    /// and says that nothing was said.
+    /// An error reply with no bytes decodes as an empty wire error: still a
+    /// failure, never a success, and it says that nothing was said. Bytes
+    /// that do not decode are a failure too.
     #[test]
     fn an_error_reply_with_no_frame_is_an_unspecified_error() {
         let err = prepare(RunnerReply::Err(vec![])).expect_err("an Err is a failure");
         assert_eq!(err.to_string(), plugin_abi::convert::UNSPECIFIED_ERROR);
+
+        prepare(RunnerReply::Err(vec![0xff])).expect_err("garbage is a failure");
     }
 }

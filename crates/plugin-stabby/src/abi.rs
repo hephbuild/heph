@@ -65,52 +65,17 @@ impl From<&StableAddr> for hmodel::htaddr::Addr {
     }
 }
 
-/// What a host callback's error is, typed (since 0.22.0): the guest returns
-/// a cycle or a cancel as itself, never as text.
-#[stabby::stabby]
-#[repr(C, u8)]
-pub enum CallbackTyped {
-    /// Neither: the error is its frames alone.
-    Untyped,
-    /// A dependency cycle, with its path (the guest's `CycleError` is built
-    /// from it, never from a frame's text; empty when the host's named none).
-    Cycle { path: SVec<StableAddr> },
-    /// A cancellation.
-    Cancelled,
-}
-
-/// A host callback's error as it crosses back to the guest (since 0.22.0),
-/// as a wire `Error` crosses: the typed error, if it is one, and the host's
-/// chain around it as `frames` (above it; the whole chain when untyped) and
-/// `causes` (below it), each one frame's own text, outermost first. Nothing
-/// is joined, split or dropped, an empty frame included.
-#[stabby::stabby]
-pub struct CallbackFailure {
-    pub typed: CallbackTyped,
-    pub frames: SVec<SString>,
-    pub causes: SVec<SString>,
-}
-
-impl CallbackFailure {
-    /// An untyped failure of one frame, `text`: a callback's panic payload,
-    /// or a message the host wrote itself.
-    pub fn text(text: &str) -> Self {
-        let mut frames = SVec::new();
-        frames.push(SString::from(text));
-        Self {
-            typed: CallbackTyped::Untyped,
-            frames,
-            causes: SVec::new(),
-        }
-    }
-}
-
 /// Outcome of a `note_dep` dep-edge registration.
+///
+/// Like every executor callback's outcome: `ok`, or the host's error in
+/// `error` as a protobuf-encoded `plugin.v1.Error` (since 0.22.0), the one
+/// shape every error crosses the seam in. The guest decodes it as it decodes
+/// any wire error, so a cycle stays a cycle and a cancel a cancel. `error`
+/// is empty when `ok`.
 #[stabby::stabby]
-#[repr(C, u8)]
-pub enum NoteDepOutcome {
-    Ok,
-    Err(CallbackFailure),
+pub struct NoteDepOutcome {
+    pub ok: bool,
+    pub error: SVec<u8>,
 }
 
 /// A streaming reader over an artifact's bytes. `read_chunk` returns up to an
@@ -149,39 +114,36 @@ pub trait StableArtifactContent {
 /// An owned, ABI-stable artifact handle.
 pub type DynArtifact = stabby::dynptr!(stabby::boxed::Box<dyn StableArtifactContent + Send + Sync>);
 
-/// Outcome of a `result` resolution: the artifacts, or the host's error
-/// ([`CallbackFailure`]).
+/// Outcome of a `result` resolution: when `ok`, the `artifacts`; else the
+/// host's `error`, an encoded `plugin.v1.Error` ([`NoteDepOutcome`]'s).
 #[stabby::stabby]
-#[repr(C, u8)]
-pub enum ResultOutcome {
-    Ok { artifacts: SVec<DynArtifact> },
-    Err(CallbackFailure),
+pub struct ResultOutcome {
+    pub ok: bool,
+    pub error: SVec<u8>,
+    pub artifacts: SVec<DynArtifact>,
 }
 
-/// Outcome of a `query`: the matching addresses, or the host's error
-/// ([`CallbackFailure`]).
+/// Outcome of a `query`: when `ok`, the matching `addrs`; else the host's
+/// `error`, an encoded `plugin.v1.Error` ([`NoteDepOutcome`]'s).
 #[stabby::stabby]
-#[repr(C, u8)]
-pub enum QueryOutcome {
+pub struct QueryOutcome {
+    pub ok: bool,
+    pub error: SVec<u8>,
     /// Canonical `//pkg:name` addr strings.
-    Ok {
-        addrs: SVec<SString>,
-    },
-    Err(CallbackFailure),
+    pub addrs: SVec<SString>,
 }
 
-/// Outcome of a `states_under` call. `State` has no canonical string form, so
-/// each state crosses as protobuf-encoded `pb::State` bytes — mirroring how
-/// `query`'s matcher crosses as `SVec<u8>`. An error is the host's
-/// ([`CallbackFailure`]).
+/// Outcome of a `states_under` call: when `ok`, the `states`; else the
+/// host's `error`, an encoded `plugin.v1.Error` ([`NoteDepOutcome`]'s).
+/// `State` has no canonical string form, so each state crosses as
+/// protobuf-encoded `pb::State` bytes — mirroring how `query`'s matcher
+/// crosses as `SVec<u8>`.
 #[stabby::stabby]
-#[repr(C, u8)]
-pub enum StatesOutcome {
+pub struct StatesOutcome {
+    pub ok: bool,
+    pub error: SVec<u8>,
     /// Each entry is a protobuf-encoded `pb::State`.
-    Ok {
-        states: SVec<SVec<u8>>,
-    },
-    Err(CallbackFailure),
+    pub states: SVec<SVec<u8>>,
 }
 
 /// The host callback surface, called by the plugin while serving `get`/`parse`.
@@ -537,14 +499,16 @@ pub type DynLogSink = stabby::dynptr!(stabby::boxed::Box<dyn StableLogSink + Sen
 /// handle (via [`SET_SUPERVISOR_SYMBOL`]) and the plugin routes its own
 /// `register_child` through it, into the host's socket to the sidecar.
 ///
-/// Each method returns its error's frames (each one frame's own text,
-/// outermost first, since 0.22.0), empty on success — small and rare (once
-/// per spawned process), so the allocation is noise next to the fork+exec.
+/// Each method returns its error as a protobuf-encoded `plugin.v1.Error`
+/// (since 0.22.0, the shape every seam error crosses in), empty on success;
+/// an encoded error is never empty (it carries its kind). Small and rare
+/// (once per spawned process), so the allocation is noise next to the
+/// fork+exec.
 #[stabby::stabby]
 pub trait StableSupervisor {
-    extern "C" fn track(&self, pgid: i32) -> SVec<SString>;
-    extern "C" fn untrack(&self, pgid: i32) -> SVec<SString>;
-    extern "C" fn register_fuse_root(&self, root: SString) -> SVec<SString>;
+    extern "C" fn track(&self, pgid: i32) -> SVec<u8>;
+    extern "C" fn untrack(&self, pgid: i32) -> SVec<u8>;
+    extern "C" fn register_fuse_root(&self, root: SString) -> SVec<u8>;
 }
 
 /// An owned, ABI-stable handle to the host's process supervisor.
@@ -564,8 +528,8 @@ pub type DynSupervisor = stabby::dynptr!(stabby::boxed::Box<dyn StableSupervisor
 /// (a program, argv, environment values, none of which need be UTF-8), and
 /// `hexecrunner::wire` owns the shape so there is no struct to freeze here.
 /// `req` is an encoded `wire::PrepareRequest`; the reply is an encoded
-/// `wire::PrepareReply`, which carries the error as its frames rather than
-/// failing the call.
+/// `wire::PrepareReply`, which carries the error as an encoded
+/// `plugin.v1.Error` rather than failing the call.
 ///
 /// Async, because resolving a runner *builds its target* — and, for a session
 /// runner, may launch the environment.
