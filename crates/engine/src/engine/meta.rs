@@ -221,6 +221,7 @@ mod tests {
             target_def,
             applied_transitive: None,
             driver: driver.to_string(),
+            speculative: false,
         }
     }
 

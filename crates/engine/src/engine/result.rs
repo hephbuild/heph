@@ -618,6 +618,15 @@ pub struct ExtendedTargetDef {
     /// `hashin` so swapping drivers under the same addr invalidates cache —
     /// even if the produced `TargetDef` bytes happen to match.
     pub driver: String,
+    /// Resolved on a [`speculative`](RequestState::speculative) state (a
+    /// query inspecting candidates), which commits none of the def's
+    /// `consumer → dep` or `group → member` edges; the request's memoized
+    /// def, which every later `get_def` reuses, then left none in the graph.
+    /// Read only on a failure, by
+    /// [`transitive_declarer`](RequestState::transitive_declarer), to tell a
+    /// walk that stopped here from one that stopped at the graph's end.
+    /// Never reaches a hash.
+    pub speculative: bool,
 }
 
 /// Aggregate of a multi-target fanout. `errors` is non-empty only when the
@@ -7032,6 +7041,7 @@ impl Engine {
             target_def: Arc::new(def),
             applied_transitive: all_transitive,
             driver: spec.driver.clone(),
+            speculative: rs.is_speculative(),
         }))
     }
 
@@ -7621,6 +7631,7 @@ mod failure_fate_tests {
             dep: a("//d:t"),
             declarer: a("//c:y"),
             origin_id: "deps".to_owned(),
+            declarer_untracked: false,
         });
         assert!(
             matches!(failure_fate(&a("//c:y"), &e), FailureFate::Propagate),

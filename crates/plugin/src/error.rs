@@ -339,10 +339,27 @@ pub struct MissingDep {
     pub dep: Addr,
     pub declarer: Addr,
     pub origin_id: String,
+    /// The target that declared `dep` is not known, and `declarer` is not
+    /// it: `dep` reached `declarer` merged from a dependency's `transitive`,
+    /// and the request resolved `declarer` (or a target between it and the
+    /// declaration) while a query inspected candidates, which records no
+    /// dependency edges to follow back. `declarer` is then the target `dep`
+    /// was merged into.
+    pub declarer_untracked: bool,
 }
 
 impl fmt::Display for MissingDep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.declarer_untracked {
+            let (consumer, dep) = (self.declarer.format(), self.dep.format());
+            return write!(
+                f,
+                "{consumer} inherits {dep} from a dependency's `{}`, and {dep} does not \
+                 exist; the target that declares it is not tracked, because {consumer} \
+                 was resolved while a query inspected candidates",
+                self.origin_id,
+            );
+        }
         // Until targets carry their source location, the package is the
         // closest the message can point to: the BUILD file that declares it.
         let pkg = self.declarer.package.as_str();
@@ -406,9 +423,21 @@ impl MissingDep {
                 dep: dep.clone(),
                 declarer: declarer.clone(),
                 origin_id: origin_id(),
+                declarer_untracked: false,
             });
         }
         otherwise(e)
+    }
+
+    /// A merged transitive `dep` of `consumer` that does not exist, whose
+    /// declarer the request did not track ([`MissingDep::declarer_untracked`]).
+    pub fn untracked(dep: &Addr, consumer: &Addr, origin_id: String) -> Self {
+        Self {
+            dep: dep.clone(),
+            declarer: consumer.clone(),
+            origin_id,
+            declarer_untracked: true,
+        }
     }
 }
 
@@ -1820,5 +1849,25 @@ mod tests {
     #[test]
     fn last_n_lines_with_start_empty_starts_at_one() {
         assert_eq!(last_n_lines_with_start("", 10), (String::new(), 1));
+    }
+
+    /// A merged transitive whose declarer was not tracked: the consumer is
+    /// named as the target the dep reached, never as the one that declared
+    /// it, and the message says why the declarer is not known.
+    #[test]
+    fn untracked_missing_dep_does_not_name_the_consumer_as_declarer() {
+        let addr = |s| hmodel::htaddr::parse_addr(s).expect("addr");
+        let m = MissingDep::untracked(
+            &addr("//d:gone"),
+            &addr("//b:x"),
+            "transitive.deps".to_owned(),
+        );
+        assert!(m.declarer_untracked);
+        assert_eq!(
+            m.to_string(),
+            "//b:x inherits //d:gone from a dependency's `transitive.deps`, and //d:gone \
+             does not exist; the target that declares it is not tracked, because //b:x \
+             was resolved while a query inspected candidates"
+        );
     }
 }

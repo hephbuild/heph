@@ -4,7 +4,7 @@ use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
 use crate::engine::error::{InputDefFailed, MissingDep, MultiError};
 use crate::engine::invoke::EntrypointAsInput;
-use crate::engine::request_state::{AddrKey, RequestState};
+use crate::engine::request_state::{AddrKey, RequestState, TransitiveDeclarer};
 use crate::engine::result::ExtendedTargetDef;
 use async_recursion::async_recursion;
 use enclose::enclose;
@@ -543,9 +543,23 @@ impl Engine {
                     .map(move |def| {
                         let def = def.map_err(|e| {
                             let dep = &input.r#ref.r#ref;
-                            let real = transitive
+                            let real = match transitive
                                 .as_ref()
-                                .and_then(|rs| rs.transitive_declarer(declarer, &input.origin_id));
+                                .and_then(|rs| rs.transitive_declarer(declarer, &input.origin_id))
+                            {
+                                Some(TransitiveDeclarer::Found(addr)) => Some(addr),
+                                // Nobody to name: the error says so, and
+                                // blames the consumer as the target it was
+                                // merged into.
+                                Some(TransitiveDeclarer::Untracked)
+                                    if MissingDep::names(&e, dep) =>
+                                {
+                                    let origin = transitive_origin(&input.origin_id)
+                                        .unwrap_or_else(|| declared_origin(&input.origin_id));
+                                    return e.context(MissingDep::untracked(dep, declarer, origin));
+                                }
+                                Some(TransitiveDeclarer::Untracked) | None => None,
+                            };
                             let declarer = real.as_ref().unwrap_or(declarer);
                             MissingDep::wrap_or(
                                 e,
