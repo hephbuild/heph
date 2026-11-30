@@ -59,8 +59,9 @@ message Input {
   bool hashed = 5;
   bool runtime = 6;
   // Where the target declared the input, for a failure of it to name (since
-  // 0.22.0). Display only, never part of a hash. Absent or UNSPECIFIED: not
-  // said, and a failure shows `origin_id` as written.
+  // 0.22.0). Display only, never part of a hash. Absent, UNSPECIFIED or a
+  // value the receiver does not know: not said (an unknown value never fails
+  // the decode), and a failure names no option.
   InputOrigin origin = 7;
 }
 

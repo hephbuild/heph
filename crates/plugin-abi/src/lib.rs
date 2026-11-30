@@ -55,7 +55,8 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// none carries a host diagnostic typed: it crosses as its frame.
 /// `Input.origin` (7, `InputOrigin`, #697) says where the
 /// target declared an input, for blame to name; absent or `UNSPECIFIED` is
-/// "not said", an unknown value fails the decode, and it reaches no hash.
+/// "not said", so is an unknown value (it never fails the decode), and it
+/// reaches no hash.
 /// A 0.21
 /// plugin's error would decode as an empty chain, so `MIN_PLUGIN_ABI` rises to
 /// 0.22.0 and every plugin is rebuilt. Every plugin the host now loads reads

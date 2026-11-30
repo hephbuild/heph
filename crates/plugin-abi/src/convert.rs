@@ -1153,13 +1153,21 @@ fn input_origin_to_pb(o: InputOrigin) -> pb::InputOrigin {
     }
 }
 
-/// Absent and `UNSPECIFIED` both mean "not said"; a value this build does not
-/// know is a decode error, as for every enum on the seam.
-fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> anyhow::Result<InputOrigin> {
-    let Some(o) = o else {
-        return Ok(InputOrigin::Unspecified);
+/// Absent and `UNSPECIFIED` both mean "not said". Unlike the other enums on
+/// the seam, a value this build does not know is "not said" too, never a
+/// decode error: the origin is display only (it reaches no hash, no run), so
+/// it must not fail the whole `TargetDef` it rides on. The failure names no
+/// option instead.
+fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> InputOrigin {
+    let known = match o {
+        None => return InputOrigin::Unspecified,
+        Some(EnumValue::Known(o)) => o,
+        Some(EnumValue::Unknown(n)) => {
+            tracing::debug!(value = n, "unknown Input.origin read as unspecified");
+            return InputOrigin::Unspecified;
+        }
     };
-    Ok(match known_enum(o, "Input.origin")? {
+    match known {
         pb::InputOrigin::Unspecified => InputOrigin::Unspecified,
         pb::InputOrigin::Deps => InputOrigin::Deps,
         pb::InputOrigin::RuntimeDeps => InputOrigin::RuntimeDeps,
@@ -1170,12 +1178,12 @@ fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> anyhow::Result
         pb::InputOrigin::Read => InputOrigin::Read,
         pb::InputOrigin::Src => InputOrigin::Src,
         pb::InputOrigin::Runner => InputOrigin::Runner,
-    })
+    }
 }
 
 /// `hashed` and `runtime` are required: either decoding a dropped flag as
 /// `false` would silently change what the cache key covers. `origin` is
-/// optional: it is display only.
+/// optional and never fails the decode: it is display only.
 fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
     Ok(Input {
         r#ref: target_addr_field(i.r#ref, "Input.ref")?,
@@ -1184,7 +1192,7 @@ fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
         annotations: i.annotations.into_iter().collect(),
         hashed: required(i.hashed, "Input.hashed")?,
         runtime: required(i.runtime, "Input.runtime")?,
-        origin: input_origin_from_pb(i.origin)?,
+        origin: input_origin_from_pb(i.origin),
     })
 }
 
@@ -4181,7 +4189,8 @@ nested: { a: 1, b: [x, y] }
     }
 
     /// `Input.origin` crosses both ways for every value, an input that does not
-    /// say decodes as not said, and a value this build does not know is refused.
+    /// say decodes as not said, and so does a value this build does not know:
+    /// it is display only, so it never fails the `TargetDef` it rides on.
     #[test]
     fn input_origin_roundtrip() {
         let all = [
@@ -4212,10 +4221,13 @@ nested: { a: 1, b: [x, y] }
 
         let mut unknown = wire.clone();
         unknown.inputs[1].origin = Some(EnumValue::Unknown(99));
-        let Err(err) = target_def_from_pb(via_bytes(&unknown)) else {
-            panic!("an unknown origin decoded");
-        };
-        assert!(format!("{err:#}").contains("Input.origin"), "{err:#}");
+        let back = target_def_from_pb(via_bytes(&unknown)).expect("an unknown origin decodes");
+        assert_eq!(back.inputs[1].origin, InputOrigin::Unspecified);
+        assert_eq!(
+            back.inputs[2].origin,
+            InputOrigin::RuntimeDeps,
+            "the rest kept"
+        );
 
         let mut unspecified = wire;
         unspecified.inputs[1].origin = Some(pb::InputOrigin::Unspecified.into());
