@@ -1636,7 +1636,10 @@ mod tests {
         let loc = bad.location.as_ref().expect("a location");
         assert_eq!(
             *loc,
-            hcore::diagnostic::SourceLoc::checked("p/BUILD".into(), 4, 5).expect("relative")
+            SourceLoc {
+                stale: true,
+                ..SourceLoc::checked("p/BUILD".into(), 4, 5).expect("relative")
+            }
         );
         assert_eq!(
             bad.hints,
