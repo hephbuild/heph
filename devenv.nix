@@ -181,6 +181,9 @@ in
   # https://devenv.sh/packages/
   packages = [
     pkgs.git
+    # `commands::tool::completions`' test runs heph's zsh completion script
+    # under a real zsh; CI's Linux runners have none of their own.
+    pkgs.zsh
     # The Go toolchain the go-plugin tests build against. Everything that calls
     # `require_go!` runs `go` from PATH (`gotool = "host"`), so without this the
     # whole suite depends on whatever the machine happens to have — and CI's

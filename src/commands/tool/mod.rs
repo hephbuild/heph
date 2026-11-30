@@ -3,7 +3,7 @@ mod build_lsp;
 mod cache;
 mod clean;
 pub mod codegen;
-mod completions;
+pub mod completions;
 mod config_schema;
 mod coreutils;
 pub mod gc;

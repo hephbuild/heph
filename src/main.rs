@@ -120,8 +120,11 @@ fn main() -> ExitCode {
     // emits candidates / the registration script and exits the process. Runs
     // before the supervisor fork and logging init so a tab press never forks
     // the sidecar or writes log noise; the address completers spin up their
-    // own short-lived engine on demand.
-    clap_complete::CompleteEnv::with_factory(Cli::command).complete();
+    // own short-lived engine on demand. The shells are clap's, with zsh's
+    // registration keeping the word open after a `//pkg:` candidate.
+    clap_complete::CompleteEnv::with_factory(Cli::command)
+        .shells(heph::commands::tool::completions::SHELLS)
+        .complete();
 
     // Ignore SIGTTOU/SIGTTIN so terminal-control syscalls from a background
     // process group do not stop the process. With SIGTTOU ignored, `tcsetattr`
