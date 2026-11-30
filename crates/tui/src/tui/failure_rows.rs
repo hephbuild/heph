@@ -85,11 +85,12 @@ pub fn log_line_count(text: &str, start_line: usize) -> usize {
 /// that wrote nothing has no tail to pass (its log is 0 bytes long, and no
 /// reader hands one out: RUN-19), so nothing here says so.
 /// - `streamed` (its output reached a terminal while it ran, so the user saw
-///   it there): the pointer `(output not shown here: N lines · heph log //t)`
-///   and no line of the tail (U5). The command only when `readable` (`heph
-///   log` can open the log): a pointer must not name a command with nothing
-///   to show.
-/// - Otherwise the tail's last `max_lines` lines, after an
+///   it there) and `readable` (`heph log` can open the log): the pointer
+///   `(output not shown here: N lines · heph log //t)` and no line of the
+///   tail (U5).
+/// - Otherwise, a streamed tail whose log cannot be opened included (U26: a
+///   pointer with no command to follow would leave nothing to read), the
+///   tail's last `max_lines` lines, after an
 ///   `… N earlier lines` row when the log has lines before them. The row
 ///   names no command: the box's own `log:` / `full log:` row does, and
 ///   says when there is none.
@@ -113,16 +114,12 @@ pub fn tail_rows<'a>(
             if n == 1 { "" } else { "s" }
         )
     };
-    if streamed {
-        let note = if readable {
-            format!(
-                "(output not shown here: {} · heph log {})",
-                lines(total, "line"),
-                shell_quote(addr)
-            )
-        } else {
-            format!("(output not shown here: {})", lines(total, "line"))
-        };
+    if streamed && readable {
+        let note = format!(
+            "(output not shown here: {} · heph log {})",
+            lines(total, "line"),
+            shell_quote(addr)
+        );
         return TailRows {
             note: Some(note),
             shown: "",
@@ -229,19 +226,20 @@ mod tests {
     /// counted from the tail's start and its own lines; the earlier-lines
     /// row for a tail that starts past line 1 and for lines `max_lines`
     /// leaves out; none for a whole log; the address quoted as a shell word;
-    /// no command in a pointer to a log `heph log` cannot open.
+    /// a streamed tail whose log `heph log` cannot open shown, not pointed
+    /// at (U26).
     #[test]
     fn tail_rows_pointer_and_earlier_lines() {
         let rows =
             |text, start, streamed, max| tail_rows("//p:t", text, start, streamed, true, max);
 
-        assert_eq!(
-            tail_rows("//p:t", "a\nb\n", 999, true, false, 1000)
-                .note
-                .as_deref(),
-            Some("(output not shown here: 1,000 lines)"),
-            "no log to read: the pointer names no command"
-        );
+        // U26: no log to read, so no pointer: the streamed tail is shown.
+        let r = tail_rows("//p:t", "a\nb\n", 999, true, false, 1000);
+        assert_eq!(r.note.as_deref(), Some("… 998 earlier lines"));
+        assert_eq!((r.shown, r.first_line), ("a\nb\n", 999));
+        let r = tail_rows("//p:t", "a\nb\nc\n", 1, true, false, 2);
+        assert_eq!(r.note.as_deref(), Some("… 1 earlier line"));
+        assert_eq!(r.shown, "b\nc\n", "the streamed tail, cut to max_lines");
         let r = tail_rows("//p:t", "a\nb\n", 41, false, false, 1000);
         assert_eq!(r.note.as_deref(), Some("… 40 earlier lines"));
         assert_eq!(r.shown, "a\nb\n", "an unreadable log's tail is still shown");

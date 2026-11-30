@@ -4632,11 +4632,15 @@ mod tests {
             t.streamed = true;
             t.start_line = 96;
         }
-        // Without word that the log can be read, the pointer names no command.
+        // U26: without word that the log can be read there is no command to
+        // point at, so the tail is shown.
         assert_eq!(
             ci_live_log(3, std::slice::from_ref(&end)),
             "ERROR ✗ //a:b · exit status: 1\
-             \n  │ (output not shown here: 100 lines)\n",
+             \n  │ … 97 earlier lines\
+             \n  │ three\
+             \n  │ four\
+             \n  │ five\n",
         );
         if let BuildEventKind::ResultEnd { left_behind, .. } = &mut end {
             *left_behind = Some(Box::new(hcore::events::LeftBehindData {
