@@ -328,22 +328,52 @@ pub mod sandbox {
         }
 
         pub fn merge_sandbox(&mut self, inbound: Sandbox, id: String) {
+            self.merge_sandbox_noting(inbound, &id, |_, _, _| {});
+        }
+
+        /// [`merge_sandbox`](Self::merge_sandbox), calling `note` with each
+        /// entry it inserts: its id here, which list it joined, and its id in
+        /// `inbound`. An entry deduped against one already here is not
+        /// inserted, and not noted.
+        pub fn merge_sandbox_noting(
+            &mut self,
+            inbound: Sandbox,
+            id: &str,
+            mut note: impl FnMut(&str, SandboxEntry, &str),
+        ) {
             for t in inbound.tools {
-                self.push_tool(Tool {
+                let merged = Tool {
                     id: format!("{}_tool_{}", id, t.id),
                     ..t
-                });
+                };
+                if self.push_tool(merged)
+                    && let Some(merged) = self.tools.last()
+                {
+                    note(&merged.id, SandboxEntry::Tool, &t.id);
+                }
             }
 
             for d in inbound.deps {
-                self.push_dep(Dep {
+                let merged = Dep {
                     id: format!("{}_dep_{}", id, d.id),
                     ..d
-                });
+                };
+                if self.push_dep(merged)
+                    && let Some(merged) = self.deps.last()
+                {
+                    note(&merged.id, SandboxEntry::Dep, &d.id);
+                }
             }
 
             self.env.extend(inbound.env);
         }
+    }
+
+    /// Which list of a [`Sandbox`] an entry is in.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SandboxEntry {
+        Tool,
+        Dep,
     }
 
     impl Sandbox {
@@ -497,6 +527,33 @@ pub mod sandbox {
             );
             // The first merger's prefixed id wins.
             assert_eq!(sb.tools()[0].id, "_transitive_aaaa_0_tool_tool||0");
+        }
+
+        /// Each inserted entry is noted with its merged id, its list and its
+        /// inbound id; one deduped against an earlier merge is not.
+        #[test]
+        fn merge_sandbox_noting_notes_what_it_inserts() {
+            let mut sb = Sandbox::default();
+            let mut from_a = Sandbox::default();
+            from_a.push_tool(tool("//heph:node", "", "tool||0"));
+            from_a.push_dep(dep("//pkg:d", "", Mode::None, "dep||0"));
+            let mut from_b = Sandbox::default();
+            from_b.push_tool(tool("//heph:node", "", "tool||1"));
+
+            let mut noted = Vec::new();
+            for (inbound, id) in [(from_a, "a"), (from_b, "b")] {
+                sb.merge_sandbox_noting(inbound, id, |merged, entry, inner| {
+                    noted.push((merged.to_owned(), entry, inner.to_owned()));
+                });
+            }
+            let owned = |m: &str, e, i: &str| (m.to_owned(), e, i.to_owned());
+            assert_eq!(
+                noted,
+                [
+                    owned("a_tool_tool||0", SandboxEntry::Tool, "tool||0"),
+                    owned("a_dep_dep||0", SandboxEntry::Dep, "dep||0"),
+                ]
+            );
         }
 
         #[test]

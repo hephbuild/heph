@@ -221,7 +221,7 @@ mod tests {
             target_def,
             applied_transitive: None,
             driver: driver.to_string(),
-            speculative: false,
+            merged_transitives: Default::default(),
         }
     }
 
@@ -289,6 +289,43 @@ mod tests {
             engine.hashin(&def, renamed.iter().zip(&deps)).unwrap(),
             "a dep's addr is not part of the cache key"
         );
+    }
+
+    /// Who declared a merged transitive is the engine's record beside the
+    /// def, never part of the key: a def that recorded merges keys as the
+    /// same def without the record (the golden digest above).
+    #[test]
+    fn hashin_ignores_who_declared_a_merged_transitive() {
+        use crate::engine::driver::TargetAddr;
+        use crate::engine::driver::sandbox::{Dep, Sandbox};
+        use crate::engine::expand::MergedTransitives;
+        let (engine, _dir) = test_engine();
+        let deps = [dep(&["ccc", "aaa"]), dep(&["bbb"])];
+        let bare = ext_def("bash", vec![1, 2, 3]);
+
+        let mut recorded = ext_def("bash", vec![1, 2, 3]);
+        let mut inbound = Sandbox::default();
+        inbound.push_dep(Dep {
+            r#ref: TargetAddr::parse("//d:x", &PkgBuf::from("")).expect("addr"),
+            id: "dep||0".to_owned(),
+            ..Default::default()
+        });
+        let mut merged = MergedTransitives::default();
+        merged.merge(
+            &mut Sandbox::default(),
+            inbound,
+            "_transitive_ab_0",
+            &dep_addr("declarer"),
+            None,
+        );
+        assert!(!merged.is_empty(), "the merge recorded its declarer");
+        recorded.merged_transitives = merged;
+
+        assert_eq!(
+            hashin_of(&engine, &recorded, &deps),
+            hashin_of(&engine, &bare, &deps)
+        );
+        assert_eq!(hashin_of(&engine, &recorded, &deps), "49fb4d47cf278c4f");
     }
 
     /// A target with no hashed dep, and one whose deps have no artifacts, fold

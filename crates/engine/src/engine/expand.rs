@@ -1,10 +1,11 @@
 use crate::engine::Engine;
 use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
+use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
 use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
 use crate::engine::error::{InputDefFailed, MissingDep, MultiError};
 use crate::engine::invoke::EntrypointAsInput;
-use crate::engine::request_state::{AddrKey, RequestState, TransitiveDeclarer};
+use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
 use async_recursion::async_recursion;
 use enclose::enclose;
@@ -12,7 +13,7 @@ use futures::FutureExt as _;
 use futures::stream::{FuturesOrdered, Stream, StreamExt as _};
 use hcore::hmemoizer::{nest, unwrap_arc_err};
 use hmodel::htaddr::Addr;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -335,7 +336,7 @@ impl Engine {
                         .get_def_no_track(rs.clone(), &addr)
                         .await?;
                     let expanded = Arc::clone(&engine)
-                        .expand_inputs(rs, &def.target_def)
+                        .expand_inputs(rs, &def)
                         .await?;
                     Ok(Arc::new(expanded))
                 }),
@@ -360,8 +361,9 @@ impl Engine {
     pub(crate) async fn expand_inputs(
         self: Arc<Self>,
         rs: Arc<RequestState>,
-        declared: &Arc<TargetDef>,
+        def: &ExtendedTargetDef,
     ) -> anyhow::Result<ExpandedInputs> {
+        let declared = &def.target_def;
         let consumer = &declared.addr;
         let fail_fast = rs.fail_fast();
         let inputs = &declared.inputs;
@@ -371,7 +373,9 @@ impl Engine {
         let mut errors = Vec::new();
         let mut visited = FxHashSet::default();
 
-        let mut resolved = self.input_defs(&rs, consumer, inputs).enumerate();
+        let mut resolved = self
+            .input_defs(&rs, consumer, inputs, &def.merged_transitives)
+            .enumerate();
         while let Some((idx, next)) = resolved.next().await {
             let step = match next {
                 Ok((input, def)) if def.target_def.transparent => {
@@ -393,7 +397,7 @@ impl Engine {
                         .expand_group_into(
                             rs.clone(),
                             input,
-                            &def.target_def.inputs,
+                            &def,
                             &ParentOverride::of(input),
                             &mut walk,
                         )
@@ -452,7 +456,7 @@ impl Engine {
         self: Arc<Self>,
         rs: Arc<RequestState>,
         group: &Input,
-        members: &[Input],
+        group_def: &ExtendedTargetDef,
         routing: &ParentOverride,
         walk: &mut GroupWalk<'_>,
     ) -> anyhow::Result<()> {
@@ -462,19 +466,18 @@ impl Engine {
         }
 
         // A member is the group's declaration, not the outer target's.
-        let mut resolved = self.input_defs(&rs, addr, members);
+        let mut resolved = self.input_defs(
+            &rs,
+            addr,
+            &group_def.target_def.inputs,
+            &group_def.merged_transitives,
+        );
         let mut ended = Ok(());
         while let Some(next) = resolved.next().await {
             let step = match next {
                 Ok((member, def)) if def.target_def.transparent => {
                     Arc::clone(&self)
-                        .expand_group_into(
-                            rs.clone(),
-                            member,
-                            &def.target_def.inputs,
-                            &routing.nested(member),
-                            walk,
-                        )
+                        .expand_group_into(rs.clone(), member, &def, &routing.nested(member), walk)
                         .await
                 }
                 Ok((member, def)) => {
@@ -519,55 +522,38 @@ impl Engine {
     /// a not-found of the input itself is `declarer`'s [`MissingDep`] (the
     /// target, or the group, that names it), anything else the input's own
     /// failure ([`InputDefFailed`]), never `declarer`'s.
+    ///
+    /// An input `merged` records was merged from a dependency's `transitive`:
+    /// its declarer is the record's, not `declarer`, which only received it.
     fn input_defs<'a>(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         declarer: &'a Addr,
         inputs: &'a [Input],
+        merged: &'a MergedTransitives,
     ) -> impl Stream<Item = anyhow::Result<(&'a Input, Arc<ExtendedTargetDef>)>> + Send + use<'a>
     {
         inputs
             .iter()
             .map(move |input| {
-                // A dependent's merged transitive input was declared by the
-                // target it came from, not by `declarer`: keep what can look
-                // that target up (only for such an input; a failure reads it).
-                // A substring test, not `transitive_origin`: this runs for
-                // every edge, and the origin's text is only for the error.
-                let transitive = input
-                    .origin_id
-                    .contains(TRANSITIVE_PREFIX)
-                    .then(|| rs.clone());
                 Arc::clone(self)
                     .get_def(rs.clone(), &input.r#ref.r#ref)
                     .map(move |def| {
                         let def = def.map_err(|e| {
                             let dep = &input.r#ref.r#ref;
-                            let real = match transitive
-                                .as_ref()
-                                .and_then(|rs| rs.transitive_declarer(declarer, &input.origin_id))
-                            {
-                                Some(TransitiveDeclarer::Found(addr)) => Some(addr),
-                                // Nobody to name: the error says so, and
-                                // blames the consumer as the target it was
-                                // merged into.
-                                Some(TransitiveDeclarer::Untracked)
-                                    if MissingDep::names(&e, dep) =>
-                                {
-                                    let origin = transitive_origin(&input.origin_id)
-                                        .unwrap_or_else(|| declared_origin(&input.origin_id));
-                                    return e.context(MissingDep::untracked(dep, declarer, origin));
-                                }
-                                Some(TransitiveDeclarer::Untracked) | None => None,
-                            };
-                            let declarer = real.as_ref().unwrap_or(declarer);
+                            // Looked up on the failure only: a def without
+                            // merged transitives has an empty map, and a
+                            // resolved input never asks.
+                            let decl = merged.get(input);
+                            let declarer =
+                                decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
                             MissingDep::wrap_or(
                                 e,
                                 dep,
                                 declarer,
-                                || {
-                                    transitive_origin(&input.origin_id)
-                                        .unwrap_or_else(|| declared_origin(&input.origin_id))
+                                || match decl {
+                                    Some(decl) => decl.option.name().to_owned(),
+                                    None => declared_origin(&input.origin_id),
                                 },
                                 |e| {
                                     e.context(InputDefFailed {
@@ -604,46 +590,131 @@ pub(crate) const TRANSITIVE_PREFIX: &str = "_transitive_";
 ///
 /// The format is frozen: the id reaches the consumer's def hash, so changing
 /// a byte of it moves the cache key of every target with a merged
-/// transitive. [`transitive_origin`] and `RequestState::transitive_declarer`
-/// parse it back.
+/// transitive. Nothing reads it back: who declared a merged input is
+/// [`MergedTransitives`]'s, recorded at the merge.
 pub(crate) fn transitive_id(hash: &str, i: usize) -> String {
     format!("{TRANSITIVE_PREFIX}{hash}_{i}")
 }
 
-/// The option a merged transitive input was declared under, from its origin
-/// id ([`transitive_id`] then `_<kind>_<id>`, nested once per group it came
-/// through): `transitive.deps` / `transitive.tools` for the innermost
-/// declaration. `None` for an id that is not a merged transitive's.
-fn transitive_origin(origin_id: &str) -> Option<String> {
-    let at = origin_id.rfind(TRANSITIVE_PREFIX)?;
-    let rest = origin_id.get(at + TRANSITIVE_PREFIX.len()..)?;
-    let inner = rest.splitn(4, '_').nth(3)?;
-    Some(format!("transitive.{}", declared_origin(inner)))
+/// The option of its declarer's `transitive` a merged input was declared
+/// under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransitiveOption {
+    Deps,
+    Tools,
+}
+
+impl TransitiveOption {
+    /// The option as a BUILD file spells it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Deps => "transitive.deps",
+            Self::Tools => "transitive.tools",
+        }
+    }
+}
+
+impl From<SandboxEntry> for TransitiveOption {
+    fn from(entry: SandboxEntry) -> Self {
+        match entry {
+            SandboxEntry::Dep => Self::Deps,
+            SandboxEntry::Tool => Self::Tools,
+        }
+    }
+}
+
+/// Who declared one merged transitive input, and through which targets it
+/// reached the consumer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransitiveDecl {
+    /// The consumer's dep it was merged from, then, through a group, that
+    /// group's member, and so on: outermost first, the declarer last. Never
+    /// empty. Shared by every input merged through the same chain.
+    pub(crate) via: Arc<[Addr]>,
+    /// The option of the declarer's `transitive` it is in.
+    pub(crate) option: TransitiveOption,
+}
+
+impl TransitiveDecl {
+    /// The target whose `transitive` declares the input: the last of
+    /// [`via`](Self::via).
+    pub(crate) fn declarer(&self) -> Option<&Addr> {
+        self.via.last()
+    }
+}
+
+/// Who declared each input a def merged from its deps' `transitive`, keyed
+/// by the input's origin id as the merge wrote it: recorded by
+/// `collect_transitive_deps` as it merges, read by a failure of that input.
+///
+/// Engine-side only, on [`ExtendedTargetDef`], beside the def the driver
+/// returned and outside it: `hashin` reads the driver name, the def's own
+/// hash and the deps' hashouts, never this, and no driver sees it. The key
+/// is the id's identity, never read for its parts.
+#[derive(Debug, Default)]
+pub(crate) struct MergedTransitives {
+    by_origin_id: FxHashMap<String, TransitiveDecl>,
+}
+
+impl MergedTransitives {
+    /// The record of `input`, when the def merged it from a `transitive`.
+    pub(crate) fn get(&self, input: &Input) -> Option<&TransitiveDecl> {
+        // No hash of the id for a def that merged nothing.
+        if self.is_empty() {
+            return None;
+        }
+        self.by_origin_id.get(&input.origin_id)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_origin_id.is_empty()
+    }
+
+    /// Merge `inbound`, the `transitive` of the consumer's dep `from`, into
+    /// `sb` under `id`, recording who declared each entry it adds. `from`'s
+    /// own record is `inner` when `from` is a group (its `inbound` is its
+    /// members' merged transitives): an entry it records was declared by
+    /// its member, reached through `from`. Otherwise `from` declared it.
+    pub(crate) fn merge(
+        &mut self,
+        sb: &mut Sandbox,
+        inbound: Sandbox,
+        id: &str,
+        from: &Addr,
+        inner: Option<&MergedTransitives>,
+    ) {
+        let direct: Arc<[Addr]> = Arc::from([from.clone()]);
+        // One chain per member chain of the group's, shared by its entries.
+        let mut through: FxHashMap<*const Addr, Arc<[Addr]>> = FxHashMap::default();
+        let by_origin_id = &mut self.by_origin_id;
+        sb.merge_sandbox_noting(inbound, id, |merged_id, entry, inbound_id| {
+            let decl = match inner.and_then(|r| r.by_origin_id.get(inbound_id)) {
+                Some(inner) => TransitiveDecl {
+                    via: Arc::clone(
+                        through
+                            .entry(Arc::as_ptr(&inner.via).cast::<Addr>())
+                            .or_insert_with(|| {
+                                std::iter::once(from)
+                                    .chain(inner.via.iter())
+                                    .cloned()
+                                    .collect()
+                            }),
+                    ),
+                    option: inner.option,
+                },
+                None => TransitiveDecl {
+                    via: Arc::clone(&direct),
+                    option: entry.into(),
+                },
+            };
+            by_origin_id.insert(merged_id.to_owned(), decl);
+        });
+    }
 }
 
 #[cfg(test)]
-mod transitive_origin_tests {
-    use super::{transitive_id, transitive_origin};
-
-    #[test]
-    fn transitive_origin_names_innermost_option() {
-        // The ids as the producer writes them (`merge_sandbox` appends
-        // `_<kind>_<member id>`).
-        let dep = format!("{}_dep_dep||0", transitive_id("ab12", 0));
-        assert_eq!(transitive_origin(&dep).as_deref(), Some("transitive.deps"));
-        // Through a group: the member's own declaration.
-        let nested = format!(
-            "{}_dep_{}_tool_tool||3",
-            transitive_id("99", 1),
-            transitive_id("ab12", 0)
-        );
-        assert_eq!(
-            transitive_origin(&nested).as_deref(),
-            Some("transitive.tools")
-        );
-        assert_eq!(transitive_origin("dep||0"), None);
-        assert_eq!(transitive_origin(&transitive_id("ab12", 0)), None);
-    }
+mod transitive_tests {
+    use super::*;
 
     /// The id reaches the def hash: a byte of change moves every consumer's
     /// cache key.
@@ -780,11 +851,16 @@ mod tests {
     }
 
     /// A def declaring `inputs`, for [`Engine::expand_inputs`].
-    fn declaring(inputs: Vec<Input>) -> Arc<TargetDef> {
-        Arc::new(TargetDef {
-            inputs,
-            ..Default::default()
-        })
+    fn declaring(inputs: Vec<Input>) -> ExtendedTargetDef {
+        ExtendedTargetDef {
+            target_def: Arc::new(TargetDef {
+                inputs,
+                ..Default::default()
+            }),
+            applied_transitive: None,
+            driver: String::new(),
+            merged_transitives: MergedTransitives::default(),
+        }
     }
 
     fn input(addr: &str, origin: &str, ann: &[(&str, &str)]) -> Input {
@@ -1189,6 +1265,122 @@ mod tests {
             Arc::clone(&engine).hash_dep_count(rs, &top).await.is_err(),
             "hash_dep_count cannot count a partial set"
         );
+        Ok(())
+    }
+
+    /// A merged transitive that does not exist is blamed on the declarer the
+    /// merge recorded, under the option it recorded: never on the target it
+    /// was merged into, and never on what its origin id's text would name
+    /// (here a hash of `//pkg:decoy` and a `dep` segment).
+    #[tokio::test]
+    async fn a_merged_transitive_is_blamed_on_its_recorded_declarer() -> anyhow::Result<()> {
+        let (engine, _root) = engine_with(vec![exec_spec("//pkg:ok")])?;
+        let (gone, real, decoy) = (
+            hmodel::htaddr::parse_addr("//pkg:gone")?,
+            hmodel::htaddr::parse_addr("//pkg:real")?,
+            hmodel::htaddr::parse_addr("//pkg:decoy")?,
+        );
+        let mut inbound = Sandbox::default();
+        inbound.push_tool(crate::engine::driver::sandbox::Tool {
+            r#ref: TargetAddr::parse("//pkg:gone", &PkgBuf::from(""))?,
+            id: "dep||0".to_owned(),
+            ..Default::default()
+        });
+        let id = transitive_id(&decoy.hash_str(), 0);
+        let mut merged_sb = Sandbox::default();
+        let mut merged = MergedTransitives::default();
+        merged.merge(&mut merged_sb, inbound, &id, &real, None);
+        let origin_id = merged_sb
+            .tools()
+            .first()
+            .map(|t| t.id.clone())
+            .context("the merge added the tool")?;
+        let mut def = declaring(vec![
+            input("//pkg:ok", "dep|0", &[]),
+            input("//pkg:gone", &origin_id, &[]),
+        ]);
+        def.merged_transitives = merged;
+        let consumer = def.target_def.addr.clone();
+
+        let rs = engine.new_state_with_fail_fast(true);
+        let Err(err) = Arc::clone(&engine).expand_inputs(rs, &def).await else {
+            panic!("a missing merged transitive resolved");
+        };
+        let missing = hcore::hmemoizer::downcast_chain_ref::<MissingDep>(&err)
+            .unwrap_or_else(|| panic!("want a MissingDep, got: {err:#}"));
+        assert_eq!(missing.dep, gone);
+        assert_eq!(missing.declarer, real, "{err:#}");
+        assert_ne!(missing.declarer, consumer);
+        assert_eq!(missing.origin_id, "transitive.tools");
+        Ok(())
+    }
+
+    /// Through a group, the record names the member that declared the
+    /// entry, reached through the group; the group's own declarations and a
+    /// plain dep's name the dep. Entries merged through one member share its
+    /// chain.
+    #[test]
+    fn a_merge_through_a_group_records_its_member() -> anyhow::Result<()> {
+        let a = |s: &str| hmodel::htaddr::parse_addr(s);
+        let (consumer_dep, group, member) = (a("//c:dep")?, a("//g:grp")?, a("//m:mem")?);
+        let tool = |r: &str, id: &str| -> anyhow::Result<_> {
+            Ok(crate::engine::driver::sandbox::Tool {
+                r#ref: TargetAddr::parse(r, &PkgBuf::from(""))?,
+                id: id.to_owned(),
+                ..Default::default()
+            })
+        };
+        let dep = |r: &str, id: &str| -> anyhow::Result<_> {
+            Ok(crate::engine::driver::sandbox::Dep {
+                r#ref: TargetAddr::parse(r, &PkgBuf::from(""))?,
+                id: id.to_owned(),
+                ..Default::default()
+            })
+        };
+
+        // The group's own def: its member's transitive merged into it.
+        let mut from_member = Sandbox::default();
+        from_member.push_dep(dep("//x:one", "dep||0")?);
+        from_member.push_tool(tool("//x:two", "tool||0")?);
+        let mut group_sb = Sandbox::default();
+        let mut group_rec = MergedTransitives::default();
+        group_rec.merge(&mut group_sb, from_member, "gm", &member, None);
+
+        // The consumer merges the group's sandbox, and a plain dep's.
+        let mut sb = Sandbox::default();
+        let mut rec = MergedTransitives::default();
+        rec.merge(&mut sb, group_sb, "cg", &group, Some(&group_rec));
+        let mut from_plain = Sandbox::default();
+        from_plain.push_dep(dep("//x:three", "dep||0")?);
+        rec.merge(&mut sb, from_plain, "cp", &consumer_dep, None);
+
+        let decl = |origin: &str| {
+            rec.get(&input("//x:any", origin, &[]))
+                .map(|d| (d.via.to_vec(), d.option))
+        };
+        let via_group = vec![group.clone(), member.clone()];
+        assert_eq!(
+            decl("cg_dep_gm_dep_dep||0"),
+            Some((via_group.clone(), TransitiveOption::Deps))
+        );
+        assert_eq!(
+            decl("cg_tool_gm_tool_tool||0"),
+            Some((via_group, TransitiveOption::Tools))
+        );
+        assert_eq!(
+            decl("cp_dep_dep||0"),
+            Some((vec![consumer_dep], TransitiveOption::Deps))
+        );
+        assert_eq!(decl("dep||0"), None, "declared, not merged");
+
+        let shared = |a: &str, b: &str| {
+            let get = |o: &str| {
+                rec.get(&input("//x:any", o, &[]))
+                    .map(|d| Arc::clone(&d.via))
+            };
+            matches!((get(a), get(b)), (Some(x), Some(y)) if Arc::ptr_eq(&x, &y))
+        };
+        assert!(shared("cg_dep_gm_dep_dep||0", "cg_tool_gm_tool_tool||0"));
         Ok(())
     }
 

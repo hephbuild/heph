@@ -24,6 +24,7 @@ use hmodel::htpkg::PkgBuf;
 use hplugin::diagnostic::{Boundary, StageContext, StageFrame};
 
 use crate::engine::driver::sandbox::Sandbox;
+use crate::engine::expand::MergedTransitives;
 use crate::engine::link::LinkedTargetDef;
 use crate::engine::local_cache::{BlobResidency, CacheArtifact, Manifest, ManifestArtifactType};
 use crate::engine::remote_cache::RemoteRevision;
@@ -618,15 +619,14 @@ pub struct ExtendedTargetDef {
     /// `hashin` so swapping drivers under the same addr invalidates cache —
     /// even if the produced `TargetDef` bytes happen to match.
     pub driver: String,
-    /// Resolved on a [`speculative`](RequestState::speculative) state (a
-    /// query inspecting candidates), which commits none of the def's
-    /// `consumer → dep` or `group → member` edges; the request's memoized
-    /// def, which every later `get_def` reuses, then left none in the graph.
-    /// Read only on a failure, by
-    /// [`transitive_declarer`](RequestState::transitive_declarer), to tell a
-    /// walk that stopped here from one that stopped at the graph's end.
-    /// Never reaches a hash.
-    pub speculative: bool,
+    /// Who declared each input merged from the deps' `transitive`, recorded
+    /// as `collect_transitive_deps` merged it; read by a failure of that
+    /// input. Empty, allocating nothing, for a def that merged none.
+    ///
+    /// Beside `target_def`, never in it: no driver sees it, and
+    /// [`Engine::hashin`] reads `driver`, `target_def.hash` and the deps'
+    /// hashouts, never this.
+    pub(crate) merged_transitives: MergedTransitives,
 }
 
 /// Aggregate of a multi-target fanout. `errors` is non-empty only when the
@@ -6906,14 +6906,14 @@ impl Engine {
         def.inputs
             .extend(crate::engine::deferred::inputs_for(&deferred_refs));
 
-        let all_transitive = if apply_transitive {
-            let sb = Arc::clone(&self)
+        let (all_transitive, merged_transitives) = if apply_transitive {
+            let (sb, merged) = Arc::clone(&self)
                 .collect_transitive_deps(rs.clone(), addr, &def.inputs)
                 .await?;
 
-            if sb.empty() { None } else { Some(sb) }
+            (if sb.empty() { None } else { Some(sb) }, merged)
         } else {
-            None
+            (None, MergedTransitives::default())
         };
 
         // The entrypoint attribute is the parse's (R13): carried across
@@ -7041,16 +7041,18 @@ impl Engine {
             target_def: Arc::new(def),
             applied_transitive: all_transitive,
             driver: spec.driver.clone(),
-            speculative: rs.is_speculative(),
+            merged_transitives,
         }))
     }
 
+    /// The deps' `transitive`s merged into one sandbox, and who declared
+    /// each entry of it.
     async fn collect_transitive_deps(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         declarer: &Addr,
         inputs: &[Input],
-    ) -> anyhow::Result<Sandbox> {
+    ) -> anyhow::Result<(Sandbox, MergedTransitives)> {
         // Hash-only inputs (`hash_deps`) don't participate in the runtime
         // sandbox, so their transitive sandbox state must not leak in either.
         //
@@ -7092,12 +7094,17 @@ impl Engine {
                     // Important: avoid calling get_def on non-transparent targets here — get_def
                     // calls collect_transitive_deps which would re-enter the mem_def memoizer
                     // and deadlock on cyclic dep graphs.
+                    // A group's members declared what it merged: its def's
+                    // record says which, for this merge's own.
+                    let mut group = None;
                     let transitive = if spec.driver == hbuiltins::plugingroup::DRIVER_NAME {
                         let dep_def = Arc::clone(&engine)
                             .get_def(rs.clone(), &input_ref.r#ref)
                             .await
                             .with_context(|| format!("get def for group: {:?}", input_ref))?;
-                        dep_def.applied_transitive.clone()
+                        let transitive = dep_def.applied_transitive.clone();
+                        group = Some(dep_def);
+                        transitive
                     } else if spec.transitive.empty() {
                         // Nothing to contribute. Checked before the clone because
                         // `transitive` is an opt-in BUILD-file feature
@@ -7116,11 +7123,9 @@ impl Engine {
                     if let Some(transitive) = transitive {
                         // `hash_str` digests the whole addr and formats it, so build
                         // the id only once something will actually merge under it.
-                        // A failure of a merged input finds its real
-                        // declarer from this id (`transitive_declarer`).
                         let hash = spec.addr.hash_str();
                         let id = crate::engine::expand::transitive_id(&hash, i);
-                        anyhow::Ok(Some((id, transitive)))
+                        anyhow::Ok(Some((id, transitive, spec, group)))
                     } else {
                         anyhow::Ok(None)
                     }
@@ -7132,11 +7137,18 @@ impl Engine {
             .map_err(shared_members)?;
 
         let mut sb = Sandbox::default();
-        for (id, transitive) in results.into_iter().flatten() {
-            sb.merge_sandbox(transitive, id);
+        let mut merged = MergedTransitives::default();
+        for (id, transitive, spec, group) in results.into_iter().flatten() {
+            merged.merge(
+                &mut sb,
+                transitive,
+                &id,
+                &spec.addr,
+                group.as_deref().map(|g| &g.merged_transitives),
+            );
         }
 
-        Ok(sb)
+        Ok((sb, merged))
     }
 
     /// Public, tracked. Records `parent → addr` in `dep_dag` and updates `parent`
@@ -7631,7 +7643,6 @@ mod failure_fate_tests {
             dep: a("//d:t"),
             declarer: a("//c:y"),
             origin_id: "deps".to_owned(),
-            declarer_untracked: false,
         });
         assert!(
             matches!(failure_fate(&a("//c:y"), &e), FailureFate::Propagate),
