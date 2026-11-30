@@ -1299,11 +1299,17 @@ pub(crate) fn format(
 /// forward-slashed (empty at the root).
 pub(crate) fn pkg_of(root: &Path, path: &Path) -> String {
     let parent = path.parent().unwrap_or(path);
-    parent
-        .strip_prefix(root)
-        .unwrap_or(parent)
-        .to_string_lossy()
-        .replace('\\', "/")
+    pkg_of_dir(root, parent).unwrap_or_else(|| pkg_name(parent))
+}
+
+/// Package name for a package directory, as [`pkg_of`] names a BUILD file's;
+/// `None` when `dir` is not under `root`.
+pub(crate) fn pkg_of_dir(root: &Path, dir: &Path) -> Option<String> {
+    dir.strip_prefix(root).ok().map(pkg_name)
+}
+
+fn pkg_name(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
 }
 
 #[cfg(test)]

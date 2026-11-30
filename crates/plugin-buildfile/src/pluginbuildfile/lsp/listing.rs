@@ -73,7 +73,7 @@ impl Listing {
     /// Package names beginning with `prefix` (no leading `//`), sorted.
     pub(crate) fn packages(&self, prefix: &str) -> Vec<String> {
         let dir = prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let names = self.cached(
+        let names = logged(self.cached(
             |c| &mut c.packages,
             dir,
             &if dir.is_empty() {
@@ -90,7 +90,7 @@ impl Listing {
                 };
                 engine.list_packages(&under)
             },
-        );
+        ));
         names
             .iter()
             .filter(|p| p.starts_with(prefix))
@@ -98,8 +98,14 @@ impl Listing {
             .collect()
     }
 
-    /// The target names in `package`, sorted.
+    /// The target names in `package`, sorted; none when the listing failed.
     pub(crate) fn targets(&self, package: &str) -> Arc<[String]> {
+        logged(self.try_targets(package))
+    }
+
+    /// The target names in `package`, sorted, or why the engine could not
+    /// list them: for a caller that must tell "no targets" from a failure.
+    pub(crate) fn try_targets(&self, package: &str) -> anyhow::Result<Arc<[String]>> {
         self.cached(
             |c| &mut c.targets,
             package,
@@ -112,7 +118,7 @@ impl Listing {
     /// changed, and a new package may have appeared under every directory
     /// above it.
     pub(crate) fn saved(&self, package: &str) {
-        let mut cache = self.cache.lock().expect("listing cache lock");
+        let mut cache = self.cache();
         cache.targets.remove(package);
         cache.packages.retain(|dir, _| {
             !(dir.is_empty()
@@ -123,22 +129,30 @@ impl Listing {
         });
     }
 
+    /// The cache. A panic while it was held left it no worse than stale
+    /// entries, which the TTL replaces: a poisoned lock is taken as is.
+    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// `key`'s entry in the map `pick` selects, listed by `list` when it is
-    /// missing or older than the TTL. A failed listing answers empty and is
-    /// not cached: the next request tries again.
+    /// missing or older than the TTL. A failed listing is not cached: the
+    /// next request tries again.
     fn cached(
         &self,
         pick: impl Fn(&mut Cache) -> &mut HashMap<String, Entry>,
         key: &str,
         title: &str,
         list: impl FnOnce(&dyn LspEngine) -> anyhow::Result<Vec<String>>,
-    ) -> Arc<[String]> {
+    ) -> anyhow::Result<Arc<[String]>> {
         {
-            let mut cache = self.cache.lock().expect("listing cache lock");
+            let mut cache = self.cache();
             if let Some(e) = pick(&mut cache).get(key)
                 && e.at.elapsed() < self.ttl
             {
-                return Arc::clone(&e.names);
+                return Ok(Arc::clone(&e.names));
             }
         }
         let listed = {
@@ -146,28 +160,26 @@ impl Listing {
             let _rt = self.runtime.enter();
             list(&*self.engine)
         };
-        match listed {
-            Ok(names) => {
-                let names: Arc<[String]> = names.into();
-                let mut cache = self.cache.lock().expect("listing cache lock");
-                pick(&mut cache).insert(
-                    key.to_string(),
-                    Entry {
-                        at: Instant::now(),
-                        names: Arc::clone(&names),
-                    },
-                );
-                names
-            }
-            // Completion and the symbols degrade to what the buffer has
-            // rather than failing the request, but the error is the only
-            // explanation the user will get for a short list: never drop it.
-            Err(e) => {
-                tracing::warn!(error = ?e, key, "lsp: listing failed");
-                Arc::from([])
-            }
-        }
+        let names: Arc<[String]> = listed?.into();
+        pick(&mut self.cache()).insert(
+            key.to_string(),
+            Entry {
+                at: Instant::now(),
+                names: Arc::clone(&names),
+            },
+        );
+        Ok(names)
     }
+}
+
+/// `listed`, or none when it failed. Completion and the symbols degrade to
+/// what the buffer has rather than failing the request, but the error is the
+/// only explanation the user will get for a short list: never drop it.
+fn logged(listed: anyhow::Result<Arc<[String]>>) -> Arc<[String]> {
+    listed.unwrap_or_else(|e| {
+        tracing::warn!(error = ?e, "lsp: listing failed");
+        Arc::from([])
+    })
 }
 
 /// Work-done progress (`$/progress`) around each engine listing: the editor's

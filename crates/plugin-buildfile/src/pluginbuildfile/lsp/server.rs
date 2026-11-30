@@ -345,6 +345,14 @@ fn parse<T: DeserializeOwned>(req: &Request) -> Result<T, Response> {
     })
 }
 
+/// The params of `heph/packageTargets`. Its `workDoneToken` is read with
+/// every request's, in [`Server::request`].
+#[derive(Debug, serde::Deserialize)]
+struct PackageTargetsParams {
+    /// A file or a folder.
+    uri: Uri,
+}
+
 fn uri_key(uri: &Uri) -> Option<LspUri> {
     LspUri::try_from(uri.clone()).ok()
 }
@@ -440,6 +448,7 @@ impl Server<'_> {
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
             "textDocument/formatting" => Ok(self.formatting(&req.params)),
             "textDocument/documentSymbol" => parse(&req).map(|p| self.document_symbol(p)),
+            "heph/packageTargets" => self.package_targets(&req),
             #[cfg(feature = "test-support")]
             "heph/documents" => Ok(serde_json::json!({
                 "documents": self.documents.len(),
@@ -918,6 +927,51 @@ impl Server<'_> {
             "lsp: answered"
         );
         serde_json::to_value(symbols).unwrap_or_else(|_| serde_json::json!([]))
+    }
+
+    /// `heph/packageTargets`: every provider's targets in the package a file
+    /// or folder URI names (a folder is the package directory, a file its
+    /// parent), as `{ package, targets: ["//pkg:name", …] }`, sorted. The
+    /// package need not have a BUILD file. A URI that names no package under
+    /// the root is `InvalidParams`; a listing that fails is an error, never
+    /// an empty list. See `docs/LSP.md`, "Custom requests".
+    fn package_targets(&self, req: &Request) -> Result<Value, Response> {
+        let params: PackageTargetsParams = parse(req)?;
+        let invalid = |message: String| {
+            Response::new_err(req.id.clone(), ErrorCode::InvalidParams as i32, message)
+        };
+        let uri = params.uri.as_str();
+        let path = uri_to_file_path(&params.uri)
+            .ok_or_else(|| invalid(format!("`{uri}` is not a local `file:` URI")))?;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| invalid(format!("`{}` cannot be read: {e}", path.display())))?;
+        let dir = if meta.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().unwrap_or(&path)
+        };
+        let root = &self.shared.root;
+        let package = handlers::pkg_of_dir(root, dir).ok_or_else(|| {
+            invalid(format!(
+                "`{}` is outside the heph root `{}`",
+                path.display(),
+                root.display()
+            ))
+        })?;
+        let names = self
+            .backend
+            .context
+            .listing()
+            .try_targets(&package)
+            .map_err(|e| {
+                Response::new_err(
+                    req.id.clone(),
+                    ErrorCode::RequestFailed as i32,
+                    format!("listing //{package}: {e:#}"),
+                )
+            })?;
+        let targets: Vec<String> = names.iter().map(|n| format!("//{package}:{n}")).collect();
+        Ok(serde_json::json!({ "package": package, "targets": targets }))
     }
 
     /// `path`'s file name matches the buildfile provider's patterns: it is a

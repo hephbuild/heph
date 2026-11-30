@@ -24,7 +24,7 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 
 | File | What it owns |
 |---|---|
-| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/save/close, routing (each request's `workDoneToken` handed to the listing), formatting, shutdown/exit |
+| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/save/close, routing (each request's `workDoneToken` handed to the listing), formatting, `heph/packageTargets`, shutdown/exit |
 | `lex.rs` | The token array: kind, span and bracket link per token, lexer errors as tokens |
 | `site.rs` | The resolver: `Site`, `Resolution`, the bracket stack, call extents, the AST overlay |
 | `handlers.rs` | The site-kind table and the merge policy; the renderers and item builders |
@@ -191,6 +191,36 @@ completes.
   (`window/workDoneProgress/create`); else there is no progress at all.
 - **Failures** answer empty and are logged (`lsp: listing failed`), not
   cached: the next request tries again.
+
+## Custom requests
+
+A contract an editor extension codes against. Changing a request's params,
+result or errors breaks the extension; add a field rather than change one.
+
+### `heph/packageTargets`
+
+Every provider's targets in one package, for a view that lists a folder's
+targets. The package need not have a BUILD file: that is the point of the
+request.
+
+- **Params:** `{ "uri": "<file or folder URI>", "workDoneToken"?: <token> }`.
+- **Package:** the server works it out, since an extension's workspace folder
+  may be a subdirectory of the heph root. A folder is the package directory;
+  a file names its parent directory (the server stats the path to tell
+  which). The package is that directory relative to the heph root, as the
+  evaluation names a BUILD file's package.
+- **Result:** `{ "package": "<pkg>", "targets": ["//<pkg>:<name>", …] }`,
+  sorted. An empty `targets` means the package has no targets.
+- **Errors:**
+  - `InvalidParams` (-32602) for a URI that is not a local `file:` URI, a
+    path that does not exist or cannot be read, or a path outside the heph
+    root; the message says which.
+  - `RequestFailed` (-32803) when the engine's listing fails, with the
+    engine's error. A failure is never an empty list.
+- **Cache and progress:** the request lists through the same cache as
+  completion and the document symbols (see "Listing"), so a save in the
+  package drops it, and a listing that misses the cache reports `$/progress`
+  on the request's `workDoneToken`, or on a token the server creates.
 
 ## Broken documents
 

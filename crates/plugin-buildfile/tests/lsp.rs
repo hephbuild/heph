@@ -82,6 +82,8 @@ struct Listed {
     package_calls: AtomicUsize,
     /// `list_targets` calls.
     target_calls: AtomicUsize,
+    /// Packages whose listing fails.
+    failing: Mutex<Vec<String>>,
 }
 
 impl Listed {
@@ -102,6 +104,11 @@ impl Listed {
     fn extra_targets(&self, package: &str) -> Vec<String> {
         let extra = self.extra.lock().expect("listed lock");
         extra.get(package).cloned().unwrap_or_default()
+    }
+
+    fn fails(&self, package: &str) -> bool {
+        let failing = self.failing.lock().expect("listed lock");
+        failing.iter().any(|p| p == package)
     }
 
     fn target_calls(&self) -> usize {
@@ -293,6 +300,9 @@ impl LspEngine for FakeEngine {
     }
     fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>> {
         self.listed.target_calls.fetch_add(1, Ordering::SeqCst);
+        if self.listed.fails(package) {
+            anyhow::bail!("provider `go` failed to list //{package}");
+        }
         let ctoken = hcore::hasync::StdCancellationToken::new();
         let listed = futures::executor::block_on(self.buildfile_provider().list(
             hplugin::provider::ListRequest {
@@ -3781,4 +3791,98 @@ fn document_outside_the_root_gets_stock_with_a_reason() {
     };
     assert_eq!(reason(&lsp.explain(&doc)).as_deref(), Some("outside_root"));
     assert!(heph_items(&lsp.completion(&doc)).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// `heph/packageTargets`: a package's targets, for an editor extension.
+// ---------------------------------------------------------------------------
+
+const REQUEST_FAILED: i32 = -32803;
+
+/// A folder whose package has no BUILD file: another provider's targets.
+#[test]
+fn package_targets_of_a_folder_with_no_build_file() {
+    let mut lsp = Lsp::start();
+    lsp.listed.add("gen/x", &["b", "a"]);
+    std::fs::create_dir_all(lsp.root().join("gen/x")).expect("mkdir");
+    let uri = lsp.uri("gen/x");
+    assert_eq!(
+        lsp.request("heph/packageTargets", json!({"uri": uri})),
+        json!({"package": "gen/x", "targets": ["//gen/x:a", "//gen/x:b"]})
+    );
+}
+
+/// A file names its directory's package: the BUILD file's targets and every
+/// other provider's.
+#[test]
+fn package_targets_of_a_file_in_a_build_package() {
+    let mut lsp = Lsp::start();
+    lsp.listed.add("app", &["gen"]);
+    lsp.write("app/BUILD", APP_BUILD);
+    lsp.write("app/notes.txt", "");
+    let uri = lsp.uri("app/notes.txt");
+    assert_eq!(
+        lsp.request("heph/packageTargets", json!({"uri": uri})),
+        json!({"package": "app", "targets": ["//app:gen", "//app:x"]})
+    );
+}
+
+/// A URI that names no package under the root is the caller's mistake, and
+/// the message says which.
+#[test]
+fn package_targets_refuses_a_uri_that_names_no_package() {
+    let mut lsp = Lsp::start();
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let outside = file_uri(&elsewhere.path().canonicalize().expect("canonical"));
+    let missing = lsp.uri("no/such/dir");
+    for (uri, says) in [
+        (outside, "outside the heph root"),
+        ("untitled:Untitled-1".to_string(), "not a local `file:` URI"),
+        (missing, "cannot be read"),
+    ] {
+        let err = lsp
+            .request_raw("heph/packageTargets", json!({"uri": uri}))
+            .response_result
+            .expect_err(&uri);
+        assert_eq!(err.code, INVALID_PARAMS, "{uri}: {err:?}");
+        assert!(err.message.contains(says), "{uri}: {}", err.message);
+    }
+}
+
+/// A listing that fails is an error, never an empty list: an empty list
+/// means the package has no targets.
+#[test]
+fn package_targets_reports_a_failed_listing() {
+    let mut lsp = Lsp::start();
+    lsp.listed
+        .failing
+        .lock()
+        .expect("listed lock")
+        .push("app".to_string());
+    lsp.write("app/BUILD", APP_BUILD);
+    let uri = lsp.uri("app");
+    let err = lsp
+        .request_raw("heph/packageTargets", json!({"uri": uri}))
+        .response_result
+        .expect_err("a failed listing");
+    assert_eq!(err.code, REQUEST_FAILED, "{err:?}");
+    assert!(
+        err.message.contains("provider `go` failed to list //app"),
+        "{}",
+        err.message
+    );
+}
+
+/// The request's `workDoneToken` carries the listing's progress.
+#[test]
+fn package_targets_reports_progress_on_the_request_token() {
+    let mut lsp = Lsp::start();
+    lsp.write("app/BUILD", APP_BUILD);
+    let uri = lsp.uri("app");
+    let result = lsp.request(
+        "heph/packageTargets",
+        json!({"uri": uri, "workDoneToken": "tok-2"}),
+    );
+    assert_eq!(result["targets"], json!(["//app:x"]));
+    assert_eq!(progress_kinds(&lsp), begin_end(json!("tok-2")));
 }
