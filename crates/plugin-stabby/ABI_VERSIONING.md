@@ -300,7 +300,11 @@ skipped in silence.
   - The supervisor's `track`, `untrack` and `register_fuse_root` reply with
     an encoded `Error` (`SVec<u8>`, empty on success), and a runner's
     `PrepareReply::Err` / `RunnerReply::Err` carry an encoded `Error` (its
-    length, then its bytes; opaque to `hexecrunner`).
+    length, then its bytes; opaque to `hexecrunner`). The host's replies
+    (the supervisor's, `PrepareReply::Err`) come back to it as the plugin's
+    error, so they follow the callbacks' rule: a cancel or a cycle typed, a
+    host diagnostic as its frame, never typed. `RunnerReply::Err` is a
+    plugin runner's own error and carries its diagnostic typed.
 
   The outcomes and the supervisor's replies are layout changes stabby's
   check sees. A 0.21 plugin's error would decode as an empty chain, so

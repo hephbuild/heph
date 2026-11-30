@@ -83,10 +83,11 @@ impl RunnerHost for HostForwarder {
                 rewrite,
                 supplies_environment,
             }),
-            // The host's wire error, decoded as any is: its typed error as
-            // itself and its chain rebuilt frame for frame, so the driver's
-            // diagnostic reads the same whether it ran in the binary or in a
-            // plugin.
+            // The host's wire error, decoded as any is: a cancel or a cycle
+            // as itself and its chain rebuilt frame for frame. The host sends
+            // no diagnostic of its own typed
+            // (`convert::callback_error_bytes`): the run fails with this, and
+            // the host must not read its diagnostic back as the plugin's.
             PrepareReply::Err(error) => Err(plugin_abi::convert::error_from_bytes(
                 &error,
                 hplugin::diagnostic::Stage::Run,

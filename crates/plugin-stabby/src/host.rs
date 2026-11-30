@@ -144,12 +144,16 @@ impl HostSupervisor {
 }
 
 /// Encode a supervisor call's outcome for the seam: empty on success, else
-/// the error as an encoded wire `Error` ([`error_bytes`](convert::error_bytes)),
-/// which is never empty, so never read as success.
+/// the error as an encoded wire `Error`, which is never empty, so never read
+/// as success. It is a host callback's error, sent as the executor
+/// callbacks' are ([`callback_error_bytes`](convert::callback_error_bytes)):
+/// the plugin's spawn fails with it, so it comes back to the host as the
+/// plugin's error, and a host diagnostic in it must not come back as the
+/// plugin's own.
 fn sup_result(r: anyhow::Result<()>) -> SVec<u8> {
     match r {
         Ok(()) => SVec::new(),
-        Err(e) => SVec::from(convert::error_bytes(&e).as_slice()),
+        Err(e) => SVec::from(convert::callback_error_bytes(&e).as_slice()),
     }
 }
 
@@ -480,10 +484,7 @@ impl StableRunnerHost for HostRunnerHost {
     extern "C" fn prepare<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
         let bytes = req.to_vec();
         let fut = async move {
-            let reply = match run_prepare(bytes).await {
-                Ok(outcome) => hexecrunner::wire::PrepareReply::ok(outcome),
-                Err(e) => hexecrunner::wire::PrepareReply::Err(convert::error_bytes(&e)),
-            };
+            let reply = prepare_reply(run_prepare(bytes).await);
             SVec::from(reply.encode().as_slice())
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -498,6 +499,22 @@ impl StableRunnerHost for HostRunnerHost {
                 )
             },
         )))
+    }
+}
+
+/// The reply to a plugin's `prepare`: the outcome, or the host's error sent
+/// as an executor callback's is
+/// ([`callback_error_bytes`](convert::callback_error_bytes)). The plugin's
+/// run fails with it, so it comes back to the host as the plugin's error: a
+/// cancel or a cycle crosses typed, but a host diagnostic crosses as its
+/// frame, so the host does not read it back as the plugin's own diagnostic
+/// and restamp it with the plugin's name and the run's stage.
+fn prepare_reply(
+    r: anyhow::Result<hexecrunner::PrepareOutcome>,
+) -> hexecrunner::wire::PrepareReply {
+    match r {
+        Ok(outcome) => hexecrunner::wire::PrepareReply::ok(outcome),
+        Err(e) => hexecrunner::wire::PrepareReply::Err(convert::callback_error_bytes(&e)),
     }
 }
 
@@ -1490,6 +1507,49 @@ mod tests {
                 assert_eq!(chain_texts(&rebuilt(&error)), chain_texts(&expected));
             }
             PrepareReply::Ok { .. } => panic!("expected the host's error"),
+        }
+    }
+
+    /// A failed runner `prepare` and a failed supervisor call come back to
+    /// the host as the plugin's error, so each is sent as an executor
+    /// callback's is: a host diagnostic crosses as its frame, never typed,
+    /// so the host cannot read it back as the plugin's own; a cancel and a
+    /// cycle cross typed.
+    #[test]
+    fn a_runner_or_supervisor_failure_sends_no_host_diagnostic() {
+        use hexecrunner::wire::PrepareReply;
+        use hplugin::diagnostic::{Diagnostic, Stage, find_diagnostic};
+
+        fn prepared(e: anyhow::Error) -> Vec<u8> {
+            match super::prepare_reply(Err(e)) {
+                PrepareReply::Err(error) => error,
+                PrepareReply::Ok { .. } => panic!("expected the host's error"),
+            }
+        }
+        fn supervised(e: anyhow::Error) -> Vec<u8> {
+            super::sup_result(Err(e)).to_vec()
+        }
+        let diagnosed = || {
+            anyhow::anyhow!("io: refused")
+                .context(Diagnostic::new(Stage::Eval, "the runner's shell failed"))
+                .context("preparing //tools:runner")
+        };
+        for (what, reply) in [
+            ("prepare", prepared as fn(anyhow::Error) -> Vec<u8>),
+            ("supervisor", supervised),
+        ] {
+            let error = reply(diagnosed());
+            let e = wire(&error);
+            assert!(e.typed.is_none(), "{what}: {:?}", e.typed);
+            assert_eq!(e.frames, chain_texts(&diagnosed()), "{what}");
+            assert!(e.causes.is_empty(), "{what}");
+            let back = rebuilt(&error);
+            assert!(find_diagnostic(&back).is_none(), "{what}: {back:#}");
+            assert_eq!(chain_texts(&back), chain_texts(&diagnosed()), "{what}");
+
+            for fail in [Fail::Cycle, Fail::Cancelled] {
+                check_failure(fail, what, false, &reply(around(fail)));
+            }
         }
     }
 }

@@ -93,7 +93,9 @@ mod tests {
         fn reply(&self) -> SVec<u8> {
             match self.error {
                 None => SVec::new(),
-                Some(error) => SVec::from(plugin_abi::convert::error_bytes(&error()).as_slice()),
+                Some(error) => {
+                    SVec::from(plugin_abi::convert::callback_error_bytes(&error()).as_slice())
+                }
             }
         }
     }

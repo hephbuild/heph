@@ -2416,17 +2416,22 @@ pub fn callback_error_bytes(err: &anyhow::Error) -> Vec<u8> {
     buffa::Message::encode_to_vec(&callback_error_to_pb(err))
 }
 
-/// The wire `Error` a host callback (an executor's) sends back for `err`:
-/// a cycle (with its path) or a cancellation crosses as itself, so the
-/// plugin returns it as itself; a [`Diagnostic`] is not sent typed, since
-/// the guest names the callback in a diagnostic of its own and puts the
-/// host's chain under it.
+/// The wire `Error` the host sends back for `err` from a call the plugin
+/// made and whose failure comes back to the host as the plugin's: an
+/// executor callback's outcome, a supervisor's reply, the runner host's
+/// `prepare` reply. A cycle (with its path) or a cancellation crosses as
+/// itself, so the plugin returns it as itself; a [`Diagnostic`] is not sent
+/// typed, so the host never reads its own diagnostic back as the plugin's
+/// (an executor callback's guest names the callback in a diagnostic of its
+/// own and puts the host's chain under it).
 pub fn callback_error_to_pb(err: &anyhow::Error) -> pb::Error {
     error_to_pb_as(err, Typed::of(err).filter(|t| *t != Typed::Diagnostic))
 }
 
-/// `err` as an encoded wire `Error` ([`error_to_pb`]): a supervisor's or a
-/// runner's reply. Never empty: the error always carries its kind.
+/// `err` as an encoded wire `Error` ([`error_to_pb`]): a plugin-exported
+/// runner's reply, the plugin's own error. Never empty: the error always
+/// carries its kind. What the host sends back to a plugin goes through
+/// [`callback_error_bytes`] instead.
 pub fn error_bytes(err: &anyhow::Error) -> Vec<u8> {
     buffa::Message::encode_to_vec(&error_to_pb(err))
 }
