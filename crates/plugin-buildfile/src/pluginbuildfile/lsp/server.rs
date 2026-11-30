@@ -49,12 +49,17 @@ pub struct RunOptions {
     /// before answering anyway; until it lands, heph answers with the stock
     /// results and `reason: providers_loading`.
     pub registry_wait: Duration,
+    /// How long an engine listing (a package's targets, a directory's
+    /// packages) is reused before the engine is asked again. A save in the
+    /// package drops it sooner.
+    pub listing_ttl: Duration,
 }
 
 impl Default for RunOptions {
     fn default() -> RunOptions {
         RunOptions {
             registry_wait: Duration::from_secs(5),
+            listing_ttl: super::listing::LISTING_TTL,
         }
     }
 }
@@ -208,7 +213,21 @@ pub fn run_with(
         Err(RecvTimeoutError::Timeout) => RegistryState::Loading(rx),
         Err(RecvTimeoutError::Disconnected) => RegistryState::Failed,
     };
-    let ctx = HephLspContext::new(engine);
+    let create_progress = init
+        .capabilities
+        .window
+        .as_ref()
+        .and_then(|w| w.work_done_progress)
+        .unwrap_or(false);
+    let progress_sender = connection.sender.clone();
+    let progress = super::listing::Progress::new(
+        // The client hung up: the loop sees the closed channel next.
+        move |msg| {
+            let _sent = progress_sender.send(msg);
+        },
+        create_progress,
+    );
+    let ctx = HephLspContext::new(engine, options.listing_ttl, progress);
     if let RegistryState::Ready(r) = &registry {
         ctx.set_drivers(r.driver_source.clone());
     }
@@ -295,6 +314,16 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
             trigger_characters: Some(triggers),
             ..stock.completion_provider.clone().unwrap_or_default()
         }),
+        // `save`, so the client sends `didSave`: it drops the saved
+        // package's cached listing.
+        text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Options(
+            lsp_types::TextDocumentSyncOptions {
+                open_close: Some(true),
+                change: Some(lsp_types::TextDocumentSyncKind::FULL),
+                save: Some(lsp_types::TextDocumentSyncSaveOptions::Supported(true)),
+                ..lsp_types::TextDocumentSyncOptions::default()
+            },
+        )),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         ..stock
@@ -380,7 +409,28 @@ impl Server<'_> {
             );
         }
         let id = req.id.clone();
-        let result = match req.method.as_str() {
+        // An engine listing this request runs reports progress on the
+        // client's token, when it sent one.
+        let token = req
+            .params
+            .get("workDoneToken")
+            .and_then(|t| serde_json::from_value::<lsp_types::ProgressToken>(t.clone()).ok());
+        let progress = self.backend.context.listing().progress();
+        progress.set_request_token(token);
+        let result = self.dispatch(req);
+        self.backend
+            .context
+            .listing()
+            .progress()
+            .set_request_token(None);
+        match result {
+            Ok(value) => Response::new_ok(id, value),
+            Err(resp) => resp,
+        }
+    }
+
+    fn dispatch(&mut self, req: Request) -> Result<Value, Response> {
+        match req.method.as_str() {
             "shutdown" => {
                 self.shutting_down = true;
                 Ok(Value::Null)
@@ -406,10 +456,6 @@ impl Server<'_> {
                 ErrorCode::MethodNotFound as i32,
                 format!("unhandled method `{other}`"),
             )),
-        };
-        match result {
-            Ok(value) => Response::new_ok(id, value),
-            Err(resp) => resp,
         }
     }
 
@@ -427,6 +473,16 @@ impl Server<'_> {
                 {
                     // Full sync: the last change carries the whole text.
                     self.update(p.text_document.uri, change.text, p.text_document.version);
+                }
+            }
+            // What is on disk changed: the engine lists this package anew.
+            "textDocument/didSave" => {
+                if let Ok(p) =
+                    serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(n.params)
+                    && let Some(LspUri::File(path)) = uri_key(&p.text_document.uri)
+                {
+                    let pkg = handlers::pkg_of(&self.shared.root, &path);
+                    self.backend.context.listing().saved(&pkg);
                 }
             }
             "textDocument/didClose" => {

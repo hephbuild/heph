@@ -25,10 +25,12 @@ use hplugin::function::{
     FnArgs, FnCallContext, FnOutcome, FunctionRegistry, PluginFn, PluginFnDef,
 };
 use hplugin::lsp::LspEngine;
+use hplugin::provider::Provider as _;
 use hplugin::provider::{StateField, StateSchema};
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -64,9 +66,72 @@ struct FakeEngine {
     gate: Option<Arc<Gate>>,
     /// The buildfile plugin's `options:`.
     buildfile: hplugin::config::Options,
+    /// What the engine lists besides the BUILD files, and how often it was
+    /// asked.
+    listed: Arc<Listed>,
+}
+
+/// The fake's listing: the BUILD files under the root, as a real buildfile
+/// provider lists them, plus targets another provider would list.
+#[derive(Default)]
+struct Listed {
+    /// Package → target names listed in it besides its BUILD files' targets.
+    /// A package here is listed whether or not it has a BUILD file.
+    extra: Mutex<std::collections::BTreeMap<String, Vec<String>>>,
+    /// `list_packages` calls.
+    package_calls: AtomicUsize,
+    /// `list_targets` calls.
+    target_calls: AtomicUsize,
+}
+
+impl Listed {
+    fn add(&self, package: &str, names: &[&str]) {
+        self.extra
+            .lock()
+            .expect("listed lock")
+            .entry(package.to_string())
+            .or_default()
+            .extend(names.iter().map(|n| n.to_string()));
+    }
+
+    fn extra_packages(&self) -> Vec<String> {
+        let extra = self.extra.lock().expect("listed lock");
+        extra.keys().cloned().collect()
+    }
+
+    fn extra_targets(&self, package: &str) -> Vec<String> {
+        let extra = self.extra.lock().expect("listed lock");
+        extra.get(package).cloned().unwrap_or_default()
+    }
+
+    fn target_calls(&self) -> usize {
+        self.target_calls.load(Ordering::SeqCst)
+    }
 }
 
 impl FakeEngine {
+    /// A fresh buildfile provider over the root, so every listing reads the
+    /// disk as it is now: the fixtures write files after the server starts.
+    fn buildfile_provider(&self) -> plugin_buildfile::pluginbuildfile::Provider {
+        let schemas: hplugin::driver::DriverSchemas = ["exec", "go_binary"]
+            .into_iter()
+            .filter_map(|name| Some((name.to_string(), self.driver_schema(name)?)))
+            .collect();
+        let mut provider = plugin_buildfile::pluginbuildfile::Provider::new(
+            self.root.clone(),
+            tokio::runtime::Handle::current(),
+            hplugin::function::FunctionSlot::sealed(&self.registry),
+        )
+        .with_function_registry(Arc::clone(&self.registry))
+        .with_drivers(plugin_buildfile::pluginbuildfile::DriverSource::fixed(
+            schemas,
+        ));
+        provider.build_file_patterns =
+            plugin_buildfile::pluginbuildfile::build_file_patterns_from_options(&self.buildfile)
+                .expect("buildfile patterns");
+        provider
+    }
+
     fn wait_for_gate(&self) {
         if let Some(gate) = &self.gate {
             let mut open = gate.open.lock().expect("gate lock");
@@ -207,6 +272,50 @@ impl LspEngine for FakeEngine {
             hplugin::config::Options::default()
         }
     }
+    fn list_packages(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        self.listed.package_calls.fetch_add(1, Ordering::SeqCst);
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let walked = futures::executor::block_on(self.buildfile_provider().list_packages(
+            hplugin::provider::ListPackagesRequest {
+                prefix: hmodel::htpkg::PkgBuf::from(prefix),
+            },
+            &ctoken,
+        ))?;
+        let mut packages: Vec<String> = walked
+            .filter_map(Result::ok)
+            .map(|r| r.pkg.to_string())
+            .chain(self.listed.extra_packages())
+            .filter(|p| p.starts_with(prefix))
+            .collect();
+        packages.sort_unstable();
+        packages.dedup();
+        Ok(packages)
+    }
+    fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>> {
+        self.listed.target_calls.fetch_add(1, Ordering::SeqCst);
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let listed = futures::executor::block_on(self.buildfile_provider().list(
+            hplugin::provider::ListRequest {
+                request_id: "lsp-test".to_string(),
+                package: hmodel::htpkg::PkgBuf::from(package),
+                states: vec![],
+                executor: Arc::new(hplugin::provider::NoopExecutor),
+            },
+            &ctoken,
+        ));
+        // A package with no BUILD file is not the buildfile provider's.
+        let mut names: Vec<String> = listed
+            .map(|it| {
+                it.filter_map(Result::ok)
+                    .map(|r| r.addr.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.extend(self.listed.extra_targets(package));
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +434,12 @@ struct Lsp {
     diagnostics: Vec<Value>,
     /// Every `window/showMessage` params object received, in order.
     messages: Vec<Value>,
+    /// Every `$/progress` params object received, in order.
+    progress: Vec<Value>,
+    /// Every request the server sent the client, in order.
+    server_requests: Vec<Request>,
+    /// The fake engine's listing.
+    listed: Arc<Listed>,
     /// The position encoding the server chose at `initialize`.
     encoding: String,
 }
@@ -346,9 +461,22 @@ impl Lsp {
             Some(Arc::clone(&gate)),
             plugin_buildfile::pluginbuildfile::LspRunOptions {
                 registry_wait: Duration::ZERO,
+                ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
             },
         );
         (lsp, gate)
+    }
+
+    /// A server whose listings live an hour, so a test that counts the
+    /// engine's listings never races the TTL; not yet initialized.
+    fn new_cached() -> Lsp {
+        Lsp::with(
+            None,
+            plugin_buildfile::pluginbuildfile::LspRunOptions {
+                listing_ttl: Duration::from_secs(3600),
+                ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
+            },
+        )
     }
 
     fn with(
@@ -372,11 +500,13 @@ impl Lsp {
             .enable_all()
             .build()
             .expect("runtime");
+        let listed = Arc::new(Listed::default());
         let engine: Arc<dyn LspEngine> = Arc::new(FakeEngine {
             root,
             registry: registry(),
             gate: gate.clone(),
             buildfile,
+            listed: Arc::clone(&listed),
         });
         let (client, server_end) = Connection::memory();
         let handle = rt.handle().clone();
@@ -393,6 +523,9 @@ impl Lsp {
             next_id: 0,
             diagnostics: Vec::new(),
             messages: Vec::new(),
+            progress: Vec::new(),
+            server_requests: Vec::new(),
+            listed,
             encoding: "utf-16".to_string(),
         }
     }
@@ -466,10 +599,12 @@ impl Lsp {
                 .expect("no response within the timeout: the server hangs");
             match msg {
                 Message::Response(resp) if &resp.id == id => return resp,
-                Message::Response(_) | Message::Request(_) => {}
+                Message::Response(_) => {}
+                Message::Request(req) => self.server_requests.push(req),
                 Message::Notification(n) => match n.method.as_str() {
                     "textDocument/publishDiagnostics" => self.diagnostics.push(n.params),
                     "window/showMessage" => self.messages.push(n.params),
+                    "$/progress" => self.progress.push(n.params),
                     _ => {}
                 },
             }
@@ -1570,7 +1705,12 @@ fn initialize_keeps_stock_capabilities_and_adds_formatting() {
     // The stock capabilities survive.
     assert_eq!(caps["hoverProvider"], json!(true), "{caps}");
     assert!(caps["definitionProvider"].is_object(), "{caps}");
-    assert_eq!(caps["textDocumentSync"], json!(1), "full sync: {caps}");
+    // Full sync, and `didSave`, which drops the saved package's listing.
+    assert_eq!(
+        caps["textDocumentSync"],
+        json!({"openClose": true, "change": 1, "save": true}),
+        "full sync with saves: {caps}"
+    );
     // Trigger characters are declared once, extended rather than overwritten.
     assert_eq!(
         caps["completionProvider"]["triggerCharacters"],
@@ -1778,6 +1918,132 @@ fn site_request_before_did_open_is_stock() {
     assert_eq!(result, json!([]));
     let doc = lsp.open("BUILD", "│");
     assert_eq!(kind(&lsp.explain(&doc)), "none", "empty document");
+}
+
+// ---------------------------------------------------------------------------
+// Listing through the engine: every provider, cached, with progress.
+// ---------------------------------------------------------------------------
+
+/// `app/BUILD`: one target, `x`, on line 0.
+const APP_BUILD: &str = "target(name = \"x\", driver = \"exec\")\n";
+/// `app/BUILD` with a second target, `y`.
+const APP_BUILD_XY: &str =
+    "target(name = \"x\", driver = \"exec\")\ntarget(name = \"y\", driver = \"exec\")\n";
+
+/// Address completion lists through the engine: a package only another
+/// provider lists, with no BUILD file, completes, and so do its targets.
+#[test]
+fn address_completion_offers_a_package_with_no_build_file() {
+    let mut lsp = Lsp::start();
+    lsp.listed.add("gen/x", &["a", "b"]);
+    let doc = lsp.open("BUILD", "x = [\"//│\"]\n");
+    // `//` itself is the root package, this BUILD file's.
+    assert_eq!(labels(&lsp.completion(&doc)), vec!["//", "//gen/x"]);
+    let doc = lsp.change(&doc, "x = [\"//gen/x:│\"]\n");
+    assert_eq!(
+        labels(&lsp.completion(&doc)),
+        vec!["//gen/x:a", "//gen/x:b"]
+    );
+}
+
+/// A root BUILD file completing `//app:`, with `app/BUILD` written as
+/// `app_build`: the completion lists `app`'s targets.
+fn complete_app_targets(lsp: &mut Lsp, app_build: &str, params: Option<Value>) -> Vec<String> {
+    lsp.write("app/BUILD", app_build);
+    let doc = lsp.open("BUILD", "x = [\"//app:│\"]\n");
+    let mut at = lsp.at(&doc);
+    if let Some(Value::Object(extra)) = params {
+        at.as_object_mut().expect("params").extend(extra);
+    }
+    labels(&lsp.request("textDocument/completion", at))
+}
+
+/// The `$/progress` values received, as (token, kind) pairs.
+fn progress_kinds(lsp: &Lsp) -> Vec<(Value, String)> {
+    lsp.progress
+        .iter()
+        .map(|p| {
+            let kind = p["value"]["kind"].as_str().expect("progress kind");
+            (p["token"].clone(), kind.to_string())
+        })
+        .collect()
+}
+
+/// `token`'s begin, then its end.
+fn begin_end(token: Value) -> Vec<(Value, String)> {
+    vec![
+        (token.clone(), "begin".to_string()),
+        (token, "end".to_string()),
+    ]
+}
+
+/// A client that advertised `window.workDoneProgress` is asked to create a
+/// token, then sees the listing begin and end on it.
+#[test]
+fn listing_progress_on_a_token_the_server_creates() {
+    let mut lsp = Lsp::new();
+    lsp.initialize_with(json!({"window": {"workDoneProgress": true}}));
+    assert_eq!(complete_app_targets(&mut lsp, APP_BUILD, None), ["//app:x"]);
+    let creates: Vec<&Request> = lsp
+        .server_requests
+        .iter()
+        .filter(|r| r.method == "window/workDoneProgress/create")
+        .collect();
+    assert_eq!(creates.len(), 1, "{:?}", lsp.server_requests);
+    let token = creates[0].params["token"].clone();
+    assert_eq!(progress_kinds(&lsp), begin_end(token));
+}
+
+/// A request's own `workDoneToken` carries the listing's progress, and the
+/// server creates none.
+#[test]
+fn listing_progress_on_the_request_token() {
+    let mut lsp = Lsp::start();
+    let token = json!({"workDoneToken": "tok-1"});
+    assert_eq!(
+        complete_app_targets(&mut lsp, APP_BUILD, Some(token)),
+        ["//app:x"]
+    );
+    assert!(lsp.server_requests.is_empty(), "{:?}", lsp.server_requests);
+    assert_eq!(progress_kinds(&lsp), begin_end(json!("tok-1")));
+}
+
+/// Neither a token nor the capability: no progress at all.
+#[test]
+fn no_listing_progress_without_a_token_or_the_capability() {
+    let mut lsp = Lsp::start();
+    assert_eq!(complete_app_targets(&mut lsp, APP_BUILD, None), ["//app:x"]);
+    assert_eq!(lsp.listed.target_calls(), 1, "the listing ran");
+    assert!(lsp.progress.is_empty(), "{:?}", lsp.progress);
+    assert!(lsp.server_requests.is_empty(), "{:?}", lsp.server_requests);
+}
+
+/// A listing is reused within its lifetime, even after the disk changed; a
+/// save in the package lists it again, from disk.
+#[test]
+fn a_listing_is_cached_until_the_package_is_saved() {
+    let mut lsp = Lsp::new_cached();
+    lsp.initialize();
+    assert_eq!(complete_app_targets(&mut lsp, APP_BUILD, None), ["//app:x"]);
+    assert_eq!(lsp.listed.target_calls(), 1);
+
+    assert_eq!(
+        complete_app_targets(&mut lsp, APP_BUILD_XY, None),
+        ["//app:x"],
+        "served from the cache"
+    );
+    assert_eq!(lsp.listed.target_calls(), 1);
+
+    let app = lsp.uri("app/BUILD");
+    lsp.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": app}}),
+    );
+    assert_eq!(
+        complete_app_targets(&mut lsp, APP_BUILD_XY, None),
+        ["//app:x", "//app:y"]
+    );
+    assert_eq!(lsp.listed.target_calls(), 2, "the save dropped the listing");
 }
 
 // ---------------------------------------------------------------------------

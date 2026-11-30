@@ -86,7 +86,7 @@ pub fn execute(
         .context("building tokio runtime for build-lsp")?;
     let _guard = runtime.enter();
     let (engine, _shutdown) = bootstrap::new_engine(global, session)?;
-    crate::pluginbuildfile::serve_stdio(engine)
+    crate::pluginbuildfile::serve_stdio(Arc::new(crate::engine::EngineLsp::new(engine)))
 }
 
 #[cfg(test)]

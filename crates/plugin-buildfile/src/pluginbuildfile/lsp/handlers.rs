@@ -1333,6 +1333,12 @@ mod tests {
         fn provider_options(&self, _: &str) -> hplugin::config::Options {
             hplugin::config::Options::default()
         }
+        fn list_packages(&self, _: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn list_targets(&self, _: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
     }
 
     #[test]

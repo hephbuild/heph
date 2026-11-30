@@ -35,6 +35,8 @@ mod cwd;
 pub mod deferred;
 pub mod discovery;
 pub use discovery::{Discovery, Gaps};
+pub mod lsp;
+pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fault_provider;
 mod result;

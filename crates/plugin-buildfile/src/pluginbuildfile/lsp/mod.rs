@@ -18,6 +18,7 @@ pub(crate) mod diagnostics;
 mod handlers;
 mod index;
 mod lex;
+mod listing;
 mod position;
 mod server;
 pub(crate) mod site;
@@ -33,9 +34,9 @@ use std::sync::Arc;
 /// Serve the BUILD-file LSP over stdio until the client disconnects.
 ///
 /// Must be called with a tokio runtime context entered: the LSP context
-/// captures `Handle::current()` at construction (its listing provider's
-/// memoizer spawns on it). `build_lsp.rs` enters the command runtime before
-/// calling in.
+/// captures `Handle::current()` at construction and enters it around each
+/// engine listing and buffer evaluation. `build_lsp.rs` enters the command
+/// runtime before calling in.
 pub fn serve_stdio(engine: Arc<dyn LspEngine>) -> anyhow::Result<()> {
     // `_io_threads` is intentionally never joined — see the `process::exit` note
     // below. Kept bound (not dropped) so the stdout writer thread stays alive to

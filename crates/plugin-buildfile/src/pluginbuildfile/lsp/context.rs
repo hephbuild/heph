@@ -1,23 +1,20 @@
 //! heph's [`LspContext`] implementation: it teaches `starlark_lsp` about heph's
 //! globals (so the builtins complete and hover), resolves `load()` paths and
-//! target-address string literals, completes target addresses, and — as a side
-//! effect of evaluating each opened buffer — populates the per-document index the
-//! proxy uses for the provenance hover and driver-schema completion.
+//! target-address string literals, completes target addresses (listing through
+//! the engine, [`super::listing`]), and — as a side effect of evaluating each
+//! opened buffer — populates the per-document index the proxy uses for the
+//! document symbols and driver-schema completion.
 
 use super::handlers::pkg_of;
 use super::index::{DocIndex, SharedState};
-use crate::pluginbuildfile::Provider;
+use super::listing::{Listing, Progress};
 use crate::pluginbuildfile::provider::{DriverSource, PackageList};
 use crate::pluginbuildfile::run_file::{
     BuildFileLoader, build_globals, eval_parsed, eval_source, resolve_load_target,
 };
 use crate::pluginbuildfile::types::DriverKwargs;
-use hcore::hasync::StdCancellationToken;
-use hcore::hmemoizer::Memoizer;
-use hmodel::htpkg::PkgBuf;
 use hplugin::function::FunctionRegistry;
 use hplugin::lsp::LspEngine;
-use hplugin::provider::{ListPackagesRequest, ListRequest, Provider as EProvider};
 use starlark::docs::DocModule;
 use starlark::environment::Globals;
 use starlark::errors::EvalMessage;
@@ -25,17 +22,11 @@ use starlark::syntax::AstModule;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use vendored_starlark_lsp::completion::{StringCompletionResult, StringCompletionType};
 use vendored_starlark_lsp::error::eval_message_to_lsp_diagnostic;
 use vendored_starlark_lsp::server::{LspContext, LspEvalResult, LspUri, StringLiteralResult};
 use vendored_starlark_lsp::uri::file_path_to_uri;
-
-/// How long a listing provider (and its internal package/target memoization) is
-/// reused before being rebuilt. Bursts of completion requests (keystrokes) within
-/// the window are served from its cache; after it, a fresh provider re-walks the
-/// workspace so newly-added packages/targets show up without restarting the LSP.
-const LISTING_TTL: Duration = Duration::from_secs(2);
 
 pub(crate) struct HephLspContext {
     root: PathBuf,
@@ -45,14 +36,13 @@ pub(crate) struct HephLspContext {
     /// The drivers evaluation sees, and the globals built with them.
     drivers: Mutex<Drivers>,
     /// BUILD-file name patterns, from the buildfile provider's `patterns` config
-    /// option (defaulting to `BUILD`). Used for both listing and load resolution.
+    /// option (defaulting to `BUILD`). Used for load resolution.
     patterns: Vec<glob::Pattern>,
-    /// Buildfile provider used only for package/target listing during completion,
-    /// with its build timestamp. Rebuilt after [`LISTING_TTL`] (see [`Self::provider`]).
-    provider: Mutex<(Instant, Arc<Provider>)>,
-    /// The runtime the listing provider's memoizer spawns on — captured at
-    /// construction (the LSP context is built on the server's runtime), so
-    /// TTL rebuilds from sync callers don't have to discover one.
+    /// Packages and targets, as the engine lists them.
+    listing: Listing,
+    /// The server's runtime, captured at construction (the LSP context is
+    /// built on it): an evaluation that reaches the package walk needs one
+    /// entered, and the loop's thread has none of its own.
     runtime: tokio::runtime::Handle,
     pub(crate) shared: Arc<SharedState>,
 }
@@ -83,7 +73,13 @@ impl Drivers {
 }
 
 impl HephLspContext {
-    pub(crate) fn new(engine: Arc<dyn LspEngine>) -> HephLspContext {
+    /// A context over `engine`, whose listings live for `listing_ttl` and
+    /// report `progress`.
+    pub(crate) fn new(
+        engine: Arc<dyn LspEngine>,
+        listing_ttl: Duration,
+        progress: Progress,
+    ) -> HephLspContext {
         let root = engine.root().to_path_buf();
         let registry = engine.function_registry();
         // Without the driver kwargs: they arrive with the registry snapshot,
@@ -95,8 +91,7 @@ impl HephLspContext {
         let patterns = buildfile_patterns(&*engine);
         let runtime = tokio::runtime::Handle::current();
         let drivers = Drivers::new(DriverSource::default());
-        let provider =
-            build_listing_provider(&root, &patterns, &registry, &drivers, runtime.clone());
+        let listing = Listing::new(Arc::clone(&engine), runtime.clone(), listing_ttl, progress);
         let shared = SharedState::new(
             engine,
             root.clone(),
@@ -110,7 +105,7 @@ impl HephLspContext {
             doc_globals,
             drivers: Mutex::new(drivers),
             patterns,
-            provider: Mutex::new((Instant::now(), provider)),
+            listing,
             runtime,
             shared,
         }
@@ -121,37 +116,18 @@ impl HephLspContext {
         self.doc_globals.members.get(name)
     }
 
-    /// The listing provider, rebuilt if older than [`LISTING_TTL`]. Reuse within
-    /// the window keeps repeated completion requests fast (served from the
-    /// provider's own memoization); a rebuild drops that cache so the next walk
-    /// reflects the current workspace.
-    fn provider(&self) -> Arc<Provider> {
-        let mut cell = self.provider.lock().expect("provider lock");
-        if cell.0.elapsed() >= LISTING_TTL {
-            *cell = (Instant::now(), self.fresh_provider());
-        }
-        Arc::clone(&cell.1)
-    }
-
-    fn fresh_provider(&self) -> Arc<Provider> {
-        let drivers = self.drivers.lock().expect("drivers lock");
-        build_listing_provider(
-            &self.root,
-            &self.patterns,
-            &self.registry,
-            &drivers,
-            self.runtime.clone(),
-        )
+    /// The listing: its progress takes each request's token, and a save
+    /// drops its cache for the saved document's package.
+    pub(crate) fn listing(&self) -> &Listing {
+        &self.listing
     }
 
     /// Evaluate with `source`'s drivers from now on: the registry snapshot
-    /// landed. The globals and the listing provider built without them are
-    /// dropped, so neither serves a file that names a driver's `Kwargs` as
-    /// one that does not evaluate.
+    /// landed. The globals built without them are dropped, so they never
+    /// serve a file that names a driver's `Kwargs` as one that does not
+    /// evaluate.
     pub(crate) fn set_drivers(&self, source: DriverSource) {
         *self.drivers.lock().expect("drivers lock") = Drivers::new(source);
-        let provider = self.fresh_provider();
-        *self.provider.lock().expect("provider lock") = (Instant::now(), provider);
     }
 
     /// The 0-based line in `file` of the outermost call that declared target
@@ -168,8 +144,9 @@ impl HephLspContext {
         name: &str,
     ) -> Option<u32> {
         let filename = file.to_string_lossy();
-        // A helper loaded from another file may reach the walk, which needs a
-        // runtime context (see `list_packages`).
+        // A helper loaded from another file may reach the package walk
+        // (`heph.core.packages()`), whose `hcore::blocking::run` needs a
+        // runtime context; the loop's thread has none of its own.
         let _rt = self.runtime.enter();
         let result = eval_source(&filename, text, pkg, &self.loader()).ok()?;
         let target = result.targets().iter().find(|t| t.name == name)?;
@@ -230,62 +207,15 @@ impl HephLspContext {
         )
     }
 
-    /// List package names beginning with `prefix` (no leading `//`).
+    /// Package names beginning with `prefix` (no leading `//`), from every
+    /// provider.
     pub(crate) fn list_packages(&self, prefix: &str) -> Vec<String> {
-        let provider = self.provider();
-        let ctoken = StdCancellationToken::new();
-        let fut = provider.list_packages(
-            ListPackagesRequest {
-                prefix: PkgBuf::from(prefix),
-            },
-            &ctoken,
-        );
-        // Entered, not spawned: this runs on the LSP server's sync request
-        // thread, which has no runtime context of its own, and the provider's
-        // walk calls `hcore::blocking::run` — which requires one
-        // (`spawn_blocking` under the hood). Entering the captured server
-        // runtime satisfies it; the block_on itself parks only this thread.
-        // `listing_works_from_a_thread_with_no_ambient_runtime` pins it.
-        let _rt = self.runtime.enter();
-        match futures::executor::block_on(fut) {
-            Ok(iter) => iter
-                .filter_map(Result::ok)
-                .map(|r| r.pkg.to_string())
-                .filter(|p| p.starts_with(prefix))
-                .collect(),
-            // Completion degrades to "no suggestions" rather than failing the
-            // request, but the walk error is the only explanation the user will
-            // ever get for an empty list — never drop it.
-            Err(e) => {
-                tracing::warn!(error = ?e, prefix, "lsp: package walk failed");
-                Vec::new()
-            }
-        }
+        self.listing.packages(prefix)
     }
 
-    /// List target names in `package`.
+    /// Target names in `package`, from every provider.
     pub(crate) fn list_targets(&self, package: &str) -> Vec<String> {
-        let provider = self.provider();
-        let ctoken = StdCancellationToken::new();
-        let fut = provider.list(
-            ListRequest {
-                request_id: "lsp".to_string(),
-                package: PkgBuf::from(package),
-                states: vec![],
-                executor: std::sync::Arc::new(hplugin::provider::NoopExecutor),
-            },
-            &ctoken,
-        );
-        // Same contract as `list_packages`: the provider may reach
-        // `hcore::blocking::run`, which needs a runtime context.
-        let _rt = self.runtime.enter();
-        match futures::executor::block_on(fut) {
-            Ok(iter) => iter
-                .filter_map(Result::ok)
-                .map(|r| r.addr.name.clone())
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+        self.listing.targets(package).to_vec()
     }
 
     /// The on-disk BUILD file URL for a package.
@@ -302,29 +232,6 @@ fn first_build_file(dir: &Path, patterns: &[glob::Pattern]) -> Option<PathBuf> {
     crate::pluginbuildfile::provider::build_files_in_dir(dir, patterns)
         .into_iter()
         .next()
-}
-
-/// Build a fresh buildfile provider for package/target listing, configured with
-/// the same patterns the engine's provider uses and the aggregated function
-/// registry and drivers (so `list(pkg)` can evaluate BUILD files). It shares
-/// `drivers`' globals, built from the same registry and kwargs, so a rebuild
-/// after [`LISTING_TTL`] drops the provider's caches but not the globals.
-fn build_listing_provider(
-    root: &Path,
-    patterns: &[glob::Pattern],
-    registry: &Arc<FunctionRegistry>,
-    drivers: &Drivers,
-    runtime: tokio::runtime::Handle,
-) -> Arc<Provider> {
-    let provider = Provider {
-        root: root.to_path_buf(),
-        build_file_patterns: patterns.to_vec(),
-        globals: Arc::clone(&drivers.globals),
-        ..Provider::base(Memoizer::with_tag_task("buildfile_pkg", runtime))
-    }
-    .with_function_registry(Arc::clone(registry))
-    .with_drivers(drivers.source.clone());
-    Arc::new(provider)
 }
 
 /// BUILD-file name patterns from the workspace's buildfile-provider config,
@@ -573,10 +480,24 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    /// Minimal `LspEngine` over a workspace root: enough for the listing
-    /// provider, which is all the walk path needs.
+    /// Minimal `LspEngine` over a workspace root. Its package listing needs
+    /// a runtime entered, as the engine's walk does (it spawns on one).
     struct FakeEngine {
         root: PathBuf,
+    }
+
+    fn context(rt: &tokio::runtime::Runtime, root: &Path) -> HephLspContext {
+        // Built inside a runtime, as the real server does: it captures
+        // `Handle::current()`.
+        rt.block_on(async {
+            HephLspContext::new(
+                Arc::new(FakeEngine {
+                    root: root.to_path_buf(),
+                }),
+                super::super::listing::LISTING_TTL,
+                super::super::listing::Progress::off(),
+            )
+        })
     }
 
     impl LspEngine for FakeEngine {
@@ -601,48 +522,46 @@ mod tests {
         fn provider_options(&self, _name: &str) -> Options {
             Options::default()
         }
+        fn list_packages(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            // What the engine's walk needs: `spawn_blocking` panics with
+            // "there is no reactor running" without a runtime entered.
+            let _handle = tokio::runtime::Handle::current();
+            Ok(["mypkg".to_string()]
+                .into_iter()
+                .filter(|p| p.starts_with(prefix))
+                .collect())
+        }
+        fn list_targets(&self, _package: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
     }
 
     /// The LSP's listing calls must work from its own request thread, which has
     /// no ambient tokio runtime.
     ///
-    /// This is the one production caller of `hcore::blocking::run` that is not
-    /// already polled with a runtime context: `starlark_lsp` dispatches
-    /// completion on a plain `std::thread`, and the package walk underneath
-    /// reaches `blocking::run`, which needs a runtime to `spawn_blocking` on.
-    /// `HephLspContext` captures the server's `Handle` at construction and
-    /// enters it around each `block_on` for exactly this reason.
+    /// The engine's listing walks the workspace, which spawns on a runtime
+    /// (`hcore::blocking::run`, `Engine::query`'s per-package tasks), and the
+    /// loop runs on a plain `std::thread`. `HephLspContext` captures the
+    /// server's `Handle` at construction and the listing enters it around
+    /// each engine call for exactly this reason.
     ///
     /// Driven from a thread spawned outside the runtime, so the context's
-    /// captured handle is the *only* runtime in reach. Remove either `enter()`
-    /// and this panics with "there is no reactor running" (mutation-verified).
+    /// captured handle is the *only* runtime in reach. Remove the `enter()`
+    /// and this panics.
     #[test]
     fn listing_works_from_a_thread_with_no_ambient_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let pkg = dir.path().join("mypkg");
-        std::fs::create_dir_all(&pkg).expect("mkdir pkg");
-        std::fs::write(pkg.join("BUILD"), "").expect("write BUILD");
-
-        // Built inside a runtime (as the real server does — it captures
-        // `Handle::current()`), then used from outside one.
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .expect("runtime");
-        let ctx = rt.block_on(async {
-            HephLspContext::new(Arc::new(FakeEngine {
-                root: dir.path().to_path_buf(),
-            }))
-        });
+        let ctx = context(&rt, dir.path());
 
         let packages = std::thread::spawn(move || ctx.list_packages(""))
             .join()
             .expect("the listing thread must not panic for want of a runtime");
-        assert!(
-            packages.iter().any(|p| p == "mypkg"),
-            "the package walk must reach the LSP caller: {packages:?}"
-        );
+        assert_eq!(packages, ["mypkg"], "the listing must reach the LSP caller");
     }
 
     /// Goto-definition must survive a buffer the engine refuses to evaluate.
@@ -660,11 +579,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let ctx = rt.block_on(async {
-            HephLspContext::new(Arc::new(FakeEngine {
-                root: dir.path().to_path_buf(),
-            }))
-        });
+        let ctx = context(&rt, dir.path());
 
         // `//lib` does not exist, so the load fails and the whole evaluation
         // with it — the same shape as any other error in the file.
@@ -691,39 +606,6 @@ mod tests {
             Some(&("//lib".to_string(), "make_name".to_string())),
             "the loaded symbol must still resolve for goto-definition"
         );
-    }
-
-    /// The listing provider evaluates with the globals the buffer evaluation
-    /// builds, so a rebuild after the TTL does not build them again; new
-    /// drivers replace both, since globals built without them lack the
-    /// `Kwargs`.
-    #[test]
-    fn listing_provider_shares_the_evaluation_globals() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let ctx = rt.block_on(async {
-            HephLspContext::new(Arc::new(FakeEngine {
-                root: dir.path().to_path_buf(),
-            }))
-        });
-        let globals =
-            |ctx: &HephLspContext| Arc::clone(&ctx.drivers.lock().expect("drivers lock").globals);
-
-        let before = globals(&ctx);
-        assert!(Arc::ptr_eq(&ctx.provider().globals, &before));
-        assert!(
-            Arc::ptr_eq(&ctx.fresh_provider().globals, &before),
-            "a rebuilt listing provider keeps the globals"
-        );
-
-        ctx.set_drivers(crate::pluginbuildfile::provider::DriverSource::default());
-        let after = globals(&ctx);
-        assert!(!Arc::ptr_eq(&before, &after), "new drivers, new globals");
-        assert!(Arc::ptr_eq(&ctx.provider().globals, &after));
     }
 
     #[test]
