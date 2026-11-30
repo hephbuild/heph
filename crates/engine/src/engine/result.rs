@@ -7422,6 +7422,7 @@ impl Engine {
                                 e,
                                 dep,
                                 declarer,
+                                crate::engine::expand::DeclaredIn::Own(input.origin),
                                 || crate::engine::deferred::declared_origin(input),
                                 |e| hplugin::diagnostic::with_stage(e, Boundary::GetSpec, dep),
                             ))

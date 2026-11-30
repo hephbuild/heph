@@ -347,6 +347,7 @@ impl Engine {
                             e,
                             &addr,
                             consumer,
+                            crate::engine::expand::DeclaredIn::Own(input.origin),
                             || crate::engine::deferred::declared_origin(input),
                             |e| {
                                 e.context(format!(

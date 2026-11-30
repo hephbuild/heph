@@ -572,6 +572,9 @@ impl Engine {
                         e,
                         dep,
                         declarer,
+                        decl.map_or(DeclaredIn::Own(input.origin), |decl| {
+                            DeclaredIn::Transitive(decl.option)
+                        }),
                         || match decl {
                             Some(decl) => Some(decl.option.name()),
                             None => declared_origin(input),
@@ -633,6 +636,7 @@ mod edge_future_size_tests {
             anyhow::anyhow!("x"),
             &declarer,
             &declarer,
+            super::DeclaredIn::Own(super::InputOrigin::Unspecified),
             || None,
             |e| e,
         ));
@@ -672,11 +676,36 @@ pub(crate) enum TransitiveOption {
 }
 
 impl TransitiveOption {
+    /// The declaring call's option every [`TransitiveOption`] is under.
+    pub(crate) const FIELD: &'static str = "transitive";
+
     /// The option as a BUILD file spells it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Deps => "transitive.deps",
             Self::Tools => "transitive.tools",
+        }
+    }
+}
+
+/// Where in its declaring call a failing input was declared, for a
+/// diagnostic that points at it
+/// ([`missing_dep_or`](crate::engine::request_state::RequestState::missing_dep_or)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclaredIn {
+    /// One of the call's own options, by the origin the input's builder set.
+    Own(InputOrigin),
+    /// An option of the call's `transitive`.
+    Transitive(TransitiveOption),
+}
+
+impl DeclaredIn {
+    /// The call's option a source index locates, as the call spells it;
+    /// `None` points at the call itself.
+    pub(crate) fn field(self) -> Option<&'static str> {
+        match self {
+            Self::Own(origin) => origin.field(),
+            Self::Transitive(_) => Some(TransitiveOption::FIELD),
         }
     }
 }
@@ -788,6 +817,34 @@ mod transitive_tests {
     #[test]
     fn transitive_id_format_is_frozen() {
         assert_eq!(transitive_id("ab12", 3), "_transitive_ab12_3");
+    }
+
+    /// A diagnostic about an input points at the option it was declared
+    /// in: one of the call's own by its origin, or `transitive` for either
+    /// of that option's lists; none, the call, for an origin that names no
+    /// option.
+    #[test]
+    fn declared_in_field_is_the_option_the_index_locates() {
+        for (declared, field) in [
+            (DeclaredIn::Own(InputOrigin::Deps), Some("deps")),
+            (DeclaredIn::Own(InputOrigin::Tools), Some("tools")),
+            (
+                DeclaredIn::Own(InputOrigin::Credentials),
+                Some("credentials"),
+            ),
+            (DeclaredIn::Own(InputOrigin::Read), None),
+            (DeclaredIn::Own(InputOrigin::Unspecified), None),
+            (
+                DeclaredIn::Transitive(TransitiveOption::Deps),
+                Some("transitive"),
+            ),
+            (
+                DeclaredIn::Transitive(TransitiveOption::Tools),
+                Some("transitive"),
+            ),
+        ] {
+            assert_eq!(declared.field(), field, "{declared:?}");
+        }
     }
 }
 
@@ -1374,8 +1431,9 @@ mod tests {
         let Err(err) = Arc::clone(&engine).expand_inputs(rs, &def).await else {
             panic!("a missing merged transitive resolved");
         };
-        let missing = hcore::hmemoizer::downcast_chain_ref::<crate::engine::error::MissingDep>(&err)
-            .unwrap_or_else(|| panic!("want a MissingDep, got: {err:#}"));
+        let missing =
+            hcore::hmemoizer::downcast_chain_ref::<crate::engine::error::MissingDep>(&err)
+                .unwrap_or_else(|| panic!("want a MissingDep, got: {err:#}"));
         assert_eq!(missing.dep, gone);
         assert_eq!(missing.declarer, real, "{err:#}");
         assert_ne!(missing.declarer, consumer);

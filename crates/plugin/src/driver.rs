@@ -1145,6 +1145,27 @@ pub mod targetdef {
                 Self::Runner => "runner",
             })
         }
+
+        /// The option of the declaring call the input is listed in, as the
+        /// call spells it: what a diagnostic about the input points at.
+        /// `None` when it names no option (a `${read://}` or `${src://}`
+        /// reference sits in whatever config field holds it, and an input
+        /// whose builder did not say has none), and the diagnostic points at
+        /// the call.
+        pub fn field(self) -> Option<&'static str> {
+            match self {
+                Self::Unspecified | Self::Read | Self::Src => None,
+                Self::Deps => Some("deps"),
+                Self::RuntimeDeps => Some("runtime_deps"),
+                Self::HashDeps => Some("hash_deps"),
+                Self::Tools => Some("tools"),
+                Self::Scratch => Some("scratch"),
+                Self::Credentials => Some("credentials"),
+                // A runner the driver's `runner:` default named is in no
+                // option of the call, which is then pointed at instead.
+                Self::Runner => Some("runner"),
+            }
+        }
     }
 
     #[derive(Clone, Hash, PartialEq, Serialize, serde::Deserialize)]
@@ -2179,6 +2200,31 @@ mod timeout_tests {
                 .as_millis(),
             2500
         );
+    }
+}
+
+#[cfg(test)]
+mod input_origin_tests {
+    use super::targetdef::InputOrigin;
+
+    /// Each origin that is an option of the declaring call names it; a
+    /// reference in a config field, or an origin not said, names none.
+    #[test]
+    fn field_is_the_option_an_origin_is_listed_in() {
+        for (origin, field) in [
+            (InputOrigin::Unspecified, None),
+            (InputOrigin::Deps, Some("deps")),
+            (InputOrigin::RuntimeDeps, Some("runtime_deps")),
+            (InputOrigin::HashDeps, Some("hash_deps")),
+            (InputOrigin::Tools, Some("tools")),
+            (InputOrigin::Scratch, Some("scratch")),
+            (InputOrigin::Credentials, Some("credentials")),
+            (InputOrigin::Read, None),
+            (InputOrigin::Src, None),
+            (InputOrigin::Runner, Some("runner")),
+        ] {
+            assert_eq!(origin.field(), field, "{origin:?}");
+        }
     }
 }
 

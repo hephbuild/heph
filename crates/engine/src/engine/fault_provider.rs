@@ -841,6 +841,8 @@ mod tests {
     /// failure is `otherwise`'s, and loads nothing.
     #[tokio::test]
     async fn a_missing_dep_loads_the_index_it_is_located_in() -> anyhow::Result<()> {
+        use crate::engine::driver::targetdef::InputOrigin;
+        use crate::engine::expand::DeclaredIn;
         let index = SourceIndexFn::new(|_| {
             Some(
                 Arc::new(FixedIndex(crate::engine::provider::Located::Field(span(
@@ -861,6 +863,7 @@ mod tests {
                 anyhow::anyhow!("boom"),
                 &dep,
                 &declarer,
+                DeclaredIn::Own(InputOrigin::Deps),
                 || Some("deps"),
                 |e| e.context("otherwise"),
             )
@@ -873,6 +876,7 @@ mod tests {
                 hplugin::error::TargetNotFoundError { addr: dep.clone() }.into(),
                 &dep,
                 &declarer,
+                DeclaredIn::Own(InputOrigin::Deps),
                 || Some("deps"),
                 |e| e.context("otherwise"),
             )
