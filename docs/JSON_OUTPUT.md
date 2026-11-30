@@ -264,6 +264,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `stage` | yes | on a failed culprit (a target or a file record): the stage of the build that raised it, `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; null elsewhere |
 | `location` | yes | on a failed culprit: `{file, line, col}`, where in a source file it was raised, `file` workspace-relative; null when it names no place, and elsewhere |
 | `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log` or `other`, and `text` is not contract. Empty elsewhere |
+| `causes` | yes | on a failed culprit: what its `error` rests on, each on one line, in order: an aggregate's members, or the frames under the failure's own diagnostic (a plugin's host-callback failure: what the host said), outermost first. Empty elsewhere. A cause's wording is not contract |
 | `truncated` | yes | on a failed culprit: a cap cut something from its record (the message, its causes, a source line); false elsewhere |
 | `log_replaced` | yes | on a failed culprit: a newer failed run filled its failure slot again, so the slot's log is no longer this failure's; false elsewhere |
 | `streamed` | yes | on a failed culprit: its run's output reached a terminal as it ran; false elsewhere |
@@ -436,6 +437,7 @@ has the example).
 | `message` | what went wrong, on one line; never null. Its wording is not contract. Synthetic on a slot from an older heph: `no diagnostic kept (the slot is from an older heph)` |
 | `location` | `{file, line, col}` in a source file; null when it names no place |
 | `hints` | `[{kind, text}]`; a hint's wording is not contract |
+| `causes` | what `message` rests on, each on one line, as on a `run --json` record; a cause's wording is not contract |
 | `truncated` | a cap cut something from the record |
 | `hashin` | the input hash of the run that failed; null for a failure before the run |
 | `failed_at` | when it failed, ms since the Unix epoch; null for a failure before the run |

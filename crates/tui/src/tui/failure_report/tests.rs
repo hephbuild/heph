@@ -231,6 +231,77 @@ fn unknown_option_framed_box_marker_under_kwarg() {
     }
 }
 
+/// A diagnostic's causes (a plugin's host-callback failure: the host's
+/// words) show under its message, one `- ` row each in order, above its
+/// excerpt and hints, in both text modes and on the streamed line, so the
+/// callback hint's "the cause named above" names something. An empty
+/// `causes` adds no row.
+#[test]
+fn a_diagnostics_causes_show_under_it() {
+    let ws = tempfile::tempdir().expect("ws");
+    std::fs::create_dir_all(ws.path().join("p")).expect("mkdir");
+    std::fs::write(ws.path().join("p/BUILD"), P_BUILD).expect("write");
+    let d = Diagnostic {
+        location: Some(loc("p/BUILD", 3, 5)),
+        hints: vec![Hint::new(
+            HintKind::Other,
+            "the failure is in heph, not in the plugin: fix the cause named above",
+        )],
+        ..Diagnostic::new(Stage::Spec, "plugin `cb`: host callback `note_dep` failed")
+    };
+    let rec = FailureRecord {
+        causes: vec![
+            "host resolving //dep:x".to_owned(),
+            "io: refused".to_owned(),
+        ],
+        ..target("//p:t", d)
+    };
+    for mode in MODES {
+        assert_eq!(
+            render_box(&rec, &ctx(ws.path(), mode)),
+            "✗ //p:t\n\
+             \x20 plugin `cb`: host callback `note_dep` failed\n\
+             \x20 - host resolving //dep:x\n\
+             \x20 - io: refused\n\
+             \x20   ╭─[p/BUILD:3:5]\n\
+             \x20 3 │     driver = \"exec\",\n\
+             \x20   │     ──────\n\
+             \x20   ╰────\n\
+             \x20 the failure is in heph, not in the plugin: fix the cause named above\n",
+            "{mode:?}"
+        );
+    }
+    assert_eq!(
+        streamed_exec_line(&rec, &RenderCtx::default()),
+        "✗ //p:t · heph log //p:t\n\
+         \x20 plugin `cb`: host callback `note_dep` failed\n\
+         \x20 - host resolving //dep:x\n\
+         \x20 - io: refused\n\
+         \x20 the failure is in heph, not in the plugin: fix the cause named above"
+    );
+}
+
+/// The causes a record counted rather than kept are said after the kept
+/// ones, `+N more`, on the streamed line as in the box.
+#[test]
+fn counted_causes_are_said_on_the_streamed_line() {
+    let rec = FailureRecord {
+        causes: vec!["host resolving //dep:x".to_owned()],
+        more_causes: 3,
+        ..target(
+            "//p:t",
+            Diagnostic::new(Stage::Spec, "plugin `cb`: host callback failed"),
+        )
+    };
+    assert_eq!(
+        streamed_exec_line(&rec, &RenderCtx::default()),
+        "✗ //p:t · heph log //p:t\n\
+         \x20 plugin `cb`: host callback failed\n\
+         \x20 - host resolving //dep:x\n\
+         \x20 +3 more"
+    );
+}
+
 fn marked(rows: &[FrameRow]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut it = rows.iter().peekable();

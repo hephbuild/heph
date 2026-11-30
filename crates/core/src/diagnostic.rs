@@ -444,6 +444,20 @@ pub fn bound_text(s: &str, cap: usize, cut: &mut bool) -> String {
     out
 }
 
+/// `s` on one line: each of its lines trimmed, the blank ones dropped, the
+/// rest joined with one space. A record's causes are kept this way, and
+/// `run --json` and `inspect failure` say a message this way.
+pub fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// At most [`SNIPPET_LINES_CAP`] lines of `s`, each of at most
 /// [`SNIPPET_LINE_CAP`] chars, with control characters escaped; a cut line
 /// ends with `…` and cut lines are followed by a `…` line. `cut` set when
@@ -548,6 +562,16 @@ mod tests {
         assert_eq!(escape_control("a\u{85}b"), "a\\u{85}b");
         assert_eq!(escape_control("a\r\nb\tc\x7f"), "a\\x0d\nb\tc\\x7f");
         assert!(matches!(escape_control("plain é"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn one_line_joins_trimmed_lines() {
+        assert_eq!(
+            one_line("2 errors:\n  [0] a\r\n\n  [1] b  "),
+            "2 errors: [0] a [1] b"
+        );
+        assert_eq!(one_line("plain"), "plain");
+        assert_eq!(one_line(" \n\t\n"), "");
     }
 
     /// U36: the format characters that reorder or hide text are escaped in

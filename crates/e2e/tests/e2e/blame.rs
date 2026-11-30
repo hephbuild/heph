@@ -289,7 +289,21 @@ fn bash(a: &str, run: &str, deps: &[&str]) -> Target {
 #[derive(Default, Clone)]
 struct DriverFaults {
     parse: Vec<Addr>,
+    /// `parse` fails with the driver's own diagnostic over a two-frame
+    /// cause ([`parse_diagnostic_error`]).
+    parse_diagnostic: Vec<Addr>,
     apply_transitive: Vec<Addr>,
+}
+
+/// What a `parse_diagnostic` fault fails with: the driver's diagnostic over
+/// the chain it rests on, as a builtin driver raises one.
+fn parse_diagnostic_error() -> anyhow::Error {
+    anyhow::anyhow!("io: refused")
+        .context("reading toolchain.json")
+        .context(hplugin::diagnostic::Diagnostic::new(
+            Stage::Parse,
+            "the toolchain did not load",
+        ))
 }
 
 /// The managed bash driver, failing `parse` / `apply_transitive` of the
@@ -318,6 +332,9 @@ impl heph::engine::driver_managed::ManagedDriver for FaultyBash {
     ) -> anyhow::Result<hplugin::driver::ParseResponse> {
         if self.faults.parse.contains(&req.target_spec.addr) {
             anyhow::bail!("injected error at parse {}", req.target_spec.addr.format());
+        }
+        if self.faults.parse_diagnostic.contains(&req.target_spec.addr) {
+            return Err(parse_diagnostic_error());
         }
         heph::engine::driver_managed::ManagedDriver::parse(&self.inner, req, ctoken).await
     }
@@ -1289,6 +1306,37 @@ async fn three_faults_three_boxes() -> anyhow::Result<()> {
         ["//f:l3", "//f:s2", "//f:s3"],
         "{}",
         r.describe()
+    );
+    Ok(())
+}
+
+/// A builtin driver's diagnostic keeps the frames under it: the record's
+/// causes are those frames, outermost first, and the box shows them under
+/// the message, one `- ` row each, as it shows a cdylib's.
+#[tokio::test]
+async fn a_builtin_drivers_diagnostic_shows_its_causes() -> anyhow::Result<()> {
+    let ws = stage_ws(
+        Faults::default(),
+        DriverFaults {
+            parse_diagnostic: vec![addr("//f:s3")],
+            ..Default::default()
+        },
+        |_| {},
+    )?;
+    let r = run(&ws.engine, "//f:s3").await;
+    assert_eq!(r.culprits(), ["//f:s3"], "{}", r.describe());
+    let f = r.failures.first().expect("one failure");
+    assert_eq!(f.record.diagnostic.message, "the toolchain did not load");
+    assert_eq!(f.record.causes, ["reading toolchain.json", "io: refused"]);
+    let rendered = heph::tui::failure_report::render_box(
+        &f.record,
+        &heph::tui::failure_report::RenderCtx::default(),
+    );
+    assert!(
+        rendered.contains(
+            "  the toolchain did not load\n  - reading toolchain.json\n  - io: refused\n"
+        ),
+        "{rendered}"
     );
     Ok(())
 }

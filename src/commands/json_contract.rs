@@ -821,6 +821,7 @@ mod tests {
                 ("hints", "[object]"),
                 ("hints[].kind", "\"did_you_mean\""),
                 ("hints[].text", "string"),
+                ("causes", "[string]"),
                 ("truncated", "bool"),
                 ("log_replaced", "bool"),
                 ("streamed", "bool"),

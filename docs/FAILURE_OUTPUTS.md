@@ -362,6 +362,7 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   "message": "exit status 1",
   "location": null,
   "hints": [],
+  "causes": [],
   "truncated": false,
   "hashin": "…",
   "failed_at": 1762790400000,

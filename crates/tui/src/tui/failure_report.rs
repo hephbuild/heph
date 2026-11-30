@@ -243,9 +243,11 @@ fn hint_text(h: &Hint, ctx: &RenderCtx) -> String {
 /// One failure's box, ending in a newline. See the module docs for the
 /// layout:
 /// 1. the header, `✗ //t · exit status 1` (or `✗ d/BUILD`);
-/// 2. the message, wrapped, and an aggregate's causes; left out when the
-///    header's status says it (a process's exit or timeout with no
-///    diagnostic of its driver's, a diff);
+/// 2. the message, wrapped, left out when the header's status says it (a
+///    process's exit or timeout with no diagnostic of its driver's, a diff);
+///    then its causes, one `- ` row each: an aggregate's members, or the
+///    frames under a diagnostic (a plugin's host-callback failure: the
+///    host's words), outermost first;
 /// 3. the location's excerpt (`╭─[p/BUILD:4:5]`) with a marker under the
 ///    span, the near-miss hint at its end; `at p/BUILD:4` when the file
 ///    cannot frame it;
@@ -392,9 +394,9 @@ pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
 /// The one line a target whose output streamed to the terminal gets when
 /// its process fails (D6.1c, U6): `✗ //t · exit status 1 · heph log //t`,
 /// right after its output; the header's red bold under `color`. A driver's
-/// own diagnostic is never hidden by it: its message's lines, then its
-/// hints, each follow on a line of its own, indented, as the box would show
-/// them (CQ-1), with `ctx`'s home redaction and workspace-relative paths,
+/// own diagnostic is never hidden by it: its message's lines, its causes
+/// (`- ` each), then its hints, each follow on a line of its own, indented,
+/// as the box would show them (CQ-1), with `ctx`'s home redaction and workspace-relative paths,
 /// as a box words them. Only `ctx.color` and those two are read. No newline
 /// after the last.
 pub fn streamed_exec_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
@@ -414,6 +416,14 @@ pub fn streamed_exec_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
             line.push_str("\n  ");
             line.push_str(l);
         }
+    }
+    for cause in &rec.causes {
+        line.push_str("\n  - ");
+        line.push_str(&message(cause, &ctx.redact, &ctx.rel));
+    }
+    if rec.more_causes > 0 {
+        // Writing to a `String` cannot fail.
+        write!(line, "\n  +{} more", rec.more_causes).unwrap_or_default();
     }
     for h in &d.hints {
         line.push_str("\n  ");

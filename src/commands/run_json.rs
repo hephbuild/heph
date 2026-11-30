@@ -168,6 +168,11 @@ pub struct RunEntry {
     /// On a failed culprit: what the user can do about it, each with its
     /// kind; empty elsewhere. A hint's wording is not contract.
     pub hints: Vec<Hint>,
+    /// On a failed culprit: what its `error` rests on, each on one line, in
+    /// order: an aggregate's members, or the frames under the failure's own
+    /// diagnostic (a plugin's host-callback failure: what the host said),
+    /// outermost first. Empty elsewhere. A cause's wording is not contract.
+    pub causes: Vec<String>,
     /// On a failed culprit: a cap cut something from its record (the
     /// message, its causes, a source line).
     pub truncated: bool,
@@ -301,21 +306,13 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         stage: None,
         location: None,
         hints: Vec::new(),
+        causes: Vec::new(),
         truncated: false,
         log_replaced: false,
         streamed: false,
         outputs: None,
         hashin: None,
     }
-}
-
-/// `s` on one line: each line trimmed, the lines joined by a space.
-fn one_line(s: &str) -> String {
-    s.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 impl Fold {
@@ -329,7 +326,8 @@ impl Fold {
 
     /// `text` as a record's `error`: one line, scrubbed as the box is.
     fn line(&self, text: &str) -> String {
-        crate::tui::text::message(&one_line(text), &self.redact, &self.rel).into_owned()
+        crate::tui::text::message(&hcore::diagnostic::one_line(text), &self.redact, &self.rel)
+            .into_owned()
     }
 
     /// A culprit's `error`: its record's message, the one its box leads
@@ -361,6 +359,7 @@ impl Fold {
             .into_iter()
             .map(|h| Hint::new(h.kind, self.line(&h.text)))
             .collect();
+        entry.causes = rec.causes.iter().map(|c| self.line(c)).collect();
         entry.truncated = facts.truncated;
         entry.log_replaced = facts.log_replaced;
         entry.streamed = facts.streamed;
@@ -1232,6 +1231,7 @@ mod tests {
                 hcore::diagnostic::HintKind::DidYouMean,
                 "did you mean",
             )],
+            causes: vec!["io: refused".to_string()],
             truncated: true,
             log_replaced: true,
             streamed: true,
@@ -1506,6 +1506,10 @@ mod tests {
         )];
         rec.diagnostic.truncated = true;
         rec.streamed = true;
+        rec.causes = vec![
+            "reading cfg.json".to_string(),
+            "2 errors:\n  [0] a".to_string(),
+        ];
         let mut file_rec = record("//d:t", "evaluating d/BUILD: boom");
         file_rec.addr = None;
         file_rec.file = Some("d/BUILD".into());
@@ -1542,6 +1546,11 @@ mod tests {
         assert_eq!(json["stage"], "eval");
         assert_eq!(json["location"]["line"], 4);
         assert_eq!(json["hints"][0]["kind"], "did_you_mean");
+        // The record's causes, in order, each scrubbed to one line.
+        assert_eq!(
+            json["causes"],
+            serde_json::json!(["reading cfg.json", "2 errors: [0] a"])
+        );
 
         let file = entries
             .iter()
@@ -1558,6 +1567,7 @@ mod tests {
         assert_eq!(json["stage"], serde_json::Value::Null);
         assert_eq!(json["location"], serde_json::Value::Null);
         assert_eq!(json["hints"], serde_json::json!([]));
+        assert_eq!(json["causes"], serde_json::json!([]));
         for flag in ["truncated", "log_replaced", "streamed"] {
             assert_eq!(json[flag], false, "{flag}");
         }

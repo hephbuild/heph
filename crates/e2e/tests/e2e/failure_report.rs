@@ -595,3 +595,126 @@ async fn failure_report_abandoned_timeout_leaves_sandbox() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+/// A driver that parses as bash and whose run fails under its own
+/// diagnostic, over frames whose text spans lines: a multi-line context
+/// and an aggregate (`2 errors:\n  [0] …`).
+struct MultiLineCauses {
+    bash: heph::pluginexec::Driver,
+}
+
+#[async_trait::async_trait]
+impl heph::engine::driver_managed::ManagedDriver for MultiLineCauses {
+    fn config(
+        &self,
+        _req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        Ok(hplugin::driver::ConfigResponse {
+            name: "causes".to_string(),
+        })
+    }
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        heph::engine::driver_managed::ManagedDriver::schema(&self.bash)
+    }
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        heph::engine::driver_managed::ManagedDriver::parse(&self.bash, req, ctoken).await
+    }
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        heph::engine::driver_managed::ManagedDriver::apply_transitive(&self.bash, req, ctoken).await
+    }
+    async fn run<'a, 'io>(
+        &self,
+        _req: heph::engine::driver_managed::ManagedRunRequest<'a, 'io>,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<heph::engine::driver_managed::ManagedRunResponse> {
+        let members =
+            hcore::hmemoizer::MultiError(vec![anyhow::anyhow!("a"), anyhow::anyhow!("b\nc")]);
+        Err(anyhow::Error::new(members)
+            .context("reading cfg.json:\n  line 3")
+            .context(hcore::diagnostic::Diagnostic::new(
+                hcore::diagnostic::Stage::Run,
+                "plugin `p`: host callback failed",
+            )))
+    }
+}
+
+/// Each cause is one line wherever the record is shown: one `- ` row each
+/// in the box, in both modes, and on the streamed line, whatever lines its
+/// frame's text spans.
+#[tokio::test]
+async fn a_multi_line_cause_is_one_row() -> anyhow::Result<()> {
+    use heph::tui::failure_report::{RenderCtx, RenderMode, render_box, streamed_exec_line};
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(heph::pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(MultiLineCauses {
+            bash: heph::pluginexec::Driver::new_bash().with_host_path(),
+        }))
+        .build()?;
+    ws.write_build_file(
+        "p",
+        r#"target(name = "t", driver = "causes", run = "exit 1")"#,
+    );
+    let rs = ws.engine.new_state();
+    let res = Arc::clone(&ws.engine)
+        .result_addr(
+            rs.clone(),
+            &parse_addr("//p:t")?,
+            OutputMatcher::All,
+            &ResultOptions::default(),
+        )
+        .await;
+    assert!(res.is_err(), "//p:t must fail");
+    let failures = rs.take_failures_with_logs().await;
+    let [failure] = failures.as_slice() else {
+        panic!("one failure: {failures:?}");
+    };
+    let rec = &failure.record;
+    let rows = ["- reading cfg.json: line 3", "- 2 errors: [0] a [1] b c"];
+    for mode in [RenderMode::Line, RenderMode::Report] {
+        let ctx = RenderCtx {
+            mode,
+            ..RenderCtx::default()
+        };
+        let shown = render_box(rec, &ctx);
+        let causes: Vec<&str> = shown
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("- "))
+            .collect();
+        assert_eq!(causes, rows, "{mode:?}:\n{shown}");
+        assert!(
+            !shown
+                .lines()
+                .map(str::trim)
+                .any(|l| l.starts_with('[') || l == "c"),
+            "no row is a cause's second line:\n{shown}"
+        );
+    }
+    let line = streamed_exec_line(rec, &RenderCtx::default());
+    assert!(
+        line.contains(&format!("\n  {}", rows.join("\n  "))),
+        "{line}"
+    );
+    assert!(
+        !line
+            .lines()
+            .map(str::trim)
+            .any(|l| l.starts_with('[') || l == "c"),
+        "{line}"
+    );
+    Ok(())
+}

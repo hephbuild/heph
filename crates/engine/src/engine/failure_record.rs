@@ -14,14 +14,16 @@
 //! the run, and [`Scrub`] lives on the request, never on a def.
 
 use crate::engine::failure_slot::{FailureSlot, RunStreamed};
-use hcore::diagnostic::{FILE_CAP, HINT_CAP, bound_snippet, bound_text};
+use hcore::diagnostic::{FILE_CAP, HINT_CAP, bound_text, one_line};
 use hcore::failure::{
     CAUSE_CAP, CAUSES_CAP, ExitData, FailedIn, FailureRecord, LogRef, RECORD_CAP,
 };
 use hcore::hmemoizer::{MultiError, downcast_chain_ref};
 use hdriver_support::redact::{Needles, Redactor};
 use hmodel::htaddr::Addr;
-use hplugin::diagnostic::{Diagnostic, Stage, StageFrame, cause_frames, find_diagnostic};
+use hplugin::diagnostic::{
+    Diagnostic, Stage, StageFrame, diagnostic_causes_bounded, find_diagnostic, member_cause,
+};
 use hplugin::error::{
     Culprit, FailureLog, FrozenCheckError, MissingDep, ProcessFailed, RemoteProcessFailed,
     RevisionChangedError, TargetFailure,
@@ -185,7 +187,14 @@ pub(crate) fn compact(
         downcast_chain_ref::<MissingDep>(e).filter(|m| culprit.target() == Some(&m.declarer));
     let frame = hplugin::diagnostic::innermost_stage_frame(e);
     let mut diagnostic = match found {
-        Some(d) => d.clone(),
+        // The frames under it are what it rests on (a plugin's host-callback
+        // failure: the host's own words), each kept as a cause.
+        Some(d) => {
+            let (kept, more) = diagnostic_causes_bounded(e, CAUSES_CAP);
+            causes = kept;
+            more_causes = count(more);
+            d.clone()
+        }
         None => {
             // A dependent blamed for an input that does not exist stopped
             // linking its inputs; the innermost frame is the input's
@@ -339,9 +348,10 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
     Some(rec)
 }
 
-/// `e`'s cause as one message, as [`cause_frames`] reads it, but with an
+/// `e`'s cause as one message, as
+/// [`cause_frames`](hplugin::diagnostic::cause_frames) reads it, but with an
 /// aggregate said as `{n} errors` and its members pushed onto `causes` (each
-/// one's own cause frames, joined), in input order: only the first
+/// one's [`member_cause`]), in input order: only the first
 /// [`CAUSES_CAP`] are formatted, and the rest are counted into `more` (CQ-6).
 /// An aggregate of thousands is said in 16 formats, not thousands.
 ///
@@ -372,13 +382,7 @@ fn own_message(
                         .is_some());
             let text = if let Some(multi) = f.downcast_ref::<MultiError>() {
                 let room = CAUSES_CAP.saturating_sub(causes.len()).min(multi.0.len());
-                causes.extend(
-                    multi
-                        .0
-                        .iter()
-                        .take(room)
-                        .map(|m| cause_frames(m).join(": ")),
-                );
+                causes.extend(multi.0.iter().take(room).map(member_cause));
                 *more = more.saturating_add(count(multi.0.len() - room));
                 format!("{} errors", multi.0.len())
             } else if let Some(changed) = f.downcast_ref::<RevisionChangedError>()
@@ -535,8 +539,10 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
         rec.causes.truncate(CAUSES_CAP);
         cut = true;
     }
+    // One line per cause, for every consumer: the box's `- ` row, the
+    // streamed line, `run --json`, `inspect failure`.
     for cause in &mut rec.causes {
-        *cause = bound_text(cause, CAUSE_CAP, &mut cut);
+        *cause = bound_text(&one_line(cause), CAUSE_CAP, &mut cut);
     }
     if let Some(diff) = rec.frozen_diff.take() {
         rec.frozen_diff = Some(diff.bounded(&mut cut));
@@ -716,6 +722,36 @@ mod tests {
         assert!(rec.diagnostic.truncated);
     }
 
+    /// The frames under a failure's own diagnostic are its record's causes,
+    /// outermost first, each its frame's own text: an empty frame dropped,
+    /// a frame over the diagnostic not one. A diagnostic that restates the
+    /// error under it ([`Diagnostic::restates_source`]) has none, and the
+    /// chain's own text says each frame once, with no empty one.
+    #[test]
+    fn a_diagnostics_causes_are_the_frames_under_it() {
+        let d = Diagnostic::new(Stage::Spec, "plugin `cb`: host callback `note_dep` failed");
+        let e = anyhow::anyhow!("io: refused")
+            .context("")
+            .context("host resolving //dep:x")
+            .context(d.clone())
+            .context("listing via note_dep");
+        let rec = of(&e);
+        assert_eq!(rec.diagnostic.message, d.message);
+        assert_eq!(rec.causes, ["host resolving //dep:x", "io: refused"]);
+        assert_eq!(rec.more_causes, 0);
+
+        let restating = Diagnostic {
+            restates_source: true,
+            ..Diagnostic::new(Stage::Parse, "unknown option `x` for driver `bash`")
+        };
+        let restated = anyhow::anyhow!("unknown option `x`").context(restating);
+        assert_eq!(of(&restated).causes, Vec::<String>::new());
+        assert_eq!(
+            format!("{restated:#}"),
+            "unknown option `x` for driver `bash`: unknown option `x`"
+        );
+    }
+
     #[test]
     fn cause_cap_16_in_input_order() {
         let rec = of(&many(20, |i| format!("member {i}")));
@@ -759,6 +795,110 @@ mod tests {
         assert!(
             formatted <= 4 * CAUSES_CAP,
             "{formatted} formats for {n} members"
+        );
+    }
+
+    /// The causes under a diagnostic are bounded as an aggregate's are: the
+    /// first [`CAUSES_CAP`] frames are formatted, the rest counted; an
+    /// aggregate frame past the cap is never formatted, and one within it
+    /// formats only its first [`CAUSES_CAP`] members.
+    #[test]
+    fn only_the_kept_causes_under_a_diagnostic_are_formatted() {
+        #[derive(Debug)]
+        struct Counted(Arc<std::sync::atomic::AtomicUsize>, usize);
+        impl std::fmt::Display for Counted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                write!(f, "member {}", self.1)
+            }
+        }
+        impl std::error::Error for Counted {}
+        let n = 5000;
+        let aggregate = |formats: &Arc<std::sync::atomic::AtomicUsize>| -> anyhow::Error {
+            MultiError(
+                (0..n)
+                    .map(|i| anyhow::Error::new(Counted(Arc::clone(formats), i)))
+                    .collect(),
+            )
+            .into()
+        };
+        let formats = || Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = Diagnostic::new(Stage::Run, "plugin `p`: host callback `c` failed");
+
+        // 20 frames over the aggregate: 21 causes, 16 kept, 5 counted.
+        let counted = formats();
+        let mut e = aggregate(&counted);
+        for i in 0..20 {
+            e = e.context(format!("frame {i}"));
+        }
+        let rec = of(&e.context(d.clone()));
+        let want: Vec<String> = (4..20).rev().map(|i| format!("frame {i}")).collect();
+        assert_eq!(rec.causes, want);
+        assert_eq!(rec.more_causes, 5);
+        assert!(rec.diagnostic.truncated);
+        assert_eq!(
+            counted.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "an aggregate past the cap is counted, not formatted"
+        );
+
+        // The aggregate right under it: one cause, its members bounded.
+        let counted = formats();
+        let rec = of(&aggregate(&counted).context(d));
+        assert_eq!(rec.causes.len(), 1);
+        let cause = rec.causes.first().expect("the aggregate's cause");
+        assert!(cause.starts_with("5000 errors:"), "{cause}");
+        let formatted = counted.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            formatted <= 4 * CAUSES_CAP,
+            "{formatted} formats for {n} members"
+        );
+    }
+
+    /// Every cause is kept on one line, whatever its frame's text: a
+    /// multi-line frame under a diagnostic, an aggregate under it, and an
+    /// aggregate's member that is itself an aggregate.
+    #[test]
+    fn a_record_keeps_each_cause_on_one_line() {
+        let d = Diagnostic::new(Stage::Run, "plugin `p`: host callback failed");
+        let nested: anyhow::Error =
+            MultiError(vec![anyhow::anyhow!("a"), anyhow::anyhow!("b\r\nc")]).into();
+        let e = nested
+            .context("reading cfg.json:\n  line 3\n\n  line 4")
+            .context(d);
+        assert_eq!(
+            of(&e).causes,
+            ["reading cfg.json: line 3 line 4", "2 errors: [0] a [1] b c"]
+        );
+        let nested: anyhow::Error =
+            MultiError(vec![anyhow::anyhow!("x"), anyhow::anyhow!("y\nz")]).into();
+        let e: anyhow::Error = MultiError(vec![nested, anyhow::anyhow!("w")]).into();
+        assert_eq!(of(&e).causes, ["2 errors: [0] x [1] y z", "w"]);
+    }
+
+    /// An aggregate member under its own diagnostic shows that diagnostic's
+    /// causes after it, in the record's causes; one that restates them
+    /// shows its message alone.
+    #[test]
+    fn an_aggregate_members_diagnostic_keeps_its_causes() {
+        let member = anyhow::anyhow!("io: refused")
+            .context("reading cfg.json")
+            .context(Diagnostic::new(
+                Stage::Run,
+                "plugin `p`: host callback failed",
+            ));
+        let restating = anyhow::anyhow!("unknown option `x`").context(Diagnostic {
+            restates_source: true,
+            ..Diagnostic::new(Stage::Parse, "unknown option `x` for driver `bash`")
+        });
+        let e: anyhow::Error = MultiError(vec![member, restating]).into();
+        let rec = of(&e);
+        assert_eq!(
+            rec.causes,
+            [
+                "plugin `p`: host callback failed: reading cfg.json: io: refused",
+                "unknown option `x` for driver `bash`",
+            ]
         );
     }
 

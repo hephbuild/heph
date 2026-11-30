@@ -384,8 +384,8 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
         .collect();
     assert_eq!(
         keys.len(),
-        15,
-        "addr, file, slot, stage, message, location, hints, truncated, hashin, \
+        16,
+        "addr, file, slot, stage, message, location, hints, causes, truncated, hashin, \
          failed_at, log, log_lines, log_replaced, out, fixes: {json}"
     );
     assert_eq!(json["stage"], "run", "{json}");

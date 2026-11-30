@@ -55,6 +55,11 @@ pub struct FailureView {
     /// What the user can do about it, each with its kind. A hint's wording
     /// is not contract.
     pub hints: Vec<Hint>,
+    /// What `message` rests on, each on one line, in order: an aggregate's
+    /// members, or the frames under the failure's own diagnostic (a
+    /// plugin's host-callback failure: what the host said), outermost
+    /// first. A cause's wording is not contract.
+    pub causes: Vec<String>,
     /// A cap cut something from the record (the message, its causes, a
     /// source line).
     pub truncated: bool,
@@ -170,7 +175,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
     // older slot has no record. A run leaves a revision or a log; a failure
     // before it leaves neither.
     let before_run = file.is_some() || (manifest.hashin.is_none() && log.is_none());
-    let (stage, message, location, hints, truncated, log_replaced) = match &record {
+    let (stage, message, location, hints, causes, truncated, log_replaced) = match &record {
         Some(rec) => {
             let facts = crate::tui::failure_report::json_facts(rec);
             let hints = facts
@@ -183,6 +188,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
                 line(&message_of(rec), text),
                 facts.location,
                 hints,
+                rec.causes.iter().map(|c| line(c, text)).collect(),
                 facts.truncated,
                 facts.log_replaced,
             )
@@ -192,6 +198,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
             if before_run { Stage::Eval } else { Stage::Run },
             "no diagnostic kept (the slot is from an older heph)".to_owned(),
             None,
+            Vec::new(),
             Vec::new(),
             false,
             false,
@@ -204,6 +211,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         message,
         location,
         hints,
+        causes,
         truncated,
         hashin: manifest.hashin.filter(|_| !before_run),
         failed_at: (!before_run).then_some(manifest.failed_at),
@@ -226,12 +234,7 @@ fn message_of(rec: &FailureRecord) -> String {
 
 /// `s` on one line, scrubbed as `run --json`'s `error` is.
 fn line(s: &str, text: &ViewText) -> String {
-    let one = s
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let one = hcore::diagnostic::one_line(s);
     crate::tui::text::message(&one, &text.redact, &text.rel).into_owned()
 }
 
@@ -379,6 +382,27 @@ mod tests {
         assert_eq!(view.failed_at, Some(42));
     }
 
+    /// The record's causes (the frames under its diagnostic) are the
+    /// view's, in order, each on one line.
+    #[test]
+    fn causes_come_from_the_record() {
+        let addr = htaddr::parse_addr("//b:x").expect("addr");
+        let (_home, slots) = slot(&addr, false);
+        let rec = serde_json::json!({
+            "version": 1,
+            "diagnostic": {"stage": "spec", "message": "plugin `cb`: host callback `note_dep` failed"},
+            "addr": "//b:x",
+            "causes": ["host resolving //dep:x", "io:\nrefused"],
+        });
+        std::fs::write(
+            slots.slot_dir(&addr).join("diagnostic.json"),
+            rec.to_string(),
+        )
+        .expect("write diagnostic");
+        let view = failure_view(&slots, &addr).expect("read").expect("a slot");
+        assert_eq!(view.causes, ["host resolving //dep:x", "io: refused"]);
+    }
+
     #[test]
     fn failure_prints_slot_paths() {
         let addr = htaddr::parse_addr("//web:lint").expect("addr");
@@ -506,6 +530,7 @@ mod tests {
             message: "boom".into(),
             location: None,
             hints: Vec::new(),
+            causes: Vec::new(),
             truncated: false,
             hashin: Some("h".into()),
             failed_at: Some(1),
@@ -541,6 +566,7 @@ mod tests {
                 "message": "no diagnostic kept (the slot is from an older heph)",
                 "location": null,
                 "hints": [],
+                "causes": [],
                 "truncated": false,
                 "hashin": "h1",
                 "failed_at": 42,

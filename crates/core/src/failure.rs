@@ -22,7 +22,7 @@ use crate::diagnostic::Diagnostic;
 use crate::events::{LeftBehindData, TimedOutData};
 use serde::{Deserialize, Serialize};
 
-/// The most bytes one cause of an aggregate failure keeps.
+/// The most bytes one cause ([`FailureRecord::causes`]) keeps.
 pub const CAUSE_CAP: usize = 512;
 /// The most causes a record keeps, in input order; the rest are counted in
 /// [`FailureRecord::more_causes`].
@@ -49,8 +49,11 @@ pub struct FailureRecord {
     /// What is wrong, at which stage, where and what to do: the failure's own
     /// diagnostic when it raised one, else one made from its cause.
     pub diagnostic: Diagnostic,
-    /// An aggregate failure's members, each as its own one-line cause: the
-    /// first [`CAUSES_CAP`] in input order, each within [`CAUSE_CAP`].
+    /// What the message rests on, each its own cause: an aggregate
+    /// failure's members, one line each, or the frames under the failure's
+    /// own diagnostic (a plugin's host-callback failure: the host's words),
+    /// outermost first, each its frame's own text. The first [`CAUSES_CAP`]
+    /// in order, each within [`CAUSE_CAP`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub causes: Vec<String>,
     /// How many causes were left out (`+N more`).

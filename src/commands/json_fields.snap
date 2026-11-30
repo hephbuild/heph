@@ -20,6 +20,7 @@ auth status	state	"unavailable"	free	default
 auth status	state	string	free	default
 inspect deps	ref	string	free	default
 inspect failure	addr	string?	free	default
+inspect failure	causes	[string]	free	default
 inspect failure	failed_at	number?	free	default
 inspect failure	file	string?	free	default
 inspect failure	fixes	string?	free	default
@@ -83,6 +84,7 @@ run	cache	"miss"	free	default
 run	cache	"none"	free	default
 run	cache	"remote"	free	default
 run	cache	string?	free	default
+run	causes	[string]	free	default
 run	duration_ms	number	free	default
 run	error	string?	free	default
 run	exit_code	number?	free	default
