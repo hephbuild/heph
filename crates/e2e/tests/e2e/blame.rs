@@ -756,6 +756,48 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A def first resolved by a matcher inspecting its candidate is resolved
+/// on a speculative state, which commits no edge (`RequestState::speculative`),
+/// and the run reuses that def. A missing transitive dep of it still names
+/// its real declarer: the merge records who declared each input, typed, so
+/// no edge has to be followed back to find it.
+#[tokio::test]
+async fn missing_transitive_dep_after_inspection_names_the_real_declarer() -> anyhow::Result<()> {
+    // `//b:x` writes into its own tree, so `tree_output(b)` inspects its def
+    // to match it, then runs it. The group is what the inspection leaves
+    // unlinked: the run's own walk commits `//b:x → //g:grp` and
+    // `//b:x → //c:y`, never `//g:grp → //c:y`.
+    let b = t("x", r#"deps = ["//g:grp"], codegen = "copy""#);
+    let c = t("y", r#"transitive = {"deps": ["//d:missing"]}"#);
+    let ws = build_ws(&[
+        ("b", b.as_str()),
+        ("c", c.as_str()),
+        ("d", D_PRESENT),
+        (
+            "g",
+            r#"target(name = "grp", driver = "group", deps = ["//c:y"])"#,
+        ),
+    ]);
+    let r = run_matcher(&ws.engine, &Matcher::TreeOutputTo(PkgBuf::from("b"))).await;
+    assert!(r.err.is_some(), "//b:x must fail");
+    let m = missing_dep(r.assert_blames("//c:y"));
+    assert_eq!(m.dep.format(), "//d:missing");
+    assert_eq!(
+        m.declarer.format(),
+        "//c:y",
+        "the target whose `transitive` declares it"
+    );
+    m.assert_says_option(Some("transitive.deps"));
+    assert_eq!(
+        m.at.as_ref().map(|at| at.loc.file.as_str()),
+        Some("c/BUILD"),
+        "the declaration to point at: {}",
+        m.message
+    );
+    assert_not_blamed(&r, &["//b:x", "//g:grp"]);
+    Ok(())
+}
+
 /// CQ-M2: `//c:y` builds, and only its consumer's merge of its
 /// `transitive` finds the missing dep, so `//c:y` is blamed after its own
 /// scope ended. It has one `ResultStart`: the claim's winner does not
