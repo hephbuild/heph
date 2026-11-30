@@ -324,9 +324,9 @@ impl fmt::Display for InputDefFailed {
 
 impl std::error::Error for InputDefFailed {}
 
-/// Context over a [`TargetNotFoundError`]: `declarer` names `dep` in
-/// `origin_id`, and no provider defines a target `dep` (every one was
-/// asked). The declarer is the culprit.
+/// Context over a [`TargetNotFoundError`]: `declarer` names `dep` (in its
+/// `option`, when that is known), and no provider defines a target `dep`
+/// (every one was asked). The declarer is the culprit.
 ///
 /// Raised at a site that resolves a declared ref only when the not-found
 /// names that very ref (output group aside): a not-found for a deeper
@@ -338,7 +338,11 @@ impl std::error::Error for InputDefFailed {}
 pub struct MissingDep {
     pub dep: Addr,
     pub declarer: Addr,
-    pub origin_id: String,
+    /// The declaring call's option, as its author spells it (`deps`,
+    /// `tools`, `${read://}`, `transitive.deps`, …). `None` when the
+    /// input's builder did not say: the message then names no option. An
+    /// input's origin id is internal correlation and is never shown here.
+    pub option: Option<&'static str>,
 }
 
 impl fmt::Display for MissingDep {
@@ -348,11 +352,14 @@ impl fmt::Display for MissingDep {
         let pkg = self.declarer.package.as_str();
         write!(
             f,
-            "{} depends on {}, which no provider defines (`{}`, declared in ",
+            "{} depends on {}, which no provider defines (",
             self.declarer.format(),
             self.dep.format(),
-            self.origin_id,
         )?;
+        if let Some(option) = self.option {
+            write!(f, "`{option}`, ")?;
+        }
+        f.write_str("declared in ")?;
         if pkg.is_empty() {
             f.write_str("the BUILD file at the workspace root)")
         } else {
@@ -398,14 +405,14 @@ impl MissingDep {
         e: anyhow::Error,
         dep: &Addr,
         declarer: &Addr,
-        origin_id: impl FnOnce() -> String,
+        option: impl FnOnce() -> Option<&'static str>,
         otherwise: impl FnOnce(anyhow::Error) -> anyhow::Error,
     ) -> anyhow::Error {
         if Self::names(&e, dep) {
             return e.context(Self {
                 dep: dep.clone(),
                 declarer: declarer.clone(),
-                origin_id: origin_id(),
+                option: option(),
             });
         }
         otherwise(e)

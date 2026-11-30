@@ -48,7 +48,7 @@ pub fn is_scratch(annotations: &std::collections::BTreeMap<String, String>) -> b
 /// One function for every driver that references a scratch, so the origin id,
 /// the annotation and the flags cannot drift between them.
 pub fn input(r#ref: hplugin::driver::TargetAddr, i: usize) -> hplugin::driver::targetdef::Input {
-    use hplugin::driver::targetdef::{Input, InputMode};
+    use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
     Input {
         r#ref,
         mode: InputMode::Standard,
@@ -59,6 +59,7 @@ pub fn input(r#ref: hplugin::driver::TargetAddr, i: usize) -> hplugin::driver::t
         )]),
         hashed: false,
         runtime: false,
+        origin: InputOrigin::Scratch,
     }
 }
 

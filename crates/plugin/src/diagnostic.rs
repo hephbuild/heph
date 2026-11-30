@@ -305,7 +305,7 @@ mod tests {
         let missing = MissingDep {
             dep: addr("//d:missing"),
             declarer: addr("//c:y"),
-            origin_id: "deps".to_owned(),
+            option: Some("deps"),
         };
         let said = missing.to_string();
         let input = |e: anyhow::Error, input: &str, declarer: &str| {

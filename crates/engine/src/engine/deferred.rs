@@ -63,7 +63,7 @@
 //! BUILD file using one gets a clear refusal rather than a literal.
 
 use crate::engine::Engine;
-use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
+use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::driver::{DeferredValue, TargetAddr};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
@@ -315,30 +315,16 @@ fn origin_id_for(r: &DeferredRef, p: &Producer, via: Option<&Addr>) -> String {
     }
 }
 
-/// How a declared input's origin reads to its author: `${read://}` /
-/// `${src://}` for a deferred edge (whose `origin_id` is a synthesized
-/// `option|…` path), the option a `deps` / `tools` / `scratch` /
-/// `credentials` edge was declared in (`dep|<group>|<i>` reads `deps`), and
-/// the `origin_id` itself for every other input.
-pub(crate) fn declared_origin(origin_id: &str) -> String {
-    let Some(rest) = origin_id
-        .strip_prefix(DEFERRED_ORIGIN_PREFIX)
-        .and_then(|r| r.strip_prefix('|'))
-    else {
-        let option = match origin_id.split('|').next() {
-            Some("dep") => "deps",
-            Some("tool") => "tools",
-            Some("scratch") => "scratch",
-            Some("credential") => "credentials",
-            _ => return origin_id.to_owned(),
-        };
-        return option.to_owned();
-    };
-    let kinds = rest.split('|');
-    match kinds.into_iter().find(|k| *k == READ || *k == SRC) {
-        Some(kind) => format!("${{{kind}://}}"),
-        None => origin_id.to_owned(),
-    }
+/// How a declared input's origin reads to its author: the typed
+/// [`Input::origin`] its builder set (`deps`, `tools`, `${read://}`, …).
+///
+/// An input whose builder did not say ([`InputOrigin::Unspecified`]) names
+/// no option (`None`). Its `origin_id` is internal correlation: it is never
+/// read for its parts, and never shown in its place.
+///
+/// [`InputOrigin::Unspecified`]: hplugin::driver::targetdef::InputOrigin::Unspecified
+pub(crate) fn declared_origin(input: &Input) -> Option<&'static str> {
+    input.origin.label()
 }
 
 pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Input> {
@@ -373,6 +359,11 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
                 annotations,
                 hashed: true,
                 runtime: staged,
+                origin: if staged {
+                    InputOrigin::Src
+                } else {
+                    InputOrigin::Read
+                },
             });
         }
     }
@@ -563,7 +554,7 @@ impl Engine {
                             e,
                             &p.addr.r#ref,
                             consumer,
-                            || format!("${{{READ}://}}"),
+                            || InputOrigin::Read.label(),
                             |e| e.context(format!("{consumer}: `{}` in `{}`", r.raw, r.path)),
                         )
                     })?;
@@ -913,6 +904,83 @@ mod tests {
             "the producer's environment must not reach the consumer"
         );
         assert!(inputs[0].origin_id.starts_with("option|"));
+    }
+
+    /// A deferred edge says which kind of reference it came from, typed.
+    #[test]
+    fn a_deferred_edge_carries_its_kind() {
+        let refs = collect(
+            &cfg(&[
+                ("a", s("${read://infra:arn}")),
+                ("b", s("${src://tools:go}")),
+            ]),
+            &pkg(),
+        )
+        .expect("collect");
+        let mut origins: Vec<_> = inputs_for(&refs)
+            .iter()
+            .map(|i| (i.r#ref.r#ref.format(), i.origin))
+            .collect();
+        origins.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            origins,
+            [
+                ("//infra:arn".to_owned(), InputOrigin::Read),
+                ("//tools:go".to_owned(), InputOrigin::Src),
+            ]
+        );
+    }
+
+    fn origin_input(origin_id: &str, origin: InputOrigin) -> Input {
+        Input {
+            r#ref: TargetAddr::parse("//p:dep", &pkg()).expect("addr"),
+            mode: InputMode::Standard,
+            origin_id: origin_id.to_owned(),
+            annotations: BTreeMap::new(),
+            hashed: true,
+            runtime: true,
+            origin,
+        }
+    }
+
+    /// Blame names the option from the typed origin, whatever the id's text
+    /// would suggest: an id is never read for its parts.
+    #[test]
+    fn declared_origin_reads_the_typed_origin_not_the_id() {
+        for (id, origin, want) in [
+            ("dep|g|0", InputOrigin::Deps, "deps"),
+            ("tool||0", InputOrigin::Tools, "tools"),
+            ("scratch|0", InputOrigin::Scratch, "scratch"),
+            ("credential|0", InputOrigin::Credentials, "credentials"),
+            ("runtime_dep||0", InputOrigin::RuntimeDeps, "runtime_deps"),
+            ("hash_dep||0", InputOrigin::HashDeps, "hash_deps"),
+            ("option|read|run[0]", InputOrigin::Read, "${read://}"),
+            ("option|src|run[0]", InputOrigin::Src, "${src://}"),
+            // The id says one thing, the field another: the field wins.
+            ("dep|g|0", InputOrigin::Tools, "tools"),
+            ("option|src|env.X", InputOrigin::Credentials, "credentials"),
+            ("anything", InputOrigin::Read, "${read://}"),
+        ] {
+            assert_eq!(
+                declared_origin(&origin_input(id, origin)),
+                Some(want),
+                "{id} {origin:?}"
+            );
+        }
+    }
+
+    /// An input whose builder did not say names no option, even when its
+    /// id reads like a known one: the id is internal correlation, never
+    /// shown in the option's place.
+    #[test]
+    fn an_unspecified_origin_names_no_option() {
+        for id in ["dep|g|0", "tool||0", "option|read|run[0]", "group:0", ""] {
+            assert_eq!(
+                declared_origin(&origin_input(id, InputOrigin::Unspecified)),
+                None,
+                "{id}"
+            );
+        }
     }
 
     #[test]

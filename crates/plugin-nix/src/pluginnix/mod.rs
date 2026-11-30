@@ -6,7 +6,7 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hdriver_support::run_log::{RunLog, exit_failure, output_logging_stderr};
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as TPath};
-use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, HostPath,
     ParseRequest, ParseResponse, TargetAddr,
@@ -320,6 +320,7 @@ impl ManagedDriver for Driver {
             r#ref: TargetAddr::parse(NIX_TOOL_ADDR, &PkgBuf::from(""))
                 .with_context(|| format!("parse {NIX_TOOL_ADDR}"))?,
             mode: InputMode::Tool,
+            origin: InputOrigin::Unspecified,
             origin_id: "nix".to_string(),
             annotations: std::collections::BTreeMap::from([(
                 "unpack_root".to_string(),

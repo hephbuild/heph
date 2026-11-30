@@ -1029,7 +1029,7 @@ pub mod targetdef {
         }
     }
 
-    #[derive(Clone, Hash, Serialize, serde::Deserialize)]
+    #[derive(Clone, Serialize, serde::Deserialize)]
     pub struct Input {
         pub r#ref: TargetAddr,
         pub mode: InputMode,
@@ -1043,6 +1043,40 @@ pub mod targetdef {
         /// (SRC_*/LIST_*/tools/etc). Default true. Set false for inputs that
         /// only contribute their hashout to the parent (e.g. `hash_deps`).
         pub runtime: bool,
+        /// Where the target declared this input, for a failure of it to name
+        /// ([`InputOrigin::label`]). Set by whoever builds the input, beside
+        /// the `origin_id` it formats; nothing ever reads it back out of
+        /// `origin_id`.
+        ///
+        /// **Off every hash and off the serialized def**: the [`Hash`] impl
+        /// below leaves it out, and serde skips it, so a def's hash, its
+        /// `raw_def` bytes and every cache key are the same whatever it holds.
+        /// It crosses the plugin seam on its own proto field.
+        #[serde(skip)]
+        pub origin: InputOrigin,
+    }
+
+    /// Every field but [`Input::origin`], in declaration order — the bytes the
+    /// derived impl wrote before `origin` existed, so no def hash moved.
+    /// Destructured, so a new field must decide here whether it reaches one.
+    impl std::hash::Hash for Input {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            let Self {
+                r#ref,
+                mode,
+                origin_id,
+                annotations,
+                hashed,
+                runtime,
+                origin: _,
+            } = self;
+            r#ref.hash(state);
+            mode.hash(state);
+            origin_id.hash(state);
+            annotations.hash(state);
+            hashed.hash(state);
+            runtime.hash(state);
+        }
     }
 
     impl Input {
@@ -1060,7 +1094,56 @@ pub mod targetdef {
                 annotations,
                 hashed: true,
                 runtime: true,
+                origin: InputOrigin::Unspecified,
             }
+        }
+    }
+
+    /// Where a target declared one of its inputs: the option it is listed in,
+    /// or the deferred reference it came from. Display only — what a failure
+    /// of the input says the author wrote — never part of a hash.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub enum InputOrigin {
+        /// Not said: a driver that does not set it. A failure names no
+        /// option, and never shows the `origin_id` in its place.
+        #[default]
+        Unspecified,
+        /// `deps`.
+        Deps,
+        /// `runtime_deps`.
+        RuntimeDeps,
+        /// `hash_deps`.
+        HashDeps,
+        /// `tools`.
+        Tools,
+        /// `scratch`.
+        Scratch,
+        /// `credentials`.
+        Credentials,
+        /// A `${read://…}` reference in the target's config.
+        Read,
+        /// A `${src://…}` reference in the target's config.
+        Src,
+        /// `runner`: the exec runner the target's command runs inside, named
+        /// on the target or by the driver's workspace-wide `runner:` option.
+        Runner,
+    }
+
+    impl InputOrigin {
+        /// How the declaration reads to its author; `None` when not said.
+        pub fn label(self) -> Option<&'static str> {
+            Some(match self {
+                Self::Unspecified => return None,
+                Self::Deps => "deps",
+                Self::RuntimeDeps => "runtime_deps",
+                Self::HashDeps => "hash_deps",
+                Self::Tools => "tools",
+                Self::Scratch => "scratch",
+                Self::Credentials => "credentials",
+                Self::Read => "${read://}",
+                Self::Src => "${src://}",
+                Self::Runner => "runner",
+            })
         }
     }
 

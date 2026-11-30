@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
-use hplugin::driver::targetdef::{Input, InputMode, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
     ParseRequest, ParseResponse, TargetAddr,
@@ -252,6 +252,7 @@ impl ManagedDriver for Driver {
                 inputs: std::iter::once(Input {
                     r#ref: image_ref,
                     mode: InputMode::Standard,
+                    origin: InputOrigin::Unspecified,
                     origin_id: IMAGE_ORIGIN.to_string(),
                     annotations: BTreeMap::new(),
                     hashed: true,

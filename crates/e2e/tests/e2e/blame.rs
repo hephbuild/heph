@@ -573,7 +573,7 @@ async fn deep_missing_dep_blames_declarer() -> anyhow::Result<()> {
     let m = missing_dep(f);
     assert_eq!(m.dep.format(), "//d:missing");
     assert_eq!(m.declarer.format(), "//c:y");
-    assert_eq!(m.origin_id, "deps");
+    assert_eq!(m.option, Some("deps"));
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
     assert_eq!(r.path("//c:y"), ["//a:root", "//b:x", "//c:y"]);
     Ok(())
@@ -600,7 +600,7 @@ async fn missing_tool_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.origin_id, "tools");
+    assert_eq!(m.option, Some("tools"));
     Ok(())
 }
 
@@ -610,7 +610,14 @@ async fn missing_runner_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.origin_id, "runner");
+    // The runner input's builder says it came from the `runner` option
+    // (`InputOrigin::Runner`), never by way of its origin id.
+    assert_eq!(m.option, Some("runner"));
+    let said = m.to_string();
+    assert!(
+        said.contains("which no provider defines (`runner`, declared "),
+        "{said}"
+    );
     Ok(())
 }
 
@@ -645,7 +652,7 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
     assert_eq!(m.declarer.format(), "//c:y");
-    assert_eq!(m.origin_id, "transitive.deps");
+    assert_eq!(m.option, Some("transitive.deps"));
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
     Ok(())
 }
@@ -684,7 +691,7 @@ async fn missing_scratch_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.origin_id, "scratch");
+    assert_eq!(m.option, Some("scratch"));
     Ok(())
 }
 
@@ -694,7 +701,7 @@ async fn missing_credential_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.origin_id, "credentials");
+    assert_eq!(m.option, Some("credentials"));
     Ok(())
 }
 
@@ -712,7 +719,7 @@ async fn missing_read_producer_blames_consumer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.origin_id, "${read://}");
+    assert_eq!(m.option, Some("${read://}"));
     Ok(())
 }
 

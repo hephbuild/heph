@@ -70,7 +70,7 @@ use hcore::htvalue::signature::ParamType;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hdriver_support::run_log::{RunLog, exit_failure, output_logging_stderr};
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, HostPath,
     ParseRequest, ParseResponse, TargetAddr,
@@ -518,6 +518,7 @@ impl ManagedDriver for Driver {
                 Ok(Input {
                     r#ref: TargetAddr::parse(d, &pkg)?,
                     mode: InputMode::Standard,
+                    origin: InputOrigin::Unspecified,
                     origin_id: format!("devenv|{i}"),
                     annotations: BTreeMap::new(),
                     hashed: true,

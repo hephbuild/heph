@@ -378,7 +378,7 @@ impl Engine {
                         e,
                         &addr,
                         consumer,
-                        || crate::engine::deferred::declared_origin(&input.origin_id),
+                        || crate::engine::deferred::declared_origin(input),
                         |e| {
                             e.context(format!(
                                 "{consumer} references credential {addr}, which does not resolve"

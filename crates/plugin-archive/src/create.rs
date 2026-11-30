@@ -24,7 +24,7 @@ use hdriver_support::driver_managed::{
     ManagedDriver, ManagedRunRequest, ManagedRunResponse, dep_inputs, read_listed_paths,
 };
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
-use hplugin::driver::targetdef::{Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -271,6 +271,7 @@ impl ManagedDriver for Driver {
                     .map(|r#ref| Input {
                         r#ref,
                         mode: InputMode::Standard,
+                        origin: InputOrigin::Unspecified,
                         origin_id: DEPS_ORIGIN.to_string(),
                         annotations: BTreeMap::new(),
                         hashed: true,

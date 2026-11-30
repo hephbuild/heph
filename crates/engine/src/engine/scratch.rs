@@ -347,7 +347,7 @@ impl Engine {
                         e,
                         &addr,
                         consumer,
-                        || crate::engine::deferred::declared_origin(&input.origin_id),
+                        || crate::engine::deferred::declared_origin(input),
                         |e| {
                             e.context(format!(
                                 "{consumer} references scratch {addr}, which does not resolve"

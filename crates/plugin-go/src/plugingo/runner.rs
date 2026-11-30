@@ -23,7 +23,7 @@
 
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::TargetAddr;
-use hplugin::driver::targetdef::{Input, InputMode};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
 use std::collections::BTreeMap;
 
 /// The `origin_id` a Go driver's runner input carries. Distinct from any dep
@@ -54,6 +54,7 @@ pub(crate) fn parse_runner(
         annotations: BTreeMap::new(),
         hashed: true,
         runtime: false,
+        origin: InputOrigin::Runner,
     };
     Ok((Some(target), Some(input)))
 }

@@ -7083,7 +7083,7 @@ impl Engine {
                                 e,
                                 dep,
                                 declarer,
-                                || crate::engine::deferred::declared_origin(&input.origin_id),
+                                || crate::engine::deferred::declared_origin(input),
                                 |e| hplugin::diagnostic::with_stage(e, Boundary::GetSpec, dep),
                             )
                         })?;
@@ -7409,13 +7409,18 @@ mod failure_fate_tests {
 
     /// What `input_defs` makes of `e`, the def failure of `input` declared
     /// by `declarer` under `origin`.
-    fn at_input(e: anyhow::Error, input: &str, declarer: &str, origin: &str) -> anyhow::Error {
+    fn at_input(
+        e: anyhow::Error,
+        input: &str,
+        declarer: &str,
+        origin: &'static str,
+    ) -> anyhow::Error {
         let (input, declarer) = (a(input), a(declarer));
         MissingDep::wrap_or(
             e,
             &input,
             &declarer,
-            || origin.to_owned(),
+            || Some(origin),
             |e| {
                 e.context(InputDefFailed {
                     input: input.clone(),
@@ -7550,7 +7555,7 @@ mod failure_fate_tests {
         let e = at_input(e, "//c:y", "//a:x", "deps");
         blames_target("//a:x", &e, "//c:y");
         let m = downcast_chain_ref::<MissingDep>(&e).expect("a MissingDep");
-        assert_eq!(m.origin_id, "${read://}");
+        assert_eq!(m.option, Some("${read://}"));
     }
 
     /// A `CancelledError` and a not-found in one `MultiError`: the not-found
@@ -7642,7 +7647,7 @@ mod failure_fate_tests {
         let e = e.context(MissingDep {
             dep: a("//d:t"),
             declarer: a("//c:y"),
-            origin_id: "deps".to_owned(),
+            option: Some("deps"),
         });
         assert!(
             matches!(failure_fate(&a("//c:y"), &e), FailureFate::Propagate),
@@ -16878,6 +16883,7 @@ mod tests {
             annotations: BTreeMap::new(),
             hashed,
             runtime: true,
+            origin: crate::engine::driver::targetdef::InputOrigin::Unspecified,
         };
         let inputs = vec![
             input(file_addr("pkg/a.go"), true),
@@ -16934,6 +16940,7 @@ mod tests {
             annotations: BTreeMap::new(),
             hashed: true,
             runtime: true,
+            origin: crate::engine::driver::targetdef::InputOrigin::Unspecified,
         }];
         assert_eq!(
             in_place_watched_inputs(&outputs, &inputs).expect("translatable"),
@@ -17547,6 +17554,7 @@ mod tests {
                     annotations: BTreeMap::new(),
                     hashed: true,
                     runtime: true,
+                    origin: crate::engine::driver::targetdef::InputOrigin::Unspecified,
                 })
                 .collect();
             let flag = |key: &str| {

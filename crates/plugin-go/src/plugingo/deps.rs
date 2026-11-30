@@ -51,6 +51,7 @@ pub(crate) fn dep_input(
         annotations: shape.annotations,
         hashed: true,
         runtime: shape.runtime,
+        origin: hplugin::driver::targetdef::InputOrigin::Deps,
     }
 }
 

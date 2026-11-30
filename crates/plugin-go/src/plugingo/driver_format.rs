@@ -627,6 +627,11 @@ mod tests {
         assert_eq!(input.r#ref.r#ref.format(), "//tools/devenv:runner");
         assert!(input.hashed, "must key the cache");
         assert!(!input.runtime, "must not reach the sandbox");
+        assert_eq!(
+            input.origin,
+            hplugin::driver::targetdef::InputOrigin::Runner,
+            "a failure of it names the `runner` option"
+        );
     }
 
     /// The plugin's `runner:` config-yaml option reaches a generated target.

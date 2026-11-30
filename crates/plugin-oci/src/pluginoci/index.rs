@@ -56,7 +56,7 @@ use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -256,6 +256,7 @@ impl ManagedDriver for Driver {
             inputs.push(Input {
                 r#ref,
                 mode: InputMode::Standard,
+                origin: InputOrigin::Unspecified,
                 origin_id: image_origin(i),
                 // Out of the workspace root: these are whole images, and
                 // unpacking them over the tree would put one target's layers in

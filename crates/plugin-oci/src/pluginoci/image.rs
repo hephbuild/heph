@@ -44,7 +44,7 @@ use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -550,6 +550,7 @@ impl ManagedDriver for Driver {
             inputs.push(Input {
                 r#ref,
                 mode: InputMode::Standard,
+                origin: InputOrigin::Unspecified,
                 origin_id: origin.clone(),
                 // Out of the workspace root: a base layout is hundreds of
                 // megabytes and has no business being unpacked over the tree.

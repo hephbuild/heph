@@ -27,7 +27,7 @@ use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hdriver_support::run_log::RunLog;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as TPath};
-use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, RunRequest, TargetAddr,
@@ -165,6 +165,7 @@ fn file_inputs(addrs: impl IntoIterator<Item = hmodel::htaddr::Addr>) -> Vec<Inp
                 ..Default::default()
             },
             mode: InputMode::Standard,
+            origin: InputOrigin::Unspecified,
             origin_id: format!("file_{i}"),
             annotations: BTreeMap::new(),
             hashed: true,

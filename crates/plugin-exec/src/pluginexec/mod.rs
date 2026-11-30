@@ -11,7 +11,9 @@ use hdriver_support::redact;
 use hexecrunner::RunnerRef;
 use hplugin::driver::sandbox::EnvValue;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
-use hplugin::driver::targetdef::{Input, InputMode, Output, TargetDef as EngineTargetDef};
+use hplugin::driver::targetdef::{
+    Input, InputMode, InputOrigin, Output, TargetDef as EngineTargetDef,
+};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr, outputartifact,
@@ -292,6 +294,7 @@ pub(crate) fn build_dep_inputs(
     pkg: &hmodel::htpkg::PkgBuf,
     deps: HashMap<String, Vec<String>>,
     origin_prefix: &str,
+    origin: InputOrigin,
     hashed: bool,
     runtime: bool,
     read_only_groups: &std::collections::HashSet<String>,
@@ -317,6 +320,7 @@ pub(crate) fn build_dep_inputs(
                     annotations,
                     hashed,
                     runtime,
+                    origin,
                 },
             ));
         }
@@ -341,6 +345,7 @@ pub(crate) fn build_tool_inputs(
                     annotations: tool_annotations(),
                     hashed: true,
                     runtime: true,
+                    origin: InputOrigin::Tools,
                 },
             ));
         }
@@ -402,6 +407,9 @@ pub(crate) fn fold_transitive_inputs(
             annotations: tool_annotations(),
             hashed: tool.hash,
             runtime: true,
+            // Merged from a dep's `transitive`: the engine's merge record
+            // names where it was declared, not the consumer's options.
+            origin: InputOrigin::Unspecified,
         };
         tool_groups
             .entry(tool.group.clone())
@@ -417,6 +425,7 @@ pub(crate) fn fold_transitive_inputs(
             annotations: BTreeMap::new(),
             hashed: dep.hash,
             runtime: dep.runtime,
+            origin: InputOrigin::Unspecified,
         };
         // Route into runtime wiring only when the dep is meant to be available
         // at runtime. Hash-only transitive deps still need to appear in
@@ -1673,11 +1682,20 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         let read_only_groups: std::collections::HashSet<String> =
             spec.read_only_deps.iter().cloned().collect();
 
-        let dep_inputs = build_dep_inputs(&pkg, spec.deps, "dep", true, true, &read_only_groups)?;
+        let dep_inputs = build_dep_inputs(
+            &pkg,
+            spec.deps,
+            "dep",
+            InputOrigin::Deps,
+            true,
+            true,
+            &read_only_groups,
+        )?;
         let hash_dep_inputs = build_dep_inputs(
             &pkg,
             spec.hash_deps,
             "hash_dep",
+            InputOrigin::HashDeps,
             true,
             false,
             &read_only_groups,
@@ -1686,6 +1704,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             &pkg,
             spec.runtime_deps,
             "runtime_dep",
+            InputOrigin::RuntimeDeps,
             false,
             true,
             &read_only_groups,
@@ -1822,6 +1841,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             annotations: BTreeMap::new(),
             hashed: true,
             runtime: false,
+            origin: InputOrigin::Runner,
         });
 
         let def = TargetDef {
@@ -5333,6 +5353,83 @@ mod tests {
         Ok(())
     }
 
+    /// `Input::origin` is display only: the golden def hashes the same with
+    /// every input's origin set to any value, and parse sets it from the
+    /// option it read, never from the origin id.
+    #[tokio::test]
+    async fn input_origin_never_reaches_the_def_hash() -> anyhow::Result<()> {
+        let ctoken = StdCancellationToken::new();
+        let driver = Driver::new_exec();
+        let parsed = driver
+            .parse(
+                hplugin::driver::ParseRequest {
+                    request_id: "origin".to_string(),
+                    target_spec: Arc::new(hplugin::provider::TargetSpec {
+                        addr: parse_addr("//app:golden")?,
+                        driver: driver.name.clone(),
+                        config: golden_populated_config(),
+                        ..Default::default()
+                    }),
+                },
+                &ctoken,
+            )
+            .await?
+            .target_def;
+        let origins: HashMap<String, InputOrigin> = parsed
+            .inputs
+            .iter()
+            .map(|i| (i.r#ref.r#ref.format(), i.origin))
+            .collect();
+        for (addr, want) in [
+            ("//tools/go:sdk", InputOrigin::Deps),
+            ("//app:a", InputOrigin::Deps),
+            ("//app:b", InputOrigin::Deps),
+            ("//app:hashed", InputOrigin::HashDeps),
+            ("//app:rt", InputOrigin::RuntimeDeps),
+            ("//toolchain:gcc", InputOrigin::Tools),
+            ("//tools:jq", InputOrigin::Tools),
+            ("//tools:yq", InputOrigin::Tools),
+        ] {
+            assert_eq!(origins.get(addr), Some(&want), "{addr}");
+        }
+
+        let def = parsed.def::<TargetDef>();
+        assert_eq!(driver.def_hash(def, String::new), parsed.hash);
+        for origin in [
+            InputOrigin::Unspecified,
+            InputOrigin::Deps,
+            InputOrigin::RuntimeDeps,
+            InputOrigin::HashDeps,
+            InputOrigin::Tools,
+            InputOrigin::Scratch,
+            InputOrigin::Credentials,
+            InputOrigin::Read,
+            InputOrigin::Src,
+            InputOrigin::Runner,
+        ] {
+            let mut moved = def.clone();
+            for input in moved
+                .dep_group_inputs
+                .values_mut()
+                .chain(moved.tool_group_inputs.values_mut())
+                .flatten()
+            {
+                input.origin = origin;
+            }
+            assert_eq!(
+                driver.def_hash(&moved, String::new),
+                parsed.hash,
+                "{origin:?} moved the def hash"
+            );
+            assert_eq!(
+                serde_json::to_vec(&moved)?,
+                serde_json::to_vec(def)?,
+                "{origin:?} reached the serialized def"
+            );
+        }
+        Ok(())
+    }
+
     /// U5: a declared `resources` reaches the engine's def and moves neither
     /// the parse nor the `apply_transitive` def hash of the golden config.
     #[tokio::test]
@@ -5709,6 +5806,8 @@ bash apply_transitive: fe449c83c9d9db5e
             "must never be materialized into the sandbox"
         );
         assert_eq!(input.r#ref.r#ref.format(), "//t:r");
+        // A failure of it names the `runner` option, from this typed origin.
+        assert_eq!(input.origin, InputOrigin::Runner);
 
         // And it must not be wired into SRC_*/LIST_* routing.
         let xdef = def.def::<TargetDef>();
@@ -6490,6 +6589,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     String::new(),
                     vec![Input {
                         r#ref: hplugin::driver::TargetAddr::default(),
+                        origin: InputOrigin::Unspecified,
                         mode: InputMode::Standard,
                         origin_id: origin_id.to_string(),
                         annotations: BTreeMap::new(),
@@ -6534,6 +6634,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     group.to_string(),
                     vec![Input {
                         r#ref: hplugin::driver::TargetAddr::default(),
+                        origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
                         origin_id: origin_id.to_string(),
                         annotations: BTreeMap::from([(
@@ -6638,6 +6739,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     "".to_string(),
                     vec![Input {
                         r#ref: hplugin::driver::TargetAddr::default(),
+                        origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
                         origin_id: origin_id.to_string(),
                         annotations: BTreeMap::from([(
@@ -6766,6 +6868,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     "".to_string(),
                     vec![Input {
                         r#ref: hplugin::driver::TargetAddr::default(),
+                        origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
                         origin_id: origin_id.to_string(),
                         annotations: BTreeMap::from([(
@@ -6967,6 +7070,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     vec![
                         Input {
                             r#ref: hplugin::driver::TargetAddr::default(),
+                            origin: InputOrigin::Unspecified,
                             mode: InputMode::Tool,
                             origin_id: "tool|a|0".to_string(),
                             annotations: BTreeMap::new(),
@@ -6975,6 +7079,7 @@ bash apply_transitive: fe449c83c9d9db5e
                         },
                         Input {
                             r#ref: hplugin::driver::TargetAddr::default(),
+                            origin: InputOrigin::Unspecified,
                             mode: InputMode::Tool,
                             origin_id: "tool|b|0".to_string(),
                             annotations: BTreeMap::new(),
@@ -7042,6 +7147,7 @@ bash apply_transitive: fe449c83c9d9db5e
                         "g1".to_string(),
                         vec![Input {
                             r#ref: hplugin::driver::TargetAddr::default(),
+                            origin: InputOrigin::Unspecified,
                             mode: InputMode::Tool,
                             origin_id: "tool|g1|0".to_string(),
                             annotations: BTreeMap::new(),
@@ -7053,6 +7159,7 @@ bash apply_transitive: fe449c83c9d9db5e
                         "g2".to_string(),
                         vec![Input {
                             r#ref: hplugin::driver::TargetAddr::default(),
+                            origin: InputOrigin::Unspecified,
                             mode: InputMode::Tool,
                             origin_id: "tool|g2|0".to_string(),
                             annotations: BTreeMap::new(),
@@ -7595,6 +7702,7 @@ bash apply_transitive: fe449c83c9d9db5e
                     "".to_string(),
                     vec![Input {
                         r#ref: hplugin::driver::TargetAddr::default(),
+                        origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
                         origin_id: origin_id.to_string(),
                         annotations: BTreeMap::from([(

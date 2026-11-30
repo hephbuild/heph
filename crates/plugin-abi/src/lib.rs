@@ -52,7 +52,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// outcome, the supervisor's replies and a runner `prepare` reply carry the
 /// error as an encoded `Error`, the one shape every seam error crosses in
 /// (a layout change). Each comes back to the host as the plugin's error, so
-/// none carries a host diagnostic typed: it crosses as its frame. A 0.21
+/// none carries a host diagnostic typed: it crosses as its frame.
+/// `Input.origin` (7, `InputOrigin`, #697) says where the
+/// target declared an input, for blame to name; absent or `UNSPECIFIED` is
+/// "not said", an unknown value fails the decode, and it reaches no hash.
+/// A 0.21
 /// plugin's error would decode as an empty chain, so `MIN_PLUGIN_ABI` rises to
 /// 0.22.0 and every plugin is rebuilt. Every plugin the host now loads reads
 /// `cancel_key` (0.19.1) and `log_capture` (0.21.1), so the host sends both

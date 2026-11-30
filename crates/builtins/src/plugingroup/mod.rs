@@ -39,7 +39,7 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, RunRequest, RunResponse, outputartifact,
     targetdef::{
-        Input, InputMode, Output, TargetDef,
+        Input, InputMode, InputOrigin, Output, TargetDef,
         path::{CodegenMode, Content as PathContent, Path},
     },
 };
@@ -158,6 +158,7 @@ impl hplugin::driver::Driver for Driver {
                     annotations: std::collections::BTreeMap::new(),
                     hashed: true,
                     runtime: true,
+                    origin: InputOrigin::Unspecified,
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;

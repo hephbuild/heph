@@ -2,7 +2,7 @@ use crate::engine::Engine;
 use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
-use crate::engine::driver::targetdef::{Input, InputMode, TargetDef};
+use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
 use crate::engine::error::{InputDefFailed, MissingDep, MultiError};
 use crate::engine::invoke::EntrypointAsInput;
 use crate::engine::request_state::{AddrKey, RequestState};
@@ -51,6 +51,7 @@ fn introspect_input(fs_addr: Addr, template: &Input) -> Input {
         annotations: template.annotations.clone(),
         hashed: true,
         runtime: true,
+        origin: template.origin,
     }
 }
 
@@ -140,6 +141,8 @@ pub(crate) struct ParentOverride {
     pub annotations: BTreeMap<String, String>,
     pub hashed: bool,
     pub runtime: bool,
+    /// Where the parent was declared: a member reads as declared there too.
+    pub origin: InputOrigin,
 }
 
 impl ParentOverride {
@@ -152,6 +155,7 @@ impl ParentOverride {
             annotations: group.annotations.clone(),
             hashed: group.hashed,
             runtime: group.runtime,
+            origin: group.origin,
         }
     }
 
@@ -177,6 +181,7 @@ impl ParentOverride {
             annotations: self.child_annotations(group),
             hashed: self.hashed,
             runtime: self.runtime,
+            origin: self.origin,
         }
     }
 
@@ -189,6 +194,7 @@ impl ParentOverride {
             annotations: self.child_annotations(member),
             hashed: self.hashed,
             runtime: self.runtime,
+            origin: self.origin,
         }
     }
 }
@@ -552,8 +558,8 @@ impl Engine {
                                 dep,
                                 declarer,
                                 || match decl {
-                                    Some(decl) => decl.option.name().to_owned(),
-                                    None => declared_origin(&input.origin_id),
+                                    Some(decl) => Some(decl.option.name()),
+                                    None => declared_origin(input),
                                 },
                                 |e| {
                                     e.context(InputDefFailed {
@@ -874,6 +880,7 @@ mod tests {
                 .collect(),
             hashed: true,
             runtime: true,
+            origin: InputOrigin::Unspecified,
         }
     }
 
@@ -1311,7 +1318,31 @@ mod tests {
         assert_eq!(missing.dep, gone);
         assert_eq!(missing.declarer, real, "{err:#}");
         assert_ne!(missing.declarer, consumer);
-        assert_eq!(missing.origin_id, "transitive.tools");
+        assert_eq!(missing.option, Some("transitive.tools"));
+        Ok(())
+    }
+
+    /// O1: a missing dep whose input's builder named no option says none.
+    /// Its origin id is internal correlation: the message never says it.
+    #[tokio::test]
+    async fn a_missing_dep_never_says_its_origin_id() -> anyhow::Result<()> {
+        const PLANTED: &str = "planted|o1-origin|0";
+        let (engine, _root) = engine_with(vec![exec_spec("//pkg:ok")])?;
+        let def = declaring(vec![input("//pkg:gone", PLANTED, &[])]);
+        let rs = engine.new_state_with_fail_fast(true);
+        let Err(err) = Arc::clone(&engine).expand_inputs(rs, &def).await else {
+            panic!("a missing dep resolved");
+        };
+        let missing =
+            hcore::hmemoizer::downcast_chain_ref::<crate::engine::error::MissingDep>(&err)
+                .unwrap_or_else(|| panic!("want a MissingDep, got: {err:#}"));
+        assert_eq!(missing.option, None);
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("which no provider defines (declared "),
+            "{said}"
+        );
+        assert!(!said.contains("o1-origin"), "{said}");
         Ok(())
     }
 

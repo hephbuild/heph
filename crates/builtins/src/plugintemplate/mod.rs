@@ -20,7 +20,7 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
     ParseRequest, ParseResponse, RunRequest, RunResponse, TargetAddr,
     targetdef::{
-        Input, InputMode, Output, TargetDef,
+        Input, InputMode, InputOrigin, Output, TargetDef,
         path::{CodegenMode, Content, Path},
     },
 };
@@ -153,6 +153,7 @@ impl hplugin::driver::Driver for Driver {
                     annotations: BTreeMap::new(),
                     hashed: true,
                     runtime: true,
+                    origin: InputOrigin::Unspecified,
                 }],
                 outputs: vec![Output {
                     group: String::new(),
