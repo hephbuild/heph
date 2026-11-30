@@ -94,14 +94,11 @@ fn render_incomplete(
             } else {
                 format!("provider {}", group.provider)
             };
+            // The stage is the fact: a listing that failed lost the
+            // provider's whole listing, so the scope's words are not read.
             for example in &group.examples {
-                let under = if example.scope == "all packages" {
-                    String::new()
-                } else {
-                    format!(" under {}", example.scope)
-                };
                 out.push_str(&format!(
-                    "  {who} could not list packages{under}: {}\n",
+                    "  {who} could not list packages: {}\n",
                     example.cause
                 ));
             }
@@ -1545,7 +1542,9 @@ mod tests {
     }
 
     /// STAGE-05: a failed package listing is a sentence of its own, named
-    /// for its provider, and the header counts only the other skips.
+    /// for its provider, and the header counts only the other skips. The
+    /// sentence is the same whatever words the scope holds: nothing reads
+    /// them.
     #[test]
     fn package_listing_failure_is_its_own_sentence_and_not_counted() {
         use crate::engine::discovery::Stage;
@@ -1570,7 +1569,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "! selection incomplete while matching `//...`",
-                "  a provider could not list packages under //vendor: permission denied",
+                "  a provider could not list packages: permission denied",
                 "  provider go could not list packages: go env: not found",
             ]
         );
