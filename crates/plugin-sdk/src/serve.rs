@@ -651,9 +651,10 @@ async fn provider_list_stream(
     provider: Arc<dyn Provider>,
     req: pb::ListRequest,
     exec: DynExecutor,
+    plugin: Option<Arc<str>>,
 ) -> DynItemStream {
     let tok = StdCancellationToken::new();
-    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::new(exec));
+    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::of_plugin(exec, plugin));
     let lreq = (|| -> Result<ListRequest> {
         Ok(ListRequest {
             request_id: required(req.request_id, "ListRequest.request_id")?,
@@ -707,9 +708,10 @@ async fn provider_get(
     provider: Arc<dyn Provider>,
     req: pb::GetRequest,
     exec: DynExecutor,
+    plugin: Option<Arc<str>>,
     cancels: Arc<CancelRegistry>,
 ) -> SVec<u8> {
-    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::new(exec));
+    let executor: Arc<dyn ProviderExecutor> = Arc::new(GuestExecutor::of_plugin(exec, plugin));
     let greq = (|| -> Result<GetRequest> {
         Ok(GetRequest {
             request_id: required(req.request_id, "GetRequest.request_id")?,
@@ -1096,7 +1098,7 @@ impl StableProvider for StableProviderImpl {
                     &self.label,
                     "list",
                     key,
-                    provider_list_stream(provider, req, exec),
+                    provider_list_stream(provider, req, exec, self.label.plugin_shared()),
                     error_item_stream,
                 )))
             }
@@ -1142,7 +1144,13 @@ impl StableProvider for StableProviderImpl {
                     &self.label,
                     "get",
                     key,
-                    provider_get(provider, req, exec, Arc::clone(&self.cancels)),
+                    provider_get(
+                        provider,
+                        req,
+                        exec,
+                        self.label.plugin_shared(),
+                        Arc::clone(&self.cancels),
+                    ),
                     // A panic/abort is a GetErr (not a bare Error) so the host's
                     // `get` decode surfaces the message as-is.
                     |m| frame_bytes(get_err_text(m)),
@@ -1432,6 +1440,14 @@ impl StableManagedDriver for StableManagedDriverImpl {
 /// the host's async workers), matching how `run` already parks threads per chunk.
 fn make_channel_item_stream(mut rx: tokio::sync::mpsc::Receiver<SVec<u8>>) -> DynItemStream {
     item_stream(std::iter::from_fn(move || rx.blocking_recv()))
+}
+
+/// A run's terminal failure frame of one text, `msg`: a panic's payload.
+fn run_out_err(msg: String) -> pb::RunOutFrame {
+    run_out_failure_frame(pb::RunFailure {
+        error: wire_error(pb::error::Kind::Other, msg).into(),
+        ..Default::default()
+    })
 }
 
 fn run_out_failure_frame(failure: pb::RunFailure) -> pb::RunOutFrame {
@@ -2864,9 +2880,9 @@ mod tests {
     }
 
     /// The cycle every [`CycleProvider`], [`CycleDriver`] and [`CycleFn`]
-    /// call fails with, `//a:x → //b:x`, as its ends.
+    /// call fails with, `//a:x → //b:x → //a:x`.
     fn cycle_path() -> Vec<hmodel::htaddr::Addr> {
-        ["a", "b"]
+        ["a", "b", "a"]
             .map(|p| hmodel::htaddr::Addr::new(PkgBuf::from(p), "x".into(), Default::default()))
             .to_vec()
     }
@@ -2874,8 +2890,8 @@ mod tests {
     /// A [`CycleError`](hplugin::error::CycleError) of [`cycle_path`] under
     /// a context, as a plugin's call that hit one chains it.
     fn cycle_err(method: &str) -> anyhow::Error {
-        let [from, to] = <[_; 2]>::try_from(cycle_path()).expect("two ends");
-        anyhow::Error::new(hplugin::error::CycleError { from, to }).context(format!("in {method}"))
+        anyhow::Error::new(hplugin::error::CycleError { path: cycle_path() })
+            .context(format!("in {method}"))
     }
 
     /// `err`, as the other side decoded it, is a typed cycle of `path` (read
@@ -2884,11 +2900,7 @@ mod tests {
     fn assert_cycle_crossed(err: &anyhow::Error, method: &str, path: &[hmodel::htaddr::Addr]) {
         let cycle = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(err)
             .unwrap_or_else(|| panic!("{method}: no typed cycle: {err:#}"));
-        assert_eq!(
-            [&cycle.from, &cycle.to],
-            [&path[0], &path[1]],
-            "{method}: {err:#}"
-        );
+        assert_eq!(cycle.path, path, "{method}: {err:#}");
         let text = hcore::hmemoizer::chain_message(err);
         assert!(text.contains(&format!("in {method}")), "{method}: {text}");
         assert_eq!(
@@ -4933,7 +4945,7 @@ mod tests {
         let Some(pb::run_out_frame::Msg::Failure(f)) = frame.msg else {
             panic!("expected a failure frame, got {:?}", frame.msg);
         };
-        let msg = f.message.unwrap_or_default();
+        let msg = failure_text(*f);
         assert!(
             msg.starts_with("plugin `fault` panicked in driver `fault.drv` during run(//"),
             "{msg}"
@@ -5647,7 +5659,7 @@ mod tests {
                     chunks: 0,
                     saw_log_capture: tx,
                 }),
-                name: "logdrv".into(),
+                label: Arc::new(SeamLabel::new(None, "driver", "logdrv")),
                 cancels: Arc::new(CancelRegistry::default()),
             },
             first: Arc::clone(&first),

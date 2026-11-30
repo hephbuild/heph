@@ -293,11 +293,11 @@ skipped in silence.
     `QueryOutcome`, `StatesOutcome`) are `{ ok, error, <payload> }`, their
     `cycle`, `cancelled` and `message` fields gone: `error` (`SVec<u8>`,
     empty when `ok`) is a protobuf-encoded `Error`, decoded as any wire
-    error is, so a cycle (with its path) and a cancel cross as themselves.
-    A host diagnostic is not sent typed through a callback: the guest names
-    the callback in a diagnostic of its own, with the host's chain as its
-    causes. A cycle whose path is not kept is one through the asked address
-    for `note_dep` / `result`.
+    error is, so a cycle (with the host's whole ring as its path) and a
+    cancel cross as themselves. A host diagnostic is not sent typed through
+    a callback: the guest names the callback in a diagnostic of its own,
+    with the host's chain as its causes. A cycle whose path is not kept is
+    one through the asked address for `note_dep` / `result`.
   - The supervisor's `track`, `untrack` and `register_fuse_root` reply with
     an encoded `Error` (`SVec<u8>`, empty on success), and a runner's
     `PrepareReply::Err` / `RunnerReply::Err` carry an encoded `Error` (its

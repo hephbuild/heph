@@ -1085,13 +1085,13 @@ mod tests {
         }
     }
 
-    /// A host cycle in `note_dep` or `result` answers with its ends, typed in
-    /// the outcome's wire error as a `Cycle { path }` (as `query`'s and
-    /// `states_under`'s do), the host's own frames above the cycle in
+    /// A host cycle in `note_dep` or `result` answers with its whole ring,
+    /// typed in the outcome's wire error as a `Cycle { path }` (as `query`'s
+    /// and `states_under`'s do), the host's own frames above the cycle in
     /// `frames` and the cycle's cause below it in `causes`. Without the path
     /// the guest knew only the address it asked about.
     #[test]
-    fn note_dep_and_result_outcomes_carry_the_cycles_ends() {
+    fn note_dep_and_result_outcomes_carry_the_cycles_ring() {
         use crate::abi::{NoteDepOutcome, ResultOutcome, StableAddr, StableExecutorDyn};
         use futures::future::BoxFuture;
         use hmodel::htaddr::Addr;
@@ -1103,15 +1103,12 @@ mod tests {
         fn addr(name: &str) -> Addr {
             Addr::new(PkgBuf::from("dep"), name.into(), Default::default())
         }
-        fn ends() -> Vec<Addr> {
-            vec![addr("x"), addr("y")]
+        fn ring() -> Vec<Addr> {
+            vec![addr("x"), addr("y"), addr("x")]
         }
         fn cycle() -> anyhow::Error {
             anyhow::anyhow!("io: refused")
-                .context(CycleError {
-                    from: addr("x"),
-                    to: addr("y"),
-                })
+                .context(CycleError { path: ring() })
                 .context("host resolving //dep:x")
         }
         struct Cyclic;
@@ -1139,7 +1136,7 @@ mod tests {
         let check = |ok: bool, error: &SVec<u8>, what: &str| {
             assert!(!ok, "{what}: expected the cycle");
             let e = wire(error);
-            assert_eq!(cycle_path(&e, what), ends(), "{what}");
+            assert_eq!(cycle_path(&e, what), ring(), "{what}");
             assert_eq!(e.frames, ["host resolving //dep:x"], "{what}");
             assert_eq!(e.causes, ["io: refused"], "{what}");
         };
@@ -1237,9 +1234,8 @@ mod tests {
         )
     }
 
-    /// The cycle's ends, as the wire path carries them.
-    fn ends() -> Vec<hmodel::htaddr::Addr> {
-        vec![dep("x"), dep("y")]
+    fn ring() -> Vec<hmodel::htaddr::Addr> {
+        vec![dep("x"), dep("y"), dep("x")]
     }
 
     /// `outer / a: b / "" / T / "" / io: refused`, with `T` the typed error
@@ -1249,10 +1245,7 @@ mod tests {
         let below = anyhow::anyhow!("io: refused").context("");
         let typed = match fail {
             Fail::Untyped => below.context("boom"),
-            Fail::Cycle => below.context(hplugin::error::CycleError {
-                from: dep("x"),
-                to: dep("y"),
-            }),
+            Fail::Cycle => below.context(hplugin::error::CycleError { path: ring() }),
             Fail::Cancelled => below.context(hplugin::error::CancelledError),
         };
         typed.context("").context("a: b").context("outer")
@@ -1300,7 +1293,7 @@ mod tests {
                 assert!(e.causes.is_empty(), "{what}");
             }
             (Fail::Cycle, Some(Typed::Cycle(_))) => {
-                assert_eq!(cycle_path(&e, what), ends(), "{what}");
+                assert_eq!(cycle_path(&e, what), ring(), "{what}");
             }
             (Fail::Cancelled, Some(Typed::Cancelled(_))) => {}
             (fail, _) => panic!("{what}: expected {fail:?}"),
@@ -1320,7 +1313,7 @@ mod tests {
             Fail::Cycle => {
                 let c = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(&back)
                     .unwrap_or_else(|| panic!("{what}: the cycle is typed"));
-                assert_eq!([&c.from, &c.to], [&dep("x"), &dep("y")], "{what}");
+                assert_eq!(c.path, ring(), "{what}");
             }
             Fail::Cancelled => assert!(hplugin::error::is_cancelled(&back), "{what}"),
         }
