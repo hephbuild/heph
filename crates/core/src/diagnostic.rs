@@ -2,8 +2,8 @@
 //!
 //! An `anyhow` context chain answers "which code path raised this"; a
 //! [`Diagnostic`] answers what the user needs: what is wrong, at which stage,
-//! where in their source, and what to do. A producer (the BUILD-file
-//! evaluator, a spec parser, a cdylib's error decoded at the seam) raises one;
+//! where in their source, and what to do. A producer (a provider evaluating
+//! its source files, a spec parser, a cdylib's error decoded at the seam) raises one;
 //! a renderer finds it through the error walker
 //! ([`crate::hmemoizer::walk`]) and prints it alone, so none of the engine's
 //! boundary frames reach the user.
@@ -29,16 +29,19 @@ pub const MESSAGE_CAP: usize = 2048;
 /// The most hints a diagnostic keeps; the rest are counted in a `+N more` hint.
 pub const HINTS_CAP: usize = 8;
 /// The most bytes one hint's text keeps.
-pub const HINT_CAP: usize = 512;
+pub const HINT_CAP: usize = 256;
 /// The most lines a snippet keeps.
 pub const SNIPPET_LINES_CAP: usize = 10;
+/// The most chars one snippet line keeps.
+pub const SNIPPET_LINE_CAP: usize = 200;
 /// The most bytes a location's file keeps.
 pub const FILE_CAP: usize = 1024;
 
 /// Which stage of a build raised a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
-    /// A BUILD file (or a file it loads) evaluated.
+    /// A provider evaluated one of its source files (e.g. the buildfile
+    /// provider's BUILD file, or a file it loads).
     Eval,
     /// A provider resolved a target's spec.
     Spec,
@@ -349,9 +352,11 @@ pub fn bound_text(s: &str, cap: usize, cut: &mut bool) -> String {
     out
 }
 
-/// At most [`SNIPPET_LINES_CAP`] lines of `s`, each within [`MESSAGE_CAP`],
-/// with control characters escaped.
-fn bound_snippet(s: &str, cut: &mut bool) -> String {
+/// At most [`SNIPPET_LINES_CAP`] lines of `s`, each of at most
+/// [`SNIPPET_LINE_CAP`] chars, with control characters escaped; a cut line
+/// ends with `…` and cut lines are followed by a `…` line. `cut` set when
+/// anything was cut.
+pub fn bound_snippet(s: &str, cut: &mut bool) -> String {
     let mut out = String::new();
     for (i, line) in s.lines().enumerate() {
         if i == SNIPPET_LINES_CAP {
@@ -362,7 +367,19 @@ fn bound_snippet(s: &str, cut: &mut bool) -> String {
         if i > 0 {
             out.push('\n');
         }
-        out.push_str(&bound_text(line, MESSAGE_CAP, cut));
+        let line = escape_control(line);
+        match line.char_indices().nth(SNIPPET_LINE_CAP) {
+            None => out.push_str(&line),
+            Some(_) => {
+                *cut = true;
+                let end = line
+                    .char_indices()
+                    .nth(SNIPPET_LINE_CAP - 1)
+                    .map_or(line.len(), |(at, _)| at);
+                out.push_str(line.get(..end).unwrap_or_default());
+                out.push('…');
+            }
+        }
     }
     out
 }
@@ -467,6 +484,42 @@ mod tests {
             d.snippet.as_deref().map(|s| s.lines().count()),
             Some(SNIPPET_LINES_CAP + 1)
         );
+
+        // One hint's text is cut at HINT_CAP bytes; one snippet line at
+        // SNIPPET_LINE_CAP chars, the lines around it kept whole.
+        let long = format!("{}\nshort", "é".repeat(3 * SNIPPET_LINE_CAP));
+        let d = Diagnostic {
+            hints: vec![Hint::new(HintKind::Other, "h".repeat(3 * HINT_CAP))],
+            snippet: Some(long),
+            ..Diagnostic::new(Stage::Run, "m")
+        }
+        .bounded();
+        assert!(d.truncated);
+        let hint = d.hints.first().map(|h| h.text.as_str()).unwrap_or_default();
+        assert!(hint.len() <= HINT_CAP, "{} bytes", hint.len());
+        assert!(hint.ends_with('…'));
+        let snippet = d.snippet.as_deref().unwrap_or_default();
+        let lines: Vec<&str> = snippet.lines().collect();
+        assert_eq!(lines.len(), 2, "{snippet}");
+        let first = lines.first().copied().unwrap_or_default();
+        assert_eq!(first.chars().count(), SNIPPET_LINE_CAP);
+        assert!(first.ends_with('…'));
+        assert_eq!(lines.get(1).copied(), Some("short"));
+    }
+
+    /// A snippet line within [`SNIPPET_LINE_CAP`] chars is kept whole, however
+    /// many bytes its chars take; one char over is cut.
+    #[test]
+    fn bound_snippet_cuts_a_line_by_chars() {
+        let mut cut = false;
+        let at_cap = "é".repeat(SNIPPET_LINE_CAP);
+        assert_eq!(bound_snippet(&at_cap, &mut cut), at_cap);
+        assert!(!cut);
+        let over = "é".repeat(SNIPPET_LINE_CAP + 1);
+        let out = bound_snippet(&over, &mut cut);
+        assert!(cut);
+        assert_eq!(out.chars().count(), SNIPPET_LINE_CAP);
+        assert_eq!(out, format!("{}…", "é".repeat(SNIPPET_LINE_CAP - 1)));
     }
 
     #[test]
