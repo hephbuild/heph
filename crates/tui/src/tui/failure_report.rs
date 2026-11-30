@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use crossterm::style::Stylize;
 use hcore::diagnostic::{Hint, HintKind, SNIPPET_LINE_CAP, SNIPPET_LINES_CAP, SourceLoc, Stage};
 use hcore::events::{FailedIn, FailureRecord, LogRef};
+use hcore::failure::{DiffLine, DiffOp, FrozenDiff};
 use hcore::failure_log::{self, TAIL_LINES_CAP, TAIL_MAX_BYTES, TailRead};
 use serde::Serialize;
 use unicode_width::UnicodeWidthChar;
@@ -834,27 +835,30 @@ impl<'a> BoxWriter<'a> {
         frame.close(&mut self.out);
     }
 
-    /// A `--frozen` check's diff, additions green and deletions red.
-    fn diff(&mut self, diff: &str) {
+    /// A `--frozen` check's diff, additions green and deletions red, by each
+    /// line's [`DiffOp`]; `…` when lines were cut.
+    fn diff(&mut self, diff: &FrozenDiff) {
         let color = self.ctx.color;
         let frame = Frame {
             numbers: None,
             color,
         };
         frame.open(&mut self.out, "diff");
-        for line in diff.lines() {
-            let line = escape_control(line);
-            let header = line.starts_with("+++") || line.starts_with("---");
-            let styled = if !color || header {
-                line.into_owned()
-            } else if line.starts_with('+') {
-                line.green().to_string()
-            } else if line.starts_with('-') {
-                line.red().to_string()
-            } else {
-                line.into_owned()
+        for DiffLine { op, text } in &diff.lines {
+            let line = escape_control(text);
+            let styled = match op {
+                DiffOp::Added if color => line.green().to_string(),
+                DiffOp::Removed if color => line.red().to_string(),
+                DiffOp::Added
+                | DiffOp::Removed
+                | DiffOp::Header
+                | DiffOp::Context
+                | DiffOp::Note => line.into_owned(),
             };
             frame.line(&mut self.out, None, &styled, Tone::Plain, None);
+        }
+        if diff.truncated {
+            frame.line(&mut self.out, None, ELLIPSIS, Tone::Plain, None);
         }
         frame.close(&mut self.out);
     }

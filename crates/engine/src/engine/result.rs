@@ -984,6 +984,37 @@ fn codegen_groups(def: &LinkedTargetDef) -> Vec<String> {
         .collect()
 }
 
+/// Appends a `--frozen` check's unified diff of one file, tree (`old`)
+/// against generated (`new`), to `out`, each line with its op from the
+/// diff itself. Git-style headers carry the path on the `---`/`+++` lines.
+fn push_unified_diff(out: &mut hcore::failure::FrozenDiff, path_label: &str, old: &str, new: &str) {
+    use hcore::failure::DiffOp;
+    let diff = similar::TextDiff::from_lines(old, new);
+    for (i, hunk) in diff.unified_diff().iter_hunks().enumerate() {
+        if i == 0 {
+            out.push(DiffOp::Header, format!("--- a/{path_label}"));
+            out.push(DiffOp::Header, format!("+++ b/{path_label}"));
+        }
+        out.push(DiffOp::Header, hunk.header().to_string());
+        for change in hunk.iter_changes() {
+            let (op, marker) = match change.tag() {
+                similar::ChangeTag::Equal => (DiffOp::Context, ' '),
+                similar::ChangeTag::Delete => (DiffOp::Removed, '-'),
+                similar::ChangeTag::Insert => (DiffOp::Added, '+'),
+            };
+            // A line of `from_lines` holds its own terminator; the line's
+            // text does not.
+            let value = change.value();
+            let value = value.strip_suffix('\n').unwrap_or(value);
+            let value = value.strip_suffix('\r').unwrap_or(value);
+            out.push(op, format!("{marker}{value}"));
+            if change.missing_newline() {
+                out.push(DiffOp::Note, "\\ No newline at end of file");
+            }
+        }
+    }
+}
+
 /// Whether a target declares `copy` and `in_place` codegen outputs.
 fn codegen_modes(target: &crate::engine::driver::targetdef::TargetDef) -> (bool, bool) {
     use crate::engine::driver::targetdef::path::CodegenMode;
@@ -5872,7 +5903,7 @@ impl Engine {
         // `None` — the fs walker follows links, and the write-back does not
         // know the bytes behind one — so a written symlink refuses the fixpoint.
         let mut written = WrittenPaths::default();
-        let mut frozen_diff = String::new();
+        let mut frozen_diff = hcore::failure::FrozenDiff::default();
 
         // Map each codegen output group to its declared mode (first non-None
         // path wins). One group can back MULTIPLE cached Output artifacts (e.g.
@@ -5952,23 +5983,15 @@ impl Engine {
                     if !content_same {
                         let old = String::from_utf8_lossy(&old_bytes);
                         let new = String::from_utf8_lossy(&new_bytes);
-                        let diff = similar::TextDiff::from_lines(old.as_ref(), new.as_ref());
-                        // Git-style headers so the per-file path rides on the
-                        // `---`/`+++` lines (no redundant label above them).
-                        let rendered = diff
-                            .unified_diff()
-                            .header(&format!("a/{path_label}"), &format!("b/{path_label}"))
-                            .to_string();
-                        frozen_diff.push_str(&rendered);
-                        if !frozen_diff.ends_with('\n') {
-                            frozen_diff.push('\n');
-                        }
+                        push_unified_diff(&mut frozen_diff, &path_label, &old, &new);
                     }
                     #[cfg(unix)]
                     if !exec_same {
                         let want = if x { "executable" } else { "non-executable" };
-                        frozen_diff
-                            .push_str(&format!("mode change: {path_label} should be {want}\n"));
+                        frozen_diff.push(
+                            hcore::failure::DiffOp::Note,
+                            format!("mode change: {path_label} should be {want}"),
+                        );
                     }
                 }
             } else {
@@ -7496,6 +7519,42 @@ fn rewrite_query_inputs(
         }
     }
     def
+}
+
+#[cfg(test)]
+mod frozen_diff_tests {
+    use super::push_unified_diff;
+    use hcore::failure::{DiffLine, DiffOp, FrozenDiff};
+
+    /// Each line carries the op the diff gave it, whatever its text looks
+    /// like: a removed `-- x` and an added `++ y` are a removal and an
+    /// addition, not file headers. A missing final newline is a note.
+    #[test]
+    fn lines_carry_their_op_from_the_diff() {
+        let mut out = FrozenDiff::default();
+        push_unified_diff(&mut out, "p/f.sql", "keep\n-- x\nend\n", "keep\n++ y\nend");
+        let l = |op, text: &str| DiffLine::new(op, text);
+        assert_eq!(
+            out.lines,
+            [
+                l(DiffOp::Header, "--- a/p/f.sql"),
+                l(DiffOp::Header, "+++ b/p/f.sql"),
+                l(DiffOp::Header, "@@ -1,3 +1,3 @@"),
+                l(DiffOp::Context, " keep"),
+                l(DiffOp::Removed, "--- x"),
+                l(DiffOp::Removed, "-end"),
+                l(DiffOp::Added, "+++ y"),
+                l(DiffOp::Added, "+end"),
+                l(DiffOp::Note, "\\ No newline at end of file"),
+            ]
+        );
+        // The text is the unified diff `similar` renders.
+        let rendered = similar::TextDiff::from_lines("keep\n-- x\nend\n", "keep\n++ y\nend")
+            .unified_diff()
+            .header("a/p/f.sql", "b/p/f.sql")
+            .to_string();
+        assert_eq!(out.to_string(), rendered);
+    }
 }
 
 /// [`failure_fate`]'s rule order (D1.c) and the D1.b adversarial table, on

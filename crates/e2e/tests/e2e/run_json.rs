@@ -74,7 +74,7 @@ pub(crate) struct JsonRun {
 impl JsonRun {
     /// How many failure boxes the text run prints.
     pub(crate) fn box_count(&self) -> usize {
-        self.boxes.matches("× target failed:").count()
+        self.boxes.lines().filter(|l| l.starts_with("✗ ")).count()
     }
 
     pub(crate) fn entry(&self, addr: &str) -> &Value {
@@ -193,6 +193,7 @@ async fn run_json_full(
         heph::commands::errors::BoxRequest {
             root: None,
             stopped: rs.fail_fast_stopped(),
+            log_lines: rs.log_tail_lines(),
         },
     ));
     let boxes = String::from_utf8(printed).expect("utf-8 boxes");
@@ -1088,6 +1089,14 @@ async fn long_chain_elided_in_text_full_in_json() {
     assert_eq!(top["path"], leaf["path"], "{top}");
 
     assert_eq!(run.box_count(), 1, "{}", run.boxes);
+    assert!(
+        run.boxes.contains(
+            "reached by: //a:n000 → //a:n001 → … 497 more (--json has the full path) … → //a:n499 → //a:leaf"
+        ),
+        "{}",
+        run.boxes
+    );
+    assert!(!run.boxes.contains("//a:n250"), "elided: {}", run.boxes);
 }
 
 /// GRAPH-07: a target that depends on itself is a failure, never a green

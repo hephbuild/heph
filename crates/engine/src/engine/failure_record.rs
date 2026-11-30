@@ -249,7 +249,13 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
     for cause in &mut rec.causes {
         *cause = clean(cause);
     }
-    opt(&mut rec.frozen_diff);
+    // Line by line: a diff's lines each start with a marker, so a value
+    // spanning lines never stood whole in its text either.
+    if let Some(diff) = &mut rec.frozen_diff {
+        for line in &mut diff.lines {
+            line.text = clean(&line.text);
+        }
+    }
     if let Some(exit) = &mut rec.exit {
         exit.status = clean(&exit.status);
     }
@@ -277,8 +283,8 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
     for cause in &mut rec.causes {
         *cause = bound_text(cause, CAUSE_CAP, &mut cut);
     }
-    if let Some(diff) = &mut rec.frozen_diff {
-        *diff = bound_snippet(diff, &mut cut);
+    if let Some(diff) = rec.frozen_diff.take() {
+        rec.frozen_diff = Some(diff.bounded(&mut cut));
     }
     if let Some(tail) = rec.log.as_mut().and_then(|l| l.memory_tail.as_mut()) {
         keep_end(tail, RECORD_CAP);
@@ -327,6 +333,7 @@ fn keep_end(s: &mut String, cap: usize) {
 mod tests {
     use super::*;
     use hcore::diagnostic::{HINT_CAP, HINTS_CAP, Hint, HintKind, MESSAGE_CAP, SNIPPET_LINES_CAP};
+    use hcore::failure::{DiffLine, DiffOp, FrozenDiff};
     use hplugin::error::{CancelledError, Exit, FailureFixes, SandboxFate};
 
     fn addr(s: &str) -> Addr {
@@ -506,15 +513,22 @@ mod tests {
 
     #[test]
     fn typed_facts_survive_compaction_frozen_diff() {
-        let diff: Vec<String> = (0..30).map(|i| format!("+line {i}")).collect();
+        let diff = (0..30)
+            .map(|i| DiffLine::new(DiffOp::Added, format!("+line {i}")))
+            .collect();
         let e = anyhow::Error::new(FrozenCheckError {
             addr: addr("//p:t"),
-            diff: diff.join("\n"),
+            diff,
         });
         let rec = of(&e);
         let kept = rec.frozen_diff.expect("diff");
-        assert!(kept.starts_with("+line 0\n"));
-        assert_eq!(kept.lines().count(), SNIPPET_LINES_CAP + 1);
+        assert_eq!(
+            kept.lines.first(),
+            Some(&DiffLine::new(DiffOp::Added, "+line 0"))
+        );
+        assert_eq!(kept.lines.len(), SNIPPET_LINES_CAP);
+        assert!(kept.truncated);
+        assert!(kept.lines.iter().all(|l| l.op == DiffOp::Added));
         assert_eq!(rec.failed_in, FailedIn::AfterRun);
         assert!(rec.diagnostic.truncated);
     }

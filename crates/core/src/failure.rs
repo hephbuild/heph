@@ -68,10 +68,10 @@ pub struct FailureRecord {
     /// The run outlasted its `timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timed_out: Option<TimedOutData>,
-    /// A `--frozen` check's diff (generated output against the tree), capped
-    /// like a snippet.
+    /// A `--frozen` check's diff (generated output against the tree), as
+    /// typed lines, capped like a snippet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frozen_diff: Option<String>,
+    pub frozen_diff: Option<FrozenDiff>,
     /// A stop rather than a failure: a cancellation is on the chain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
@@ -148,7 +148,7 @@ impl FailureRecord {
             + opt(&self.file)
             + self.entry.len()
             + self.exit.as_ref().map_or(0, |x| x.status.len())
-            + opt(&self.frozen_diff)
+            + self.frozen_diff.as_ref().map_or(0, FrozenDiff::text_len)
     }
 }
 
@@ -215,10 +215,147 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
+/// A `--frozen` check's diff: generated output (new) against the tree (old),
+/// one [`DiffLine`] per line, each carrying what it is. Its text, line by
+/// line, is a unified diff, one per differing file; a renderer styles a line
+/// by its [`DiffOp`], never by its text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenDiff {
+    /// The lines, in order.
+    pub lines: Vec<DiffLine>,
+    /// Lines after the last were cut to keep the record within its cap
+    /// ([`bounded`](Self::bounded)).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// One line of a [`FrozenDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    /// What the line is.
+    pub op: DiffOp,
+    /// The line as shown, its marker (`+`, `-`, ` `, `---`, `@@`) included,
+    /// without a line terminator.
+    pub text: String,
+}
+
+/// What a [`DiffLine`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffOp {
+    /// A file's `---`/`+++` header or a hunk's `@@` range.
+    Header,
+    /// A line only the generated output has.
+    Added,
+    /// A line only the tree has.
+    Removed,
+    /// A line both have, around a change.
+    Context,
+    /// A remark about the file rather than one of its lines: a mode
+    /// change, a missing final newline.
+    Note,
+}
+
+impl DiffLine {
+    pub fn new(op: DiffOp, text: impl Into<String>) -> Self {
+        Self {
+            op,
+            text: text.into(),
+        }
+    }
+}
+
+impl FrozenDiff {
+    pub fn push(&mut self, op: DiffOp, text: impl Into<String>) {
+        self.lines.push(DiffLine::new(op, text));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// The bytes of text the diff holds, for [`FailureRecord::text_len`].
+    pub fn text_len(&self) -> usize {
+        self.lines.iter().map(|l| l.text.len()).sum()
+    }
+
+    /// The diff within a snippet's caps, as
+    /// [`bound_snippet`](crate::diagnostic::bound_snippet) keeps one: at most
+    /// [`SNIPPET_LINES_CAP`](crate::diagnostic::SNIPPET_LINES_CAP) lines,
+    /// each cut by [`bound_line`](crate::diagnostic::bound_line). `cut` set
+    /// when anything was cut.
+    #[must_use]
+    pub fn bounded(self, cut: &mut bool) -> Self {
+        let mut truncated = self.truncated;
+        if self.lines.len() > crate::diagnostic::SNIPPET_LINES_CAP {
+            truncated = true;
+            *cut = true;
+        }
+        let lines = self
+            .lines
+            .into_iter()
+            .take(crate::diagnostic::SNIPPET_LINES_CAP)
+            .map(|l| DiffLine {
+                op: l.op,
+                text: crate::diagnostic::bound_line(&l.text, cut),
+            })
+            .collect();
+        Self { lines, truncated }
+    }
+}
+
+impl FromIterator<DiffLine> for FrozenDiff {
+    fn from_iter<I: IntoIterator<Item = DiffLine>>(iter: I) -> Self {
+        Self {
+            lines: iter.into_iter().collect(),
+            truncated: false,
+        }
+    }
+}
+
+/// The unified diff's text: each line and its newline, then `…` on a line
+/// of its own when lines were cut.
+impl std::fmt::Display for FrozenDiff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for l in &self.lines {
+            writeln!(f, "{}", l.text)?;
+        }
+        if self.truncated {
+            writeln!(f, "…")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diagnostic::{Hint, HintKind, SourceLoc, Stage};
+    use crate::diagnostic::{
+        Hint, HintKind, SNIPPET_LINE_CAP, SNIPPET_LINES_CAP, SourceLoc, Stage,
+    };
+
+    /// A frozen diff within a snippet's caps keeps each line's op: the
+    /// first lines kept, a long one cut by chars, the rest counted as cut.
+    #[test]
+    fn frozen_diff_bounded_keeps_ops() {
+        let long = format!("+{}", "x".repeat(SNIPPET_LINE_CAP + 5));
+        let diff: FrozenDiff = std::iter::once(DiffLine::new(DiffOp::Added, long))
+            .chain((0..20).map(|i| DiffLine::new(DiffOp::Removed, format!("-{i}"))))
+            .collect();
+        let mut cut = false;
+        let small = FrozenDiff::from_iter([DiffLine::new(DiffOp::Context, " a")]);
+        assert_eq!(small.clone().bounded(&mut cut), small);
+        assert!(!cut);
+        let kept = diff.bounded(&mut cut);
+        assert!(cut);
+        assert!(kept.truncated);
+        assert_eq!(kept.lines.len(), SNIPPET_LINES_CAP);
+        let first = kept.lines.first().expect("first");
+        assert_eq!(first.op, DiffOp::Added);
+        assert_eq!(first.text.chars().count(), SNIPPET_LINE_CAP);
+        assert!(kept.lines.iter().skip(1).all(|l| l.op == DiffOp::Removed));
+        assert!(kept.to_string().ends_with("-8\n…\n"), "{kept}");
+    }
 
     /// A sparse record (stage and message only) decodes, every absent fact
     /// at its default, and a full one survives a round trip unchanged. Absent
@@ -253,7 +390,10 @@ mod tests {
                 timeout_ms: 1000,
                 abandoned: true,
             }),
-            frozen_diff: Some("-a\n+b".into()),
+            frozen_diff: Some(FrozenDiff::from_iter([
+                DiffLine::new(DiffOp::Removed, "-a"),
+                DiffLine::new(DiffOp::Added, "+b"),
+            ])),
             cancelled: true,
             surface_top: true,
             left_behind: Some(LeftBehindData {

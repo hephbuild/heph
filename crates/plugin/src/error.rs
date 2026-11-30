@@ -1155,12 +1155,12 @@ impl std::error::Error for TargetFailure {
 
 /// Raised by `--frozen` codegen verification when a target's generated output
 /// does not match what is currently on disk in the workspace tree. Carries the
-/// offending target's addr and a concatenated unified-diff body (one diff per
+/// offending target's addr and the diff as typed lines (one unified diff per
 /// differing file, tree=old / generated=new). Nothing is written in frozen mode.
 #[derive(Debug)]
 pub struct FrozenCheckError {
     pub addr: Addr,
-    pub diff: String,
+    pub diff: hcore::failure::FrozenDiff,
 }
 
 impl fmt::Display for FrozenCheckError {

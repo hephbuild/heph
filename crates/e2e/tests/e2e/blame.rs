@@ -450,6 +450,11 @@ async fn deep_broken_build_blames_the_file() -> anyhow::Result<()> {
     assert_eq!(top["path"], file["path"], "{top}");
     assert_eq!(json.box_count(), 1, "{}", json.boxes);
     assert!(json.boxes.contains("d/BUILD"), "{}", json.boxes);
+    assert!(
+        json.boxes.contains("reached by: //a:t → //b:t → //c:t"),
+        "{}",
+        json.boxes
+    );
     Ok(())
 }
 

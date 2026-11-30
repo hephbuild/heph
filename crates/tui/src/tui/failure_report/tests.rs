@@ -2,6 +2,14 @@ use super::*;
 use hcore::diagnostic::Diagnostic;
 use hcore::events::{ExitData, LeftBehindData, TimedOutData};
 
+/// A frozen diff of `lines`, each with its op.
+fn frozen(lines: &[(DiffOp, &str)]) -> FrozenDiff {
+    lines
+        .iter()
+        .map(|(op, text)| DiffLine::new(*op, *text))
+        .collect()
+}
+
 /// A slot at `dir` holding `log` as its `log.txt`, filled as `fill_id`; the
 /// reference a record keeps to it, expecting `want`.
 fn slot(dir: &Path, fill_id: Option<&str>, want: Option<&str>, log: &str) -> LogRef {
@@ -528,7 +536,7 @@ fn rendered_values_are_starlark_literals() {
             status: "signal: 9".into(),
         }),
         failed_in: FailedIn::Exec,
-        frozen_diff: Some("-a\n+b".into()),
+        frozen_diff: Some(frozen(&[(DiffOp::Removed, "-a"), (DiffOp::Added, "+b")])),
         left_behind: Some(LeftBehindData {
             sandbox: Some("/h/sandbox/x (kept)".into()),
             log_readable: Some(false),
@@ -814,7 +822,7 @@ fn header_names_exit_signal_timeout_and_diff() {
         "✗ //p:t · timed out after 1m30s (its timeout)"
     );
     assert_eq!(
-        with(|r| r.frozen_diff = Some("-a\n+b".into())),
+        with(|r| r.frozen_diff = Some(frozen(&[(DiffOp::Added, "+b")]))),
         "✗ //p:t · generated output differs from tree"
     );
     let file = FailureRecord {

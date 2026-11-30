@@ -456,21 +456,34 @@ pub fn bound_snippet(s: &str, cut: &mut bool) -> String {
         if i > 0 {
             out.push('\n');
         }
-        let line = escape_control(line);
-        match line.char_indices().nth(SNIPPET_LINE_CAP) {
-            None => out.push_str(&line),
-            Some(_) => {
-                *cut = true;
-                let end = line
-                    .char_indices()
-                    .nth(SNIPPET_LINE_CAP - 1)
-                    .map_or(line.len(), |(at, _)| at);
-                out.push_str(line.get(..end).unwrap_or_default());
-                out.push('…');
-            }
-        }
+        push_bounded_line(&mut out, line, cut);
     }
     out
+}
+
+/// One snippet line, as [`bound_snippet`] keeps each: at most
+/// [`SNIPPET_LINE_CAP`] chars with control characters escaped, a cut line
+/// ending with `…`. `cut` set when it was cut.
+pub fn bound_line(line: &str, cut: &mut bool) -> String {
+    let mut out = String::new();
+    push_bounded_line(&mut out, line, cut);
+    out
+}
+
+fn push_bounded_line(out: &mut String, line: &str, cut: &mut bool) {
+    let line = escape_control(line);
+    match line.char_indices().nth(SNIPPET_LINE_CAP) {
+        None => out.push_str(&line),
+        Some(_) => {
+            *cut = true;
+            let end = line
+                .char_indices()
+                .nth(SNIPPET_LINE_CAP - 1)
+                .map_or(line.len(), |(at, _)| at);
+            out.push_str(line.get(..end).unwrap_or_default());
+            out.push('…');
+        }
+    }
 }
 
 /// Whether `c` is a character a terminal could act on, or one that changes
