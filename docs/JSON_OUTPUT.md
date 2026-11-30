@@ -381,6 +381,8 @@ does not evaluate still leaves that package a gap.
   `truncated`, `message_is_end`, `message_without_end`, `boundary`,
   `credential_walk`, `log_lines` and `log_replaced`. A consumer that ignores fields it does not know needs no
   change for them.
+- `location` gains `stale`, on both: the file changed since it was
+  evaluated, so `line` and `col` may no longer point at the place.
 - A culprit the selector did not match is now written, with
   `selected: false`. A consumer that wants only what it asked for filters on
   `.selected`.
