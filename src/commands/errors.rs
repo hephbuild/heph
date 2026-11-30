@@ -1972,6 +1972,61 @@ mod tests {
         );
     }
 
+    /// The box's `sandbox:` row, between `full log:` and `log:`, for each
+    /// fate out of the ordinary: kept (with the path the user opted in
+    /// for), removed for credential material in spite of the flag, left
+    /// behind an abandoned run. A sandbox removed as the default, or no
+    /// fate, gets no row.
+    #[test]
+    fn failure_box_names_an_unusual_sandbox_fate() {
+        use hplugin::error::SandboxFate;
+        let dir = tempfile::tempdir().unwrap();
+        let with = |fate: Option<&SandboxFate>| {
+            let mut r = exited(dir.path(), "//p:a", &["line"]);
+            if let Some(l) = r.left_behind.as_mut() {
+                l.sandbox = hplugin::error::left_behind(None, fate, None, None, None).sandbox;
+            }
+            r
+        };
+        let path = with(None)
+            .left_behind
+            .and_then(|l| l.log_path)
+            .expect("log path");
+
+        let kept_at = dir.path().join("sandbox/p/__target_a");
+        for (fate, row) in [
+            (
+                SandboxFate::Kept(kept_at.clone()),
+                format!("{} (kept)", kept_at.display()),
+            ),
+            (
+                SandboxFate::RemovedMaterial,
+                "removed (credential material)".to_owned(),
+            ),
+            (
+                SandboxFate::LeftAbandoned,
+                "left (run abandoned after timeout)".to_owned(),
+            ),
+        ] {
+            let rendered = render_failures_to_string(&[failure("//p:a", with(Some(&fate)))], false);
+            assert!(
+                rendered.ends_with(&format!(
+                    "  full log: {path}\n  sandbox: {row}\n  log: heph log //p:a\n"
+                )),
+                "{fate:?}: {rendered}"
+            );
+        }
+
+        for fate in [Some(SandboxFate::Removed), None] {
+            let rendered =
+                render_failures_to_string(&[failure("//p:a", with(fate.as_ref()))], false);
+            assert!(
+                rendered.ends_with(&format!("  full log: {path}\n  log: heph log //p:a\n")),
+                "{fate:?}: {rendered}"
+            );
+        }
+    }
+
     /// The end of a non-interactive run prints no box for a failure whose
     /// live block the line backend printed — the block carried its tail and
     /// its rows — and the full box, tail framed, for one it did not; both

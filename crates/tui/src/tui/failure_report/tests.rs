@@ -1177,6 +1177,21 @@ fn header_names_exit_signal_timeout_and_diff() {
         }),
         "✗ //p:t · timed out after 1m30s (its timeout)"
     );
+    // Abandoned, the box says so on its own row, right under the message.
+    let abandoned = FailureRecord {
+        timed_out: Some(TimedOutData {
+            timeout_ms: 90_000,
+            abandoned: true,
+        }),
+        ..target("//p:t", Diagnostic::new(Stage::Run, "m"))
+    };
+    assert_eq!(
+        render_box(&abandoned, &RenderCtx::default()),
+        format!(
+            "✗ //p:t · timed out after 1m30s (its timeout)\n  m\n  {}\n",
+            hcore::failure::ABANDONED
+        )
+    );
     assert_eq!(
         with(|r| r.frozen_diff = Some(frozen(&[(DiffOp::Added, "+b")]))),
         "✗ //p:t · generated output differs from tree"
@@ -1395,8 +1410,24 @@ fn box_tones_and_target_colours_only_with_colour() {
         );
     }
 
+    // A culprit's took-down and `log:` rows are heph's plain text, painted
+    // nothing: the coloured box is the plain one byte for byte.
+    let took = FailureRecord {
+        took_down: Some(hcore::events::TookDownData {
+            named: vec!["//p:u".to_owned()],
+            total: 1,
+        }),
+        ..ran.clone()
+    };
+    let plain = paint(&took, RenderMode::Report, false);
+    let b = paint(&took, RenderMode::Report, true);
+    assert!(b.contains("\n  took down: //p:u\n"), "{b:?}");
+    assert!(b.ends_with("\n  log: heph log //p:t\n"), "{b:?}");
+    assert_eq!(strip_sgr(&b), plain);
+
     let b = paint(&diff, RenderMode::Report, true);
     assert!(b.contains(&format!("  {}\n", "╭─[diff]".white())), "{b:?}");
+    assert!(b.contains(&format!("  {}\n", "╰────".white())), "{b:?}");
     for (line, styled) in [
         ("--- a/x", "--- a/x".to_owned()),
         ("+++ b/x", "+++ b/x".to_owned()),
@@ -1426,6 +1457,10 @@ fn box_tones_and_target_colours_only_with_colour() {
     let shown = "\\x1b[2Jcleared \\u{9b}31mz";
     assert!(plain.contains(&format!("│ {shown}\n")), "{plain:?}");
     assert!(b.contains(&format!("{white_bar} {shown}")), "{b:?}");
+    assert!(
+        b.contains(&format!("  {} {white_bar} plain\n", "3".dim())),
+        "{b:?}"
+    );
     // No escape but SGRs: each ESC opens an `ESC [ digits/; m`.
     for (i, _) in b.match_indices('\x1b') {
         let rest = b.get(i + 1..).unwrap_or("");
@@ -1437,6 +1472,51 @@ fn box_tones_and_target_colours_only_with_colour() {
         );
     }
     assert!(!b.contains('\u{9b}'), "{b:?}");
+
+    // In colour, heph's home in a log line is redacted and its colours
+    // kept; a line longer than the width wraps, each SGR whole and taking
+    // no column.
+    let home = tempfile::tempdir().expect("home");
+    let h = home.path().display().to_string();
+    let w = |n: usize| "w".repeat(n);
+    let lines = FailureRecord {
+        log: Some(slot(
+            &ws.path().join("slots/home"),
+            Some("f3"),
+            Some("f3"),
+            &format!("\x1b[1m{h}\x1b[0m/sandbox/x\n\x1b[33m{}\x1b[0m\n", w(80)),
+        )),
+        failed_in: FailedIn::Exec,
+        ..target("//p:sgr", Diagnostic::new(Stage::Run, "exit status 1"))
+    };
+    let b = render_box(
+        &lines,
+        &RenderCtx {
+            color: true,
+            width: Some(40),
+            redact: Redact::heph_home(home.path()),
+            ..RenderCtx::default()
+        },
+    );
+    let bar = format!("    {white_bar} ");
+    assert!(
+        b.contains(&format!(
+            "  {} {white_bar} \x1b[1m<heph home>\x1b[0m/sandbox/x\x1b[0m\n\
+             \x20 {} {white_bar} \x1b[33m{}\n\
+             {bar}{}\n\
+             {bar}{}\x1b[0m\x1b[0m\n",
+            "1".dim(),
+            "2".dim(),
+            w(34),
+            w(34),
+            w(12),
+        )),
+        "{b:?}"
+    );
+    assert!(!b.contains(&h), "{b:?}");
+    for row in b.lines() {
+        assert!(width(&clean_inline(row)) <= 40, "{row:?}");
+    }
 }
 
 /// U36: a bidi override or isolate in a source excerpt, or in the near-miss
@@ -1696,5 +1776,223 @@ fn line_box_rows_tail_full_log_fixes_then_log_last() {
     assert_eq!(
         render_box(&rec, &c),
         rows.replace("  log: heph log //web:lint\n", "  log: none kept\n")
+    );
+
+    // A tail with no slot behind it: no `full log:` row, and no `log:` row
+    // until the engine answers; its answer adds only that row.
+    let mut tail_only = FailureRecord {
+        failed_in: FailedIn::Exec,
+        log: Some(LogRef {
+            lines: 1,
+            memory_tail: Some("line".into()),
+            ..LogRef::default()
+        }),
+        ..target("//web:lint", Diagnostic::new(Stage::Run, "boom"))
+    };
+    let bare = render_box(&tail_only, &c);
+    assert_eq!(
+        bare,
+        "✗ //web:lint\n  boom\n    ╭─[log · 1 line]\n  1 │ line\n    ╰────\n"
+    );
+    tail_only.left_behind = Some(LeftBehindData {
+        log_readable: Some(true),
+        ..LeftBehindData::default()
+    });
+    assert_eq!(
+        render_box(&tail_only, &c),
+        format!("{bare}  log: heph log //web:lint\n")
+    );
+    if let Some(l) = tail_only.left_behind.as_mut() {
+        l.log_readable = Some(false);
+    }
+    assert_eq!(
+        render_box(&tail_only, &c),
+        format!(
+            "{bare}  log: none kept (its outputs are credential material, so no log reaches \
+             the disk)\n"
+        )
+    );
+}
+
+/// R7-6, the old report's adversarial log table as box rows: whatever a
+/// log's bytes are, a box row shows them as text, escaped, never sent (a
+/// tab is laid out to its stop, an invalid byte is U+FFFD); at a width,
+/// every row fits it, a 1 MiB line included.
+#[test]
+fn box_log_rows_for_adversarial_bytes() {
+    let ws = tempfile::tempdir().expect("ws");
+    let record = |name: &str, bytes: &[u8]| {
+        let dir = ws.path().join(name);
+        let log = slot(&dir, Some("f"), Some("f"), "");
+        std::fs::write(dir.join(failure_log::LOG), bytes).expect("log bytes");
+        FailureRecord {
+            failed_in: FailedIn::Exec,
+            log: Some(log),
+            ..target("//p:t", Diagnostic::new(Stage::Run, "boom"))
+        }
+    };
+    let framed = |rows: &[&str]| {
+        let n = rows.len();
+        let mut out = format!(
+            "    ╭─[log · {n} {}]\n",
+            if n == 1 { "line" } else { "lines" }
+        );
+        for (i, r) in rows.iter().enumerate() {
+            out.push_str(&format!("  {} │ {r}\n", i + 1));
+        }
+        out.push_str("    ╰────\n");
+        out
+    };
+    let cases: Vec<(&str, Vec<u8>, String)> = vec![
+        ("empty", b"".to_vec(), String::new()),
+        ("blank_lines", b"\n\n\n".to_vec(), framed(&["", "", ""])),
+        ("no_newline", b"last".to_vec(), framed(&["last"])),
+        ("crlf", b"a\r\nb\r\n".to_vec(), framed(&["a", "b"])),
+        (
+            "cr_progress",
+            b"10%\r20%\r30%\n".to_vec(),
+            framed(&["10%\\r20%\\r30%"]),
+        ),
+        (
+            "alt_screen",
+            b"x\x1b[?1049l\x1b[?1003h\x1b[2Jy\n".to_vec(),
+            framed(&["x\\x1b[?1049l\\x1b[?1003h\\x1b[2Jy"]),
+        ),
+        (
+            "osc",
+            b"\x1b]8;;http://e\x07link\x1b]8;;\x07 \x1b]52;c;aGk=\x07z\n".to_vec(),
+            framed(&["\\x1b]8;;http://e\\x07link\\x1b]8;;\\x07 \\x1b]52;c;aGk=\\x07z"]),
+        ),
+        (
+            "lone_csi",
+            "a\u{9b}b\n".as_bytes().to_vec(),
+            framed(&["a\\u{9b}b"]),
+        ),
+        (
+            "invalid_utf8",
+            b"a\xffb\n".to_vec(),
+            framed(&["a\u{fffd}b"]),
+        ),
+        ("nul", b"a\0b\n".to_vec(), framed(&["a\\x00b"])),
+        ("tabs", b"a\tb\n".to_vec(), framed(&["a       b"])),
+        ("cut_mid_utf8", b"\xc3".to_vec(), framed(&["\u{fffd}"])),
+        (
+            "wide",
+            "日本語\u{301}\n".as_bytes().to_vec(),
+            framed(&["日本語\u{301}"]),
+        ),
+    ];
+    let narrow = RenderCtx {
+        width: Some(60),
+        ..RenderCtx::default()
+    };
+    let long = "é".repeat(1 << 20);
+    for (name, bytes, rows) in &cases {
+        let rec = record(name, bytes);
+        assert_eq!(
+            render_box(&rec, &RenderCtx::default()),
+            format!("✗ //p:t\n  boom\n{rows}"),
+            "{name}"
+        );
+    }
+    for (name, bytes) in cases
+        .iter()
+        .map(|(n, b, _)| (*n, b.as_slice()))
+        .chain([("long", long.as_bytes())])
+    {
+        let b = render_box(&record(name, bytes), &narrow);
+        assert!(
+            !b.chars().any(|c| c.is_control() && c != '\n'),
+            "{name}: {b:?}"
+        );
+        for row in b.lines() {
+            assert!(width(row) <= 60, "{name}: {row:?}");
+        }
+    }
+
+    // In colour a tab's stop is counted as shown: a kept SGR takes no column.
+    let rec = record("tab_sgr", b"\x1b[31ma\x1b[0m\tb\n");
+    let colored = render_box(
+        &rec,
+        &RenderCtx {
+            color: true,
+            ..RenderCtx::default()
+        },
+    );
+    assert!(
+        colored.contains(" \x1b[31ma\x1b[0m       b\x1b[0m\n"),
+        "{colored:?}"
+    );
+}
+
+/// R7-6, the old report's fixes rows in the report box: a few paths named
+/// and restored by name, each quoted for the shell; ten still all named;
+/// past ten the rest counted and the restore reads the full list through
+/// the command that names it, never its path in heph's home. Nothing
+/// written says why.
+#[test]
+fn report_box_fixes_rows() {
+    let with = |fixes: hcore::events::FixesData| FailureRecord {
+        left_behind: Some(LeftBehindData {
+            fixes: Some(fixes),
+            ..LeftBehindData::default()
+        }),
+        ..target("//web:lint", Diagnostic::new(Stage::Run, "boom"))
+    };
+    let written = |paths: Vec<String>| hcore::events::FixesData::Written {
+        root: "/src/acme".to_owned(),
+        paths,
+        list: Some("/h/.heph/failures/web_lint/fixes.txt".to_owned()),
+        paths_more: 0,
+    };
+    let c = RenderCtx {
+        mode: RenderMode::Report,
+        ..RenderCtx::default()
+    };
+    const HEAD: &str = "✗ //web:lint\n  boom\n  fixes written, target still failed (re-run \
+                        to verify; codegen = \"in_place_on_success\" opts out):\n";
+    const RESTORE: &str = "  restore with (takes the index version; uncommitted edits to \
+                           these files are lost):\n";
+    const GIT: &str = "    git -C /src/acme --literal-pathspecs checkout";
+
+    let few = render_box(
+        &with(written(vec!["web/a b.ts".into(), "web/é.ts".into()])),
+        &c,
+    );
+    assert_eq!(
+        few,
+        format!("{HEAD}    web/a b.ts\n    web/é.ts\n{RESTORE}{GIT} -- 'web/a b.ts' 'web/é.ts'\n")
+    );
+
+    let names = |n: usize| (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>();
+    let listed: String = names(10).iter().map(|p| format!("    {p}\n")).collect();
+    assert_eq!(
+        render_box(&with(written(names(10))), &c),
+        format!("{HEAD}{listed}{RESTORE}{GIT} -- {}\n", names(10).join(" "))
+    );
+
+    let eleven = render_box(&with(written(names(11))), &c);
+    assert_eq!(
+        eleven,
+        format!(
+            "{HEAD}{listed}    +1 more (full list: heph inspect failure //web:lint)\n\
+             {RESTORE}{GIT} --pathspec-from-file=<the fixes file heph inspect failure \
+             //web:lint names>\n"
+        )
+    );
+    assert!(
+        !eleven.contains("fixes.txt") && !eleven.contains("/h/.heph"),
+        "{eleven}"
+    );
+
+    let killed = render_box(
+        &with(hcore::events::FixesData::NotWritten {
+            reason: "killed by signal 9".to_owned(),
+        }),
+        &c,
+    );
+    assert_eq!(
+        killed,
+        "✗ //web:lint\n  boom\n  fixes not written: killed by signal 9\n"
     );
 }
