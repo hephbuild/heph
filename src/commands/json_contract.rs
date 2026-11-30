@@ -514,7 +514,13 @@ mod tests {
                 ("", "\"config\""),
                 ("", "\"cli\""),
             ]),
-            "SourceLoc" => Hand(&[(".file", "string"), (".line", "number"), (".col", "number")]),
+            // `line` and `col` are both null on a location that names the
+            // file alone.
+            "SourceLoc" => Hand(&[
+                (".file", "string"),
+                (".line", "number?"),
+                (".col", "number?"),
+            ]),
             "Hint" => Hand(&[(".kind", "@HintKind"), (".text", "string")]),
             "HintKind" => Hand(&[
                 ("", "\"did_you_mean\""),
@@ -816,8 +822,9 @@ mod tests {
                 ("stage", "\"eval\""),
                 ("location", "object?"),
                 ("location.file", "string"),
-                ("location.line", "number"),
-                ("location.col", "number"),
+                // Both null on a location that names the file alone.
+                ("location.line", "number?"),
+                ("location.col", "number?"),
                 ("hints", "[object]"),
                 ("hints[].kind", "\"did_you_mean\""),
                 ("hints[].text", "string"),

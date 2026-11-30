@@ -1530,6 +1530,7 @@ mod tests {
         file_rec.addr = None;
         file_rec.file = Some("d/BUILD".into());
         file_rec.diagnostic.stage = Stage::Eval;
+        file_rec.diagnostic.location = SourceLoc::file_only("d/BUILD".into()).ok();
         let mut file_event = file_failed("d/BUILD", "//d:t", &["//d:t"]);
         if let BuildEventKind::FileFailed { failure, .. } = &mut file_event {
             *failure = Some(Box::new(file_rec));
@@ -1577,6 +1578,12 @@ mod tests {
             .expect("the file record");
         assert_eq!(file.stage, Some(Stage::Eval));
         assert_eq!(file.error.as_deref(), Some("evaluating d/BUILD: boom"));
+        // A location naming the file alone: its line and column are null.
+        let json = serde_json::to_value(file).expect("json");
+        assert_eq!(
+            json["location"],
+            serde_json::json!({"file": "d/BUILD", "line": null, "col": null})
+        );
 
         let ok = entries
             .iter()

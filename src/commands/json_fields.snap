@@ -34,9 +34,9 @@ inspect failure	hints[].kind	"valid_values"	free	default
 inspect failure	hints[].kind	string	free	default
 inspect failure	hints[].text	string	free	default
 inspect failure	location	object?	free	default
-inspect failure	location.col	number	free	default
+inspect failure	location.col	number?	free	default
 inspect failure	location.file	string	free	default
-inspect failure	location.line	number	free	default
+inspect failure	location.line	number?	free	default
 inspect failure	log	string?	free	default
 inspect failure	log_lines	number?	free	default
 inspect failure	log_replaced	bool	free	default
@@ -107,9 +107,9 @@ run	hints[].kind	"valid_values"	free	default
 run	hints[].kind	string	free	default
 run	hints[].text	string	free	default
 run	location	object?	free	default
-run	location.col	number	free	default
+run	location.col	number?	free	default
 run	location.file	string	free	default
-run	location.line	number	free	default
+run	location.line	number?	free	default
 run	log_replaced	bool	free	default
 run	more	number?	free	default
 run	outcome	"cached"	free	default
