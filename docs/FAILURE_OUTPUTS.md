@@ -489,7 +489,12 @@ When nothing was written, the box says why:
   fixes not written: exit 137 (128+, treated as a signal)
   fixes not written: an in_place source changed while the target ran
   fixes not written: --frozen checks the tree, it never writes it
+  fixes not written: the write failed: the error says why
 ```
+
+The last one is a write-back that failed: a write error, or a moved-source
+guard that could not run. The failure's message carries why, as
+`in_place fixes not written: <error>`.
 
 ### A tool that truncates before it fails
 
