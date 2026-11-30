@@ -2848,11 +2848,11 @@ pub(crate) fn prepare_note(
 /// tail's last lines after an earlier-lines row, each line through
 /// [`escape_log_tail`] and redacted. Its SGRs are escaped too: the block is
 /// logged through `tracing`, whose formatter escapes every ESC anyway. Then
-/// the CI box's last rows ([`left_behind_rows`]) from what the event says the
-/// run left behind: the block stands in for the box, which the end of the run
-/// leaves out for it. No trailing newline: the log line adds one.
+/// the CI box's last rows ([`left_behind_rows_in`]) from what the event says
+/// the run left behind: the block stands in for the box, which the end of the
+/// run leaves out for it. No trailing newline: the log line adds one.
 ///
-/// [`left_behind_rows`]: crate::tui::failure_rows::left_behind_rows
+/// [`left_behind_rows_in`]: crate::tui::failure_rows::left_behind_rows_in
 /// [`tail_rows`]: crate::tui::failure_rows::tail_rows
 /// [`escape_log_tail`]: crate::tui::text::escape_log_tail
 #[expect(clippy::too_many_arguments, reason = "the event's fields, one for one")]
@@ -2950,7 +2950,12 @@ fn with_left_behind(
     left_behind: Option<&hcore::events::LeftBehindData>,
 ) -> String {
     if let Some(left) = left_behind {
-        let rows = crate::tui::failure_rows::left_behind_rows(addr, left);
+        let rows = crate::tui::failure_rows::left_behind_rows_in(
+            addr,
+            left,
+            true,
+            crate::tui::failure_rows::LogRow::Show(None),
+        );
         if !rows.is_empty() {
             block.push('\n');
             block.push_str(rows.trim_end_matches('\n'));

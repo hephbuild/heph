@@ -18,16 +18,6 @@ pub fn shell_quote(s: &str) -> std::borrow::Cow<'_, str> {
     shlex::try_quote(s).unwrap_or(std::borrow::Cow::Borrowed(s))
 }
 
-/// The rows, each indented two spaces and ending in a newline, in the box's
-/// order: `full log:`, an out-of-the-ordinary `sandbox:`, `outputs:`, the
-/// write-back, then `log:` last — the command that reads the log without its
-/// path, which an agent can run as-is (two-mode TUI I8), whenever the engine
-/// can open one; "none kept" when it cannot. A failure nobody asked the
-/// engine about points at `heph log` only beside `full log:`.
-pub fn left_behind_rows(addr: &str, left: &LeftBehindData) -> String {
-    left_behind_rows_in(addr, left, true, LogRow::Show(None))
-}
-
 /// What the rows end with ([`left_behind_rows_in`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogRow<'a> {
@@ -39,12 +29,19 @@ pub enum LogRow<'a> {
     Show(Option<&'a str>),
 }
 
-/// [`left_behind_rows`], for a screen that may not show the paths into
-/// heph's home (the report after the TUI, I9) when `paths` is false: no
-/// `full log:` row (the `log:` row names the command), and `outputs:` points
-/// at `heph inspect failure` instead of the slot's `out/`. A kept sandbox is
-/// named in both: the user asked for it. `log_row` says whether a `log:` row
-/// ends them, and why none was kept when that is known.
+/// The rows, each indented two spaces and ending in a newline, in the box's
+/// order: `full log:`, an out-of-the-ordinary `sandbox:`, `outputs:`, the
+/// write-back, then `log:` last — the command that reads the log without its
+/// path, which an agent can run as-is (two-mode TUI I8), whenever the engine
+/// can open one; "none kept" when it cannot. A failure nobody asked the
+/// engine about points at `heph log` only beside `full log:`.
+///
+/// For a screen that may not show the paths into heph's home (the report
+/// after the TUI, I9) `paths` is false: no `full log:` row (the `log:` row
+/// names the command), and `outputs:` points at `heph inspect failure`
+/// instead of the slot's `out/`. A kept sandbox is named in both: the user
+/// asked for it. `log_row` says whether a `log:` row ends them, and why none
+/// was kept when that is known.
 pub fn left_behind_rows_in(
     addr: &str,
     left: &LeftBehindData,
@@ -394,6 +391,11 @@ fn fixes_rows(out: &mut String, fixes: &FixesData, inspect: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows with the paths shown and a `log:` row.
+    fn left_behind_rows(addr: &str, left: &LeftBehindData) -> String {
+        left_behind_rows_in(addr, left, true, LogRow::Show(None))
+    }
 
     /// The `reached by:` rows of a target culprit whose path has `n`
     /// targets, named `a`, `b`, … (the culprit last).
