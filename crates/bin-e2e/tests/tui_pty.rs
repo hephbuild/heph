@@ -2852,6 +2852,17 @@ fn assert_no_pointer_ever(b: &Boxed) {
     );
 }
 
+/// RUN-STDERR: a requested target writing to stderr under the TUI has the
+/// terminal lent to it, so what it printed is already on screen; its box
+/// says where the rest is instead of printing it again.
+#[test]
+fn streamed_target_box_has_pointer_not_tail() {
+    let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:s"#);
+    b.assert_failed();
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    assert_streamed(&b, "//pkg:s", "run-stderr-line");
+}
+
 /// RUN-STDERR: the same target with stderr redirected reaches no terminal,
 /// so the box, in the redirected file, carries its tail.
 #[test]
@@ -2864,6 +2875,15 @@ fn redirected_output_box_has_tail() {
         "nothing of the target's should have reached the terminal\n{}",
         b.report()
     );
+}
+
+/// TTY row "stdout and stderr a TTY, requested target, TUI": streamed.
+#[test]
+fn tty_tui_streamed() {
+    let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:t"#);
+    b.assert_failed();
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    assert_streamed(&b, "//pkg:t", "tty-target-line");
 }
 
 /// TTY row "the same in the line backend": not streamed.
@@ -3047,6 +3067,13 @@ fn missing_trailing_newline_summary_on_own_line() {
         b.report()
     );
     assert!(
+        !rows
+            .iter()
+            .any(|r| r.contains("nonl-tail") && r != "nonl-tail"),
+        "something was written onto the target's unterminated line\n{}",
+        b.report()
+    );
+    assert!(
         rows.iter().any(|r| r.starts_with("✗ //pkg:nonl")),
         "the summary's header should start its own row\n{}",
         b.report()
@@ -3094,6 +3121,31 @@ fn teardown_tail(printf: &str, shown: &str) -> Boxed {
     b
 }
 
+/// `\x1b[?25l` in a tail is shown, not obeyed: the cursor is visible after.
+#[test]
+fn teardown_tail_cursor_hide() {
+    teardown_tail(r"td-cursor\\033[?25l-end\\n", r"td-cursor\x1b[?25l-end");
+}
+
+/// `\x1b[?1049h` in a tail does not leave the terminal on the alternate
+/// screen.
+#[test]
+fn teardown_tail_alt_screen() {
+    teardown_tail(r"td-alt\\033[?1049h-end\\n", r"td-alt\x1b[?1049h-end");
+}
+
+/// `\x1b[2J` in a tail does not clear the screen: what was printed before
+/// heph started is still there.
+#[test]
+fn teardown_tail_clear() {
+    let b = teardown_tail(r"td-clear\\033[2J-end\\n", r"td-clear\x1b[2J-end");
+    assert!(
+        has_bare_row(&b.rows(), PRE_RUN),
+        "the screen was cleared\n{}",
+        b.report()
+    );
+}
+
 /// SGR in a tail keeps its colour on a terminal (the target's own escape,
 /// not one heph adds) and is shown escaped when stderr is a file.
 #[test]
@@ -3132,6 +3184,13 @@ fn teardown_tail_sgr() {
         "an escape byte reached the redirected stderr\n{}",
         b.report()
     );
+}
+
+/// `\r` progress rewrites in a tail are shown escaped, so every frame of it
+/// stays readable.
+#[test]
+fn teardown_tail_cr() {
+    teardown_tail(r"td-10%%\\r20%%-end\\n", r"td-10%\r20%-end");
 }
 
 /// Invalid UTF-8 in a tail is shown as U+FFFD.

@@ -8,11 +8,7 @@
 //! output cannot leave the alternate screen and an OSC 52 cannot write the
 //! clipboard. Only `heph log` writes a log as it is, to its own stdout.
 //!
-//! I13's one exception (user decision 2026-11-16): the failure report's tail,
-//! when the report is drawn in colour, keeps the target's own SGR colours
-//! through [`sanitize_log_keep_sgr`] — SGR only, each line reset at its end.
-//!
-//! The line backend's live block is the other (error-reporting spec D6.1b,
+//! A failure box's log tail is the exception (error-reporting spec D6.1b,
 //! which supersedes I13's strip there): [`escape_log_tail`] shows every
 //! control byte escaped (`\x1b`, `\r`) instead of removing it, so no byte
 //! the target printed is dropped and nothing acts on the terminal; and, in
@@ -64,24 +60,17 @@ pub const SGR_RESET: &str = "\x1b[0m";
 /// sequence goes whole: CSI (`ESC [` or U+009B) up to its final byte, and a
 /// control string (OSC, DCS, SOS, PM, APC) up to BEL or ST. A sequence that
 /// breaks off early loses only its introducer, and its remaining text stays.
-///
-/// With `keep_sgr`, an `ESC [ <params> m` whose params are digits and `;`
-/// only, at most [`SGR_PARAMS_MAX`] of them, is written as it is. Returns
-/// whether one was.
-fn strip_controls(s: &str, out: &mut String, keep_sgr: bool) -> bool {
-    let mut kept = false;
+fn strip_controls(s: &str, out: &mut String) {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if !is_control(c) {
             out.push(c);
             continue;
         }
-        // Whether the CSI may be an SGR to keep: `ESC [` only, never U+009B.
-        let sgr_candidate = match c {
+        match c {
             '\x1b' => match chars.peek() {
                 Some('[') => {
                     chars.next();
-                    keep_sgr
                 }
                 Some(']' | 'P' | 'X' | '^' | '_') => {
                     chars.next();
@@ -97,43 +86,27 @@ fn strip_controls(s: &str, out: &mut String, keep_sgr: bool) -> bool {
                 }
                 _ => continue,
             },
-            '\u{9b}' => false,
+            '\u{9b}' => {}
             c if opens_string(c) => {
                 skip_string(&mut chars);
                 continue;
             }
             _ => continue,
-        };
-        // Parameters and intermediates, then one final byte. While it may
-        // still be an SGR, its parameters are kept aside: `params` holds
-        // only digits and `;`, so it is never more than SGR_PARAMS_MAX long.
-        let mut params = String::new();
-        let mut sgr = sgr_candidate;
+        }
+        // A CSI: parameters and intermediates, then one final byte.
         while let Some(&n) = chars.peek() {
             match n {
                 '\x20'..='\x3f' => {
                     chars.next();
-                    if sgr && (n.is_ascii_digit() || n == ';') && params.len() < SGR_PARAMS_MAX {
-                        params.push(n);
-                    } else {
-                        sgr = false;
-                    }
                 }
                 '\x40'..='\x7e' => {
                     chars.next();
-                    if sgr && n == 'm' {
-                        out.push_str("\x1b[");
-                        out.push_str(&params);
-                        out.push('m');
-                        kept = true;
-                    }
                     break;
                 }
                 _ => break,
             }
         }
     }
-    kept
 }
 
 /// The length in bytes of the SGR `s` starts with, `ESC [ <params> m` with
@@ -241,31 +214,13 @@ fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 /// - Every other C0 and C1 control is removed, escape sequences whole. Tab
 ///   and newline stay; [`expand_tabs`] lays tabs out for a cell grid.
 pub fn sanitize_log(bytes: &[u8]) -> String {
-    sanitize(bytes, false)
-}
-
-/// Log bytes as [`sanitize_log`] makes them, except that the target's own
-/// colours stay: an SGR (`ESC [ <params> m`, params digits and `;` only, at
-/// most [`SGR_PARAMS_MAX`]) is kept, and a line that kept one ends with
-/// [`SGR_RESET`]. Every other escape goes, `CSI m` by U+009B included.
-///
-/// I13's one exception, for the failure report's tail when it is drawn in
-/// colour (user decision 2026-11-16). Cut such a line with [`fit_styled`],
-/// which never counts or splits an SGR.
-pub fn sanitize_log_keep_sgr(bytes: &[u8]) -> String {
-    sanitize(bytes, true)
-}
-
-fn sanitize(bytes: &[u8], keep_sgr: bool) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let shown = line.rsplit('\r').next().unwrap_or(line);
-        if strip_controls(shown, &mut out, keep_sgr) {
-            out.push_str(SGR_RESET);
-        }
+        strip_controls(shown, &mut out);
         if lines.peek().is_some() {
             out.push('\n');
         }
@@ -361,7 +316,7 @@ pub fn clean_inline(s: &str) -> Cow<'_, str> {
         return Cow::Borrowed(s);
     }
     let mut stripped = String::with_capacity(s.len());
-    strip_controls(s, &mut stripped, false);
+    strip_controls(s, &mut stripped);
     Cow::Owned(stripped.replace(['\t', '\n'], " "))
 }
 
@@ -858,63 +813,6 @@ mod tests {
         // A megabyte with no newline comes through whole, and clean.
         let big = vec![b'x'; 1 << 20];
         assert_eq!(sanitize_log(&big).len(), 1 << 20);
-    }
-
-    /// I13's exception: the keep-SGR sanitizer keeps a target's colours and
-    /// nothing else a terminal would act on, and resets every line that kept
-    /// one. The adversarial rows: other CSIs, control strings, a sequence
-    /// split across lines, an over-long or non-numeric parameter run, and the
-    /// C1 introducer.
-    #[test]
-    fn keep_sgr_keeps_colours_and_strips_every_other_escape() {
-        let long = format!("\x1b[{}mx", "1;".repeat(SGR_PARAMS_MAX));
-        let at_max = format!("\x1b[{}mx", "1".repeat(SGR_PARAMS_MAX));
-        let cases: &[(&[u8], &str)] = &[
-            (b"plain", "plain"),
-            (b"\x1b[31mred\x1b[0m", "\x1b[31mred\x1b[0m\x1b[0m"),
-            (b"\x1b[mbare", "\x1b[mbare\x1b[0m"),
-            (b"\x1b[1;31mbold red", "\x1b[1;31mbold red\x1b[0m"),
-            (b"\x1b[38;5;196m256", "\x1b[38;5;196m256\x1b[0m"),
-            (
-                b"\x1b[38;2;255;0;0;48;2;0;0;255mtrue",
-                "\x1b[38;2;255;0;0;48;2;0;0;255mtrue\x1b[0m",
-            ),
-            // CSIs that are not SGR: cursor moves, clear, modes.
-            (b"a\x1b[2Jb\x1b[Hc\x1b[5Ad\x1b[?1049le", "abcde"),
-            // A private or colon-parameter `m` is not a plain SGR.
-            (b"\x1b[?31mx\x1b[38:2:255:0:0my\x1b[>4;2mz", "xyz"),
-            // An intermediate byte before `m`.
-            (b"\x1b[31 mx", "x"),
-            // OSC, DCS and friends.
-            (b"\x1b]8;;https://e.x\x1b\\link\x1b]8;;\x1b\\", "link"),
-            (b"\x1b]52;c;aGk=\x07after", "after"),
-            (b"\x1bPq#0;2\x1b\\dcs", "dcs"),
-            // Other escapes: reset, save cursor.
-            (b"\x1bcx\x1b7y", "xy"),
-            // C1 CSI, even one shaped as an SGR.
-            (b"\xc2\x9b31mc1", "c1"),
-            // An SGR split across lines is neither line's.
-            (b"a\x1b[3\n1mb", "a\n1mb"),
-            (b"trailing \x1b[31", "trailing "),
-            // CR keeps the last segment, colours of earlier segments gone.
-            (b"\x1b[31m10%\r\x1b[32m20%", "\x1b[32m20%\x1b[0m"),
-            (long.as_bytes(), "x"),
-            (
-                at_max.as_bytes(),
-                &format!("\x1b[{}mx\x1b[0m", "1".repeat(SGR_PARAMS_MAX)),
-            ),
-            // Lines that kept nothing get no reset.
-            (b"\x1b[31mr\nplain\n", "\x1b[31mr\x1b[0m\nplain\n"),
-        ];
-        for (input, want) in cases {
-            let got = sanitize_log_keep_sgr(input);
-            assert_eq!(got, *want, "input {input:?}");
-            // Stripping the kept SGRs leaves exactly what sanitize_log does,
-            // and no control at all.
-            let plain = sanitize_log(got.as_bytes());
-            assert_eq!(plain, sanitize_log(input), "input {input:?}");
-            assert!(!has_control(&plain), "{input:?}: {plain:?}");
-        }
     }
 
     /// D6.1b, one row each: on a terminal in colour (`tty`) an SGR is kept
