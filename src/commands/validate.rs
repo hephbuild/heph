@@ -477,8 +477,9 @@ enum ProblemKey {
         culprit: hplugin::error::Culprit,
         /// The innermost frame's error, by its type.
         cause: ProblemKind,
-        /// The innermost diagnostic's declared location: file, line, column.
-        location: Option<(String, u32, u32)>,
+        /// The innermost diagnostic's declared location: its file, and its
+        /// line and column when it has a position.
+        location: Option<(String, Option<(u32, u32)>)>,
     },
     /// A culprit-less error, by its innermost stage frame.
     Staged {
@@ -553,7 +554,7 @@ fn problem_key(e: &anyhow::Error, at: usize) -> ProblemKey {
             .map_or(ProblemKind::Object(0), |f| ProblemKind::of(f.error()));
         let location = crate::hmemoizer::innermost::<hplugin::diagnostic::Diagnostic>(e)
             .and_then(|d| d.location.as_ref())
-            .map(|l| (l.file.clone(), l.line, l.col));
+            .map(|l| (l.file.clone(), l.at.map(|at| (at.line, at.col))));
         return ProblemKey::Blamed {
             culprit,
             cause,
