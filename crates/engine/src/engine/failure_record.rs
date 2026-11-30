@@ -510,12 +510,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
     opt(addr);
     opt(snippet);
     opt(plugin);
-    if let Some(hcore::diagnostic::SourceLoc {
-        file,
-        line: _,
-        col: _,
-    }) = location
-    {
+    if let Some(hcore::diagnostic::SourceLoc { file, at: _ }) = location {
         *file = clean(file);
     }
     for hcore::diagnostic::Hint { kind: _, text } in hints {
@@ -1094,8 +1089,7 @@ mod tests {
     fn loc(file: String) -> hcore::diagnostic::SourceLoc {
         hcore::diagnostic::SourceLoc {
             file,
-            line: 1,
-            col: 1,
+            at: Some(hcore::diagnostic::LineCol { line: 1, col: 1 }),
         }
     }
 
@@ -1493,8 +1487,7 @@ mod tests {
         d.plugin = Some(s("plugin"));
         d.location = Some(hcore::diagnostic::SourceLoc {
             file: s("file"),
-            line: 1,
-            col: 1,
+            at: Some(hcore::diagnostic::LineCol { line: 1, col: 1 }),
         });
         d = d.with_hint(Hint::new(HintKind::Other, s("hint")));
         let mut inner = FailureRecord::new(d);

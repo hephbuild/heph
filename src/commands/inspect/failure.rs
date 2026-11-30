@@ -265,10 +265,7 @@ fn render_text(view: &FailureView) -> String {
         view.message
     ));
     if let Some(loc) = &view.location {
-        out.push_str(&format!(
-            "location: {}:{}:{}\n",
-            loc.file, loc.line, loc.col
-        ));
+        out.push_str(&format!("location: {loc}\n"));
     }
     for hint in &view.hints {
         out.push_str(&format!("hint: {}\n", hint.text));

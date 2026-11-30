@@ -275,7 +275,11 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
         let label = near_miss
             .and_then(|i| d.hints.get(i))
             .map(|h| hint_text(h, ctx));
-        let source = ctx.source_root.as_deref().and_then(|r| read_source(r, loc));
+        let source = ctx
+            .source_root
+            .as_deref()
+            .filter(|_| loc.at.is_some())
+            .and_then(|r| read_source(r, loc));
         match reframe(
             source.as_deref(),
             d.snippet.as_deref(),
@@ -286,11 +290,18 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
                 b.excerpt(&message(&loc.to_string(), &ctx.redact, &ctx.rel), &rows);
                 attached = near_miss;
             }
-            None => b.row(&format!(
-                "at {}:{}",
-                message(&loc.file, &ctx.redact, &ctx.rel),
-                loc.line
-            )),
+            None => {
+                let file = message(&loc.file, &ctx.redact, &ctx.rel);
+                match loc.at {
+                    Some(at) => b.row(&format!("at {file}:{}", at.line)),
+                    // The file alone: the header already names a file
+                    // culprit's own file, so only another file is a row.
+                    None if rec.file.as_ref() != Some(&loc.file) => {
+                        b.row(&format!("at {file}"));
+                    }
+                    None => {}
+                }
+            }
         }
     }
     for (i, h) in d.hints.iter().enumerate() {
@@ -527,7 +538,8 @@ fn read_source(root: &Path, loc: &SourceLoc) -> Option<String> {
 ///   marking each cut, the whole within the cap.
 /// - Control characters are shown escaped.
 ///
-/// `None` (the caller names `file:line` with no excerpt) when there is no
+/// `None` (the caller names `file:line` with no excerpt) when the location
+/// names its file alone, with no position to excerpt, when there is no
 /// source (a provider's builtin source, with no file on disk) or the span is not in it
 /// (the file was shortened since eval).
 pub fn reframe(
@@ -536,10 +548,11 @@ pub fn reframe(
     loc: &SourceLoc,
     label: Option<&str>,
 ) -> Option<Vec<FrameRow>> {
+    let at = loc.at?;
     let source = source?;
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let first = usize::try_from(loc.line).ok()?.checked_sub(1)?;
-    let col = usize::try_from(loc.col).ok()?.saturating_sub(1);
+    let first = usize::try_from(at.line).ok()?.checked_sub(1)?;
+    let col = usize::try_from(at.col).ok()?.saturating_sub(1);
     let lines: Vec<&str> = source
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))

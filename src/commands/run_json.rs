@@ -1549,7 +1549,10 @@ mod tests {
             .expect("the culprit");
         assert_eq!(bad.stage, Some(Stage::Eval));
         let loc = bad.location.as_ref().expect("a location");
-        assert_eq!((loc.file.as_str(), loc.line, loc.col), ("p/BUILD", 4, 5));
+        assert_eq!(
+            *loc,
+            hcore::diagnostic::SourceLoc::checked("p/BUILD".into(), 4, 5).expect("relative")
+        );
         assert_eq!(
             bad.hints,
             [Hint::new(
