@@ -2470,7 +2470,7 @@ fn record_culprit_ref(
             // The provider whose `get` evaluated the file (H-M3).
             provider: match &culprit {
                 Culprit::File(_) => {
-                    hcore::hmemoizer::innermost::<crate::engine::discovery::InProvider>(&e)
+                    hcore::hmemoizer::innermost::<crate::engine::discovery::InProvider>(e)
                         .map(|p| p.provider.clone())
                 }
                 Culprit::Target(_) => None,
