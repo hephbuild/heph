@@ -2417,9 +2417,10 @@ fn unknown_option_diagnostic(
     );
     let mut d = hplugin::diagnostic::Diagnostic::new(hcore::diagnostic::Stage::Parse, message);
     d.hints = unknown.hints();
-    // A diagnostic replaces the chain's text in the record, so the driver's
-    // own words around the refusal (where such an option does belong) are
-    // kept as hints, after the suggestions.
+    // The diagnostic restates the chain under it, so no frame of it reaches
+    // the record as a cause: the driver's own
+    // words around the refusal (where such an option does belong) are kept
+    // as hints, after the suggestions.
     d.hints.extend(
         hcore::hmemoizer::frames(e)
             .into_iter()
@@ -2438,6 +2439,7 @@ fn unknown_option_diagnostic(
                 )
             }),
     );
+    d.restates_source = true;
     Some(d)
 }
 
@@ -7328,6 +7330,8 @@ impl Engine {
                     rs.load_source_index(addr).await;
                 }
                 return Err(match unknown_option_diagnostic(&e, &driver.name) {
+                    // The diagnostic says the refusal and keeps the driver's
+                    // words as hints: the chain is not shown again as causes.
                     Some(d) => e.context(d),
                     None => e.context(format!("{} parse", driver.name)),
                 });

@@ -45,6 +45,9 @@ async fn unknown_option_suggests_nearest_option() {
         "{}",
         text(&f)
     );
+    // The diagnostic restates the refusal under it: not shown again as causes.
+    assert!(d.restates_source);
+    assert_eq!(f.record.causes, Vec::<String>::new());
 }
 
 /// OPT-28 / EVAL-14: a driver name no plugin registered suggests the nearest
@@ -63,6 +66,9 @@ async fn unknown_driver_suggests_nearest() {
         "{}",
         text(&f)
     );
+    // The diagnostic restates the refusal under it: not shown again as causes.
+    assert!(f.record.diagnostic.restates_source);
+    assert_eq!(f.record.causes, Vec::<String>::new());
 }
 
 /// CLI-27: a typo'd plugin option in `.hephconfig` names the nearest option

@@ -70,6 +70,8 @@ impl DriverNotFound {
         if let Some(text) = self.plugin_drivers() {
             d.hints.push(Hint::new(HintKind::ValidValues, text));
         }
+        // `d` says all of `self`: it is not shown again as `d`'s cause.
+        d.restates_source = true;
         anyhow::Error::new(self).context(d)
     }
 
@@ -1491,7 +1493,10 @@ mod tests {
             format!("{e:#}"),
             "driver not found: bsh: driver not found: bsh; did you mean `bash`?"
         );
+        // The diagnostic says the typed error itself: it is not its cause.
+        assert!(crate::diagnostic::diagnostic_causes(&e).is_empty());
         let d = crate::diagnostic::find_diagnostic(&e).expect("a diagnostic");
+        assert!(d.restates_source);
         assert_eq!(d.message, "driver not found: bsh");
         assert_eq!(d.hints, vec![Hint::new(HintKind::DidYouMean, "bash")]);
         assert!(
