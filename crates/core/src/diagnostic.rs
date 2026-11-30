@@ -94,14 +94,23 @@ impl fmt::Display for Stage {
 }
 
 /// Where in the user's source a diagnostic points: a workspace-relative file
-/// and a 1-based line and column, the column counted in chars, not bytes.
+/// and, when the producer knows it, a position in it ([`LineCol`]). A
+/// location with no position names the file alone (a file that failed as a
+/// whole, with nothing in it to point at).
 ///
 /// `file` is never absolute and never climbs out of the workspace (`..`);
-/// [`SourceLoc::checked`] refuses one that would, and the plugin seam decodes
-/// through it.
+/// [`SourceLoc::checked`] and [`SourceLoc::file_only`] refuse one that would,
+/// and the plugin seam decodes through them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLoc {
     pub file: String,
+    pub at: Option<LineCol>,
+}
+
+/// A position in a file: a 1-based line and a 1-based column, the column
+/// counted in chars, not bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineCol {
     pub line: u32,
     pub col: u32,
 }
@@ -110,6 +119,15 @@ impl SourceLoc {
     /// `file`, `line`, `col` as a location, or why not: an empty, absolute or
     /// `..`-climbing file, or one over [`FILE_CAP`].
     pub fn checked(file: String, line: u32, col: u32) -> Result<Self, String> {
+        Ok(Self {
+            at: Some(LineCol { line, col }),
+            ..Self::file_only(file)?
+        })
+    }
+
+    /// `file` alone as a location, with no position in it, or why not (as
+    /// [`SourceLoc::checked`]).
+    pub fn file_only(file: String) -> Result<Self, String> {
         if file.is_empty() {
             return Err("the location's file is empty".to_owned());
         }
@@ -134,13 +152,18 @@ impl SourceLoc {
                 escape_control(&file)
             ));
         }
-        Ok(Self { file, line, col })
+        Ok(Self { file, at: None })
     }
 }
 
 impl fmt::Display for SourceLoc {
+    /// `file:line:col`, or `file` alone for a location with no position.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.file, self.line, self.col)
+        f.write_str(&self.file)?;
+        match self.at {
+            Some(LineCol { line, col }) => write!(f, ":{line}:{col}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -466,6 +489,7 @@ mod tests {
             "p/\x1b[2J",
         ] {
             assert!(SourceLoc::checked(bad.into(), 1, 1).is_err(), "{bad:?}");
+            assert!(SourceLoc::file_only(bad.into()).is_err(), "{bad:?}");
         }
     }
 
@@ -543,5 +567,8 @@ mod tests {
         let d = Diagnostic::new(Stage::Eval, "unknown option `dep`")
             .with_location(SourceLoc::checked("p/BUILD".into(), 4, 5).expect("loc"));
         assert_eq!(d.to_string(), "p/BUILD:4:5: unknown option `dep`");
+        let d = Diagnostic::new(Stage::Eval, "evaluation failed")
+            .with_location(SourceLoc::file_only("p/BUILD".into()).expect("loc"));
+        assert_eq!(d.to_string(), "p/BUILD: evaluation failed");
     }
 }

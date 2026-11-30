@@ -2464,30 +2464,37 @@ impl std::error::Error for StarlarkError {
 /// - A `load()` whose file failed carries that file's diagnostic, which is the
 ///   culprit: it is returned with a `load() at <site>` line appended to its
 ///   message (each load in a chain adds one, innermost first).
-/// - An error with no span is placed at `file`, by path alone.
+/// - An error with no span is located at `file` alone
+///   ([`SourceLoc::file_only`]).
 /// - An error that is not starlark's (the function-reference check, a freeze)
-///   keeps its text, with a leading absolute `file` made workspace-relative.
+///   is not rewritten: a diagnostic located at `file` alone goes over it,
+///   saying only that the file did not evaluate, and the error's own frames
+///   stay under it as its causes. Any path in them is the renderer's to show
+///   workspace-relative.
 ///
-/// The diagnostic replaces the error: nothing below it is kept, as starlark's
-/// wrapper already hid it from a typed lookup.
+/// A file outside the workspace has no location (a location is
+/// workspace-relative by contract): its path is the diagnostic's text.
+///
+/// Starlark's own error is replaced by its diagnostic: nothing below it is
+/// kept, as starlark's wrapper already hid it from a typed lookup.
 fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error {
     use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage, find_diagnostic};
     use starlark::ErrorKind;
 
     let rel = rel_display(root, file);
+    // `message` at `file` alone: a typed location when `file` is in the
+    // workspace, else its path in the text.
+    let at_file = |message: String| match SourceLoc::file_only(rel.clone()) {
+        Ok(loc) => Diagnostic::new(Stage::Eval, message).with_location(loc),
+        Err(_) => Diagnostic::new(Stage::Eval, format!("{rel}: {message}")),
+    };
     let se = match e.downcast::<StarlarkError>() {
         Ok(StarlarkError(se)) => se,
         Err(e) => {
             if find_diagnostic(&e).is_some() {
                 return e;
             }
-            let text = hcore::hmemoizer::chain_message(&e);
-            let abs = file.display().to_string();
-            let message = match text.strip_prefix(abs.as_str()) {
-                Some(rest) => format!("{rel}{rest}"),
-                None => format!("{rel}: {text}"),
-            };
-            return anyhow::Error::new(Diagnostic::new(Stage::Eval, message).bounded());
+            return e.context(at_file("evaluation failed".to_owned()).bounded());
         }
     };
 
@@ -2537,7 +2544,7 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
     let site = match &at {
         Some((Ok(loc), ..)) => loc.to_string(),
         Some((Err(_), span_file, begin, _)) => format!("{span_file}:{begin}"),
-        None => rel,
+        None => rel.clone(),
     };
     let loaded = match se.kind() {
         ErrorKind::Other(inner) | ErrorKind::Native(inner) => find_diagnostic(inner).cloned(),
@@ -2558,9 +2565,11 @@ fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error 
         Some((Ok(loc), _, _, snippet)) => Diagnostic::new(Stage::Eval, message)
             .with_location(loc)
             .with_snippet(snippet),
-        // Outside the workspace (or no span at all): the position goes in the
-        // text, since a location is workspace-relative by contract.
-        _ => Diagnostic::new(Stage::Eval, format!("{site}: {message}")),
+        // No span at all: the file alone.
+        None => at_file(message),
+        // Outside the workspace: the position goes in the text, since a
+        // location is workspace-relative by contract.
+        Some((Err(_), ..)) => Diagnostic::new(Stage::Eval, format!("{site}: {message}")),
     };
     anyhow::Error::new(d.bounded())
 }
@@ -3692,7 +3701,10 @@ target(
         assert_eq!(d.stage, Stage::Eval);
         assert_eq!(d.addr, None, "a file culprit has no target");
         let loc = d.location.as_ref().expect("a location");
-        assert_eq!((loc.file.as_str(), loc.line, loc.col), ("p/BUILD", 2, 5));
+        assert_eq!(
+            *loc,
+            hplugin::diagnostic::SourceLoc::checked("p/BUILD".into(), 2, 5).expect("relative")
+        );
         assert_eq!(d.snippet.as_deref(), Some("X = undefined_symbol"));
         assert_eq!(
             d.message.matches("undefined_symbol").count(),
@@ -3725,7 +3737,10 @@ target(
 
         let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
         let loc = d.location.as_ref().expect("a location");
-        assert_eq!((loc.file.as_str(), loc.line, loc.col), ("defs.BUILD", 2, 5));
+        assert_eq!(
+            *loc,
+            hplugin::diagnostic::SourceLoc::checked("defs.BUILD".into(), 2, 5).expect("relative")
+        );
         assert!(d.message.contains("nope"), "{}", d.message);
         // The load site rides in the diagnostic, which a renderer prints
         // alone: a context beside it would be lost.
@@ -3795,7 +3810,10 @@ target(
         let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
         assert_eq!(d.stage, Stage::Eval);
         let loc = d.location.as_ref().expect("a location");
-        assert_eq!((loc.file.as_str(), loc.line), ("p/BUILD", 2));
+        assert_eq!(
+            (loc.file.as_str(), loc.at.map(|at| at.line)),
+            ("p/BUILD", Some(2))
+        );
         assert!(
             d.message.contains("Traceback (most recent call last):"),
             "{}",
@@ -3810,10 +3828,10 @@ target(
     }
 
     /// An error with no span (a BUILD file that is not UTF-8 fails to read)
-    /// is placed at the file by path alone, in the text.
+    /// is located at the file alone, starlark's message its own.
     #[test]
-    fn eval_error_without_a_span_names_the_file_in_its_text() {
-        use hplugin::diagnostic::{Stage, find_diagnostic};
+    fn eval_error_without_a_span_is_located_at_the_file() {
+        use hplugin::diagnostic::{SourceLoc, Stage, find_diagnostic};
         let tmp_dir = tempdir().unwrap();
         let pkg = tmp_dir.path().join("p");
         fs::create_dir_all(&pkg).unwrap();
@@ -3823,16 +3841,22 @@ target(
 
         let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
         assert_eq!(d.stage, Stage::Eval);
-        assert_eq!(d.location, None, "{d:?}");
-        assert!(d.message.starts_with("p/BUILD"), "{}", d.message);
+        assert_eq!(
+            d.location,
+            Some(SourceLoc::file_only("p/BUILD".into()).expect("relative")),
+            "{d:?}"
+        );
+        assert!(!d.message.starts_with("p/BUILD"), "{}", d.message);
         assert_no_abs(&err, tmp_dir.path());
     }
 
-    /// An error that is not starlark's (the function-reference check) keeps
-    /// its text, its leading file workspace-relative.
+    /// An error that is not starlark's (the function-reference check): a
+    /// diagnostic located at the file alone, with a message of its own, over
+    /// the error, whose frames stay under it whole. Nothing in them is cut or
+    /// rewritten: an absolute path is the renderer's to show relative.
     #[test]
-    fn eval_error_from_outside_starlark_is_workspace_relative() {
-        use hplugin::diagnostic::{Stage, find_diagnostic};
+    fn eval_error_from_outside_starlark_keeps_its_frames_under_the_file() {
+        use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage, find_diagnostic};
         let tmp_dir = tempdir().unwrap();
         let pkg = tmp_dir.path().join("p");
         fs::create_dir_all(&pkg).unwrap();
@@ -3842,10 +3866,25 @@ target(
 
         let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
         assert_eq!(d.stage, Stage::Eval);
-        assert_eq!(d.location, None, "{d:?}");
-        assert!(d.message.starts_with("p/BUILD:"), "{}", d.message);
-        assert!(d.message.contains("nope"), "{}", d.message);
-        assert_no_abs(&err, tmp_dir.path());
+        assert_eq!(
+            d.location,
+            Some(SourceLoc::file_only("p/BUILD".into()).expect("relative")),
+            "{d:?}"
+        );
+        assert_eq!(d.message, "evaluation failed");
+        let causes: Vec<String> = hcore::hmemoizer::frames(&err)
+            .into_iter()
+            .skip_while(|f| f.downcast_ref::<Diagnostic>().is_none())
+            .skip(1)
+            .map(|f| f.error().to_string())
+            .collect();
+        let abs = pkg.join("BUILD").display().to_string();
+        assert_eq!(causes.len(), 1, "{causes:?}");
+        assert!(causes[0].starts_with(&format!("{abs}:1:")), "{causes:?}");
+        assert!(
+            causes[0].contains("heph.nope.x: no plugin named \"nope\""),
+            "{causes:?}"
+        );
     }
 
     /// A span in a file outside the workspace: no location (a location is

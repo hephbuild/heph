@@ -217,7 +217,8 @@ message Sandbox {
 // the rest. Nothing in it reaches a hash.
 message Diagnostic {
   // Where in the user's source: a workspace-relative file, and a 1-based line
-  // and column, the column counted in chars.
+  // and column, the column counted in chars. Neither line nor column names
+  // the file alone; one without the other is no location.
   message Location {
     string file = 1;
     uint32 line = 2;

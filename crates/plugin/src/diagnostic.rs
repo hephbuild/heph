@@ -47,7 +47,9 @@ use crate::error::MultiError;
 use hmodel::htaddr::Addr;
 use std::fmt;
 
-pub use hcore::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage, escape_control};
+pub use hcore::diagnostic::{
+    Diagnostic, Hint, HintKind, LineCol, SourceLoc, Stage, escape_control,
+};
 
 /// The engine boundary a [`StageFrame`] was added at. Each keeps the text the
 /// string context it replaces had.

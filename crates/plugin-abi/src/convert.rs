@@ -1829,8 +1829,8 @@ fn diagnostic_pb(d: &Diagnostic) -> pb::Diagnostic {
             .as_ref()
             .map(|l| pb::diagnostic::Location {
                 file: Some(l.file.clone()),
-                line: Some(l.line),
-                col: Some(l.col),
+                line: l.at.map(|at| at.line),
+                col: l.at.map(|at| at.col),
                 ..Default::default()
             })
             .into(),
@@ -1857,8 +1857,10 @@ fn diagnostic_pb(d: &Diagnostic) -> pb::Diagnostic {
 ///
 /// Lenient, as the failure path is everywhere on the wire: nothing in it fails
 /// the decode, since the error it rides says what failed either way. An unknown
-/// hint kind is [`HintKind::Other`]; a location whose line or column is 0
-/// (both are 1-based) or whose file is not workspace-relative
+/// hint kind is [`HintKind::Other`]; a location with neither line nor column
+/// names its file alone ([`SourceLoc::file_only`]). A location with only one
+/// of them, or one that is 0 (both are 1-based), or whose file is not
+/// workspace-relative
 /// ([`SourceLoc::checked`]: empty, absolute, `..`, over the cap, a control
 /// character) is dropped with a `debug!` and the rest kept. Then every text is
 /// capped and escaped ([`Diagnostic::bounded`]).
@@ -1892,17 +1894,20 @@ fn diagnostic_from_pb_unbounded(
     let d = d.into_option()?;
     let message = d.message.filter(|m| !m.trim().is_empty())?;
     let location = d.location.into_option().and_then(|l| {
-        let (line, col) = (l.line.unwrap_or_default(), l.col.unwrap_or_default());
-        if line == 0 || col == 0 {
-            tracing::debug!(
-                line,
-                col,
-                "plugin diagnostic's location dropped: not 1-based"
-            );
-            return None;
-        }
-        SourceLoc::checked(l.file.unwrap_or_default(), line, col)
-            .inspect_err(|why| tracing::debug!(%why, "plugin diagnostic's location dropped"))
+        let file = l.file.unwrap_or_default();
+        let loc = match (l.line, l.col) {
+            (None, None) => SourceLoc::file_only(file),
+            (Some(line @ 1..), Some(col @ 1..)) => SourceLoc::checked(file, line, col),
+            (line, col) => {
+                tracing::debug!(
+                    ?line,
+                    ?col,
+                    "plugin diagnostic's location dropped: not a 1-based line and column"
+                );
+                return None;
+            }
+        };
+        loc.inspect_err(|why| tracing::debug!(%why, "plugin diagnostic's location dropped"))
             .ok()
     });
     let hints = d
@@ -5700,8 +5705,14 @@ nested: { a: 1, b: [x, y] }
         )
         .expect("kept");
         assert_eq!(d.location, None);
-        // Line and column are 1-based: a 0 (or an absent one) is no position.
-        for (line, col) in [(Some(0), Some(2)), (Some(1), Some(0)), (None, None)] {
+        // Line and column are 1-based and come together: a 0, or one without
+        // the other, is no location.
+        for (line, col) in [
+            (Some(0), Some(2)),
+            (Some(1), Some(0)),
+            (Some(1), None),
+            (None, Some(2)),
+        ] {
             let d = diagnostic_from_pb(
                 pb_diagnostic(|d| {
                     d.location = pb::diagnostic::Location {
@@ -5716,6 +5727,40 @@ nested: { a: 1, b: [x, y] }
             .expect("kept");
             assert_eq!(d.location, None, "{line:?}:{col:?}");
         }
+        // Neither line nor column: the file alone, and it round-trips.
+        let d = diagnostic_from_pb(
+            pb_diagnostic(|d| {
+                d.location = pb::diagnostic::Location {
+                    line: None,
+                    col: None,
+                    ..pb_location("p/BUILD")
+                }
+                .into();
+            }),
+            Stage::Eval,
+        )
+        .expect("kept");
+        let file_only = SourceLoc::file_only("p/BUILD".into()).expect("relative");
+        assert_eq!(d.location, Some(file_only.clone()));
+        let pb = diagnostic_pb(&d);
+        let loc = pb.location.as_option().expect("a location");
+        assert_eq!((loc.line, loc.col), (None, None));
+        let back = diagnostic_from_pb(Some(pb).into(), Stage::Eval).expect("kept");
+        assert_eq!(back.location, Some(file_only));
+        // A file-only location is refused on the same file rules.
+        let d = diagnostic_from_pb(
+            pb_diagnostic(|d| {
+                d.location = pb::diagnostic::Location {
+                    line: None,
+                    col: None,
+                    ..pb_location("/ws/p/BUILD")
+                }
+                .into();
+            }),
+            Stage::Eval,
+        )
+        .expect("kept");
+        assert_eq!(d.location, None);
 
         for file in [
             "p/BUILD",
@@ -5733,8 +5778,7 @@ nested: { a: 1, b: [x, y] }
                 d.location,
                 Some(SourceLoc {
                     file: file.into(),
-                    line: 1,
-                    col: 2,
+                    at: Some(hplugin::diagnostic::LineCol { line: 1, col: 2 }),
                 }),
                 "{file:?} is workspace-relative"
             );
