@@ -2,16 +2,13 @@
 //! shared state the proxy reads to enrich hover/completion responses.
 //!
 //! Two things are indexed from a successful evaluation:
-//! - **call → targets**: every call site in this document (the `target()`
-//!   call and the macros/loops above it) mapped to the addresses it produced.
-//!   Drives the "Targets" hover.
-//! - **declaring call → targets**: the same, for each target's outermost call
-//!   in this document only, the top-level statement that declared it. Drives
-//!   the document symbols (`symbols.rs`).
-//!
-//! Only frames in this document count. A frame in a loaded file has line and
-//! column numbers of that file, which would otherwise land on whatever this
-//! document has at the same position.
+//! - **declaring call → targets**: each target under its outermost call in
+//!   this document, the top-level statement that declared it. Drives the
+//!   document symbols (`symbols.rs`). Only frames in this document count: a
+//!   frame in a loaded file has that file's line and column numbers, which
+//!   would land on whatever this document has at the same position.
+//! - **function docs**: a signature for each undocumented `def`, which the
+//!   stock hover skips.
 
 use crate::pluginbuildfile::run_file::RunResult;
 use hplugin::lsp::LspEngine;
@@ -40,15 +37,9 @@ impl Span {
             col_end: frame.col_end,
         }
     }
-
-    /// Whether this span covers the 1-based (line, col) position.
-    fn covers(&self, line: u32, col: u32) -> bool {
-        (line, col) >= (self.line_start, self.col_start)
-            && (line, col) <= (self.line_end, self.col_end)
-    }
 }
 
-/// A call site mapped to the target addresses that originated from it.
+/// A call site mapped to the target addresses it declared.
 #[derive(Clone, Debug)]
 pub(crate) struct CallTargets {
     pub span: Span,
@@ -56,13 +47,12 @@ pub(crate) struct CallTargets {
 }
 
 /// What the evaluation contributes for one document. It enriches answers (the
-/// "Targets" hover, an undocumented `def`'s signature) and never gates them:
+/// document symbols, an undocumented `def`'s signature) and never gates them:
 /// the site, the shadowing and the loaded names come from the resolver.
 #[derive(Debug, Default)]
 pub(crate) struct DocIndex {
-    pub call_targets: Vec<CallTargets>,
     /// Each target grouped under its outermost call in this document, in
-    /// source order. A subset of the spans in `call_targets`.
+    /// source order.
     pub declaring_calls: Vec<CallTargets>,
     /// Rendered hover doc for each top-level function binding (`def` in this file
     /// or imported via `load`), keyed by name. Used to synthesize a signature
@@ -88,36 +78,31 @@ impl DocIndex {
     /// buffer text.
     pub(crate) fn build(result: &RunResult, pkg: &str, filename: &str, source: String) -> DocIndex {
         let defs = function_docs(result);
-        // Aggregate addresses per unique call-site span. BTreeMap keeps a stable
-        // order and dedups identical spans (e.g. a loop body line that produced
-        // several targets).
-        let mut by_span: BTreeMap<Span, Vec<String>> = BTreeMap::new();
+        // Addresses per declaring call. BTreeMap keeps source order and merges
+        // the targets of one call (a macro, a loop body's `target()`).
         let mut by_declaring: BTreeMap<Span, Vec<String>> = BTreeMap::new();
-
         for target in result.targets() {
-            let addr = format!("//{pkg}:{}", target.name);
-            // Frames run outermost first, so the first one here is the
-            // top-level statement that declared the target.
-            let mut here = target
-                .provenance
-                .iter()
-                .filter(|frame| frame.file == filename)
-                .map(Span::of);
-            let Some(declaring) = here.next() else {
+            // Frames run outermost first, so the first one in this document
+            // is the top-level statement that declared the target.
+            let Some(frame) = target.provenance.iter().find(|f| f.file == filename) else {
                 continue;
             };
             by_declaring
-                .entry(declaring)
+                .entry(Span::of(frame))
                 .or_default()
-                .push(addr.clone());
-            for span in std::iter::once(declaring).chain(here) {
-                by_span.entry(span).or_default().push(addr.clone());
-            }
+                .push(format!("//{pkg}:{}", target.name));
         }
+        let declaring_calls = by_declaring
+            .into_iter()
+            .map(|(span, mut addrs)| {
+                addrs.sort();
+                addrs.dedup();
+                CallTargets { span, addrs }
+            })
+            .collect();
 
         DocIndex {
-            call_targets: grouped(by_span),
-            declaring_calls: grouped(by_declaring),
+            declaring_calls,
             defs,
             source,
         }
@@ -129,35 +114,6 @@ impl DocIndex {
         let word = word_at(&self.source, line, col)?;
         self.defs.get(word).map(String::as_str)
     }
-
-    /// The most specific (smallest) call site covering the 1-based position and
-    /// the addresses it produced.
-    pub(crate) fn targets_at(&self, line: u32, col: u32) -> Option<&[String]> {
-        self.call_targets
-            .iter()
-            .filter(|ct| ct.span.covers(line, col))
-            // Prefer the innermost (smallest) covering span.
-            .min_by_key(|ct| {
-                (
-                    ct.span.line_end - ct.span.line_start,
-                    ct.span.col_end.saturating_sub(ct.span.col_start),
-                )
-            })
-            .map(|ct| ct.addrs.as_slice())
-    }
-}
-
-/// One [`CallTargets`] per span, in source order, each span's addresses
-/// sorted and deduplicated.
-fn grouped(by_span: BTreeMap<Span, Vec<String>>) -> Vec<CallTargets> {
-    by_span
-        .into_iter()
-        .map(|(span, mut addrs)| {
-            addrs.sort();
-            addrs.dedup();
-            CallTargets { span, addrs }
-        })
-        .collect()
 }
 
 /// Render a hover doc for every top-level function binding in the evaluated
@@ -377,54 +333,19 @@ for n in [\"x\", \"y\"]:
         );
     }
 
-    /// A frame in a loaded file carries that file's lines. Without the file
-    /// check, the loaded `target()` call on line 2 answered a hover on line 2
-    /// of the BUILD, which declares nothing.
+    /// A target a loaded macro declared sits at the call in this document,
+    /// never at the loaded file's `target()` line.
     #[test]
-    fn frames_in_a_loaded_file_do_not_land_on_this_document() {
+    fn a_loaded_macros_target_sits_at_the_call_in_this_document() {
         let rules = "def tool(name):\n    return target(name = name, driver = \"exec\")\n";
-        let content = "load(\"//defs/rules.star\", \"tool\")\n# nothing declared on this line, which is long enough\ntool(\"go\")\n";
+        let content = "load(\"//defs/rules.star\", \"tool\")\n\ntool(\"go\")\n";
         let index = index_with(content, &[("defs/rules.star", rules)]);
-        assert_eq!(index.targets_at(3, 1), Some(&["//pkg:go".to_string()][..]));
-        assert!(
-            index.targets_at(2, 20).is_none(),
-            "the loaded file's target() call: {:?}",
-            index.call_targets
-        );
-        assert_eq!(
-            index.declaring_calls.len(),
-            1,
-            "{:?}",
-            index.declaring_calls
-        );
-    }
-
-    #[test]
-    fn hover_over_macro_call_lists_all_generated_targets() {
-        // Line 6 is the `my_macro("m")` call; line 7 is the direct target().
-        let content = "\
-def my_macro(prefix):
-    target(name = prefix + \"_a\", driver = \"exec\")
-    target(name = prefix + \"_b\", driver = \"exec\")
-
-my_macro(\"m\")
-target(name = \"direct\", driver = \"exec\")
-";
-        let index = index_for(content);
-
-        // Hovering the macro call site (line 5, 1-based) lists both generated targets.
-        let at_macro = index.targets_at(5, 1).unwrap();
-        assert_eq!(
-            at_macro,
-            &["//pkg:m_a".to_string(), "//pkg:m_b".to_string()]
-        );
-
-        // Hovering the direct target() (line 6) lists only it.
-        let at_direct = index.targets_at(6, 1).unwrap();
-        assert_eq!(at_direct, &["//pkg:direct".to_string()]);
-
-        // A blank position yields nothing.
-        assert!(index.targets_at(4, 1).is_none());
+        let calls: Vec<(u32, &[String])> = index
+            .declaring_calls
+            .iter()
+            .map(|c| (c.span.line_start, c.addrs.as_slice()))
+            .collect();
+        assert_eq!(calls, [(3, &["//pkg:go".to_string()][..])]);
     }
 
     #[test]

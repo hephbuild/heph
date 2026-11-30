@@ -783,17 +783,7 @@ impl Server<'_> {
                 self.stock_hover(params, &located, reg)
             }
             _ => self
-                .with_ctx(&located.key, reg, |ctx| {
-                    let mut hover = handlers::hover(site, ctx)?;
-                    if let Site::Callee { .. } = site
-                        && let Some(block) = handlers::provenance_block(ctx, located.offset)
-                        && let HoverContents::Markup(m) = &mut hover.contents
-                    {
-                        m.value.push_str("\n\n---\n\n");
-                        m.value.push_str(&block);
-                    }
-                    Some(hover)
-                })
+                .with_ctx(&located.key, reg, |ctx| handlers::hover(site, ctx))
                 .flatten(),
         };
         self.log("hover", &located, usize::from(hover.is_some()), started);
@@ -802,9 +792,9 @@ impl Server<'_> {
         })
     }
 
-    /// The stock hover, with the evaluation's enrichments: an undocumented
-    /// local `def`'s signature when the stock has nothing, and the targets the
-    /// call site produced.
+    /// The stock hover, with the evaluation's enrichment: an undocumented
+    /// local `def`'s signature when the stock has nothing. The targets a call
+    /// declared are document symbols, not hover text.
     fn stock_hover(
         &self,
         mut params: HoverParams,
@@ -828,12 +818,6 @@ impl Server<'_> {
                 && let Some(doc) = handlers::def_fallback(ctx, located.offset)
             {
                 md.push_str(&doc);
-            }
-            if let Some(block) = handlers::provenance_block(ctx, located.offset) {
-                if !md.is_empty() {
-                    md.push_str("\n\n---\n\n");
-                }
-                md.push_str(&block);
             }
         });
         if md.is_empty() {

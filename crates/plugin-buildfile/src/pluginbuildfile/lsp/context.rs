@@ -681,7 +681,7 @@ mod tests {
 
         let index = ctx.shared.index(&uri).expect("index");
         assert!(
-            index.call_targets.is_empty(),
+            index.declaring_calls.is_empty(),
             "a failed eval yields no provenance"
         );
         // The loaded names come from the parse, not the evaluation.

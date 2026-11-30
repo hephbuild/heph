@@ -1291,13 +1291,12 @@ fn driver_kwargs_document_evaluates_with_no_diagnostic() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
     // Each answer below needs the file to evaluate: the open document's
-    // provenance, the listing, and the declaring call.
-    let hover_doc = lsp.open(
-        "tools/BUILD",
-        &KWARGS_BUILD.replace("lib(\"a\"", "li│b(\"a\""),
-    );
-    let text = hover_text(&lsp.hover(&hover_doc));
-    assert!(text.contains("//tools:a"), "the call's targets: {text}");
+    // symbols, the listing, and the declaring call.
+    let names: Vec<String> = syms(&lsp.document_symbols(&doc.uri))
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["//tools:a"], "the call's targets");
     let doc = lsp.open("user/BUILD", "x = [\"//tools:│\"]\n");
     assert_eq!(labels(&lsp.completion(&doc)), vec!["//tools:a"]);
     let doc = lsp.open("user/BUILD", "x = [\"//tools:│a\"]\n");
@@ -1356,8 +1355,11 @@ fn driver_kwargs_reach_evaluation_when_the_registry_lands_late() {
     );
     let diagnostics = lsp.last_diagnostics(&early).expect("diagnostics published");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let text = hover_text(&lsp.hover(&early));
-    assert!(text.contains("//tools:a"), "the call's targets: {text}");
+    let names: Vec<String> = syms(&lsp.document_symbols(&early.uri))
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["//tools:a"], "the call's targets");
 }
 
 #[test]
@@ -1671,7 +1673,7 @@ fn document_symbols_list_each_declared_target() {
     assert_eq!(
         syms(&lsp.document_symbols(&doc.uri)),
         vec![
-            // A macro that declared two targets: grouped, as the hover does.
+            // A macro that declared two targets: grouped under the call.
             sym(
                 "pair(\"p\")",
                 "2 targets",

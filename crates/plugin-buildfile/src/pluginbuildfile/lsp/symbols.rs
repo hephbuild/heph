@@ -3,9 +3,9 @@
 //!
 //! A top-level call that declared one target is one symbol: its name is the
 //! address, its detail the call. A call that declared several (a macro, a
-//! loop) is a symbol named by the call, with one child per target, as the
-//! "Targets" hover groups them. Every range is the declaring call's span, so
-//! a child always lies inside its parent.
+//! loop) is a symbol named by the call, with one child per target. Every
+//! range is the declaring call's span, so a child always lies inside its
+//! parent.
 //!
 //! A document that did not evaluate has no declaring calls, and answers `[]`
 //! rather than the last good evaluation's spans, which no longer match its

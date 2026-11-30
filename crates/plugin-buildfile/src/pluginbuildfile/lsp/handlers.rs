@@ -1054,24 +1054,6 @@ pub(crate) fn hover(site: &Site, ctx: &Ctx<'_>) -> Option<Hover> {
     Some(hover_markdown(md, Some(ctx.range(&range))))
 }
 
-/// The provenance block the evaluation contributes to a stock hover: the
-/// targets the call site under the cursor produced. Enriches, never gates.
-pub(crate) fn provenance_block(ctx: &Ctx<'_>, offset: usize) -> Option<String> {
-    let index = ctx.shared.index(ctx.uri)?;
-    let at = position::newline_position(ctx.text, offset);
-    let targets = index.targets_at(at.line + 1, at.character + 1)?;
-    if targets.is_empty() {
-        return None;
-    }
-    let mut md = format!("**Targets ({})**\n\n```\n", targets.len());
-    for a in targets {
-        md.push_str(a);
-        md.push('\n');
-    }
-    md.push_str("```\n");
-    Some(md)
-}
-
 /// The signature of an undocumented local `def`, which the stock hover skips.
 pub(crate) fn def_fallback(ctx: &Ctx<'_>, offset: usize) -> Option<String> {
     let index = ctx.shared.index(ctx.uri)?;
