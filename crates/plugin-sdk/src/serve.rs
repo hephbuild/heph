@@ -5272,6 +5272,119 @@ mod tests {
         }
     }
 
+    /// The guest driver as the host loads it, keeping the first frame of each
+    /// run's request stream (its start frame) before handing the guest the
+    /// stream unchanged.
+    struct FirstFrame {
+        inner: StableManagedDriverImpl,
+        first: Arc<Mutex<Option<SVec<u8>>>>,
+    }
+
+    impl StableMeta for FirstFrame {
+        extern "C" fn meta(&self, kind: u32) -> SVec<u8> {
+            self.inner.meta(kind)
+        }
+    }
+
+    impl StableCancel for FirstFrame {
+        extern "C" fn cancel(&self, request_id: stabby::string::String) {
+            self.inner.cancel(request_id);
+        }
+        extern "C" fn cancel_timed_out(&self, cancel_key: stabby::string::String) {
+            self.inner.cancel_timed_out(cancel_key);
+        }
+    }
+
+    impl StableManagedDriver for FirstFrame {
+        extern "C" fn invoke<'a>(&'a self, method: u32, req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            self.inner.invoke(method, req)
+        }
+        extern "C" fn invoke_server_stream<'a>(
+            &'a self,
+            method: u32,
+            req: SVec<u8>,
+        ) -> DynFuture<'a, DynItemStream> {
+            self.inner.invoke_server_stream(method, req)
+        }
+        extern "C" fn invoke_client_stream<'a>(
+            &'a self,
+            method: u32,
+            req: DynItemStream,
+        ) -> DynFuture<'a, SVec<u8>> {
+            self.inner.invoke_client_stream(method, req)
+        }
+        extern "C" fn invoke_bidi<'a>(
+            &'a self,
+            method: u32,
+            req: DynItemStream,
+        ) -> DynFuture<'a, DynItemStream> {
+            let first = req.next();
+            *self.first.lock().expect("first frame") = Some(first.clone());
+            let rest = std::iter::from_fn(move || Some(req.next()).filter(|f| !f.is_empty()));
+            self.inner
+                .invoke_bidi(method, item_stream(std::iter::once(first).chain(rest)))
+        }
+    }
+
+    /// R6-1: every cdylib run sends a cancel key and streams its log. The
+    /// host proxy is built with no ABI version as input, so lowering the
+    /// minimum plugin ABI cannot make either conditional again without this
+    /// failing.
+    #[test]
+    fn every_cdylib_run_sends_a_cancel_key_and_streams_its_log() {
+        let (tx, _saw) = tokio::sync::mpsc::unbounded_channel();
+        let first = Arc::new(Mutex::new(None));
+        let shim = FirstFrame {
+            inner: StableManagedDriverImpl {
+                driver: Arc::new(LogDriver {
+                    chunks: 0,
+                    saw_log_capture: tx,
+                }),
+                name: "logdrv".into(),
+                cancels: Arc::new(CancelRegistry::default()),
+            },
+            first: Arc::clone(&first),
+        };
+        let host = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(
+            dynify(stabby::boxed::Box::new(shim)),
+            "logdrv",
+        )
+        .expect("load");
+        assert!(host.streams_log(), "every cdylib run streams its log");
+
+        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let id = "req-1".to_string();
+        let ct = StdCancellationToken::new();
+        host_runtime().block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                host.run(wait_run(&id, &target, "a"), &ct),
+            )
+            .await
+            .expect("run ended in time")
+            .expect("run succeeds");
+        });
+
+        let bytes = first
+            .lock()
+            .expect("first frame")
+            .take()
+            .expect("the run sent a request stream");
+        let start = match decode_req::<pb::RunInFrame>(&bytes[..], "start")
+            .expect("decode")
+            .msg
+        {
+            Some(pb::run_in_frame::Msg::Start(s)) => s,
+            other => panic!("the first frame is not a start frame: {other:?}"),
+        };
+        let key = start.cancel_key.expect("every run sends a cancel key");
+        assert!(
+            key.starts_with(plugin_abi::CANCEL_KEY_PREFIX)
+                && key.len() > plugin_abi::CANCEL_KEY_PREFIX.len(),
+            "{key:?}"
+        );
+    }
+
     /// Every chunk the plugin wrote before its terminal frame reaches the
     /// host's sinks before `run` returns, in order per stream — including the
     /// ones still queued behind a slow sink when the result arrived.
