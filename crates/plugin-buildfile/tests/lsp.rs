@@ -1851,9 +1851,9 @@ fn document_symbols_list_each_declared_target() {
     );
 }
 
-/// A document that does not evaluate answers `[]`, not the last good
-/// evaluation's spans; fixing it brings the symbols back. A document that is
-/// not open has none.
+/// A document that does not evaluate answers no call sites, not the last good
+/// evaluation's spans (only the listed targets, read from disk); fixing it
+/// brings the symbols back. A document that is not open has none.
 #[test]
 fn document_symbols_follow_the_last_evaluation() {
     let mut lsp = Lsp::start();
@@ -1864,7 +1864,10 @@ fn document_symbols_follow_the_last_evaluation() {
         &doc,
         "fail(\"boom\")\ntarget(name = \"a\", driver = \"exec\")\n",
     );
-    assert_eq!(lsp.document_symbols(&broken.uri), json!([]));
+    assert_eq!(
+        syms(&lsp.document_symbols(&broken.uri)),
+        vec![listed_container(&["//:a"])]
+    );
 
     let fixed = lsp.change(
         &broken,
@@ -1881,6 +1884,101 @@ fn document_symbols_follow_the_last_evaluation() {
     lsp.write("other/BUILD", "target(name = \"c\", driver = \"exec\")\n");
     let unopened = lsp.uri("other/BUILD");
     assert_eq!(lsp.document_symbols(&unopened), json!([]));
+}
+
+const NAMESPACE: u64 = 3;
+
+/// The `Listed targets` container holding `addrs`.
+fn listed_container(addrs: &[&str]) -> Sym {
+    sym(
+        "Listed targets",
+        &format!("{} targets", addrs.len()),
+        NAMESPACE,
+        [0, 0, 0, 0],
+        addrs,
+    )
+}
+
+/// `app/BUILD`'s one call site: `target(name = "x", …)` on line 0.
+fn app_x() -> Sym {
+    sym(
+        "//app:x",
+        "target(name = \"x\", driver = \"exec\")",
+        OBJECT,
+        [0, 0, 0, 35],
+        &[],
+    )
+}
+
+/// What the engine lists in the package and no call in the buffer declares
+/// comes first, in one container, sorted; a listed target the buffer declares
+/// stays a call-site symbol only.
+#[test]
+fn listed_container_holds_only_the_targets_the_buffer_does_not_declare() {
+    let mut lsp = Lsp::start();
+    lsp.listed.add("app", &["gen_b", "x", "gen_a"]);
+    let doc = lsp.open("app/BUILD", APP_BUILD);
+    assert_eq!(
+        syms(&lsp.document_symbols(&doc.uri)),
+        vec![listed_container(&["//app:gen_a", "//app:gen_b"]), app_x()]
+    );
+}
+
+#[test]
+fn no_listed_container_when_the_listing_adds_nothing() {
+    let mut lsp = Lsp::start();
+    let doc = lsp.open("app/BUILD", APP_BUILD);
+    assert_eq!(syms(&lsp.document_symbols(&doc.uri)), vec![app_x()]);
+}
+
+/// A `.star` file is no package's BUILD file: it gets no container, and the
+/// engine is not even asked.
+#[test]
+fn a_star_file_gets_no_listed_container() {
+    let mut lsp = Lsp::start();
+    lsp.listed.add("defs", &["gen"]);
+    let doc = lsp.open(
+        "defs/rules.star",
+        "def tool(name):\n    return target(name = name, driver = \"exec\")\n",
+    );
+    assert_eq!(lsp.document_symbols(&doc.uri), json!([]));
+    assert_eq!(lsp.listed.target_calls(), 0);
+}
+
+/// A buffer that does not evaluate places nothing, so its container holds
+/// every listed target: the outline keeps working from disk while the buffer
+/// is broken.
+#[test]
+fn a_broken_buffer_lists_every_target_in_the_container() {
+    let mut lsp = Lsp::start();
+    lsp.listed.add("app", &["gen"]);
+    let doc = lsp.open("app/BUILD", APP_BUILD);
+    let broken = lsp.change(&doc, "fail(\"boom\")\n");
+    assert_eq!(
+        syms(&lsp.document_symbols(&broken.uri)),
+        vec![listed_container(&["//app:gen", "//app:x"])]
+    );
+}
+
+/// A listing read after the buffer changed on disk: a document's outline
+/// follows a save.
+#[test]
+fn listed_container_follows_a_save() {
+    let mut lsp = Lsp::new_cached();
+    lsp.initialize();
+    let doc = lsp.open("app/BUILD", APP_BUILD);
+    assert_eq!(syms(&lsp.document_symbols(&doc.uri)), vec![app_x()]);
+    // On disk only: the buffer still declares `x` alone.
+    lsp.write("app/BUILD", APP_BUILD_XY);
+    assert_eq!(syms(&lsp.document_symbols(&doc.uri)), vec![app_x()]);
+    lsp.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": doc.uri}}),
+    );
+    assert_eq!(
+        syms(&lsp.document_symbols(&doc.uri)),
+        vec![listed_container(&["//app:y"]), app_x()]
+    );
 }
 
 #[test]

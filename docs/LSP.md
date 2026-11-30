@@ -24,15 +24,16 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 
 | File | What it owns |
 |---|---|
-| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/close, routing, formatting, shutdown/exit |
+| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/save/close, routing (each request's `workDoneToken` handed to the listing), formatting, shutdown/exit |
 | `lex.rs` | The token array: kind, span and bracket link per token, lexer errors as tokens |
 | `site.rs` | The resolver: `Site`, `Resolution`, the bracket stack, call extents, the AST overlay |
 | `handlers.rs` | The site-kind table and the merge policy; the renderers and item builders |
 | `position.rs` | Position encoding, converted at the request boundary and nowhere else |
-| `context.rs` | The vendored analysis's `LspContext`: load resolution, listing, evaluation for the index |
+| `context.rs` | The vendored analysis's `LspContext`: load resolution, address completion (through `listing.rs`), evaluation for the index |
+| `listing.rs` | Packages and targets as the engine lists them: the cache, its invalidation on save, and `$/progress` around each engine call |
 | `diagnostics.rs` | AST checks of `target(` / `provider_state(` keyword arguments; with `requireTypeAnnotations` on, each `def` parameter missing a type, from the checker `build-lint-check` runs (type errors are not shown; see `docs/BUILDFILE_CHECKS.md`) |
 | `index.rs` | The evaluation side channel (each target's declaring call, undocumented `def` signatures) and the per-document shared state |
-| `symbols.rs` | `textDocument/documentSymbol`: the document's targets, from the index's declaring calls |
+| `symbols.rs` | `textDocument/documentSymbol`: the document's targets, from the index's declaring calls, and a BUILD file's `Listed targets` container |
 | `crates/vendored-starlark-lsp` | `starlark_lsp` 0.14.2's analysis modules, owned by heph; its `NOTICE` lists every divergence |
 
 ## One workspace
@@ -144,9 +145,52 @@ symbols are where they are listed.
 | a top-level call that declared one target (`target(…)`, `tool("go")`) | the address, `//pkg:name`, kind `Object` | the call, on one line, cut at 60 characters | the call |
 | a top-level call that declared several (a macro, a loop's `target(…)`) | the call, kind `Function`, one `Object` child per address | `N targets` | the call, for the parent and every child |
 
-A document that does not evaluate answers `[]`: the last good evaluation's
-spans no longer match its text. The symbols come back with the next edit that
-evaluates. `workspace/symbol` is not served.
+A document that does not evaluate answers no call-site symbols: the last good
+evaluation's spans no longer match its text. They come back with the next edit
+that evaluates. `workspace/symbol` is not served.
+
+### Listed targets
+
+A BUILD file's symbols start with one more: a `Namespace` named `Listed
+targets`, detail `N targets`, with one `Object` child per address the engine
+lists in the document's package that no call in the buffer declared, sorted.
+These are the targets another provider lists in the package (a Go package's
+targets, say), or another BUILD file in it declares. They have no place in the
+buffer, so the container and its children span `(0,0)-(0,0)`. The container is
+left out when it would be empty.
+
+- **BUILD files only.** The document's file name must match the buildfile
+  provider's `patterns`. A `.star` file is no package's BUILD file: it gets no
+  container, and the engine is not asked.
+- **Disk, not the buffer.** The listing is the engine's, which reads the files
+  on disk. A target added in the buffer and not saved is a call-site symbol
+  only; one deleted in the buffer and not saved stays listed.
+- **A broken buffer** declares nothing, so its container holds every listed
+  target: the outline keeps working from disk while the buffer does not
+  evaluate.
+
+## Listing
+
+Address completion (`//pkg`, `//pkg:name`) and the `Listed targets` container
+list through the engine (`LspEngine::list_packages` / `list_targets`), so
+every provider answers, as `heph query` would. A package with no BUILD file
+completes.
+
+- **Cached.** Each answer is reused for 2 seconds (`RunOptions.listing_ttl`):
+  per package for targets, per directory for packages (`//tools/he` and
+  `//tools/x` share one walk under `tools`). After that the engine lists
+  again, so a package or target added on disk shows up without a restart.
+- **Dropped on save.** `didSave` (the server advertises `save` in
+  `textDocumentSync`) drops the saved package's targets and the package
+  listings of the root, the package and every directory above it.
+- **Progress.** A listing can take seconds (`go list`), and the loop answers
+  nothing while it runs, so a listing that misses the cache reports
+  `$/progress` begin and end. The token is the request's `workDoneToken` when
+  it sent one, used once per request; else, when the client advertised
+  `window.workDoneProgress`, one the server asks it to create
+  (`window/workDoneProgress/create`); else there is no progress at all.
+- **Failures** answer empty and are logged (`lsp: listing failed`), not
+  cached: the next request tries again.
 
 ## Broken documents
 

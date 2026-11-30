@@ -888,13 +888,28 @@ impl Server<'_> {
         })
     }
 
-    /// The targets the document declares, from its last evaluation; `[]` for
-    /// a document that is not open or did not evaluate.
+    /// The targets the document declares, from its last evaluation, after a
+    /// BUILD file's `Listed targets` container: what the engine lists in its
+    /// package (from disk, not the buffer) that no call in it declared. `[]`
+    /// for a document that is not open.
     fn document_symbol(&self, params: DocumentSymbolParams) -> Value {
         let started = Instant::now();
-        let symbols = uri_key(&params.text_document.uri)
-            .and_then(|key| self.shared.index(&key))
-            .map(|index| symbols::document_symbols(&index, self.encoding))
+        let key = uri_key(&params.text_document.uri);
+        let symbols = key
+            .as_ref()
+            .and_then(|key| Some((key, self.shared.index(key)?)))
+            .map(|(key, index)| {
+                let mut symbols = Vec::new();
+                if let LspUri::File(path) = key
+                    && self.is_build_file(path)
+                {
+                    let pkg = handlers::pkg_of(&self.shared.root, path);
+                    let listed = self.backend.context.listing().targets(&pkg);
+                    symbols.extend(symbols::listed_container(&index, &pkg, &listed));
+                }
+                symbols.extend(symbols::document_symbols(&index, self.encoding));
+                symbols
+            })
             .unwrap_or_default();
         tracing::debug!(
             method = "documentSymbol",
@@ -903,6 +918,15 @@ impl Server<'_> {
             "lsp: answered"
         );
         serde_json::to_value(symbols).unwrap_or_else(|_| serde_json::json!([]))
+    }
+
+    /// `path`'s file name matches the buildfile provider's patterns: it is a
+    /// package's BUILD file, not a `.star` file loaded from one.
+    fn is_build_file(&self, path: &std::path::Path) -> bool {
+        path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            self.shared.patterns.iter().any(|p| p.matches(&name))
+        })
     }
 
     fn definition(&mut self, params: GotoDefinitionParams) -> Value {
