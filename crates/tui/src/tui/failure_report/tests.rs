@@ -444,6 +444,37 @@ fn reframe_builtin_source_no_file() {
     assert!(!b.contains("╭─["), "{b}");
 }
 
+/// A file culprit's location naming its own file, with no line, adds no
+/// `at` row: the header names the file. That is the record's typed fact,
+/// set before the scrub: the location's file reads scrubbed (a needle in
+/// the path) and differs from the culprit's, and no row comes back. A
+/// location in another file is a row.
+#[test]
+fn file_only_location_in_the_culprit_file_has_no_at_row() {
+    let ws = tempfile::tempdir().expect("ws");
+    let file_only = |f: &str| SourceLoc::file_only(f.to_owned()).expect("relative");
+    let rec = FailureRecord {
+        file: Some("d/hunter2-hunter2/BUILD".to_owned()),
+        entry: "//d:t".to_owned(),
+        location_is_culprit_file: true,
+        ..FailureRecord::new(
+            Diagnostic::new(Stage::Eval, "bad").with_location(file_only("d/[redacted]/BUILD")),
+        )
+    };
+    for mode in MODES {
+        let b = render_box(&rec, &ctx(ws.path(), mode));
+        assert!(!b.contains("  at "), "{b}");
+    }
+
+    let mut other = rec.clone();
+    other.location_is_culprit_file = false;
+    other.diagnostic.location = Some(file_only("d/defs.bzl"));
+    for mode in MODES {
+        let b = render_box(&other, &ctx(ws.path(), mode));
+        assert!(b.contains("  at d/defs.bzl\n"), "{b}");
+    }
+}
+
 fn widths(rows: &[String]) -> Vec<usize> {
     rows.iter().map(|r| styled_width(r)).collect()
 }

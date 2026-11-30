@@ -49,6 +49,14 @@ pub struct FailureRecord {
     /// What is wrong, at which stage, where and what to do: the failure's own
     /// diagnostic when it raised one, else one made from its cause.
     pub diagnostic: Diagnostic,
+    /// The diagnostic's location names the culprit file itself
+    /// ([`file`](Self::file)). Set where the record is made, from the two
+    /// paths as the engine resolved them, before either is scrubbed or
+    /// capped; never worked out by a reader from their text. A renderer
+    /// whose header names the file leaves out an `at <file>` row for a
+    /// location with no line. False for a target culprit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub location_is_culprit_file: bool,
     /// What the message rests on, each its own cause: an aggregate
     /// failure's members, one line each, or the frames under the failure's
     /// own diagnostic (a plugin's host-callback failure: the host's words),
@@ -162,6 +170,7 @@ impl FailureRecord {
             file: None,
             entry: String::new(),
             diagnostic,
+            location_is_culprit_file: false,
             causes: Vec::new(),
             more_causes: 0,
             path: Vec::new(),

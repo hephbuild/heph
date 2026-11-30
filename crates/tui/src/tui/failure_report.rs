@@ -296,7 +296,7 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
                     Some(at) => b.row(&format!("at {file}:{}", at.line)),
                     // The file alone: the header already names a file
                     // culprit's own file, so only another file is a row.
-                    None if rec.file.as_ref() != Some(&loc.file) => {
+                    None if !rec.location_is_culprit_file => {
                         b.row(&format!("at {file}"));
                     }
                     None => {}

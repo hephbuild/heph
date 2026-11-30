@@ -222,6 +222,12 @@ pub(crate) fn compact(
     let mut rec = FailureRecord::new(diagnostic);
     rec.addr = culprit.target().map(Addr::format);
     rec.file = culprit.file().map(str::to_owned);
+    // Before `scrubbed` and `bound`, which clean and cap the location's
+    // file but not the culprit's.
+    rec.location_is_culprit_file = matches!(
+        (culprit.file(), &rec.diagnostic.location),
+        (Some(file), Some(loc)) if loc.file == file
+    );
     rec.entry = entry.format();
     rec.causes = causes;
     rec.more_causes = more_causes;
@@ -479,6 +485,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         missing_dep: _,
         boundary: _,
         more_causes: _,
+        location_is_culprit_file: _,
         failed_in: _,
         timed_out: _,
         message_is_end: _,
@@ -1579,6 +1586,34 @@ mod tests {
         let rec = of(&framed);
         assert_eq!(rec.diagnostic.stage, Stage::Parse);
         assert_eq!(rec.diagnostic.message, "boom");
+    }
+
+    /// Whether the location is the culprit file's own is decided from the
+    /// paths as resolved, before the scrub: a needle in the path cleans the
+    /// location's file but not the culprit's, and the record still says the
+    /// location is the culprit's file. Another file, or a target culprit, is
+    /// not.
+    #[test]
+    fn location_is_culprit_file_is_decided_before_the_scrub() {
+        let path = "d/hunter2-hunter2/BUILD";
+        let raised = |file: &str| {
+            anyhow::Error::new(Diagnostic::new(Stage::Eval, "bad").with_location(
+                hcore::diagnostic::SourceLoc::file_only(file.to_owned()).expect("loc"),
+            ))
+        };
+        let scrub = Scrub::new(["hunter2-hunter2".to_owned()]);
+        let file = Culprit::File(Arc::from(path));
+
+        let rec = compact(&raised(path), &file, &addr("//d:t"), &scrub);
+        assert_eq!(rec.file.as_deref(), Some(path));
+        let loc = rec.diagnostic.location.as_ref().expect("location");
+        assert_eq!(loc.file, "d/[redacted]/BUILD");
+        assert!(rec.location_is_culprit_file, "{rec:?}");
+
+        let other = compact(&raised("d/other.bzl"), &file, &addr("//d:t"), &scrub);
+        assert!(!other.location_is_culprit_file, "{other:?}");
+        let of_target = compact(&raised(path), &target("//d:t"), &addr("//d:t"), &scrub);
+        assert!(!of_target.location_is_culprit_file, "{of_target:?}");
     }
 
     /// STAGE-09: a dependent blamed for an input that does not exist failed
