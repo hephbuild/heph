@@ -10,7 +10,8 @@
 //!   is not "dead";
 //! - a slot older than the max age, measured from its manifest's `failed_at`.
 //!   An age of zero removes every slot;
-//! - litter: a slot with no manifest, an unknown version, a manifest for
+//! - litter: a slot with no manifest, a version this heph does not read (an
+//!   older heph's version-1 manifest included), a manifest for
 //!   another key, an unreadable directory, and leftover `.tmp-` directories of
 //!   a fill or clear that never finished. Litter is removed only once it is
 //!   older than [`LITTER_MIN_AGE`] by mtime, so a fill in flight — whose
@@ -708,6 +709,36 @@ mod tests {
         assert!(!unreadable.exists(), "an unreadable dir: removed");
         assert!(fresh_tmp.exists(), "a fill in flight is never taken");
         assert_eq!(stats.removed, 3, "{stats:?}");
+        assert_eq!(stats.errored, 0, "{stats:?}");
+    }
+
+    /// A released heph's version-1 slot is litter by its version: removed
+    /// once old enough by mtime, though its target still resolves and it
+    /// failed just now; a fresh one is left for a fill in flight's margin.
+    #[tokio::test]
+    async fn gc_removes_a_version_1_slot_as_litter() {
+        let (engine, _dir) = engine();
+        let root = root(&engine);
+        let now = SystemTime::now();
+        let v1 = |a: &str| {
+            let dir = root.join(addr_key(&addr(a)));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join("log.txt"), b"x").expect("log");
+            let m = format!(
+                r#"{{"version":1,"addr":"{a}","hashin":"h","failed_at":{}}}"#,
+                ms(now)
+            );
+            std::fs::write(dir.join("manifest.json"), m).expect("manifest");
+            dir
+        };
+        let old = v1("//live:t");
+        set_mtime(&old, now - 2 * LITTER_MIN_AGE);
+        let fresh = v1("//live:u");
+
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert!(!old.exists(), "an old version-1 slot: removed");
+        assert!(fresh.exists(), "a fresh one is not litter yet");
+        assert_eq!((stats.removed, stats.kept), (1, 0), "{stats:?}");
         assert_eq!(stats.errored, 0, "{stats:?}");
     }
 

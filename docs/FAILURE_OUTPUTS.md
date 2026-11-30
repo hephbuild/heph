@@ -62,10 +62,22 @@ when the slot is made: `{"kind": "target", "package", "name", "args"}` for a
 target (the address's fields, the variant's arguments included), or
 `{"kind": "file", "path"}` for a source file. Every reader (`heph inspect
 failure`, `heph log`, a run's clear, `heph tool gc`) tells the two apart by
-`kind` alone; nothing reads it from the directory name or from any text. A
-manifest without `slot_for`, such as one an earlier build of this unreleased
-format wrote with an `addr` string, does not read, and its slot is treated as
-absent: gc removes it as litter once it is old enough.
+`kind` alone; nothing reads it from the directory name or from any text.
+
+The manifest is versioned, and this shape is `"version": 2`. A reader takes
+a manifest of its own version only; any other version reads as no slot, by
+the number alone (never by reading the manifest's other fields):
+
+- **Upgrading.** An older heph wrote version 1, which named the slot by an
+  `addr` string. A failure it recorded is not shown by `heph inspect
+  failure` or `heph log`. Its slot is still cleared when its target next
+  resolves, replaced by that target's next failure, and removed by `heph
+  tool gc` as litter once its directory is a minute old, whatever
+  `--failure-max-age-days` says.
+- **Downgrading.** A heph that reads version 1 reads a version-2 manifest as
+  no slot too: it shows none of the newer failures, clears or replaces a
+  target's slot as above, and its gc removes every version-2 slot as litter.
+  Nothing fails.
 
 Each fill of a slot mints a **fill id** (a uuid) and writes it into the
 manifest. A failure's record names its log by that id, so a reader holding an

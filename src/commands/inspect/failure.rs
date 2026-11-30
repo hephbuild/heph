@@ -369,7 +369,7 @@ mod tests {
             std::fs::write(dir.join(FIXES), "web/a.ts\n").expect("write fixes");
         }
         let manifest = serde_json::json!({
-            "version": 1, "slot_for": SlotFor::target(addr), "hashin": "h1", "failed_at": 42,
+            "version": 2, "slot_for": SlotFor::target(addr), "hashin": "h1", "failed_at": 42,
         });
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("write manifest");
         (home, slots)
@@ -395,7 +395,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join(LOG), "boom\n").expect("write log");
         let manifest = serde_json::json!({
-            "version": 1, "slot_for": SlotFor::file("//p:t"), "failed_at": 42,
+            "version": 2, "slot_for": SlotFor::file("//p:t"), "failed_at": 42,
             "packages": ["p"],
         });
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("write manifest");

@@ -35,8 +35,9 @@ fn workspace_with_a_failure_slot() -> (tempfile::TempDir, tempfile::TempDir, Pat
         .duration_since(std::time::UNIX_EPOCH)
         .expect("epoch")
         .as_millis();
-    let manifest =
-        format!(r#"{{"version":1,"addr":"//ghost:t","hashin":"h","failed_at":{now_ms}}}"#);
+    let manifest = format!(
+        r#"{{"version":2,"slot_for":{{"kind":"target","package":"ghost","name":"t"}},"hashin":"h","failed_at":{now_ms}}}"#
+    );
     std::fs::write(slot.join("manifest.json"), &manifest).expect("manifest");
     // The slot's whole footprint: its log and its manifest.
     let bytes = 2048 + manifest.len() as u64;

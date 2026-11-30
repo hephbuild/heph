@@ -15,7 +15,7 @@
 //! inside the sandbox is read or removed. Only file members are unpacked,
 //! never a link, and only at a plain relative path, so nothing lands outside
 //! `out/`. `out/` is an additive sibling of
-//! `log.txt` under the same version-1 manifest: a slot holds a log, an `out/`,
+//! `log.txt` under the same manifest version: a slot holds a log, an `out/`,
 //! or both. A failed unpack of `out/` keeps the log slot and records why
 //! ([`FailureSlot::out_error`]).
 //!
@@ -84,7 +84,11 @@ pub const OUT: &str = "out";
 /// Every path a failed `in_place` run wrote back over the tree, one per line,
 /// workspace-relative (D21): the full list past the failure box's truncation.
 pub const FIXES: &str = "fixes.txt";
-const MANIFEST_VERSION: u32 = 1;
+/// The manifest's shape: 2 names the slot by its typed [`SlotFor`]. Version 1
+/// (a released heph's) named it by an `addr` string; this heph never reads
+/// one, by its version alone, and a version-2 manifest is not version 1 to
+/// that heph either.
+const MANIFEST_VERSION: u32 = 2;
 /// Bytes of the readable part of a key.
 const READABLE_MAX: usize = 48;
 
@@ -2198,8 +2202,8 @@ mod tests {
     }
 
     /// Both kinds of slot round-trip through their manifest as typed fields,
-    /// and a manifest that names its slot any other way (an older
-    /// `"addr": "file:…"` string) reads as no slot.
+    /// and a manifest that names its slot any other way (a released heph's
+    /// version 1, an `"addr": "file:…"` string) reads as no slot.
     #[test]
     fn slot_manifest_round_trips_both_kinds() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2239,13 +2243,27 @@ mod tests {
             Some(file.clone())
         );
 
+        // A released heph's version-1 manifest names its slot by an `addr`
+        // string: it reads as no slot, and its text is never read.
+        let v1 = format!(
+            r#"{{"version":1,"addr":"{}","hashin":"h","failed_at":7}}"#,
+            t.format()
+        );
+        std::fs::write(slots.slot_dir(&t).join(MANIFEST), v1).expect("m");
+        assert_eq!(slots.read(&t), None, "a version-1 manifest");
+        // By its version alone: the typed field under version 1 is not read.
+        let mut v1_typed = serde_json::to_value(&target).expect("json");
+        v1_typed["version"] = 1.into();
+        std::fs::write(slots.slot_dir(&t).join(MANIFEST), v1_typed.to_string()).expect("m");
+        assert_eq!(slots.read(&t), None, "version 1 with `slot_for`");
+
         let dir = slots.file_slot_dir("d/BUILD");
         let mut old = serde_json::to_value(&file).expect("json");
         let o = old.as_object_mut().expect("object");
         o.remove("slot_for");
         o.insert("addr".into(), "file:d/BUILD".into());
         std::fs::write(dir.join(MANIFEST), old.to_string()).expect("m");
-        assert_eq!(slots.read_file("d/BUILD"), None, "an older manifest");
+        assert_eq!(slots.read_file("d/BUILD"), None, "an `addr` manifest");
         assert_eq!(slots.read_file_of_package("d"), None);
     }
 
@@ -2316,14 +2334,14 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join(LOG), "x").expect("log");
         let slot_for = r#""slot_for":{"kind":"target","package":"p","name":"a"}"#;
-        let old = format!(r#"{{"version":1,{slot_for},"hashin":"h","failed_at":7}}"#);
+        let old = format!(r#"{{"version":2,{slot_for},"hashin":"h","failed_at":7}}"#);
         std::fs::write(dir.join(MANIFEST), old).expect("m");
         let m = slots.read(&a).expect("an older heph's slot reads");
         assert_eq!(
             (m.hashin.as_deref(), m.fill_id, m.failed_at),
             (Some("h"), None, 7)
         );
-        let pre_run = format!(r#"{{"version":1,{slot_for},"failed_at":8}}"#);
+        let pre_run = format!(r#"{{"version":2,{slot_for},"failed_at":8}}"#);
         std::fs::write(dir.join(MANIFEST), pre_run).expect("m");
         let m = slots.read(&a).expect("a slot with no revision reads");
         assert_eq!((m.hashin, m.failed_at), (None, 8));
