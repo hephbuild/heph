@@ -1873,14 +1873,49 @@ pub fn read_manifest(dir: &Path, addr: &Addr) -> Option<SlotManifest> {
 /// the manifest declares, whichever other files it holds.
 pub(crate) fn read_any_manifest(dir: &Path) -> Option<SlotManifest> {
     let bytes = std::fs::read(dir.join(MANIFEST)).ok()?;
-    let m: SlotManifest = serde_json::from_slice(&bytes).ok()?;
-    (m.version == MANIFEST_VERSION
-        && (m.wrote_nothing
-            || dir.join(LOG).is_file()
-            || dir.join(OUT).is_dir()
-            || dir.join(FIXES).is_file()
-            || dir.join(DIAGNOSTIC).is_file()))
+    let m = parse_manifest(&bytes)
+        .inspect_err(|refused| match refused {
+            ManifestRefused::Version(version) => {
+                tracing::debug!(dir = %dir.display(), version, "a failure slot's manifest is of another version");
+            }
+            ManifestRefused::Unreadable(e) => {
+                tracing::debug!(dir = %dir.display(), error = %e, "a failure slot's manifest does not parse");
+            }
+        })
+        .ok()?;
+    (m.wrote_nothing
+        || dir.join(LOG).is_file()
+        || dir.join(OUT).is_dir()
+        || dir.join(FIXES).is_file()
+        || dir.join(DIAGNOSTIC).is_file())
     .then_some(m)
+}
+
+/// Why a manifest's bytes are not a manifest this heph reads.
+#[derive(Debug)]
+enum ManifestRefused {
+    /// Of a version other than [`MANIFEST_VERSION`]; nothing past the number
+    /// was read.
+    Version(u32),
+    /// Not JSON, no numeric `version`, or a version-2 manifest whose fields
+    /// do not parse.
+    Unreadable(serde_json::Error),
+}
+
+/// The manifest in `bytes`. Its `version` is read first, alone: a manifest
+/// of any other version is refused by that number, and only a version-2
+/// manifest is parsed in full.
+fn parse_manifest(bytes: &[u8]) -> Result<SlotManifest, ManifestRefused> {
+    #[derive(serde::Deserialize)]
+    struct Versioned {
+        version: u32,
+    }
+    let Versioned { version } =
+        serde_json::from_slice(bytes).map_err(ManifestRefused::Unreadable)?;
+    if version != MANIFEST_VERSION {
+        return Err(ManifestRefused::Version(version));
+    }
+    serde_json::from_slice(bytes).map_err(ManifestRefused::Unreadable)
 }
 
 /// Write a complete slot for `addr` under `root` by hand, as a fill would
@@ -2265,6 +2300,50 @@ mod tests {
         std::fs::write(dir.join(MANIFEST), old.to_string()).expect("m");
         assert_eq!(slots.read_file("d/BUILD"), None, "an `addr` manifest");
         assert_eq!(slots.read_file_of_package("d"), None);
+    }
+
+    /// A manifest's version is read before anything else in it: another
+    /// version is refused by its number whatever its other fields hold, a
+    /// version-1 manifest that is otherwise a valid version-2 one included.
+    #[test]
+    fn manifest_version_is_read_before_the_rest() {
+        let t = addr("//p:t");
+        let mut valid = serde_json::to_value(manifest_for(&t)).expect("json");
+        assert_eq!(
+            parse_manifest(valid.to_string().as_bytes()).ok(),
+            Some(manifest_for(&t))
+        );
+
+        valid["version"] = 1.into();
+        let v1 = valid.to_string();
+        let refused = [
+            (v1.as_str(), 1),
+            (
+                r#"{"version":1,"addr":"//p:t","hashin":"h","failed_at":7}"#,
+                1,
+            ),
+            (r#"{"version":1,"slot_for":7}"#, 1),
+            (r#"{"version":3,"failed_at":"not a number"}"#, 3),
+        ];
+        for (bytes, version) in refused {
+            let got = parse_manifest(bytes.as_bytes());
+            assert!(
+                matches!(got, Err(ManifestRefused::Version(v)) if v == version),
+                "{bytes}: {got:?}"
+            );
+        }
+        for unreadable in [
+            r#"{"version":2,"slot_for":7}"#,
+            r#"{"version":"2"}"#,
+            r#"{"slot_for":{"kind":"file","path":"d"},"failed_at":1}"#,
+            "not json",
+        ] {
+            let got = parse_manifest(unreadable.as_bytes());
+            assert!(
+                matches!(got, Err(ManifestRefused::Unreadable(_))),
+                "{unreadable}: {got:?}"
+            );
+        }
     }
 
     /// What a slot is for is its manifest's typed field, never its name nor
