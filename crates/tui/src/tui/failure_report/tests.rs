@@ -1440,3 +1440,223 @@ fn excerpt_escapes_bidi_controls() {
         }
     }
 }
+
+/// R6-8, the grouping rows the old report pinned: a culprit's box holds
+/// what it took down (`+N more` past the names), then its log tail, whole
+/// when shorter than the cap, then how to read the whole log; a second
+/// culprit with no process behind it is its own box, its message only.
+#[test]
+fn box_groups_took_down_tail_and_log_row_per_culprit() {
+    let ws = tempfile::tempdir().expect("ws");
+    let short = FailureRecord {
+        exit: Some(ExitData {
+            code: Some(1),
+            signal: None,
+            status: "exit status: 1".into(),
+        }),
+        message_is_end: true,
+        failed_in: FailedIn::Exec,
+        took_down: Some(hcore::events::TookDownData {
+            named: ["//a:1", "//a:2", "//a:3", "//a:4", "//a:5"]
+                .map(str::to_owned)
+                .to_vec(),
+            total: 7,
+        }),
+        log: Some(slot(
+            &ws.path().join("short"),
+            Some("f"),
+            Some("f"),
+            "only line\n",
+        )),
+        left_behind: Some(LeftBehindData {
+            log_readable: Some(true),
+            ..LeftBehindData::default()
+        }),
+        ..target("//p:short", Diagnostic::new(Stage::Run, "exit status 1"))
+    };
+    let second = target(
+        "//web:gen",
+        Diagnostic::new(Stage::Run, "permission denied"),
+    );
+    let c = RenderCtx {
+        log_lines: 3,
+        mode: RenderMode::Report,
+        ..RenderCtx::default()
+    };
+    assert_eq!(
+        render_box(&short, &c),
+        "✗ //p:short · exit status 1\
+         \n  took down: //a:1, //a:2, //a:3, //a:4, //a:5 +2 more\
+         \n    ╭─[log · 1 line]\
+         \n  1 │ only line\
+         \n    ╰────\
+         \n  log: heph log //p:short\
+         \n"
+    );
+    assert_eq!(
+        render_box(&second, &c),
+        "✗ //web:gen\n  permission denied\n"
+    );
+}
+
+/// R6-8, I9's rows the old report pinned: heph's home is redacted from
+/// heph's message and from each log line, a sandbox removed as the default
+/// gets no row, and the one home path a report shows is the sandbox the
+/// user asked to keep.
+#[test]
+fn box_redacts_home_and_names_only_the_kept_sandbox() {
+    let home = tempfile::tempdir().expect("home");
+    let ws = tempfile::tempdir().expect("ws");
+    let h = home.path().display().to_string();
+    let removed = FailureRecord {
+        failed_in: FailedIn::Exec,
+        log: Some(slot(
+            &ws.path().join("a"),
+            Some("f"),
+            Some("f"),
+            &format!("error: {h}/sandbox/p/t/src/main.rs:3: bad\n"),
+        )),
+        ..target(
+            "//p:t",
+            Diagnostic::new(Stage::Run, format!("staging {h}/sandbox/ab/in: denied")),
+        )
+    };
+    let c = RenderCtx {
+        redact: Redact::heph_home(home.path()),
+        mode: RenderMode::Report,
+        ..RenderCtx::default()
+    };
+    assert_eq!(
+        render_box(&removed, &c),
+        "✗ //p:t\
+         \n  staging <heph home>/sandbox/ab/in: denied\
+         \n    ╭─[log · 1 line]\
+         \n  1 │ error: <heph home>/sandbox/p/t/src/main.rs:3: bad\
+         \n    ╰────\
+         \n"
+    );
+
+    let kept_at = format!("{h}/sandbox/p/__target_t");
+    let kept = FailureRecord {
+        left_behind: Some(LeftBehindData {
+            sandbox: Some(format!("{kept_at} (kept)")),
+            ..LeftBehindData::default()
+        }),
+        ..removed
+    };
+    let b = render_box(&kept, &c);
+    assert!(
+        b.ends_with(&format!("\n  sandbox: {kept_at} (kept)\n")),
+        "{b}"
+    );
+    assert_eq!(b.matches(&h).count(), 1, "{b}");
+}
+
+/// R6-8, D2's rows the old report pinned: the message names workspace
+/// paths relative and escapes control bytes, through a symlinked root
+/// too, while the log line keeps the path the tool printed; with no
+/// workspace, nothing is rewritten. Both modes.
+#[test]
+fn box_message_relative_log_line_as_printed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let real = tmp.path().join("real");
+    std::fs::create_dir_all(real.join("a")).expect("mkdir");
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let real = std::fs::canonicalize(&real).expect("canonical");
+    let file = real.join("a/BUILD").display().to_string();
+    let rec = FailureRecord {
+        failed_in: FailedIn::Exec,
+        log: Some(slot(
+            &tmp.path().join("slot"),
+            Some("f"),
+            Some("f"),
+            &format!("{file}:1: tool said so\n"),
+        )),
+        ..target(
+            "//p:t",
+            Diagnostic::new(Stage::Run, format!("reading {file}: denied\x1b[2J")),
+        )
+    };
+    let rows = |rel: WorkspaceRel, mode| {
+        render_box(
+            &rec,
+            &RenderCtx {
+                rel,
+                mode,
+                ..RenderCtx::default()
+            },
+        )
+    };
+    for mode in MODES {
+        for root in [real.as_path(), link.as_path()] {
+            assert_eq!(
+                rows(WorkspaceRel::workspace(root), mode),
+                format!(
+                    "✗ //p:t\
+                     \n  reading a/BUILD: denied\\x1b[2J\
+                     \n    ╭─[log · 1 line]\
+                     \n  1 │ {file}:1: tool said so\
+                     \n    ╰────\
+                     \n"
+                ),
+                "{root:?} {mode:?}"
+            );
+        }
+        let b = rows(WorkspaceRel::default(), mode);
+        assert!(b.contains(&format!("\n  reading {file}: denied")), "{b}");
+    }
+}
+
+/// R6-8, the CI box the line backend prints once (live, or at the end
+/// when it was not printed live): the tail numbered by the log's own
+/// lines, the slot's log path, the fixes row, and `log: heph log` last;
+/// the engine's answer moves only that last row.
+#[test]
+fn line_box_rows_tail_full_log_fixes_then_log_last() {
+    let ws = tempfile::tempdir().expect("ws");
+    let log = slot(
+        &ws.path().join("s"),
+        Some("f"),
+        Some("f"),
+        "first\nlast words\n",
+    );
+    let path = log.path.clone().expect("path");
+    let mut rec = FailureRecord {
+        failed_in: FailedIn::Exec,
+        log: Some(log),
+        left_behind: Some(LeftBehindData {
+            log_path: Some(path.clone()),
+            log_readable: Some(true),
+            fixes: Some(hcore::events::FixesData::NotWritten {
+                reason: "killed by signal 9".to_owned(),
+            }),
+            ..LeftBehindData::default()
+        }),
+        ..target("//web:lint", Diagnostic::new(Stage::Run, "boom"))
+    };
+    let c = ctx(ws.path(), RenderMode::Line);
+    let rows = render_box(&rec, &c);
+    assert_eq!(
+        rows,
+        format!(
+            "✗ //web:lint\
+             \n  boom\
+             \n    ╭─[log · 2 lines]\
+             \n  1 │ first\
+             \n  2 │ last words\
+             \n    ╰────\
+             \n  full log: {path}\
+             \n  fixes not written: killed by signal 9\
+             \n  log: heph log //web:lint\
+             \n"
+        )
+    );
+    if let Some(l) = rec.left_behind.as_mut() {
+        l.log_readable = Some(false);
+    }
+    assert_eq!(
+        render_box(&rec, &c),
+        rows.replace("  log: heph log //web:lint\n", "  log: none kept\n")
+    );
+}
