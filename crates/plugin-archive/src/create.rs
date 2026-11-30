@@ -271,7 +271,7 @@ impl ManagedDriver for Driver {
                     .map(|r#ref| Input {
                         r#ref,
                         mode: InputMode::Standard,
-                        origin: InputOrigin::Unspecified,
+                        origin: InputOrigin::Deps,
                         origin_id: DEPS_ORIGIN.to_string(),
                         annotations: BTreeMap::new(),
                         hashed: true,
@@ -558,6 +558,10 @@ mod tests {
         let refs: Vec<String> = def.inputs.iter().map(|i| i.r#ref.r#ref.format()).collect();
         assert_eq!(refs, ["//other:a", "//pkg:b"], "sorted");
         assert!(def.inputs.iter().all(|i| i.hashed));
+        assert!(
+            def.inputs.iter().all(|i| i.origin == InputOrigin::Deps),
+            "a failure names `deps`"
+        );
         assert!(matches!(
             &def.outputs[0].paths[0].content,
             Content::FilePath(p) if p == "pkg/bundle.tar.gz"

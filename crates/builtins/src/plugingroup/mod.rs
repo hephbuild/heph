@@ -158,7 +158,7 @@ impl hplugin::driver::Driver for Driver {
                     annotations: std::collections::BTreeMap::new(),
                     hashed: true,
                     runtime: true,
-                    origin: InputOrigin::Unspecified,
+                    origin: InputOrigin::Deps,
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -475,6 +475,13 @@ mod tests {
         assert_eq!(res.target_def.inputs.len(), 2);
         assert_eq!(res.target_def.inputs[0].r#ref.r#ref.format(), "//pkg:a");
         assert_eq!(res.target_def.inputs[1].r#ref.r#ref.format(), "//pkg:b");
+        assert!(
+            res.target_def
+                .inputs
+                .iter()
+                .all(|i| i.origin == InputOrigin::Deps),
+            "a failure names `deps`"
+        );
         assert!(res.target_def.transparent);
     }
 

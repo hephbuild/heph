@@ -518,7 +518,7 @@ impl ManagedDriver for Driver {
                 Ok(Input {
                     r#ref: TargetAddr::parse(d, &pkg)?,
                     mode: InputMode::Standard,
-                    origin: InputOrigin::Unspecified,
+                    origin: InputOrigin::Deps,
                     origin_id: format!("devenv|{i}"),
                     annotations: BTreeMap::new(),
                     hashed: true,
@@ -1307,6 +1307,45 @@ mod log_tests {
             .await
             .expect("parse")
             .target_def
+    }
+
+    /// Each of `deps` is an input a failure names as declared in `deps`.
+    #[tokio::test]
+    async fn deps_are_inputs_declared_in_deps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let driver = fake(dir.path(), "exit 0");
+        let parse = ParseRequest {
+            request_id: "test".to_string(),
+            target_spec: Arc::new(hplugin::provider::TargetSpec {
+                addr: hmodel::htaddr::parse_addr("//pkg:env").expect("addr"),
+                driver: "devenv_runner".to_string(),
+                config: std::collections::HashMap::from([(
+                    "deps".to_string(),
+                    hcore::htvalue::Value::List(vec![
+                        hcore::htvalue::Value::String(":a".to_string()),
+                        hcore::htvalue::Value::String("//other:b".to_string()),
+                    ]),
+                )]),
+                ..Default::default()
+            }),
+        };
+        let def = driver
+            .parse(parse, &StdCancellationToken::new())
+            .await
+            .expect("parse")
+            .target_def;
+        let got: Vec<(String, InputOrigin)> = def
+            .inputs
+            .iter()
+            .map(|i| (i.r#ref.r#ref.format(), i.origin))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("//pkg:a".to_string(), InputOrigin::Deps),
+                ("//other:b".to_string(), InputOrigin::Deps),
+            ]
+        );
     }
 
     /// Run `driver`; returns the result and what reached the request's stdout
