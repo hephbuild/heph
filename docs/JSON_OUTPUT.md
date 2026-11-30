@@ -415,6 +415,11 @@ does not evaluate still leaves that package a gap.
   exited 0, as for a target with no failure recorded; a script that read
   exit 0 as "no failure" must now tell exit 1 apart (see "An address that
   does not exist").
+- `heph inspect deps --json` gains `missing` on each element: null when the
+  ref resolves, set when it names no target. A target with a declared dep
+  that does not exist still lists every dep, then exits 1. A consumer that
+  ignores fields it does not know needs no change for the field, but must
+  not read exit 1 as "no list" (see `heph inspect deps`).
 - A cancelled command (Ctrl-C, SIGTERM or SIGHUP) exits 130, also when a
   failure had already failed it. It exited 1. A cancel that `--fail-fast` made
   after a failure is not a user's, and exits 1.
