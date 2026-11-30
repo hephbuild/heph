@@ -262,7 +262,9 @@ pub struct SlotManifest {
     pub failed_at: u64,
     /// This fill's id, a uuid minted per fill (P12): what a record's log
     /// reference is compared against to tell the slot was since replaced.
-    /// `None` in a slot from an older heph. Never hashed.
+    /// Every fill writes one; `None` only in a manifest that omits it, whose
+    /// log is then shown with no claim about whose it is. (An older heph's
+    /// slot is version 1 and not read at all.) Never hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_id: Option<String>,
     /// For a source file's slot ([`SlotFor::File`]): the packages whose
@@ -272,8 +274,9 @@ pub struct SlotManifest {
     pub packages: Vec<String>,
     /// For a source file's slot: the provider whose evaluation of the file
     /// failed. Only a target that provider resolves clears the slot through
-    /// [`packages`](Self::packages). `None` in a slot from an older heph,
-    /// which any provider's target clears.
+    /// [`packages`](Self::packages). Every file slot's fill writes one;
+    /// `None` only in a manifest that omits it, which any provider's target
+    /// clears.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// The run wrote nothing: its log was 0 bytes long, by the file's
@@ -2415,7 +2418,7 @@ mod tests {
         let slot_for = r#""slot_for":{"kind":"target","package":"p","name":"a"}"#;
         let old = format!(r#"{{"version":2,{slot_for},"hashin":"h","failed_at":7}}"#);
         std::fs::write(dir.join(MANIFEST), old).expect("m");
-        let m = slots.read(&a).expect("an older heph's slot reads");
+        let m = slots.read(&a).expect("a manifest with no fill id reads");
         assert_eq!(
             (m.hashin.as_deref(), m.fill_id, m.failed_at),
             (Some("h"), None, 7)
@@ -3048,8 +3051,8 @@ mod tests {
     /// provider that failed on it. That provider resolving a target of one of
     /// them clears it (rule b: the package evaluated, its loaded files with
     /// it), a target of another package does not, and a slot listing no
-    /// package stays. A slot from an older heph (no provider) is cleared by
-    /// any provider's target.
+    /// package stays. A manifest naming no provider (which no fill writes)
+    /// is cleared by any provider's target.
     #[tokio::test]
     async fn clear_takes_the_file_slots_of_the_targets_package() {
         let home = tempfile::tempdir().expect("home");

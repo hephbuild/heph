@@ -202,10 +202,11 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
                 facts.log_replaced,
             )
         }
-        // A slot from an older heph, which kept no diagnostic.
+        // A slot whose `diagnostic.json` is missing (its write never
+        // landed), or not one this heph reads (another version or fill).
         None => (
             if before_run { Stage::Eval } else { Stage::Run },
-            "no diagnostic kept (the slot is from an older heph)".to_owned(),
+            "no diagnostic kept (the slot's diagnostic.json is missing or unreadable)".to_owned(),
             None,
             Vec::new(),
             Vec::new(),
@@ -458,7 +459,7 @@ mod tests {
         assert_eq!(
             render_text(&view),
             format!(
-                "failure: //web:lint (run stage): no diagnostic kept (the slot is from an older heph)\n\
+                "failure: //web:lint (run stage): no diagnostic kept (the slot's diagnostic.json is missing or unreadable)\n\
                  slot: {}\nlog: {}\nout: {}\n",
                 dir.display(),
                 dir.join(LOG).display(),
@@ -611,7 +612,7 @@ mod tests {
                 "file": null,
                 "slot": dir,
                 "stage": "run",
-                "message": "no diagnostic kept (the slot is from an older heph)",
+                "message": "no diagnostic kept (the slot's diagnostic.json is missing or unreadable)",
                 "location": null,
                 "hints": [],
                 "causes": [],

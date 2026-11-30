@@ -84,8 +84,8 @@ manifest. A failure's record names its log by that id, so a reader holding an
 older record can tell the slot was since filled by a newer failed run
 (`log replaced by a newer failed run`) or cleared (`log cleared (…); re-run
 to regenerate`), and never
-shows the newer run's log as the older one's. A slot from an older heph has no
-fill id: its log is shown with no claim about whose it is.
+shows the newer run's log as the older one's. An older heph writes no fill id:
+a slot it filled since reads, to a record that names one, as replaced.
 
 `hashin`, the run's revision, is `null` for a failure before the run (which has
 none) and for an invocation (never hashed).
@@ -403,8 +403,9 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
 
 - `stage` is one of `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config`
   or `cli`, and `message` is the failure on one line. Neither is ever `null`;
-  a slot written by an older heph, with no `diagnostic.json`, gets `run` (or
-  `eval` for a file's slot) and a message that says so. The message and the
+  a slot whose `diagnostic.json` is missing (its write never landed) or not
+  one this heph reads (another version or fill) gets `run` (or `eval` for a
+  failure before the run) and a message that says so. The message and the
   hints' wording are not contract.
 - `location` is where in a source file it was raised, the file
   workspace-relative. `truncated` says a cap cut something from the record.
@@ -583,8 +584,9 @@ This changes what existing targets do.
 - **An older heph's gc removes the slots of failures before the run.** A slot
   holding only `diagnostic.json`, one whose `hashin` is `null`, and a BUILD
   file's `file:` slot all read as litter to a heph from before fill ids, and
-  its `heph tool gc` deletes them. A newer heph reads an older heph's slots as
-  they were (no fill id, no diagnostic).
+  its `heph tool gc` deletes them. A newer heph does not read an older heph's
+  slots at all: their manifest is version 1 (see "The manifest and the
+  diagnostic").
 
 ## Hashing
 

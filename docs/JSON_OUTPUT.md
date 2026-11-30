@@ -369,6 +369,14 @@ does not evaluate still leaves that package a gap.
   replaces `blocked_by`, and names the nearest culprit, not the failed
   dependency at the far end of the chain.
 - `root`, `root_file`, `more`, `path`, `selected` and `file` are added.
+- What a failure says is added, as fields any contract may add: on `run`,
+  `stage`, `location`, `hints`, `causes`, `truncated`, `log_replaced`,
+  `streamed`, `error_is_end`, `error_without_end` and `path_elided`, and the
+  `cache` value `"none"` (a `cache = False` target that ran); on `heph inspect
+  failure --json`, `file`, `stage`, `message`, `location`, `hints`, `causes`,
+  `truncated`, `message_is_end`, `message_without_end`, `log_lines` and
+  `log_replaced`. A consumer that ignores fields it does not know needs no
+  change for them.
 - A culprit the selector did not match is now written, with
   `selected: false`. A consumer that wants only what it asked for filters on
   `.selected`.
@@ -437,13 +445,13 @@ has the example).
 | `addr` | the target's address; null on a source file's record |
 | `file` | the workspace-relative file that did not evaluate; null on a target's record |
 | `slot` | the failure slot's directory, absolute |
-| `stage` | `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; never null. Synthetic on a slot from an older heph, which kept no record: `run` when the target ran, else `eval` |
-| `message` | what went wrong, on one line; never null. Its wording is not contract. Synthetic on a slot from an older heph: `no diagnostic kept (the slot is from an older heph)` |
+| `stage` | `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; never null. Synthetic on a slot whose `diagnostic.json` is missing (its write never landed) or not one this heph reads (another version or fill): `run` when the target ran, else `eval` |
+| `message` | what went wrong, on one line; never null. Its wording is not contract. Synthetic on such a slot (see `stage`): `no diagnostic kept (the slot's diagnostic.json is missing or unreadable)` |
 | `location` | `{file, line, col}` in a source file; `line` and `col` are both null when it names the file alone; null when it names no place |
 | `hints` | `[{kind, text}]`; a hint's wording is not contract |
 | `causes` | what `message` rests on, each on one line, as on a `run --json` record; a cause's wording is not contract |
 | `truncated` | a cap cut something from the record |
-| `message_is_end` | `message` says how the process ended and nothing else, as `run --json`'s `error_is_end`; false on a slot from an older heph |
+| `message_is_end` | `message` says how the process ended and nothing else, as `run --json`'s `error_is_end`; false on a slot with no `diagnostic.json` this heph reads (see `stage`) |
 | `message_without_end` | when `message` says how the process ended beside other words, those words without the end, on one line, as `run --json`'s `error_without_end`; null otherwise. Its wording is not contract |
 | `hashin` | the input hash of the run that failed; null for a failure before the run |
 | `failed_at` | when it failed, ms since the Unix epoch; null for a failure before the run |
