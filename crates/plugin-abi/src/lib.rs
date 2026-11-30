@@ -52,18 +52,19 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// outcome, the supervisor's replies and a runner `prepare` reply carry the
 /// error as an encoded `Error`, the one shape every seam error crosses in
 /// (a layout change). Each comes back to the host as the plugin's error, so
-/// none carries a host diagnostic typed: it crosses as its frame.
-/// `Input.origin` (7, `InputOrigin`, #697) says where the
-/// target declared an input, for blame to name; absent or `UNSPECIFIED` is
-/// "not said", so is an unknown value (it never fails the decode), and it
-/// reaches no hash.
-/// A 0.21
+/// none carries a host diagnostic typed: it crosses as its frame. A 0.21
 /// plugin's error would decode as an empty chain, so `MIN_PLUGIN_ABI` rises to
 /// 0.22.0 and every plugin is rebuilt. Every plugin the host now loads reads
 /// `cancel_key` (0.19.1) and `log_capture` (0.21.1), so the host sends both
 /// unconditionally and no longer checks the plugin's ABI for them;
 /// `LOG_CAPTURE_SINCE` and `CANCEL_KEY_SINCE` are removed from this crate's
 /// public API (an in-source break for a crate that named them).
+///
+/// Also in 0.22.0: `Input.origin` (7, `InputOrigin`) says where the target
+/// declared an input, for a failure of it to name. Display only, it reaches
+/// no hash. Absent, `UNSPECIFIED` or a value the receiver does not know is
+/// "not said": an unknown value never fails the decode, and a failure names
+/// no option.
 ///
 /// 0.21.3 (additive, a patch): host paths.
 /// `RunResponse.host_paths` / `ManagedRunResponse.host_paths` (2, `repeated
