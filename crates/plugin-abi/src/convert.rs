@@ -1996,7 +1996,8 @@ pub enum Typed {
     Diagnostic,
     /// The [`CycleError`](hplugin::error::CycleError).
     Cycle,
-    /// The [`CancelledError`](hplugin::error::CancelledError).
+    /// The [`CancelledError`](hplugin::error::CancelledError), or a
+    /// [`TargetFailure`](hplugin::error::TargetFailure) recorded as cancelled.
     Cancelled,
 }
 
@@ -2005,7 +2006,11 @@ impl Typed {
         match self {
             Typed::Diagnostic => f.downcast_ref::<Diagnostic>().is_some(),
             Typed::Cycle => f.downcast_ref::<hplugin::error::CycleError>().is_some(),
-            Typed::Cancelled => f.downcast_ref::<hplugin::error::CancelledError>().is_some(),
+            Typed::Cancelled => {
+                f.downcast_ref::<hplugin::error::CancelledError>().is_some()
+                    || f.downcast_ref::<hplugin::error::TargetFailure>()
+                        .is_some_and(|t| t.record.cancelled)
+            }
         }
     }
 
@@ -2287,11 +2292,13 @@ pub const UNSPECIFIED_ERROR: &str = "unspecified error: the plugin seam carried 
 /// plugin builds (a deep one is tens of frames).
 pub const CHAIN_FRAMES_CAP: usize = 64;
 
-/// The most bytes [`rebuild_chain`] keeps of a chain's texts in all: 256 KiB,
-/// so an untyped chain (a plugin's own multi-line output, kept as sent) keeps
-/// as much as a log tail does. A bounded chain is under it already:
+/// The most bytes [`rebuild_chain`] keeps of a chain's texts in all: the
+/// failure log tail's cap
+/// ([`TAIL_MAX_BYTES`](hcore::failure_log::TAIL_MAX_BYTES)), so an untyped
+/// chain (a plugin's own multi-line output, kept as sent) keeps as much as a
+/// log tail does. A bounded chain is under it already:
 /// [`CHAIN_FRAMES_CAP`] × 2 lists × [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP).
-pub const CHAIN_BYTES_CAP: usize = 256 * 1024;
+pub const CHAIN_BYTES_CAP: usize = hcore::failure_log::TAIL_MAX_BYTES;
 
 /// One link of a chain [`rebuild_chain`] puts back.
 enum Link {

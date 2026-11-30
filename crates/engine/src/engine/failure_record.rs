@@ -458,6 +458,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
     let Diagnostic {
         stage: _,
         truncated: _,
+        restates_source: _,
         addr,
         message,
         location,
