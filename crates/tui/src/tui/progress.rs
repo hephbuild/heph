@@ -2942,12 +2942,14 @@ fn slot_tail(
 }
 
 /// `block` followed by the box's last rows, so the end of the run need not
-/// print the box. Not redacted: they are paths to open and commands to run,
-/// which the box prints whole too.
+/// print the box. The paths are not redacted: they are paths to open and
+/// commands to run, which the box prints whole too. What failed after the
+/// exit is error text, worded as the box words it (`ctx`).
 fn with_left_behind(
     mut block: String,
     addr: &str,
     left_behind: Option<&hcore::events::LeftBehindData>,
+    ctx: &crate::tui::failure_report::RenderCtx,
 ) -> String {
     if let Some(left) = left_behind {
         let rows = crate::tui::failure_rows::left_behind_rows_in(
@@ -2955,6 +2957,7 @@ fn with_left_behind(
             left,
             true,
             crate::tui::failure_rows::LogRow::Show(None),
+            |s| crate::tui::text::message(s, &ctx.redact, &ctx.rel).into_owned(),
         );
         if !rows.is_empty() {
             block.push('\n');
@@ -3246,6 +3249,7 @@ impl CIAppView for CiProgressView {
                         ),
                         &addr.format(),
                         left_behind.as_deref(),
+                        &self.render_ctx(),
                     ),
                 };
                 self.print_box(&block);

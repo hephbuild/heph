@@ -281,7 +281,10 @@ pub fn cause_frames(e: &anyhow::Error) -> Vec<String> {
 /// host said): these frames are the host's words.
 ///
 /// A diagnostic that says the frames under it itself
-/// ([`Diagnostic::restates_source`]) has none: they are not causes.
+/// ([`Diagnostic::restates_source`]) has none: they are not causes. Nor is
+/// what failed after the exit
+/// ([`is_after_exit_frame`](crate::error::is_after_exit_frame)), wherever
+/// it sits: the record tells it in a line of its own (U43).
 ///
 /// At most [`CAUSES_CAP`] are formatted; [`diagnostic_causes_bounded`] also
 /// counts the rest.
@@ -302,9 +305,11 @@ pub fn diagnostic_causes_bounded(e: &anyhow::Error, cap: usize) -> (Vec<String>,
     let mut more = 0;
     match frames.next().and_then(|f| f.downcast_ref::<Diagnostic>()) {
         Some(d) if !d.restates_source => {
-            for f in
-                frames.filter(|f| !is_internal_frame(f) && !crate::error::MissingDep::says(e, f))
-            {
+            for f in frames.filter(|f| {
+                !is_internal_frame(f)
+                    && !crate::error::is_after_exit_frame(f)
+                    && !crate::error::MissingDep::says(e, f)
+            }) {
                 if kept.len() < cap {
                     let text = frame_text(&f);
                     if !text.is_empty() {

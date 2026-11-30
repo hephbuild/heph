@@ -28,7 +28,7 @@ use hplugin::diagnostic::{
 };
 use hplugin::error::{
     Culprit, FailureLog, FrozenCheckError, MissingDep, ProcessFailed, RemoteProcessFailed,
-    RevisionChangedError, TargetFailure,
+    RevisionChangedError, TargetFailure, is_after_exit_frame,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -147,6 +147,12 @@ pub(crate) fn scrub_line(text: &str, scrub: &Scrub) -> String {
 /// record, marked `surface_top`, scrubbed and bounded again here: the facts
 /// it carries are the inner run's, which this chain no longer holds.
 ///
+/// What failed after the exit ([`is_after_exit_frame`]) is never in the
+/// record's message, with a diagnostic or without: it is in its typed
+/// fields alone (`left_behind.outputs_not_kept`, the write-back's `cause`
+/// and `detail`), which every renderer says in a row or a line of its own,
+/// once (U43).
+///
 /// `path` is left empty: the request fills it.
 pub(crate) fn compact(
     e: &anyhow::Error,
@@ -168,38 +174,6 @@ pub(crate) fn compact_as(
     culprit: Option<&Culprit>,
     entry: Option<&Addr>,
     scrub: &Scrub,
-) -> FailureRecord {
-    compact_with(e, culprit, entry, scrub, AfterExit::Keep)
-}
-
-/// Whether a message [`own_message`] builds says what failed after the
-/// exit ([`is_after_exit_frame`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AfterExit {
-    /// The record's: the box says it as part of its message.
-    Keep,
-    /// The streamed line's ([`exec_failure`]): the lines of its own say it
-    /// (U43), so the line saying it too would tell it twice (CQ B1).
-    Leave,
-}
-
-/// A frame naming what failed after the process's exit, which the driver
-/// may have joined to the run's error inside its run: a `failure_out` it
-/// could not keep, fixes it could not collect or write.
-fn is_after_exit_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
-    f.downcast_ref::<hplugin::error::FailureOutNotKept>()
-        .is_some()
-        || f.downcast_ref::<hplugin::error::FixesNotWrittenWhy>()
-            .is_some()
-}
-
-/// [`compact_as`], its message saying what failed after the exit or not.
-fn compact_with(
-    e: &anyhow::Error,
-    culprit: Option<&Culprit>,
-    entry: Option<&Addr>,
-    scrub: &Scrub,
-    after_exit: AfterExit,
 ) -> FailureRecord {
     let needles = scrub.needles();
     let clean = |s: &str| scrub_text(needles.as_ref(), s).into_owned();
@@ -257,14 +231,7 @@ fn compact_with(
                     Some(Culprit::Target(_)) => Stage::Run,
                 })
             };
-            let own = own_message(
-                e,
-                culprit,
-                &mut causes,
-                &mut more_causes,
-                end.as_deref(),
-                after_exit,
-            );
+            let own = own_message(e, culprit, &mut causes, &mut more_causes, end.as_deref());
             end_in = own.end;
             let mut d = Diagnostic::new(stage, own.message);
             // The declaration the message names, for a renderer to point at.
@@ -398,7 +365,7 @@ fn compact_with(
     // Only under a reason the line explains: a refusal under the moved
     // source, an error under the failed write. Under `--frozen` (or a
     // signal) nothing was attempted, so a collect's error is not put under
-    // it (CQ M1); the box's message still says it.
+    // it (CQ M1), and the record does not say it.
     if let Some(why) = downcast_chain_ref::<hplugin::error::FixesNotWrittenWhy>(e)
         && downcast_chain_ref::<FailureSlot>(e).is_some_and(|s| {
             matches!(
@@ -422,7 +389,6 @@ fn compact_with(
             *cause = Some(hcore::events::NotWrittenCause::Unknown);
         }
     }
-
     bound(scrubbed(rec, &clean))
 }
 
@@ -487,8 +453,8 @@ fn exec_facts(e: &anyhow::Error) -> (Option<ExitData>, Option<hcore::events::Tim
 /// diagnostic as [`compact`] will record them (it is compact's, scrubbed of
 /// `scrub`), [`FailedIn::Exec`]. Enough for the line a streamed run gets
 /// (`tui::failure_report::streamed_exec_line`), which shows a driver's own
-/// diagnostic and hints, since no box will. Its message leaves out what the
-/// driver joined to the error about what failed after the exit
+/// diagnostic and hints, since no box will. Its message, like every
+/// record's, leaves out what failed after the exit
 /// ([`is_after_exit_frame`]): the record's lines of its own tell that, once
 /// (U43, CQ B1). `None` when the run failed some other way, or was stopped:
 /// a stop is no failure.
@@ -500,13 +466,7 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
     if exit.is_none() && timed_out.is_none() {
         return None;
     }
-    let full = compact_with(
-        e,
-        Some(&Culprit::Target(addr.clone())),
-        Some(addr),
-        scrub,
-        AfterExit::Leave,
-    );
+    let full = compact(e, &Culprit::Target(addr.clone()), addr, scrub);
     let mut rec = FailureRecord::new(full.diagnostic);
     rec.exit = full.exit;
     rec.timed_out = full.timed_out;
@@ -535,21 +495,23 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
 /// A frame that names `culprit` as its own subject, typed ([`RevisionChangedError`]),
 /// is said without it: the record names the culprit already.
 ///
-/// Under [`AfterExit::Leave`], a frame naming what failed after the exit is
-/// left out. So is a not-found a [`MissingDep`] on `e` already says
-/// ([`MissingDep::says`]).
+/// A frame naming what failed after the exit ([`is_after_exit_frame`]) is
+/// left out: the record carries it typed (U43). So is a not-found a
+/// [`MissingDep`] on `e` already says ([`MissingDep::says`]).
 fn own_message(
     e: &anyhow::Error,
     culprit: Option<&Culprit>,
     causes: &mut Vec<String>,
     more: &mut u32,
     end: Option<&str>,
-    after_exit: AfterExit,
 ) -> OwnMessage {
     let frames: Vec<(String, bool)> = hcore::hmemoizer::frames(e)
         .into_iter()
-        .filter(|f| !hplugin::diagnostic::is_internal_frame(f) && !MissingDep::says(e, f))
-        .filter(|f| after_exit == AfterExit::Keep || !is_after_exit_frame(f))
+        .filter(|f| {
+            !hplugin::diagnostic::is_internal_frame(f)
+                && !is_after_exit_frame(f)
+                && !MissingDep::says(e, f)
+        })
         .map(|f| {
             let is_end = end.is_some()
                 && (f.downcast_ref::<ProcessFailed>().is_some()
@@ -1612,34 +1574,100 @@ mod tests {
         assert!(told.message_is_status(), "{told:?}");
     }
 
-    /// CQ B1: what the driver recorded inside its run about what failed
+    /// CQ B1, U43: what the driver recorded inside its run about what failed
     /// after the exit (a `failure_out` it could not keep, fixes it could not
-    /// collect) is told by the lines of its own (U43), never also under the
-    /// streamed line: the wrapper's record leaves those frames out, so a
-    /// plain exit's message is still the status. The full record keeps
-    /// them, for the box a run that did not stream gets.
+    /// write) is never in a record's message, the streamed line's or the
+    /// box's, with a diagnostic or without: it is in the record's typed
+    /// fields alone, which the lines and rows of their own say once. A plain
+    /// exit's message stays the status.
     #[test]
     fn exec_failure_leaves_out_what_failed_after_the_exit() {
-        use hplugin::error::{FailureOutNotKept, FixesNotWrittenWhy};
-        let e = anyhow::Error::new(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))))
-            .context(FixesNotWrittenWhy::WriteFailed(
-                "create output tar: Not a directory".into(),
-            ))
-            .context(FailureOutNotKept(
-                "create output tar: Not a directory".into(),
-            ))
-            .context(hplugin::diagnostic::DriverCall("driver run"));
-        let told = exec_failure(&addr("//p:t"), &e, &Scrub::default()).expect("a process failure");
+        use hplugin::error::{
+            FailureFixes, FailureOutNotKept, FixesNotWritten, FixesNotWrittenWhy,
+        };
+        let not_kept = "create output tar: Not a directory";
+        let slot = |why| FailureSlot {
+            fixes: Some(FailureFixes::NotWritten(why)),
+            ..FailureSlot::default()
+        };
+        let exited =
+            || anyhow::Error::new(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))));
+        let raised = || {
+            anyhow::Error::new(Diagnostic::new(Stage::Run, "go vet found 2 issues"))
+                .context(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))))
+        };
+        // (case, error, its message, the fixes detail the record carries)
+        let cases = [
+            (
+                "write failed, no diagnostic",
+                exited()
+                    .context(slot(FixesNotWritten::WriteFailed))
+                    .context(FixesNotWrittenWhy::WriteFailed("permission denied".into()))
+                    .context(FailureOutNotKept(not_kept.into()))
+                    .context(hplugin::diagnostic::DriverCall("driver run")),
+                "exit status 1",
+                "permission denied",
+            ),
+            (
+                "refused, no diagnostic",
+                exited()
+                    .context(slot(FixesNotWritten::MovedSource))
+                    .context(FixesNotWrittenWhy::Refused("p/src.txt changed".into()))
+                    .context(FailureOutNotKept(not_kept.into())),
+                "exit status 1",
+                "p/src.txt changed",
+            ),
+            (
+                "write failed, diagnostic",
+                raised()
+                    .context(slot(FixesNotWritten::WriteFailed))
+                    .context(FixesNotWrittenWhy::WriteFailed("permission denied".into()))
+                    .context(FailureOutNotKept(not_kept.into())),
+                "go vet found 2 issues",
+                "permission denied",
+            ),
+            (
+                "refused, diagnostic",
+                raised()
+                    .context(slot(FixesNotWritten::MovedSource))
+                    .context(FixesNotWrittenWhy::Refused("p/src.txt changed".into()))
+                    .context(FailureOutNotKept(not_kept.into())),
+                "go vet found 2 issues",
+                "p/src.txt changed",
+            ),
+        ];
+        for (case, e, message, detail) in cases {
+            let told =
+                exec_failure(&addr("//p:t"), &e, &Scrub::default()).expect("a process failure");
+            let full = of(&e);
+            for rec in [&told, &full] {
+                assert_eq!(rec.diagnostic.message, message, "{case}: {rec:?}");
+                assert!(
+                    rec.causes.iter().all(|c| !c.contains("not kept")
+                        && !c.contains("not written")
+                        && !c.contains(detail)),
+                    "{case}: {rec:?}"
+                );
+            }
+            // The facts are in the full record's fields.
+            let left = full.left_behind.as_ref().expect("left behind");
+            assert_eq!(left.outputs_not_kept.as_deref(), Some(not_kept), "{case}");
+            assert!(
+                matches!(
+                    &left.fixes,
+                    Some(hcore::events::FixesData::NotWritten { detail: Some(d), .. })
+                        if d == detail
+                ),
+                "{case}: {left:?}"
+            );
+        }
+        let told = exec_failure(
+            &addr("//p:t"),
+            &exited().context(FailureOutNotKept(not_kept.into())),
+            &Scrub::default(),
+        )
+        .expect("a process failure");
         assert!(told.message_is_status(), "{told:?}");
-        assert_eq!(told.diagnostic.message, "exit status 1");
-
-        let full = of(&e);
-        assert!(!full.message_is_status(), "{full:?}");
-        assert!(
-            full.diagnostic.message.contains("failure_out not kept")
-                && full.diagnostic.message.contains("create output tar"),
-            "{full:?}"
-        );
     }
 
     /// RUN-07: a spawn `ENOENT`'s hint rides the error as `RunHints`. The
@@ -1782,12 +1810,9 @@ mod tests {
                 "y".repeat(2 * CAUSE_CAP)
             )));
         let rec = of(&failed);
-        assert!(
-            rec.diagnostic
-                .message
-                .contains("in_place fixes not written: create output tar"),
-            "the box's message names it: {}",
-            rec.diagnostic.message
+        assert_eq!(
+            rec.diagnostic.message, "exit status 1",
+            "the fact is in its field, not the message"
         );
         let Some(hcore::events::FixesData::NotWritten {
             detail: Some(detail),

@@ -94,9 +94,16 @@ pub struct RunFailure {
     /// Its `failure_out` matches; null when none matched.
     #[serde(serialize_with = "output::ser::opt_path")]
     pub out: Option<PathBuf>,
+    /// Why its `failure_out` matches were not kept, on one line; null when
+    /// they were kept or there were none to keep. Its wording is not
+    /// contract.
+    pub not_kept: Option<String>,
     /// The list of files an `in_place` write-back changed; null when none.
     #[serde(serialize_with = "output::ser::opt_path")]
     pub fixes: Option<PathBuf>,
+    /// Why its `in_place` write-back wrote nothing (`cause`, `detail`);
+    /// null when it wrote, or had nothing to write.
+    pub fixes_not_written: Option<crate::commands::inspect::failure::FixesNotWritten>,
 }
 
 /// `heph run --json`: one element per matched target and per culprit, in
@@ -447,6 +454,19 @@ impl Fold {
             .credential_walk
             .as_ref()
             .map(|w| CredentialWalk::of(w, |s| self.line(s)));
+        // What failed after the exit, typed: held in `failure` until
+        // `complete` adds the slot's parts to it.
+        let (not_kept, fixes_not_written) =
+            crate::commands::inspect::failure::after_exit(rec, |s| self.line(s));
+        if not_kept.is_some() || fixes_not_written.is_some() {
+            entry.failure = Some(RunFailure {
+                log: None,
+                out: None,
+                not_kept,
+                fixes: None,
+                fixes_not_written,
+            });
+        }
     }
 
     /// Fold one event; the entries it completes, in order.
@@ -879,7 +899,17 @@ impl Sources<'_> {
             return Ok(());
         }
         if failed && self.out.wants(RunEntry::FAILURE) {
-            entry.failure = failure_of(self.engine, &addr)?;
+            // The fold's after-exit facts, from the event's record, kept
+            // over the slot's parts; alone when the slot is gone.
+            let facts = entry.failure.take();
+            entry.failure = match (failure_of(self.engine, &addr)?, facts) {
+                (Some(slot), Some(facts)) => Some(RunFailure {
+                    not_kept: facts.not_kept,
+                    fixes_not_written: facts.fixes_not_written,
+                    ..slot
+                }),
+                (slot, facts) => slot.or(facts),
+            };
         }
         if wants_outputs {
             entry.outputs = Some(self.output_paths(&addr).await?);
@@ -914,13 +944,18 @@ impl Sources<'_> {
     }
 }
 
-/// The failure slot of `addr`, as `heph inspect failure` reads it.
+/// The failure slot of `addr`, as `heph inspect failure` reads it: its
+/// parts. What failed after the exit is the event's record's, set by the
+/// fold ([`Fold::culprit_facts`]): the slot's `diagnostic.json` lands in the
+/// background, and may not be there yet.
 fn failure_of(engine: &Engine, addr: &Addr) -> anyhow::Result<Option<RunFailure>> {
     let view = crate::commands::inspect::failure::failure_view(engine.failure_slots(), addr)?;
     Ok(view.map(|v| RunFailure {
         log: v.log,
         out: v.out,
+        not_kept: None,
         fixes: v.fixes,
+        fixes_not_written: None,
     }))
 }
 
@@ -1307,7 +1342,9 @@ mod tests {
             failure: Some(RunFailure {
                 log: Some(PathBuf::from("/h/log.txt")),
                 out: None,
+                not_kept: None,
                 fixes: None,
+                fixes_not_written: None,
             }),
             stage: Some(Stage::Eval),
             location: SourceLoc::checked("p/BUILD".to_string(), 3, 1).ok(),

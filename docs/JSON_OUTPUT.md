@@ -257,18 +257,18 @@ Each record is output contract 2 (`heph version --json` reports
 | `duration_ms` | yes | from the start of its resolution to its end |
 | `exit_code` | yes | its process's exit code: 0 for `ran`, the code for a `failed` run; null when nothing ran or a signal ended it. Read from the run's structured exit status, never parsed out of the error text |
 | `timed_out` | yes | it failed because its run outlasted its `timeout` |
-| `error` | yes | why it failed, on one line; null on success and on `skipped`. Its wording is not contract |
+| `error` | yes | why it failed, on one line; null on success and on `skipped`. Never what failed after the process's exit (a `failure_out` not kept, fixes not written): `failure.not_kept` and `failure.fixes_not_written` carry those (see `docs/FAILURE_OUTPUTS.md`). Its wording is not contract |
 | `root` | yes | the culprit, when it is a target: on a failed culprit, the record itself; on `skipped`, the nearest culprit it depends on. Always an address. Null when the culprit is a file (`root_file` names it), and for `ran`, `cached` and `cancelled` |
 | `root_file` | yes | the culprit, when it is a source file that did not evaluate: on the file's own record, its `file`; on `skipped`, the nearest culprit it depends on. Always a workspace-relative path. Null when the culprit is a target, and for `ran`, `cached` and `cancelled`. Exactly one of `root` and `root_file` is set on a `failed` or `skipped` record that has a culprit, as `addr` and `file` are on every record |
 | `more` | yes | on `skipped`: how many culprits other than its own it also reaches; null elsewhere |
 | `path` | yes | on a failed culprit: a shortest chain of addresses from a requested target down to it (see below for when it can differ between runs). On `skipped`: from this target down to the address its culprit was recorded at. Inclusive at both ends; a culprit's is never elided, a skipped record's is elided as the text box elides one (see below); null elsewhere. **Not contiguous when `path_elided` is present**: the gap sits after the second element, so the second and third are not an edge |
 | `path_elided` | yes | on a `skipped` record whose `path` was elided: how many addresses were left out of its middle; absent otherwise |
 | `selected` | yes | the selector matched it. False only on a culprit written because something selected depends on it; a `file` record is never selected |
-| `failure` | yes | `{log, out, fixes}`, as `heph inspect failure`; null unless it failed running |
+| `failure` | yes | `{log, out, not_kept, fixes, fixes_not_written}`, as `heph inspect failure`; null unless it failed running |
 | `stage` | yes | on a failed culprit (a target or a file record): the stage of the build that raised it, `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; null elsewhere |
 | `location` | yes | on a failed culprit: `{file, line, col, stale}`, where in a source file it was raised, `file` workspace-relative, `line` and `col` 1-based, `col` counted in chars; `line` and `col` are both null when it names the file alone (a file that failed as a whole). A `parse` or `link` failure points at the target's declaration: the option that caused it, else the call. `file` can be a `.bzl`/`.star` file, for a target a macro declared. `stale` is true when the file changed since it was evaluated: `line:col` is where the declaration was then, and the text there now may be something else (the message ends `(file changed since evaluation)`). A record written before `stale` existed reads it as false. Null when it names no place, and elsewhere (`docs/FAILURE_OUTPUTS.md`) |
 | `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log`, `credential_source` (one per skipped source of `credential_walk`, in chain order, the same text as that source's `hint`) or `other`, and `text` is not contract. Empty elsewhere |
-| `causes` | yes | on a failed culprit: what its `error` rests on, each on one line, in order: an aggregate's members, or the frames under the failure's own diagnostic (a plugin's host-callback failure: what the host said), outermost first. Empty elsewhere. A cause's wording is not contract |
+| `causes` | yes | on a failed culprit: what its `error` rests on, each on one line, in order: an aggregate's members, or the frames under the failure's own diagnostic (a plugin's host-callback failure: what the host said), outermost first, never what failed after the process's exit (a `failure_out` not kept, fixes not written: see `docs/FAILURE_OUTPUTS.md`). Empty elsewhere. A cause's wording is not contract |
 | `truncated` | yes | on a failed culprit: a cap cut something from its record (the message, its causes, a source line); false elsewhere |
 | `log_replaced` | yes | on a failed culprit: a newer failed run filled its failure slot again, so the slot's log is no longer this failure's; false elsewhere |
 | `streamed` | yes | on a failed culprit: its run's output reached a terminal as it ran; false elsewhere |
@@ -316,6 +316,8 @@ wording of a line is not contract; its field is.
 | `(output not shown here: N lines · heph log //p:t)` | `streamed: true` |
 | `log replaced by a newer failed run` | `log_replaced: true` |
 | `full log:`, `outputs:`, `fixes written:` | `failure.log`, `failure.out`, `failure.fixes` |
+| `failure_out not kept: <why>` | `failure.not_kept` |
+| `fixes not written: <reason>` and the error under it | `failure.fixes_not_written`: its `cause` and `detail` |
 | `log: heph log //p:t` | the command itself; `failure.log` is the path |
 | `– //a:root skipped: //c:y failed` | a record with `outcome: "skipped"`, `root: "//c:y"` |
 | `stopped by --fail-fast: …` | the list is left open, without its `]` |
@@ -387,6 +389,10 @@ does not evaluate still leaves that package a gap.
   change for them.
 - `location` gains `stale`, on both: the file changed since it was
   evaluated, so `line` and `col` may no longer point at the place.
+- `failure` gains `not_kept` and `fixes_not_written`, and so does `heph
+  inspect failure --json`: why a `failure_out` was not kept, and why an
+  `in_place` write-back wrote nothing, typed. Neither is in `error` or
+  `message`.
 - A culprit the selector did not match is now written, with
   `selected: false`. A consumer that wants only what it asked for filters on
   `.selected`.
@@ -491,7 +497,7 @@ has the example).
 | `file` | the workspace-relative file that did not evaluate; null on a target's record |
 | `slot` | the failure slot's directory, absolute |
 | `stage` | `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; never null. Synthetic on a slot whose `diagnostic.json` is missing (its write never landed) or not one this heph reads (another version or fill): `run` when the target ran, else `eval` |
-| `message` | what went wrong, on one line; never null. Its wording is not contract. Synthetic on such a slot (see `stage`): `no diagnostic kept (the slot's diagnostic.json is missing or unreadable)` |
+| `message` | what went wrong, on one line; never null. Never what failed after the process's exit, as `error` on a `run --json` record: `not_kept` and `fixes_not_written` carry those. Its wording is not contract. Synthetic on such a slot (see `stage`): `no diagnostic kept (the slot's diagnostic.json is missing or unreadable)` |
 | `location` | `{file, line, col, stale}` in a source file, as on a `run --json` record (`line` and `col` both null when it names the file alone); null when it names no place |
 | `hints` | `[{kind, text}]`; a hint's wording is not contract |
 | `causes` | what `message` rests on, each on one line, as on a `run --json` record; a cause's wording is not contract |
@@ -506,7 +512,9 @@ has the example).
 | `log_lines` | how many lines `log` holds; null with no log |
 | `log_replaced` | a newer failed run filled the slot again while it was read |
 | `out` | the `failure_out` matches; null when none matched |
+| `not_kept` | why the `failure_out` matches were not kept, on one line; null when they were kept or there were none to keep. Its wording is not contract |
 | `fixes` | the list of files an `in_place` write-back changed; null when none |
+| `fixes_not_written` | `{cause, detail}`: why the `in_place` write-back wrote nothing; null when it wrote, or had nothing to write. `cause` is `signal`, `high_exit`, `moved_source`, `frozen`, `write_failed`, or `unknown` (a cause this heph does not know, or a record that kept none). `detail` is what the refusal or the failed write said, on one line, null when it said nothing; its wording is not contract |
 
 `heph inspect failure //d:t` for a target whose source file did not evaluate
 answers with the file's record: `addr` null, `file` `d/BUILD`. It answers for

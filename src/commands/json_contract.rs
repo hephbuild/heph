@@ -510,6 +510,17 @@ mod tests {
                 Derived(crate::commands::validate::ValidateProblem::__OUTPUT_SHAPE)
             }
             "Check" => Derived(crate::commands::validate::Check::__OUTPUT_SHAPE),
+            "FixesNotWritten" => Derived(inspect::failure::FixesNotWritten::__OUTPUT_SHAPE),
+            // `hcore::events`', which cannot derive `output::Shape` either:
+            // its `serde` names.
+            "NotWrittenCause" => Hand(&[
+                ("", "\"signal\""),
+                ("", "\"high_exit\""),
+                ("", "\"moved_source\""),
+                ("", "\"frozen\""),
+                ("", "\"write_failed\""),
+                ("", "\"unknown\""),
+            ]),
             // `hcore::diagnostic`'s, which cannot derive `output::Shape`
             // (`hcore` does not depend on `output`): each `serde` shape.
             "Stage" => Hand(&[
@@ -856,13 +867,68 @@ mod tests {
                 ("credential_walk.sources[].chosen", "bool"),
                 ("credential_walk.sources[].skipped", "string?"),
                 ("credential_walk.sources[].hint", "string"),
+                // What failed after the exit, typed (U44), on the slot's
+                // object: `inspect failure`'s own keys below.
+                ("failure.not_kept", "string?"),
+                ("failure.fixes_not_written", "object?"),
+                ("failure.fixes_not_written.cause", "\"moved_source\""),
+                ("failure.fixes_not_written.cause", "\"write_failed\""),
+                ("failure.fixes_not_written.detail", "string?"),
             ] {
                 assert!(
                     kinds(lines, "run", field).iter().any(|k| k == kind),
                     "{source}: `run {field}` is not {kind}"
                 );
             }
+            for (field, kind) in [
+                ("not_kept", "string?"),
+                ("fixes_not_written", "object?"),
+                ("fixes_not_written.cause", "\"moved_source\""),
+                ("fixes_not_written.detail", "string?"),
+            ] {
+                assert!(
+                    kinds(lines, "inspect failure", field)
+                        .iter()
+                        .any(|k| k == kind),
+                    "{source}: `inspect failure {field}` is not {kind}"
+                );
+            }
         }
+    }
+
+    /// `NotWrittenCause`'s hand-written shape is what `serde` writes for each
+    /// variant: the match is exhaustive, so a new cause fails to compile
+    /// here until it is listed.
+    #[test]
+    fn not_written_cause_shape_is_serdes() {
+        use hcore::events::NotWrittenCause as C;
+        let all = [
+            C::Signal,
+            C::HighExit,
+            C::MovedSource,
+            C::Frozen,
+            C::WriteFailed,
+            C::Unknown,
+        ];
+        for c in all {
+            match c {
+                C::Signal
+                | C::HighExit
+                | C::MovedSource
+                | C::Frozen
+                | C::WriteFailed
+                | C::Unknown => {}
+            }
+        }
+        let serde: Vec<String> = all
+            .iter()
+            .map(|c| serde_json::to_string(c).expect("serialize"))
+            .collect();
+        let Some(Nested::Hand(hand)) = nested("NotWrittenCause") else {
+            panic!("NotWrittenCause is hand-written");
+        };
+        let hand: Vec<String> = hand.iter().map(|(_, k)| (*k).to_owned()).collect();
+        assert_eq!(hand, serde);
     }
 
     /// I4: the default set adds no resolved or built work.

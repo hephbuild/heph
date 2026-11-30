@@ -331,7 +331,8 @@ pub fn gap_rows(rec: &FailureRecord, own: bool, ctx: &RenderCtx) -> Vec<String> 
 /// 4. the other hints, then a `--frozen` diff;
 /// 5. `reached by:`;
 /// 6. the log, as [`tail_rows`] decides, or why it is not this failure's;
-/// 7. what the run left behind.
+/// 7. what the run left behind, with what failed after the exit in rows of
+///    its own, which the message never says (U43).
 pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let mut b = BoxWriter::new(ctx);
     let d = &rec.diagnostic;
@@ -404,11 +405,14 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
         } else {
             LogRow::Omit
         };
+        // What failed after the exit, said once (U43): never in the
+        // message, always in rows of their own.
         b.out.push_str(&left_behind_rows_in(
             log_addr(rec),
             left,
             ctx.mode == RenderMode::Line,
             log_row,
+            |s| message(s, &ctx.redact, &ctx.rel).into_owned(),
         ));
     }
     b.out
@@ -578,18 +582,27 @@ pub fn render_report<'a>(
 /// the cap. `None` when the failure_out was kept or no fixes are told
 /// ([`after_exit_lines`]' cases, from the typed fields).
 fn fixes_after_not_kept(rec: &FailureRecord) -> Option<&'static str> {
+    rec.left_behind.as_ref()?.outputs_not_kept.as_ref()?;
+    fixes_fact(rec)
+}
+
+/// The write-back on failure, named in a word for a line that summarizes
+/// (`fixes written` / `fixes not written`), from the typed fields: `None`
+/// when no fixes are told ([`after_exit_lines`]' cases).
+fn fixes_fact(rec: &FailureRecord) -> Option<&'static str> {
     use hcore::events::FixesData;
-    let left = rec.left_behind.as_ref()?;
-    left.outputs_not_kept.as_ref()?;
-    match left.fixes.as_ref()? {
+    match rec.left_behind.as_ref()?.fixes.as_ref()? {
         FixesData::Written { paths, .. } if paths.is_empty() => None,
         FixesData::Written { .. } => Some("fixes written"),
         FixesData::NotWritten { .. } => Some("fixes not written"),
     }
 }
 
-/// A failure past the report's cap: its header, and its message's first
-/// line unless the header's status says it, cut to the width.
+/// A failure past the report's cap: its header, its message's first line
+/// unless the header's status says it, then what failed after the exit,
+/// named from the typed fields (`· failure_out not kept`, `· fixes
+/// written` / `· fixes not written`), since the message never says it
+/// (U43); cut to the width.
 pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let mut line = format!("✗ {}", culprit_name(rec, ctx));
     if let Some(status) = status(rec) {
@@ -602,6 +615,15 @@ pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
             line.push_str(" · ");
             line.push_str(first);
         }
+    }
+    let not_kept = rec
+        .left_behind
+        .as_ref()
+        .and_then(|l| l.outputs_not_kept.as_ref())
+        .map(|_| "failure_out not kept");
+    for fact in not_kept.into_iter().chain(fixes_fact(rec)) {
+        line.push_str(" · ");
+        line.push_str(fact);
     }
     let line = match ctx.width {
         Some(w) => cut_right(&line, w).into_owned(),

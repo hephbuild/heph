@@ -225,12 +225,33 @@ Where the line stops and the box starts:
   not stream, and a failure of heph's own after a streamed run, such as
   storing its outputs in the cache.
 
+A box says the same facts in rows of its own, after `outputs:` and before
+`log:`, whether its message is the driver's diagnostic or the exit status:
+
+```
+✗ //t · exit status 1
+  go vet found 2 issues
+  failure_out not kept: <why>
+  fixes not written: the write failed: <the write's error>
+  log: heph log //t
+```
+
+A refusal is told under its reason, four spaces in, as in the lines above.
+The failure's message never holds either fact, with a diagnostic or
+without: they are on the record in fields of their own, and each renderer
+says each one once. A failure past the report's cap gets one line, and it
+names them from those fields after its message: `✗ //t · exit status 1 ·
+failure_out not kept · fixes not written`.
+
 The reason and the error are heph's text about the failure. They are scrubbed
 of the request's secrets first, then capped at 512 bytes each, as a box's
 cause is, and their control bytes are shown escaped when printed. They live on the failure's record, in the session's
-events and records, and nowhere else. `--json` (contract 2) and `heph
-inspect failure --json` do not read them, and nothing about them reaches a
-hash.
+events and records, and in `--json`. `heph run --json`'s `failure` and
+`heph inspect failure --json` carry them, from the record's fields:
+`not_kept` is the `failure_out` error, and `fixes_not_written` is
+`{"cause", "detail"}`, with `cause` named as below (`unknown` when the
+record has none). Their `error` and `message` never say them. Nothing
+about them reaches a hash.
 
 In those events and records, the write-back's `fixes` object is
 `{"kind": "not_written", "reason", "detail", "cause"}` when nothing was
@@ -243,12 +264,17 @@ get the reason as written, with the detail under it.
 
 A cdylib driver's after-exit failure crosses the plugin ABI typed (0.22.0):
 `RunFailure` carries why its `failure_out` was not kept and why its
-write-back wrote nothing in fields of their own, outside the message. The
-host joins them back as the contexts a builtin driver's run carries, so a
-cdylib driver's after-exit failure gets the same lines of its own, and is
-not said again under the streamed line. A write-back fact of a kind this
-heph does not know, from a newer plugin, gets the generic row with its
-`cause` `unknown`, as a newer heph's cause does.
+write-back wrote nothing in fields of their own, and never among its
+error's frames. The host puts them back over the rebuilt error as the
+contexts a builtin driver's run carries, so a cdylib driver's after-exit
+failure gets the same lines of its own, and is not said again under the
+streamed line. A write-back fact of a kind this heph does not know, from a
+newer plugin, gets the generic row with its `cause` `unknown`, as a newer
+heph's cause does.
+
+Neither fact is ever one of a diagnostic's causes, wherever it sits on the
+chain: a box's `- ` cause rows and `--json`'s `causes` leave it out, since
+its own line or row tells it.
 
 A script reading either shape can rely on the order of the rows and on their
 labels (`full log:`, `outputs:`, `took down:`, `fixes written:`, …): those
@@ -433,7 +459,10 @@ out: /ws/.heph/failures/web_e2e-…/out
 ```
 
 A failure before the run adds `location:` and `hint:` lines when it has them,
-and `run: never (it failed before running)`.
+and `run: never (it failed before running)`. What failed after the exit gets
+a line each, last, from the record's fields: `failure_out not kept: <its
+error>`, and `fixes not written: <cause>` with `: <detail>` when there is
+one (`cause` named as in `--json`).
 
 `--json` prints one object (pretty on a terminal, as here; one line when
 piped). Paths are absolute, and an absent part is `null`. `--fields` picks
@@ -501,6 +530,11 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   failed run filled the slot again while it was read, so `log` is that run's.
 - The message is scrubbed as `run --json`'s `error` is: heph's home redacted,
   workspace paths made relative.
+- `causes` are what the message rests on, one line each, at most 16 (the
+  rest counted, `+N more` in the box). An error that crossed the plugin
+  seam keeps at most 64 of its frames: past that, its outermost and
+  innermost frames, with `… N frames elided` between them, in the message
+  or as one of its causes (`crates/plugin-stabby/ABI_VERSIONING.md`, 0.22.0).
 
 **A target in a source file that did not evaluate** has no slot of its own:
 `heph inspect failure //d:t` answers with the file's slot instead. Then

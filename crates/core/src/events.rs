@@ -1088,6 +1088,20 @@ pub enum NotWrittenCause {
     Unknown,
 }
 
+impl NotWrittenCause {
+    /// Its name, as its JSON says it (`write_failed`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::HighExit => "high_exit",
+            Self::MovedSource => "moved_source",
+            Self::Frozen => "frozen",
+            Self::WriteFailed => "write_failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// [`FixesData::NotWritten`]'s reason when the write-back itself failed, as
 /// the box says it: the box's message says why. A streamed run's line of
 /// its own says `the write failed: <the error>` instead, the error being
@@ -3162,6 +3176,19 @@ mod tests {
                 }),
             }
         );
+    }
+
+    /// A cause's text name is its JSON name.
+    #[test]
+    fn not_written_cause_names_are_its_json() {
+        use NotWrittenCause::*;
+        for cause in [Signal, HighExit, MovedSource, Frozen, WriteFailed, Unknown] {
+            assert_eq!(
+                serde_json::to_value(cause).expect("encode"),
+                cause.as_str(),
+                "{cause:?}"
+            );
+        }
     }
 
     /// COMPAT NIT (U43): fixes that matched the tree, which a streamed run's

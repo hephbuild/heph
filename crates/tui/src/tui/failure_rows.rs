@@ -30,11 +30,12 @@ pub enum LogRow<'a> {
 }
 
 /// The rows, each indented two spaces and ending in a newline, in the box's
-/// order: `full log:`, an out-of-the-ordinary `sandbox:`, `outputs:`, the
-/// write-back, then `log:` last — the command that reads the log without its
-/// path, which an agent can run as-is (two-mode TUI I8), whenever the engine
-/// can open one; "none kept" when it cannot. A failure nobody asked the
-/// engine about points at `heph log` only beside `full log:`.
+/// order: `full log:`, an out-of-the-ordinary `sandbox:`, `outputs:`, a
+/// `failure_out not kept:`, the write-back, then `log:` last — the command
+/// that reads the log without its path, which an agent can run as-is
+/// (two-mode TUI I8), whenever the engine can open one; "none kept" when it
+/// cannot. A failure nobody asked the engine about points at `heph log` only
+/// beside `full log:`.
 ///
 /// For a screen that may not show the paths into heph's home (the report
 /// after the TUI, I9) `paths` is false: no `full log:` row (the `log:` row
@@ -42,12 +43,27 @@ pub enum LogRow<'a> {
 /// instead of the slot's `out/`. A kept sandbox is named in both: the user
 /// asked for it. `log_row` says whether a `log:` row ends them, and why none
 /// was kept when that is known.
+///
+/// What failed after the exit is read from `left` itself, so no caller can
+/// leave it out (U43): a row for why the `failure_out` was not kept, before
+/// the write-back's, and the write's error with it. A record's message never
+/// says them. `word` words each of those texts as the caller words error
+/// text (redacted, relative, escaped).
 pub fn left_behind_rows_in(
     addr: &str,
     left: &LeftBehindData,
     paths: bool,
     log_row: LogRow<'_>,
+    word: impl Fn(&str) -> String,
 ) -> String {
+    let not_kept = left.outputs_not_kept.as_deref().map(&word);
+    let fixes_detail = match &left.fixes {
+        Some(FixesData::NotWritten {
+            detail: Some(detail),
+            ..
+        }) => Some(word(detail)),
+        _ => None,
+    };
     let mut out = String::new();
     if paths && let Some(path) = &left.log_path {
         out.push_str(&format!("  full log: {path}\n"));
@@ -70,8 +86,33 @@ pub fn left_behind_rows_in(
             ));
         }
     }
-    if let Some(fixes) = &left.fixes {
-        fixes_rows(&mut out, "  ", fixes, (!paths).then_some(addr));
+    if let Some(why) = &not_kept {
+        rows_of(&mut out, "  failure_out not kept: ", why);
+    }
+    match (&left.fixes, fixes_detail.as_deref()) {
+        (None, _) => {}
+        // The write's error says why on the row itself, as the streamed
+        // line words it. Matched on the typed cause, never the reason's
+        // words (U44).
+        (
+            Some(FixesData::NotWritten {
+                cause: Some(hcore::events::NotWrittenCause::WriteFailed),
+                ..
+            }),
+            Some(detail),
+        ) => rows_of(&mut out, "  fixes not written: the write failed: ", detail),
+        (Some(fixes), detail) => {
+            fixes_rows(&mut out, "  ", fixes, (!paths).then_some(addr));
+            if matches!(fixes, FixesData::NotWritten { .. })
+                && let Some(detail) = detail
+            {
+                for l in detail.lines() {
+                    out.push_str("    ");
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
     }
     let LogRow::Show(why) = log_row else {
         return out;
@@ -85,6 +126,20 @@ pub fn left_behind_rows_in(
         }
     }
     out
+}
+
+/// `head` and `text`'s first line as one row, its further lines four spaces
+/// in, under the row: each ending in a newline.
+fn rows_of(out: &mut String, head: &str, text: &str) {
+    let mut lines = text.lines();
+    out.push_str(head);
+    out.push_str(lines.next().unwrap_or_default());
+    out.push('\n');
+    for l in lines {
+        out.push_str("    ");
+        out.push_str(l);
+        out.push('\n');
+    }
 }
 
 /// The kept `failure_out` groups, as a row names them: `report/ (3 files),
@@ -396,9 +451,30 @@ pub fn fixes_rows(out: &mut String, head_indent: &str, fixes: &FixesData, inspec
 mod tests {
     use super::*;
 
-    /// The rows with the paths shown and a `log:` row.
+    /// The rows with the paths shown, a `log:` row, and each text as is.
     fn left_behind_rows(addr: &str, left: &LeftBehindData) -> String {
-        left_behind_rows_in(addr, left, true, LogRow::Show(None))
+        left_behind_rows_in(addr, left, true, LogRow::Show(None), str::to_owned)
+    }
+
+    /// What failed after the exit is read from what the run left behind, so
+    /// a caller cannot leave it out, and each text is worded by the caller.
+    #[test]
+    fn the_after_exit_facts_come_from_what_was_left_behind() {
+        let left = LeftBehindData {
+            outputs_not_kept: Some("disk full\nretry".into()),
+            fixes: Some(FixesData::NotWritten {
+                reason: "the write failed".into(),
+                detail: Some("permission denied".into()),
+                cause: Some(hcore::events::NotWrittenCause::WriteFailed),
+            }),
+            ..LeftBehindData::default()
+        };
+        assert_eq!(
+            left_behind_rows_in("//p:x", &left, true, LogRow::Omit, |s| s.to_uppercase()),
+            "  failure_out not kept: DISK FULL\n\
+             \x20   RETRY\n\
+             \x20 fixes not written: the write failed: PERMISSION DENIED\n"
+        );
     }
 
     /// The `reached by:` rows of a target culprit whose path has `n`
@@ -594,13 +670,9 @@ mod tests {
             log_readable: Some(false),
             ..LeftBehindData::default()
         };
-        assert_eq!(
-            left_behind_rows_in("//p:a", &unreadable, true, LogRow::Show(Some("why"))),
-            "  log: none kept (why)\n"
-        );
-        assert_eq!(
-            left_behind_rows_in("//p:a", &unreadable, true, LogRow::Omit),
-            ""
-        );
+        let rows =
+            |log_row| left_behind_rows_in("//p:a", &unreadable, true, log_row, str::to_owned);
+        assert_eq!(rows(LogRow::Show(Some("why"))), "  log: none kept (why)\n");
+        assert_eq!(rows(LogRow::Omit), "");
     }
 }

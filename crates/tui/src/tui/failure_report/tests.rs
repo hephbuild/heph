@@ -2136,6 +2136,126 @@ fn streamed_failure_tells_only_what_failed_after_the_exit() {
     );
 }
 
+/// U43: a box says what failed after the exit in rows of its own, beside
+/// the write-back's, each once, whether its message is a driver's own
+/// diagnostic or the status heph made (a record's message never says
+/// them): why its failure_out was not kept, and what its write-back's error
+/// said, worded as the box words text (home redacted, workspace paths
+/// relative). Past the cap, its one line names each from the typed fields.
+#[test]
+fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
+    use hcore::events::FixesData;
+    let home = tempfile::tempdir().expect("home");
+    let ws = tempfile::tempdir().expect("ws");
+    let (h, w) = (home.path().display(), ws.path().display());
+    let boxed = |message: &str, is_end: bool, fixes| FailureRecord {
+        exit: Some(ExitData {
+            code: Some(1),
+            signal: None,
+            status: "exit status: 1".into(),
+        }),
+        message_is_end: is_end,
+        failed_in: FailedIn::Exec,
+        left_behind: Some(LeftBehindData {
+            log_readable: Some(true),
+            outputs_not_kept: Some(format!(
+                "create output tar in {h}/sandbox/p: Not a directory"
+            )),
+            fixes: Some(fixes),
+            ..LeftBehindData::default()
+        }),
+        ..target("//p:t", Diagnostic::new(Stage::Run, message))
+    };
+    let failed = FixesData::NotWritten {
+        reason: hcore::events::WRITE_FAILED_REASON.into(),
+        detail: Some("permission denied".into()),
+        cause: Some(NotWrittenCause::WriteFailed),
+    };
+    let refused = FixesData::NotWritten {
+        reason: "an in_place source changed while the target ran".into(),
+        detail: Some(format!("{w}/p/src.txt changed while //p:t ran")),
+        cause: Some(NotWrittenCause::MovedSource),
+    };
+    let not_kept_row = "  failure_out not kept: create output tar in <heph home>/sandbox/p: \
+                        Not a directory";
+    for mode in MODES {
+        let ctx = RenderCtx {
+            redact: Redact::heph_home(home.path()),
+            rel: WorkspaceRel::workspace(ws.path()),
+            mode,
+            ..RenderCtx::default()
+        };
+        let once = |drawn: &str, what: &str| {
+            assert_eq!(drawn.matches(what).count(), 1, "{mode:?} {what}: {drawn}");
+        };
+
+        // A driver's own diagnostic, and the status heph made the message
+        // of when there is none: the rows are the same.
+        for (message, is_end) in [("go vet found 2 issues", false), ("exit status 1", true)] {
+            let drawn = render_failure(&boxed(message, is_end, failed.clone()), &ctx);
+            assert!(
+                drawn.lines().any(|l| l == not_kept_row),
+                "{mode:?}: {drawn}"
+            );
+            once(&drawn, "failure_out not kept");
+            once(&drawn, message);
+            // A failed write says its error on the row, as the streamed line
+            // does: "the error says why" is no row's word when no error shows.
+            assert!(
+                drawn
+                    .lines()
+                    .any(|l| l == "  fixes not written: the write failed: permission denied"),
+                "{mode:?}: {drawn}"
+            );
+            once(&drawn, "fixes not written");
+            once(&drawn, "permission denied");
+            assert!(!drawn.contains("the error says why"), "{mode:?}: {drawn}");
+            // The failure_out's row first, then the write-back's.
+            let (not_kept, fixes) = (
+                drawn.find("failure_out not kept").expect("not kept"),
+                drawn.find("fixes not written").expect("fixes"),
+            );
+            assert!(not_kept < fixes, "{mode:?}: {drawn}");
+
+            let drawn = render_failure(&boxed(message, is_end, refused.clone()), &ctx);
+            once(&drawn, "failure_out not kept");
+            assert!(
+                drawn.contains(
+                    "  fixes not written: an in_place source changed while the target ran\n\
+                     \x20   p/src.txt changed while //p:t ran\n"
+                ),
+                "{mode:?}: {drawn}"
+            );
+            once(&drawn, "fixes not written");
+            once(&drawn, "src.txt changed");
+
+            // Past the cap: the one line names each fact, typed, once.
+            let line = one_line(&boxed(message, is_end, failed.clone()), &ctx);
+            assert_eq!(
+                line,
+                if is_end {
+                    "✗ //p:t · exit status 1 · failure_out not kept · fixes not written".to_owned()
+                } else {
+                    format!(
+                        "✗ //p:t · exit status 1 · {message} · failure_out not kept · fixes not \
+                         written"
+                    )
+                },
+                "{mode:?}"
+            );
+        }
+    }
+    // Neither fact: the one line adds nothing.
+    let plain = target(
+        "//p:t",
+        Diagnostic::new(Stage::Run, "go vet found 2 issues"),
+    );
+    assert_eq!(
+        one_line(&plain, &RenderCtx::default()),
+        "✗ //p:t · go vet found 2 issues"
+    );
+}
+
 /// U43: past the report's box cap, a streamed failure's overflow line is
 /// its first after-exit line, never the exec failure told again.
 #[test]

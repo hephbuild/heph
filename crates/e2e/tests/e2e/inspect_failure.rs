@@ -404,10 +404,11 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
         .collect();
     assert_eq!(
         keys.len(),
-        20,
+        22,
         "addr, file, slot, stage, message, location, hints, causes, truncated, \
          message_is_end, message_without_end, boundary, credential_walk, hashin, \
-         failed_at, log, log_lines, log_replaced, out, fixes: {json}"
+         failed_at, log, log_lines, log_replaced, out, not_kept, fixes, \
+         fixes_not_written: {json}"
     );
     assert_eq!(json["stage"], "run", "{json}");
     // A plain exit's message is its end, said typed (R6-7).
@@ -415,6 +416,8 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
     assert!(json["message_without_end"].is_null(), "{json}");
     assert_eq!(json["file"], serde_json::Value::Null, "{json}");
     assert!(json["fixes"].is_null(), "{json}");
+    assert!(json["not_kept"].is_null(), "{json}");
+    assert!(json["fixes_not_written"].is_null(), "{json}");
 
     // A passing run clears the slot: nothing recorded any more.
     std::fs::remove_file(ctl.path().join("fail"))?;
