@@ -398,8 +398,10 @@ impl LspContext for HephLspContext {
         // diagnostics (they would be noisy while typing).
         let pkg = pkg_of(&self.root, &path);
         if let Ok(result) = eval_parsed(ast.clone(), &pkg, &self.loader()) {
-            self.shared
-                .set_index(uri.clone(), DocIndex::build(&result, &pkg, content));
+            self.shared.set_index(
+                uri.clone(),
+                DocIndex::build(&result, &pkg, &filename, content),
+            );
         } else {
             self.shared
                 .set_index(uri.clone(), DocIndex::unevaluated(content));

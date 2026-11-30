@@ -31,7 +31,8 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 | `position.rs` | Position encoding, converted at the request boundary and nowhere else |
 | `context.rs` | The vendored analysis's `LspContext`: load resolution, listing, evaluation for the index |
 | `diagnostics.rs` | AST checks of `target(` / `provider_state(` keyword arguments; with `requireTypeAnnotations` on, each `def` parameter missing a type, from the checker `build-lint-check` runs (type errors are not shown; see `docs/BUILDFILE_CHECKS.md`) |
-| `index.rs` | The evaluation side channel (provenance "Targets" hover, undocumented `def` signatures) and the per-document shared state |
+| `index.rs` | The evaluation side channel (provenance "Targets" hover, each target's declaring call, undocumented `def` signatures) and the per-document shared state |
+| `symbols.rs` | `textDocument/documentSymbol`: the document's targets, from the index's declaring calls |
 | `crates/vendored-starlark-lsp` | `starlark_lsp` 0.14.2's analysis modules, owned by heph; its `NOTICE` lists every divergence |
 
 ## One workspace
@@ -128,6 +129,23 @@ once, without the handlers or the engine. `:` completes only in an
 address-shaped string (`:…`, `//pkg:`, or a package path with a `/` followed
 by `:`), so a dict-literal colon or `"a:b"` prose stays quiet. `/` completes
 only inside a string.
+
+## Document symbols
+
+`textDocument/documentSymbol` lists the targets the document declares, so an
+editor offers fuzzy search over them (VS Code: `Ctrl+Shift+O`), an outline and
+breadcrumbs. Unlike the site kinds, it comes from the **evaluation**: each
+target's provenance, kept to the frames in this document (a loaded file's
+frames carry that file's lines).
+
+| Declared by | Symbol | `detail` | Range |
+|---|---|---|---|
+| a top-level call that declared one target (`target(…)`, `tool("go")`) | the address, `//pkg:name`, kind `Object` | the call, on one line, cut at 60 characters | the call |
+| a top-level call that declared several (a macro, a loop's `target(…)`) | the call, kind `Function`, one `Object` child per address | `N targets` | the call, for the parent and every child |
+
+A document that does not evaluate answers `[]`: the last good evaluation's
+spans no longer match its text. The symbols come back with the next edit that
+evaluates. `workspace/symbol` is not served.
 
 ## Broken documents
 

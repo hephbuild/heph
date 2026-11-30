@@ -17,14 +17,16 @@ use super::index::SharedState;
 use super::lex::{self, Tokens};
 use super::position::{self, Encoding};
 use super::site::{self, AstState, Resolution, Site};
+use super::symbols;
 use hplugin::lsp::LspEngine;
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     CompletionItem, CompletionOptions, CompletionParams, CompletionResponse, CompletionTriggerKind,
     Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
-    HoverParams, InitializeParams, LocationLink, MarkedString, MarkupContent, MarkupKind, OneOf,
-    Position, PublishDiagnosticsParams, Range, ServerCapabilities, ServerInfo, Uri,
+    DidOpenTextDocumentParams, DocumentSymbolParams, GotoDefinitionParams, GotoDefinitionResponse,
+    Hover, HoverContents, HoverParams, InitializeParams, LocationLink, MarkedString, MarkupContent,
+    MarkupKind, OneOf, Position, PublishDiagnosticsParams, Range, ServerCapabilities, ServerInfo,
+    Uri,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -294,8 +296,7 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
             ..stock.completion_provider.clone().unwrap_or_default()
         }),
         document_formatting_provider: Some(OneOf::Left(true)),
-        // Document symbols stay off until implemented.
-        document_symbol_provider: None,
+        document_symbol_provider: Some(OneOf::Left(true)),
         ..stock
     }
 }
@@ -388,6 +389,7 @@ impl Server<'_> {
             "textDocument/hover" => parse(&req).map(|p| self.hover(p)),
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
             "textDocument/formatting" => Ok(self.formatting(&req.params)),
+            "textDocument/documentSymbol" => parse(&req).map(|p| self.document_symbol(p)),
             #[cfg(feature = "test-support")]
             "heph/documents" => Ok(serde_json::json!({
                 "documents": self.documents.len(),
@@ -844,6 +846,23 @@ impl Server<'_> {
             }),
             range,
         })
+    }
+
+    /// The targets the document declares, from its last evaluation; `[]` for
+    /// a document that is not open or did not evaluate.
+    fn document_symbol(&self, params: DocumentSymbolParams) -> Value {
+        let started = Instant::now();
+        let symbols = uri_key(&params.text_document.uri)
+            .and_then(|key| self.shared.index(&key))
+            .map(|index| symbols::document_symbols(&index, self.encoding))
+            .unwrap_or_default();
+        tracing::debug!(
+            method = "documentSymbol",
+            answered = symbols.len(),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "lsp: answered"
+        );
+        serde_json::to_value(symbols).unwrap_or_else(|_| serde_json::json!([]))
     }
 
     fn definition(&mut self, params: GotoDefinitionParams) -> Value {

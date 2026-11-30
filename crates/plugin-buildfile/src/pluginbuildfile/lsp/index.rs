@@ -2,12 +2,16 @@
 //! shared state the proxy reads to enrich hover/completion responses.
 //!
 //! Two things are indexed from a successful evaluation:
-//! - **call → targets**: every source call site (the `target()` call and the
-//!   macros/loops above it) mapped to the addresses it produced. Drives the
-//!   "Targets" hover.
-//! - **target-call → driver**: each `target()` call's source span and its
-//!   `driver`, so completion inside that call can offer the driver's config
-//!   fields.
+//! - **call → targets**: every call site in this document (the `target()`
+//!   call and the macros/loops above it) mapped to the addresses it produced.
+//!   Drives the "Targets" hover.
+//! - **declaring call → targets**: the same, for each target's outermost call
+//!   in this document only, the top-level statement that declared it. Drives
+//!   the document symbols (`symbols.rs`).
+//!
+//! Only frames in this document count. A frame in a loaded file has line and
+//! column numbers of that file, which would otherwise land on whatever this
+//! document has at the same position.
 
 use crate::pluginbuildfile::run_file::RunResult;
 use hplugin::lsp::LspEngine;
@@ -57,6 +61,9 @@ pub(crate) struct CallTargets {
 #[derive(Debug, Default)]
 pub(crate) struct DocIndex {
     pub call_targets: Vec<CallTargets>,
+    /// Each target grouped under its outermost call in this document, in
+    /// source order. A subset of the spans in `call_targets`.
+    pub declaring_calls: Vec<CallTargets>,
     /// Rendered hover doc for each top-level function binding (`def` in this file
     /// or imported via `load`), keyed by name. Used to synthesize a signature
     /// tooltip for undocumented functions, which the stock server skips.
@@ -76,35 +83,41 @@ impl DocIndex {
     }
 
     /// Build the index from an evaluated buffer. `pkg` is the buffer's package
-    /// (used to format `//pkg:name` addresses); `source` is the buffer text.
-    pub(crate) fn build(result: &RunResult, pkg: &str, source: String) -> DocIndex {
+    /// (used to format `//pkg:name` addresses); `filename` is the name the
+    /// buffer was parsed under, which its own frames carry; `source` is the
+    /// buffer text.
+    pub(crate) fn build(result: &RunResult, pkg: &str, filename: &str, source: String) -> DocIndex {
         let defs = function_docs(result);
         // Aggregate addresses per unique call-site span. BTreeMap keeps a stable
         // order and dedups identical spans (e.g. a loop body line that produced
         // several targets).
         let mut by_span: BTreeMap<Span, Vec<String>> = BTreeMap::new();
+        let mut by_declaring: BTreeMap<Span, Vec<String>> = BTreeMap::new();
 
         for target in result.targets() {
             let addr = format!("//{pkg}:{}", target.name);
-            for frame in &target.provenance {
-                by_span
-                    .entry(Span::of(frame))
-                    .or_default()
-                    .push(addr.clone());
+            // Frames run outermost first, so the first one here is the
+            // top-level statement that declared the target.
+            let mut here = target
+                .provenance
+                .iter()
+                .filter(|frame| frame.file == filename)
+                .map(Span::of);
+            let Some(declaring) = here.next() else {
+                continue;
+            };
+            by_declaring
+                .entry(declaring)
+                .or_default()
+                .push(addr.clone());
+            for span in std::iter::once(declaring).chain(here) {
+                by_span.entry(span).or_default().push(addr.clone());
             }
         }
 
-        let call_targets = by_span
-            .into_iter()
-            .map(|(span, mut addrs)| {
-                addrs.sort();
-                addrs.dedup();
-                CallTargets { span, addrs }
-            })
-            .collect();
-
         DocIndex {
-            call_targets,
+            call_targets: grouped(by_span),
+            declaring_calls: grouped(by_declaring),
             defs,
             source,
         }
@@ -132,6 +145,19 @@ impl DocIndex {
             })
             .map(|ct| ct.addrs.as_slice())
     }
+}
+
+/// One [`CallTargets`] per span, in source order, each span's addresses
+/// sorted and deduplicated.
+fn grouped(by_span: BTreeMap<Span, Vec<String>>) -> Vec<CallTargets> {
+    by_span
+        .into_iter()
+        .map(|(span, mut addrs)| {
+            addrs.sort();
+            addrs.dedup();
+            CallTargets { span, addrs }
+        })
+        .collect()
 }
 
 /// Render a hover doc for every top-level function binding in the evaluated
@@ -282,7 +308,18 @@ mod tests {
     use std::collections::HashMap;
 
     fn index_for(content: &str) -> DocIndex {
+        index_with(content, &[])
+    }
+
+    /// [`index_for`], with `files` (relative path, text) written under the
+    /// workspace root first, for the BUILD to load.
+    fn index_with(content: &str, files: &[(&str, &str)]) -> DocIndex {
         let tmp = tempfile::tempdir().unwrap();
+        for (rel, text) in files {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
         let patterns = vec![glob::Pattern::new("BUILD").unwrap()];
         let walker = Arc::new(hwalk::CachedWalker::disabled());
         let loader = BuildFileLoader::new(
@@ -303,7 +340,63 @@ mod tests {
             Arc::default(),
         );
         let result = eval_source("BUILD", content.to_string(), "pkg", &loader).unwrap();
-        DocIndex::build(&result, "pkg", content.to_string())
+        DocIndex::build(&result, "pkg", "BUILD", content.to_string())
+    }
+
+    #[test]
+    fn declaring_calls_group_each_target_under_its_outermost_call() {
+        let content = "\
+def my_macro(prefix):
+    target(name = prefix + \"_a\", driver = \"exec\")
+    target(name = prefix + \"_b\", driver = \"exec\")
+
+my_macro(\"m\")
+target(name = \"direct\", driver = \"exec\")
+for n in [\"x\", \"y\"]:
+    target(name = n, driver = \"exec\")
+";
+        let index = index_for(content);
+        let calls: Vec<(u32, Vec<&str>)> = index
+            .declaring_calls
+            .iter()
+            .map(|c| {
+                (
+                    c.span.line_start,
+                    c.addrs.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                (5, vec!["//pkg:m_a", "//pkg:m_b"]),
+                (6, vec!["//pkg:direct"]),
+                (8, vec!["//pkg:x", "//pkg:y"]),
+            ],
+            "the macro body's own target() calls (lines 2-3) declare nothing"
+        );
+    }
+
+    /// A frame in a loaded file carries that file's lines. Without the file
+    /// check, the loaded `target()` call on line 2 answered a hover on line 2
+    /// of the BUILD, which declares nothing.
+    #[test]
+    fn frames_in_a_loaded_file_do_not_land_on_this_document() {
+        let rules = "def tool(name):\n    return target(name = name, driver = \"exec\")\n";
+        let content = "load(\"//defs/rules.star\", \"tool\")\n# nothing declared on this line, which is long enough\ntool(\"go\")\n";
+        let index = index_with(content, &[("defs/rules.star", rules)]);
+        assert_eq!(index.targets_at(3, 1), Some(&["//pkg:go".to_string()][..]));
+        assert!(
+            index.targets_at(2, 20).is_none(),
+            "the loaded file's target() call: {:?}",
+            index.call_targets
+        );
+        assert_eq!(
+            index.declaring_calls.len(),
+            1,
+            "{:?}",
+            index.declaring_calls
+        );
     }
 
     #[test]
