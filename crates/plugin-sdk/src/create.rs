@@ -67,6 +67,16 @@ mod tests {
         )))
     }
 
+    /// [`create_entry`], under the lock of the host capabilities it records,
+    /// so it never races `capabilities`' test of that global.
+    fn create_entry(
+        cfg: &[u8],
+        build: impl FnOnce(CreateConfig) -> anyhow::Result<PluginComponents>,
+    ) -> PluginComponents {
+        let _global = crate::capabilities::host_capabilities_test_lock();
+        super::create_entry(cfg, build)
+    }
+
     /// What the host makes of the bundle's `meta`.
     fn host_error(c: &PluginComponents) -> Option<String> {
         create_error_from_meta(&c.meta, "p")

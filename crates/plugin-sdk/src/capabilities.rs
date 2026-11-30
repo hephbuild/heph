@@ -34,6 +34,17 @@ pub fn host_capabilities() -> HostCapabilities {
     HostCapabilities::default().with_entrypoints(HOST_ENTRYPOINTS.load(Ordering::Acquire))
 }
 
+/// Held by every test that writes [`HOST_ENTRYPOINTS`]: each
+/// [`create_config_from_bytes`] does, `create_entry`'s included. libtest runs
+/// a binary's tests as threads of one process, so without it another test's
+/// write could land between one test's write and its read.
+#[cfg(test)]
+pub(crate) fn host_capabilities_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Refuse to declare an entrypoint on a host that does not honour one.
 ///
 /// A host before 0.17.1 drops `TargetDef.entrypoint` on the floor: it would
@@ -102,6 +113,7 @@ mod tests {
     #[test]
     fn create_records_the_host_capabilities() {
         use buffa::Message as _;
+        let _global = host_capabilities_test_lock();
         let new_host = CreateConfig::new("/ws", "/ws/.heph", "p", Default::default());
         let old_host = new_host
             .clone()
