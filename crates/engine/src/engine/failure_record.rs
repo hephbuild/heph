@@ -348,9 +348,11 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
     Some(rec)
 }
 
-/// `e`'s cause as one message, as
-/// [`cause_frames`](hplugin::diagnostic::cause_frames) reads it, but with an
-/// aggregate said as `{n} errors` and its members pushed onto `causes` (each
+/// `e`'s cause as one message: each frame
+/// [`cause_frames`](hplugin::diagnostic::cause_frames) reads, whole, joined
+/// by `: `. No frame is cut against the next one's text (R6-6): a frame that
+/// embeds its source's text says it again, beside the source's own frame.
+/// An aggregate is said as `{n} errors` and its members pushed onto `causes` (each
 /// one's [`member_cause`]), in input order: only the first
 /// [`CAUSES_CAP`] are formatted, and the rest are counted into `more` (CQ-6).
 /// An aggregate of thousands is said in 16 formats, not thousands.
@@ -398,7 +400,7 @@ fn own_message(
         .collect();
     let mut said_end = false;
     let mut parts = Vec::with_capacity(frames.len());
-    for (i, (text, is_end)) in frames.iter().enumerate() {
+    for (text, is_end) in &frames {
         if *is_end && let Some(end) = end {
             // A second exit frame (a timeout over the killed child's
             // status) says nothing the first did not.
@@ -408,15 +410,10 @@ fn own_message(
             }
             continue;
         }
-        // Cut against the next frame's own text, before any replacement,
-        // as `own_parts` does.
-        let own = match frames.get(i + 1) {
-            Some((next, _)) => hcore::hmemoizer::own_part(text, next),
-            None => text,
-        };
-        if !own.is_empty() {
-            parts.push(own);
-        }
+        // Each frame whole: a frame that embeds its source's text says it
+        // again, beside the source's own frame. Nothing is cut by comparing
+        // one frame's text with another's.
+        parts.push(text);
     }
     parts.join(": ")
 }
@@ -1157,6 +1154,30 @@ mod tests {
         assert_eq!(
             of(&timeout).diagnostic.message,
             "its fixes were not written: timed out after 1s (its timeout)"
+        );
+    }
+
+    /// R6-6: each frame is said whole. A frame whose text embeds its
+    /// source's says it again: nothing is cut by comparing one frame's text
+    /// with the next one's.
+    #[test]
+    fn a_frame_that_embeds_its_source_is_said_whole() {
+        #[derive(Debug)]
+        struct Embeds(std::io::Error);
+        impl std::fmt::Display for Embeds {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "reading x: {}", self.0)
+            }
+        }
+        impl std::error::Error for Embeds {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let e = anyhow::Error::new(Embeds(std::io::Error::other("denied"))).context("loading");
+        assert_eq!(
+            of(&e).diagnostic.message,
+            "loading: reading x: denied: denied"
         );
     }
 
