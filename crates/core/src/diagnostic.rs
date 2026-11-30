@@ -745,9 +745,10 @@ mod tests {
         }
     }
 
-    /// `stale` round-trips, and a location written before it existed (a
-    /// failure slot's record from an older heph) decodes as not stale. A
-    /// stale location still goes through `checked`.
+    /// `stale` round-trips, and a location without the field decodes as not
+    /// stale (a slot an older heph wrote is never read: its manifest's
+    /// version refuses it first). A stale location still goes through
+    /// `checked`.
     #[test]
     fn source_loc_stale_round_trips_and_defaults_to_false() {
         let mut loc = SourceLoc::checked("p/BUILD".into(), 4, 5).expect("loc");
@@ -763,7 +764,7 @@ mod tests {
         );
         let old: SourceLoc =
             serde_json::from_value(serde_json::json!({"file": "p/BUILD", "line": 4, "col": 5}))
-                .expect("decode an old location");
+                .expect("decode a location without stale");
         assert!(!old.stale);
         assert!(
             serde_json::from_value::<SourceLoc>(
