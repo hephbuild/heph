@@ -17,6 +17,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod annotations;
 mod approval_gate;
 mod archive;
 mod buildfile_checks;
