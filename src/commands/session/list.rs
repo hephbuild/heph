@@ -106,16 +106,7 @@ pub(crate) async fn list(
     out: Out<'_>,
 ) -> anyhow::Result<()> {
     let all = list_all(sources).await?;
-    let shown: Vec<&SessionEntry> = all
-        .iter()
-        .map(|(_, e)| e)
-        .filter(|e| match (workspace, &e.meta) {
-            (Workspace::All, _) => true,
-            // Its workspace is unknown: shown everywhere, as the placeholder.
-            (Workspace::Only(_), EntryMeta::TooNew { .. }) => true,
-            (Workspace::Only(w), EntryMeta::Known(m)) => m.workspace_root.as_deref() == Some(w),
-        })
-        .collect();
+    let shown = shown(&all, workspace);
     let every: Vec<&SessionEntry> = all.iter().map(|(_, e)| e).collect();
     if json.enabled() {
         let rows = shown.iter().map(|e| json_row(e, &every, opts));
@@ -124,6 +115,34 @@ pub(crate) async fn list(
     } else {
         write_table(&shown, &every, workspace, opts, out.w)
     }
+}
+
+/// The rows `list --json` prints, by the same row builder: what the editor's
+/// `heph/sessions` returns, so the two cannot drift.
+pub(crate) async fn rows(
+    sources: &[&dyn SessionSource],
+    opts: ViewOpts,
+    workspace: Workspace<'_>,
+) -> anyhow::Result<Vec<ListRow>> {
+    let all = list_all(sources).await?;
+    let every: Vec<&SessionEntry> = all.iter().map(|(_, e)| e).collect();
+    Ok(shown(&all, workspace)
+        .into_iter()
+        .map(|e| json_row(e, &every, opts))
+        .collect())
+}
+
+/// The sessions `list` shows for `workspace`, in `all`'s order.
+fn shown<'a>(all: &'a [(usize, SessionEntry)], workspace: Workspace<'_>) -> Vec<&'a SessionEntry> {
+    all.iter()
+        .map(|(_, e)| e)
+        .filter(|e| match (workspace, &e.meta) {
+            (Workspace::All, _) => true,
+            // Its workspace is unknown: shown everywhere, as the placeholder.
+            (Workspace::Only(_), EntryMeta::TooNew { .. }) => true,
+            (Workspace::Only(w), EntryMeta::Known(m)) => m.workspace_root.as_deref() == Some(w),
+        })
+        .collect()
 }
 
 /// The stderr line saying `list` widened to every workspace on its own: it

@@ -18,6 +18,7 @@
 
 mod attach;
 pub(crate) mod list;
+pub(crate) mod lsp;
 pub(crate) mod show;
 #[cfg(test)]
 mod tests;
@@ -186,18 +187,24 @@ impl SessionArgs {
     }
 }
 
+/// `~/.heph/sessions`, where every viewer reads. A viewer reads HOME and
+/// nothing else: `HEPH_NO_SESSION` turns recording off, not looking, and a
+/// private session (`~/.heph/private-sessions`) is never listed.
+pub(crate) fn sessions_root() -> anyhow::Result<std::path::PathBuf> {
+    Ok(
+        hcore::userdir::heph_user_dir_from(std::env::var_os("HOME").as_deref())
+            .context("locating ~/.heph/sessions")?
+            .join(crate::tui::session::SESSIONS_DIR),
+    )
+}
+
 fn execute(
     cmd: &SessionCommands,
     sink: LogSink,
     session: &Arc<SessionSlot>,
     global: &GlobalOptions,
 ) -> anyhow::Result<()> {
-    // A viewer reads HOME and nothing else: `HEPH_NO_SESSION` turns recording
-    // off, not looking.
-    let root = hcore::userdir::heph_user_dir_from(std::env::var_os("HOME").as_deref())
-        .context("locating ~/.heph/sessions")?
-        .join(crate::tui::session::SESSIONS_DIR);
-    let file = FileSource::new(root);
+    let file = FileSource::new(sessions_root()?);
     let sources: [&dyn SessionSource; 1] = [&file];
     let opts = ViewOpts {
         now_ms: hcore::events::now_unix_ms(),
