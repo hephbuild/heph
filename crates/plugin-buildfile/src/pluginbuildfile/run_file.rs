@@ -1576,6 +1576,12 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
             .expect("evaluator extra must be set before calling query()")
             .downcast_ref::<Extra>()
             .expect("evaluator extra must be of type Extra");
+        // D19: refused here, where the BUILD file names it. A malformed expr
+        // is left to the query target's `build_matcher`, as before.
+        if let Ok(m) = hmodel::htquery::parse(expr, &PkgBuf::from(extra.pkg)) {
+            m.refuse_annotation("a BUILD file's query()")
+                .map_err(starlark::Error::new_other)?;
+        }
         Ok(
             pluginquery::query_addr(expr, extra.pkg, &[pluginquery::NO_PROVIDER_EXCLUSION])
                 .format(),

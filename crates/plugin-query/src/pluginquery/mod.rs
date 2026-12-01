@@ -84,8 +84,12 @@ pub fn build_matcher(args: &std::collections::BTreeMap<String, String>) -> anyho
     };
 
     let base = args.get(BASE_ARG).map(String::as_str).unwrap_or("");
-    htquery::parse(expr, &PkgBuf::from(base))
-        .with_context(|| format!("parsing query expr {expr:?}"))
+    let m = htquery::parse(expr, &PkgBuf::from(base))
+        .with_context(|| format!("parsing query expr {expr:?}"))?;
+    // D19: a query target's matches are another target's deps.
+    m.refuse_annotation("a query target's expr")
+        .with_context(|| format!("query expr {expr:?}"))?;
+    Ok(m)
 }
 
 /// Parse `exclude_provider=a;b;c` into a `Vec<String>`. Empty when the arg is

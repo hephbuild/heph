@@ -371,6 +371,11 @@ impl ProviderExecutor for EngineProviderExecutor {
                      use ProviderExecutor::states_under instead"
                 );
             }
+            // D19: this is the query entry of providers, plugin functions and
+            // the guest ABI, whose answers become a target's declaration or
+            // deps. Annotations never reach either, so `annotation()` is
+            // refused at any depth.
+            m.refuse_annotation("a provider's or plugin's query()")?;
             let engine = self
                 .engine
                 .upgrade()
