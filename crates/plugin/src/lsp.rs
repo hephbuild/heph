@@ -58,4 +58,18 @@ pub trait LspEngine: Send + Sync {
     /// (for `//pkg:` completion and the document symbols). Reads the files on
     /// disk. Same blocking contract as [`Self::list_packages`].
     fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>>;
+    /// The actions a file gets (`heph/fileActions`, code lenses): `path`
+    /// absolute, `buffer` the open text the symbol scan reads, so an unsaved
+    /// file resolves. What `heph inspect file` answers for the file on disk.
+    /// Builds nothing. Same blocking contract as [`Self::list_packages`].
+    ///
+    /// The default has no engine to ask and refuses.
+    fn file_actions(
+        &self,
+        path: &Path,
+        buffer: Option<&[u8]>,
+    ) -> anyhow::Result<hannotations::actions::FileActions> {
+        let _ = buffer;
+        anyhow::bail!("{}: this engine resolves no file actions", path.display())
+    }
 }

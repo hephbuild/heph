@@ -35,6 +35,8 @@ mod cwd;
 pub mod deferred;
 pub mod discovery;
 pub use discovery::{Discovery, Gaps};
+pub mod file_actions;
+pub use file_actions::{LocatedFile, OutsideRootError};
 pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]

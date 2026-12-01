@@ -8,6 +8,7 @@ workspace = true
 
 [dependencies]
 hcore = { package = "core", path = "../core" }
+hannotations = { package = "annotations", path = "../annotations" }
 hconfig = { package = "config", path = "../config" }
 hmodel = { package = "model", path = "../model" }
 htspec-derive = { path = "../htspec-derive" }

@@ -93,4 +93,17 @@ impl hplugin::lsp::LspEngine for EngineLsp {
         names.dedup();
         Ok(names)
     }
+
+    /// [`Engine::file_actions`] on a request of its own, so every call sees
+    /// the workspace as it is now. The LSP's paths are absolute; the root
+    /// stands in for a cwd.
+    fn file_actions(
+        &self,
+        path: &Path,
+        buffer: Option<&[u8]>,
+    ) -> anyhow::Result<hannotations::actions::FileActions> {
+        let rs = self.engine.new_state();
+        let root = self.engine.root().to_path_buf();
+        futures::executor::block_on(Arc::clone(&self.engine).file_actions(rs, &root, path, buffer))
+    }
 }

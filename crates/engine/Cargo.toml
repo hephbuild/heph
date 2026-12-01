@@ -13,6 +13,7 @@ test-support = ["hconfig/test-support"]
 
 [dependencies]
 hcore = { package = "core", path = "../core" }
+hannotations = { package = "annotations", path = "../annotations" }
 hfetch = { package = "fetch", path = "../fetch" }
 hconfig = { package = "config", path = "../config" }
 hmodel = { package = "model", path = "../model" }
