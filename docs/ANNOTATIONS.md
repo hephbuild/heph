@@ -439,7 +439,79 @@ Between BUILD files and heph versions:
 
 ## plugin-go
 
-Added by the plugin-go companions PR.
+### The test targets
+
+`:test` and `:xtest` carry one `heph.source` entry: `action = "test"`, label
+`test package`, and `files` set to the package's `_test.go` files (the ones
+`go list` reports, for `xtest` the external `_test` package's). A click runs
+the cached test target, as `heph run` would. The race flavours carry none.
+
+### The IDE companions
+
+A package with tests also gets four entrypoints: `test_run`, `test_debug`,
+`xtest_run` and `xtest_debug`. Each takes the same `@v=…,vp=…` arguments as
+`:test`, is labeled `ide` only (never `test`, so `heph run -l test` and CI
+selections never pick one up), and takes the click's arguments:
+
+| Companion | Runs | File button | Per-test button |
+|---|---|---|---|
+| `test_run` / `xtest_run` | `./test_binary -test.v …` | `-test.run '^(?:<tests in the file>)$'` | `-test.run '^<Test>$'` |
+| `test_debug` / `xtest_debug` | `dlv exec --headless --api-version=2 --accept-multiclient ./test_binary …` | `--listen=127.0.0.1:{port} -- -test.v` | `--listen=127.0.0.1:{port} -- -test.run '^<Test>$'` |
+
+A per-test button is placed on each top-level `func Test…(`, `func
+Benchmark…(` and `func Fuzz…(` line. A debug
+entry says `debug.protocol = "delve"`: the editor attaches to the port.
+
+What a companion takes from `:test`:
+
+- **Copied:** the test binary (from `build_test`/`build_xtest`) and the data
+  deps, and `env` with `runtime_env` laid over it. An entrypoint is never
+  hashed, so all of its `env` is runtime-only.
+- **Dropped:** `pass_env` and `runtime_pass_env` (an entrypoint runs in the
+  caller's whole environment), `resources`, `runner` and `out`, which an
+  entrypoint refuses.
+- **`pre_run`:** as with `:test`, a package's `test = {"pre_run": [...]}` puts
+  the companion on the bash driver, the lines first, then the command with
+  the click's arguments as `"$@"`.
+
+**No companions under a runner.** An entrypoint cannot run under an exec
+runner yet, so a package whose tests use one gets none (D17). plugin-go sees
+two runners: the package's `test = {"runner": ...}` state and the go plugin's
+own `runner:` option (`"local"` opts out of either). An exec-plugin-wide
+default runner is **not** seen: the package still gets companions, and they
+run on the host while `:test` runs under the runner. Accepted by the user
+(2026-12-01).
+
+**A user-declared companion wins.** A BUILD file that declares
+`//pkg:test_run` (or any of the four) keeps it: plugin-go answers `NotFound`
+for its own. `heph validate` has no dedicated warning for this (user
+decision); its listed-facts check reports the shadowed name as `NotResolver`,
+as it does when a BUILD file shadows `build`.
+
+### Delve
+
+`test_debug` and `xtest_debug` run the test binary under delve, never the
+host's `dlv`. plugin-go synthesizes `//@heph/go/dlv/v1.27.2:dlv`, which builds
+`github.com/go-delve/delve/cmd/dlv` from a pinned `go.mod` and its `go.sum`
+(embedded in the plugin; the `go` line is `go 1.25.0`, delve's own minimum)
+with the provider's Go toolchain, under `GOTOOLCHAIN=local`, `GOWORK=off`,
+`GOFLAGS=-mod=readonly` and `GOENV=off`. With `GOENV=off` a `go env -w`
+setting is not read: proxy and private-module settings reach the fetch only
+as environment variables (`GOPROXY`, `GOPRIVATE`, `GONOSUMDB`, `GOAUTH`, …).
+
+The companions name delve only through `${src://…}`, so it is built lazily on
+the first `test_debug`, never by `test`, `test_run`, a listing or a query.
+Moving the pin is described in the module doc of
+`crates/plugin-go/src/plugingo/dlv.rs`.
+
+On macOS delve attaches through Xcode's `debugserver` (from the Command Line
+Tools), which needs developer mode or a debugging authorization
+(`sudo DevToolsSecurity -enable`). Without it the debug session waits for an
+authorization prompt.
+
+Go builds with `-trimpath`, so a breakpoint maps with no `path_map` (E3).
+Under `gotool = "host"`, opening a Go file runs `_golist` with the editor's
+`go` (E4).
 
 ## Release notes
 

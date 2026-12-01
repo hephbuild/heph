@@ -705,6 +705,19 @@ async fn dlv_sources(port: u16, filter: &str) -> anyhow::Result<Vec<String>> {
     Ok(sources)
 }
 
+/// Whether `DevToolsSecurity -status` reports developer mode disabled. A
+/// failure to ask counts as authorized: the test then runs as before.
+#[cfg(target_os = "macos")]
+fn debugging_unauthorized() -> bool {
+    std::process::Command::new("DevToolsSecurity")
+        .arg("-status")
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout).contains("disabled")
+                || String::from_utf8_lossy(&out.stderr).contains("disabled")
+        })
+}
+
 // Delve is built when `:test_debug` runs, and not before: listing the
 // package, resolving the companion's spec, running `:test` and invoking
 // `:test_run` never ask for it. Then `:test_debug` builds it from the pinned
@@ -713,6 +726,19 @@ async fn dlv_sources(port: u16, filter: &str) -> anyhow::Result<Vec<String>> {
 #[tokio::test]
 async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
     require_go!();
+    // Test-only, and the user's decision (2026-12-01): on macOS delve attaches
+    // through Xcode's `debugserver`, which waits for an authorization prompt
+    // when developer mode is off, so the run hangs rather than failing. Skip
+    // there instead; linux CI runs it.
+    #[cfg(target_os = "macos")]
+    if debugging_unauthorized() {
+        eprintln!(
+            "skipping: debugging is not authorized on this Mac (`DevToolsSecurity -status` \
+             says disabled), so delve's debugserver would wait for a prompt; run \
+             `sudo DevToolsSecurity -enable` to run this test"
+        );
+        return Ok(());
+    }
     let ws = make_workspace(fixture("companions")?)?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
