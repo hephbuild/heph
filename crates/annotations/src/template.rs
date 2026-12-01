@@ -17,9 +17,11 @@ pub const FILE_SYMBOLS_RE_CAP: usize = 32 * 1024;
 /// A placeholder heph knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Placeholder {
-    /// The file's workspace-relative path.
+    /// The file's path relative to the target's package: the path `files`
+    /// matched, and the one a target with `workdir = "tree_package"` opens.
     File,
-    /// The file's package directory, workspace-relative.
+    /// The file's package directory, workspace-relative (`.` for the root
+    /// package).
     PackageDir,
     /// The workspace root, absolute.
     Workspace,

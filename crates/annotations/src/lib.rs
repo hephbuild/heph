@@ -14,10 +14,13 @@
 //! - [`scan`]: line splitting (BOM, `\r\n`, lone `\r`), the symbol scan, the
 //!   bounded compiled-regex cache and the capped read of a file on disk.
 //! - [`command`]: a row's `command` argv, `port_slots` and `command_text`.
+//! - [`actions`]: one file's rows and skipped candidates, from its package's
+//!   entries, and their text output.
 //!
 //! Nothing here reaches a hash: annotations are carried beside the spec
 //! (`EngineTargetSpec.annotations`), never in it.
 
+pub mod actions;
 pub mod command;
 pub mod scan;
 pub mod schema;
@@ -30,7 +33,7 @@ pub use scan::{
 };
 pub use schema::{
     Action, Debug, Mode, PathMap, Protocol, Scope, SourceEntry, Symbols, Transport, Warning,
-    check_annotations, parse_source,
+    check_annotations, parse_source, parse_source_entries,
 };
 pub use template::{
     FILE_SYMBOLS_RE_CAP, FileSymbolsRe, Placeholder, Rendered, Template, Vars, escape_symbol_re,

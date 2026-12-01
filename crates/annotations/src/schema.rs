@@ -43,8 +43,12 @@ impl fmt::Display for Warning {
     }
 }
 
-/// Which button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Which button. Serialized as [`Action::as_str`]; ordered as rows sort
+/// (`test`, `run`, `debug`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, output_derive::Shape,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     Test,
     Run,
@@ -61,8 +65,9 @@ impl Action {
     }
 }
 
-/// Where buttons appear.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Where buttons appear. Serialized as [`Scope::as_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, output_derive::Shape)]
+#[serde(rename_all = "snake_case")]
 pub enum Scope {
     File,
     Symbols,
@@ -89,10 +94,13 @@ impl Scope {
     }
 }
 
-/// What the debug server speaks; never an editor's name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What the debug server speaks; never an editor's name. Serialized as
+/// [`Protocol::as_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, output_derive::Shape)]
+#[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Delve,
+    #[serde(rename = "v8-inspector")]
     V8Inspector,
     Debugpy,
     Gdbserver,
@@ -119,8 +127,12 @@ impl Protocol {
     }
 }
 
-/// How the editor reaches the debug server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// How the editor reaches the debug server. Serialized as
+/// [`Transport::as_str`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, output_derive::Shape,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Transport {
     /// The program listens on `127.0.0.1:{port}`.
     #[default]
@@ -250,6 +262,34 @@ pub fn parse_source(
             "{SOURCE_KEY}: expected a dict or a list of dicts, got {}",
             kind(other)
         ),
+    }
+}
+
+/// [`parse_source`] one entry at a time, in [`Mode::Strict`]: the file
+/// resolver's reading, where an invalid entry is skipped (`invalid_entry`)
+/// and its siblings still count. Each error names its entry
+/// (`heph.source[1].files`). A value that is neither a dict nor a list is one
+/// error.
+pub fn parse_source_entries(value: &Value) -> Vec<anyhow::Result<SourceEntry>> {
+    // Strict never warns: an unknown field is that entry's error.
+    let mut warnings = Vec::new();
+    match value {
+        Value::Map(m) => vec![parse_entry(m, SOURCE_KEY, Mode::Strict, &mut warnings)],
+        Value::List(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let path = format!("{SOURCE_KEY}[{i}]");
+                match item {
+                    Value::Map(m) => parse_entry(m, &path, Mode::Strict, &mut warnings),
+                    other => bail!("{path}: expected a dict, got {}", kind(other)),
+                }
+            })
+            .collect(),
+        other => vec![Err(anyhow::anyhow!(
+            "{SOURCE_KEY}: expected a dict or a list of dicts, got {}",
+            kind(other)
+        ))],
     }
 }
 
@@ -1049,5 +1089,65 @@ mod tests {
         assert!(!lit.matches_file("a1x.go"));
         let alt = entry(&["{a,b}.go"]);
         assert!(alt.matches_file("a.go") && alt.matches_file("b.go") && !alt.matches_file("c.go"));
+    }
+
+    /// The resolver's reading: one bad entry is that entry's error, named by
+    /// its index, and its siblings still parse; strict about unknown fields.
+    #[test]
+    fn entries_fail_one_at_a_time() {
+        let good = with(vec![]);
+        let newer = with(vec![("future", s("x"))]);
+        let v = Value::List(vec![good.clone(), without("files"), s("nope"), newer]);
+        let got: Vec<Result<Action, String>> = parse_source_entries(&v)
+            .into_iter()
+            .map(|r| r.map(|e| e.action).map_err(|e| format!("{e:#}")))
+            .collect();
+        assert_eq!(got[0], Ok(Action::Test));
+        assert!(
+            got[1]
+                .as_ref()
+                .unwrap_err()
+                .contains("heph.source[1].files"),
+            "{got:?}"
+        );
+        assert!(
+            got[2].as_ref().unwrap_err().contains("heph.source[2]"),
+            "{got:?}"
+        );
+        assert!(
+            got[3]
+                .as_ref()
+                .unwrap_err()
+                .contains("heph.source[3].future"),
+            "{got:?}"
+        );
+        assert_eq!(got.len(), 4);
+
+        let one = parse_source_entries(&good);
+        assert_eq!(one.len(), 1);
+        one[0].as_ref().unwrap();
+        let whole = parse_source_entries(&s("x"));
+        assert_eq!(whole.len(), 1);
+        assert!(format!("{:#}", whole[0].as_ref().unwrap_err()).contains("heph.source"));
+    }
+
+    /// The JSON names are the schema's names, `v8-inspector` included.
+    #[test]
+    fn serialized_names_are_the_schema_names() {
+        fn json(v: impl serde::Serialize) -> String {
+            serde_json::to_string(&v).unwrap()
+        }
+        for a in [Action::Test, Action::Run, Action::Debug] {
+            assert_eq!(json(a), format!("\"{}\"", a.as_str()));
+        }
+        for sc in [Scope::File, Scope::Symbols, Scope::Both] {
+            assert_eq!(json(sc), format!("\"{}\"", sc.as_str()));
+        }
+        for p in Protocol::ALL {
+            assert_eq!(json(p), format!("\"{}\"", p.as_str()));
+        }
+        for t in [Transport::Tcp, Transport::Stdio] {
+            assert_eq!(json(t), format!("\"{}\"", t.as_str()));
+        }
     }
 }
