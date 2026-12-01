@@ -54,6 +54,12 @@ pub struct InvokeRequest {
     /// The caller's whole environment, byte for byte: the bottom layer of the
     /// tool's, under the target's own env. `HEPH_ROOT` is appended to it.
     pub env: Vec<(OsString, OsString)>,
+    /// `heph run --env K=V`, in order: layered over [`Self::env`] (so a name
+    /// here wins over the caller's, and a later one over an earlier one) in
+    /// the tool's base env, still under the target's own env. It reaches the
+    /// tool's `RunOptions` alone: never heph's process, never a dep's run,
+    /// never a hash.
+    pub run_env: Vec<(OsString, OsString)>,
     /// `heph run --shell`: the driver's `run_shell` instead of `run`.
     pub shell: bool,
     /// Signals the caller relays to the tool while it runs (R9). A closed
@@ -85,6 +91,7 @@ impl InvokeRequest {
             args: Vec::new(),
             cwd: cwd.into(),
             env,
+            run_env: Vec::new(),
             shell: false,
             signals,
             dispositions: Vec::new(),
@@ -115,6 +122,11 @@ impl InvokeRequest {
         self
     }
 
+    pub fn with_run_env(mut self, run_env: Vec<(OsString, OsString)>) -> Self {
+        self.run_env = run_env;
+        self
+    }
+
     pub fn with_shell(mut self, shell: bool) -> Self {
         self.shell = shell;
         self
@@ -140,11 +152,13 @@ impl std::fmt::Debug for InvokeRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Keys only: a value is the caller's, and may be a token.
         let env_keys: Vec<_> = self.env.iter().map(|(k, _)| k).collect();
+        let run_env_keys: Vec<_> = self.run_env.iter().map(|(k, _)| k).collect();
         f.debug_struct("InvokeRequest")
             .field("addr", &self.addr)
             .field("args", &self.args)
             .field("cwd", &self.cwd)
             .field("env_keys", &env_keys)
+            .field("run_env_keys", &run_env_keys)
             .field("shell", &self.shell)
             .field("dispositions", &self.dispositions)
             .field("nofile", &self.nofile)
@@ -503,9 +517,11 @@ impl Engine {
             shell = req.shell,
             "invoking",
         );
-        // The caller's env, then the real root under a name of its own:
-        // `$WORKSPACE_ROOT` is the sandbox's, consistent with `$SRC_x` (R17).
+        // The caller's env, then `--env` over it (a later duplicate wins), then
+        // the real root under a name of its own: `$WORKSPACE_ROOT` is the
+        // sandbox's, consistent with `$SRC_x` (R17).
         let mut base_env = req.env;
+        base_env.extend(req.run_env);
         base_env.push((
             OsString::from("HEPH_ROOT"),
             self.cfg.root.clone().into_os_string(),

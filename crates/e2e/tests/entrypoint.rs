@@ -243,6 +243,79 @@ target(name = "withargs", driver = "exec", entrypoint = True, args = True,
     Ok(())
 }
 
+/// `heph run --env K=V` (`InvokeRequest::run_env`) reaches the entrypoint's
+/// process alone, through its `RunOptions`: over the caller's env (a later
+/// duplicate wins), under the target's own `env`; not heph's own process, and
+/// not a dep that names the variable in `pass_env`, whose result stays the
+/// cache hit it was without the flag (so its hash did not move). The CLI's
+/// refusals (a build target, `-e`, a multi-target selection, `HEPH_*`) are
+/// `tests/root/run_env_cli.rs` and `run.rs`'s unit tests.
+#[tokio::test]
+async fn run_env_flag() -> anyhow::Result<()> {
+    const NAME: &str = "HEPHTEST_RUN_ENV_PROBE";
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "tools",
+        &format!(
+            r#"
+target(name = "probe", driver = "bash", pass_env = ["{NAME}"],
+       run = "printf '%s-%s' \"${{{NAME}:-unset}}\" \"$RANDOM$RANDOM$RANDOM\" > $OUT",
+       out = "probe.txt")
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "ep", driver = "bash", entrypoint = True,
+       deps = {{"d": "//tools:probe"}}, env = {{"TARGET_WINS": "target"}},
+       run = "exec > \"$HEPH_TEST_OUT\"; echo \"dep=$(cat $SRC_D)\"; echo \"k=${{{NAME}:-unset}}\"; echo \"dup=$DUP\"; echo \"target=$TARGET_WINS\"")
+"#
+        ),
+    );
+    let cwd = ws.dir.path().to_path_buf();
+    let out = ws.dir.path().join("out.txt");
+    let lines = |got: &str| got.lines().map(str::to_owned).collect::<Vec<_>>();
+
+    // Without the flag: the dep builds once, and records what it saw.
+    let mut plain = request("//app:ep", &cwd, &[], &out)?;
+    plain.env.push(("DUP".into(), "caller".into()));
+    assert_eq!(exited(invoke(&ws.engine, plain).await), Exit::Code(0));
+    let before = lines(&read(&out)?);
+    let dep_before = before.first().context("dep line")?.clone();
+    assert!(dep_before.starts_with("dep=unset-"), "{before:?}");
+    assert_eq!(before.get(1).map(String::as_str), Some("k=unset"));
+    assert_eq!(before.get(2).map(String::as_str), Some("dup=caller"));
+
+    // With it: the entrypoint sees it, the dep does not and is not rebuilt.
+    let mut flagged = request("//app:ep", &cwd, &[], &out)?.with_run_env(vec![
+        (NAME.into(), "from-flag".into()),
+        ("DUP".into(), "first".into()),
+        ("DUP".into(), "second".into()),
+        ("TARGET_WINS".into(), "flag".into()),
+    ]);
+    flagged.env.push(("DUP".into(), "caller".into()));
+    assert_eq!(exited(invoke(&ws.engine, flagged).await), Exit::Code(0));
+    let after = lines(&read(&out)?);
+    assert_eq!(
+        after,
+        [
+            dep_before.as_str(),
+            "k=from-flag",
+            "dup=second",
+            "target=target",
+        ],
+        "the dep is the same cache hit (same random), the flag reached only the entrypoint, \
+         a later --env wins over the caller and an earlier one, and the target's env wins"
+    );
+    assert!(
+        std::env::var_os(NAME).is_none(),
+        "never set on the calling process"
+    );
+    Ok(())
+}
+
 /// `bash` with `entrypoint = True`: its script through bash in the caller's
 /// cwd, the closure on its environment and the caller's args as `"$@"`.
 #[tokio::test]

@@ -150,6 +150,7 @@ fn raw_refused_with_shell() {
         expr: None,
         allow_all: false,
         force: false,
+        env: Vec::new(),
         shell: Some(String::new()),
         cat_out: false,
         list_out: false,

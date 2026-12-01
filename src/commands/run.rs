@@ -110,6 +110,21 @@ pub struct RunArgs {
     /// not show. Other dependencies still come from cache.
     #[arg(long = "force")]
     pub force: bool,
+    /// Set K=V in an entrypoint's environment (repeatable)
+    ///
+    /// Only for a single entrypoint target (`entrypoint = True`) named by its
+    /// address: it is what an editor's run or debug button sends (see
+    /// docs/ANNOTATIONS.md). The variable reaches the program alone, as if it
+    /// were in your own environment for that one run: never heph's own
+    /// process, never a dependency of the entrypoint (a `pass_env` in its
+    /// closure does not see it), and never a hash. The target's own `env`
+    /// still wins on the same name. A later `--env` of one name wins over an
+    /// earlier one.
+    ///
+    /// Refused on a build target, with a multi-target selection or a `-e`
+    /// query, and for a `HEPH_*` name, which is heph's own settings.
+    #[arg(long = "env", value_name = "K=V", value_parser = parse_env_pair)]
+    pub env: Vec<(String, String)>,
     /// Drop into an interactive shell in the target's sandbox instead of running it
     ///
     ///   heph run --shell //pkg:app            enter //pkg:app
@@ -336,7 +351,51 @@ pub(crate) fn selection(
     if let Some(expr) = &args.expr {
         refuse_whole_packages(&m, expr, args.allow_all)?;
     }
+    refuse_env_selection(args, &m)?;
     Ok((shell, m))
+}
+
+/// `--env K=V`'s value: a non-empty name, then `=`, then the value (which may
+/// itself hold `=`, or be empty). A `HEPH_*` name is refused: those are heph's
+/// own settings, and `--env` never reaches heph's process.
+fn parse_env_pair(s: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = s.split_once('=') else {
+        return Err(format!("expected K=V, got `{s}`"));
+    };
+    if k.is_empty() {
+        return Err(format!("`{s}` has an empty name; expected K=V"));
+    }
+    if k.starts_with("HEPH_") {
+        return Err(format!(
+            "`{k}` is one of heph's own settings (`HEPH_*`); --env sets the entrypoint's \
+             environment, never heph's"
+        ));
+    }
+    Ok((k.to_owned(), v.to_owned()))
+}
+
+/// `--env` names one entrypoint by its address: refused with a `-e` query
+/// (even one that resolves to a single address) and with a multi-target
+/// selection, before anything resolves. A single address that turns out to be
+/// a build target is refused once its def resolves, in `RunApp::run`.
+fn refuse_env_selection(args: &RunArgs, m: &Matcher) -> anyhow::Result<()> {
+    if args.env.is_empty() {
+        return Ok(());
+    }
+    if let Some(expr) = &args.expr {
+        anyhow::bail!(
+            "--env is taken only by a single entrypoint target (`entrypoint = True`) named by \
+             its address; -e '{expr}' is a query"
+        );
+    }
+    if !matches!(m, Matcher::Addr(_)) {
+        anyhow::bail!(
+            "--env is taken only by a single entrypoint target (`entrypoint = True`) named by \
+             its address; {} is a selection of targets",
+            crate::htquery::format(m)
+        );
+    }
+    Ok(())
 }
 
 /// A `-e` selection that takes whole packages
@@ -840,8 +899,15 @@ impl RunApp {
         // something else is one of its deps, reached through the request's
         // `ShellTarget`, and the entrypoint then runs as asked.
         let shell = self.shell == ShellFlag::Infer;
+        let run_env = self
+            .args
+            .env
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect();
         let mut req = InvokeRequest::new(addr, self.caller.cwd, self.caller.env)
             .with_args(self.args.args)
+            .with_run_env(run_env)
             .with_shell(shell)
             .with_signals(signals)
             .with_dispositions(hcore::process::inherited_dispositions().to_vec())
@@ -1173,7 +1239,7 @@ impl App for RunApp {
                     }
                     return outcome;
                 }
-                Err(e) if !self.args.args.is_empty() => {
+                Err(e) if !self.args.args.is_empty() || !self.args.env.is_empty() => {
                     let res: anyhow::Result<()> = Err(e);
                     crate::commands::errors::finalize(&ctx, &rs, res, None, |_| Ok(())).await?;
                     return Ok(None);
@@ -1185,6 +1251,14 @@ impl App for RunApp {
             anyhow::bail!(
                 "arguments after `--` are taken only by a single entrypoint target \
                  (`entrypoint = True`) that declares `args = True`; {} is not one",
+                self.selection(),
+            );
+        }
+        if !self.args.env.is_empty() {
+            anyhow::bail!(
+                "--env is taken only by a single entrypoint target (`entrypoint = True`); {} is \
+                 not one: a build target's environment is its declared `env` and `pass_env`, \
+                 which its cache key covers",
                 self.selection(),
             );
         }
@@ -2292,5 +2366,70 @@ mod tests {
             .expect_err("a package is not an address");
         let msg = format!("{err:#}");
         assert!(msg.contains("-e '//some/...' --allow-all"), "{msg}");
+    }
+
+    /// `--env` is repeatable, takes `K=V` as two argv elements (the form an
+    /// editor's row carries) and as `--env=K=V`, keeps a value's own `=` and
+    /// an empty value, and refuses a malformed pair and a `HEPH_*` name with
+    /// the offending text in the message.
+    #[test]
+    fn env_flag_parses_pairs() {
+        let args = parse(&[
+            "--env",
+            "A=1",
+            "--env=B=x=y",
+            "--env",
+            "C=",
+            "--env",
+            "A=2",
+            "//p:t",
+        ]);
+        let want: Vec<(String, String)> = [("A", "1"), ("B", "x=y"), ("C", ""), ("A", "2")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        assert_eq!(
+            args.env, want,
+            "in order, duplicates kept for the last to win"
+        );
+
+        for (bad, needle) in [
+            ("NOEQUALS", "expected K=V"),
+            ("=v", "empty name"),
+            ("HEPH_CACHE=off", "HEPH_CACHE"),
+            ("HEPH_=x", "HEPH_"),
+        ] {
+            let err = RunArgs::try_parse_from(["--env", bad, "//p:t"])
+                .err()
+                .unwrap_or_else(|| panic!("{bad} must be refused"));
+            let msg = err.to_string();
+            assert!(msg.contains(needle), "{bad}: {msg}");
+        }
+        // Only the `HEPH_` prefix is heph's: a name that merely contains it is not.
+        assert_eq!(parse(&["--env", "MY_HEPH_X=1", "//p:t"]).env.len(), 1);
+    }
+
+    /// `--env` names one entrypoint by its address: refused with any `-e`
+    /// query (one that resolves to a single address included) and with a
+    /// multi-target selection, naming it, before anything resolves; an
+    /// address alone passes on to the def check.
+    #[test]
+    fn env_flag_refused_on_a_selection() {
+        let select = |argv: &[&str]| selection(&parse(argv), &PkgBuf::from(""));
+        for (argv, named) in [
+            (&["--env", "K=V", "-e", "//p:t"][..], "-e '//p:t'"),
+            (
+                &["--env", "K=V", "-e", "//p:a || //p:b"],
+                "-e '//p:a || //p:b'",
+            ),
+            (&["--env", "K=V", "test", "//some/..."], "//some/..."),
+        ] {
+            let err = select(argv).expect_err("refused");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("--env"), "{argv:?}: {msg}");
+            assert!(msg.contains(named), "{argv:?} names the selection: {msg}");
+        }
+        select(&["--env", "K=V", "//p:t"]).expect("an address passes");
+        select(&["--env", "K=V", "--shell=//p:t"]).expect("--shell=ADDR alone names it");
     }
 }
