@@ -58,6 +58,10 @@ message ListedFacts {
   string driver = 2;
   // Whether any path in def.outputs has codegen mode != NONE. Absent = unknown.
   bool has_codegen = 3;
+  // New in 0.21.4. The keys of the annotations `get` returns beside the spec,
+  // compared as a set. Present and empty = no annotations; absent = unknown,
+  // which is what every plugin before 0.21.4 sends.
+  StringSet annotation_keys = 4;
 }
 
 message ListResponse {

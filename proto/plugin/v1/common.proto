@@ -156,6 +156,9 @@ message Matcher {
     // New in 0.13.0. An old host decodes an unknown arm as an empty `Or`;
     // from 0.13.0 on, an unknown arm is a decode error.
     string driver = 9;
+    // New in 0.21.4: whether the target carries an annotation with this key.
+    // An older host fails to decode it (an unknown arm is an error).
+    string annotation = 10;
   }
 }
 

@@ -2,7 +2,7 @@ use crate::engine::Engine;
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::error::{CycleError, TargetFailure};
 use crate::engine::meta::ResultMeta;
-use crate::engine::provider::{State, TargetSpec};
+use crate::engine::provider::State;
 use crate::engine::resource_pool::sampler::PoolSampler;
 use crate::engine::result::{
     ArtifactMeta, ExtendedTargetDef, LockedResolution, OutputMatcher, ResultArtifact,
@@ -835,7 +835,7 @@ impl Selection {
     /// Whether the selector picks this target. The walk's own ladder — address,
     /// then spec, then def — on values the caller already holds, so it costs no
     /// resolution and cannot fail.
-    pub(crate) fn selects(&self, addr: &Addr, spec: &TargetSpec, def: &TargetDef) -> bool {
+    pub(crate) fn selects(&self, addr: &Addr, spec: &EngineTargetSpec, def: &TargetDef) -> bool {
         use hmodel::htmatcher::MatchResult;
         // The address alone rejects most dependencies of a scoped selector, so
         // it goes before the package search.
@@ -872,7 +872,7 @@ impl Selection {
         force: bool,
         no_scratch: bool,
         addr: &Addr,
-        spec: &TargetSpec,
+        spec: &EngineTargetSpec,
         def: &TargetDef,
     ) -> (bool, bool) {
         let adds = (self.force && !force) || (self.no_scratch && !no_scratch);

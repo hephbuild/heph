@@ -70,6 +70,11 @@ pub enum Matcher {
     Label(String),
     /// The spec's driver, compared whole and case-sensitively.
     Driver(String),
+    /// Whether the target carries an annotation with this key, compared whole
+    /// and case-sensitively. Presence only: the value is never read. Accepted
+    /// only at the top level of `heph query -e`; every query whose answer can
+    /// reach the graph refuses it ([`Matcher::refuse_annotation`]).
+    Annotation(String),
     Package(PkgBuf),
     PackagePrefix(PkgBuf),
     TreeOutputTo(PkgBuf),
@@ -100,8 +105,11 @@ impl Matcher {
                     MatchResult::MatchNo
                 }
             }
-            // Labels and drivers live on the target, not the package.
-            Matcher::Label(_) | Matcher::Driver(_) => MatchResult::MatchShrug,
+            // Labels, drivers and annotations live on the target, not the
+            // package.
+            Matcher::Label(_) | Matcher::Driver(_) | Matcher::Annotation(_) => {
+                MatchResult::MatchShrug
+            }
             // Same reasoning as `matches_addr`: a codegen tree rooted at the
             // target's package can only reach packages on the same root path.
             Matcher::TreeOutputTo(matcher_pkg) => {
@@ -148,14 +156,17 @@ impl Matcher {
     /// [`matches_addr`](Self::matches_addr) never shrugs and nothing about a
     /// target need be resolved to select it.
     ///
-    /// [`Matcher::Label`], [`Matcher::Driver`] and [`Matcher::TreeOutputTo`]
-    /// are the ones that cannot: a label set, a driver and a target's output
-    /// paths only exist on its spec or def. Decided by node kind on the whole
-    /// tree, so a composite of allowed kinds (`//a/... && !//b/...`) still
-    /// counts.
+    /// [`Matcher::Label`], [`Matcher::Driver`], [`Matcher::Annotation`] and
+    /// [`Matcher::TreeOutputTo`] are the ones that cannot: a label set, a
+    /// driver, annotations and a target's output paths only exist on its spec
+    /// or def. Decided by node kind on the whole tree, so a composite of
+    /// allowed kinds (`//a/... && !//b/...`) still counts.
     pub fn is_addr_only(&self) -> bool {
         match self {
-            Matcher::Label(_) | Matcher::Driver(_) | Matcher::TreeOutputTo(_) => false,
+            Matcher::Label(_)
+            | Matcher::Driver(_)
+            | Matcher::Annotation(_)
+            | Matcher::TreeOutputTo(_) => false,
             Matcher::Or(terms) | Matcher::And(terms) => terms.iter().all(Matcher::is_addr_only),
             Matcher::Not(inner) => inner.is_addr_only(),
             Matcher::Addr(_) | Matcher::Package(_) | Matcher::PackagePrefix(_) => true,
@@ -166,17 +177,19 @@ impl Matcher {
     /// targets are: some branch of it is bounded only by package paths. `heph
     /// run` asks for `--allow-all` before running such a selection.
     ///
-    /// An address, a label, a driver and a codegen tree each name a deliberate
-    /// set of targets, and an intersection with one of them is bounded by it
-    /// (`//a/... && label(test)`). A package, a package prefix and a negation
-    /// are not: `!label(slow)` is every target but a few. A union is bounded
-    /// only if each branch is. Decided from the syntax alone, so nothing
-    /// resolves: `!!label(x)` and `//a:b || //a/...` count as unbounded.
+    /// An address, a label, a driver, an annotation and a codegen tree each
+    /// name a deliberate set of targets, and an intersection with one of them
+    /// is bounded by it (`//a/... && label(test)`). A package, a package
+    /// prefix and a negation are not: `!label(slow)` is every target but a
+    /// few. A union is bounded only if each branch is. Decided from the syntax
+    /// alone, so nothing resolves: `!!label(x)` and `//a:b || //a/...` count
+    /// as unbounded.
     pub fn selects_whole_packages(&self) -> bool {
         match self {
             Matcher::Addr(_)
             | Matcher::Label(_)
             | Matcher::Driver(_)
+            | Matcher::Annotation(_)
             | Matcher::TreeOutputTo(_) => false,
             Matcher::Package(_) | Matcher::PackagePrefix(_) | Matcher::Not(_) => true,
             Matcher::Or(terms) => terms.iter().any(Matcher::selects_whole_packages),
@@ -189,18 +202,54 @@ impl Matcher {
     /// entry per candidate otherwise bought nothing.
     pub fn reads_listed_facts(&self) -> bool {
         match self {
-            Matcher::Label(_) | Matcher::Driver(_) | Matcher::TreeOutputTo(_) => true,
+            Matcher::Label(_)
+            | Matcher::Driver(_)
+            | Matcher::Annotation(_)
+            | Matcher::TreeOutputTo(_) => true,
             Matcher::Or(ms) | Matcher::And(ms) => ms.iter().any(Matcher::reads_listed_facts),
             Matcher::Not(m) => m.reads_listed_facts(),
             Matcher::Addr(_) | Matcher::Package(_) | Matcher::PackagePrefix(_) => false,
         }
     }
 
+    /// Whether any node of `self` is an [`Matcher::Annotation`].
+    pub fn reads_annotations(&self) -> bool {
+        match self {
+            Matcher::Annotation(_) => true,
+            Matcher::Or(ms) | Matcher::And(ms) => ms.iter().any(Matcher::reads_annotations),
+            Matcher::Not(m) => m.reads_annotations(),
+            Matcher::Addr(_)
+            | Matcher::Label(_)
+            | Matcher::Driver(_)
+            | Matcher::Package(_)
+            | Matcher::PackagePrefix(_)
+            | Matcher::TreeOutputTo(_) => false,
+        }
+    }
+
+    /// Refuses a matcher that reads annotations anywhere in its tree, `and`,
+    /// `or` and `not` included. Every query whose answer can reach the graph —
+    /// a BUILD file's `query()`, a provider's, plugin function's or guest's
+    /// `ProviderExecutor::query`, a query target's dep set — calls this, so no
+    /// target's declaration or deps can depend on another target's
+    /// annotations, which are kept off every hash. `where_` names the caller
+    /// for the message.
+    pub fn refuse_annotation(&self, where_: &str) -> anyhow::Result<()> {
+        if self.reads_annotations() {
+            anyhow::bail!(
+                "`annotation()` is not allowed in {where_}: annotations never reach a target's \
+                 declaration, deps or hashes, so only a top-level `heph query -e` may select by them"
+            );
+        }
+        Ok(())
+    }
+
     /// [`matches_addr`](Self::matches_addr), plus the facts the providers'
     /// `list` reported for the target, merged across every lister of its name.
     ///
-    /// A known field decides its arm instead of shrugging: `Label` and `Driver`
-    /// decide Yes or No, `TreeOutputTo` decides No from `has_codegen == false`.
+    /// A known field decides its arm instead of shrugging: `Label`, `Driver`
+    /// and `Annotation` decide Yes or No, `TreeOutputTo` decides No from
+    /// `has_codegen == false`.
     /// With every field unknown it is exactly `matches_addr`. The facts are
     /// conditional on the target existing, so a Yes is a candidate and a No is
     /// final — `Not` needs no special case, since both are exact for this one
@@ -223,6 +272,11 @@ impl Matcher {
             // `driver("")` is No against every known one.
             Matcher::Driver(d) => match facts.driver() {
                 Some(driver) if driver == d => MatchResult::MatchYes,
+                Some(_) => MatchResult::MatchNo,
+                None => MatchResult::MatchShrug,
+            },
+            Matcher::Annotation(key) => match facts.annotation_keys() {
+                Some(keys) if keys.contains(key) => MatchResult::MatchYes,
                 Some(_) => MatchResult::MatchNo,
                 None => MatchResult::MatchShrug,
             },
@@ -528,6 +582,67 @@ mod tests {
         // Labels too: `test` is not a prefix match for `test-race`.
         let race = facts(Some(&["test-race"]), None, None);
         assert_eq!(label("test").matches_listed(&a, &race), No);
+    }
+
+    /// `annotation_keys_are_listed_facts`, the model half: `annotation(k)` is
+    /// No for a listing without k, Yes with it, a shrug when the keys are
+    /// unknown; the key is compared whole, never by prefix.
+    #[test]
+    fn annotation_decides_from_listed_keys() {
+        use MatchResult::{MatchNo as No, MatchShrug as Shrug, MatchYes as Yes};
+        let a = addr("pkg", "lib");
+        let ann = |k: &str| Matcher::Annotation(k.to_string());
+        let with = ListedFacts::default().with_annotation_keys(["heph.source", "owner"]);
+        let without = ListedFacts::default().with_annotation_keys(["owner"]);
+        let none = ListedFacts::default().with_annotation_keys(Vec::<String>::new());
+        assert_eq!(ann("heph.source").matches_listed(&a, &with), Yes);
+        assert_eq!(ann("heph.source").matches_listed(&a, &without), No);
+        assert_eq!(ann("heph.source").matches_listed(&a, &none), No);
+        assert_eq!(
+            ann("heph.source").matches_listed(&a, &ListedFacts::UNKNOWN),
+            Shrug
+        );
+        assert_eq!(ann("heph.sourc").matches_listed(&a, &with), No);
+        assert_eq!(ann("heph.source.x").matches_listed(&a, &with), No);
+        assert_eq!(ann("HEPH.SOURCE").matches_listed(&a, &with), No);
+        assert_eq!(not(ann("heph.source")).matches_listed(&a, &without), Yes);
+        // Labels known, keys unknown: the annotation half still shrugs.
+        let labels_only = ListedFacts::default().with_labels(["heph.source"]);
+        assert_eq!(ann("heph.source").matches_listed(&a, &labels_only), Shrug);
+
+        let m = ann("heph.source");
+        assert!(m.reads_listed_facts());
+        assert!(!m.is_addr_only());
+        assert!(!m.selects_whole_packages());
+        assert_eq!(m.matches_pkg(&PkgBuf::from("pkg")), Shrug);
+    }
+
+    /// D19, the model half: the refusal finds `annotation()` at any depth
+    /// under `and`, `or` and `not`, and names it.
+    #[test]
+    fn refuse_annotation_is_recursive() {
+        let ann = Matcher::Annotation("heph.source".to_string());
+        let pkg = Matcher::Package(PkgBuf::from("p"));
+        for m in [
+            ann.clone(),
+            not(ann.clone()),
+            Matcher::And(vec![pkg.clone(), ann.clone()]),
+            Matcher::Or(vec![label("x"), not(Matcher::And(vec![pkg.clone(), ann]))]),
+        ] {
+            let err = m
+                .refuse_annotation("a BUILD file's query()")
+                .expect_err("refused");
+            let msg = err.to_string();
+            assert!(msg.contains("`annotation()`"), "{msg}");
+            assert!(msg.contains("a BUILD file's query()"), "{msg}");
+        }
+        for m in [
+            pkg.clone(),
+            Matcher::And(vec![pkg, label("x"), driver("bash")]),
+            not(Matcher::TreeOutputTo(PkgBuf::from(""))),
+        ] {
+            m.refuse_annotation("x").expect("no annotation()");
+        }
     }
 
     /// C34: a listed `""` is unknown, so `driver("")` shrugs there and is No

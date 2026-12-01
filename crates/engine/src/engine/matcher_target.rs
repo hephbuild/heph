@@ -8,7 +8,7 @@
 
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::driver::targetdef::path::{glob_literal_escape_at, unescape_glob_literal};
-use crate::engine::provider::TargetSpec;
+use crate::engine::spec::EngineTargetSpec;
 use hmodel::htmatcher::{MatchResult, Matcher};
 use hmodel::htpkg::PkgBuf;
 use std::borrow::Cow;
@@ -72,12 +72,20 @@ pub(crate) fn glob_split(g: &str) -> (Cow<'_, str>, &str) {
 }
 
 /// Resolve a matcher against a parsed target definition, and the spec it was
-/// parsed from — `TargetDef` carries no driver, so `Driver` reads the spec.
-/// Every caller resolved the spec on the way to the def.
-pub fn match_target(m: &Matcher, spec: &TargetSpec, def: &TargetDef) -> MatchResult {
+/// parsed from — `TargetDef` carries no driver and no annotations, so `Driver`
+/// and `Annotation` read the spec. Every caller resolved the spec on the way
+/// to the def.
+pub fn match_target(m: &Matcher, spec: &EngineTargetSpec, def: &TargetDef) -> MatchResult {
     match m {
         Matcher::Driver(driver) => {
             if spec.driver == *driver {
+                MatchResult::MatchYes
+            } else {
+                MatchResult::MatchNo
+            }
+        }
+        Matcher::Annotation(key) => {
+            if spec.annotations.contains_key(key) {
                 MatchResult::MatchYes
             } else {
                 MatchResult::MatchNo
@@ -154,6 +162,7 @@ pub fn match_target(m: &Matcher, spec: &TargetSpec, def: &TargetDef) -> MatchRes
 mod tests {
     use super::*;
     use crate::engine::driver::targetdef::path::Path;
+    use crate::engine::provider::TargetSpec;
     use hmodel::htaddr::Addr;
     use std::collections::BTreeMap;
 
@@ -163,21 +172,27 @@ mod tests {
 
     /// The def-only cases, against a spec that carries nothing but the addr.
     fn match_target(m: &Matcher, def: &TargetDef) -> MatchResult {
-        let spec = TargetSpec {
-            addr: def.addr.clone(),
-            ..Default::default()
-        };
+        let spec = EngineTargetSpec::unregistered(
+            TargetSpec {
+                addr: def.addr.clone(),
+                ..Default::default()
+            },
+            Default::default(),
+        );
         super::match_target(m, &spec, def)
     }
 
     #[test]
     fn driver_reads_the_spec() {
         let d = def_with_labels("foo", "bar", &[]);
-        let spec = TargetSpec {
-            addr: d.addr.clone(),
-            driver: "bash".to_string(),
-            ..Default::default()
-        };
+        let spec = EngineTargetSpec::unregistered(
+            TargetSpec {
+                addr: d.addr.clone(),
+                driver: "bash".to_string(),
+                ..Default::default()
+            },
+            Default::default(),
+        );
         let driver = |s: &str| Matcher::Driver(s.to_string());
         assert_eq!(
             super::match_target(&driver("bash"), &spec, &d),

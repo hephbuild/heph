@@ -11,7 +11,11 @@
 //!   argument must be a well-formed label (`[A-Za-z0-9_-]+`, see
 //!   [`crate::htlabel`]); anything else is a parse error rather than a label
 //!   nothing carries. `driver` ([`Matcher::Driver`]) compares the spec's driver
-//!   whole and case-sensitively, and needs a non-empty name.
+//!   whole and case-sensitively, and needs a non-empty name. `annotation(key)`
+//!   ([`Matcher::Annotation`]) is whether the target carries an annotation
+//!   with that key, compared whole and case-sensitively, and needs a non-empty
+//!   key. It parses anywhere, but only a top-level `heph query -e` accepts it
+//!   ([`Matcher::refuse_annotation`]).
 //! - function arguments — every argument is either a bare word or a `"…"`
 //!   string literal with escapes (`\\`, `\"`, `\n`, `\r`, `\t`, `\u{HEX}`),
 //!   with identical meaning: `label(ci)` is `label("ci")`. Validation applies
@@ -74,6 +78,7 @@ fn fmt_prec(m: &Matcher, parent_prec: u8, out: &mut String) {
         }
         Matcher::Label(l) => fmt_call("label", l, out),
         Matcher::Driver(d) => fmt_call(DRIVER_FN, d, out),
+        Matcher::Annotation(k) => fmt_call(ANNOTATION_FN, k, out),
         Matcher::TreeOutputTo(p) => fmt_call("tree_output", p.as_str(), out),
         Matcher::And(children) => fmt_join(children, " && ", 2, out),
         Matcher::Or(children) => fmt_join(children, " || ", 1, out),
@@ -269,6 +274,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>> {
 }
 
 const DRIVER_FN: &str = "driver";
+const ANNOTATION_FN: &str = "annotation";
 
 /// The body of a `"…"` literal after its opening quote, through the closing
 /// one. Escapes: `\\`, `\"`, `\n`, `\r`, `\t` and `\u{HEX}`; anything else
@@ -457,6 +463,14 @@ impl<'a> Parser<'a> {
                         };
                         return Ok(Matcher::Driver(arg.to_string()));
                     }
+                    if w == ANNOTATION_FN {
+                        let Some(arg) = arg.filter(|a| !a.is_empty()) else {
+                            bail!(
+                                "`annotation()` needs a non-empty annotation key, e.g. `annotation(heph.source)` or `annotation(\"my key\")`"
+                            );
+                        };
+                        return Ok(Matcher::Annotation(arg.to_string()));
+                    }
                     self.func_to_matcher(w, arg.unwrap_or_default())
                 } else {
                     self.pattern_to_matcher(w)
@@ -485,7 +499,7 @@ impl<'a> Parser<'a> {
             "package" | "pkg" => Ok(Matcher::Package(to_pkg(arg).with_context(ctx)?)),
             "package_prefix" => Ok(Matcher::PackagePrefix(to_pkg(arg).with_context(ctx)?)),
             other => bail!(
-                "unknown query function `{other}` (expected one of: label, tree_output, addr, package, package_prefix, driver; each takes a bare or quoted argument)"
+                "unknown query function `{other}` (expected one of: label, tree_output, addr, package, package_prefix, driver, annotation; each takes a bare or quoted argument)"
             ),
         }
     }
@@ -932,6 +946,7 @@ mod tests {
         ];
         for t in texts {
             cases.push(Matcher::Driver(t.to_string()));
+            cases.push(Matcher::Annotation(t.to_string()));
             cases.push(Matcher::TreeOutputTo(PkgBuf::from(t)));
             cases.push(Matcher::Package(PkgBuf::from(t)));
             cases.push(Matcher::PackagePrefix(PkgBuf::from(t)));
@@ -976,6 +991,30 @@ mod tests {
         }
     }
 
+    /// `annotation(key)`: bare and quoted alike, a dotted key is one bare
+    /// word, and an empty key does not parse.
+    #[test]
+    fn annotation_parses_and_formats() {
+        let want = Matcher::Annotation("heph.source".to_string());
+        assert_eq!(p("annotation(heph.source)"), want);
+        assert_eq!(p("annotation(\"heph.source\")"), want);
+        assert_eq!(format(&want), "annotation(heph.source)");
+        assert_eq!(
+            p("//a/... && !annotation(heph.source)"),
+            Matcher::And(vec![
+                Matcher::PackagePrefix(PkgBuf::from("a")),
+                Matcher::Not(Box::new(want)),
+            ])
+        );
+        for src in ["annotation()", "annotation(\"\")"] {
+            let err = parse(src, &base()).expect_err("an empty key must not parse");
+            assert!(
+                format!("{err:#}").contains("non-empty annotation key"),
+                "{err:#}"
+            );
+        }
+    }
+
     #[test]
     fn driver_without_argument_is_parse_error() {
         for src in ["driver()", "driver(\"\")"] {
@@ -987,7 +1026,7 @@ mod tests {
         }
         let unknown = parse("drivr(x)", &base()).expect_err("unknown function");
         assert!(
-            format!("{unknown:#}").contains("package_prefix, driver"),
+            format!("{unknown:#}").contains("package_prefix, driver, annotation"),
             "{unknown:#}"
         );
         for bad in [

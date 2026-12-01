@@ -691,7 +691,11 @@ impl EProvider for Provider {
                 // listed No that drops a codegen dep from a `tree_output`
                 // query.
                 .map(|p| {
-                    let mut facts = ListedFacts::default().with_labels(p.labels.iter().cloned());
+                    // Annotation keys are exactly what `get` returns beside
+                    // the spec: the declaration's own map.
+                    let mut facts = ListedFacts::default()
+                        .with_labels(p.labels.iter().cloned())
+                        .with_annotation_keys(p.annotations.keys().cloned());
                     let driver = if p.driver.is_empty() {
                         self.default_driver.as_deref()
                     } else {

@@ -18,10 +18,10 @@
 use crate::engine::Engine;
 use crate::engine::discovery::{Discovery, Stage, is_cancellation, provider_of};
 use crate::engine::driver::targetdef::TargetDef;
-use crate::engine::provider::TargetSpec;
 use crate::engine::query::{Candidate, skip_unresolvable};
 use crate::engine::request_state::RequestState;
 use crate::engine::result::EngineProviderExecutor;
+use crate::engine::spec::EngineTargetSpec;
 use anyhow::Context as _;
 use futures::StreamExt;
 use hmodel::htaddr::Addr;
@@ -76,6 +76,7 @@ pub enum ListedField {
     Labels,
     Driver,
     HasCodegen,
+    AnnotationKeys,
 }
 
 impl fmt::Display for ListedField {
@@ -84,16 +85,18 @@ impl fmt::Display for ListedField {
             Self::Labels => "labels",
             Self::Driver => "driver",
             Self::HasCodegen => "has_codegen",
+            Self::AnnotationKeys => "annotation_keys",
         })
     }
 }
 
 /// Every known field of `facts` that differs from what the target resolved
-/// to, as `(field, listed, resolved)`. `def` is `None` when it was not
-/// resolved, and then `has_codegen` is not compared.
+/// to, as `(field, listed, resolved)`. The spec carries the annotations `get`
+/// returned beside it, which the listed keys are compared with. `def` is
+/// `None` when it was not resolved, and then `has_codegen` is not compared.
 pub fn listed_differences(
     facts: &ListedFacts,
-    spec: &TargetSpec,
+    spec: &EngineTargetSpec,
     def: Option<&TargetDef>,
 ) -> Vec<(ListedField, String, String)> {
     let mut out = Vec::new();
@@ -107,6 +110,18 @@ pub fn listed_differences(
                 format!("[{}]", resolved.join(", ")),
             ));
         }
+    }
+    // The annotations are a `BTreeMap`, so their keys are already sorted and
+    // unique: compared with the listed set without a copy.
+    if let Some(listed) = facts.annotation_keys()
+        && !listed.iter().eq(spec.annotations.keys())
+    {
+        let resolved: Vec<&str> = spec.annotations.keys().map(String::as_str).collect();
+        out.push((
+            ListedField::AnnotationKeys,
+            format!("[{}]", listed.join(", ")),
+            format!("[{}]", resolved.join(", ")),
+        ));
     }
     if let Some(listed) = facts.driver()
         && listed != spec.driver
@@ -351,6 +366,8 @@ mod tests {
     use crate::engine::driver::targetdef::path::{CodegenMode, Content, Path};
     use crate::engine::matcher_spec::match_spec;
     use crate::engine::matcher_target::match_target;
+    use crate::engine::provider::{Annotations, TargetSpec};
+    use hcore::htvalue::Value;
     use hmodel::htpkg::PkgBuf;
 
     /// The whole message `heph validate` prints for a lying field, pinned:
@@ -373,14 +390,30 @@ mod tests {
         );
     }
 
-    fn target(labels: &[&str], driver: &str, codegen: bool) -> (TargetSpec, TargetDef) {
+    fn target(labels: &[&str], driver: &str, codegen: bool) -> (EngineTargetSpec, TargetDef) {
+        annotated_target(labels, driver, codegen, &[])
+    }
+
+    fn annotated_target(
+        labels: &[&str],
+        driver: &str,
+        codegen: bool,
+        annotation_keys: &[&str],
+    ) -> (EngineTargetSpec, TargetDef) {
         let addr = Addr::new(PkgBuf::from("p"), "t".to_string(), Default::default());
-        let spec = TargetSpec {
-            addr: addr.clone(),
-            driver: driver.to_string(),
-            labels: labels.iter().map(|l| (*l).to_string()).collect(),
-            ..Default::default()
-        };
+        let annotations: Annotations = annotation_keys
+            .iter()
+            .map(|k| ((*k).to_string(), Value::String("v".to_string())))
+            .collect();
+        let spec = EngineTargetSpec::unregistered(
+            TargetSpec {
+                addr: addr.clone(),
+                driver: driver.to_string(),
+                labels: labels.iter().map(|l| (*l).to_string()).collect(),
+                ..Default::default()
+            },
+            annotations,
+        );
         let def = TargetDef {
             addr,
             labels: spec.labels.clone(),
@@ -403,22 +436,27 @@ mod tests {
 
     /// Every way a listing can describe `(spec, def)` truthfully: each field
     /// unknown or exact.
-    fn honest_facts(spec: &TargetSpec, def: &TargetDef) -> Vec<ListedFacts> {
+    fn honest_facts(spec: &EngineTargetSpec, def: &TargetDef) -> Vec<ListedFacts> {
         let mut out = Vec::new();
         for labels in [false, true] {
             for driver in [false, true] {
                 for codegen in [false, true] {
-                    let mut f = ListedFacts::default();
-                    if labels {
-                        f = f.with_labels(spec.labels.iter().cloned());
+                    for keys in [false, true] {
+                        let mut f = ListedFacts::default();
+                        if labels {
+                            f = f.with_labels(spec.labels.iter().cloned());
+                        }
+                        if driver {
+                            f = f.with_driver(spec.driver.as_str());
+                        }
+                        if codegen {
+                            f = f.with_has_codegen(def_has_codegen(def));
+                        }
+                        if keys {
+                            f = f.with_annotation_keys(spec.annotations.keys().cloned());
+                        }
+                        out.push(f);
                     }
-                    if driver {
-                        f = f.with_driver(spec.driver.as_str());
-                    }
-                    if codegen {
-                        f = f.with_has_codegen(def_has_codegen(def));
-                    }
-                    out.push(f);
                 }
             }
         }
@@ -433,6 +471,8 @@ mod tests {
             Matcher::Driver("bash".to_string()),
             Matcher::Driver("exec".to_string()),
             Matcher::Driver(String::new()),
+            Matcher::Annotation("heph.source".to_string()),
+            Matcher::Annotation("heph.sourc".to_string()),
             Matcher::TreeOutputTo(PkgBuf::from("")),
             Matcher::TreeOutputTo(PkgBuf::from("q")),
             Matcher::Package(PkgBuf::from("p")),
@@ -467,21 +507,24 @@ mod tests {
         for labels in [&[][..], &["a"][..], &["a", "b"][..]] {
             for driver in ["bash", "exec", "go_compile"] {
                 for codegen in [false, true] {
-                    let (spec, def) = target(labels, driver, codegen);
-                    for m in matchers() {
-                        let resolved = match match_spec(&m, &spec) {
-                            MatchResult::MatchShrug => match_target(&m, &spec, &def),
-                            v => v,
-                        };
-                        assert_ne!(resolved, MatchResult::MatchShrug, "{m:?}");
-                        for facts in honest_facts(&spec, &def) {
-                            let listed = m.matches_listed(&spec.addr, &facts);
-                            if listed != MatchResult::MatchShrug {
-                                decided += 1;
-                                assert_eq!(
-                                    listed, resolved,
-                                    "{m:?} with {facts:?} on {labels:?}/{driver}/{codegen}"
-                                );
+                    for keys in [&[][..], &["heph.source"][..], &["heph.source", "owner"][..]] {
+                        let (spec, def) = annotated_target(labels, driver, codegen, keys);
+                        for m in matchers() {
+                            let resolved = match match_spec(&m, &spec) {
+                                MatchResult::MatchShrug => match_target(&m, &spec, &def),
+                                v => v,
+                            };
+                            assert_ne!(resolved, MatchResult::MatchShrug, "{m:?}");
+                            for facts in honest_facts(&spec, &def) {
+                                let listed = m.matches_listed(&spec.addr, &facts);
+                                if listed != MatchResult::MatchShrug {
+                                    decided += 1;
+                                    assert_eq!(
+                                        listed, resolved,
+                                        "{m:?} with {facts:?} on \
+                                         {labels:?}/{driver}/{codegen}/{keys:?}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -493,11 +536,12 @@ mod tests {
 
     #[test]
     fn differences_name_every_field_that_lies() {
-        let (spec, def) = target(&["a"], "bash", true);
+        let (spec, def) = annotated_target(&["a"], "bash", true, &["heph.source"]);
         let lie = ListedFacts::default()
             .with_labels(["b"])
             .with_driver("exec")
-            .with_has_codegen(false);
+            .with_has_codegen(false)
+            .with_annotation_keys(["owner"]);
         let fields: Vec<ListedField> = listed_differences(&lie, &spec, Some(&def))
             .into_iter()
             .map(|(f, _, _)| f)
@@ -506,15 +550,46 @@ mod tests {
             fields,
             vec![
                 ListedField::Labels,
+                ListedField::AnnotationKeys,
                 ListedField::Driver,
                 ListedField::HasCodegen
             ]
         );
         // Without the def, `has_codegen` is not compared.
-        assert_eq!(listed_differences(&lie, &spec, None).len(), 2);
-        // Labels compare as a set.
-        let shuffled = target(&["b", "a"], "bash", true).0;
-        let honest = ListedFacts::default().with_labels(["a", "b", "a"]);
+        assert_eq!(listed_differences(&lie, &spec, None).len(), 3);
+        // Labels and annotation keys compare as sets.
+        let shuffled = annotated_target(&["b", "a"], "bash", true, &["z", "heph.source"]).0;
+        let honest = ListedFacts::default()
+            .with_labels(["a", "b", "a"])
+            .with_annotation_keys(["heph.source", "z", "z"]);
         assert!(listed_differences(&honest, &shuffled, None).is_empty());
+    }
+
+    /// `annotation_keys_are_listed_facts`, the `heph validate` half: a listing
+    /// whose keys differ from the annotations beside the spec is reported,
+    /// both ways — a key the target lacks, and a key the listing missed; a
+    /// known-empty listing of an annotated target is a lie, an unknown one is
+    /// not compared.
+    #[test]
+    fn differing_annotation_keys_are_reported() {
+        let (annotated, _) = annotated_target(&[], "bash", false, &["heph.source"]);
+        let (bare, _) = target(&[], "bash", false);
+        let keys = |ks: &[&str]| ListedFacts::default().with_annotation_keys(ks.iter().copied());
+        let report = |f: &ListedFacts, s: &EngineTargetSpec| listed_differences(f, s, None);
+
+        let extra = report(&keys(&["heph.source", "owner"]), &annotated);
+        assert_eq!(
+            extra,
+            vec![(
+                ListedField::AnnotationKeys,
+                "[heph.source, owner]".to_string(),
+                "[heph.source]".to_string()
+            )]
+        );
+        assert_eq!(report(&keys(&[]), &annotated).len(), 1, "missed key");
+        assert_eq!(report(&keys(&["heph.source"]), &bare).len(), 1, "phantom key");
+        assert!(report(&keys(&[]), &bare).is_empty());
+        assert!(report(&ListedFacts::default(), &annotated).is_empty());
+        assert_eq!(ListedField::AnnotationKeys.to_string(), "annotation_keys");
     }
 }

@@ -1032,6 +1032,7 @@ pub fn matcher_to_pb(m: &Matcher) -> pb::Matcher {
         Matcher::Addr(a) => Kind::from(addr_to_pb(a)),
         Matcher::Label(l) => Kind::Label(l.clone()),
         Matcher::Driver(d) => Kind::Driver(d.clone()),
+        Matcher::Annotation(k) => Kind::Annotation(k.clone()),
         Matcher::Package(p) => Kind::Package(p.as_str().to_string()),
         Matcher::PackagePrefix(p) => Kind::PackagePrefix(p.as_str().to_string()),
         Matcher::TreeOutputTo(p) => Kind::TreeOutputTo(p.as_str().to_string()),
@@ -1060,6 +1061,7 @@ pub fn matcher_from_pb(m: pb::Matcher) -> anyhow::Result<Matcher> {
         Some(Kind::Addr(a)) => Matcher::Addr(addr_from_pb(*a)?),
         Some(Kind::Label(l)) => Matcher::Label(l),
         Some(Kind::Driver(d)) => Matcher::Driver(d),
+        Some(Kind::Annotation(k)) => Matcher::Annotation(k),
         Some(Kind::Package(p)) => Matcher::Package(PkgBuf::from(p)),
         Some(Kind::PackagePrefix(p)) => Matcher::PackagePrefix(PkgBuf::from(p)),
         Some(Kind::TreeOutputTo(p)) => Matcher::TreeOutputTo(PkgBuf::from(p)),
@@ -1091,6 +1093,13 @@ pub fn listed_facts_to_pb(f: &ListedFacts) -> Option<pb::ListedFacts> {
             .into(),
         driver: f.driver().map(str::to_string),
         has_codegen: f.has_codegen(),
+        annotation_keys: f
+            .annotation_keys()
+            .map(|k| pb::StringSet {
+                values: k.to_vec(),
+                ..Default::default()
+            })
+            .into(),
         ..Default::default()
     })
 }
@@ -1115,6 +1124,10 @@ pub fn listed_facts_from_pb(
     }
     if let Some(c) = f.has_codegen {
         out = out.with_has_codegen(c);
+    }
+    // Absent, as every plugin before 0.21.4 sends it, is unknown.
+    if let Some(keys) = f.annotation_keys.into_option() {
+        out = out.with_annotation_keys(keys.values);
     }
     Ok(out)
 }
@@ -2574,6 +2587,33 @@ mod tests {
                 .expect("a Value with no kind is refused")
         );
         assert!(err.contains("GetResponse.annotations"), "{err}");
+
+        // The listed keys, through the bytes: field 4 of ListedFacts.
+        let facts = ListedFacts::default().with_annotation_keys(["team.owner", "heph.source"]);
+        let wire = listed_facts_to_pb(&facts).expect("known keys are sent");
+        assert_eq!(field_numbers(&wire.encode_to_vec()), vec![4]);
+        let back = listed_facts_from_pb(
+            Some(crate::decode(&wire.encode_to_vec()).expect("wire decode")),
+            &mut |s: String| Arc::from(s),
+        )
+        .expect("decode");
+        assert_eq!(back, facts);
+        // A listing from a plugin before 0.21.4 leaves the keys unknown.
+        let old = pb::ListedFacts {
+            labels: pb::StringSet::default().into(),
+            ..Default::default()
+        };
+        let back = listed_facts_from_pb(Some(old), &mut |s: String| Arc::from(s)).expect("decode");
+        assert_eq!(back.annotation_keys(), None);
+        assert_eq!(back.labels(), Some(&[][..]));
+
+        // The `annotation` matcher arm, field 10, round-trips.
+        let m = Matcher::Not(Box::new(Matcher::Annotation("heph.source".to_string())));
+        assert_eq!(
+            field_numbers(&matcher_to_pb(&Matcher::Annotation("k".to_string())).encode_to_vec()),
+            vec![10]
+        );
+        assert_eq!(matcher_from_pb(matcher_to_pb(&m)).expect("decode"), m);
     }
 
     /// Rule 2: a field the in-process type cannot do without fails the decode,
@@ -3367,10 +3407,15 @@ mod tests {
         // driver: unknown stays absent on the wire, a known one is exact.
         let unknown_driver = listed_facts_to_pb(&no_codegen).expect("facts");
         assert_eq!(unknown_driver.driver, None);
+        // annotation_keys: unknown vs known-empty.
+        let no_keys = ListedFacts::default().with_annotation_keys(Vec::<String>::new());
+        assert_eq!(roundtrip(&no_keys).annotation_keys(), Some(&[][..]));
+        assert_eq!(roundtrip(&no_codegen).annotation_keys(), None);
         let full = ListedFacts::default()
             .with_labels(["b", "a"])
             .with_driver("go_compile")
-            .with_has_codegen(false);
+            .with_has_codegen(false)
+            .with_annotation_keys(["heph.source"]);
         assert_eq!(roundtrip(&full), full);
         assert!(listed_facts_to_pb(&ListedFacts::default()).is_none());
     }

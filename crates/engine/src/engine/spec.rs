@@ -24,6 +24,18 @@ pub struct EngineTargetSpec {
     pub annotations: Annotations,
 }
 
+impl EngineTargetSpec {
+    /// A spec no registered provider produced, with these annotations beside
+    /// it: what the matchers read in tests and scaffolding.
+    pub fn unregistered(spec: TargetSpec, annotations: Annotations) -> Self {
+        Self {
+            spec: Arc::new(spec),
+            provider: String::new(),
+            annotations,
+        }
+    }
+}
+
 impl Deref for EngineTargetSpec {
     type Target = TargetSpec;
 

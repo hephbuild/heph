@@ -246,7 +246,16 @@ skipped in silence.
   spec. They are never a field of `TargetSpec`, so a cdylib driver's
   `ParseRequest` carries none and no annotation reaches a def hash, an input
   hash or a cache key. A declared target's annotations pass the host's
-  `target()` schema check, as a BUILD file's do. Version skew:
+  `target()` schema check, as a BUILD file's do.
+
+  `ListedFacts.annotation_keys` (4, `StringSet`) lists those annotations'
+  keys, compared as a set; absent is unknown, present and empty is "none". It
+  is a listed fact like `labels`: the walks trust a listed No for
+  `annotation("<key>")` and `heph validate` checks it. The `Matcher` oneof
+  gains `annotation` (10), which a plugin may send in a `query()` only to be
+  refused: the host refuses `annotation()` anywhere in a query whose answer
+  can reach the graph (D19). A host before 0.21.4 fails to decode that arm,
+  as it does every arm it does not know. Version skew:
 
   | Plugin | Host | Result |
   | --- | --- | --- |
