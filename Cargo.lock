@@ -113,6 +113,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "annotations"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "core",
+ "libc",
+ "lru",
+ "parking_lot 0.13.0",
+ "regex",
+ "shlex",
+ "tempfile",
+ "wax",
+]
+
+[[package]]
 name = "ansi-to-tui"
 version = "8.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,25 @@
+[package]
+name = "annotations"
+version = "0.1.0"
+edition = "2024"
+
+# The `heph.source` annotation's schema, glob, line scan and placeholder
+# substitution: one leaf crate, so BUILD evaluation and the file resolver
+# check an entry with the same code (target annotations spec, File → actions
+# step 4).
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+hcore = { package = "core", path = "../core" }
+libc = "0.2"
+lru = "0.18"
+parking_lot = "0.13"
+regex = "1.13.2"
+wax = "0.7"
+
+[dev-dependencies]
+shlex = "2"
+tempfile = "3"
