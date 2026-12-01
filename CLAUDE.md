@@ -365,6 +365,24 @@ the recorder, not the run — and the session id must **never reach a target's
 environment** (no `set_var`: a session runner or `pass_env = ["*"]` would
 carry it into targets).
 
+### Target annotations
+
+`target(..., annotations = {...})` is hash-free data beside the spec.
+`heph.source` entries say which source files a target runs or debugs, and
+the file resolver (`crates/annotations`, `Engine::file_actions`) turns a
+file into rows of `heph run` commands for editors (`heph inspect file`, the
+LSP). `annotation("<key>")` in `heph query -e` finds them, and `heph run
+--env K=V` carries an entry's `env` to the entrypoint.
+
+Read `docs/ANNOTATIONS.md` before touching it. The one thing to know going
+in: annotations never reach a `TargetSpec`, a `ParseRequest` or any hash
+(I1), yet they are part of spec identity (I2). They ride in
+`EngineTargetSpec.annotations` and the pb `GetResponse`, never in
+`TargetSpec`. To keep them off the graph, `annotation()` is refused wherever a
+query can shape the graph (D19), and `--env` reaches only the entrypoint's
+`RunOptions`, never heph's own process (`set_var` would put it into every
+`pass_env`).
+
 ### The BUILD-file LSP
 
 `heph tool build-lsp` (`crates/plugin-buildfile/src/pluginbuildfile/lsp`) owns its
