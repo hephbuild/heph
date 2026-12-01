@@ -16,13 +16,16 @@ pub struct Command {
 }
 
 impl Command {
-    /// `heph run [--force] [--env K=V]… <addr> [-- args]`. `env` is emitted in
-    /// the order given (the caller passes it sorted), each as the two
-    /// elements `--env`, `K=V`; an env value holding `{port}` makes its `K=V`
-    /// element a slot. `--` is added only when there are args.
+    /// `heph run [--force] [--raw] [--env K=V]… <addr> [-- args]`. `env` is
+    /// emitted in the order given (the caller passes it sorted), each as the
+    /// two elements `--env`, `K=V`; an env value holding `{port}` makes its
+    /// `K=V` element a slot. `--` is added only when there are args. `raw` is
+    /// a stdio debug session's: heph's stdout must carry only the tool's bytes
+    /// (I9).
     pub fn heph_run<'a>(
         addr: &str,
         force: bool,
+        raw: bool,
         env: impl IntoIterator<Item = (&'a str, &'a Rendered)>,
         args: &[Rendered],
     ) -> Self {
@@ -30,6 +33,9 @@ impl Command {
         let mut port_slots = Vec::new();
         if force {
             argv.push("--force".to_string());
+        }
+        if raw {
+            argv.push("--raw".to_string());
         }
         for (k, v) in env {
             argv.push("--env".to_string());
@@ -107,6 +113,7 @@ mod tests {
         let cmd = Command::heph_run(
             "//go/payments:test_debug",
             false,
+            false,
             [("A", &plain), ("P", &port)],
             &[
                 r("--listen=127.0.0.1:{port}", true),
@@ -136,10 +143,21 @@ mod tests {
 
     #[test]
     fn force_and_no_args() {
-        let cmd = Command::heph_run("//p:test", true, [], &[]);
+        let cmd = Command::heph_run("//p:test", true, false, [], &[]);
         assert_eq!(cmd.argv, vec!["heph", "run", "--force", "//p:test"]);
         assert!(cmd.port_slots.is_empty());
         assert_eq!(cmd.text(), "heph run --force //p:test");
+    }
+
+    /// A stdio debug session's command carries `--raw`, before the address.
+    #[test]
+    fn raw_before_the_address() {
+        let one = r("1", false);
+        let cmd = Command::heph_run("//p:dap", false, true, [("A", &one)], &[]);
+        assert_eq!(
+            cmd.argv,
+            vec!["heph", "run", "--raw", "--env", "A=1", "//p:dap"]
+        );
     }
 
     #[test]
@@ -163,7 +181,7 @@ mod tests {
         .iter()
         .map(|s| r(s, false))
         .collect();
-        let cmd = Command::heph_run("//p:t", false, [], &args);
+        let cmd = Command::heph_run("//p:t", false, false, [], &args);
         let split = shlex::split(&cmd.text()).expect("splits");
         assert_eq!(split, cmd.argv);
     }

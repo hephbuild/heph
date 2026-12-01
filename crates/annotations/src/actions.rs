@@ -594,6 +594,12 @@ impl<'e> Ctx<'_, 'e> {
             })
             .collect::<anyhow::Result<_>>()?;
         let force = entry.action != Action::Debug;
+        // A stdio debug session is a byte-exact pipe (I9): only `--raw` keeps
+        // heph's own output off the stdout the editor speaks the protocol on.
+        let raw = entry
+            .debug
+            .as_ref()
+            .is_some_and(|d| d.transport == crate::schema::Transport::Stdio);
         let command = |args: &[Template], vars: &Vars<'_>| -> anyhow::Result<Command> {
             let args = args
                 .iter()
@@ -602,6 +608,7 @@ impl<'e> Ctx<'_, 'e> {
             Ok(Command::heph_run(
                 addr,
                 force,
+                raw,
                 env.iter().map(|(k, v)| (*k, v)),
                 &args,
             ))
@@ -842,6 +849,34 @@ mod tests {
         assert_eq!(sym.name, "x{port}");
         assert_eq!(sym.command.last().map(String::as_str), Some("x{port}"));
         assert_eq!(sym.port_slots, [5], "the symbol's `{{port}}` is no slot");
+
+        // A stdio debug session's command carries `--raw`, file and symbol
+        // buttons alike (I9); a tcp one does not (above).
+        let p = pkg(
+            "p",
+            vec![(
+                "//p:dap",
+                map(vec![
+                    ("action", s("debug")),
+                    ("files", list(&["*.txt"])),
+                    (
+                        "symbols",
+                        map(vec![("pattern", s(SYM)), ("args", list(&["{symbol}"]))]),
+                    ),
+                    (
+                        "debug",
+                        map(vec![("protocol", s("dap")), ("transport", s("stdio"))]),
+                    ),
+                ]),
+            )],
+        );
+        let fa = render_buf("p/f.txt", &p, "sym a\n");
+        let row = &fa.rows[0];
+        assert_eq!(row.command, ["heph", "run", "--raw", "//p:dap"]);
+        assert_eq!(
+            row.symbols[0].command,
+            ["heph", "run", "--raw", "//p:dap", "--", "a"]
+        );
 
         // `{file_symbols_re}`: zero matches, a duplicate, over the cap.
         let fsre = || {
