@@ -86,6 +86,11 @@ message GetRequest {
 }
 message GetResponse {
   TargetSpec target_spec = 1;
+  // The declaration's `annotations = {...}` (ABI 0.21.4). Beside the spec,
+  // never inside `TargetSpec`, so no driver's ParseRequest carries one and no
+  // annotation reaches a def hash, an input hash or a cache key. Empty = none;
+  // a host before 0.21.4 drops it.
+  map<string, Value> annotations = 2;
 }
 // Mirrors provider::GetError { NotFound, Other(_) }. `kind` is required; an
 // absent or unknown one is an error carrying `message`, never NOT_FOUND.

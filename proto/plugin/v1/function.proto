@@ -93,8 +93,12 @@ message DeclaredTarget {
   Value transitive = 4;
   Approval approval = 5;
   // Driver options. The keys `target()` consumes itself (`name`, `driver`,
-  // `labels`, `transitive`, `approval`) are rejected host-side.
+  // `labels`, `transitive`, `approval`, `annotations`) are rejected host-side.
   map<string, Value> config = 6;
+  // The `annotations = {...}` of `target()` (ABI 0.21.4), checked host-side by
+  // the same schema. Never folded into `config`. Empty = none; a host before
+  // 0.21.4 drops it.
+  map<string, Value> annotations = 7;
 }
 
 // Package-level provider state a plugin function declared, mirroring the

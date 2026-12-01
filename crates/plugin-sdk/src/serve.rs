@@ -667,10 +667,7 @@ async fn provider_get(
     };
     let guard = cancels.enter(&greq.request_id);
     let body = match provider.get(greq, guard.token()).await {
-        Ok(gr) => Body::from(pb::GetResponse {
-            target_spec: convert::target_spec_to_pb(&gr.target_spec).into(),
-            ..Default::default()
-        }),
+        Ok(gr) => Body::from(convert::get_response_to_pb(&gr)),
         Err(GetError::NotFound) => get_err(pb::get_error::Kind::NotFound, String::new()),
         Err(GetError::Other(e)) => get_err(get_error_kind(&e), err_message(&e)),
     };
@@ -2362,7 +2359,8 @@ mod tests {
                         notice: vec!["sec".into()],
                     },
                     config: [("run".to_string(), Value::String("gen".into()))].into(),
-                    ..Default::default()
+                    annotations: [("team.owner".to_string(), Value::String("payments".into()))]
+                        .into(),
                 })
                 .declare_state(DeclaredState {
                     provider: "codegen".into(),
@@ -3171,6 +3169,12 @@ mod tests {
         assert_eq!((t.name.as_str(), t.driver.as_str()), ("t", "exec"));
         assert_eq!(t.labels, ["gen"]);
         assert_eq!(t.config.get("run"), Some(&Value::String("gen".into())));
+        // Annotations cross beside the config, never in it (ABI 0.21.4).
+        assert_eq!(
+            t.annotations.get("team.owner"),
+            Some(&Value::String("payments".into()))
+        );
+        assert!(!t.config.contains_key("annotations"));
         assert!(t.approval.required);
         assert_eq!(t.approval.notice, ["sec"]);
         // `transitive` crosses unparsed — the host parses it as it parses the
@@ -4961,6 +4965,149 @@ mod tests {
         let resp = futures::executor::block_on(host.apply_transitive(req, &ct))
             .expect("a tokio-touching apply_transitive answers");
         assert_eq!(resp.target_def.addr.name, "t");
+    }
+
+    /// I1 across the stabby seam: a cdylib provider's annotations reach the
+    /// host on the `GetResponse`, and the spec the host then hands a cdylib
+    /// driver's `parse` arrives byte-identical to one declared without them —
+    /// the pb `TargetSpec` carries none.
+    #[test]
+    fn annotations_never_reach_parse_request_across_the_seam() {
+        use hplugin::provider::{Annotations, NoopExecutor};
+        use hplugin_stabby::load_stable::StableRemoteProvider;
+        use std::sync::Mutex;
+
+        fn spec() -> hplugin::provider::TargetSpec {
+            hplugin::provider::TargetSpec {
+                addr: hmodel::htaddr::Addr::new(PkgBuf::from("p"), "t".into(), Default::default()),
+                driver: "recdrv".into(),
+                config: [("run".to_string(), Value::String("x".into()))].into(),
+                labels: vec!["l".into()],
+                ..Default::default()
+            }
+        }
+        fn annotations() -> Annotations {
+            [
+                (
+                    "heph.source".to_string(),
+                    Value::Map([("files".to_string(), Value::String("*.go".into()))].into()),
+                ),
+                ("team.owner".to_string(), Value::String("payments".into())),
+            ]
+            .into()
+        }
+
+        struct Annotating;
+        impl Provider for Annotating {
+            stub_provider_boilerplate!("annotating");
+            fn get<'a>(
+                &'a self,
+                _r: GetRequest,
+                _c: &'a (dyn Cancellable + Send + Sync),
+            ) -> futures::future::BoxFuture<'a, std::result::Result<GetResponse, GetError>>
+            {
+                Box::pin(async { Ok(GetResponse::with_annotations(spec(), annotations())) })
+            }
+            fn probe<'a>(
+                &'a self,
+                _r: ProbeRequest,
+                _c: &'a (dyn Cancellable + Send + Sync),
+            ) -> futures::future::BoxFuture<'a, Result<ProbeResponse>> {
+                Box::pin(async { Ok(ProbeResponse { states: vec![] }) })
+            }
+        }
+
+        /// Records the wire form of the spec its `parse` received.
+        struct Recording(Arc<Mutex<Option<Vec<u8>>>>);
+        #[async_trait::async_trait]
+        impl ManagedDriver for Recording {
+            fn config(
+                &self,
+                _r: hplugin::driver::ConfigRequest,
+            ) -> Result<hplugin::driver::ConfigResponse> {
+                Ok(hplugin::driver::ConfigResponse {
+                    name: "recdrv".into(),
+                })
+            }
+            fn schema(&self) -> hplugin::driver::DriverSchema {
+                hplugin::driver::DriverSchema::default()
+            }
+            async fn parse(
+                &self,
+                r: hplugin::driver::ParseRequest,
+                _c: &(dyn Cancellable + Send + Sync),
+            ) -> Result<hplugin::driver::ParseResponse> {
+                let wire = convert::target_spec_to_pb(&r.target_spec).encode_to_vec();
+                *self.0.lock().expect("recorder lock") = Some(wire);
+                Ok(hplugin::driver::ParseResponse {
+                    target_def: convert::target_def_from_pb(wire_target())?,
+                })
+            }
+            async fn apply_transitive(
+                &self,
+                r: hplugin::driver::ApplyTransitiveRequest,
+                _c: &(dyn Cancellable + Send + Sync),
+            ) -> Result<hplugin::driver::ApplyTransitiveResponse> {
+                Ok(hplugin::driver::ApplyTransitiveResponse {
+                    target_def: r.target_def,
+                })
+            }
+            async fn run<'a, 'io>(
+                &self,
+                _r: ManagedRunRequest<'a, 'io>,
+                _c: &(dyn Cancellable + Send + Sync),
+            ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let provider = StableRemoteProvider::new(
+            make_dyn_provider(Arc::new(Annotating) as Arc<dyn Provider>),
+            "annotating",
+        )
+        .expect("load provider");
+        let ct = StdCancellationToken::new();
+        let got = futures::executor::block_on(provider.get(
+            GetRequest {
+                request_id: "g".into(),
+                addr: spec().addr,
+                states: vec![],
+                executor: Arc::new(NoopExecutor),
+            },
+            &ct,
+        ))
+        .unwrap_or_else(|e| match e {
+            GetError::NotFound => panic!("get: not found"),
+            GetError::Other(e) => panic!("get: {e:#}"),
+        });
+        assert_eq!(
+            got.annotations,
+            annotations(),
+            "annotations cross on GetResponse"
+        );
+
+        let seen = Arc::new(Mutex::new(None));
+        let driver = hplugin_stabby::load_stable::StableRemoteManagedDriver::new(
+            make_dyn_managed_driver(
+                Arc::new(Recording(Arc::clone(&seen))) as Arc<dyn ManagedDriver>
+            ),
+            "recdrv",
+        )
+        .expect("load driver");
+        futures::executor::block_on(driver.parse(
+            hplugin::driver::ParseRequest {
+                request_id: "r".into(),
+                target_spec: Arc::new(got.target_spec),
+            },
+            &ct,
+        ))
+        .expect("parse");
+        let seen = seen.lock().expect("lock").take().expect("parse ran");
+        assert_eq!(
+            seen,
+            convert::target_spec_to_pb(&spec()).encode_to_vec(),
+            "the driver's ParseRequest carries the spec, and nothing of the annotations"
+        );
     }
 
     // A panicking `parse` surfaces as the seam's usual error — plugin name,

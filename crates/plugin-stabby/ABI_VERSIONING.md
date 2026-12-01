@@ -240,6 +240,20 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.21.4** (additive patch) — target annotations.
+  `GetResponse.annotations` (2) and `DeclaredTarget.annotations` (7), both
+  `map<string, Value>`, carry a target's `annotations = {...}` beside its
+  spec. They are never a field of `TargetSpec`, so a cdylib driver's
+  `ParseRequest` carries none and no annotation reaches a def hash, an input
+  hash or a cache key. A declared target's annotations pass the host's
+  `target()` schema check, as a BUILD file's do. Version skew:
+
+  | Plugin | Host | Result |
+  | --- | --- | --- |
+  | old (before 0.21.4) | new | Its targets carry no annotations, so they get no buttons. An old plugin-go leaves `annotation_keys` unknown, so the engine `get`s every target in the candidate packages (`no_listed_facts`). |
+  | new | old | The host drops the new proto fields; the plugin works as before. |
+
+  No plugin must be rebuilt.
 - **0.21.3** (additive patch) — host paths.
   `RunResponse.host_paths` and `ManagedRunResponse.host_paths` (2, `repeated
   string`) list host paths whose nix closures cover what a run's outputs name;

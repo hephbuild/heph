@@ -35,7 +35,7 @@ use hplugin::driver::{
 };
 use hplugin::error::Exit;
 use hplugin::function::{DeclaredState, DeclaredTarget, FnArgs, FnOutcome};
-use hplugin::provider::{Approval, State, TargetSpec};
+use hplugin::provider::{Approval, GetResponse, State, TargetSpec};
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
 use std::sync::Arc;
@@ -838,6 +838,28 @@ pub fn target_spec_from_pb(t: pb::TargetSpec) -> anyhow::Result<TargetSpec> {
     spec.with_context(|| format!("decoding the spec of {}", addr.format()))
 }
 
+// ---- GetResponse ----
+//
+// Annotations ride beside the spec on `GetResponse`, never in `pb::TargetSpec`
+// (ABI 0.21.4), so a cdylib driver's ParseRequest cannot carry one.
+
+pub fn get_response_to_pb(r: &GetResponse) -> pb::GetResponse {
+    pb::GetResponse {
+        target_spec: target_spec_to_pb(&r.target_spec).into(),
+        annotations: values_to_pb(&r.annotations),
+        ..Default::default()
+    }
+}
+
+/// `target_spec` is required. Absent annotations (a plugin before 0.21.4)
+/// are none.
+pub fn get_response_from_pb(r: pb::GetResponse) -> anyhow::Result<GetResponse> {
+    let spec = target_spec_from_pb(required_msg(r.target_spec, "GetResponse.target_spec")?)?;
+    let annotations = values_from_pb(r.annotations, "GetResponse.annotations")
+        .with_context(|| format!("decoding the annotations of {}", spec.addr.format()))?;
+    Ok(GetResponse::with_annotations(spec, annotations))
+}
+
 fn approval_to_pb(a: &Approval) -> pb::Approval {
     pb::Approval {
         required: Some(a.required),
@@ -873,6 +895,7 @@ pub fn declared_target_to_pb(t: &DeclaredTarget) -> pb::DeclaredTarget {
         },
         approval: approval_to_pb(&t.approval).into(),
         config: values_to_pb(&t.config),
+        annotations: values_to_pb(&t.annotations),
         ..Default::default()
     }
 }
@@ -899,9 +922,8 @@ pub fn declared_target_from_pb(t: pb::DeclaredTarget) -> anyhow::Result<Declared
                 .transpose()?
                 .unwrap_or_default(),
             config: values_from_pb(t.config, "DeclaredTarget.config")?,
-            // Not on the wire before ABI 0.21.4: a cdylib function's declared
-            // annotations do not cross the seam yet.
-            annotations: Default::default(),
+            // Absent from a plugin before ABI 0.21.4: none.
+            annotations: values_from_pb(t.annotations, "DeclaredTarget.annotations")?,
             name: name.clone(),
         })
     })();
@@ -2452,6 +2474,106 @@ mod tests {
         assert_eq!(back.transitive.deps[0].id, "id1");
         assert!(matches!(back.transitive.deps[0].mode, Mode::Link));
         assert_eq!(back.approval, spec.approval);
+    }
+
+    fn sample_annotations() -> hplugin::provider::Annotations {
+        BTreeMap::from([
+            (
+                "heph.source".to_string(),
+                Value::Map(HashMap::from([(
+                    "files".to_string(),
+                    Value::List(vec![Value::String("*_test.go".to_string())]),
+                )])),
+            ),
+            (
+                "team.owner".to_string(),
+                Value::String("payments".to_string()),
+            ),
+            ("team.tier".to_string(), Value::Int(-1)),
+            ("team.none".to_string(), Value::Null()),
+        ])
+    }
+
+    /// Target annotations, ABI 0.21.4: they round-trip through the bytes on
+    /// `GetResponse` and `DeclaredTarget`, absent decodes as none (a plugin
+    /// before 0.21.4), and they ride beside the spec — `pb::TargetSpec` is
+    /// byte-identical with and without them, so no cdylib driver's ParseRequest
+    /// can carry one (I1).
+    #[test]
+    fn annotations_cross_the_abi() {
+        assert_eq!(crate::ABI_SEMVER, "0.21.4");
+        assert_eq!(
+            crate::ABI_SEMVER_C.to_str().expect("utf-8"),
+            crate::ABI_SEMVER
+        );
+        assert_eq!(crate::MIN_PLUGIN_ABI, "0.21.0");
+
+        let spec = TargetSpec {
+            addr: addr("//a", "x"),
+            driver: "exec".to_string(),
+            ..Default::default()
+        };
+        let ann = sample_annotations();
+
+        // GetResponse, through the bytes.
+        let resp = GetResponse::with_annotations(spec.clone(), ann.clone());
+        let wire = get_response_to_pb(&resp);
+        assert_eq!(
+            wire.target_spec.encode_to_vec(),
+            target_spec_to_pb(&spec).encode_to_vec(),
+            "annotations never ride in pb::TargetSpec"
+        );
+        let back = get_response_from_pb(crate::decode(&wire.encode_to_vec()).expect("wire decode"))
+            .expect("decode");
+        assert_eq!(back.annotations, ann);
+        assert_eq!(back.target_spec.addr, spec.addr);
+
+        // A GetResponse from a plugin before 0.21.4 has none.
+        let old = pb::GetResponse {
+            target_spec: target_spec_to_pb(&spec).into(),
+            ..Default::default()
+        };
+        let back = get_response_from_pb(crate::decode(&old.encode_to_vec()).expect("wire decode"))
+            .expect("decode");
+        assert!(back.annotations.is_empty());
+
+        // DeclaredTarget, through the bytes.
+        let decl = DeclaredTarget {
+            name: "t".to_string(),
+            annotations: ann.clone(),
+            ..Default::default()
+        };
+        let wire = declared_target_to_pb(&decl);
+        assert!(
+            wire.config.is_empty(),
+            "annotations are never folded into config"
+        );
+        let back =
+            declared_target_from_pb(crate::decode(&wire.encode_to_vec()).expect("wire decode"))
+                .expect("decode");
+        assert_eq!(back.annotations, ann);
+
+        // A declaration from a plugin before 0.21.4 has none.
+        let old = pb::DeclaredTarget {
+            name: Some("t".to_string()),
+            ..Default::default()
+        };
+        let back =
+            declared_target_from_pb(crate::decode(&old.encode_to_vec()).expect("wire decode"))
+                .expect("decode");
+        assert!(back.annotations.is_empty());
+
+        // A malformed annotation value fails the decode, naming the field.
+        let mut bad = get_response_to_pb(&resp);
+        bad.annotations
+            .insert("team.owner".to_string(), pb::Value::default());
+        let err = format!(
+            "{:#}",
+            get_response_from_pb(bad)
+                .err()
+                .expect("a Value with no kind is refused")
+        );
+        assert!(err.contains("GetResponse.annotations"), "{err}");
     }
 
     /// Rule 2: a field the in-process type cannot do without fails the decode,
