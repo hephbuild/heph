@@ -208,7 +208,7 @@ meant to branch on, which each command's doc names.
 | Shape | Commands |
 |---|---|
 | list | `query`; `run` (below); `inspect packages`, `labels`, `hashout`, `deps`, `revdeps`, `path`, `states`, `functions`; `auth status`; `session list`; `tool plugins`, `tool cache measure-latency`, `tool scratch ls`, `push`, `pull` |
-| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none); `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
+| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file` (below); `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
 | always JSON, unstable | `inspect spec`, `inspect def` |
 | always JSON | `tool config-schema` |
 
@@ -274,6 +274,42 @@ terminal, so with `--json`, `--fields` or `--jq` they exit 2 at parse time.
 it has no entry to report: `heph run <entrypoint> --json` is refused once the
 selector resolves, before anything runs, naming the target. It is a usage
 error, exit 2, like the flags refused at parse time.
+
+### `heph inspect file`
+
+`heph inspect file <path> --json` prints one object, `{rows, skipped}`: the
+actions an editor offers for the file (its targets' `heph.source` entries),
+and each candidate that made no row. The BUILD-file LSP answers with the same
+documents: `heph/fileActions` with these rows and skips, and
+`heph/sessions` with the rows of `heph session list --json`. A row field
+shared by the CLI and the LSP is held to the rules below in both.
+
+| Field | Meaning |
+|---|---|
+| `rows` | one per (target, `heph.source` entry) that applies to the file, in the order an editor shows them; `[]` when nothing matches (exit 0) |
+| `rows[].addr` | the target |
+| `rows[].action` | `test`, `run` or `debug` |
+| `rows[].label` | the button's text |
+| `rows[].scope` | `file`, `symbols` or `both`: where the buttons appear |
+| `rows[].source` | `disk` (the CLI always) or `buffer` (an editor's unsaved text) |
+| `rows[].command` | the argv to run, as given: always an array of strings |
+| `rows[].port_slots` | indices into `command` of the elements holding a `{port}` token; `[]` when none |
+| `rows[].command_text` | `command` shell-quoted into one string, for people |
+| `rows[].env` | a sorted map; `{}` when empty |
+| `rows[].debug` | `{protocol, transport, path_map}` on a `debug` row, `null` otherwise |
+| `rows[].truncated` | the symbol list stopped at its cap |
+| `rows[].symbols` | `{name, line, label, command, port_slots, command_text}` per symbol, `line` 1-based |
+| `skipped` | `{reason, …}` per candidate that made no row; the other keys depend on `reason` (`--fields help` lists them) |
+
+Every row and symbol field is always present: an empty one is `[]`, `{}` or
+`null`, never an absent key. Row fields are additive-only, as everywhere in
+this document, and so are the values of `reason`, `source` and `scope`: a value
+may be added, never renamed or removed. A reader treats a `reason` it does not
+know as a skip with no detail. The text output lists at most 20 `skipped`
+lines (under `--explain`), then `N more`; `--json` is never truncated.
+
+A path outside the workspace root, a symlink pointing out of it included, or
+a file that does not exist exits 1, naming the path. It builds nothing.
 
 ### Commands without JSON
 

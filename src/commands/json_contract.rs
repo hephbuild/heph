@@ -502,6 +502,17 @@ mod tests {
             "Outcome" => Derived(crate::commands::run_json::Outcome::__OUTPUT_SHAPE),
             "CacheTier" => Derived(crate::commands::run_json::CacheTier::__OUTPUT_SHAPE),
             "RunFailure" => Derived(crate::commands::run_json::RunFailure::__OUTPUT_SHAPE),
+            // `inspect file`: the rows `heph/fileActions` carries too.
+            "Row" => Derived(hannotations::actions::Row::__OUTPUT_SHAPE),
+            "SymbolAction" => Derived(hannotations::actions::SymbolAction::__OUTPUT_SHAPE),
+            "RowDebug" => Derived(hannotations::actions::RowDebug::__OUTPUT_SHAPE),
+            "PathMapRow" => Derived(hannotations::actions::PathMapRow::__OUTPUT_SHAPE),
+            "Skipped" => Derived(hannotations::actions::Skipped::__OUTPUT_SHAPE),
+            "Source" => Derived(hannotations::actions::Source::__OUTPUT_SHAPE),
+            "Action" => Derived(hannotations::Action::__OUTPUT_SHAPE),
+            "Scope" => Derived(hannotations::Scope::__OUTPUT_SHAPE),
+            "Protocol" => Derived(hannotations::Protocol::__OUTPUT_SHAPE),
+            "Transport" => Derived(hannotations::Transport::__OUTPUT_SHAPE),
             _ => return None,
         })
     }

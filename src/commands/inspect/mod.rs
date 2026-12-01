@@ -2,6 +2,7 @@ mod def;
 mod deps;
 mod deps_explorer;
 pub mod failure;
+mod file;
 mod functions;
 mod hashin;
 mod hashout;
@@ -184,6 +185,31 @@ pub enum InspectCommands {
     ///
     /// `heph inspect failure //web:e2e --json`
     Failure(failure::Args),
+    /// Print the actions an editor offers for a file (its `heph.source` rows)
+    ///
+    /// Finds the package holding the file and turns each of its targets'
+    /// `heph.source` annotations that applies to the file into a row: the
+    /// target, the action (`test`, `run`, `debug`), and the exact command to
+    /// run, plus one per symbol (a test function) the file declares. The same
+    /// answer the BUILD-file LSP gives an editor, for agents, scripts and
+    /// editors without it. Nothing is built.
+    ///
+    /// Pass --explain to also print each candidate target that made no row,
+    /// and why (at most 20 lines, then `N more`).
+    ///
+    /// --json prints one object, `{rows, skipped}`, never truncated. A row's
+    /// `command` is the argv to run as given. A file no target annotates
+    /// prints empty `rows` and exits 0; a path outside the workspace root, or
+    /// a file that does not exist, exits 1.
+    ///
+    /// Examples:
+    ///
+    /// `heph inspect file go/payments/charge_test.go`
+    ///
+    /// `heph inspect file go/payments/charge_test.go --explain`
+    ///
+    /// `heph inspect file go/payments/charge_test.go --json`
+    File(file::Args),
     /// Show the `provider_state(...)` declared across the package tree
     ///
     /// A `provider_state(provider="X", …)` call in a BUILD file configures
@@ -252,6 +278,7 @@ impl InspectCommands {
             InspectCommands::Revdeps(args) => revdeps::execute(args, sink, session, global),
             InspectCommands::Path(args) => path::execute(args, sink, session, global),
             InspectCommands::Failure(args) => failure::execute(args, sink, session, global),
+            InspectCommands::File(args) => file::execute(args, sink, session, global),
             InspectCommands::States(args) => states::execute(args, sink, session, global),
             InspectCommands::Functions(args) => functions::execute(args, sink, session, global),
         }
