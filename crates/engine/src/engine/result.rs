@@ -10749,8 +10749,9 @@ mod tests {
                     .await
                     .expect_err("annotation() must be refused");
                 assert!(
-                    format!("{err:#}")
-                        .contains("`annotation()` is not allowed in a provider's or plugin's query()"),
+                    format!("{err:#}").contains(
+                        "`annotation()` is not allowed in a provider's or plugin's query()"
+                    ),
                     "guest={guest} {m:?}: {err:#}"
                 );
             }

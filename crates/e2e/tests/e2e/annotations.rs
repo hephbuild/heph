@@ -8,17 +8,17 @@
 //! (I1), and they are part of spec identity (I2).
 
 use crate::common::{Workspace, run_drain_events};
+use futures::TryStreamExt as _;
 use hcore::events::CacheOutcomeKind;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use heph::engine::PluginParts;
 use heph::engine::event::{BuildEvent, BuildEventKind};
-use futures::TryStreamExt as _;
 use heph::engine::{Discovery, Engine, EngineTargetSpec};
-use heph::pluginquery::query_addr;
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use heph::pluginexec;
+use heph::pluginquery::query_addr;
 use hplugin::function::{DeclaredTarget, FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use std::sync::{Arc, Mutex};
 

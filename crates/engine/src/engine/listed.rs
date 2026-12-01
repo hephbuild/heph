@@ -587,7 +587,11 @@ mod tests {
             )]
         );
         assert_eq!(report(&keys(&[]), &annotated).len(), 1, "missed key");
-        assert_eq!(report(&keys(&["heph.source"]), &bare).len(), 1, "phantom key");
+        assert_eq!(
+            report(&keys(&["heph.source"]), &bare).len(),
+            1,
+            "phantom key"
+        );
         assert!(report(&keys(&[]), &bare).is_empty());
         assert!(report(&ListedFacts::default(), &annotated).is_empty());
         assert_eq!(ListedField::AnnotationKeys.to_string(), "annotation_keys");

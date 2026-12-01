@@ -49,10 +49,10 @@ mod tests {
     use super::match_spec;
     use crate::engine::provider::{Annotations, TargetSpec};
     use crate::engine::spec::EngineTargetSpec;
+    use hcore::htvalue::Value;
     use hmodel::htaddr::Addr;
     use hmodel::htmatcher::{MatchResult, Matcher};
     use hmodel::htpkg::PkgBuf;
-    use hcore::htvalue::Value;
     use std::collections::BTreeMap;
 
     fn spec(pkg: &str, name: &str, labels: &[&str]) -> EngineTargetSpec {
