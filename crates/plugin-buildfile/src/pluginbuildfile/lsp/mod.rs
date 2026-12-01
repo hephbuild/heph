@@ -15,6 +15,7 @@
 
 mod context;
 pub(crate) mod diagnostics;
+mod entries;
 mod handlers;
 mod index;
 mod lex;
@@ -24,6 +25,8 @@ mod server;
 pub(crate) mod site;
 mod symbols;
 
+#[cfg(feature = "test-support")]
+pub use entries::Clock;
 #[cfg(feature = "test-support")]
 pub use server::{RunOptions, run_with};
 

@@ -39,6 +39,9 @@ starlark = "0.14.2"
 # so a bump that changes it fails there first.
 starlark_syntax = "0.14.2"
 strsim = "0.11.1"
+# The LSP's per-package code-lens entries cache (`lsp/entries.rs`); the
+# version `annotations` already uses.
+lru = "0.18"
 allocative = "0.3"
 # The LSP owns its loop and vendors starlark_lsp's analysis modules
 # (`vendored-starlark-lsp`), so these pins no longer follow starlark's release

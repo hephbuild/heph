@@ -61,6 +61,24 @@ pub struct FileRef<'a> {
     pub path: &'a str,
 }
 
+/// A file inside the workspace, located without listing anything: what the
+/// engine resolves a path to before it looks for the file's package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocatedFile {
+    /// Canonical: what is read for a symbol scan.
+    pub path: std::path::PathBuf,
+    /// Workspace-relative, `/`-separated, never empty.
+    pub rel: String,
+}
+
+impl LocatedFile {
+    /// The directory holding the file, workspace-relative (`""` at the
+    /// root): every file in it has the same owning package.
+    pub fn dir(&self) -> &str {
+        self.rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+}
+
 /// Where the text a symbol scan reads comes from.
 #[derive(Debug, Clone, Copy)]
 pub enum Text<'a> {

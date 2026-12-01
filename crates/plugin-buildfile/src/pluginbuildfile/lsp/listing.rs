@@ -5,6 +5,9 @@
 //! progress, since a provider's listing can take seconds (`go list`) and the
 //! loop answers nothing while it runs.
 
+use super::entries::{Clock, ENTRIES_CAP, Entries};
+use anyhow::Context as _;
+use hannotations::actions::{FileActions, FileRef, Text, render};
 use hplugin::lsp::LspEngine;
 use lsp_server::{Message, Notification, Request, RequestId};
 use lsp_types::{
@@ -23,8 +26,20 @@ use std::time::{Duration, Instant};
 /// drops its entries at once ([`Listing::saved`]).
 pub(crate) const LISTING_TTL: Duration = Duration::from_secs(2);
 
+/// How the code lenses' entries ([`Entries`]) age.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Freshness {
+    /// What "resolved at" and "now" are read from.
+    pub(crate) clock: Clock,
+    /// `Some`: entries expire this long after they were resolved (a client
+    /// that cannot register file watchers, so changes it did not save never
+    /// reach the server). `None`: only a change drops them.
+    pub(crate) expiry: Option<Duration>,
+}
+
 /// The engine's listings, cached per package (targets) and per directory
-/// (packages).
+/// (packages), and the code lenses' entries, cached per owning package
+/// ([`Entries`]).
 pub(crate) struct Listing {
     engine: Arc<dyn LspEngine>,
     /// The server's runtime, entered around each engine call: the loop's
@@ -32,6 +47,8 @@ pub(crate) struct Listing {
     runtime: tokio::runtime::Handle,
     ttl: Duration,
     cache: Mutex<Cache>,
+    entries: Mutex<Entries>,
+    clock: Clock,
     progress: Progress,
 }
 
@@ -56,12 +73,15 @@ impl Listing {
         runtime: tokio::runtime::Handle,
         ttl: Duration,
         progress: Progress,
+        freshness: Freshness,
     ) -> Listing {
         Listing {
             engine,
             runtime,
             ttl,
             cache: Mutex::default(),
+            entries: Mutex::new(Entries::new(ENTRIES_CAP, freshness.expiry)),
+            clock: freshness.clock,
             progress,
         }
     }
@@ -115,20 +135,82 @@ impl Listing {
     }
 
     /// The actions `path` gets, `buffer` its open text: the one seam code
-    /// lenses and `heph/fileActions` resolve through, under progress like a
-    /// listing, since resolving lists the file's package (and plugin-go's
-    /// `get` runs `go list`). Uncached: the per-package entries cache (D14)
-    /// goes in front of the engine call here.
+    /// lenses and `heph/fileActions` resolve through.
+    ///
+    /// The file's package entries come from the cache ([`Entries`], D14)
+    /// when its directory's owner is cached; otherwise the engine resolves
+    /// them under progress like a listing, since that lists the file's
+    /// ancestor packages (and plugin-go's `get` runs `go list`). A failed
+    /// resolution, or a file no package owns, is not cached. The symbol scan
+    /// and substitution ([`render`]) run on every call, against the buffer
+    /// as it is now.
     pub(crate) fn file_actions(
         &self,
         path: &std::path::Path,
         buffer: Option<&[u8]>,
-    ) -> anyhow::Result<hannotations::actions::FileActions> {
-        let _work = self
-            .progress
-            .begin(&format!("Resolving the actions of {}", path.display()));
-        let _rt = self.runtime.enter();
-        self.engine.file_actions(path, buffer)
+    ) -> anyhow::Result<FileActions> {
+        let file = self.engine.locate_file(path, buffer.is_some())?;
+        let dir = file.dir();
+        let cached = self.entries().get(dir, self.clock.now());
+        let entries = match cached {
+            Some(e) => Some(e),
+            None => {
+                let resolved = {
+                    let _work = self
+                        .progress
+                        .begin(&format!("Resolving the actions of {}", file.rel));
+                    let _rt = self.runtime.enter();
+                    self.engine.package_entries(&file.rel)?
+                };
+                // Timed from when it was resolved: the backstop is 60 s of
+                // use, not 60 s minus a slow `go list`.
+                resolved.map(|e| self.entries().insert(dir, e, self.clock.now()))
+            }
+        };
+        let root = self.engine.root();
+        let workspace = root
+            .to_str()
+            .with_context(|| format!("{}: not a UTF-8 path", root.display()))?;
+        let text = match buffer {
+            Some(b) => Text::Buffer(b),
+            None => Text::Disk(&file.path),
+        };
+        render(
+            &FileRef {
+                workspace,
+                path: &file.rel,
+            },
+            entries.as_deref(),
+            text,
+        )
+        .with_context(|| format!("the actions of {}", file.rel))
+    }
+
+    /// A file that shapes targets in many packages at once changed (a BUILD
+    /// or `.star` file, `.hephconfig`, a Go module file): drop every
+    /// package's entries (D14). Whether any were held.
+    pub(crate) fn drop_all_entries(&self) -> bool {
+        self.entries().drop_all()
+    }
+
+    /// Any other file changed, `dir` its directory (workspace-relative): drop
+    /// the entries of the package owning it (D14). Whether any were held.
+    pub(crate) fn drop_entries_of(&self, dir: &str) -> bool {
+        self.entries().drop_file(dir)
+    }
+
+    /// How many packages' entries are cached.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn cached_entries(&self) -> usize {
+        self.entries().len()
+    }
+
+    /// The entries cache. A panic while it was held left it no worse than
+    /// entries a later change drops: a poisoned lock is taken as is.
+    fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A document in `package` was saved: what is listed there may have

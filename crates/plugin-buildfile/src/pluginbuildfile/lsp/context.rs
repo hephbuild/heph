@@ -7,7 +7,7 @@
 
 use super::handlers::pkg_of;
 use super::index::{DocIndex, SharedState};
-use super::listing::{Listing, Progress};
+use super::listing::{Freshness, Listing, Progress};
 use crate::pluginbuildfile::provider::{DriverSource, PackageList};
 use crate::pluginbuildfile::run_file::{
     BuildFileLoader, build_globals, eval_parsed, eval_source, resolve_load_target,
@@ -74,11 +74,12 @@ impl Drivers {
 
 impl HephLspContext {
     /// A context over `engine`, whose listings live for `listing_ttl` and
-    /// report `progress`.
+    /// report `progress`, and whose code-lens entries age by `freshness`.
     pub(crate) fn new(
         engine: Arc<dyn LspEngine>,
         listing_ttl: Duration,
         progress: Progress,
+        freshness: Freshness,
     ) -> HephLspContext {
         let root = engine.root().to_path_buf();
         let registry = engine.function_registry();
@@ -91,7 +92,13 @@ impl HephLspContext {
         let patterns = buildfile_patterns(&*engine);
         let runtime = tokio::runtime::Handle::current();
         let drivers = Drivers::new(DriverSource::default());
-        let listing = Listing::new(Arc::clone(&engine), runtime.clone(), listing_ttl, progress);
+        let listing = Listing::new(
+            Arc::clone(&engine),
+            runtime.clone(),
+            listing_ttl,
+            progress,
+            freshness,
+        );
         let shared = SharedState::new(
             engine,
             root.clone(),
@@ -496,6 +503,7 @@ mod tests {
                 }),
                 super::super::listing::LISTING_TTL,
                 super::super::listing::Progress::off(),
+                super::super::listing::Freshness::default(),
             )
         })
     }

@@ -58,18 +58,34 @@ pub trait LspEngine: Send + Sync {
     /// (for `//pkg:` completion and the document symbols). Reads the files on
     /// disk. Same blocking contract as [`Self::list_packages`].
     fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>>;
-    /// The actions a file gets (`heph/fileActions`, code lenses): `path`
-    /// absolute, `buffer` the open text the symbol scan reads, so an unsaved
-    /// file resolves. What `heph inspect file` answers for the file on disk.
-    /// Builds nothing. Same blocking contract as [`Self::list_packages`].
+    /// Where the absolute `path` is in the workspace, as `heph inspect file`
+    /// locates it: refused outside the root (a symlink out of it included),
+    /// and when it is not on disk unless `buffer_present` (an unsaved
+    /// buffer). Reads the filesystem only; lists nothing, so the LSP calls it
+    /// on every request, cache hit or not.
     ///
     /// The default has no engine to ask and refuses.
-    fn file_actions(
+    fn locate_file(
         &self,
         path: &Path,
-        buffer: Option<&[u8]>,
-    ) -> anyhow::Result<hannotations::actions::FileActions> {
-        let _ = buffer;
-        anyhow::bail!("{}: this engine resolves no file actions", path.display())
+        buffer_present: bool,
+    ) -> anyhow::Result<hannotations::actions::LocatedFile> {
+        let _ = buffer_present;
+        anyhow::bail!("{}: this engine locates no file", path.display())
+    }
+    /// The `heph.source` entries of the package owning the workspace-relative
+    /// file `rel` (from [`Self::locate_file`]), `None` when no ancestor
+    /// package lists a target: what the LSP caches per package and renders
+    /// each buffer version against (`hannotations::actions::render`). Lists
+    /// the file's ancestor packages up to the owner and `get`s only its
+    /// annotated targets; builds nothing. Same blocking contract as
+    /// [`Self::list_packages`].
+    ///
+    /// The default has no engine to ask and refuses.
+    fn package_entries(
+        &self,
+        rel: &str,
+    ) -> anyhow::Result<Option<hannotations::actions::PackageEntries>> {
+        anyhow::bail!("{rel}: this engine resolves no file actions")
     }
 }

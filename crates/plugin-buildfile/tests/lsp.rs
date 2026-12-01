@@ -87,8 +87,11 @@ struct Listed {
     /// Package → its annotated targets' `heph.source` values, by address:
     /// what `file_actions` renders a file of that package against.
     sources: Mutex<std::collections::BTreeMap<String, Vec<(String, hcore::htvalue::Value)>>>,
-    /// `file_actions` calls.
+    /// `package_entries` calls: each one a resolution of a file's package.
     action_calls: AtomicUsize,
+    /// Directory → the package owning its files, where it is not the
+    /// directory itself.
+    owners: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl Listed {
@@ -153,6 +156,20 @@ impl Listed {
 
     fn action_calls(&self) -> usize {
         self.action_calls.load(Ordering::SeqCst)
+    }
+
+    /// Files in `dir` belong to `package`, an ancestor (a directory with no
+    /// BUILD file of its own).
+    fn own(&self, dir: &str, package: &str) {
+        self.owners
+            .lock()
+            .expect("listed lock")
+            .insert(dir.to_string(), package.to_string());
+    }
+
+    fn owner(&self, dir: &str) -> String {
+        let owners = self.owners.lock().expect("listed lock");
+        owners.get(dir).cloned().unwrap_or_else(|| dir.to_string())
     }
 }
 
@@ -366,37 +383,35 @@ impl LspEngine for FakeEngine {
         names.dedup();
         Ok(names)
     }
-    /// The engine's resolver in miniature: the file's directory is its
-    /// package, whose entries [`Listed::annotate`] set, rendered by the same
-    /// pure `render` the engine calls.
-    fn file_actions(
+    fn locate_file(
         &self,
         path: &Path,
-        buffer: Option<&[u8]>,
-    ) -> anyhow::Result<hannotations::actions::FileActions> {
-        use hannotations::actions::{FileRef, Text, render};
-        self.listed.action_calls.fetch_add(1, Ordering::SeqCst);
+        _buffer_present: bool,
+    ) -> anyhow::Result<hannotations::actions::LocatedFile> {
         let rel = path
             .strip_prefix(&self.root)?
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("not UTF-8"))?;
-        let package = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-        if self.listed.fails(package) {
+        Ok(hannotations::actions::LocatedFile {
+            path: path.to_path_buf(),
+            rel: rel.to_string(),
+        })
+    }
+    /// The engine's resolver in miniature: the file's directory is its
+    /// package, whose entries [`Listed::annotate`] set (or the package
+    /// [`Listed::own`] names); the server renders them with the same pure
+    /// `render` the engine calls. Counted: one call is one listing.
+    fn package_entries(
+        &self,
+        rel: &str,
+    ) -> anyhow::Result<Option<hannotations::actions::PackageEntries>> {
+        self.listed.action_calls.fetch_add(1, Ordering::SeqCst);
+        let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let package = self.listed.owner(dir);
+        if self.listed.fails(&package) {
             anyhow::bail!("provider `go` failed to list //{package}");
         }
-        let entries = self.listed.entries(package);
-        let text = match buffer {
-            Some(b) => Text::Buffer(b),
-            None => Text::Disk(path),
-        };
-        render(
-            &FileRef {
-                workspace: self.root.to_str().ok_or_else(|| anyhow::anyhow!("root"))?,
-                path: rel,
-            },
-            entries.as_ref(),
-            text,
-        )
+        Ok(self.listed.entries(&package))
     }
 }
 
@@ -4420,4 +4435,289 @@ fn lsp_codelens_outside_the_root_is_empty() {
     std::fs::write(&path, "package x\n").expect("write");
     assert_eq!(lsp.code_lens(&file_uri(&path)), Vec::<Value>::new());
     assert_eq!(lsp.listed.action_calls(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The code lenses' per-package entries cache (D14).
+// ---------------------------------------------------------------------------
+
+/// A clock the test moves by hand, for the 60 s backstop.
+#[derive(Clone, Default)]
+struct TestClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl TestClock {
+    fn clock(&self) -> plugin_buildfile::pluginbuildfile::LspClock {
+        let base = std::time::Instant::now();
+        let secs = Arc::clone(&self.0);
+        plugin_buildfile::pluginbuildfile::LspClock::new(move || {
+            base + Duration::from_secs(secs.load(Ordering::SeqCst))
+        })
+    }
+
+    fn advance(&self, secs: u64) {
+        self.0.fetch_add(secs, Ordering::SeqCst);
+    }
+}
+
+/// A client that registers file watchers and takes lens refreshes.
+fn watching_client() -> Value {
+    json!({"workspace": {
+        "didChangeWatchedFiles": {"dynamicRegistration": true},
+        "codeLens": {"refreshSupport": true},
+    }})
+}
+
+impl Lsp {
+    /// A server reading `clock`; not yet initialized.
+    fn with_clock(clock: &TestClock) -> Lsp {
+        Lsp::with(
+            None,
+            plugin_buildfile::pluginbuildfile::LspRunOptions {
+                clock: clock.clock(),
+                ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
+            },
+        )
+    }
+
+    /// `didSave` of `rel`, open or not.
+    fn save(&self, rel: &str) {
+        self.notify(
+            "textDocument/didSave",
+            json!({"textDocument": {"uri": self.uri(rel)}}),
+        );
+    }
+
+    /// `didChangeWatchedFiles`: `rel` changed on disk.
+    fn watched(&self, rel: &str) {
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes": [{"uri": self.uri(rel), "type": 2}]}),
+        );
+    }
+
+    /// The server requests of `method` received since the last call, once
+    /// every notification sent before has been handled.
+    fn take_requests(&mut self, method: &str) -> Vec<Request> {
+        self.barrier();
+        let (taken, kept) = std::mem::take(&mut self.server_requests)
+            .into_iter()
+            .partition(|r| r.method == method);
+        self.server_requests = kept;
+        taken
+    }
+
+    fn refreshes(&mut self) -> usize {
+        self.take_requests("workspace/codeLens/refresh").len()
+    }
+
+    /// How many packages' entries the server caches.
+    fn cached_entries(&mut self) -> u64 {
+        self.request("heph/cachedEntries", Value::Null)["packages"]
+            .as_u64()
+            .expect("a count")
+    }
+
+    /// Write `rel` and ask for its lenses (from disk: it is not opened).
+    fn lens_on(&mut self, rel: &str) -> Vec<Value> {
+        self.write(rel, GO_TEST);
+        let uri = self.uri(rel);
+        self.code_lens(&uri)
+    }
+}
+
+/// I3, D14: repeated lens requests on an unchanged package resolve it once,
+/// `heph/fileActions` included; a new buffer version re-scans (the new test
+/// gets its lens) without resolving again; another file in the package, or
+/// in a directory it was already resolved for, is answered from the cache.
+#[test]
+fn lsp_codelens_repeat_requests_do_not_relist() {
+    let mut lsp = Lsp::start();
+    lsp.listed
+        .annotate("go/pkg", "//go/pkg:test", go_test_source());
+    lsp.listed.own("go/pkg/sub", "go/pkg");
+    let one = "package p\n\nfunc TestA(t *testing.T) {}\n";
+    let doc = lsp.open_as("go/pkg/a_test.go", "go", one);
+
+    for _ in 0..3 {
+        assert_eq!(
+            lens_lines(&lsp.code_lens(&doc.uri)),
+            [(0, None), (2, Some("TestA".to_string()))]
+        );
+    }
+    lsp.file_actions(&doc.uri);
+    assert_eq!(
+        lsp.listed.action_calls(),
+        1,
+        "one resolution for the package"
+    );
+
+    let doc = lsp.change(&doc, GO_TEST);
+    assert_eq!(
+        lens_lines(&lsp.code_lens(&doc.uri)),
+        [
+            (0, None),
+            (2, Some("TestA".to_string())),
+            (4, Some("TestB".to_string()))
+        ],
+        "the new buffer version is scanned"
+    );
+    assert_eq!(lsp.listed.action_calls(), 1, "and not resolved again");
+
+    assert_eq!(lsp.lens_on("go/pkg/b_test.go").len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 1, "a sibling file: cached");
+
+    // A directory the package owns but no request named yet: its owner is
+    // found by a walk once, then cached with the package. (`*_test.go`
+    // matches no file below the package's own directory: no lens there.)
+    lsp.lens_on("go/pkg/sub/c_test.go");
+    assert_eq!(lsp.listed.action_calls(), 2);
+    lsp.lens_on("go/pkg/sub/d_test.go");
+    assert_eq!(lsp.lens_on("go/pkg/e_test.go").len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 2);
+    assert_eq!(lsp.cached_entries(), 1);
+}
+
+/// D14: the server registers watchers for the BUILD files, `.star` files,
+/// the workspace config and the Go module files. A save of an ordinary file
+/// drops only its own package's entries; a save or a watched change of any
+/// of the watched kinds drops every package's. Each drop sends
+/// `workspace/codeLens/refresh`, and the next request resolves again.
+#[test]
+fn lsp_codelens_cache_invalidation() {
+    let mut lsp = Lsp::new();
+    lsp.initialize_with(watching_client());
+    let registrations = lsp.take_requests("client/registerCapability");
+    assert_eq!(registrations.len(), 1, "{registrations:?}");
+    let registration = &registrations[0].params["registrations"][0];
+    assert_eq!(registration["method"], "workspace/didChangeWatchedFiles");
+    let globs: Vec<&str> = registration["registerOptions"]["watchers"]
+        .as_array()
+        .expect("watchers")
+        .iter()
+        .map(|w| w["globPattern"].as_str().expect("a string glob"))
+        .collect();
+    for glob in [
+        "**/BUILD",
+        "**/*.star",
+        "**/.hephconfig",
+        "**/go.mod",
+        "**/go.sum",
+        "**/go.work",
+    ] {
+        assert!(globs.contains(&glob), "{glob} not watched: {globs:?}");
+    }
+
+    lsp.listed.annotate("a", "//a:test", go_test_source());
+    lsp.listed.annotate("b", "//b:test", go_test_source());
+    lsp.lens_on("a/x_test.go");
+    lsp.lens_on("b/y_test.go");
+    assert_eq!(lsp.listed.action_calls(), 2);
+
+    // An ordinary file of `a`: `a` only.
+    lsp.save("a/other.go");
+    assert_eq!(lsp.refreshes(), 1);
+    assert_eq!(lsp.lens_on("b/y_test.go").len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 2, "`b` kept");
+    assert_eq!(lsp.lens_on("a/x_test.go").len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 3, "`a` resolved again");
+
+    // A file of a package nothing cached: nothing to drop, no refresh.
+    lsp.save("c/z.go");
+    assert_eq!(lsp.refreshes(), 0);
+    lsp.lens_on("a/x_test.go");
+    lsp.lens_on("b/y_test.go");
+    assert_eq!(lsp.listed.action_calls(), 3);
+
+    let save: fn(&Lsp, &str) = Lsp::save;
+    let watched: fn(&Lsp, &str) = Lsp::watched;
+    for rel in [
+        "lib/BUILD",
+        "BUILD",
+        "x/defs.star",
+        ".hephconfig",
+        "go.mod",
+        "tools/go.sum",
+        "go.work",
+    ] {
+        for (how, change) in [("save", save), ("watched", watched)] {
+            let before = lsp.listed.action_calls();
+            change(&lsp, rel);
+            assert_eq!(lsp.refreshes(), 1, "{how} {rel}");
+            assert_eq!(
+                lsp.cached_entries(),
+                0,
+                "{how} {rel}: every package dropped"
+            );
+            lsp.lens_on("a/x_test.go");
+            lsp.lens_on("b/y_test.go");
+            assert_eq!(lsp.listed.action_calls(), before + 2, "{how} {rel}");
+        }
+    }
+}
+
+/// D14: a client that cannot register watchers re-resolves an entry 60 s
+/// after it was resolved, on the next request; a watching client's entries
+/// do not expire. Read off an injected clock, so nothing sleeps.
+#[test]
+fn lsp_codelens_client_without_file_watching() {
+    let clock = TestClock::default();
+    let mut lsp = Lsp::with_clock(&clock);
+    lsp.initialize();
+    assert!(
+        lsp.take_requests("client/registerCapability").is_empty(),
+        "no watcher registered with a client that cannot"
+    );
+    lsp.listed.annotate("a", "//a:test", go_test_source());
+    lsp.lens_on("a/x_test.go");
+    clock.advance(59);
+    lsp.lens_on("a/x_test.go");
+    assert_eq!(lsp.listed.action_calls(), 1, "59 s: still fresh");
+    clock.advance(1);
+    assert_eq!(lsp.lens_on("a/x_test.go").len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 2, "60 s: resolved again");
+    lsp.lens_on("a/x_test.go");
+    assert_eq!(lsp.listed.action_calls(), 2, "the new entry is fresh");
+    assert_eq!(lsp.refreshes(), 0, "an expiry is lazy: nothing is sent");
+
+    let clock = TestClock::default();
+    let mut lsp = Lsp::with_clock(&clock);
+    lsp.initialize_with(watching_client());
+    lsp.listed.annotate("a", "//a:test", go_test_source());
+    lsp.lens_on("a/x_test.go");
+    clock.advance(3600);
+    lsp.lens_on("a/x_test.go");
+    assert_eq!(
+        lsp.listed.action_calls(),
+        1,
+        "a watching client's entry lives on"
+    );
+}
+
+/// O15: the cache holds at most 256 packages; one more evicts the least
+/// recently used, not the oldest resolved.
+#[test]
+fn lsp_listing_cache_bounded() {
+    const CAP: usize = 256;
+    let mut lsp = Lsp::start();
+    for i in 0..=CAP {
+        lsp.listed
+            .annotate(&format!("p{i}"), &format!("//p{i}:test"), go_test_source());
+    }
+    for i in 0..CAP {
+        lsp.lens_on(&format!("p{i}/x_test.go"));
+    }
+    assert_eq!(lsp.cached_entries(), CAP as u64);
+    // `p0` used again: `p1` is now the least recently used.
+    lsp.lens_on("p0/x_test.go");
+    assert_eq!(lsp.listed.action_calls(), CAP);
+
+    lsp.lens_on(&format!("p{CAP}/x_test.go"));
+    assert_eq!(lsp.listed.action_calls(), CAP + 1);
+    assert_eq!(lsp.cached_entries(), CAP as u64, "never more than the cap");
+
+    lsp.lens_on("p0/x_test.go");
+    assert_eq!(lsp.listed.action_calls(), CAP + 1, "`p0` kept");
+    assert_eq!(lsp.lens_on("p1/x_test.go").len(), 3);
+    assert_eq!(lsp.listed.action_calls(), CAP + 2, "`p1` evicted");
+    assert_eq!(lsp.cached_entries(), CAP as u64);
 }

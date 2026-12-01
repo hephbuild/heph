@@ -12,9 +12,11 @@
 //! read, so a request queued behind an edit always sees that edit's text.
 
 use super::context::HephLspContext;
+use super::entries::{BACKSTOP, Clock};
 use super::handlers::{self, Ctx, Merge, Registry};
 use super::index::SharedState;
 use super::lex::{self, Tokens};
+use super::listing::Freshness;
 use super::position::{self, Encoding};
 use super::site::{self, AstState, Resolution, Site};
 use super::symbols;
@@ -54,6 +56,9 @@ pub struct RunOptions {
     /// packages) is reused before the engine is asked again. A save in the
     /// package drops it sooner.
     pub listing_ttl: Duration,
+    /// What the code lenses' entries cache reads the time from, for the
+    /// 60 s backstop of a client that cannot watch files.
+    pub clock: Clock,
 }
 
 impl Default for RunOptions {
@@ -61,9 +66,28 @@ impl Default for RunOptions {
         RunOptions {
             registry_wait: Duration::from_secs(5),
             listing_ttl: super::listing::LISTING_TTL,
+            clock: Clock::default(),
         }
     }
 }
+
+/// The files that shape targets in many packages at once, as the
+/// `didChangeWatchedFiles` globs heph registers besides the BUILD-file
+/// patterns: a change to one drops every package's lens entries (D14).
+const WATCHED_GLOBS: [&str; 9] = [
+    "**/*.star",
+    "**/*.bzl",
+    "**/.hephconfig",
+    "**/*.hephconfig",
+    "**/.hephconfig2",
+    "**/*.hephconfig2",
+    "**/go.mod",
+    "**/go.sum",
+    "**/go.work",
+];
+
+/// The id of heph's `didChangeWatchedFiles` registration.
+const WATCHERS_REGISTRATION_ID: &str = "heph/watchers";
 
 /// One open document: its text and everything derived from it, freed on
 /// `didClose`.
@@ -142,6 +166,15 @@ struct Server<'a> {
     buffers: HashMap<LspUri, Buffer>,
     registry: RegistryState,
     shutting_down: bool,
+    /// The client registers file watchers dynamically
+    /// (`workspace.didChangeWatchedFiles.dynamicRegistration`): heph
+    /// registers its globs on `initialized`, and the lens entries never
+    /// expire.
+    watch_files: bool,
+    /// The client takes `workspace/codeLens/refresh`.
+    refresh_lenses: bool,
+    /// The next id of a request heph sends the client.
+    next_request: u64,
 }
 
 /// The engine's root, as given and canonical (an editor may spell a path
@@ -164,6 +197,18 @@ impl Root {
             || self.canonical.as_ref().is_some_and(|c| p.starts_with(c))
             || p.canonicalize()
                 .is_ok_and(|pc| self.canonical.as_ref().is_some_and(|c| pc.starts_with(c)))
+    }
+
+    /// The directory holding `p`, relative to the root as given or as
+    /// canonical, `/`-separated (`""` the root itself); `None` outside it.
+    fn rel_dir(&self, p: &std::path::Path) -> Option<String> {
+        let dir = p.parent()?;
+        let rel = dir.strip_prefix(&self.path).ok().or_else(|| {
+            self.canonical
+                .as_ref()
+                .and_then(|c| dir.strip_prefix(c).ok())
+        })?;
+        Some(rel.to_str()?.to_string())
     }
 
     /// Whether `p`, symlinks resolved, lies inside the root: a symlink out of
@@ -273,7 +318,22 @@ pub fn run_with(
         },
         create_progress,
     );
-    let ctx = HephLspContext::new(engine, options.listing_ttl, progress);
+    let workspace_caps = init.capabilities.workspace.as_ref();
+    let watch_files = workspace_caps
+        .and_then(|w| w.did_change_watched_files.as_ref())
+        .and_then(|d| d.dynamic_registration)
+        .unwrap_or(false);
+    let refresh_lenses = workspace_caps
+        .and_then(|w| w.code_lens.as_ref())
+        .and_then(|c| c.refresh_support)
+        .unwrap_or(false);
+    let freshness = Freshness {
+        clock: options.clock,
+        // Without watchers, a change the editor did not save (a `git
+        // checkout`, a BUILD file edited elsewhere) never reaches the server.
+        expiry: (!watch_files).then_some(BACKSTOP),
+    };
+    let ctx = HephLspContext::new(engine, options.listing_ttl, progress, freshness);
     if let RegistryState::Ready(r) = &registry {
         ctx.set_drivers(r.driver_source.clone());
     }
@@ -313,6 +373,9 @@ pub fn run_with(
         buffers: HashMap::new(),
         registry,
         shutting_down: false,
+        watch_files,
+        refresh_lenses,
+        next_request: 0,
     };
     server.main_loop();
     Ok(())
@@ -565,6 +628,10 @@ impl Server<'_> {
                 "indexes": self.shared.len(),
             })),
             #[cfg(feature = "test-support")]
+            "heph/cachedEntries" => Ok(serde_json::json!({
+                "packages": self.backend.context.listing().cached_entries(),
+            })),
+            #[cfg(feature = "test-support")]
             "heph/explain" => parse::<lsp_types::TextDocumentPositionParams>(&req).map(|p| {
                 self.locate(&p.text_document.uri, p.position)
                     .map_or(Value::Null, |l| l.resolution.to_json())
@@ -657,14 +724,29 @@ impl Server<'_> {
                     }
                 }
             }
+            "initialized" => self.register_watchers(),
             // What is on disk changed: the engine lists this package anew.
             "textDocument/didSave" => {
                 if let Ok(p) =
                     serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(n.params)
                     && let Some(LspUri::File(path)) = uri_key(&p.text_document.uri)
                 {
-                    let pkg = handlers::pkg_of(&self.shared.root, &path);
-                    self.backend.context.listing().saved(&pkg);
+                    let dropped = self.changed_on_disk(&path);
+                    self.refresh_lenses_if(dropped);
+                }
+            }
+            // A watched file changed on disk, saved by the editor or not.
+            "workspace/didChangeWatchedFiles" => {
+                if let Ok(p) =
+                    serde_json::from_value::<lsp_types::DidChangeWatchedFilesParams>(n.params)
+                {
+                    let mut dropped = false;
+                    for change in p.changes {
+                        if let Some(LspUri::File(path)) = uri_key(&change.uri) {
+                            dropped |= self.changed_on_disk(&path);
+                        }
+                    }
+                    self.refresh_lenses_if(dropped);
                 }
             }
             "textDocument/didClose" => {
@@ -1265,6 +1347,88 @@ impl Server<'_> {
                 format!("serializing the actions of {}: {e}", path.display()),
             )
         })
+    }
+
+    /// `path` changed on disk (`didSave`, `didChangeWatchedFiles`): its
+    /// package's listings drop, and the code lenses' entries by D14's rule —
+    /// every package's for a file that shapes many
+    /// ([`Self::shapes_many_packages`]), else its own package's. Whether any
+    /// lens entry was dropped.
+    fn changed_on_disk(&self, path: &std::path::Path) -> bool {
+        let listing = self.backend.context.listing();
+        listing.saved(&handlers::pkg_of(&self.shared.root, path));
+        if self.shapes_many_packages(path) {
+            return listing.drop_all_entries();
+        }
+        self.root
+            .rel_dir(path)
+            .is_some_and(|dir| listing.drop_entries_of(&dir))
+    }
+
+    /// A change to `path` can change targets in any number of packages: a
+    /// BUILD file (a new or removed package moves every file below it), a
+    /// `.star` file (a macro), the workspace config, or a Go module file.
+    fn shapes_many_packages(&self, path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        self.is_build_file(path)
+            || path.extension().is_some_and(|ext| {
+                STARLARK_EXTENSIONS
+                    .iter()
+                    .any(|s| ext.eq_ignore_ascii_case(s))
+            })
+            || matches!(name, "go.mod" | "go.sum" | "go.work")
+            || name.ends_with(".hephconfig")
+            || name.ends_with(".hephconfig2")
+    }
+
+    /// Register heph's file watchers (D14) when the client registers them
+    /// dynamically: the BUILD-file patterns and [`WATCHED_GLOBS`], so a
+    /// change the editor did not save (a `git checkout`, a file written by
+    /// another tool) still drops the lens entries. The client's answer is
+    /// not waited for: a client that refuses keeps the lenses fresh on its
+    /// own saves only.
+    fn register_watchers(&mut self) {
+        if !self.watch_files {
+            return;
+        }
+        let watchers: Vec<Value> = self
+            .shared
+            .patterns
+            .iter()
+            .map(|p| format!("**/{}", p.as_str()))
+            .chain(WATCHED_GLOBS.iter().map(|g| (*g).to_string()))
+            .map(|g| serde_json::json!({ "globPattern": g }))
+            .collect();
+        let params = serde_json::json!({
+            "registrations": [{
+                "id": WATCHERS_REGISTRATION_ID,
+                "method": "workspace/didChangeWatchedFiles",
+                "registerOptions": { "watchers": watchers },
+            }],
+        });
+        self.send_request("client/registerCapability", params);
+    }
+
+    /// Ask the client to request the code lenses again
+    /// (`workspace/codeLens/refresh`) when `dropped` and it can.
+    fn refresh_lenses_if(&mut self, dropped: bool) {
+        if dropped && self.refresh_lenses {
+            self.send_request("workspace/codeLens/refresh", Value::Null);
+        }
+    }
+
+    /// Send the client a request whose response the loop ignores.
+    fn send_request(&mut self, method: &str, params: Value) {
+        let id = RequestId::from(format!("heph/{}", self.next_request));
+        self.next_request += 1;
+        // The client hung up: the loop sees the closed channel next.
+        let _sent = self.connection.sender.send(Message::Request(Request::new(
+            id,
+            method.to_string(),
+            params,
+        )));
     }
 
     /// `path`'s file name matches the buildfile provider's patterns: it is a

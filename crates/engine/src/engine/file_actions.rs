@@ -13,6 +13,7 @@ use crate::engine::query::Candidate;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use futures::{StreamExt as _, TryFutureExt as _, TryStreamExt as _};
+pub use hannotations::actions::LocatedFile;
 use hannotations::actions::{FileActions, FileRef, PackageEntries, TargetEntries, Text};
 use hannotations::{SOURCE_KEY, parse_source_entries};
 use hmodel::htmatcher::{MatchResult, Matcher};
@@ -27,15 +28,6 @@ use std::sync::Arc;
 pub struct OutsideRootError {
     pub path: PathBuf,
     pub root: PathBuf,
-}
-
-/// A file inside the workspace.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocatedFile {
-    /// Canonical: what is read for a symbol scan.
-    pub path: PathBuf,
-    /// Workspace-relative, `/`-separated, never empty.
-    pub rel: String,
 }
 
 /// `path` with `.` dropped and `..` popping a component, without touching
@@ -215,6 +207,24 @@ impl Engine {
         })
     }
 
+    /// The entries of the package owning the workspace-relative file `rel`
+    /// ([`Self::locate_file`]'s `rel`), `None` when no ancestor lists a
+    /// target: steps 2–4 of [`Self::file_actions`], the unit the LSP caches
+    /// per package. Lists the file's ancestor packages up to the owner and
+    /// `get`s only its annotated targets. Builds nothing.
+    pub async fn file_package_entries(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        rel: &str,
+    ) -> anyhow::Result<Option<PackageEntries>> {
+        match self.owning_package(&rs, rel).await? {
+            Some((package, candidates)) => {
+                Ok(Some(self.package_entries(rs, package, candidates).await?))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// The actions `path` gets: `heph inspect file` (no `buffer`: the file on
     /// disk is scanned) and the LSP (`buffer`: the open text). Builds
     /// nothing. Fails on a path outside the root ([`OutsideRootError`]), on
@@ -233,14 +243,9 @@ impl Engine {
             .to_str()
             .with_context(|| format!("{}: not a UTF-8 path", self.root().display()))?
             .to_string();
-        let entries = match self.owning_package(&rs, &file.rel).await? {
-            Some((package, candidates)) => Some(
-                Arc::clone(&self)
-                    .package_entries(rs, package, candidates)
-                    .await?,
-            ),
-            None => None,
-        };
+        let entries = Arc::clone(&self)
+            .file_package_entries(rs, &file.rel)
+            .await?;
         let text = match buffer {
             Some(b) => Text::Buffer(b),
             None => Text::Disk(&file.path),
