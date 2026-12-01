@@ -339,6 +339,68 @@ async fn inspect_file_resolution() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The owning package is the nearest one that lists a target. The buildfile
+/// provider lists every ancestor of a BUILD directory as a package, so with
+/// `go/BUILD` and `go/a/b/BUILD`, `//go/a` is listed but empty: `go/a/x.go`
+/// walks past it to `//go`, whose `**/*.go` matches. A package that does
+/// declare a target stops the walk: `//go`'s glob never reaches into it.
+/// And a file whose ancestors list no target (the root and `//other` are
+/// empty) has no package, though BUILD files exist.
+#[tokio::test]
+async fn inspect_file_skips_empty_intermediate_packages() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "go",
+        &annotated("all", r#"{"action": "test", "files": ["**/*.go"]}"#),
+    );
+    ws.write_build_file(
+        "go/a/b",
+        &annotated("b", r#"{"action": "run", "files": ["*.go"]}"#),
+    );
+    ws.write_build_file("other/deep", "");
+    ws.write_file("go/a/x.go", "package a\n");
+    ws.write_file("go/a/b/y.go", "package b\n");
+    ws.write_file("other/z.go", "package other\n");
+    let engine = ws.reopen()?;
+    let root = ws.dir.path();
+
+    let a = inspect(&engine, root, "go/a/x.go").await?;
+    assert_eq!(rows(&a), [("//go:all".to_string(), "test")]);
+    assert!(a.skipped.is_empty(), "{:?}", a.skipped);
+
+    // `//go/a/b` declares a target: it owns `y.go`, and `//go:all` is not
+    // a candidate, not even as a miss.
+    let a = inspect(&engine, root, "go/a/b/y.go").await?;
+    assert_eq!(rows(&a), [("//go/a/b:b".to_string(), "run")]);
+    assert!(a.skipped.is_empty(), "{:?}", a.skipped);
+
+    let a = inspect(&engine, root, "other/z.go").await?;
+    assert_eq!(
+        a.skipped,
+        [Skipped::NoPackage {
+            path: "other/z.go".to_string()
+        }]
+    );
+
+    // A child that declares only an unannotated target still owns the file:
+    // `no_annotated_targets` names it, and `//go`'s glob stops there.
+    ws.write_build_file(
+        "go/a",
+        r#"target(name = "t", driver = "bash", run = "true", out = "o.txt")
+"#,
+    );
+    let engine = ws.reopen()?;
+    let a = inspect(&engine, root, "go/a/x.go").await?;
+    assert!(a.rows.is_empty(), "{:?}", a.rows);
+    assert_eq!(
+        a.skipped,
+        [Skipped::NoAnnotatedTargets {
+            package: "//go/a".to_string()
+        }]
+    );
+    Ok(())
+}
+
 /// The spec's path table (`inspect_file_paths`), but for the `file://` URI
 /// row, which is the LSP's (PR 3). A CLI path relative to a subdirectory is
 /// the `cwd` argument, not a `chdir`.
@@ -562,9 +624,9 @@ async fn inspect_file_paths() -> anyhow::Result<()> {
 async fn inspect_file_skipped_reasons() -> anyhow::Result<()> {
     let mut seen: Vec<(FileActions, String)> = Vec::new();
 
-    // `no_package`: no package holds the file. With no BUILD file anywhere:
-    // the buildfile provider lists every ancestor of a BUILD directory, the
-    // root included, so any BUILD file would make the root hold it.
+    // `no_package`: no package that lists a target holds the file. Here no
+    // BUILD file at all; `inspect_file_skips_empty_intermediate_packages`
+    // has the case with BUILD files elsewhere.
     let ws = Workspace::new();
     ws.write_file("orphan/x.go", "package x\n");
     let root = ws.dir.path().to_path_buf();

@@ -126,23 +126,31 @@ impl Engine {
         })
     }
 
-    /// The deepest package holding the workspace-relative `rel`: its
-    /// directory or the nearest ancestor a provider lists. Only that one: a
-    /// glob never reaches into a nested child package, so a farther ancestor
-    /// cannot match.
-    pub async fn enclosing_package(
-        &self,
+    /// The package owning the workspace-relative `rel`, with its listing:
+    /// walking up from the file's directory, the first package that lists at
+    /// least one target. A directory that is no package, or a package that
+    /// lists none (the buildfile provider lists every ancestor of a BUILD
+    /// directory), is walked past. The walk stops at the owner: a glob never
+    /// reaches into a nested child package, so a farther ancestor cannot
+    /// match. `None` when no ancestor lists a target.
+    ///
+    /// One listing per directory walked; the owner's is returned, so it is
+    /// not listed again.
+    pub(crate) async fn owning_package(
+        self: &Arc<Self>,
         rs: &Arc<RequestState>,
         rel: &str,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<(String, Vec<Candidate>)>> {
         let mut dir = parent_dir(rel);
         loop {
-            let packages = self
-                .packages(&Matcher::Package(PkgBuf::from(dir)), rs)
+            let m = Matcher::Package(PkgBuf::from(dir));
+            let candidates: Vec<Candidate> = Arc::clone(self)
+                .listed_candidates(Arc::clone(rs), &m, Discovery::Complete)
+                .try_collect()
                 .await
-                .with_context(|| format!("listing the package //{dir}"))?;
-            if packages.iter().any(|p| p == dir) {
-                return Ok(Some(dir.to_string()));
+                .with_context(|| format!("listing the targets of //{dir}"))?;
+            if !candidates.is_empty() {
+                return Ok(Some((dir.to_string(), candidates)));
             }
             if dir.is_empty() {
                 return Ok(None);
@@ -152,20 +160,15 @@ impl Engine {
     }
 
     /// Every target of `package` carrying `heph.source`, its entries checked
-    /// one at a time. Lists the package and `get`s only the targets whose
-    /// listed facts carry the key, or leave annotation keys unknown (then
-    /// `listed_facts` is false). Builds nothing.
-    pub async fn package_entries(
+    /// one at a time. `get`s only the listed `candidates` whose facts carry
+    /// the key, or leave annotation keys unknown (then `listed_facts` is
+    /// false). Builds nothing.
+    async fn package_entries(
         self: Arc<Self>,
         rs: Arc<RequestState>,
-        package: &str,
+        package: String,
+        candidates: Vec<Candidate>,
     ) -> anyhow::Result<PackageEntries> {
-        let m = Matcher::Package(PkgBuf::from(package));
-        let candidates: Vec<Candidate> = Arc::clone(&self)
-            .listed_candidates(Arc::clone(&rs), &m, Discovery::Complete)
-            .try_collect()
-            .await
-            .with_context(|| format!("listing the targets of //{package}"))?;
         let key = Matcher::Annotation(SOURCE_KEY.to_string());
         let mut listed_facts = true;
         let mut fetch = Vec::new();
@@ -201,7 +204,7 @@ impl Engine {
             .collect();
         targets.sort_by(|a, b| a.addr.cmp(&b.addr));
         Ok(PackageEntries {
-            package: package.to_string(),
+            package,
             listed_facts,
             targets,
         })
@@ -225,8 +228,12 @@ impl Engine {
             .to_str()
             .with_context(|| format!("{}: not a UTF-8 path", self.root().display()))?
             .to_string();
-        let entries = match self.enclosing_package(&rs, &file.rel).await? {
-            Some(package) => Some(Arc::clone(&self).package_entries(rs, &package).await?),
+        let entries = match self.owning_package(&rs, &file.rel).await? {
+            Some((package, candidates)) => Some(
+                Arc::clone(&self)
+                    .package_entries(rs, package, candidates)
+                    .await?,
+            ),
             None => None,
         };
         let text = match buffer {

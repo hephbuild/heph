@@ -144,7 +144,8 @@ pub struct PathMapRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output_derive::Shape)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Skipped {
-    /// No package contains the file.
+    /// No package that lists a target contains the file (packages that list
+    /// none are walked past).
     NoPackage { path: String },
     /// The package's listing left annotation keys unknown, so its targets
     /// were fetched with `get`. Reported whether or not rows came of it.
@@ -190,7 +191,7 @@ impl Skipped {
     /// One line for a person.
     pub fn describe(&self) -> String {
         match self {
-            Self::NoPackage { path } => format!("{path}: no package contains it"),
+            Self::NoPackage { path } => format!("{path}: no package with targets contains it"),
             Self::NoListedFacts { package } => format!(
                 "{package}: its listing left annotation keys unknown, so every target was fetched"
             ),
