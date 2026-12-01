@@ -3638,6 +3638,32 @@ fn annotation_diagnostics(on: bool, text: &str) -> Vec<Value> {
         .collect()
 }
 
+/// D16: an unknown `heph.*` annotation key and an unknown `heph.source` field
+/// only warn at BUILD evaluation, but the LSP's diagnostics refuse both, on the
+/// `annotations` value; a known entry and an opaque key are accepted.
+#[test]
+fn target_annotations_diagnostic_refuses_unknown_heph_names() {
+    let text = "target(name = \"a\", driver = \"exec\", annotations = {\"heph.future\": 1})\n\
+                target(name = \"b\", driver = \"exec\", annotations = {\"heph.source\": \
+                {\"action\": \"test\", \"files\": [\"*.go\"], \"colour\": \"r\"}})\n\
+                target(name = \"c\", driver = \"exec\", annotations = {\"team.owner\": \"x\", \
+                \"heph.source\": {\"action\": \"test\", \"files\": [\"*.go\"]}})\n";
+    let marks: Vec<(u64, String)> = annotation_diagnostics(false, text)
+        .iter()
+        .filter_map(|d| {
+            let message = d["message"].as_str()?;
+            if !message.contains("`annotations`") {
+                return None;
+            }
+            Some((d["range"]["start"]["line"].as_u64()?, message.to_string()))
+        })
+        .collect();
+    let lines: Vec<u64> = marks.iter().map(|(l, _)| *l).collect();
+    assert_eq!(lines, [0, 1], "{marks:?}");
+    assert!(marks[0].1.contains("heph.future"), "{marks:?}");
+    assert!(marks[1].1.contains("colour"), "{marks:?}");
+}
+
 #[test]
 fn require_annotations_diagnostic() {
     // One untyped parameter, one typed; a type error in a def body; and a
