@@ -498,6 +498,34 @@ recorded with the line backend (`meta.json` `interactive: false`): the viewer's
 terminal decides, not the run's. Without a terminal it follows in line form,
 which for a line-backend session is its recorded log lines alone.
 
+## The editor
+
+The BUILD-file LSP (`heph tool build-lsp`) is a reader too: it shows this
+workspace's live sessions as editor progress and answers `heph/sessions`
+with `heph session list --json`'s rows (`docs/LSP.md`, "Sessions"). It
+reads through `SessionsForLsp` (`src/commands/session/lsp.rs`), over the
+same `FileSource` as `heph session`, and holds itself to more than a
+viewer's rules:
+
+- **Stats first.** Each poll (1 s while a session of the workspace is live,
+  5 s otherwise, none while the editor is unfocused) lists `~/.heph/sessions`
+  and stats each session's `meta.json` and `status.json`. A session is read
+  only when it is new, was live, or its files changed since a read found it
+  ended, so finished sessions cost a stat each.
+- **Reads through `SessionSource`.** `snapshot` for a session's progress,
+  `list` (by the list command's own row builder) for `heph/sessions`. Never
+  `events.ndjson`: progress comes from `status.json` alone, and a live
+  session with none yet shows as starting.
+- **Never writes (I10).** Not even `inflight.request`, which is a viewer's
+  one allowed write (I3): the in-flight report has no editor form.
+  `lsp_sessions_never_write` (`src/commands/session/tests.rs`) reads a
+  session through its lifecycle with the tree read-only and compares it
+  before and after.
+- **Live** means the lock is held, no `end` is recorded and `status.json`
+  reads when there is one: a torn snapshot or a crashed owner ends the
+  session's progress rather than leaving it shown.
+- **Private sessions** (`~/.heph/private-sessions/`) are never read.
+
 ## Retention
 
 Cleanup runs only at session start, on the new session's recorder thread;
