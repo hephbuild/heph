@@ -36,6 +36,10 @@ hplugin-go = { package = "plugin-go", path = "../plugin-go" }
 hcore = { package = "core", path = "../core" }
 # `inspect_file`: the rows and skipped reasons `Engine::file_actions` returns.
 hannotations = { package = "annotations", path = "../annotations" }
+# `lsp_listing::lsp_codelens_runs_nothing`: the LSP loop over an in-memory
+# connection (`lsp_run_with`), against the real engine.
+plugin-buildfile = { path = "../plugin-buildfile", features = ["test-support"] }
+lsp-server = "0.10"
 # `pluginfs::holds_request`: `fs_glob` checks a request's end drops its memos.
 hbuiltins = { package = "builtins", path = "../builtins", features = [
     "test-support",

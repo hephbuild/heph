@@ -4,6 +4,12 @@
 //! cached for a short TTL, and each engine call runs under LSP work-done
 //! progress, since a provider's listing can take seconds (`go list`) and the
 //! loop answers nothing while it runs.
+//!
+//! Also a file's actions, for code lenses and `heph/fileActions`
+//! ([`Listing::file_actions`]): [`LspEngine::locate_file`], then the owning
+//! package's `heph.source` entries ([`LspEngine::package_entries`]) from the
+//! per-package [`Entries`] cache, kept until a change drops them (D14), and
+//! rendered against the buffer on every call.
 
 use super::entries::{Clock, ENTRIES_CAP, Entries};
 use anyhow::Context as _;

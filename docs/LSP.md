@@ -30,7 +30,8 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 | `handlers.rs` | The site-kind table and the merge policy; the renderers and item builders |
 | `position.rs` | Position encoding, converted at the request boundary and nowhere else |
 | `context.rs` | The vendored analysis's `LspContext`: load resolution, address completion (through `listing.rs`), evaluation for the index |
-| `listing.rs` | Packages and targets as the engine lists them: the cache, its invalidation on save, and `$/progress` around each engine call; a file's actions (`LspEngine::file_actions`), the one call code lenses and `heph/fileActions` resolve through |
+| `listing.rs` | Packages and targets as the engine lists them: the cache, its invalidation on save, and `$/progress` around each engine call; a file's actions (`LspEngine::locate_file`, then the owning package's entries through `entries.rs`), the one call code lenses and `heph/fileActions` resolve through |
+| `entries.rs` | The code lenses' per-package cache of resolved `heph.source` entries: LRU over 256 packages, the drop rules, the backstop expiry |
 | `diagnostics.rs` | AST checks of `target(` / `provider_state(` keyword arguments; with `requireTypeAnnotations` on, each `def` parameter missing a type, from the checker `build-lint-check` runs (type errors are not shown; see `docs/BUILDFILE_CHECKS.md`) |
 | `index.rs` | The evaluation side channel (each target's declaring call, undocumented `def` signatures) and the per-document shared state |
 | `symbols.rs` | `textDocument/documentSymbol`: the document's targets, from the index's declaring calls, and a BUILD file's `Listed targets` container |
@@ -97,7 +98,42 @@ in the editor.
 - **Nothing runs.** Answering a lens request lists the file's package and
   resolves its annotated targets; it never runs, builds or attaches.
 
-The resolution is not cached yet: each request resolves anew.
+### The entries cache
+
+A lens or `heph/fileActions` request locates the file
+(`LspEngine::locate_file`), then asks for its owning package's resolved
+`heph.source` entries (`LspEngine::package_entries`, which is
+`Engine::file_package_entries`), under `$/progress` like a listing. Those
+entries are cached per package (`entries.rs`), so a request on an unchanged
+package lists nothing and reads no target. A failed resolution, or a file no
+package owns, is not cached. The symbol scan and the `{…}` substitution are
+not cached: they run on every request against the buffer as it is.
+
+- **Bounded:** 256 packages, least recently used evicted.
+- **Dropped everywhere** when a file that can shape targets in many
+  packages changes: a BUILD file (any of the buildfile provider's patterns;
+  a new or removed package moves every file below it), a `*.star` or
+  `*.bzl` file, the workspace config (`.hephconfig`, `*.hephconfig`,
+  `.hephconfig2`, `*.hephconfig2`), or `go.mod` / `go.sum` / `go.work`.
+- **Dropped for one package** when any other file changes: the package
+  owning its directory, the nearest cached ancestor. A change reaches the
+  server as `textDocument/didSave` or `workspace/didChangeWatchedFiles`.
+- **Watchers:** on `initialized`, heph registers
+  `workspace/didChangeWatchedFiles` for `**/<pattern>` of each BUILD
+  pattern plus the globs above, only when the client declares
+  `workspace.didChangeWatchedFiles.dynamicRegistration`. The answer is not
+  awaited: a client that refuses keeps lenses fresh on its own saves only.
+- **Backstop:** a client that cannot register watchers never hears of a
+  change it did not save (a `git checkout`, another tool's write), so for
+  it each entry expires 60 s after it was resolved. With watchers there is
+  no expiry.
+- **Refresh:** after a change that actually dropped a cached entry, heph
+  sends `workspace/codeLens/refresh`, only when the client declares
+  `workspace.codeLens.refreshSupport`. A change that dropped nothing sends
+  nothing.
+
+`heph/cachedEntries` (test-support builds only) reports how many packages
+are cached.
 
 ## Site kinds
 

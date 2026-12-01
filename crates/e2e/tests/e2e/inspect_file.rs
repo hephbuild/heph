@@ -68,7 +68,7 @@ fn s(v: &str) -> Value {
 }
 
 /// A `heph.source` entry with `action` and `files`.
-fn entry(action: &str, files: &[&str]) -> Value {
+pub(crate) fn entry(action: &str, files: &[&str]) -> Value {
     Value::Map(HashMap::from([
         ("action".to_string(), s(action)),
         (
@@ -78,12 +78,12 @@ fn entry(action: &str, files: &[&str]) -> Value {
     ]))
 }
 
-fn source_annotations(v: Value) -> BTreeMap<String, Value> {
+pub(crate) fn source_annotations(v: Value) -> BTreeMap<String, Value> {
     BTreeMap::from([("heph.source".to_string(), v)])
 }
 
 /// `bash`, counting every `parse` (a def, so a hash) and every `run`.
-struct Counted {
+pub(crate) struct Counted {
     bash: heph::pluginexec::Driver,
     parses: Arc<AtomicUsize>,
     runs: Arc<AtomicUsize>,
@@ -127,7 +127,7 @@ impl ManagedDriver for Counted {
     }
 }
 
-fn counted(addr: &str) -> Target {
+pub(crate) fn counted(addr: &str) -> Target {
     Target {
         addr: addr.to_string(),
         driver: "counted".to_string(),
@@ -138,14 +138,14 @@ fn counted(addr: &str) -> Target {
 }
 
 /// A workspace over one `FaultProvider` and the counting driver.
-struct Faulty {
-    ws: htestkit::Workspace,
-    gets: Arc<heph::engine::fault_provider::GetLog>,
-    parses: Arc<AtomicUsize>,
-    runs: Arc<AtomicUsize>,
+pub(crate) struct Faulty {
+    pub(crate) ws: htestkit::Workspace,
+    pub(crate) gets: Arc<heph::engine::fault_provider::GetLog>,
+    pub(crate) parses: Arc<AtomicUsize>,
+    pub(crate) runs: Arc<AtomicUsize>,
 }
 
-fn faulty(targets: Vec<Target>, faults: Faults) -> anyhow::Result<Faulty> {
+pub(crate) fn faulty(targets: Vec<Target>, faults: Faults) -> anyhow::Result<Faulty> {
     let provider = FaultProvider::new(targets, faults)?;
     let gets = provider.gets();
     let parses = Arc::new(AtomicUsize::new(0));
