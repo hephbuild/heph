@@ -436,7 +436,7 @@ pub(crate) fn companion_spec(
     let (program, flags): (String, &[&str]) = match companion.action {
         CompanionAction::Run => ("./test_binary".to_string(), &["-test.v"]),
         CompanionAction::Debug => (
-            format!("${{src://{DLV_ADDR}}}"),
+            format!("${{src:{DLV_ADDR}}}"),
             &[
                 "exec",
                 "--headless",
@@ -1580,7 +1580,10 @@ mod tests {
         assert_eq!(
             run_list(&spec),
             [
-                format!("${{src://{DLV_ADDR}}}").as_str(),
+                // A literal: the argument of `${src:…}` is the whole address,
+                // its `//` included, and a `format!` mirroring the code once
+                // let `${src:////@heph…}` through.
+                "${src://@heph/go/dlv/v1.27.2:dlv}",
                 "exec",
                 "--headless",
                 "--api-version=2",
@@ -1626,10 +1629,8 @@ mod tests {
         assert_eq!(debug.driver, "bash");
         assert_eq!(
             run_str(&debug),
-            format!(
-                "export X=1\n\"${{src://{DLV_ADDR}}}\" exec --headless --api-version=2 \
-                 --accept-multiclient ./test_binary \"$@\""
-            )
+            "export X=1\n\"${src://@heph/go/dlv/v1.27.2:dlv}\" exec --headless \
+             --api-version=2 --accept-multiclient ./test_binary \"$@\""
         );
     }
 
