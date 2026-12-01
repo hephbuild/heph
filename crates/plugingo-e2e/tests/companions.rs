@@ -16,7 +16,8 @@
 mod common;
 
 use common::{
-    fixture, make_workspace, make_workspace_go_first, make_workspace_host_under_runner, require_go,
+    artifact_bytes, fixture, make_workspace, make_workspace_go_first,
+    make_workspace_host_under_runner, require_go,
 };
 use futures::TryStreamExt;
 use hcore::hmemoizer::downcast_chain_ref;
@@ -116,6 +117,18 @@ async fn invoke(
     out: &Path,
     extra: &[(&str, &str)],
 ) -> anyhow::Result<Exit> {
+    invoke_in(ws, ws.engine.new_state(), addr, args, out, extra).await
+}
+
+/// [`invoke`], in the request state `rs`.
+async fn invoke_in(
+    ws: &htestkit::Workspace,
+    rs: Arc<heph::engine::request_state::RequestState>,
+    addr: &str,
+    args: &[&str],
+    out: &Path,
+    extra: &[(&str, &str)],
+) -> anyhow::Result<Exit> {
     let mut env: Vec<(OsString, OsString)> = vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
         (TEST_OUT.into(), out.as_os_str().to_owned()),
@@ -127,10 +140,7 @@ async fn invoke(
     );
     let req = InvokeRequest::new(parse_addr(addr)?, ws.dir.path(), env)
         .with_args(args.iter().map(OsString::from).collect());
-    match Arc::clone(&ws.engine)
-        .invoke(ws.engine.new_state(), req)
-        .await?
-    {
+    match Arc::clone(&ws.engine).invoke(rs, req).await? {
         InvokeOutcome::Exited(exit) => Ok(exit),
         InvokeOutcome::Failed(e) => Err(e.context(format!("invoking {addr}"))),
         other => anyhow::bail!("invoking {addr}: unexpected outcome {other:?}"),
@@ -591,5 +601,222 @@ async fn go_test_run_runs_one_test() -> anyhow::Result<()> {
     assert_eq!(invoke(&ws, addr, &[], &out, &[]).await?, Exit::Code(0));
     let all = recorded(&out);
     assert!(all.contains(&"TestAB".to_string()), "{all:?}");
+    Ok(())
+}
+
+// ---- test_debug and delve ----
+
+/// The package of plugin-go's pinned delve: `@heph/go/dlv/<version>`.
+const DLV_PKG_PREFIX: &str = "@heph/go/dlv/";
+
+/// Whether `addr`, as an event names it, is plugin-go's delve.
+fn is_dlv(addr: &str) -> bool {
+    parse_addr(addr)
+        .is_ok_and(|a| a.name == "dlv" && a.package.as_str().starts_with(DLV_PKG_PREFIX))
+}
+
+/// The addrs whose result the events in `rx` started, and the cache outcomes
+/// they reported.
+fn drain_events(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<heph::engine::event::BuildEvent>,
+) -> (Vec<String>, Vec<(String, hcore::events::CacheOutcomeKind)>) {
+    use heph::engine::event::BuildEventKind;
+    let (mut started, mut outcomes) = (Vec::new(), Vec::new());
+    while let Ok(ev) = rx.try_recv() {
+        match ev.kind {
+            BuildEventKind::ResultStart { addr } => started.push(addr),
+            BuildEventKind::CacheOutcome { addr, outcome, .. } => outcomes.push((addr, outcome)),
+            _ => {}
+        }
+    }
+    (started, outcomes)
+}
+
+/// A free loopback port for delve to listen on.
+fn free_port() -> anyhow::Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// One call to delve's JSON-RPC API (`--api-version=2`, Go's `net/rpc/jsonrpc`):
+/// the request on one line, the reply on the next.
+async fn dlv_call(
+    conn: &mut tokio::io::BufStream<tokio::net::TcpStream>,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let req = serde_json::json!({"method": method, "params": [params], "id": id});
+    conn.write_all(format!("{req}\n").as_bytes()).await?;
+    conn.flush().await?;
+    let mut line = String::new();
+    conn.read_line(&mut line).await?;
+    let mut reply: serde_json::Value = serde_json::from_str(&line)
+        .map_err(|e| anyhow::anyhow!("{method}: reply {line:?} is not JSON: {e}"))?;
+    if let Some(err) = reply.get("error").filter(|e| !e.is_null()) {
+        anyhow::bail!("{method}: {err}");
+    }
+    reply
+        .get_mut("result")
+        .map(serde_json::Value::take)
+        .ok_or_else(|| anyhow::anyhow!("{method}: no result in {line:?}"))
+}
+
+/// Attach to the headless delve on `port` as an editor would, once it
+/// listens: list the debugged binary's source files matching `filter`, then
+/// detach, killing the test process, which ends delve.
+async fn dlv_sources(port: u16, filter: &str) -> anyhow::Result<Vec<String>> {
+    // Delve is built first: give the build its time, then the connect.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
+    let stream = loop {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(stream) => break stream,
+            Err(e) if tokio::time::Instant::now() > deadline => {
+                anyhow::bail!("delve never listened on {port}: {e}")
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+        }
+    };
+    let mut conn = tokio::io::BufStream::new(stream);
+    let listed = dlv_call(
+        &mut conn,
+        1,
+        "RPCServer.ListSources",
+        serde_json::json!({"Filter": filter}),
+    )
+    .await?;
+    let sources = match listed.get("Sources").and_then(serde_json::Value::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(|s| s.as_str().map(str::to_string))
+            .collect(),
+        None => anyhow::bail!("ListSources: no Sources in {listed}"),
+    };
+    // The server stops on detach and may close the connection before it
+    // replies; what matters is that delve exits, which the invoke reports.
+    let _detached = dlv_call(
+        &mut conn,
+        2,
+        "RPCServer.Detach",
+        serde_json::json!({"Kill": true}),
+    )
+    .await;
+    Ok(sources)
+}
+
+// Delve is built when `:test_debug` runs, and not before: listing the
+// package, resolving the companion's spec, running `:test` and invoking
+// `:test_run` never ask for it. Then `:test_debug` builds it from the pinned
+// module and runs the test binary under it; an editor attaching sees the
+// sources the binary names.
+#[tokio::test]
+async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("companions")?)?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let listed = listed(&ws, "pay").await?;
+    assert!(
+        listed.iter().any(|a| a.name == "test_debug"),
+        "not vacuous: the package has a test_debug: {listed:?}"
+    );
+    assert!(!listed.iter().any(|a| is_dlv(&a.format())), "{listed:?}");
+    let debug = resolve(&ws, "//pay:test_debug@v=host")
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("//pay:test_debug does not resolve"))?;
+    let run = strings(debug.config.get("run")).join(" ");
+    assert!(run.contains(&format!("//{DLV_PKG_PREFIX}")), "{run}");
+
+    let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
+    let batch = ws
+        .engine
+        .clone()
+        .result(
+            rs.clone(),
+            &Matcher::Addr(parse_addr("//pay:test@v=host")?),
+            OutputMatcher::All,
+            &ResultOptions::default(),
+        )
+        .await?;
+    drop(rs);
+    assert!(batch.errors.is_empty(), "{:#?}", batch.errors);
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("run");
+    let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
+    assert_eq!(
+        invoke_in(&ws, rs, "//pay:test_run@v=host", &[], &out, &[]).await?,
+        Exit::Code(0)
+    );
+    let (started, _) = drain_events(&mut rx);
+    assert!(
+        started.iter().any(|a| a.contains(":build_test")),
+        "not vacuous: the test binary was built: {started:?}"
+    );
+    assert!(!started.iter().any(|a| is_dlv(a)), "{started:?}");
+
+    let port = free_port()?;
+    let listen = format!("--listen=127.0.0.1:{port}");
+    let args = [listen.as_str()];
+    let rs = ws.engine.new_state_with_events(true, Some(tx));
+    let session = invoke_in(&ws, rs, "//pay:test_debug@v=host", &args, &out, &[]);
+    tokio::pin!(session);
+    let sources = tokio::select! {
+        exit = &mut session => anyhow::bail!("test_debug ended before delve listened: {exit:?}"),
+        sources = dlv_sources(port, "pay") => sources?,
+    };
+    assert_eq!(session.await?, Exit::Code(0));
+    assert!(
+        sources.iter().any(|s| s == "pay/pay.go"),
+        "delve sees the package-relative source: {sources:?}"
+    );
+
+    let (started, outcomes) = drain_events(&mut rx);
+    assert!(started.iter().any(|a| is_dlv(a)), "{started:?}");
+    assert!(
+        outcomes
+            .iter()
+            .any(|(a, o)| is_dlv(a) && *o == hcore::events::CacheOutcomeKind::Miss),
+        "delve was built by this run: {outcomes:?}"
+    );
+    Ok(())
+}
+
+// E3: the test binary `:test_debug` runs names its sources by their path in
+// the workspace, never by the sandbox it was compiled in (the compile's
+// `-trimpath=<sandbox root>`), so delve maps a breakpoint with no `path_map`.
+#[tokio::test]
+async fn go_test_debug_binary_has_no_sandbox_paths() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("companions")?)?;
+    let result = ws.run("//pay:build_test@v=host").await?;
+    let binary = artifact_bytes(&result);
+    assert!(!binary.is_empty(), "build_test produced a binary");
+
+    let contains = |needle: &[u8]| binary.windows(needle.len()).any(|w| w == needle);
+    // Every sandbox lives under the workspace's home, `<workspace>/.heph`; the
+    // workspace may be reached through a symlink (`/var` → `/private/var`).
+    let root = ws.dir.path();
+    let mut roots = vec![root.to_path_buf()];
+    if let Ok(canonical) = root.canonicalize()
+        && canonical != root
+    {
+        roots.push(canonical);
+    }
+    for root in &roots {
+        let root = root.to_string_lossy();
+        assert!(
+            !contains(root.as_bytes()),
+            "the test binary names a path under {root}"
+        );
+    }
+    assert!(
+        !contains(b".heph/sandbox"),
+        "the test binary names a sandbox"
+    );
+    // Not vacuous: the sources are named, by their workspace-relative paths.
+    for source in ["pay/pay.go", "pay/pay_test.go"] {
+        assert!(contains(source.as_bytes()), "{source} is not in the binary");
+    }
     Ok(())
 }

@@ -363,11 +363,10 @@ pub fn test_spec(
 
 // ---- IDE companions ----
 
-/// The delve plugin-go builds for `test_debug`/`xtest_debug`: pinned, built
-/// with the hermetic Go toolchain, never the host's `dlv` or `@latest`. Named
-/// through `${src://…}` only, so delve is built when someone debugs and never
-/// for a `test_run`.
-pub(crate) const DLV_ADDR: &str = "//@heph/go/dlv/v1.27.2:dlv";
+// The delve plugin-go builds for `test_debug`/`xtest_debug` (see
+// `crate::plugingo::dlv`). Named through `${src://…}` only, so delve is built
+// when someone debugs and never for a `test_run`.
+use crate::plugingo::dlv::DLV_ADDR;
 
 /// The line pattern a `_test.go` file's test functions match: the function
 /// name is the first capture, `{symbol}` in a symbol button's args.

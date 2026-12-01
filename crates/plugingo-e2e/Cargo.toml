@@ -17,7 +17,9 @@ htestkit = { package = "testkit", path = "../testkit" }
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
 hplugin = { package = "plugin", path = "../plugin" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
+# Talks to delve's JSON-RPC API in the `test_debug` e2e.
+serde_json = "1"
 anyhow = "1"
 tempfile = "3"
 futures = "0.3"

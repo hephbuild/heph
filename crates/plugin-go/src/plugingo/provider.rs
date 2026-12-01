@@ -3,6 +3,7 @@ use crate::plugingo::addr_util::{
     encode_thirdparty_download,
 };
 use crate::plugingo::cc_toolchain;
+use crate::plugingo::dlv;
 use crate::plugingo::errors::NoGoFilesError;
 use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, current_goos};
 use crate::plugingo::gocache;
@@ -2065,6 +2066,27 @@ impl ProviderInner {
                 .unwrap_or("");
             let spec = toolchain::build_spec(addr.clone(), version, &goos, &goarch, sha256);
             return Ok(GetResponse::new(spec));
+        }
+
+        // Delve, for the `test_debug` companions: `//@heph/go/dlv/<version>:dlv`
+        // builds the pinned delve module with this provider's toolchain. Only the
+        // pinned version exists: the embedded module graph is that version's, so
+        // another version in the address would build the same bytes under a
+        // misleading name.
+        if addr.name == dlv::DLV_NAME
+            && let Some(version) = dlv::version_from_pkg(addr.package.as_str())
+        {
+            if version != dlv::DLV_VERSION {
+                return Err(GetError::Other(anyhow::anyhow!(
+                    "go provider: delve is pinned to {}; {} names {version}",
+                    dlv::DLV_VERSION,
+                    addr.format()
+                )));
+            }
+            return Ok(GetResponse::new(dlv::build_spec(
+                addr.clone(),
+                &self.go_version,
+            )));
         }
 
         // The shared Go build cache: `//@heph/go/gocache:cache@<factors>` is a
@@ -4823,6 +4845,41 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("dev build"), "got: {msg}");
         assert!(msg.contains("//tools/heph-govet:build"), "got: {msg}");
+    }
+
+    /// `get` answers the debug companions' delve address with the pinned build,
+    /// before any package decoding: the workspace has no such directory.
+    #[tokio::test]
+    async fn test_get_routes_the_pinned_dlv_address() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
+        let addr = hmodel::htaddr::parse_addr(dlv::DLV_ADDR).expect("parse DLV_ADDR");
+        let resp = match provider_get(&p, addr.clone()).await {
+            Ok(resp) => resp,
+            Err(e) => panic!("the dlv address must resolve: {e:?}"),
+        };
+        let spec = resp.target_spec;
+        let expected = dlv::build_spec(addr.clone(), &p.inner.go_version);
+        assert_eq!(spec.addr, addr);
+        assert_eq!(spec.driver, expected.driver);
+        assert_eq!(spec.labels, expected.labels);
+        assert_eq!(spec.config, expected.config);
+    }
+
+    /// Only the pinned version exists: another would build the same bytes under
+    /// another name.
+    #[tokio::test]
+    async fn test_get_refuses_an_unpinned_dlv_version() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
+        let addr = hmodel::htaddr::parse_addr("//@heph/go/dlv/v1.0.0:dlv").expect("parse");
+        let err = match provider_get(&p, addr).await {
+            Err(GetError::Other(e)) => e,
+            Err(other) => panic!("expected an error naming the pin, got {other:?}"),
+            Ok(_) => panic!("an unpinned delve version must not resolve"),
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains(dlv::DLV_VERSION), "got: {msg}");
     }
 
     /// The lint/format specs of a dev build still resolve: they only *name* the
