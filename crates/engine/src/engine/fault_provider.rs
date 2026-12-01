@@ -95,6 +95,9 @@ pub struct Faults {
     /// timing. Size the barrier to the addr count; resolving them one at a
     /// time hangs, so wrap the call in a timeout.
     pub rendezvous: Option<(Vec<Addr>, Arc<tokio::sync::Barrier>)>,
+    /// The annotations `get` returns beside these static targets' specs. `list`
+    /// reports none of their keys unless [`Faults::listed_facts`] says so.
+    pub annotations: Vec<(Addr, crate::engine::provider::Annotations)>,
 }
 
 /// [`Faults::listed_facts`]: what `list` says about an entry.
@@ -416,7 +419,16 @@ impl Provider for FaultProvider {
                         .map_err(GetError::Other)?;
                 }
             }
-            self.inner.get(req, ctoken).await
+            let addr = req.addr.clone();
+            let res = self.inner.get(req, ctoken).await?;
+            Ok(
+                match self.faults.annotations.iter().find(|(a, _)| *a == addr) {
+                    Some((_, annotations)) => {
+                        GetResponse::with_annotations(res.target_spec, annotations.clone())
+                    }
+                    None => res,
+                },
+            )
         })
     }
 

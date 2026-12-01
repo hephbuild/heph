@@ -1910,6 +1910,7 @@ dependencies = [
  "plugin-buildfile",
  "plugin-exec",
  "plugin-query",
+ "plugin-sdk",
  "plugin-stabby",
  "proc",
  "quick_cache",

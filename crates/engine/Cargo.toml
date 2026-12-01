@@ -109,6 +109,9 @@ tempfile = "3.27"
 
 [dev-dependencies]
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
+# `make_dyn_provider`: a provider served over the stabby seam, so a guest's
+# `ProviderExecutor::query` reaches the engine the way a cdylib's does.
+hplugin-sdk = { package = "plugin-sdk", path = "../plugin-sdk", features = ["stabby"] }
 tempfile = "3"
 # The paused clock (`start_paused`, `time::advance`), for tests only.
 tokio = { version = "1.54.1", features = ["test-util"] }

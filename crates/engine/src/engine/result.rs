@@ -10629,6 +10629,135 @@ mod tests {
         Ok(())
     }
 
+    /// D19: `annotation()` anywhere in a query through `ProviderExecutor::query`
+    /// — nested in `and`, `or` and `not` — is refused, naming it, whether the
+    /// caller is an in-process provider or a guest across the stabby seam (the
+    /// guest ABI's `query` callback lands on the same executor). A plugin
+    /// function has no executor (`FnCallContext` carries none), so its only
+    /// route to a query is a `//@heph/query` dep, refused by `build_matcher`.
+    /// The same walk without `annotation()` resolves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn annotation_refused_in_provider_query() -> anyhow::Result<()> {
+        /// `get` answers with a spec only once its query of `m` succeeds.
+        struct QueryingProvider {
+            m: Matcher,
+        }
+
+        impl crate::engine::provider::Provider for QueryingProvider {
+            fn config(&self, _req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+                Ok(ConfigResponse {
+                    name: "querying".to_string(),
+                })
+            }
+            fn list<'a>(
+                &'a self,
+                _req: ListRequest,
+                _ctoken: &'a (dyn Cancellable + Send + Sync),
+            ) -> BoxFuture<
+                'a,
+                anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>,
+            > {
+                Box::pin(async {
+                    Ok(Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _> + Send>)
+                })
+            }
+            fn list_packages<'a>(
+                &'a self,
+                _req: ListPackagesRequest,
+                _ctoken: &'a (dyn Cancellable + Send + Sync),
+            ) -> BoxFuture<
+                'a,
+                anyhow::Result<
+                    Box<dyn Iterator<Item = anyhow::Result<ListPackageResponse>> + Send>,
+                >,
+            > {
+                Box::pin(async {
+                    let items = vec![Ok(ListPackageResponse {
+                        pkg: PkgBuf::from("p"),
+                    })];
+                    Ok(Box::new(items.into_iter()) as Box<dyn Iterator<Item = _> + Send>)
+                })
+            }
+            fn get<'a>(
+                &'a self,
+                req: GetRequest,
+                _ctoken: &'a (dyn Cancellable + Send + Sync),
+            ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
+                Box::pin(async move {
+                    req.executor
+                        .query(&self.m, &[])
+                        .await
+                        .map_err(GetError::Other)?;
+                    Ok(GetResponse::new(TargetSpec {
+                        addr: req.addr,
+                        driver: "exec".to_string(),
+                        ..Default::default()
+                    }))
+                })
+            }
+            fn probe<'a>(
+                &'a self,
+                _req: ProbeRequest,
+                _ctoken: &'a (dyn Cancellable + Send + Sync),
+            ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
+                Box::pin(async { Ok(ProbeResponse { states: vec![] }) })
+            }
+        }
+
+        /// The spec of `//p:t` from a provider querying `m`, in process or as
+        /// a guest.
+        async fn get_through(m: Matcher, guest: bool) -> anyhow::Result<()> {
+            let root = tempdir()?;
+            let mut engine = Engine::new(Config {
+                parallelism: None,
+                ..Config::for_tests(root.path())
+            })?;
+            let provider = QueryingProvider { m };
+            if guest {
+                let host = hplugin_stabby::load_stable::StableRemoteProvider::new(
+                    hplugin_sdk::stabby::make_dyn_provider(SArc::new(provider)),
+                    "querying",
+                )?;
+                engine.register_provider(move |_| Box::new(host))?;
+            } else {
+                engine.register_provider(move |_| Box::new(provider))?;
+            }
+            let engine = SArc::new(engine);
+            SArc::clone(&engine)
+                .get_spec(engine.new_state(), &hmodel::htaddr::parse_addr("//p:t")?)
+                .await
+                .map(|_| ())
+        }
+
+        let ann = || Matcher::Annotation("heph.source".to_string());
+        let pkg = || Matcher::Package(PkgBuf::from("p"));
+        let refused = [
+            ann(),
+            Matcher::Not(Box::new(ann())),
+            Matcher::And(vec![pkg(), Matcher::Not(Box::new(ann()))]),
+            Matcher::Or(vec![
+                Matcher::Label("x".to_string()),
+                Matcher::And(vec![pkg(), ann()]),
+            ]),
+        ];
+        for guest in [false, true] {
+            get_through(Matcher::Package(PkgBuf::from("q")), guest)
+                .await
+                .with_context(|| format!("a query without annotation(), guest={guest}"))?;
+            for m in &refused {
+                let err = get_through(m.clone(), guest)
+                    .await
+                    .expect_err("annotation() must be refused");
+                assert!(
+                    format!("{err:#}")
+                        .contains("`annotation()` is not allowed in a provider's or plugin's query()"),
+                    "guest={guest} {m:?}: {err:#}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A `list()` implementation that calls back into `req.executor.query()` —
     /// exactly the reentrant call the `for_list` executor flag exists to catch
     /// (see `EngineProviderExecutor::for_list`). No in-tree provider does this,

@@ -13,7 +13,9 @@ use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use heph::engine::PluginParts;
 use heph::engine::event::{BuildEvent, BuildEventKind};
-use heph::engine::{Engine, EngineTargetSpec};
+use futures::TryStreamExt as _;
+use heph::engine::{Discovery, Engine, EngineTargetSpec};
+use heph::pluginquery::query_addr;
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use heph::pluginexec;
@@ -366,5 +368,67 @@ async fn annotations_never_reach_parse_request() -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// D19: a `//@heph/query` dep may not select by annotations, at any depth, so
+/// no target's deps depend on another's annotations. The top-level query
+/// (`heph query -e`) still selects by them.
+#[tokio::test]
+async fn annotation_refused_in_query_target() -> anyhow::Result<()> {
+    const REFUSED: &str = "`annotation()` is not allowed in a query target's expr";
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        &format!(
+            "{}{}{}{}",
+            bash_target("src", r#"{"heph.source": {"action": "run", "files": ["*.sh"]}}"#),
+            bash_target("owned", r#"{"team.owner": "payments"}"#),
+            bash_target("bare", ""),
+            r#"target(name = "consumer", driver = "bash", run = "cat $SRC > $OUT", out = "c.txt", deps = ["//@heph/query:q@expr=annotation(heph.source)"])
+"#,
+        ),
+    );
+
+    let mut found: Vec<String> = Arc::clone(&ws.engine)
+        .query(
+            ws.engine.new_state(),
+            &Matcher::Annotation("heph.source".to_string()),
+            Discovery::Complete,
+        )
+        .map_ok(|a| a.format())
+        .try_collect()
+        .await?;
+    found.sort();
+    assert_eq!(found, vec!["//p:src"], "the top-level query selects by key");
+
+    // The query target itself, nested under `&&` and `!`.
+    let nested = query_addr("//p/... && !annotation(heph.source)", "", &[]);
+    let err = Arc::clone(&ws.engine)
+        .get_spec(ws.engine.new_state(), &nested)
+        .await
+        .map(|_| ())
+        .expect_err("a nested annotation() must be refused");
+    assert!(format!("{err:#}").contains(REFUSED), "{err:#}");
+    // The same expr without annotation() resolves.
+    Arc::clone(&ws.engine)
+        .get_spec(
+            ws.engine.new_state(),
+            &query_addr("//p/... && !label(x)", "", &[]),
+        )
+        .await?;
+
+    // A BUILD target depending on one.
+    let (res, _) = run_drain_events(&ws.engine, &Matcher::Addr(parse_addr("//p:consumer")?)).await;
+    let errors = match res {
+        Ok(batch) => batch
+            .errors
+            .iter()
+            .map(|(_, e)| format!("{e:#}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(errors.contains(REFUSED), "{errors}");
     Ok(())
 }

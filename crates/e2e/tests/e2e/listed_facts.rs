@@ -12,7 +12,7 @@ use futures::TryStreamExt;
 use heph::engine::discovery::Stage;
 use heph::engine::event::{BuildEvent, BuildEventKind};
 use heph::engine::fault_provider::{FactsFn, FaultProvider, Faults, GetLog};
-use heph::engine::listed::ListedFactsTrust;
+use heph::engine::listed::{ListedFactMismatch, ListedFactsTrust, ListedField};
 use heph::engine::request_state::RequestState;
 use heph::engine::{Discovery, Gaps, OutputMatcher, ResultOptions, StatesOptions};
 use heph::htaddr::{Addr, parse_addr};
@@ -1454,5 +1454,78 @@ async fn facts_add_no_list_call() -> anyhow::Result<()> {
         counts.push(lists.load(Ordering::SeqCst));
     }
     assert_eq!(counts[0], counts[1], "{counts:?}");
+    Ok(())
+}
+
+/// `annotation_keys_are_listed_facts`, the engine half. `//p:src` is listed
+/// with the key and carries it, `//p:bare` is listed without it, and `//p:open`
+/// is listed with its keys unknown and carries it. `annotation(heph.source)`
+/// drops the listed No with no `get`, and resolves only the Unknown. A listing
+/// that names a key its target does not carry is reported by `heph validate`.
+#[tokio::test]
+async fn annotation_keys_are_listed_facts() -> anyhow::Result<()> {
+    fn faults(lie: bool) -> anyhow::Result<Faults> {
+        let annotated = || {
+            std::collections::BTreeMap::from([(
+                "heph.source".to_string(),
+                Value::Map(HashMap::new()),
+            )])
+        };
+        Ok(Faults {
+            listed_facts: facts_fn(move |a| match a.name.as_str() {
+                "src" => Some(ListedFacts::default().with_annotation_keys(["heph.source"])),
+                // The lie: listed with the key, resolved without it.
+                "bare" if lie => Some(ListedFacts::default().with_annotation_keys(["heph.source"])),
+                "bare" => Some(ListedFacts::default().with_annotation_keys(Vec::<String>::new())),
+                _ => None,
+            }),
+            annotations: vec![
+                (parse_addr("//p:src")?, annotated()),
+                (parse_addr("//p:open")?, annotated()),
+            ],
+            ..Default::default()
+        })
+    }
+    let targets = || {
+        vec![
+            bash("//p:src", &[]),
+            bash("//p:bare", &[]),
+            bash("//p:open", &[]),
+        ]
+    };
+    let m = Matcher::Annotation("heph.source".to_string());
+
+    let (ws, gets) = workspace(targets(), faults(false)?)?;
+    let mut found = select(&ws, trust(&ws, TRUST), &m).await?;
+    found.sort();
+    assert_eq!(found, vec!["//p:open", "//p:src"]);
+    assert_eq!(got(&gets), vec!["//p:open"], "only the Unknown is resolved");
+    assert!(mismatches(&ws).await?.is_empty(), "an honest listing");
+
+    let (ws, _) = workspace(targets(), faults(true)?)?;
+    let lies: Vec<_> = Arc::clone(&ws.engine)
+        .listed_fact_mismatches(ws.engine.new_state(), &everything(), Discovery::Complete)
+        .await?
+        .into_iter()
+        .filter_map(|mm| match mm {
+            ListedFactMismatch::Field {
+                addr,
+                field,
+                listed,
+                resolved,
+                ..
+            } => Some((addr.format(), field, listed, resolved)),
+            ListedFactMismatch::NotResolver { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        lies,
+        vec![(
+            "//p:bare".to_string(),
+            ListedField::AnnotationKeys,
+            "[heph.source]".to_string(),
+            "[]".to_string()
+        )]
+    );
     Ok(())
 }

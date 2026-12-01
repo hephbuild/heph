@@ -5150,6 +5150,38 @@ target(name = "t", driver = SECRET)
         assert!(chain.contains("must start with"), "{chain}");
     }
 
+    /// D19: a BUILD file's `query()` may not read annotations, at any depth,
+    /// so no target's deps depend on another target's annotations. The same
+    /// query without `annotation()` evaluates.
+    #[test]
+    fn annotation_refused_in_build_query() {
+        let eval = |expr: &str| {
+            let tmp_dir = tempdir().unwrap();
+            let pkg = tmp_dir.path().join("p");
+            fs::create_dir_all(&pkg).unwrap();
+            fs::write(pkg.join("BUILD"), format!("Q = query('{expr}')\n")).unwrap();
+            let provider = make_provider(&tmp_dir);
+            run_pkg_blocking(&provider, "p").map(|_| ())
+        };
+        eval("//... && !label(test)").expect("a query without annotation() evaluates");
+        for expr in [
+            "annotation(heph.source)",
+            "//... && !annotation(heph.source)",
+            "label(a) || (//p/... && annotation(\"team.owner\"))",
+        ] {
+            let err = eval(expr).expect_err(expr);
+            let chain = err
+                .chain()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(
+                chain.contains("`annotation()` is not allowed in a BUILD file's query()"),
+                "{expr}: {chain}"
+            );
+        }
+    }
+
     #[test]
     fn test_load_target_in_other_package_registers_there() {
         // Loading another package's BUILD file evaluates it; any target() calls
