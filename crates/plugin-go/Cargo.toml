@@ -17,6 +17,9 @@ hbuiltins = { package = "builtins", path = "../builtins" }
 hdriver-support = { package = "driver-support", path = "../driver-support" }
 hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 hplugin-query = { package = "plugin-query", path = "../plugin-query" }
+# The `heph.source` schema: the test targets' and IDE companions' annotations
+# are checked with the same code BUILD evaluation uses.
+hannotations = { package = "annotations", path = "../annotations" }
 anyhow = "1.0.104"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"

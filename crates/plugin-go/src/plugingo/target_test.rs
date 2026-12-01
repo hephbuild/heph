@@ -7,7 +7,7 @@ use crate::plugingo::factors::Factors;
 use crate::plugingo::listed;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
-use hplugin::provider::TargetSpec;
+use hplugin::provider::{Annotations, TargetSpec};
 use std::collections::{BTreeMap, HashMap};
 
 /// Extra environment configuration plumbed onto the `test`/`xtest` run targets
@@ -359,6 +359,228 @@ pub fn test_spec(
         labels,
         ..Default::default()
     }
+}
+
+// ---- IDE companions ----
+
+/// The delve plugin-go builds for `test_debug`/`xtest_debug`: pinned, built
+/// with the hermetic Go toolchain, never the host's `dlv` or `@latest`. Named
+/// through `${src://…}` only, so delve is built when someone debugs and never
+/// for a `test_run`.
+pub(crate) const DLV_ADDR: &str = "//@heph/go/dlv/v1.27.2:dlv";
+
+/// The line pattern a `_test.go` file's test functions match: the function
+/// name is the first capture, `{symbol}` in a symbol button's args.
+pub(crate) const TEST_FUNC_PATTERN: &str = r"^func ((?:Test|Benchmark|Fuzz)(?:[A-Z0-9_]\w*)?)\(";
+
+/// What an IDE companion does with the test binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompanionAction {
+    /// `test_run`/`xtest_run`: run it, with the caller's args.
+    Run,
+    /// `test_debug`/`xtest_debug`: run it under a headless delve.
+    Debug,
+}
+
+/// An IDE companion name: which test binary it runs, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Companion {
+    pub(crate) action: CompanionAction,
+    /// The external test binary (`xtest`'s), else the internal one (`test`'s).
+    pub(crate) xtest: bool,
+}
+
+/// Every IDE companion name, in listing order.
+pub(crate) const COMPANION_NAMES: &[&str] = &["test_run", "test_debug", "xtest_run", "xtest_debug"];
+
+impl Companion {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        let (action, xtest) = match name {
+            "test_run" => (CompanionAction::Run, false),
+            "test_debug" => (CompanionAction::Debug, false),
+            "xtest_run" => (CompanionAction::Run, true),
+            "xtest_debug" => (CompanionAction::Debug, true),
+            _ => return None,
+        };
+        Some(Self { action, xtest })
+    }
+
+    /// The link target whose `test_binary` this companion runs.
+    pub(crate) fn build_name(self) -> &'static str {
+        if self.xtest {
+            "build_xtest"
+        } else {
+            "build_test"
+        }
+    }
+}
+
+/// An IDE companion: the test binary `:test` runs, as an entrypoint a click
+/// invokes with arguments (`-test.run '^TestA$'`), uncached.
+///
+/// It copies the test's data deps and `env`, with `runtime_env` laid over
+/// `env` (an entrypoint is never hashed, so its `env` is runtime-only
+/// already). It drops what an entrypoint refuses: `pass_env` and
+/// `runtime_pass_env` (it runs in the caller's whole environment), `out`,
+/// `resources` and `runner` (the caller never asks for a companion under a
+/// runner: the provider declares none). A `pre_run` puts it on the bash
+/// driver, as it does the test.
+pub(crate) fn companion_spec(
+    addr: Addr,
+    companion: Companion,
+    build_test_addr: Addr,
+    data_query_addr: &Addr,
+    test_env: &TestEnv,
+) -> TargetSpec {
+    // The command up to the caller's args. Under bash the args reach the
+    // script only through a literal `"$@"`.
+    let (program, flags): (String, &[&str]) = match companion.action {
+        CompanionAction::Run => ("./test_binary".to_string(), &["-test.v"]),
+        CompanionAction::Debug => (
+            format!("${{src://{DLV_ADDR}}}"),
+            &[
+                "exec",
+                "--headless",
+                "--api-version=2",
+                "--accept-multiclient",
+                "./test_binary",
+            ],
+        ),
+    };
+    let (driver, run) = if test_env.pre_run.is_empty() {
+        let run = std::iter::once(program)
+            .chain(flags.iter().map(|f| (*f).to_string()))
+            .map(Value::String)
+            .collect();
+        (listed::test_driver(false), Value::List(run))
+    } else {
+        // The program is quoted: delve's resolved path is a host path.
+        let mut lines: Vec<String> = test_env.pre_run.clone();
+        lines.push(format!("\"{program}\" {} \"$@\"", flags.join(" ")));
+        (listed::test_driver(true), to_run_value(lines))
+    };
+
+    let deps_map: HashMap<String, Value> = HashMap::from([
+        (
+            "bin".to_string(),
+            Value::List(vec![Value::String(build_test_addr.format())]),
+        ),
+        (
+            "data".to_string(),
+            Value::List(vec![Value::String(data_query_addr.format())]),
+        ),
+    ]);
+
+    let mut config: HashMap<String, Value> = HashMap::from([
+        ("run".to_string(), run),
+        ("deps".to_string(), Value::Map(deps_map)),
+        ("entrypoint".to_string(), Value::Bool(true)),
+        ("args".to_string(), Value::Bool(true)),
+        ("workdir".to_string(), Value::String("sandbox".to_string())),
+    ]);
+    let mut env = test_env.env.clone();
+    env.extend(
+        test_env
+            .runtime_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    if !env.is_empty() {
+        config.insert("env".to_string(), str_map_value(&env));
+    }
+
+    TargetSpec {
+        addr,
+        driver: driver.to_string(),
+        config,
+        labels: listed::owned(listed::IDE),
+        ..Default::default()
+    }
+}
+
+/// `test`'s and `xtest`'s annotations: one `▶ test package` per test file.
+/// `files` are the `_test.go` names `go list` reported, relative to the
+/// package dir.
+pub(crate) fn test_annotations(files: &[String]) -> Annotations {
+    source_annotation(vec![
+        ("action", Value::String("test".to_string())),
+        ("label", Value::String("test package".to_string())),
+        ("files", files_value(files)),
+    ])
+}
+
+/// A companion's annotations: a file button and a button per test function.
+pub(crate) fn companion_annotations(companion: Companion, files: &[String]) -> Annotations {
+    let strs = |items: &[&str]| -> Value {
+        Value::List(
+            items
+                .iter()
+                .map(|s| Value::String((*s).to_string()))
+                .collect(),
+        )
+    };
+    let symbols = |label: &str, args: &[&str]| -> Value {
+        Value::Map(HashMap::from([
+            ("label".to_string(), Value::String(label.to_string())),
+            (
+                "pattern".to_string(),
+                Value::String(TEST_FUNC_PATTERN.to_string()),
+            ),
+            ("args".to_string(), strs(args)),
+        ]))
+    };
+    let fields = match companion.action {
+        CompanionAction::Run => vec![
+            ("action", Value::String("test".to_string())),
+            ("label", Value::String("test file".to_string())),
+            ("files", files_value(files)),
+            ("args", strs(&["-test.run", "^(?:{file_symbols_re})$"])),
+            ("symbols", symbols("run test", &["-test.run", "^{symbol}$"])),
+        ],
+        CompanionAction::Debug => vec![
+            ("action", Value::String("debug".to_string())),
+            ("label", Value::String("debug file".to_string())),
+            ("files", files_value(files)),
+            (
+                "args",
+                strs(&["--listen=127.0.0.1:{port}", "--", "-test.v"]),
+            ),
+            (
+                "symbols",
+                symbols(
+                    "debug test",
+                    &["--listen=127.0.0.1:{port}", "--", "-test.run", "^{symbol}$"],
+                ),
+            ),
+            (
+                "debug",
+                Value::Map(HashMap::from([(
+                    "protocol".to_string(),
+                    Value::String("delve".to_string()),
+                )])),
+            ),
+        ],
+    };
+    source_annotation(fields)
+}
+
+fn source_annotation(fields: Vec<(&str, Value)>) -> Annotations {
+    let entry = fields
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    Annotations::from([(hannotations::SOURCE_KEY.to_string(), Value::Map(entry))])
+}
+
+/// `files` holds globs: a file name with a glob metacharacter is escaped so
+/// it names only itself.
+fn files_value(files: &[String]) -> Value {
+    Value::List(
+        files
+            .iter()
+            .map(|f| Value::String(wax::escape(f).into_owned()))
+            .collect(),
+    )
 }
 
 // ---- helpers ----
@@ -1207,5 +1429,310 @@ mod tests {
             false,
         );
         assert_eq!(spec.driver, "exec");
+    }
+
+    // ---- IDE companions ----
+
+    fn companion(name: &str) -> Companion {
+        Companion::from_name(name).expect("a companion name")
+    }
+
+    fn run_list(spec: &TargetSpec) -> Vec<String> {
+        match spec.config.get("run") {
+            Some(Value::List(v)) => v
+                .iter()
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    other => panic!("run entry not a string: {other:?}"),
+                })
+                .collect(),
+            other => panic!("run is not a list: {other:?}"),
+        }
+    }
+
+    fn full_env() -> TestEnv {
+        TestEnv {
+            env: BTreeMap::from([
+                ("A".to_string(), "env".to_string()),
+                ("B".to_string(), "env".to_string()),
+            ]),
+            runtime_env: BTreeMap::from([("B".to_string(), "runtime".to_string())]),
+            pass_env: vec!["HOME".to_string()],
+            runtime_pass_env: vec!["TERM".to_string()],
+            runner: Some("//tools:runner".to_string()),
+            resources: Some(Value::Map(HashMap::from([(
+                "cpu".to_string(),
+                Value::Int(2),
+            )]))),
+            pre_run: vec![],
+        }
+    }
+
+    #[test]
+    fn companion_names_map_to_their_binary() {
+        for (name, action, build) in [
+            ("test_run", CompanionAction::Run, "build_test"),
+            ("test_debug", CompanionAction::Debug, "build_test"),
+            ("xtest_run", CompanionAction::Run, "build_xtest"),
+            ("xtest_debug", CompanionAction::Debug, "build_xtest"),
+        ] {
+            let c = companion(name);
+            assert_eq!(c.action, action, "{name}");
+            assert_eq!(c.build_name(), build, "{name}");
+        }
+        assert_eq!(
+            COMPANION_NAMES
+                .iter()
+                .filter(|n| Companion::from_name(n).is_some())
+                .count(),
+            4
+        );
+        for name in ["test", "xtest", "test_race", "test_run_x", ""] {
+            assert_eq!(Companion::from_name(name), None, "{name}");
+        }
+    }
+
+    /// An entrypoint refuses `out`, `pass_env`, `runtime_pass_env`,
+    /// `runtime_env`, `resources` and `runner`: a companion carries none of
+    /// them, `runtime_env` laid over `env` instead, and the test's data deps.
+    #[test]
+    fn companion_spec_copies_env_and_deps_and_drops_what_entrypoints_refuse() {
+        let spec = companion_spec(
+            mk_addr("mypkg", "test_run"),
+            companion("test_run"),
+            mk_addr("mypkg", "build_test"),
+            &query_addr("mypkg"),
+            &full_env(),
+        );
+        assert_eq!(spec.driver, "exec");
+        assert_eq!(spec.labels, vec!["ide".to_string()]);
+        for refused in [
+            "out",
+            "pass_env",
+            "runtime_pass_env",
+            "runtime_env",
+            "resources",
+            "runner",
+            "cache",
+        ] {
+            assert!(
+                !spec.config.contains_key(refused),
+                "`{refused}` reached a companion: {:?}",
+                spec.config.get(refused)
+            );
+        }
+        assert_eq!(spec.config.get("entrypoint"), Some(&Value::Bool(true)));
+        assert_eq!(spec.config.get("args"), Some(&Value::Bool(true)));
+        assert_eq!(
+            spec.config.get("workdir"),
+            Some(&Value::String("sandbox".to_string()))
+        );
+        let Some(Value::Map(env)) = spec.config.get("env") else {
+            panic!("env: {:?}", spec.config.get("env"));
+        };
+        assert_eq!(env.get("A"), Some(&Value::String("env".to_string())));
+        assert_eq!(
+            env.get("B"),
+            Some(&Value::String("runtime".to_string())),
+            "runtime_env wins over env"
+        );
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("deps: {:?}", spec.config.get("deps"));
+        };
+        assert_eq!(
+            deps.get("bin"),
+            Some(&Value::List(vec![Value::String(
+                mk_addr("mypkg", "build_test").format()
+            )]))
+        );
+        assert_eq!(
+            deps.get("data"),
+            Some(&Value::List(vec![Value::String(
+                query_addr("mypkg").format()
+            )]))
+        );
+        assert_eq!(run_list(&spec), ["./test_binary", "-test.v"]);
+    }
+
+    #[test]
+    fn companion_spec_without_env_has_no_env_key() {
+        let spec = companion_spec(
+            mk_addr("mypkg", "xtest_run"),
+            companion("xtest_run"),
+            mk_addr("mypkg", "build_xtest"),
+            &query_addr("mypkg"),
+            &TestEnv::default(),
+        );
+        assert!(!spec.config.contains_key("env"));
+    }
+
+    /// delve is named through `${src://…}` only: no `deps` entry, so a
+    /// `test_run` never builds it.
+    #[test]
+    fn debug_companion_runs_the_binary_under_delve() {
+        let spec = companion_spec(
+            mk_addr("mypkg", "test_debug"),
+            companion("test_debug"),
+            mk_addr("mypkg", "build_test"),
+            &query_addr("mypkg"),
+            &TestEnv::default(),
+        );
+        assert_eq!(spec.driver, "exec");
+        assert_eq!(
+            run_list(&spec),
+            [
+                format!("${{src://{DLV_ADDR}}}").as_str(),
+                "exec",
+                "--headless",
+                "--api-version=2",
+                "--accept-multiclient",
+                "./test_binary",
+            ]
+        );
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("deps: {:?}", spec.config.get("deps"));
+        };
+        let mut groups: Vec<&String> = deps.keys().collect();
+        groups.sort();
+        assert_eq!(groups, ["bin", "data"]);
+    }
+
+    /// Under `pre_run` a companion is a bash script, and the caller's args
+    /// reach it only through a literal `"$@"`.
+    #[test]
+    fn pre_run_puts_companions_on_bash_with_the_callers_args() {
+        let env = TestEnv {
+            pre_run: vec!["export X=1".to_string()],
+            ..TestEnv::default()
+        };
+        let run = companion_spec(
+            mk_addr("mypkg", "test_run"),
+            companion("test_run"),
+            mk_addr("mypkg", "build_test"),
+            &query_addr("mypkg"),
+            &env,
+        );
+        assert_eq!(run.driver, "bash");
+        assert_eq!(
+            run_str(&run),
+            "export X=1\n\"./test_binary\" -test.v \"$@\""
+        );
+        let debug = companion_spec(
+            mk_addr("mypkg", "test_debug"),
+            companion("test_debug"),
+            mk_addr("mypkg", "build_test"),
+            &query_addr("mypkg"),
+            &env,
+        );
+        assert_eq!(debug.driver, "bash");
+        assert_eq!(
+            run_str(&debug),
+            format!(
+                "export X=1\n\"${{src://{DLV_ADDR}}}\" exec --headless --api-version=2 \
+                 --accept-multiclient ./test_binary \"$@\""
+            )
+        );
+    }
+
+    fn source_entry(a: &Annotations) -> Vec<hannotations::SourceEntry> {
+        assert_eq!(
+            a.keys().collect::<Vec<_>>(),
+            [hannotations::SOURCE_KEY],
+            "only heph.source"
+        );
+        hannotations::check_annotations(a, hannotations::Mode::Strict)
+            .expect("plugin-go's annotations pass the strict schema");
+        let mut warnings = Vec::new();
+        let entries = hannotations::parse_source(
+            a.get(hannotations::SOURCE_KEY).expect("heph.source"),
+            hannotations::Mode::Strict,
+            &mut warnings,
+        )
+        .expect("parses");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        entries
+    }
+
+    #[test]
+    fn test_annotations_name_the_test_files_escaped() {
+        let files = vec!["a_test.go".to_string(), "b[1]_test.go".to_string()];
+        let a = test_annotations(&files);
+        let entries = source_entry(&a);
+        assert_eq!(entries.len(), 1);
+        let Some(Value::Map(m)) = a.get(hannotations::SOURCE_KEY) else {
+            panic!("{a:?}");
+        };
+        assert_eq!(m.get("action"), Some(&Value::String("test".to_string())));
+        assert_eq!(
+            m.get("label"),
+            Some(&Value::String("test package".to_string()))
+        );
+        assert_eq!(
+            m.get("files"),
+            Some(&Value::List(vec![
+                Value::String("a_test.go".to_string()),
+                Value::String(wax::escape("b[1]_test.go").into_owned()),
+            ]))
+        );
+        assert!(!m.contains_key("symbols") && !m.contains_key("args"));
+    }
+
+    #[test]
+    fn companion_annotations_pass_the_strict_schema() {
+        let files = vec!["a_test.go".to_string()];
+        for name in COMPANION_NAMES {
+            let a = companion_annotations(companion(name), &files);
+            let entries = source_entry(&a);
+            assert_eq!(entries.len(), 1, "{name}");
+            let Some(Value::Map(m)) = a.get(hannotations::SOURCE_KEY) else {
+                panic!("{a:?}");
+            };
+            let Some(Value::Map(symbols)) = m.get("symbols") else {
+                panic!("{name}: symbols: {m:?}");
+            };
+            assert_eq!(
+                symbols.get("pattern"),
+                Some(&Value::String(TEST_FUNC_PATTERN.to_string())),
+                "{name}"
+            );
+            let debug =
+                Companion::from_name(name).map(|c| c.action) == Some(CompanionAction::Debug);
+            assert_eq!(m.contains_key("debug"), debug, "{name}");
+            assert_eq!(
+                m.get("action"),
+                Some(&Value::String(
+                    if debug { "debug" } else { "test" }.to_string()
+                )),
+                "{name}"
+            );
+        }
+    }
+
+    /// The symbol pattern finds what `go test -run` can name, and nothing
+    /// that merely starts with `Test`.
+    #[test]
+    fn test_func_pattern_matches_test_functions_only() {
+        // The resolver's own compile, so the pattern holds under its limits.
+        let re = hannotations::compile_pattern(TEST_FUNC_PATTERN).expect("compiles");
+        let name = |line: &str| {
+            re.captures(line)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string())
+        };
+        assert_eq!(name("func TestAdd(t *testing.T) {"), Some("TestAdd".into()));
+        assert_eq!(name("func Test(t *testing.T) {"), Some("Test".into()));
+        assert_eq!(name("func Test_x(t *testing.T) {"), Some("Test_x".into()));
+        assert_eq!(
+            name("func BenchmarkX(b *testing.B) {"),
+            Some("BenchmarkX".into())
+        );
+        assert_eq!(
+            name("func FuzzParse(f *testing.F) {"),
+            Some("FuzzParse".into())
+        );
+        assert_eq!(name("func Testify(t *testing.T) {"), None);
+        assert_eq!(name("func helperTest(t *testing.T) {"), None);
+        assert_eq!(name("\tfunc TestIndented(t *testing.T) {"), None);
+        assert_eq!(name("func (s *S) TestMethod() {"), None);
     }
 }

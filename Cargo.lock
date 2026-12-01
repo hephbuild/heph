@@ -5445,6 +5445,7 @@ dependencies = [
 name = "plugin-go"
 version = "0.1.0"
 dependencies = [
+ "annotations",
  "anyhow",
  "async-recursion",
  "async-trait",

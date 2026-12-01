@@ -17,6 +17,12 @@ pub(crate) const TEST: &[&str] = &["test", "go-test"];
 /// The race runners. Deliberately *not* [`TEST`]: `label(test)` keeps meaning
 /// the ordinary suite, and a race build is several times slower.
 pub(crate) const TEST_RACE: &[&str] = &["test-race", "go-test-race"];
+/// The IDE companions (`test_run`, `test_debug`, `xtest_run`, `xtest_debug`).
+/// Deliberately *not* [`TEST`]: they are entrypoints a click runs, so
+/// `label(test)` must never select them.
+pub(crate) const IDE: &[&str] = &["ide"];
+/// The annotation keys `test`, `xtest` and the IDE companions carry.
+pub(crate) const SOURCE_ANNOTATED: &[&str] = &[hannotations::SOURCE_KEY];
 /// The lint fixer owns the plain labels, plus `fix`.
 pub(crate) const LINT: &[&str] = &["go-lint", "lint", "fix"];
 /// The read-only lint checker.
@@ -81,23 +87,37 @@ pub(crate) fn test_driver(has_pre_run: bool) -> &'static str {
 /// def by `go_listed_facts_equal_spec_and_def`; a name it cannot reach
 /// (`download`, only listed at a third-party module root) stays unknown.
 pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
-    let (labels, driver, has_codegen): (&[&str], Option<&str>, Option<bool>) = match name {
-        "_golist" => (&[], Some(DRIVER_GOLIST), Some(false)),
-        "build_lib" if cx.stdlib => (BUILD, Some(DRIVER_BASH), Some(false)),
-        "build_lib" => (BUILD, Some(DRIVER_COMPILE), Some(false)),
-        "build" if bare => (&[], Some(hbuiltins::plugingroup::DRIVER_NAME), Some(false)),
-        "build" | "build_test" | "build_xtest" => (&[], Some(DRIVER_BASH), Some(false)),
-        "test" | "xtest" => (TEST, cx.test_driver, Some(false)),
-        "test_race" | "xtest_race" => (TEST_RACE, cx.test_driver, Some(false)),
+    type Known<'a> = (&'a [&'a str], Option<&'a str>, Option<bool>, &'a [&'a str]);
+    let (labels, driver, has_codegen, annotation_keys): Known = match name {
+        "_golist" => (&[], Some(DRIVER_GOLIST), Some(false), &[]),
+        "build_lib" if cx.stdlib => (BUILD, Some(DRIVER_BASH), Some(false), &[]),
+        "build_lib" => (BUILD, Some(DRIVER_COMPILE), Some(false), &[]),
+        "build" if bare => (
+            &[],
+            Some(hbuiltins::plugingroup::DRIVER_NAME),
+            Some(false),
+            &[],
+        ),
+        "build" | "build_test" | "build_xtest" => (&[], Some(DRIVER_BASH), Some(false), &[]),
+        "test" | "xtest" => (TEST, cx.test_driver, Some(false), SOURCE_ANNOTATED),
+        // The race runners carry no `heph.source`: a click runs the ordinary
+        // suite, and one button per file is enough.
+        "test_race" | "xtest_race" => (TEST_RACE, cx.test_driver, Some(false), &[]),
+        // The companions follow the test's driver: `bash` under a `pre_run`.
+        "test_run" | "test_debug" | "xtest_run" | "xtest_debug" => {
+            (IDE, cx.test_driver, Some(false), SOURCE_ANNOTATED)
+        }
         // `format` and `lint` write the package's Go files in place, and only
         // `_golist` knows which files those are: codegen stays unknown.
-        "lint" => (LINT, Some(DRIVER_LINT_FIX), None),
-        "lint-check" => (LINT_CHECK, Some(DRIVER_LINT_GATE), Some(false)),
-        "format" => (FORMAT, Some(DRIVER_FORMAT), None),
-        "format-check" => (FORMAT_CHECK, Some(DRIVER_FORMAT_CHECK), Some(false)),
+        "lint" => (LINT, Some(DRIVER_LINT_FIX), None, &[]),
+        "lint-check" => (LINT_CHECK, Some(DRIVER_LINT_GATE), Some(false), &[]),
+        "format" => (FORMAT, Some(DRIVER_FORMAT), None, &[]),
+        "format-check" => (FORMAT_CHECK, Some(DRIVER_FORMAT_CHECK), Some(false), &[]),
         _ => return ListedFacts::default(),
     };
-    let mut facts = ListedFacts::default().with_labels(labels.iter().copied());
+    let mut facts = ListedFacts::default()
+        .with_labels(labels.iter().copied())
+        .with_annotation_keys(annotation_keys.iter().copied());
     if let Some(driver) = driver {
         facts = facts.with_driver(driver);
     }
@@ -124,31 +144,37 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
             Option<bool>,
+            Option<&'static [&'static str]>,
         );
         let none: &'static [&'static str] = &[];
+        let src: &'static [&'static str] = &["heph.source"];
         #[rustfmt::skip]
         let table: &[Row] = &[
-            // name, bare, stdlib, test_driver => labels, driver, has_codegen
-            ("_golist", true, false, None, Some(none), Some("go.golist"), Some(false)),
-            ("build_lib", true, false, None, Some(BUILD), Some("go.compile"), Some(false)),
-            ("build_lib", true, true, None, Some(BUILD), Some("bash"), Some(false)),
-            ("build", true, false, None, Some(none), Some("group"), Some(false)),
-            ("build", false, false, None, Some(none), Some("bash"), Some(false)),
-            ("build_test", true, false, None, Some(none), Some("bash"), Some(false)),
-            ("build_xtest", false, false, None, Some(none), Some("bash"), Some(false)),
-            ("test", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false)),
-            ("test", false, false, Some("bash"), Some(TEST), Some("bash"), Some(false)),
-            ("test", true, false, None, Some(TEST), None, Some(false)),
-            ("xtest", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false)),
-            ("test_race", true, false, Some("exec"), Some(TEST_RACE), Some("exec"), Some(false)),
-            ("xtest_race", true, false, Some("bash"), Some(TEST_RACE), Some("bash"), Some(false)),
-            ("lint", true, false, None, Some(LINT), Some("go.lint_fix"), None),
-            ("lint-check", true, false, None, Some(LINT_CHECK), Some("go.lint_gate"), Some(false)),
-            ("format", true, false, None, Some(FORMAT), Some("go.format"), None),
-            ("format-check", true, false, None, Some(FORMAT_CHECK), Some("go.format_check"), Some(false)),
-            ("download", true, false, None, None, None, None),
+            // name, bare, stdlib, test_driver => labels, driver, has_codegen, annotation keys
+            ("_golist", true, false, None, Some(none), Some("go.golist"), Some(false), Some(none)),
+            ("build_lib", true, false, None, Some(BUILD), Some("go.compile"), Some(false), Some(none)),
+            ("build_lib", true, true, None, Some(BUILD), Some("bash"), Some(false), Some(none)),
+            ("build", true, false, None, Some(none), Some("group"), Some(false), Some(none)),
+            ("build", false, false, None, Some(none), Some("bash"), Some(false), Some(none)),
+            ("build_test", true, false, None, Some(none), Some("bash"), Some(false), Some(none)),
+            ("build_xtest", false, false, None, Some(none), Some("bash"), Some(false), Some(none)),
+            ("test", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false), Some(src)),
+            ("test", false, false, Some("bash"), Some(TEST), Some("bash"), Some(false), Some(src)),
+            ("test", true, false, None, Some(TEST), None, Some(false), Some(src)),
+            ("xtest", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false), Some(src)),
+            ("test_race", true, false, Some("exec"), Some(TEST_RACE), Some("exec"), Some(false), Some(none)),
+            ("xtest_race", true, false, Some("bash"), Some(TEST_RACE), Some("bash"), Some(false), Some(none)),
+            ("test_run", false, false, Some("exec"), Some(&["ide"]), Some("exec"), Some(false), Some(src)),
+            ("test_debug", false, false, Some("bash"), Some(&["ide"]), Some("bash"), Some(false), Some(src)),
+            ("xtest_run", false, false, None, Some(&["ide"]), None, Some(false), Some(src)),
+            ("xtest_debug", false, false, Some("exec"), Some(&["ide"]), Some("exec"), Some(false), Some(src)),
+            ("lint", true, false, None, Some(LINT), Some("go.lint_fix"), None, Some(none)),
+            ("lint-check", true, false, None, Some(LINT_CHECK), Some("go.lint_gate"), Some(false), Some(none)),
+            ("format", true, false, None, Some(FORMAT), Some("go.format"), None, Some(none)),
+            ("format-check", true, false, None, Some(FORMAT_CHECK), Some("go.format_check"), Some(false), Some(none)),
+            ("download", true, false, None, None, None, None, None),
         ];
-        for &(name, bare, stdlib, test_driver, labels, driver, has_codegen) in table {
+        for &(name, bare, stdlib, test_driver, labels, driver, has_codegen, keys) in table {
             let got = facts(
                 name,
                 bare,
@@ -166,6 +192,9 @@ mod tests {
             }
             if let Some(has_codegen) = has_codegen {
                 want = want.with_has_codegen(has_codegen);
+            }
+            if let Some(keys) = keys {
+                want = want.with_annotation_keys(keys.iter().copied());
             }
             assert_eq!(got, want, "{name} bare={bare} stdlib={stdlib}");
         }

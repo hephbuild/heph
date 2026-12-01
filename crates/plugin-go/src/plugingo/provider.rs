@@ -33,6 +33,7 @@ use hcore::hmemoizer::{Memoizer, downcast_chain_ref, unwrap_arc_err};
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use hcore::htvalue::{Value, parse_map_string_strings, parse_strings};
 use hmodel::htaddr::Addr;
+use hmodel::htmatcher::Matcher;
 use hmodel::htpkg::{PkgBuf, join_rel_checked_pkg};
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use hplugin::provider::{
@@ -1131,6 +1132,17 @@ impl ProviderInner {
                                 "xtest_race",
                             ],
                         );
+                        // The IDE companions are entrypoints, which cannot run
+                        // under a runner yet: a package whose tests use one
+                        // gets none (D17). A `test` state that does not parse
+                        // lists them anyway, so `get` reports the error.
+                        let companions = pick_test_env(&req.states, req.package.as_str())
+                            .map_or(true, |env| {
+                                effective_test_runner(&env, self.runner.as_deref()).is_none()
+                            });
+                        if companions {
+                            push_names(&mut addrs, target_test::COMPANION_NAMES);
+                        }
                     }
                 }
             }
@@ -1252,6 +1264,12 @@ const TEST_TARGET_NAMES: &[&str] = &[
     "xtest",
     "test_race",
     "xtest_race",
+    // The IDE companions (`target_test::COMPANION_NAMES`): `test = False`
+    // drops them with the tests they run.
+    "test_run",
+    "test_debug",
+    "xtest_run",
+    "xtest_debug",
     "build_test",
     "build_xtest",
     "build_test_lib",
@@ -1325,18 +1343,39 @@ fn race_link_imports(factors: &Factors) -> Vec<String> {
 /// `lint-check`/`lint`, which aggregate over every ancestry variant instead of
 /// being selected with one (see [`VARIANT_AGGREGATE_TARGET_NAMES`]).
 fn is_entry_target_name(name: &str) -> bool {
-    matches!(
-        name,
-        "build" | "test" | "xtest" | "test_race" | "xtest_race"
-    )
+    is_run_test_target_name(name) || name == "build"
 }
 
 /// **Runnable** test target names — the ones that execute the built test binary
-/// (as opposed to `build_test`/`build_xtest`, which only cross-compile it). Only
-/// these are gated to the host `goos`/`goarch` in `list`, since a test binary
-/// built for another platform can't run here.
+/// (as opposed to `build_test`/`build_xtest`, which only cross-compile it),
+/// the IDE companions included. Only these are gated to the host
+/// `goos`/`goarch` in `list`, since a test binary built for another platform
+/// can't run here.
 fn is_run_test_target_name(name: &str) -> bool {
-    matches!(name, "test" | "xtest" | "test_race" | "xtest_race")
+    matches!(
+        name,
+        "test"
+            | "xtest"
+            | "test_race"
+            | "xtest_race"
+            | "test_run"
+            | "test_debug"
+            | "xtest_run"
+            | "xtest_debug"
+    )
+}
+
+/// The runner a package's tests run under: its `test.runner`, else the
+/// plugin's `runner`. `"local"` is the explicit opt-out, so it is none.
+fn effective_test_runner<'a>(
+    test_env: &'a target_test::TestEnv,
+    plugin_runner: Option<&'a str>,
+) -> Option<&'a str> {
+    test_env
+        .runner
+        .as_deref()
+        .or(plugin_runner)
+        .filter(|r| *r != "local")
 }
 
 /// Workspace-relative go.mod directory of a decoded package (`""` for a root
@@ -1851,6 +1890,32 @@ fn pkg_prefix_pattern(pkg: &str) -> String {
 /// resolving (and cascade-building) the go provider's own variant-parameterized
 /// targets — which are multiplied per variant and whose spec resolution pulls in
 /// the whole per-variant golist/std graph.
+/// `test`'s or `xtest`'s response: annotated with one `▶ test package` per
+/// `_test.go` file, except a race run, which carries none.
+fn test_response(
+    spec: hplugin::provider::TargetSpec,
+    race: bool,
+    files: &[String],
+) -> Result<GetResponse, GetError> {
+    if race {
+        return Ok(GetResponse::new(spec));
+    }
+    checked_response(spec, target_test::test_annotations(files))
+}
+
+/// The spec with annotations plugin-go wrote, held to the strict schema: they
+/// never pass through BUILD evaluation, so this is their only check before
+/// the editor reads them.
+fn checked_response(
+    spec: hplugin::provider::TargetSpec,
+    annotations: hplugin::provider::Annotations,
+) -> Result<GetResponse, GetError> {
+    hannotations::check_annotations(&annotations, hannotations::Mode::Strict)
+        .with_context(|| format!("{}: go provider annotations", spec.addr.format()))
+        .map_err(GetError::Other)?;
+    Ok(GetResponse::with_annotations(spec, annotations))
+}
+
 fn go_test_data_query_addr(pkg: &str) -> Addr {
     let expr = format!("{} && label(go_test_data)", pkg_pattern(pkg));
     hplugin_query::pluginquery::query_addr(&expr, "", &["go"])
@@ -2147,6 +2212,10 @@ impl ProviderInner {
         // resolution below.
         if !is_known_go_target_name(&addr.name) {
             return Err(GetError::NotFound);
+        }
+
+        if target_test::Companion::from_name(&addr.name).is_some() {
+            self.companion_declared(&req).await?;
         }
 
         // Everything below is variant-parameterized. Resolve the addr's variant —
@@ -2965,7 +3034,7 @@ impl ProviderInner {
                     &test_env,
                     factors.race,
                 );
-                Ok(GetResponse::new(spec))
+                test_response(spec, factors.race, &pkg.test_go_files)
             }
             // Run the EXTERNAL (xtest) test bin.
             "xtest" => {
@@ -2985,7 +3054,35 @@ impl ProviderInner {
                     &test_env,
                     factors.race,
                 );
-                Ok(GetResponse::new(spec))
+                test_response(spec, factors.race, &pkg.xtest_go_files)
+            }
+            // The IDE companions: `companion_declared` already decided this
+            // package gets them (no runner, no user-declared target).
+            name @ ("test_run" | "test_debug" | "xtest_run" | "xtest_debug") => {
+                let Some(companion) = target_test::Companion::from_name(name) else {
+                    return Err(GetError::NotFound);
+                };
+                let files = if companion.xtest {
+                    &pkg.xtest_go_files
+                } else {
+                    &pkg.test_go_files
+                };
+                if files.is_empty() {
+                    return Err(GetError::NotFound);
+                }
+                let build_test_addr =
+                    self.make_addr_with_name(&addr.package, companion.build_name(), &vref);
+                let data_query_addr = go_test_data_query_addr(addr.package.as_str());
+                let test_env =
+                    pick_test_env(&req.states, addr.package.as_str()).map_err(GetError::Other)?;
+                let spec = target_test::companion_spec(
+                    addr.clone(),
+                    companion,
+                    build_test_addr,
+                    &data_query_addr,
+                    &test_env,
+                );
+                checked_response(spec, target_test::companion_annotations(companion, files))
             }
             // `embed` / `embed_test` / `embed_xtest` targets are gone — the
             // `go_compile` driver resolves the embedcfg in-process. They are also
@@ -3204,11 +3301,17 @@ impl ProviderInner {
     /// `go` inside the named environment. Everything else in that list stays: it
     /// is module-cache and proxy config, which the download target deliberately
     /// shares with the host.
+    ///
+    /// An entrypoint (the IDE companions) is left alone: it refuses `runner`,
+    /// and the provider declares none under a runner (D17).
     fn apply_runner(&self, spec: &mut hplugin::provider::TargetSpec) {
         let Some(runner) = self.runner.as_deref() else {
             return;
         };
         if !RUNNER_AWARE_DRIVERS.contains(&spec.driver.as_str()) {
+            return;
+        }
+        if matches!(spec.config.get("entrypoint"), Some(Value::Bool(true))) {
             return;
         }
         if spec.config.contains_key("runner") {
@@ -3219,6 +3322,52 @@ impl ProviderInner {
         if let Some(Value::List(names)) = spec.config.get_mut("runtime_pass_env") {
             names.retain(|v| !matches!(v, Value::String(s) if s == "PATH"));
         }
+    }
+
+    /// `Ok` when plugin-go declares the IDE companion `req.addr` names, before
+    /// its variant or its package's `_golist` is resolved; `NotFound` when it
+    /// does not:
+    ///
+    /// - a bare name: every companion carries a variant (`@v=…`). Declining
+    ///   here, rather than in variant resolution's "requires a variant" error,
+    ///   keeps a bare `test_run` a user declares resolving as it did before;
+    /// - `test = False`, as for the tests it runs;
+    /// - a runner in effect for the package's tests: an entrypoint cannot run
+    ///   under one yet (D17);
+    /// - a target of the same name the package declares itself, through any
+    ///   other provider: the user's wins (D27).
+    async fn companion_declared(&self, req: &GetRequest) -> Result<(), GetError> {
+        let addr = &req.addr;
+        let pkg = addr.package.as_str();
+        if addr.args.is_empty() || pick_test_skip(&req.states, pkg) {
+            return Err(GetError::NotFound);
+        }
+        let test_env = pick_test_env(&req.states, pkg).map_err(GetError::Other)?;
+        if effective_test_runner(&test_env, self.runner.as_deref()).is_some() {
+            return Err(GetError::NotFound);
+        }
+        let user = Addr::new(addr.package.clone(), addr.name.clone(), Default::default());
+        let declared = req
+            .executor
+            .query(&Matcher::Addr(user.clone()), &["go".to_string()])
+            .await
+            .with_context(|| {
+                format!(
+                    "{}: looking for a user-declared {} before declaring the IDE companion",
+                    addr.format(),
+                    user.format()
+                )
+            })
+            .map_err(GetError::Other)?;
+        if declared.contains(&user) {
+            tracing::debug!(
+                addr = %addr.format(),
+                user = %user.format(),
+                "go IDE companion not declared: the package declares a target of that name",
+            );
+            return Err(GetError::NotFound);
+        }
+        Ok(())
     }
 
     fn govet_tool_addr(&self) -> anyhow::Result<Addr> {
@@ -8335,6 +8484,14 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             vec!["host".to_string()],
             "runnable xtest must list only the host variant: {addrs:?}"
         );
+        // The IDE companions run the test binary: the same host rule.
+        for name in target_test::COMPANION_NAMES {
+            assert_eq!(
+                variants_of(name),
+                vec!["host".to_string()],
+                "companion {name} must list only the host variant: {addrs:?}"
+            );
+        }
         assert_eq!(
             variants_of("build_test"),
             vec!["cross".to_string(), "host".to_string()],
@@ -8957,5 +9114,340 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(ty("test").matches(&test), "{}", ty("test").render());
         assert!(ty("link").matches(&m(vec![("flags", s("-s"))])));
         assert!(ty("go_embed_deps").matches(&s("//assets:bundle")));
+    }
+
+    // ---- IDE companions ----
+
+    fn provider_with_plugin_runner(root: &Path, runner: &str) -> Provider {
+        Provider::with_config(
+            root.to_path_buf(),
+            Config {
+                runner: Some(runner.to_string()),
+                ..Default::default()
+            },
+            test_runtime(),
+        )
+        .expect("provider")
+    }
+
+    fn test_runner_state(runner: &str) -> State {
+        state_with_test_map("pkg", vec![("runner", Value::String(runner.to_string()))])
+    }
+
+    fn lists_companions(names: &[String]) -> bool {
+        let listed: Vec<bool> = target_test::COMPANION_NAMES
+            .iter()
+            .map(|c| names.iter().any(|n| n == c))
+            .collect();
+        assert!(
+            listed.iter().all(|l| *l) || listed.iter().all(|l| !*l),
+            "the four companions list together: {names:?}"
+        );
+        listed.iter().all(|l| *l)
+    }
+
+    /// D17: an entrypoint cannot run under a runner yet, so a package whose
+    /// tests use one (`test.runner`, or the plugin's `runner`) lists no
+    /// companions. `"local"` opts out of the runner; a `test` state that does
+    /// not parse lists them so `get` reports the error.
+    #[tokio::test]
+    async fn list_declares_companions_only_without_a_runner() {
+        let sandbox = copy_fixture("with_test");
+        let plain = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let plugin_runner = provider_with_plugin_runner(sandbox.path(), "//tools:runner");
+        let with = |extra: State| vec![host_variant_state(), extra];
+
+        assert!(lists_companions(&provider_list(&plain, "pkg").await));
+        assert!(!lists_companions(
+            &provider_list_with_states(&plain, "pkg", with(test_runner_state("//tools:runner")))
+                .await
+        ));
+        assert!(!lists_companions(
+            &provider_list(&plugin_runner, "pkg").await
+        ));
+        assert!(lists_companions(
+            &provider_list_with_states(&plugin_runner, "pkg", with(test_runner_state("local")))
+                .await
+        ));
+        assert!(lists_companions(
+            &provider_list_with_states(
+                &plain,
+                "pkg",
+                with(state_with_test_map(
+                    "pkg",
+                    vec![("bogus", Value::Bool(true))]
+                ))
+            )
+            .await
+        ));
+        // `test = False` drops them with the tests.
+        assert!(!lists_companions(
+            &provider_list_with_states(
+                &plain,
+                "pkg",
+                with(with_recursive(state_with_test_skip("", true)))
+            )
+            .await
+        ));
+    }
+
+    /// The listed facts of a companion are the ones its `get` answers with.
+    #[tokio::test]
+    async fn list_reports_companion_facts() {
+        let sandbox = copy_fixture("with_test");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let req = ListRequest {
+            request_id: "test".to_string(),
+            package: PkgBuf::from("pkg"),
+            states: vec![host_variant_state()],
+            executor: test_executor(sandbox.path()),
+        };
+        let listed: Vec<ListResponse> = p
+            .list(req, &StdCancellationToken::new())
+            .await
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for name in target_test::COMPANION_NAMES {
+            let resp = listed
+                .iter()
+                .find(|r| r.addr.name == *name)
+                .unwrap_or_else(|| panic!("{name} listed"));
+            let want = ListedFacts::default()
+                .with_labels(["ide"])
+                .with_driver("exec")
+                .with_has_codegen(false)
+                .with_annotation_keys(["heph.source"]);
+            assert_eq!(resp.facts, want, "{name}");
+        }
+    }
+
+    /// An executor that reports `declared` for an addr query, and records
+    /// every query it answers.
+    struct DeclaringExecutor {
+        inner: GoListTestExecutor,
+        declared: Vec<Addr>,
+        queries: parking_lot::Mutex<Vec<(Matcher, Vec<String>)>>,
+    }
+
+    impl ProviderExecutor for DeclaringExecutor {
+        fn result<'a>(&'a self, addr: &'a Addr) -> BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
+            self.inner.result(addr)
+        }
+        fn query<'a>(
+            &'a self,
+            m: &'a Matcher,
+            extra_skip: &'a [String],
+        ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+            self.queries.lock().push((m.clone(), extra_skip.to_vec()));
+            let found: Vec<Addr> = match m {
+                Matcher::Addr(a) => self.declared.iter().filter(|d| *d == a).cloned().collect(),
+                _ => Vec::new(),
+            };
+            Box::pin(async move { Ok(found) })
+        }
+        fn states_under<'a>(
+            &'a self,
+            prefix: &'a PkgBuf,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+            self.inner.states_under(prefix)
+        }
+    }
+
+    async fn get_with_executor(
+        p: &Provider,
+        addr: Addr,
+        states: Vec<State>,
+        executor: Arc<DeclaringExecutor>,
+    ) -> Result<GetResponse, GetError> {
+        p.get(
+            GetRequest {
+                request_id: "test".to_string(),
+                addr,
+                states,
+                executor,
+            },
+            &StdCancellationToken::new(),
+        )
+        .await
+    }
+
+    fn declaring_executor(root: &Path, declared: Vec<Addr>) -> Arc<DeclaringExecutor> {
+        Arc::new(DeclaringExecutor {
+            inner: GoListTestExecutor {
+                workspace_root: root.to_path_buf(),
+                source_map: HashMap::new(),
+                states: vec![host_variant_state()],
+            },
+            declared,
+            queries: parking_lot::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A companion `get` declines before any `_golist`: a bare name (so a
+    /// user's bare `test_run` resolves as it did before), a runner in effect
+    /// (D17), and a target of that name the package declares itself (D27),
+    /// asked for through an addr query that skips this provider.
+    #[tokio::test]
+    async fn companion_get_declines_bare_under_runner_and_user_declared() {
+        let sandbox = copy_fixture("with_test");
+        let root = sandbox.path();
+        let plain = Provider::new(root.to_path_buf(), test_runtime()).unwrap();
+        let states = || vec![host_variant_state()];
+        let not_found = |r: Result<GetResponse, GetError>| matches!(r, Err(GetError::NotFound));
+
+        for name in target_test::COMPANION_NAMES {
+            let exec = declaring_executor(root, vec![]);
+            assert!(not_found(
+                get_with_executor(&plain, make_bare_addr("pkg", name), states(), exec.clone())
+                    .await
+            ));
+            let mut runner = states();
+            runner.push(test_runner_state("//tools:runner"));
+            assert!(not_found(
+                get_with_executor(&plain, make_addr("pkg", name), runner, exec.clone()).await
+            ));
+            let plugin_runner = provider_with_plugin_runner(root, "//tools:runner");
+            assert!(not_found(
+                get_with_executor(
+                    &plugin_runner,
+                    make_addr("pkg", name),
+                    states(),
+                    exec.clone()
+                )
+                .await
+            ));
+            assert!(
+                exec.queries.lock().is_empty(),
+                "{name}: declined before asking the engine"
+            );
+
+            let user = make_bare_addr("pkg", name);
+            let exec = declaring_executor(root, vec![user.clone()]);
+            assert!(not_found(
+                get_with_executor(&plain, make_addr("pkg", name), states(), exec.clone()).await
+            ));
+            let queries = exec.queries.lock();
+            assert_eq!(queries.len(), 1, "{name}: {queries:?}");
+            let (m, skip) = &queries[0];
+            assert_eq!(m, &Matcher::Addr(user), "{name}");
+            assert_eq!(skip, &["go".to_string()], "{name}");
+        }
+    }
+
+    /// Under the plugin's `runner`, a companion's spec never gets one: an
+    /// entrypoint refuses `runner`.
+    #[tokio::test]
+    async fn an_entrypoint_does_not_get_the_runner() {
+        let inner = provider_with_runner(Some("//tools/devenv:runner"));
+        let mut spec = spec_with("exec", &[("entrypoint", Value::Bool(true))]);
+        inner.apply_runner(&mut spec);
+        assert!(!spec.config.contains_key("runner"), "{:?}", spec.config);
+    }
+
+    async fn parse_with(
+        driver: hplugin_exec::pluginexec::Driver,
+        spec: hplugin::provider::TargetSpec,
+    ) -> anyhow::Result<()> {
+        use hdriver_support::driver_managed::ManagedDriver as _;
+        use hplugin::driver::ParseRequest;
+        driver
+            .parse(
+                ParseRequest {
+                    request_id: "test".to_string(),
+                    target_spec: Arc::new(spec),
+                },
+                &StdCancellationToken::new(),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// `test` and `xtest` carry `heph.source` on their test files; the race
+    /// runs carry none; a companion resolves annotated, labelled `ide`, runs
+    /// `:build_test` of its own variant, and parses as an entrypoint without
+    /// a refusal, on `exec` and, under `pre_run`, on `bash`.
+    #[tokio::test]
+    async fn companions_resolve_annotated_and_parse_as_entrypoints() {
+        require_go!();
+        let sandbox = copy_fixture("with_test");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+
+        let test = provider_get(&p, make_addr("pkg", "test")).await.unwrap();
+        let Some(Value::Map(entry)) = test.annotations.get(hannotations::SOURCE_KEY) else {
+            panic!("test annotations: {:?}", test.annotations);
+        };
+        assert_eq!(
+            entry.get("files"),
+            Some(&Value::List(vec![Value::String("pkg_test.go".to_string())]))
+        );
+        let race = provider_get(&p, make_addr("pkg", "test_race"))
+            .await
+            .unwrap();
+        assert!(race.annotations.is_empty(), "{:?}", race.annotations);
+
+        for name in ["test_run", "test_debug"] {
+            let resp = provider_get(&p, make_addr("pkg", name)).await.unwrap();
+            let spec = resp.target_spec;
+            assert_eq!(spec.labels, vec!["ide".to_string()], "{name}");
+            assert_eq!(spec.driver, "exec", "{name}");
+            let Some(Value::Map(entry)) = resp.annotations.get(hannotations::SOURCE_KEY) else {
+                panic!("{name} annotations: {:?}", resp.annotations);
+            };
+            assert_eq!(
+                entry.get("files"),
+                Some(&Value::List(vec![Value::String("pkg_test.go".to_string())])),
+                "{name}"
+            );
+            let Some(Value::Map(deps)) = spec.config.get("deps") else {
+                panic!("{name} deps");
+            };
+            assert_eq!(
+                deps.get("bin"),
+                Some(&Value::List(vec![Value::String(
+                    make_addr("pkg", "build_test").format()
+                )])),
+                "{name}"
+            );
+            parse_with(hplugin_exec::pluginexec::Driver::new_exec(), spec)
+                .await
+                .unwrap_or_else(|e| panic!("{name} parses as an entrypoint: {e:#}"));
+        }
+
+        // No `_test.go` of the external package: no external companions.
+        for name in ["xtest_run", "xtest_debug"] {
+            assert!(
+                matches!(
+                    provider_get(&p, make_addr("pkg", name)).await,
+                    Err(GetError::NotFound)
+                ),
+                "{name}"
+            );
+        }
+
+        let states = vec![
+            host_variant_state(),
+            state_with_test_map(
+                "pkg",
+                vec![
+                    ("pre_run", Value::List(vec![Value::String("true".into())])),
+                    ("pass_env", Value::List(vec![Value::String("HOME".into())])),
+                    (
+                        "runtime_env",
+                        Value::Map(HashMap::from([("X".into(), Value::String("1".into()))])),
+                    ),
+                ],
+            ),
+        ];
+        for name in ["test_run", "test_debug"] {
+            let spec = provider_get_with_states(&p, make_addr("pkg", name), states.clone())
+                .await
+                .unwrap()
+                .target_spec;
+            assert_eq!(spec.driver, "bash", "{name}");
+            parse_with(hplugin_exec::pluginexec::Driver::new_bash(), spec)
+                .await
+                .unwrap_or_else(|e| panic!("{name} parses on bash: {e:#}"));
+        }
     }
 }
