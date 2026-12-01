@@ -24,13 +24,13 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 
 | File | What it owns |
 |---|---|
-| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/save/close, routing (each request's `workDoneToken` handed to the listing), formatting, `heph/packageTargets`, shutdown/exit |
+| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/save/close, document kinds, routing (each request's `workDoneToken` handed to the listing), formatting, code lenses, `heph/packageTargets`, `heph/fileActions`, shutdown/exit |
 | `lex.rs` | The token array: kind, span and bracket link per token, lexer errors as tokens |
 | `site.rs` | The resolver: `Site`, `Resolution`, the bracket stack, call extents, the AST overlay |
 | `handlers.rs` | The site-kind table and the merge policy; the renderers and item builders |
 | `position.rs` | Position encoding, converted at the request boundary and nowhere else |
 | `context.rs` | The vendored analysis's `LspContext`: load resolution, address completion (through `listing.rs`), evaluation for the index |
-| `listing.rs` | Packages and targets as the engine lists them: the cache, its invalidation on save, and `$/progress` around each engine call |
+| `listing.rs` | Packages and targets as the engine lists them: the cache, its invalidation on save, and `$/progress` around each engine call; a file's actions (`LspEngine::file_actions`), the one call code lenses and `heph/fileActions` resolve through |
 | `diagnostics.rs` | AST checks of `target(` / `provider_state(` keyword arguments; with `requireTypeAnnotations` on, each `def` parameter missing a type, from the checker `build-lint-check` runs (type errors are not shown; see `docs/BUILDFILE_CHECKS.md`) |
 | `index.rs` | The evaluation side channel (each target's declaring call, undocumented `def` signatures) and the per-document shared state |
 | `symbols.rs` | `textDocument/documentSymbol`: the document's targets, from the index's declaring calls, and a BUILD file's `Listed targets` container |
@@ -48,6 +48,56 @@ start; until that snapshot lands, heph answers with the stock results and
 `reason: providers_loading`. A document evaluated before it lands lacks the
 drivers' `heph.types.<driver>.Kwargs`, so when it lands every open document is
 evaluated again and its diagnostics are republished, with no edit needed.
+
+## Document kinds
+
+The server accepts any document the client sends, so that every file can get
+code lenses, but it evaluates only Starlark. A document is **Starlark** when
+its file name matches the buildfile provider's patterns (a BUILD file), its
+extension is `.star` or `.bzl`, or the client opened it with `languageId`
+`starlark`; a non-`file:` URI with no language stays Starlark. Its kind is
+fixed when it is opened.
+
+Any other document (`.go`, `.ts`, …) is kept as text for the code lenses'
+symbol scan and nothing else: it is never lexed, parsed or evaluated, no
+diagnostic is ever published for it, and completion, hover, definition,
+formatting and document symbols answer empty on it (`null`, or `[]` for the
+symbols) without asking the stock analysis. A client that wants run buttons
+on every file sends every file, e.g. VS Code with a `documentSelector` of
+`[{ "scheme": "file" }]`.
+
+## Code lenses
+
+`textDocument/codeLens` (advertised as `codeLensProvider`, no resolve) is
+answered for any document under the root, Starlark or not, from the file's
+actions: the same rows `heph/fileActions` returns (see "Custom requests"),
+the symbols scanned from the open buffer, or from the file on disk when it is
+not open. A document outside the root gets no lens, and a resolution that
+fails gets none and logs `lsp: file actions failed`: a lens is never an error
+in the editor.
+
+- **One lens per file-level row** (`scope` `file` or `both`), at line 0,
+  titled with the row's `label`.
+- **One lens per symbol**, at the symbol's `line`, titled with the symbol's
+  `label`.
+- **The command is `heph.runAction`.** Its arguments are `[row]` for a file
+  lens and `[row, symbol]` for a symbol lens. `row` is the row exactly as
+  `heph/fileActions` returns it except that its `symbols` is always `[]`
+  (a symbol lens carries its own symbol; the file lens runs none of them);
+  `symbol` is that row's `symbols` element. A click runs `symbol.command`
+  when there is a symbol, else `row.command`, with `row.env` and, for a
+  debug row, `row.debug`; it fills the `{port}` slots `port_slots` names
+  and nothing else.
+- **A client contract, additive-only.** The command id `heph.runAction`
+  and the shape of its arguments are what an editor plugin codes against: a
+  field may be added to the row or the symbol, never renamed or removed, and
+  the argument list may only grow. The lens displays in any LSP editor; a
+  click needs a client that handles `heph.runAction`. (`heph.run` never
+  shipped.)
+- **Nothing runs.** Answering a lens request lists the file's package and
+  resolves its annotated targets; it never runs, builds or attaches.
+
+The resolution is not cached yet: each request resolves anew.
 
 ## Site kinds
 
@@ -221,6 +271,43 @@ request.
   completion and the document symbols (see "Listing"), so a save in the
   package drops it, and a listing that misses the cache reports `$/progress`
   on the request's `workDoneToken`, or on a token the server creates.
+
+### `heph/fileActions`
+
+The run, test and debug actions one file gets from its package's
+`heph.source` annotations, as `heph inspect file` resolves them: for an
+editor plugin that draws its own buttons (the
+JetBrains gutter icons, the VS Code test explorer). Sibling of
+`heph/packageTargets`; the code lenses come from the same rows.
+
+- **Params:** `{ "uri": "<file URI>", "workDoneToken"?: <token> }`. A
+  `file:` URI is percent-decoded (`%20` is a space, `%23` a `#`).
+- **Result:** `{ "rows": [...], "skipped": [...] }`, the same JSON
+  `heph inspect file --json` prints for the file, under the same rules. When
+  the file is open, its symbols are scanned from the buffer and each row says
+  `source: "buffer"`; otherwise from the file on disk (`"disk"`). A file no
+  annotated package holds is not an error: `rows` is empty and `skipped`
+  says why. `skipped` is never truncated.
+- **Additive-only rows.** The row fields (`addr`, `action`, `label`,
+  `scope`, `source`, `command`, `port_slots`, `command_text`, `env`,
+  `debug`, `truncated`, `symbols[{name, line, label, command, port_slots,
+  command_text}]`), the `skipped` reasons and the `source` and `scope`
+  values are shared with `heph inspect file --json` and are additive-only:
+  a field or a value may be added, never renamed or removed. Every field is
+  always present: an empty `env` is `{}`, `debug` is `null` on a non-debug
+  row, never an absent key. A reader treats an unknown `skipped` reason as a
+  skip with no detail.
+- **Errors:**
+  - `InvalidParams` (-32602) for a URI that is not a local `file:` URI, a
+    path that is not open and does not exist or cannot be read, a directory,
+    or a path outside the heph root, a symlink out of it included; the
+    message says which.
+  - `RequestFailed` (-32803) when the engine fails to resolve the file
+    (its package's listing, a target's `get`), with the engine's error.
+    A failure is never empty rows.
+- **Progress:** resolving lists the file's package, and plugin-go's `get`
+  runs `go list`, so it reports `$/progress` like a listing (see
+  "Listing").
 
 ## Broken documents
 

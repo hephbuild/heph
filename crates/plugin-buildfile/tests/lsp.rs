@@ -84,6 +84,11 @@ struct Listed {
     target_calls: AtomicUsize,
     /// Packages whose listing fails.
     failing: Mutex<Vec<String>>,
+    /// Package → its annotated targets' `heph.source` values, by address:
+    /// what `file_actions` renders a file of that package against.
+    sources: Mutex<std::collections::BTreeMap<String, Vec<(String, hcore::htvalue::Value)>>>,
+    /// `file_actions` calls.
+    action_calls: AtomicUsize,
 }
 
 impl Listed {
@@ -113,6 +118,41 @@ impl Listed {
 
     fn target_calls(&self) -> usize {
         self.target_calls.load(Ordering::SeqCst)
+    }
+
+    /// Annotate `addr` (in `package`) with the `heph.source` value `source`.
+    fn annotate(&self, package: &str, addr: &str, source: hcore::htvalue::Value) {
+        self.sources
+            .lock()
+            .expect("listed lock")
+            .entry(package.to_string())
+            .or_default()
+            .push((addr.to_string(), source));
+    }
+
+    /// `package`'s entries, as the engine reads them; `None` for a package
+    /// with no annotated target.
+    fn entries(&self, package: &str) -> Option<hannotations::actions::PackageEntries> {
+        let sources = self.sources.lock().expect("listed lock");
+        let targets = sources.get(package)?;
+        Some(hannotations::actions::PackageEntries {
+            package: package.to_string(),
+            listed_facts: true,
+            targets: targets
+                .iter()
+                .map(|(addr, v)| hannotations::actions::TargetEntries {
+                    addr: addr.clone(),
+                    entries: hannotations::schema::parse_source_entries(v)
+                        .into_iter()
+                        .map(|r| r.map_err(|e| format!("{e:#}")))
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+
+    fn action_calls(&self) -> usize {
+        self.action_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -325,6 +365,38 @@ impl LspEngine for FakeEngine {
         names.sort_unstable();
         names.dedup();
         Ok(names)
+    }
+    /// The engine's resolver in miniature: the file's directory is its
+    /// package, whose entries [`Listed::annotate`] set, rendered by the same
+    /// pure `render` the engine calls.
+    fn file_actions(
+        &self,
+        path: &Path,
+        buffer: Option<&[u8]>,
+    ) -> anyhow::Result<hannotations::actions::FileActions> {
+        use hannotations::actions::{FileRef, Text, render};
+        self.listed.action_calls.fetch_add(1, Ordering::SeqCst);
+        let rel = path
+            .strip_prefix(&self.root)?
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("not UTF-8"))?;
+        let package = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if self.listed.fails(package) {
+            anyhow::bail!("provider `go` failed to list //{package}");
+        }
+        let entries = self.listed.entries(package);
+        let text = match buffer {
+            Some(b) => Text::Buffer(b),
+            None => Text::Disk(path),
+        };
+        render(
+            &FileRef {
+                workspace: self.root.to_str().ok_or_else(|| anyhow::anyhow!("root"))?,
+                path: rel,
+            },
+            entries.as_ref(),
+            text,
+        )
     }
 }
 
@@ -3934,4 +4006,418 @@ fn package_targets_reports_progress_on_the_request_token() {
     );
     assert_eq!(result["targets"], json!(["//app:x"]));
     assert_eq!(progress_kinds(&lsp), begin_end(json!("tok-2")));
+}
+
+// ---------------------------------------------------------------------------
+// Target annotations: code lenses on any document, `heph/fileActions`.
+// ---------------------------------------------------------------------------
+
+/// A Go test file: `TestA` on line 2, `TestB` on line 4.
+const GO_TEST: &str = "package p\n\nfunc TestA(t *testing.T) {}\n\nfunc TestB(t *testing.T) {}\n";
+
+fn v_str(v: &str) -> hcore::htvalue::Value {
+    hcore::htvalue::Value::String(v.to_string())
+}
+
+fn v_list(vs: &[&str]) -> hcore::htvalue::Value {
+    hcore::htvalue::Value::List(vs.iter().map(|v| v_str(v)).collect())
+}
+
+fn v_map(kv: Vec<(&str, hcore::htvalue::Value)>) -> hcore::htvalue::Value {
+    hcore::htvalue::Value::Map(kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// A `heph.source` entry for Go tests: a file button and one per `Test…`.
+fn go_test_source() -> hcore::htvalue::Value {
+    v_map(vec![
+        ("action", v_str("test")),
+        ("files", v_list(&["*_test.go"])),
+        ("scope", v_str("both")),
+        ("args", v_list(&["{file}"])),
+        (
+            "symbols",
+            v_map(vec![
+                ("pattern", v_str(r"^func (Test\w+)\(")),
+                ("args", v_list(&["-run", "^{symbol}$"])),
+            ]),
+        ),
+    ])
+}
+
+impl Lsp {
+    /// Write `rel` with `text` and open it as `language_id`, as an editor
+    /// sends a document of that language.
+    fn open_as(&mut self, rel: &str, language_id: &str, text: &str) -> Doc {
+        self.write(rel, text);
+        let uri = self.uri(rel);
+        self.notify(
+            "textDocument/didOpen",
+            json!({"textDocument": {
+                "uri": uri, "languageId": language_id, "version": 1, "text": text,
+            }}),
+        );
+        Doc {
+            uri,
+            text: text.to_string(),
+            line: 0,
+            character: 0,
+            version: 1,
+        }
+    }
+
+    fn code_lens(&mut self, uri: &str) -> Vec<Value> {
+        let result = self.request(
+            "textDocument/codeLens",
+            json!({"textDocument": {"uri": uri}}),
+        );
+        result
+            .as_array()
+            .cloned()
+            .expect("codeLens answers an array")
+    }
+
+    fn file_actions(&mut self, uri: &str) -> Value {
+        self.request("heph/fileActions", json!({"uri": uri}))
+    }
+}
+
+/// Each lens's line and the symbol it runs (`None` for a file lens).
+fn lens_lines(lenses: &[Value]) -> Vec<(u64, Option<String>)> {
+    lenses
+        .iter()
+        .map(|l| {
+            let line = l["range"]["start"]["line"].as_u64().expect("lens line");
+            let symbol = l["command"]["arguments"][1]["name"]
+                .as_str()
+                .map(str::to_string);
+            (line, symbol)
+        })
+        .collect()
+}
+
+/// The lens an editor gets for a row (`symbol: None`) or one of its symbols:
+/// command `heph.runAction`, its arguments the row (with `symbols: []`) and
+/// the symbol.
+fn expected_lens(row: &Value, symbol: Option<&Value>) -> Value {
+    let mut arg = row.clone();
+    arg["symbols"] = json!([]);
+    let (line, title, arguments) = match symbol {
+        None => (json!(0), row["label"].clone(), json!([arg])),
+        Some(s) => (s["line"].clone(), s["label"].clone(), json!([arg, s])),
+    };
+    json!({
+        "range": {
+            "start": {"line": line, "character": 0},
+            "end": {"line": line, "character": 0},
+        },
+        "command": {"title": title, "command": "heph.runAction", "arguments": arguments},
+    })
+}
+
+/// A `.go` document gets one lens per file-level row at the top and one per
+/// test function at its line, each running `heph.runAction` with the row as
+/// `heph/fileActions` returns it (and the symbol, for a symbol lens).
+#[test]
+fn lsp_codelens_on_go_file() {
+    let mut lsp = Lsp::new();
+    let init = lsp.initialize();
+    assert_eq!(
+        init["capabilities"]["codeLensProvider"],
+        json!({"resolveProvider": false})
+    );
+    lsp.listed
+        .annotate("go/pkg", "//go/pkg:test", go_test_source());
+    let doc = lsp.open_as("go/pkg/a_test.go", "go", GO_TEST);
+
+    let lenses = lsp.code_lens(&doc.uri);
+    let actions = lsp.file_actions(&doc.uri);
+    let rows = actions["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{actions}");
+    let row = &rows[0];
+    let symbols = row["symbols"].as_array().expect("symbols");
+    assert_eq!(
+        symbols
+            .iter()
+            .map(|s| (s["name"].clone(), s["line"].clone()))
+            .collect::<Vec<_>>(),
+        [(json!("TestA"), json!(2)), (json!("TestB"), json!(4))]
+    );
+    assert!(
+        symbols[0]["command"]
+            .as_array()
+            .expect("argv")
+            .contains(&json!("^TestA$")),
+        "{}",
+        symbols[0]
+    );
+    let lenses: Vec<Value> = lenses
+        .into_iter()
+        .map(|l| json!({"range": l["range"], "command": l["command"]}))
+        .collect();
+    assert_eq!(
+        lenses,
+        [
+            expected_lens(row, None),
+            expected_lens(row, Some(&symbols[0])),
+            expected_lens(row, Some(&symbols[1])),
+        ]
+    );
+}
+
+/// The lenses follow the open buffer, not the file on disk: a test typed but
+/// not saved gets a lens, one deleted but not saved loses it, and the rows
+/// say `source: "buffer"` while the file is open.
+#[test]
+fn lsp_codelens_reads_the_buffer() {
+    let mut lsp = Lsp::start();
+    lsp.listed
+        .annotate("go/pkg", "//go/pkg:test", go_test_source());
+    let one = "package p\n\nfunc TestA(t *testing.T) {}\n";
+    let doc = lsp.open_as("go/pkg/a_test.go", "go", one);
+    assert_eq!(
+        lens_lines(&lsp.code_lens(&doc.uri)),
+        [(0, None), (2, Some("TestA".to_string()))]
+    );
+
+    let doc = lsp.change(&doc, GO_TEST);
+    assert_eq!(
+        lens_lines(&lsp.code_lens(&doc.uri)),
+        [
+            (0, None),
+            (2, Some("TestA".to_string())),
+            (4, Some("TestB".to_string()))
+        ]
+    );
+
+    let doc = lsp.change(&doc, "package p\n\nfunc TestB(t *testing.T) {}\n");
+    assert_eq!(
+        lens_lines(&lsp.code_lens(&doc.uri)),
+        [(0, None), (2, Some("TestB".to_string()))]
+    );
+    assert_eq!(lsp.file_actions(&doc.uri)["rows"][0]["source"], "buffer");
+
+    // Closed, the file on disk answers: it still holds `TestA` only.
+    lsp.close(&doc);
+    let on_disk = lsp.file_actions(&doc.uri);
+    assert_eq!(on_disk["rows"][0]["source"], "disk");
+    assert_eq!(on_disk["rows"][0]["symbols"][0]["name"], "TestA");
+}
+
+/// A `.go` or `.ts` document is kept for the lenses' scan only: never
+/// parsed or evaluated as Starlark, no diagnostic published for it, and no
+/// Starlark answer on it. A BUILD file opened beside it still is.
+#[test]
+fn lsp_non_build_document_not_evaluated() {
+    let mut lsp = Lsp::start();
+    let go = lsp.open_as(
+        "go/pkg/main.go",
+        "go",
+        "package main\n\nfunc main() {\n\tx := 1 +\n}\n",
+    );
+    let ts = lsp.open_as("web/a.ts", "typescript", "const x: number = ;\n");
+    let go = lsp.change(&go, "package main\n\nfunc main() { y := }\n");
+    let build = lsp.open("lib/BUILD", "target(name = \"a\")\n");
+    lsp.barrier();
+
+    assert_eq!(
+        lsp.request("heph/documents", Value::Null),
+        json!({"documents": 1, "parses": 1, "indexes": 1}),
+        "only the BUILD file is parsed and indexed"
+    );
+    assert!(
+        lsp.last_diagnostics(&build).is_some(),
+        "the BUILD file is diagnosed"
+    );
+    let formatting = |doc: &Doc| {
+        json!({
+            "textDocument": {"uri": doc.uri},
+            "options": {"tabSize": 4, "insertSpaces": true},
+        })
+    };
+    for doc in [&go, &ts] {
+        assert_eq!(lsp.last_diagnostics(doc), None, "{} is diagnosed", doc.uri);
+        assert_eq!(lsp.hover(doc), Value::Null, "{}", doc.uri);
+        assert_eq!(lsp.completion(doc), Value::Null, "{}", doc.uri);
+        assert_eq!(lsp.definition(doc), Value::Null, "{}", doc.uri);
+        assert_eq!(lsp.document_symbols(&doc.uri), json!([]), "{}", doc.uri);
+        assert_eq!(
+            lsp.request("textDocument/formatting", formatting(doc)),
+            Value::Null,
+            "{}",
+            doc.uri
+        );
+        // Served all the same: no annotated target, so no lens.
+        assert_eq!(lsp.code_lens(&doc.uri), Vec::<Value>::new());
+    }
+
+    // Closing one clears nothing it never published.
+    lsp.close(&go);
+    lsp.barrier();
+    assert_eq!(lsp.last_diagnostics(&go), None);
+}
+
+/// `heph/fileActions` answers what `heph inspect file --json` prints for
+/// the file on disk, every row field present; a file no annotated package
+/// holds is a `skipped` entry, not an error; and the request's
+/// `workDoneToken` carries the progress.
+#[test]
+fn lsp_file_actions_request() {
+    let mut lsp = Lsp::start();
+    lsp.listed
+        .annotate("go/pkg", "//go/pkg:test", go_test_source());
+    let path = lsp.write("go/pkg/a_test.go", GO_TEST);
+    let uri = lsp.uri("go/pkg/a_test.go");
+
+    let got = lsp.request(
+        "heph/fileActions",
+        json!({"uri": uri, "workDoneToken": "tok-fa"}),
+    );
+    assert_eq!(progress_kinds(&lsp), begin_end(json!("tok-fa")));
+    let root = lsp.root();
+    let want = hannotations::actions::render(
+        &hannotations::actions::FileRef {
+            workspace: root.to_str().expect("utf-8 root"),
+            path: "go/pkg/a_test.go",
+        },
+        lsp.listed.entries("go/pkg").as_ref(),
+        hannotations::actions::Text::Disk(&path),
+    )
+    .expect("render");
+    assert_eq!(got, serde_json::to_value(&want).expect("json"));
+    let row = got["rows"][0].as_object().expect("a row");
+    let mut keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "action",
+            "addr",
+            "command",
+            "command_text",
+            "debug",
+            "env",
+            "label",
+            "port_slots",
+            "scope",
+            "source",
+            "symbols",
+            "truncated"
+        ]
+    );
+    assert_eq!(row["env"], json!({}));
+    assert_eq!(row["debug"], Value::Null);
+    assert_eq!(got["skipped"], json!([]));
+
+    lsp.write("other/x.go", "package x\n");
+    let other = lsp.uri("other/x.go");
+    assert_eq!(
+        lsp.file_actions(&other),
+        json!({"rows": [], "skipped": [{"reason": "no_package", "path": "other/x.go"}]})
+    );
+}
+
+/// `heph/fileActions` refuses as `heph/packageTargets` does: the caller's
+/// mistakes are `InvalidParams`, naming which; an engine failure is
+/// `RequestFailed`, never empty rows.
+#[test]
+fn lsp_file_actions_request_errors() {
+    let mut lsp = Lsp::start();
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let outside_file = elsewhere
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join("x.go");
+    std::fs::write(&outside_file, "package x\n").expect("write");
+    // A link inside the root to a file outside it is outside.
+    std::os::unix::fs::symlink(&outside_file, lsp.root().join("link.go")).expect("symlink");
+    std::fs::create_dir_all(lsp.root().join("a/dir")).expect("mkdir");
+    for (uri, says) in [
+        (file_uri(&outside_file), "outside the heph root"),
+        (lsp.uri("link.go"), "outside the heph root"),
+        ("untitled:Untitled-1".to_string(), "not a local `file:` URI"),
+        (lsp.uri("no/such.go"), "cannot be read"),
+        (lsp.uri("a/dir"), "a directory, not a file"),
+    ] {
+        let err = lsp
+            .request_raw("heph/fileActions", json!({"uri": uri}))
+            .response_result
+            .expect_err(&uri);
+        assert_eq!(err.code, INVALID_PARAMS, "{uri}: {err:?}");
+        assert!(err.message.contains(says), "{uri}: {}", err.message);
+    }
+    assert_eq!(
+        lsp.listed.action_calls(),
+        0,
+        "a refused URI reaches no engine"
+    );
+
+    lsp.listed
+        .failing
+        .lock()
+        .expect("listed lock")
+        .push("go/bad".to_string());
+    lsp.write("go/bad/x.go", "package x\n");
+    let bad = lsp.uri("go/bad/x.go");
+    let err = lsp
+        .request_raw("heph/fileActions", json!({"uri": bad}))
+        .response_result
+        .expect_err("a failed resolution");
+    assert_eq!(err.code, REQUEST_FAILED, "{err:?}");
+    assert!(
+        err.message
+            .contains("provider `go` failed to list //go/bad"),
+        "{}",
+        err.message
+    );
+    // A lens request on the same file answers none rather than an error.
+    let doc = lsp.open_as("go/bad/x.go", "go", "package x\n");
+    assert_eq!(lsp.code_lens(&doc.uri), Vec::<Value>::new());
+}
+
+/// A `file://` URI is percent-decoded: `%20` is a space and `%23` a `#`,
+/// and the file they spell resolves, in `heph/fileActions` and the lenses.
+#[test]
+fn lsp_file_uri_is_percent_decoded() {
+    let mut lsp = Lsp::start();
+    lsp.listed.annotate(
+        "my dir",
+        "//my dir:t",
+        v_map(vec![
+            ("action", v_str("run")),
+            ("files", v_list(&["*.go"])),
+            ("args", v_list(&["{file}"])),
+        ]),
+    );
+    lsp.write("my dir/a#b.go", "package p\n");
+    let uri = lsp.uri("my dir/a#b.go");
+    assert!(uri.contains("my%20dir/a%23b.go"), "{uri}");
+
+    let actions = lsp.file_actions(&uri);
+    assert_eq!(actions["rows"][0]["addr"], "//my dir:t", "{actions}");
+    assert_eq!(
+        actions["rows"][0]["command"]
+            .as_array()
+            .and_then(|a| a.last())
+            .cloned(),
+        Some(json!("a#b.go"))
+    );
+
+    let doc = lsp.open_as("my dir/a#b.go", "go", "package p\n");
+    assert_eq!(lens_lines(&lsp.code_lens(&doc.uri)), [(0, None)]);
+}
+
+/// A document outside the root gets no lens, and the engine is not asked.
+#[test]
+fn lsp_codelens_outside_the_root_is_empty() {
+    let mut lsp = Lsp::start();
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let path = elsewhere
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join("x.go");
+    std::fs::write(&path, "package x\n").expect("write");
+    assert_eq!(lsp.code_lens(&file_uri(&path)), Vec::<Value>::new());
+    assert_eq!(lsp.listed.action_calls(), 0);
 }

@@ -18,15 +18,16 @@ use super::lex::{self, Tokens};
 use super::position::{self, Encoding};
 use super::site::{self, AstState, Resolution, Site};
 use super::symbols;
+use hannotations::actions::{FileActions, Row};
 use hplugin::lsp::LspEngine;
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
-    CompletionItem, CompletionOptions, CompletionParams, CompletionResponse, CompletionTriggerKind,
-    Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DocumentSymbolParams, GotoDefinitionParams, GotoDefinitionResponse,
-    Hover, HoverContents, HoverParams, InitializeParams, LocationLink, MarkedString, MarkupContent,
-    MarkupKind, OneOf, Position, PublishDiagnosticsParams, Range, ServerCapabilities, ServerInfo,
-    Uri,
+    CodeLens, CodeLensParams, CompletionItem, CompletionOptions, CompletionParams,
+    CompletionResponse, CompletionTriggerKind, Diagnostic, DiagnosticSeverity,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DocumentSymbolParams, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
+    HoverParams, InitializeParams, LocationLink, MarkedString, MarkupContent, MarkupKind, OneOf,
+    Position, PublishDiagnosticsParams, Range, ServerCapabilities, ServerInfo, Uri,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -90,6 +91,34 @@ impl Document {
     }
 }
 
+/// What an open document is. The server accepts any document, for its code
+/// lenses, but evaluates only Starlark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocKind {
+    /// A BUILD file or a `.star` file: lexed, parsed, evaluated, diagnosed.
+    Starlark,
+    /// Any other file (`.go`, `.ts`, …): its text is kept for the code
+    /// lenses' symbol scan and nothing else. Never evaluated, never
+    /// diagnosed, and no site request answers on it.
+    Other,
+}
+
+/// The `languageId` editors send for Starlark.
+const STARLARK_LANGUAGE_ID: &str = "starlark";
+
+/// The extensions of a Starlark file that is not a BUILD file.
+const STARLARK_EXTENSIONS: [&str; 2] = ["star", "bzl"];
+
+/// An open document that is not Starlark: only its text, for the code
+/// lenses' symbol scan.
+struct Buffer {
+    text: String,
+}
+
+/// The command a code lens runs. A client contract: see `docs/LSP.md`,
+/// "Code lenses".
+const RUN_ACTION_COMMAND: &str = "heph.runAction";
+
 /// The registry snapshot, loading on its own thread.
 enum RegistryState {
     Loading(Receiver<Registry>),
@@ -107,7 +136,10 @@ struct Server<'a> {
     /// The repo the engine was bound to; a document outside it gets the stock
     /// answers only.
     root: Root,
+    /// The open Starlark documents.
     documents: HashMap<LspUri, Document>,
+    /// The open documents of every other kind ([`DocKind::Other`]).
+    buffers: HashMap<LspUri, Buffer>,
     registry: RegistryState,
     shutting_down: bool,
 }
@@ -132,6 +164,20 @@ impl Root {
             || self.canonical.as_ref().is_some_and(|c| p.starts_with(c))
             || p.canonicalize()
                 .is_ok_and(|pc| self.canonical.as_ref().is_some_and(|c| pc.starts_with(c)))
+    }
+
+    /// Whether `p`, symlinks resolved, lies inside the root: a symlink out of
+    /// it is outside, as `heph inspect file` decides. A file that does not
+    /// exist (an unsaved buffer) is judged by its directory.
+    fn holds_resolved(&self, p: &std::path::Path) -> bool {
+        let Some(root) = &self.canonical else {
+            return false;
+        };
+        let resolved = p.canonicalize().ok().or_else(|| {
+            let dir = p.parent()?.canonicalize().ok()?;
+            Some(dir.join(p.file_name()?))
+        });
+        resolved.is_some_and(|r| r.starts_with(root))
     }
 }
 
@@ -264,6 +310,7 @@ pub fn run_with(
         init,
         root,
         documents: HashMap::new(),
+        buffers: HashMap::new(),
         registry,
         shutting_down: false,
     };
@@ -326,6 +373,11 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         )),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
+        // Served for any document the client sends, not only Starlark: a
+        // client shows run buttons on every file by sending every file.
+        code_lens_provider: Some(lsp_types::CodeLensOptions {
+            resolve_provider: Some(false),
+        }),
         ..stock
     }
 }
@@ -351,6 +403,58 @@ fn parse<T: DeserializeOwned>(req: &Request) -> Result<T, Response> {
 struct PackageTargetsParams {
     /// A file or a folder.
     uri: Uri,
+}
+
+/// The params of `heph/fileActions`. Its `workDoneToken` is read with every
+/// request's, in [`Server::request`].
+#[derive(Debug, serde::Deserialize)]
+struct FileActionsParams {
+    /// A file.
+    uri: Uri,
+}
+
+/// A code lens's `heph.runAction` argument for `row`: the row as
+/// `heph/fileActions` returns it, but with `symbols` always `[]`, since a
+/// symbol lens carries its own symbol as the second argument and a file
+/// lens runs none of them. Every other field is the row's.
+fn lens_row(row: &Row) -> Value {
+    let mut value = serde_json::to_value(row).unwrap_or(Value::Null);
+    if let Some(symbols) = value.get_mut("symbols") {
+        *symbols = Value::Array(Vec::new());
+    }
+    value
+}
+
+/// The code lenses of `actions`: one at the top of the file for each row
+/// with a file-level button, one at each symbol's line for each symbol. Each
+/// runs `heph.runAction`, with `[row]` for a file lens and `[row, symbol]`
+/// for a symbol lens.
+fn lenses(actions: &FileActions) -> Vec<CodeLens> {
+    let lens = |line: u32, title: &str, arguments: Vec<Value>| CodeLens {
+        range: Range::new(Position::new(line, 0), Position::new(line, 0)),
+        command: Some(lsp_types::Command {
+            title: title.to_string(),
+            command: RUN_ACTION_COMMAND.to_string(),
+            arguments: Some(arguments),
+        }),
+        data: None,
+    };
+    let mut out = Vec::new();
+    for row in &actions.rows {
+        let arg = lens_row(row);
+        if row.scope.file() {
+            out.push(lens(0, &row.label, vec![arg.clone()]));
+        }
+        for symbol in &row.symbols {
+            let symbol_arg = serde_json::to_value(symbol).unwrap_or(Value::Null);
+            out.push(lens(
+                symbol.line,
+                &symbol.label,
+                vec![arg.clone(), symbol_arg],
+            ));
+        }
+    }
+    out
 }
 
 fn uri_key(uri: &Uri) -> Option<LspUri> {
@@ -438,6 +542,9 @@ impl Server<'_> {
     }
 
     fn dispatch(&mut self, req: Request) -> Result<Value, Response> {
+        if let Some(empty) = self.not_starlark(&req) {
+            return Ok(empty);
+        }
         match req.method.as_str() {
             "shutdown" => {
                 self.shutting_down = true;
@@ -448,7 +555,9 @@ impl Server<'_> {
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
             "textDocument/formatting" => Ok(self.formatting(&req.params)),
             "textDocument/documentSymbol" => parse(&req).map(|p| self.document_symbol(p)),
+            "textDocument/codeLens" => parse(&req).map(|p| self.code_lens(p)),
             "heph/packageTargets" => self.package_targets(&req),
+            "heph/fileActions" => self.file_actions(&req),
             #[cfg(feature = "test-support")]
             "heph/documents" => Ok(serde_json::json!({
                 "documents": self.documents.len(),
@@ -468,12 +577,72 @@ impl Server<'_> {
         }
     }
 
+    /// The empty answer to a Starlark request (completion, hover, definition,
+    /// formatting, document symbols) on a document that is not Starlark, so
+    /// neither heph nor the stock analysis reads a `.go` file as Starlark.
+    /// `None` for any other request, or a Starlark document.
+    fn not_starlark(&self, req: &Request) -> Option<Value> {
+        let empty = match req.method.as_str() {
+            "textDocument/completion"
+            | "textDocument/hover"
+            | "textDocument/definition"
+            | "textDocument/formatting" => Value::Null,
+            "textDocument/documentSymbol" => Value::Array(Vec::new()),
+            _ => return None,
+        };
+        let key = req
+            .params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<Uri>().ok())
+            .and_then(|u| uri_key(&u))?;
+        (self.kind_of(&key, None) == DocKind::Other).then_some(empty)
+    }
+
+    /// What `key` is: an open document's kind as it was opened; else a BUILD
+    /// file, a `.star` file or a document the client calls Starlark
+    /// (`language_id`, from `didOpen`) is Starlark, and any other local file
+    /// is not. A non-file URI the client gave no language for stays
+    /// Starlark, as the stock analysis treated it.
+    fn kind_of(&self, key: &LspUri, language_id: Option<&str>) -> DocKind {
+        if self.documents.contains_key(key) {
+            return DocKind::Starlark;
+        }
+        if self.buffers.contains_key(key) {
+            return DocKind::Other;
+        }
+        let said_starlark = language_id.map(|l| l == STARLARK_LANGUAGE_ID);
+        match key {
+            LspUri::File(path) => {
+                let starlark_file = self.is_build_file(path)
+                    || path.extension().is_some_and(|ext| {
+                        STARLARK_EXTENSIONS
+                            .iter()
+                            .any(|s| ext.eq_ignore_ascii_case(s))
+                    });
+                if starlark_file || said_starlark == Some(true) {
+                    DocKind::Starlark
+                } else {
+                    DocKind::Other
+                }
+            }
+            LspUri::Starlark(_) => DocKind::Starlark,
+            LspUri::Other(_) => {
+                if said_starlark == Some(false) {
+                    DocKind::Other
+                } else {
+                    DocKind::Starlark
+                }
+            }
+        }
+    }
+
     fn notification(&mut self, n: Notification) {
         match n.method.as_str() {
             "textDocument/didOpen" => {
                 if let Ok(p) = serde_json::from_value::<DidOpenTextDocumentParams>(n.params) {
                     let doc = p.text_document;
-                    self.update(doc.uri, doc.text, doc.version);
+                    self.open(doc.uri, doc.text, doc.version, &doc.language_id);
                 }
             }
             "textDocument/didChange" => {
@@ -481,7 +650,11 @@ impl Server<'_> {
                     && let Some(change) = p.content_changes.into_iter().next_back()
                 {
                     // Full sync: the last change carries the whole text.
-                    self.update(p.text_document.uri, change.text, p.text_document.version);
+                    let uri = p.text_document.uri;
+                    match uri_key(&uri).and_then(|k| self.buffers.get_mut(&k)) {
+                        Some(buffer) => buffer.text = change.text,
+                        None => self.update(uri, change.text, p.text_document.version),
+                    }
                 }
             }
             // What is on disk changed: the engine lists this package anew.
@@ -506,10 +679,30 @@ impl Server<'_> {
         }
     }
 
+    /// `didOpen`: a Starlark document is evaluated, any other kept for the
+    /// code lenses' scan only.
+    fn open(&mut self, client_uri: Uri, text: String, version: i32, language_id: &str) {
+        let Some(key) = uri_key(&client_uri) else {
+            return;
+        };
+        match self.kind_of(&key, Some(language_id)) {
+            DocKind::Starlark => self.update(client_uri, text, version),
+            DocKind::Other => {
+                self.buffers.insert(key, Buffer { text });
+            }
+        }
+    }
+
+    /// A Starlark document's new text, or a document the client changed
+    /// without opening, classified by its path.
     fn update(&mut self, client_uri: Uri, text: String, version: i32) {
         let Some(key) = uri_key(&client_uri) else {
             return;
         };
+        if self.kind_of(&key, None) == DocKind::Other {
+            self.buffers.insert(key, Buffer { text });
+            return;
+        }
         // Lexed once per edit: the parse below (and its diagnostics) reads the
         // same token array the requests will.
         let tokens = Arc::new(lex::lex(&text));
@@ -606,6 +799,11 @@ impl Server<'_> {
         let Some(key) = uri_key(&client_uri) else {
             return;
         };
+        // Never evaluated, so there is nothing to free and no diagnostic to
+        // clear.
+        if self.buffers.remove(&key).is_some() {
+            return;
+        }
         self.documents.remove(&key);
         self.backend.close(&key);
         self.shared.remove(&key);
@@ -972,6 +1170,101 @@ impl Server<'_> {
             })?;
         let targets: Vec<String> = names.iter().map(|n| format!("//{package}:{n}")).collect();
         Ok(serde_json::json!({ "package": package, "targets": targets }))
+    }
+
+    /// The open text of `key`, of either kind: what the symbol scan reads in
+    /// place of the file on disk.
+    fn open_text(&self, key: &LspUri) -> Option<&str> {
+        match self.documents.get(key) {
+            Some(doc) => Some(&doc.text),
+            None => self.buffers.get(key).map(|b| b.text.as_str()),
+        }
+    }
+
+    /// `textDocument/codeLens` on any document: a lens per file-level row
+    /// and per symbol (see [`lenses`]), from the open text. A document
+    /// outside the root gets none, and a resolution that fails gets none and
+    /// is logged: lenses are a convenience, never an error in the editor.
+    fn code_lens(&self, params: CodeLensParams) -> Value {
+        let started = Instant::now();
+        let Some(key) = uri_key(&params.text_document.uri) else {
+            return Value::Array(Vec::new());
+        };
+        let LspUri::File(path) = &key else {
+            return Value::Array(Vec::new());
+        };
+        if !self.root.holds_resolved(path) {
+            return Value::Array(Vec::new());
+        }
+        let buffer = self.open_text(&key).map(str::as_bytes);
+        let lenses = match self.backend.context.listing().file_actions(path, buffer) {
+            Ok(actions) => lenses(&actions),
+            Err(e) => {
+                tracing::warn!(error = ?e, path = %path.display(), "lsp: file actions failed");
+                Vec::new()
+            }
+        };
+        tracing::debug!(
+            method = "codeLens",
+            answered = lenses.len(),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "lsp: answered"
+        );
+        serde_json::to_value(lenses).unwrap_or_else(|_| Value::Array(Vec::new()))
+    }
+
+    /// `heph/fileActions`: the rows and `skipped` of the file a URI names,
+    /// as `heph inspect file --json` prints them, from the open text when the
+    /// file is open. Errors mirror `heph/packageTargets`: `InvalidParams`
+    /// for a URI that is not a local file, names nothing readable or a
+    /// directory, or lies outside the root; `RequestFailed` when the engine
+    /// fails. See `docs/LSP.md`, "Custom requests".
+    fn file_actions(&self, req: &Request) -> Result<Value, Response> {
+        let params: FileActionsParams = parse(req)?;
+        let invalid = |message: String| {
+            Response::new_err(req.id.clone(), ErrorCode::InvalidParams as i32, message)
+        };
+        let uri = params.uri.as_str();
+        let path = uri_to_file_path(&params.uri)
+            .ok_or_else(|| invalid(format!("`{uri}` is not a local `file:` URI")))?;
+        let key = uri_key(&params.uri);
+        let buffer = key.as_ref().and_then(|k| self.open_text(k));
+        if buffer.is_none() {
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| invalid(format!("`{}` cannot be read: {e}", path.display())))?;
+            if meta.is_dir() {
+                return Err(invalid(format!(
+                    "`{}` is a directory, not a file",
+                    path.display()
+                )));
+            }
+        }
+        if !self.root.holds_resolved(&path) {
+            return Err(invalid(format!(
+                "`{}` is outside the heph root `{}`",
+                path.display(),
+                self.root.path.display()
+            )));
+        }
+        let actions = self
+            .backend
+            .context
+            .listing()
+            .file_actions(&path, buffer.map(str::as_bytes))
+            .map_err(|e| {
+                Response::new_err(
+                    req.id.clone(),
+                    ErrorCode::RequestFailed as i32,
+                    format!("the actions of {}: {e:#}", path.display()),
+                )
+            })?;
+        serde_json::to_value(&actions).map_err(|e| {
+            Response::new_err(
+                req.id.clone(),
+                ErrorCode::InternalError as i32,
+                format!("serializing the actions of {}: {e}", path.display()),
+            )
+        })
     }
 
     /// `path`'s file name matches the buildfile provider's patterns: it is a

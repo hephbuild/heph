@@ -114,6 +114,23 @@ impl Listing {
         )
     }
 
+    /// The actions `path` gets, `buffer` its open text: the one seam code
+    /// lenses and `heph/fileActions` resolve through, under progress like a
+    /// listing, since resolving lists the file's package (and plugin-go's
+    /// `get` runs `go list`). Uncached: the per-package entries cache (D14)
+    /// goes in front of the engine call here.
+    pub(crate) fn file_actions(
+        &self,
+        path: &std::path::Path,
+        buffer: Option<&[u8]>,
+    ) -> anyhow::Result<hannotations::actions::FileActions> {
+        let _work = self
+            .progress
+            .begin(&format!("Resolving the actions of {}", path.display()));
+        let _rt = self.runtime.enter();
+        self.engine.file_actions(path, buffer)
+    }
+
     /// A document in `package` was saved: what is listed there may have
     /// changed, and a new package may have appeared under every directory
     /// above it.
