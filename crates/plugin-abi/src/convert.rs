@@ -899,6 +899,9 @@ pub fn declared_target_from_pb(t: pb::DeclaredTarget) -> anyhow::Result<Declared
                 .transpose()?
                 .unwrap_or_default(),
             config: values_from_pb(t.config, "DeclaredTarget.config")?,
+            // Not on the wire before ABI 0.21.4: a cdylib function's declared
+            // annotations do not cross the seam yet.
+            annotations: Default::default(),
             name: name.clone(),
         })
     })();
@@ -2195,6 +2198,7 @@ mod tests {
                 ("n".to_string(), Value::Uint(7)),
             ]
             .into(),
+            annotations: Default::default(),
         };
         let state = || DeclaredState {
             provider: "codegen".to_string(),

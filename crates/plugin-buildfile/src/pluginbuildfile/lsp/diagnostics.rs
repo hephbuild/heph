@@ -214,6 +214,18 @@ fn check_call(
                 let key = name.node.as_str();
                 provided.insert(key);
                 match known.iter().find(|(n, _, _)| n == key) {
+                    // `target(annotations = {...})`: its `heph.*` keys against
+                    // their schema, strictly — BUILD evaluation only warns about
+                    // an unknown key or field, the LSP refuses it (D16). Every
+                    // other key is opaque, so there is no type to match.
+                    Some(_) if matches!(callee, Callee::Target) && key == "annotations" => {
+                        if let Some(Value::Map(m)) = literal_value(value)
+                            && let Err(e) =
+                                hannotations::check_annotations(&m, hannotations::Mode::Strict)
+                        {
+                            out.push(diag(ast, value.span, format!("`annotations`: {e:#}")));
+                        }
+                    }
                     // A known field: flag a literal value whose type doesn't match.
                     Some((_, ty, _)) => {
                         if let Some(v) = literal_value(value)

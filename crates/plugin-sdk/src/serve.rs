@@ -2362,6 +2362,7 @@ mod tests {
                         notice: vec!["sec".into()],
                     },
                     config: [("run".to_string(), Value::String("gen".into()))].into(),
+                    ..Default::default()
                 })
                 .declare_state(DeclaredState {
                     provider: "codegen".into(),

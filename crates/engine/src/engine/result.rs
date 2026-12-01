@@ -6581,7 +6581,7 @@ impl Engine {
                 Arc::clone(provider),
             ));
 
-            let spec = match provider
+            let resp = match provider
                 .provider
                 .get(
                     GetRequest {
@@ -6598,7 +6598,7 @@ impl Engine {
                 )
                 .await
             {
-                Ok(GetResponse { target_spec }) => target_spec,
+                Ok(resp) => resp,
                 Err(GetError::NotFound) => continue,
                 // Return e directly (not bail!(e)) to preserve typed-error downcast
                 // through the anyhow::Error chain — required for CycleError handling.
@@ -6620,9 +6620,17 @@ impl Engine {
                 }
             };
 
+            // The annotations stay beside the spec, never in it: the spec is
+            // what a driver's `ParseRequest` carries (I1).
+            let GetResponse {
+                target_spec,
+                annotations,
+                ..
+            } = resp;
             return anyhow::Ok(Arc::new(EngineTargetSpec {
-                spec: Arc::new(spec),
+                spec: Arc::new(target_spec),
                 provider: provider.name.clone(),
+                annotations,
             }));
         }
 
@@ -10496,14 +10504,12 @@ mod tests {
                     .acquire()
                     .await
                     .map_err(|e| GetError::Other(anyhow::Error::new(e)))?;
-                Ok(GetResponse {
-                    target_spec: TargetSpec {
-                        addr,
-                        driver: "exec".to_string(),
-                        config: Default::default(),
-                        ..Default::default()
-                    },
-                })
+                Ok(GetResponse::new(TargetSpec {
+                    addr,
+                    driver: "exec".to_string(),
+                    config: Default::default(),
+                    ..Default::default()
+                }))
             })
         }
         fn probe<'a>(
@@ -12843,7 +12849,7 @@ mod tests {
             let spec = self.spec.clone();
             Box::pin(async move {
                 if req.addr == spec.addr {
-                    Ok(GetResponse { target_spec: spec })
+                    Ok(GetResponse::new(spec))
                 } else {
                     Err(GetError::NotFound)
                 }
@@ -16580,7 +16586,7 @@ mod tests {
             let found = self.targets.iter().find(|t| t.addr == req.addr).cloned();
             Box::pin(async move {
                 match found {
-                    Some(target_spec) => Ok(GetResponse { target_spec }),
+                    Some(target_spec) => Ok(GetResponse::new(target_spec)),
                     None => Err(GetError::NotFound),
                 }
             })

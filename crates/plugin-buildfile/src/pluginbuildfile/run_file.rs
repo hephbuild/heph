@@ -11,7 +11,7 @@ use hmodel::htpkg::PkgBuf;
 use hplugin::driver::sandbox::{Dep, Env, EnvValue, Mode, Sandbox, SandboxParts, Tool};
 use hplugin::driver::{DriverSchema, TargetAddr};
 use hplugin::function::{FnArgs, FnCallContext, FunctionRegistry, PluginFn};
-use hplugin::provider::{Approval, ProvenanceFrame};
+use hplugin::provider::{Annotations, Approval, ProvenanceFrame};
 use hwalk::{CachedWalker, EntryKind};
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, Module};
@@ -374,6 +374,9 @@ pub(crate) fn param_type_to_ty(t: &ParamType) -> starlark::typing::Ty {
         ParamType::List(inner) => Ty::list(param_type_to_ty(inner)),
         ParamType::Map(value) => Ty::dict(Ty::string(), param_type_to_ty(value)),
         ParamType::Union(types) => Ty::unions(types.iter().map(param_type_to_ty).collect()),
+        // A struct with no declared fields is a dict of anything
+        // (`annotations`): the union of no field types would be `Never`.
+        ParamType::Struct(fields) if fields.is_empty() => Ty::dict(Ty::string(), Ty::any()),
         // Starlark has no record type; model a struct as a string-keyed dict
         // whose value type is the union of the field types.
         ParamType::Struct(fields) => Ty::dict(
@@ -530,7 +533,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
         let targets = declared
             .into_iter()
             .map(|dt| -> anyhow::Result<_> {
-                validate_target_decl(&dt.name, &dt.labels)?;
+                validate_target_decl(&pkg, &dt.name, &dt.labels, &dt.annotations)?;
                 if let Some(k) = dt
                     .config
                     .keys()
@@ -550,6 +553,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                     transitive,
                     approval: dt.approval,
                     config: dt.config,
+                    annotations: dt.annotations,
                     provenance: Vec::new(),
                     site: DeclSite::default(),
                 })
@@ -615,7 +619,17 @@ fn rust_to_starlark<'v>(heap: starlark::values::Heap<'v>, v: &htvalue::Value) ->
 
 /// The `target()` arguments it consumes itself rather than passing to the
 /// driver as config.
-const TARGET_RESERVED_KEYS: &[&str] = &["name", "driver", "labels", "transitive", "approval"];
+///
+/// `annotations` among them: a driver option of that name is taken over by the
+/// keyword, silently (target annotations spec, D16, D20).
+const TARGET_RESERVED_KEYS: &[&str] = &[
+    "name",
+    "driver",
+    "labels",
+    "transitive",
+    "approval",
+    "annotations",
+];
 
 /// The check a provider_state must pass, whether a BUILD file wrote
 /// `provider_state()` or a plugin function declared it.
@@ -629,7 +643,12 @@ fn validate_state_decl(provider: &str) -> anyhow::Result<()> {
 /// The checks a target must pass before it reaches the package, whether a
 /// BUILD file wrote `target()` or a plugin function declared it — a declared
 /// target must not be able to carry what a hand-written one cannot.
-fn validate_target_decl(name: &str, labels: &[String]) -> anyhow::Result<()> {
+fn validate_target_decl(
+    pkg: &PkgBuf,
+    name: &str,
+    labels: &[String],
+    annotations: &Annotations,
+) -> anyhow::Result<()> {
     if name.is_empty() {
         anyhow::bail!("target name cannot be empty");
     }
@@ -639,7 +658,43 @@ fn validate_target_decl(name: &str, labels: &[String]) -> anyhow::Result<()> {
     for l in labels {
         hmodel::htlabel::validate(l).with_context(|| format!("target {name:?} labels"))?;
     }
+    // `heph.*` against its schema, leniently: an unknown `heph.*` key or
+    // field warns and is kept, so a BUILD file written for a newer heph still
+    // loads here; `heph validate` and the LSP refuse it (D16). The warning is
+    // a `tracing` event, so it never reaches stdout (`--json`, `--raw`, the
+    // LSP's stdio).
+    let warnings = hannotations::check_annotations(annotations, hannotations::Mode::Eval)
+        .with_context(|| format!("target {name:?} annotations"))?;
+    for w in warnings {
+        tracing::warn!(
+            package = pkg.as_str(),
+            target = name,
+            field = w.path.as_str(),
+            "annotation field not known to this heph, ignored; `heph validate` refuses it"
+        );
+    }
     Ok(())
+}
+
+/// `target(annotations = ...)`: a dict with string keys and JSON-shaped
+/// values, or `None` for none. A value [`starlark_to_rust`] refuses (a
+/// function, a struct) is refused naming its key.
+fn annotations_from(v: &Value) -> anyhow::Result<Annotations> {
+    if v.is_none() {
+        return Ok(Annotations::new());
+    }
+    let Some(d) = DictRef::from_value(*v) else {
+        anyhow::bail!("expected a dict, got a {}", v.get_type());
+    };
+    d.iter()
+        .map(|(k, val)| {
+            let Some(key) = k.unpack_str() else {
+                anyhow::bail!("key {k} is a {}; annotation keys are strings", k.get_type());
+            };
+            let val = starlark_to_rust(&val).with_context(|| format!("annotations[{key:?}]"))?;
+            Ok((key.to_string(), val))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -650,6 +705,10 @@ pub(crate) struct OnTargetPayload {
     pub transitive: Sandbox,
     pub approval: Approval,
     pub config: HashMap<String, htvalue::Value>,
+    /// `target(annotations = ...)`. Part of the declaration (two declarations
+    /// differing only here diverge), but carried beside the `TargetSpec`,
+    /// never in it (I1, I2).
+    pub annotations: Annotations,
     /// Source call sites that produced this target (innermost `target()` call
     /// first). See [`hplugin::provider::ProvenanceFrame`].
     pub provenance: Vec<ProvenanceFrame>,
@@ -722,6 +781,7 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         transitive: transitive_a,
         approval: approval_a,
         config: config_a,
+        annotations: annotations_a,
         provenance: _,
         site: _,
     } = a;
@@ -732,6 +792,7 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         transitive: transitive_b,
         approval: approval_b,
         config: config_b,
+        annotations: annotations_b,
         provenance: _,
         site: _,
     } = b;
@@ -753,6 +814,20 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
     }
     if labels_a != labels_b {
         out.push("labels".to_string());
+    }
+    // Annotations are spec identity (I2), compared with `Value::same` as the
+    // config is. Both maps are sorted, so the merged key walk is too.
+    let mut keys: Vec<&String> = annotations_a.keys().chain(annotations_b.keys()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for k in keys {
+        let same = match (annotations_a.get(k), annotations_b.get(k)) {
+            (Some(x), Some(y)) => x.same(y),
+            (Some(_), None) | (None, Some(_)) | (None, None) => false,
+        };
+        if !same {
+            out.push(format!("annotations.{k}"));
+        }
     }
     let SandboxParts {
         tools: tools_a,
@@ -1309,7 +1384,26 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
             "Require explicit approval before executing: `True`, or `{required, notice}` where `notice` lists input groups shown to the user.",
             false,
         ),
+        f(
+            "annotations",
+            annotations_ty(),
+            "Data about the target that never changes what it builds: string keys, any \
+             JSON-shaped value. `heph.*` keys are heph's (`heph.source`: the editor's run and \
+             debug buttons); every other key is yours. Never reaches a driver, a hash or a \
+             cache key.",
+            false,
+        ),
     ]
+}
+
+/// `annotations`' type: a dict with string keys and any JSON-shaped value.
+/// [`ParamType`] has no "any", so it is a struct with no declared fields,
+/// which the typing of `heph.types.<driver>.Kwargs` and [`param_type_to_ty`]
+/// read as `dict[str, Any]`. Its values are checked by the `heph.*` schema
+/// (`hannotations::check_annotations`), never by this type: the LSP's
+/// diagnostics run that check in place of a type match.
+fn annotations_ty() -> ParamType {
+    ParamType::Struct(Vec::new())
 }
 
 #[starlark_module]
@@ -1317,9 +1411,11 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
     /// Declare a build target.
     ///
     /// `name` is required. `driver` selects which driver builds it (falls back to
-    /// the provider's `defaultDriver` when omitted). `labels` and `transitive`
-    /// (sandbox `deps`/`tools`/`env`) are recognized; every other keyword argument
-    /// becomes driver-specific config. Returns the target's `//pkg:name` address.
+    /// the provider's `defaultDriver` when omitted). `labels`, `transitive`
+    /// (sandbox `deps`/`tools`/`env`), `approval` and `annotations` (data beside
+    /// the spec that never reaches a driver or a hash) are recognized; every
+    /// other keyword argument becomes driver-specific config. Returns the
+    /// target's `//pkg:name` address.
     ///
     /// One config key the builtin drivers that run something read:
     /// `resources`, what the target
@@ -1345,6 +1441,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         let mut labels: Vec<String> = vec![];
         let mut transitive: Sandbox = Default::default();
         let mut approval: Approval = Default::default();
+        let mut annotations = Annotations::new();
         let mut config: HashMap<String, htvalue::Value> = HashMap::with_capacity(m.len());
         for (key, value) in m.iter() {
             match key.as_str() {
@@ -1379,13 +1476,17 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
                     approval =
                         approval_from(starlark_to_rust(value)?).with_context(|| "approval")?;
                 }
+                "annotations" => {
+                    annotations = annotations_from(value).with_context(|| "annotations")?;
+                }
                 key => {
                     config.insert(key.to_string(), starlark_to_rust(value)?);
                 }
             }
         }
 
-        validate_target_decl(&name, &labels).map_err(starlark::Error::new_other)?;
+        validate_target_decl(&PkgBuf::from(extra.pkg), &name, &labels, &annotations)
+            .map_err(starlark::Error::new_other)?;
         // An empty driver is allowed here: the provider resolves it against the
         // configured `defaultDriver` (and errors if neither is set).
 
@@ -1404,6 +1505,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
             transitive,
             approval,
             config,
+            annotations,
             provenance,
             site: DeclSite::capture(eval, extra),
         };
@@ -2730,6 +2832,7 @@ pub(crate) mod tests {
             transitive: Sandbox::default(),
             approval: Approval::default(),
             config: HashMap::new(),
+            annotations: Annotations::new(),
             provenance: vec![],
             site: DeclSite::default(),
         }
@@ -5381,6 +5484,139 @@ target(name = "use", driver = "d", dep = a)"#,
             driver: "exec".to_string(),
             ..Default::default()
         }
+    }
+
+    fn str_value(s: &str) -> htvalue::Value {
+        htvalue::Value::String(s.to_string())
+    }
+
+    /// `target(annotations = ...)` lands on the payload unchanged, beside the
+    /// config (never in it); a value that is not JSON-shaped is refused naming
+    /// its key; `None` is none.
+    #[test]
+    fn annotations_reach_the_spec() {
+        let none = || declared(vec![], vec![]);
+        let res = run_declaring(
+            "target(name = \"t\", driver = \"d\", annotations = {\"team.owner\": \"pay\", \
+             \"x\": [1, 2.5, True, None, {\"k\": \"v\"}]})\n\
+             target(name = \"n\", driver = \"d\", annotations = None)\n",
+            none,
+        )
+        .expect("evaluates");
+        let t = res.target("t").expect("t");
+        assert!(!t.config.contains_key("annotations"), "never driver config");
+        let want = htvalue::Value::List(vec![
+            htvalue::Value::Int(1),
+            htvalue::Value::Float(2.5),
+            htvalue::Value::Bool(true),
+            htvalue::Value::Null(),
+            htvalue::Value::Map([("k".to_string(), str_value("v"))].into()),
+        ]);
+        assert!(t.annotations["x"].same(&want), "{:?}", t.annotations);
+        assert!(t.annotations["team.owner"].same(&str_value("pay")));
+        assert_eq!(t.annotations.len(), 2);
+        assert!(res.target("n").expect("n").annotations.is_empty());
+
+        for (bad, why) in [
+            ("{\"k\": len}", "annotations[\"k\"]"),
+            ("{\"k\": [lambda: 1]}", "annotations[\"k\"]"),
+            ("{1: \"v\"}", "annotation keys are strings"),
+            ("[\"k\"]", "expected a dict"),
+        ] {
+            let e = run_declaring(
+                &format!("target(name = \"t\", driver = \"d\", annotations = {bad})\n"),
+                none,
+            )
+            .expect_err(bad);
+            let e = format!("{e:#}");
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    /// Two declarations differing only in annotations diverge (I2), named by
+    /// key; identical ones collapse.
+    #[test]
+    fn annotations_are_spec_identity() {
+        let none = || declared(vec![], vec![]);
+        let e = format!(
+            "{:#}",
+            run_declaring(
+                "target(name = \"t\", driver = \"d\", annotations = {\"a\": 1})\n\
+                 target(name = \"t\", driver = \"d\", annotations = {\"a\": 2})\n",
+                none,
+            )
+            .unwrap_err()
+        );
+        assert!(e.contains("They differ in annotations.a."), "{e}");
+        let e = format!(
+            "{:#}",
+            run_declaring(
+                "target(name = \"t\", driver = \"d\")\n\
+                 target(name = \"t\", driver = \"d\", annotations = {\"b\": 1})\n",
+                none,
+            )
+            .unwrap_err()
+        );
+        assert!(e.contains("They differ in annotations.b."), "{e}");
+        run_declaring(
+            "target(name = \"t\", driver = \"d\", annotations = {\"a\": {\"x\": 1, \"y\": 2}})\n\
+             target(name = \"t\", driver = \"d\", annotations = {\"a\": {\"y\": 2, \"x\": 1}})\n",
+            none,
+        )
+        .expect("identical declarations collapse");
+    }
+
+    /// At evaluation an unknown `heph.*` key or `heph.source` field warns and
+    /// is kept verbatim (validate refuses it later); a malformed `heph.source`
+    /// is refused; a user key is opaque.
+    #[test]
+    fn heph_namespace_warns_at_eval() {
+        let none = || declared(vec![], vec![]);
+        let res = run_declaring(
+            "target(name = \"t\", driver = \"d\", annotations = {\"heph.future\": 1, \
+             \"heph.source\": {\"action\": \"test\", \"files\": [\"*.go\"], \"colour\": \"r\"}, \
+             \"team.owner\": \"pay\"})\n",
+            none,
+        )
+        .expect("unknown heph.* only warns");
+        let t = res.target("t").expect("t");
+        assert!(t.annotations.contains_key("heph.future"));
+        assert!(t.annotations.contains_key("heph.source"));
+        assert!(t.annotations["team.owner"].same(&str_value("pay")));
+        let e = run_declaring(
+            "target(name = \"t\", driver = \"d\", annotations = {\"heph.source\": {\"action\": \"nope\", \"files\": [\"*\"]}})\n",
+            none,
+        )
+        .expect_err("a malformed heph.source is refused");
+        assert!(format!("{e:#}").contains("heph.source"), "{e:#}");
+    }
+
+    /// A plugin function's declared annotations reach the payload and go
+    /// through the same schema check as `target()`'s.
+    #[test]
+    fn declared_target_annotations_checked() {
+        let res = run_declaring("heph.codegen.rule(name = \"x\")\n", || {
+            let mut t = exec_target("x");
+            t.annotations
+                .insert("team.owner".to_string(), str_value("pay"));
+            declared(vec![t], vec![])
+        })
+        .expect("evaluates");
+        let x = res.target("x").expect("x");
+        assert!(x.annotations["team.owner"].same(&str_value("pay")));
+
+        let e = run_declaring("heph.codegen.rule(name = \"x\")\n", || {
+            let mut t = exec_target("x");
+            t.annotations
+                .insert("heph.source".to_string(), str_value("nope"));
+            declared(vec![t], vec![])
+        })
+        .expect_err("a malformed heph.source is refused");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("declared target") && e.contains("heph.source"),
+            "{e}"
+        );
     }
 
     /// Evaluate `BUILD` in `mypkg` with `heph.codegen.rule` bound to `f`.

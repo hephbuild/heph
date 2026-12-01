@@ -172,9 +172,7 @@ impl EProvider for Provider {
         Box::pin(async move {
             for t in &self.targets {
                 if t.addr == req.addr {
-                    return Ok(GetResponse {
-                        target_spec: t.clone(),
-                    });
+                    return Ok(GetResponse::new(t.clone()));
                 }
             }
             Err(GetError::NotFound)

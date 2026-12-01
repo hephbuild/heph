@@ -135,6 +135,7 @@ hexecrunner = { package = "execrunner", path = "crates/execrunner" }
 hmodel = { package = "model", path = "crates/model" }
 hsandboxfuse = { package = "sandboxfuse", path = "crates/sandboxfuse", default-features = false }
 hplugin = { package = "plugin", path = "crates/plugin" }
+hannotations = { package = "annotations", path = "crates/annotations" }
 hbuiltins = { package = "builtins", path = "crates/builtins" }
 hcoreutils = { package = "coreutils", path = "crates/coreutils" }
 hplugin-buildfile = { package = "plugin-buildfile", path = "crates/plugin-buildfile" }

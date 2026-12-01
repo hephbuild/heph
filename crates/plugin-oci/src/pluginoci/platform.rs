@@ -196,49 +196,45 @@ impl EProvider for Provider {
             // `oci_pull` writes registry blobs into it instead of into a
             // per-sandbox directory that is thrown away with the sandbox.
             if req.addr.name == BLOBS_TARGET {
-                return Ok(GetResponse {
-                    target_spec: TargetSpec {
-                        addr: req.addr,
-                        driver: "scratch".to_string(),
-                        config: std::collections::HashMap::from([
-                            (
-                                "path".to_string(),
-                                hcore::htvalue::Value::String(BLOBS_MOUNT.to_string()),
-                            ),
-                            (
-                                "env".to_string(),
-                                hcore::htvalue::Value::String(BLOBS_ENV.to_string()),
-                            ),
-                            // A digest-addressed store is safe under concurrent
-                            // writers for the same reason Go's build cache is:
-                            // an entry either matches its digest or is not used,
-                            // so two pulls racing on one blob cannot produce a
-                            // wrong answer.
-                            (
-                                "access".to_string(),
-                                hcore::htvalue::Value::String("shared".to_string()),
-                            ),
-                            // The *image* is platform-specific; the *blob store*
-                            // is not. Blobs are opaque digest-named bytes, so one
-                            // store can hold amd64 and arm64 layers side by side
-                            // and travel between machines unchanged — hence no
-                            // `version`, which is what declares a slot portable.
-                            ("remote".to_string(), hcore::htvalue::Value::Bool(false)),
-                        ]),
-                        ..Default::default()
-                    },
-                });
+                return Ok(GetResponse::new(TargetSpec {
+                    addr: req.addr,
+                    driver: "scratch".to_string(),
+                    config: std::collections::HashMap::from([
+                        (
+                            "path".to_string(),
+                            hcore::htvalue::Value::String(BLOBS_MOUNT.to_string()),
+                        ),
+                        (
+                            "env".to_string(),
+                            hcore::htvalue::Value::String(BLOBS_ENV.to_string()),
+                        ),
+                        // A digest-addressed store is safe under concurrent
+                        // writers for the same reason Go's build cache is:
+                        // an entry either matches its digest or is not used,
+                        // so two pulls racing on one blob cannot produce a
+                        // wrong answer.
+                        (
+                            "access".to_string(),
+                            hcore::htvalue::Value::String("shared".to_string()),
+                        ),
+                        // The *image* is platform-specific; the *blob store*
+                        // is not. Blobs are opaque digest-named bytes, so one
+                        // store can hold amd64 and arm64 layers side by side
+                        // and travel between machines unchanged — hence no
+                        // `version`, which is what declares a slot portable.
+                        ("remote".to_string(), hcore::htvalue::Value::Bool(false)),
+                    ]),
+                    ..Default::default()
+                }));
             }
             if req.addr.name != TARGET {
                 return Err(GetError::NotFound);
             }
-            Ok(GetResponse {
-                target_spec: TargetSpec {
-                    addr: req.addr,
-                    driver: self.driver.clone(),
-                    ..Default::default()
-                },
-            })
+            Ok(GetResponse::new(TargetSpec {
+                addr: req.addr,
+                driver: self.driver.clone(),
+                ..Default::default()
+            }))
         })
     }
 

@@ -787,8 +787,9 @@ impl EProvider for Provider {
                 } else {
                     p.driver.clone()
                 };
-                return Ok(GetResponse {
-                    target_spec: TargetSpec {
+                // The annotations beside the spec, never in it (I1).
+                return Ok(GetResponse::with_annotations(
+                    TargetSpec {
                         addr: req.addr.clone(),
                         driver,
                         config: p.config.clone(),
@@ -796,7 +797,8 @@ impl EProvider for Provider {
                         transitive: p.transitive.clone(),
                         approval: p.approval.clone(),
                     },
-                });
+                    p.annotations.clone(),
+                ));
             }
 
             // No target of the package has the name, so a check's name is
@@ -811,7 +813,7 @@ impl EProvider for Provider {
                     .check_spec(&req.addr, kind, opts)
                     .await
                     .map_err(GetError::Other)?;
-                return Ok(GetResponse { target_spec });
+                return Ok(GetResponse::new(target_spec));
             }
 
             Err(NotFound)

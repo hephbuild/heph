@@ -945,7 +945,14 @@ fn degraded_entry(explained: &Value, name: &str) -> Value {
 }
 
 /// The base `target(` keys.
-const TARGET_KEYS: [&str; 5] = ["approval", "driver", "labels", "name", "transitive"];
+const TARGET_KEYS: [&str; 6] = [
+    "annotations",
+    "approval",
+    "driver",
+    "labels",
+    "name",
+    "transitive",
+];
 
 // ---------------------------------------------------------------------------
 // Per site kind.
@@ -1049,7 +1056,15 @@ fn completion_in_target_call_offers_only_missing_keys() {
     let result = lsp.completion(&doc);
     assert_eq!(
         labels(&result),
-        vec!["approval", "cmd", "env", "labels", "transitive", "workdir"],
+        vec![
+            "annotations",
+            "approval",
+            "cmd",
+            "env",
+            "labels",
+            "transitive",
+            "workdir"
+        ],
         "only the missing heph keys"
     );
 
@@ -1240,7 +1255,15 @@ fn completion_in_target_call_is_unaffected_by_loaded_functions() {
     let result = lsp.completion(&doc);
     assert_eq!(
         labels(&result),
-        vec!["approval", "cmd", "env", "labels", "transitive", "workdir"],
+        vec![
+            "annotations",
+            "approval",
+            "cmd",
+            "env",
+            "labels",
+            "transitive",
+            "workdir"
+        ],
         "only the missing heph keys"
     );
     assert_eq!(kind(&lsp.explain(&doc)), "target_key");

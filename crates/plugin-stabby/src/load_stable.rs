@@ -773,11 +773,12 @@ impl Provider for StableRemoteProvider {
             let bytes = await_with_cancel(ct, cancel, fut).await;
             let body = decode_unary(&bytes).map_err(GetError::Other)?;
             match body {
-                Body::GetResp(gr) => Ok(GetResponse {
-                    target_spec: required_msg(gr.target_spec, "GetResponse.target_spec")
+                // Annotations do not cross the seam before ABI 0.21.4.
+                Body::GetResp(gr) => Ok(GetResponse::new(
+                    required_msg(gr.target_spec, "GetResponse.target_spec")
                         .and_then(convert::target_spec_from_pb)
                         .map_err(GetError::Other)?,
-                }),
+                )),
                 // A missing or unknown kind is an error with the plugin's message:
                 // never `NotFound`, which would read as "no such target".
                 Body::GetErr(ge) => match required_enum(ge.kind, "GetError.kind") {

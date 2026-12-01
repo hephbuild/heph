@@ -18,6 +18,7 @@ hmodel = { package = "model", path = "../model" }
 hwalk = { package = "walk", path = "../walk" }
 hproc = { package = "proc", path = "../proc" }
 hplugin = { package = "plugin", path = "../plugin" }
+hannotations = { package = "annotations", path = "../annotations" }
 hbuiltins = { package = "builtins", path = "../builtins" }
 hplugin_query = { package = "plugin-query", path = "../plugin-query" }
 hxstarlark_fmt = { package = "xstarlark-fmt", path = "../xstarlark-fmt" }

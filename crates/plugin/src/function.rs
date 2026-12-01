@@ -6,7 +6,7 @@
 //! engine gathers every plugin's functions into one [`FunctionRegistry`] keyed
 //! by `(plugin, fn)`; see `docs/PLUGIN_FUNCTIONS.md`.
 
-use crate::provider::Approval;
+use crate::provider::{Annotations, Approval};
 use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param};
@@ -78,8 +78,13 @@ pub struct DeclaredTarget {
     pub transitive: Value,
     pub approval: Approval,
     /// Driver options. The keys `target()` consumes itself (`name`, `driver`,
-    /// `labels`, `transitive`, `approval`) are rejected here — they have fields.
+    /// `labels`, `transitive`, `approval`, `annotations`) are rejected here —
+    /// they have fields.
     pub config: HashMap<String, Value>,
+    /// The same map `target(annotations = {...})` takes, checked by the same
+    /// schema where the host merges the declaration. Carried beside the spec,
+    /// never in it (see [`Annotations`]).
+    pub annotations: Annotations,
 }
 
 impl Default for DeclaredTarget {
@@ -91,6 +96,7 @@ impl Default for DeclaredTarget {
             transitive: Value::Null(),
             approval: Approval::default(),
             config: HashMap::new(),
+            annotations: Annotations::new(),
         }
     }
 }

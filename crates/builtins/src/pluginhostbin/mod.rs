@@ -85,13 +85,11 @@ impl EProvider for Provider {
                 return Err(GetError::NotFound);
             }
 
-            Ok(GetResponse {
-                target_spec: TargetSpec {
-                    addr: req.addr,
-                    driver: PLUGIN_NAME.to_string(),
-                    ..Default::default()
-                },
-            })
+            Ok(GetResponse::new(TargetSpec {
+                addr: req.addr,
+                driver: PLUGIN_NAME.to_string(),
+                ..Default::default()
+            }))
         })
     }
 

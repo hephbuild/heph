@@ -2760,6 +2760,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "heph"
 version = "0.1.0"
 dependencies = [
+ "annotations",
  "anyhow",
  "async-trait",
  "builtins",
@@ -5289,6 +5290,7 @@ name = "plugin-buildfile"
 version = "0.1.0"
 dependencies = [
  "allocative",
+ "annotations",
  "anyhow",
  "async-trait",
  "builtins",

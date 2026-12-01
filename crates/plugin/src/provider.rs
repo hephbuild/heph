@@ -325,8 +325,44 @@ pub struct GetRequest {
     pub states: Vec<State>,
     pub executor: Arc<dyn ProviderExecutor>,
 }
+/// A target's annotations: `target(annotations = {...})`, or a plugin
+/// function's [`DeclaredTarget`](crate::function::DeclaredTarget)'s. Keys are
+/// strings, values any JSON-shaped value. `heph.*` keys are heph's and checked
+/// by the `annotations` crate; every other key is opaque.
+///
+/// Carried **beside** the [`TargetSpec`], in [`GetResponse`] and the engine's
+/// `EngineTargetSpec`, never in it: a driver's `ParseRequest` holds a
+/// `TargetSpec`, so no driver can fold an annotation into a def hash, and
+/// editing one never rebuilds anything. A `BTreeMap`, so every reader sees one
+/// order; compare values with [`Value::same`], never a derived equality.
+pub type Annotations = std::collections::BTreeMap<String, Value>;
+
+/// Built with [`GetResponse::new`] or [`GetResponse::with_annotations`];
+/// non-exhaustive so the next field is not another source break for every
+/// provider.
+#[non_exhaustive]
 pub struct GetResponse {
     pub target_spec: TargetSpec,
+    /// Beside the spec, never in it: see [`Annotations`].
+    pub annotations: Annotations,
+}
+
+impl GetResponse {
+    /// A spec with no annotations.
+    pub fn new(target_spec: TargetSpec) -> Self {
+        Self {
+            target_spec,
+            annotations: Annotations::new(),
+        }
+    }
+
+    /// A spec and the annotations its declaration carries.
+    pub fn with_annotations(target_spec: TargetSpec, annotations: Annotations) -> Self {
+        Self {
+            target_spec,
+            annotations,
+        }
+    }
 }
 
 pub struct ProbeRequest {

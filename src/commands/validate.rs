@@ -234,6 +234,15 @@ impl Validate {
                         Arc::clone(&engine)
                             .link(rs.clone(), Arc::clone(&def.target_def))
                             .await?;
+                        // `heph.*` annotations, strictly: an unknown key or
+                        // field BUILD evaluation only warned about is refused
+                        // here (D16). The spec is memoized, `get_def` made it.
+                        let spec = Arc::clone(&engine).get_spec(rs.clone(), &addr).await?;
+                        hannotations::check_annotations(
+                            &spec.annotations,
+                            hannotations::Mode::Strict,
+                        )
+                        .with_context(|| format!("{}: annotations", addr.format()))?;
                         Ok::<(), anyhow::Error>(())
                     })
                 });

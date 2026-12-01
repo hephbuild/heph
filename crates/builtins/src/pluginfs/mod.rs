@@ -390,14 +390,12 @@ impl EProvider for Provider {
                 .map(|(k, v)| (k.clone(), Value::String(v.clone())))
                 .collect();
 
-            Ok(GetResponse {
-                target_spec: TargetSpec {
-                    addr: req.addr,
-                    driver: DRIVER_NAME.to_string(),
-                    config,
-                    ..Default::default()
-                },
-            })
+            Ok(GetResponse::new(TargetSpec {
+                addr: req.addr,
+                driver: DRIVER_NAME.to_string(),
+                config,
+                ..Default::default()
+            }))
         })
     }
 
