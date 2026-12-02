@@ -6,11 +6,12 @@ use nom::Parser;
 use nom::branch::alt;
 use nom::bytes::complete::{tag, take_till, take_till1};
 use nom::character::complete::char as nchar;
-use nom::combinator::{all_consuming, opt};
-use nom::error::Error;
+use nom::combinator::{all_consuming, map, opt};
+use nom::error::{Error, ErrorKind};
 use nom::multi::separated_list1;
-use nom::sequence::{delimited, preceded};
+use nom::sequence::preceded;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 impl<'de> Deserialize<'de> for Addr {
@@ -43,21 +44,58 @@ fn bare_value(i: &str) -> R<'_, &str> {
     take_till1(|c: char| matches!(c, ',' | ' ' | '|' | '"')).parse(i)
 }
 
-fn quoted_value(i: &str) -> R<'_, &str> {
-    delimited(nchar('"'), take_till(|c| c == '"'), nchar('"')).parse(i)
+/// A `"`-quoted value. Inside the quotes, `\"` is a quote and `\\` a
+/// backslash; any other `\` is itself, so a quoted value written before these
+/// escapes existed reads as it did unless it held `\\` or `\"`. `Addr`'s
+/// `Display` escapes both, so every value it writes parses back to itself.
+/// Borrowed unless the value holds an escape.
+fn quoted_value(i: &str) -> R<'_, Cow<'_, str>> {
+    let (body, _) = nchar('"').parse(i)?;
+    let mut unescaped: Option<String> = None;
+    let mut chars = body.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => {
+                // `at` is the index of an ASCII `"`: both are char boundaries.
+                let rest = body.get(at + 1..).unwrap_or_default();
+                let v = match unescaped {
+                    Some(s) => Cow::Owned(s),
+                    None => Cow::Borrowed(body.get(..at).unwrap_or_default()),
+                };
+                return Ok((rest, v));
+            }
+            '\\' if matches!(chars.peek(), Some((_, '"' | '\\'))) => {
+                let s =
+                    unescaped.get_or_insert_with(|| body.get(..at).unwrap_or_default().to_owned());
+                if let Some((_, escaped)) = chars.next() {
+                    s.push(escaped);
+                }
+            }
+            c => {
+                if let Some(s) = &mut unescaped {
+                    s.push(c);
+                }
+            }
+        }
+    }
+    // No closing quote: fail at the end, where `nchar('"')` would have.
+    Err(nom::Err::Error(Error::new(
+        body.get(body.len()..).unwrap_or_default(),
+        ErrorKind::Char,
+    )))
 }
 
-fn value(i: &str) -> R<'_, &str> {
-    alt((quoted_value, bare_value)).parse(i)
+fn value(i: &str) -> R<'_, Cow<'_, str>> {
+    alt((quoted_value, map(bare_value, Cow::Borrowed))).parse(i)
 }
 
-fn arg(i: &str) -> R<'_, (&str, &str)> {
+fn arg(i: &str) -> R<'_, (&str, Cow<'_, str>)> {
     let (i, k) = key(i)?;
     let (i, v) = opt(preceded(nchar('='), value)).parse(i)?;
-    Ok((i, (k, v.unwrap_or(""))))
+    Ok((i, (k, v.unwrap_or_default())))
 }
 
-fn args(i: &str) -> R<'_, Vec<(&str, &str)>> {
+fn args(i: &str) -> R<'_, Vec<(&str, Cow<'_, str>)>> {
     separated_list1(nchar(','), arg).parse(i)
 }
 
@@ -65,7 +103,7 @@ fn args(i: &str) -> R<'_, Vec<(&str, &str)>> {
     clippy::type_complexity,
     reason = "tuple return mirrors grammar productions; refactoring into a struct would obscure the parser"
 )]
-fn addr_parser(i: &str) -> R<'_, (&str, &str, Vec<(&str, &str)>)> {
+fn addr_parser(i: &str) -> R<'_, (&str, &str, Vec<(&str, Cow<'_, str>)>)> {
     let (i, _) = tag("//").parse(i)?;
     let (i, p) = pkg(i)?;
     let (i, _) = nchar(':').parse(i)?;
@@ -142,7 +180,7 @@ pub fn parse_addr(input: &str) -> anyhow::Result<Addr> {
 
     let mut args = BTreeMap::new();
     for (k, v) in kvs {
-        args.insert(k.to_string(), v.to_string());
+        args.insert(k.to_string(), v.into_owned());
     }
 
     Ok(Addr::new(PkgBuf::from(package), n.to_string(), args))
@@ -303,17 +341,77 @@ mod tests {
     #[test]
     fn test_parse_taddr_invalid() {
         let cases = vec![
-            "pkg:name",           // Missing //
-            "//pkg name",         // Missing :
-            "//pkg:",             // Empty name ident
-            "//pkg:name@a=\"val", // Unclosed quote
-            "//pkg:name@a=b c",   // Unexpected space/trailing content
-            "//pkg:name:",        // Unexpected space/trailing content
+            "pkg:name",              // Missing //
+            "//pkg name",            // Missing :
+            "//pkg:",                // Empty name ident
+            "//pkg:name@a=\"val",    // Unclosed quote
+            "//pkg:name@a=b c",      // Unexpected space/trailing content
+            "//pkg:name:",           // Unexpected space/trailing content
+            "//pkg:name@a=\"v\\\"",  // The only quote is escaped: unclosed
+            "//pkg:name@a=\"v\"w\"", // Content after the closing quote
         ];
 
         for case in cases {
             let res = parse_addr(case);
             assert!(res.is_err(), "Expected error for case: {}", case);
+        }
+    }
+
+    /// Every arg value `Display` writes parses back to the same address: a
+    /// value holding a quote, a backslash, a separator, or none of them. A
+    /// `ResultEnd` names its target by this text, so a value that did not
+    /// round-trip made the event undecodable (a workspace file named `a"b`).
+    #[test]
+    fn display_round_trips_every_arg_value() {
+        let values = [
+            "",
+            "plain",
+            "a\"b",
+            "\"",
+            "\"\"",
+            "\\",
+            "a\\b",
+            "a\\",
+            "a b\\",
+            "\\\"",
+            "a\\\\b",
+            "a\\,b,c",
+            "x y",
+            ",|\" \\",
+            "a=b@c:d",
+            "é\"ü",
+            "line\nbreak\t\"tab\"",
+            "dir/with \"quotes\"/file.txt",
+        ];
+        for v in values {
+            let addr = Addr::new(
+                PkgBuf::from("@heph/fs"),
+                "file".to_owned(),
+                BTreeMap::from([("f".to_owned(), v.to_owned())]),
+            );
+            let text = addr.to_string();
+            let back = parse_addr(&text).unwrap_or_else(|e| panic!("{v:?} as {text:?}: {e:#}"));
+            assert_eq!(back, addr, "{v:?} as {text:?}");
+        }
+    }
+
+    /// What the text form of a quoted value means, pinned: `\"` and `\\` are
+    /// escapes, any other backslash is itself (as a value written before the
+    /// escapes reads), and a bare value has no escapes at all.
+    #[test]
+    fn quoted_value_escapes() {
+        let cases = [
+            (r#"//p:t@f="a\"b""#, r#"a"b"#),
+            (r#"//p:t@f="a\\b""#, r"a\b"),
+            (r#"//p:t@f="a\,b c""#, r"a\,b c"),
+            (r#"//p:t@f="a\nb""#, r"a\nb"),
+            (r#"//p:t@f="\\\"""#, r#"\""#),
+            (r"//p:t@f=a\b", r"a\b"),
+            (r"//p:t@f=a\\b", r"a\\b"),
+        ];
+        for (text, want) in cases {
+            let addr = parse_addr(text).unwrap_or_else(|e| panic!("{text}: {e:#}"));
+            assert_eq!(addr.args.get("f").map(String::as_str), Some(want), "{text}");
         }
     }
 

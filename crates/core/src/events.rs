@@ -1489,6 +1489,45 @@ mod tests {
         assert_eq!(serde_json::to_value(&again).expect("encode"), json);
     }
 
+    /// The end of a workspace file whose name holds a quote or a backslash
+    /// decodes to the same address. Such a frame was undecodable, and a
+    /// frame that fails to decode ends a plugin hook's whole stream (see the
+    /// module docs).
+    #[test]
+    fn an_end_naming_a_file_with_a_quote_decodes() {
+        for path in [r#"dir/a"b.txt"#, r#"a "quoted" name"#, r"back\slash \ end\"] {
+            let addr = Addr::new(
+                hmodel::htpkg::PkgBuf::from("@heph/fs"),
+                "file".to_owned(),
+                std::collections::BTreeMap::from([("f".to_owned(), path.to_owned())]),
+            );
+            let ev = BuildEvent {
+                at_unix_ms: 1,
+                kind: BuildEventKind::ResultEnd {
+                    left_behind: None,
+                    addr: addr.clone(),
+                    error: Some("boom".to_owned()),
+                    upstream_of: None,
+                    upstream_file: None,
+                    path: Vec::new(),
+                    exit_status: None,
+                    exit_code: None,
+                    log_tail: None,
+                    timed_out: None,
+                    cancelled: false,
+                    duplicate: false,
+                },
+            };
+            let json = serde_json::to_string(&ev).expect("encode");
+            let back: BuildEvent =
+                serde_json::from_str(&json).unwrap_or_else(|e| panic!("{path:?} as {json}: {e}"));
+            let BuildEventKind::ResultEnd { addr: got, .. } = back.kind else {
+                panic!("wrong variant: {back:?}");
+            };
+            assert_eq!(got, addr, "{json}");
+        }
+    }
+
     /// The wait row names cleanup as the cause only when removals are
     /// pending: not for a non-`sandbox` wait (`None`), nor for a `sandbox`
     /// wait with none pending (`Some(0)`).

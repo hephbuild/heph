@@ -4,7 +4,7 @@ use hashbrown::hash_table::Entry;
 use rustc_hash::FxBuildHasher;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fmt::{Debug, Display};
+use std::fmt::{Debug, Display, Write as _};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -163,9 +163,18 @@ impl Display for Addr {
                 if i > 0 {
                     write!(f, ",")?;
                 }
-                // Quote values that contain chars that would break bare_value parsing
+                // Quote a value a bare value cannot hold, and escape the quote
+                // and the backslash inside, so every value parses back to
+                // itself (`quoted_value` in parse.rs).
                 if v.is_empty() || v.contains([' ', ',', '|', '"']) {
-                    write!(f, "{}=\"{}\"", k, v)?;
+                    write!(f, "{k}=\"")?;
+                    for c in v.chars() {
+                        if matches!(c, '"' | '\\') {
+                            f.write_char('\\')?;
+                        }
+                        f.write_char(c)?;
+                    }
+                    f.write_char('"')?;
                 } else {
                     write!(f, "{}={}", k, v)?;
                 }
