@@ -99,6 +99,15 @@ fn run_env_refusals_name_the_target_or_selection() {
         assert!(!out.status.success(), "{args:?}: {}", describe(&out));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(named), "{args:?}: {}", describe(&out));
+        // A selection refused before it resolves says what to write instead.
+        if args.contains(&"-e") || args.contains(&"both") {
+            assert!(
+                stderr
+                    .contains("Name one entrypoint by address, e.g. `heph run --env K=V //pkg:t`"),
+                "{args:?}: {}",
+                describe(&out)
+            );
+        }
         assert!(
             !String::from_utf8_lossy(&out.stdout).contains("k="),
             "{args:?}: the entrypoint never ran: {}",

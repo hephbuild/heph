@@ -191,13 +191,19 @@ impl Skipped {
     /// One line for a person.
     pub fn describe(&self) -> String {
         match self {
-            Self::NoPackage { path } => format!("{path}: no package with targets contains it"),
+            Self::NoPackage { path } => format!(
+                "{path}: no package with targets contains it; add a BUILD target whose \
+                 `heph.source` covers it"
+            ),
             Self::NoListedFacts { package } => format!(
                 "{package}: its listing left annotation keys unknown, so every target was fetched"
             ),
-            Self::NoAnnotatedTargets { package } => {
-                format!("{package}: no target has `heph.source`")
-            }
+            Self::NoAnnotatedTargets { package } => format!(
+                "{package}: no target has `heph.source`; this package owns the file, and \
+                 packages above it are not considered. A button comes from a `heph.source` \
+                 annotation on a target here (e.g. plugin-go annotates `:test` in a package \
+                 with `_test.go` files)"
+            ),
             Self::InvalidEntry { addr, error } => format!("{addr}: {error}"),
             Self::GlobMiss { addr, path, files } => {
                 format!("{addr}: {path} matches none of {}", files.join(", "))
@@ -1056,5 +1062,28 @@ mod tests {
                 cap: MAX_SCAN_FILE_BYTES
             }]
         );
+    }
+
+    /// The two skips that leave a file with no candidate at all say what
+    /// would give it a button, not only what is missing.
+    #[test]
+    fn empty_handed_skips_say_what_to_do() {
+        let none = Skipped::NoPackage {
+            path: "p/f.txt".to_string(),
+        }
+        .describe();
+        assert!(
+            none.contains("add a BUILD target whose `heph.source` covers it"),
+            "{none}"
+        );
+        let bare = Skipped::NoAnnotatedTargets {
+            package: "p".to_string(),
+        }
+        .describe();
+        assert!(
+            bare.contains("packages above it are not considered"),
+            "{bare}"
+        );
+        assert!(bare.contains("`_test.go`"), "{bare}");
     }
 }

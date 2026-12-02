@@ -385,13 +385,15 @@ fn refuse_env_selection(args: &RunArgs, m: &Matcher) -> anyhow::Result<()> {
     if let Some(expr) = &args.expr {
         anyhow::bail!(
             "--env is taken only by a single entrypoint target (`entrypoint = True`) named by \
-             its address; -e '{expr}' is a query"
+             its address; -e '{expr}' is a query. Name one entrypoint by address, e.g. \
+             `heph run --env K=V //pkg:t`"
         );
     }
     if !matches!(m, Matcher::Addr(_)) {
         anyhow::bail!(
             "--env is taken only by a single entrypoint target (`entrypoint = True`) named by \
-             its address; {} is a selection of targets",
+             its address; {} is a selection of targets. Name one entrypoint by address, e.g. \
+             `heph run --env K=V //pkg:t`",
             crate::htquery::format(m)
         );
     }
