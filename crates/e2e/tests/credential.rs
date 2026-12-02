@@ -1258,6 +1258,34 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
     Ok(())
 }
 
+/// `heph.auth.gcp`'s old file names still resolve in its presentation:
+/// `${file:adc}` is the helper's refreshing document, `${file:token}` the
+/// token pinned at start.
+#[tokio::test]
+async fn the_gcp_helper_keeps_the_adc_and_token_file_names() -> anyhow::Result<()> {
+    let _guard = EnvVar::set("HEPH_OIDC_TOKEN", "pinned-oidc-token-value");
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc("generic")],
+       present = dict(heph.auth.gcp(audience = "//iam.googleapis.com/projects/1/x"),
+                      env = {"MY_ADC": "${file:adc}", "MY_TOKEN": "${file:token}"}))"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"],
+       run = ["test \"$MY_ADC\" = \"$GOOGLE_APPLICATION_CREDENTIALS\"",
+              "cat \"$MY_TOKEN\" > o.txt"])"#,
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:a").await?),
+        "pinned-oidc-token-value"
+    );
+    Ok(())
+}
+
 /// `heph.auth.gcp_workload_identity`, the whole federation from one resource
 /// name: the ADC document carries the STS audience and the impersonation URL,
 /// both variables point at it, and the pin beside it carries the handle a
@@ -1313,6 +1341,260 @@ async fn gcp_workload_identity_presents_a_refreshing_external_account() -> anyho
     assert_eq!(pin["oidc"]["path"], token.to_string_lossy().as_ref());
     assert_eq!(pin["material"]["expires_at"], 4_102_444_800u64);
     Ok(())
+}
+
+/// A JWT expiring 2100-01-01 (`{"alg":"none"}` . `{"exp":4102444800}`), with
+/// `sig` as its signature so two tokens can differ.
+fn future_jwt(sig: &str) -> String {
+    format!("eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.{sig}")
+}
+
+/// A GitHub Actions OIDC request endpoint on localhost, answering every
+/// request with `token`. Returns its URL. The thread outlives the test, which
+/// is its own process under nextest.
+fn serve_github_oidc(token: String) -> String {
+    use std::io::{BufRead as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!(
+        "http://{}/token?api-version=2.0",
+        listener.local_addr().expect("addr")
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let body = format!(r#"{{"value":"{token}"}}"#);
+            let mut out = stream;
+            let _ignored = write!(
+                out,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// A target that prints its gcp pin and fails, so the log is kept.
+const PRINT_PIN_AND_FAIL: &str = r#"target(name = "a", driver = "bash", out = [], cache = False,
+       credentials = ["//auth:t"],
+       run = ["cat \"$(dirname \"$GOOGLE_APPLICATION_CREDENTIALS\")/pin.json\"", "exit 3"])"#;
+
+/// The kept logs of a failed run that contain `needle`.
+fn logs_containing(ws: &Workspace, needle: &str) -> Vec<String> {
+    ["sandbox", "failures"]
+        .into_iter()
+        .flat_map(|d| walkdir(&ws.engine.home.join(d)))
+        .filter(|p| p.file_name().is_some_and(|n| n == "log.txt"))
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .filter(|body| body.contains(needle))
+        .collect()
+}
+
+/// The pin of a `github_actions` source carries the job's OIDC request token,
+/// which stays valid for the whole job. It is scrubbed from the log like a
+/// material field: a target that prints its pin does not publish it.
+#[tokio::test]
+async fn the_ci_request_token_in_a_pin_is_scrubbed_from_the_log() -> anyhow::Result<()> {
+    const REQUEST_TOKEN: &str = "gha-job-scoped-request-token-0123456789";
+    let url = serve_github_oidc(future_jwt("sig"));
+    let _url = EnvVar::set("ACTIONS_ID_TOKEN_REQUEST_URL", &url);
+    let _token = EnvVar::set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", REQUEST_TOKEN);
+
+    let ws = Workspace::keeping_failed_sandboxes();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.gcp_workload_identity(
+           "projects/1/locations/global/workloadIdentityPools/gh/providers/acme")])"#,
+    );
+    ws.write_build_file("app", PRINT_PIN_AND_FAIL);
+    let err = expect_err(ws.run("//app:a").await, "the target exits 3");
+    let msg = format!("{err:#}");
+    assert!(!msg.contains(REQUEST_TOKEN), "{msg}");
+
+    // The pin was printed (its request URL is there), and its token was not.
+    let logs = logs_containing(&ws, "request_url");
+    assert!(!logs.is_empty(), "no log.txt shows the printed pin");
+    for body in logs {
+        assert!(!body.contains(REQUEST_TOKEN), "{body}");
+        assert!(body.contains("[redacted]"), "{body}");
+    }
+    Ok(())
+}
+
+/// A token-file handle carries a path, which is not a secret: it adds nothing
+/// to the scrub list, so a log that prints the pin keeps the path readable.
+#[tokio::test]
+async fn a_token_file_handle_adds_nothing_to_the_scrub_list() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = dir.path().join("projected-token-file");
+    std::fs::write(&token, future_jwt("sig")).expect("write");
+    let _guard = EnvVar::set("HEPH_OIDC_TOKEN_FILE", &token.to_string_lossy());
+
+    let ws = Workspace::keeping_failed_sandboxes();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.gcp_workload_identity(
+           "projects/1/locations/global/workloadIdentityPools/gh/providers/acme",
+           ci = "generic")])"#,
+    );
+    ws.write_build_file("app", PRINT_PIN_AND_FAIL);
+    expect_err(ws.run("//app:a").await, "the target exits 3");
+    let logs = logs_containing(&ws, "projected-token-file");
+    assert!(
+        !logs.is_empty(),
+        "the token file's path was scrubbed, or the pin was not printed"
+    );
+    Ok(())
+}
+
+/// An OIDC token has an expiry, but is never written to the disk tier: its
+/// resolution key names the declaration, not the CI job, so on a runner whose
+/// home outlives the job a later job would be served this job's token. A
+/// second process reads the token file again.
+#[tokio::test]
+async fn oidc_material_is_never_left_at_rest() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = dir.path().join("token");
+    let first = future_jwt("first-job");
+    std::fs::write(&token, &first).expect("write");
+    let _guard = EnvVar::set("HEPH_OIDC_TOKEN_FILE", &token.to_string_lossy());
+
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc("generic")],
+       present = {"env": {"TOK": "${id_token}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
+    );
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), first);
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = std::fs::read(&f).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&body).contains("first-job"),
+            "OIDC material must not be written to {}",
+            f.display()
+        );
+    }
+
+    // The next job's token, and the next `heph`: it reads the file again
+    // rather than finding the first job's token on disk.
+    let second = future_jwt("second-job");
+    std::fs::write(&token, &second).expect("write");
+    let engine = ws.reopen()?;
+    assert_eq!(common::run_drain(&engine, "//app:a").await, second);
+    Ok(())
+}
+
+/// What a helper callback re-mints from, read from the host's environment:
+/// nothing for a token that nothing refreshes or a source that is not `oidc`,
+/// and an absolute path for a token file named relative to the host's cwd.
+#[test]
+fn the_oidc_refresh_handle_is_read_from_the_host_environment() {
+    use hbuiltins::plugincredential::{SourceDecl, SourceKind};
+    use heph::engine::credential::OidcRefresh;
+    fn source(kind: SourceKind) -> SourceDecl {
+        SourceDecl {
+            kind,
+            when: None,
+            credentials: Vec::new(),
+            present: None,
+            hint: None,
+        }
+    }
+    let oidc = |provider: &str| {
+        source(SourceKind::Oidc {
+            provider: provider.to_string(),
+            audience: "aud".to_string(),
+        })
+    };
+    // Empty reads as unset, which is what a CI's own variables may be here.
+    let set = |vars: &[(&'static str, &str)]| -> Vec<EnvVar> {
+        [
+            "HEPH_OIDC_TOKEN",
+            "HEPH_OIDC_TOKEN_FILE",
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        ]
+        .into_iter()
+        .map(|name| {
+            let value = vars
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or("", |(_, v)| *v);
+            EnvVar::set(name, value)
+        })
+        .collect()
+    };
+
+    {
+        let _env = set(&[("HEPH_OIDC_TOKEN", "t")]);
+        assert_eq!(OidcRefresh::for_source(&oidc("generic")), None, "a token");
+    }
+    {
+        let _env = set(&[
+            ("HEPH_OIDC_TOKEN", "t"),
+            ("HEPH_OIDC_TOKEN_FILE", "/abs/token"),
+        ]);
+        assert_eq!(
+            OidcRefresh::for_source(&oidc("generic")),
+            None,
+            "the variable wins, as it does when minting"
+        );
+    }
+    {
+        let _env = set(&[("HEPH_OIDC_TOKEN_FILE", "rel/token")]);
+        let cwd = std::env::current_dir().expect("cwd");
+        assert_eq!(
+            OidcRefresh::for_source(&oidc("generic")),
+            Some(OidcRefresh::File {
+                path: cwd.join("rel/token")
+            }),
+        );
+    }
+    {
+        let _env = set(&[("ACTIONS_ID_TOKEN_REQUEST_URL", "http://x/t")]);
+        assert_eq!(OidcRefresh::for_source(&oidc("github_actions")), None);
+    }
+    {
+        let _env = set(&[("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "rt")]);
+        assert_eq!(OidcRefresh::for_source(&oidc("github_actions")), None);
+    }
+    {
+        let _env = set(&[
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", "http://x/t"),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "rt"),
+            ("HEPH_OIDC_TOKEN_FILE", "/abs/token"),
+        ]);
+        assert_eq!(
+            OidcRefresh::for_source(&oidc("github_actions")),
+            Some(OidcRefresh::GithubActions {
+                request_url: "http://x/t".to_string(),
+                request_token: "rt".to_string(),
+                audience: "aud".to_string(),
+            })
+        );
+        assert_eq!(
+            OidcRefresh::for_source(&source(SourceKind::Env {
+                names: vec!["HEPH_OIDC_TOKEN_FILE".to_string()]
+            })),
+            None,
+            "not an oidc source"
+        );
+    }
 }
 
 /// The Docker helper writes a `credHelpers` config, a `docker-credential-heph`
@@ -1561,6 +1843,45 @@ target(name = "cf", driver = "auth.credential",
     assert_eq!(
         common::artifact_string(&*ws.run("//app:a").await?),
         "scoped-for-vault-login"
+    );
+    Ok(())
+}
+
+/// An acquire command that fails has its stderr put into the error, which is
+/// printed, logged and put in `--json` output. The credentials presented to it
+/// are scrubbed from that stderr, as they would be from a consumer's log.
+#[tokio::test]
+async fn a_failing_acquire_command_does_not_leak_its_own_credentials() -> anyhow::Result<()> {
+    let _guard = EnvVar::set(
+        "HEPH_E2E_VAULT_LEAK",
+        "vault-login-token-that-must-not-leak",
+    );
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "vault", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_VAULT_LEAK"])],
+       present = {"env": {"VAULT_TOKEN": "${heph_e2e_vault_leak}"}})
+
+target(name = "cf", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "echo \"permission denied for $VAULT_TOKEN\" >&2; exit 2"],
+           credentials = ["//auth:vault"])],
+       present = {"env": {"CF": "${value}"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:cf"], run = ["printf '%s' \"$CF\" > o.txt"])"#,
+    );
+    let err = expect_err(ws.run("//app:a").await, "the acquire command exits 2");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("permission denied for [redacted]"), "{msg}");
+    assert!(
+        !msg.contains("vault-login-token-that-must-not-leak"),
+        "{msg}"
     );
     Ok(())
 }

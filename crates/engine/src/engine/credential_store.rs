@@ -93,7 +93,11 @@ impl Material {
         let Some(expires_at) = self.expires_at else {
             return true;
         };
-        let expiry = UNIX_EPOCH + Duration::from_secs(expires_at);
+        // An expiry past what `SystemTime` can hold (a JWT `exp` is whatever the
+        // issuer wrote) is as good as never: usable, not a panic.
+        let Some(expiry) = UNIX_EPOCH.checked_add(Duration::from_secs(expires_at)) else {
+            return true;
+        };
         let lifetime = expiry.duration_since(acquired_at).unwrap_or(Duration::ZERO);
         let margin = SKEW_MARGIN.min(lifetime / 2);
         expiry
@@ -475,6 +479,20 @@ mod tests {
         };
         assert!(m.usable_at(now, now));
         assert!(!m.usable_at(now + Duration::from_secs(25), now));
+    }
+
+    /// An expiry `SystemTime` cannot represent — a JWT's `exp` is whatever its
+    /// issuer wrote — reads as far future, never a panic.
+    #[test]
+    fn an_unrepresentable_expiry_is_far_future_not_a_panic() {
+        let now = SystemTime::now();
+        for expires_at in [u64::MAX, u64::MAX / 2, 1 << 62] {
+            let m = Material {
+                expires_at: Some(expires_at),
+                ..material(None, now)
+            };
+            assert!(m.usable_at(now, now), "{expires_at}");
+        }
     }
 
     #[test]

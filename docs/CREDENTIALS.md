@@ -437,8 +437,10 @@ The pin is `0600`, lives inside the run's sandbox, and is deleted with it.
 token lives minutes, and the sandbox has no CI endpoint in its environment. So
 when the chosen source is `oidc`, the pin also carries what minting needs:
 GitHub Actions' request URL and its job-scoped request token, with the pinned
-audience, or the `HEPH_OIDC_TOKEN_FILE` path for `generic`. A callback whose
-token has lapsed mints from that handle directly, with no engine. A token read
+audience, or the `HEPH_OIDC_TOKEN_FILE` path, made absolute, for `generic`. A
+callback whose token has lapsed mints from that handle directly, with no
+engine, and refuses a re-minted token that has already expired (a token file
+the CI did not rotate) with an error naming the credential and its source. A token read
 from `HEPH_OIDC_TOKEN` has nothing to refresh from and is pinned as is.
 
 ### The dialects the helper speaks
@@ -502,6 +504,24 @@ What is deliberately not copied from the action: `CLOUDSDK_CORE_PROJECT` and
 the other project variables. The project selects which data a tool talks to,
 so it is configuration on the consumer (`--project`, or hashed `env`), not
 presentation.
+
+A helper refresh runs with the sandbox's environment, so proxy settings on the
+host (`HTTPS_PROXY`) do not reach the call to GitHub's endpoint.
+
+**Changed.** `heph.auth.gcp` used to present a static token file and a
+file-sourced document pointing at it, as `${file:token}` and `${file:adc}`.
+Both names still resolve in a `gcp` helper presentation, unless the author's
+own `files` declare them: `${file:adc}` now names the refreshing
+executable-sourced document, and `${file:token}` the token pinned at start (a
+snapshot, never refreshed, as before). What remains changed is that the tool's
+Google library must support executable-sourced credentials, and that a heph
+binary must be reachable at its host path from where the tool runs: a `runner`
+that hides the host filesystem cannot call back, the same limit as every
+helper dialect.
+
+Not covered yet: `docker login`-style registry auth for `bash` consumers with
+a GCP access token (there is no built-in exchange), and a credential for
+`caches.<name>`, where the remote cache still reads ambient ADC.
 
 ### Template vocabulary
 
@@ -587,8 +607,10 @@ material is never persisted, which is the next rule.
 cached for an hour is a convenience; a long-lived API token written to
 `<home>/auth/` is a durable secret at rest that nothing will ever clean up.
 Declare a `ttl` to make such material cacheable — set it *under* the true
-lifetime, never at it. An OIDC token is bounded by its own `exp` claim, so a
-later `heph` in the same CI job reuses it until then instead of minting again.
+lifetime, never at it. OIDC material is never written to disk, even though it
+has an expiry (its `exp` claim), because its key cannot tell two CI jobs apart:
+on a self-hosted runner whose home outlives the job, a later job would be
+served an earlier one's token. Within one process it is kept until that expiry.
 
 That covers *files* too, which a producer target produces before anything knows
 whether they have an expiry. They are staged under `<home>/auth/files/live/<pid>/`
@@ -881,8 +903,15 @@ more than is true:
   is pinned"), so while the run lasts a target that names the credential can
   mint OIDC tokens for any audience, not only the one declared. That is what
   `google-github-actions/auth` does for the whole job; here it is one target,
-  for one run. The request token is scrubbed from the log like material. An
-  `env` or `files` presentation writes no pin and hands over only the token.
+  for one run. The request token stays valid until the job ends: deleting the
+  pin with the sandbox does not revoke it. It is scrubbed from the log like
+  material, and redaction covers logs only: a target that copies it into a
+  declared output puts it into a cached, and possibly remotely pushed,
+  artifact. The pin is `0600` against other users, not a boundary against a
+  hostile target, which can read it like any other file it was handed. The
+  same goes for an acquire subprocess: a source whose `credentials` names a
+  helper-presented OIDC credential gets a pin too. An `env` or `files`
+  presentation writes no pin and hands over only the token.
 - **An acquire subprocess gets a fixed environment**: `PATH`, `HOME`, `TMPDIR`,
   `LANG`, `LC_ALL`, `TERM`, plus its source's own `env` and whatever its own
   `credentials` present. Not the

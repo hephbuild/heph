@@ -31,7 +31,9 @@
 //! `gcp` presentation, and it exists because Google's federation writes one
 //! fact, the provider's resource name, as two audiences in two spellings, one
 //! on the source and one on the presentation. Getting either wrong is an
-//! `invalid_grant` from inside Google's SDK.
+//! `invalid_grant` from inside Google's SDK. That is the criterion for any
+//! future one: a source function is admitted only when it derives a value the
+//! author would otherwise have to spell twice, adds no kind and runs no tool.
 
 use async_trait::async_trait;
 use hcore::htvalue::Value;
@@ -495,7 +497,8 @@ pub fn definitions() -> Vec<PluginFnDef> {
              <pool>/providers/<provider>`); heph mints the CI's OIDC token for \
              `https://iam.googleapis.com/<provider>` and presents it for \
              `//iam.googleapis.com/<provider>`, so neither audience is written by hand. \
-             `service_account` is the account to impersonate, if any. Expands to \
+             `service_account` is the account to impersonate, if any. `ci` is \
+             `heph.auth.oidc`'s `provider`: where the token is minted. Expands to \
              `heph.auth.oidc(ci, audience = …, present = heph.auth.gcp(audience = …, \
              impersonate = service_account))`, so the token refreshes for the whole run.",
             |args| {
@@ -516,14 +519,25 @@ pub fn definitions() -> Vec<PluginFnDef> {
                          (name@project.iam.gserviceaccount.com), got {sa:?}"
                     );
                 }
+                // Checked here as well as by the signature: a plugin calling
+                // through `FunctionRegistry::call` is not held to it.
                 let ci = opt_str(args, "ci").unwrap_or_else(|| "github_actions".to_string());
+                if !OIDC_PROVIDERS.contains(&ci.as_str()) {
+                    anyhow::bail!(
+                        "heph.auth.gcp_workload_identity: `ci` must be one of {OIDC_PROVIDERS:?}, \
+                         got {ci:?}"
+                    );
+                }
                 let mut out = HashMap::from([
                     ("kind".to_string(), s("oidc")),
                     ("provider".to_string(), s(ci)),
                     ("audience".to_string(), s(oidc_audience)),
-                    ("present".to_string(), gcp_helper(sts_audience, impersonate)),
                 ]);
                 apply_common(&mut out, args);
+                // After `apply_common`, so a `present` passed by a caller the
+                // signature does not hold (a plugin, through the registry)
+                // cannot replace the one derived here.
+                out.insert("present".to_string(), gcp_helper(sts_audience, impersonate));
                 Ok(Value::Map(out))
             },
         ),
@@ -819,19 +833,25 @@ fn gcp_wif_audiences(provider: &str) -> anyhow::Result<(String, String)> {
     ))
 }
 
-/// One segment of a GCP resource name: non-empty, and nothing that would
-/// change the URL it is put in.
+/// One segment of a GCP resource name: `[a-z0-9-]+`. Project ids and numbers,
+/// pool and provider ids, and `global` are all lowercase letters, digits and
+/// hyphens, and nothing in that set changes the URL the segment is put in (no
+/// `.`/`..` path segment, no `?`, no `/`).
 fn is_resource_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// A service-account email, which lands in the impersonation URL's path.
+/// A service-account email, which lands in the impersonation URL's path:
+/// `<name>@<domain>`, the name a resource id, the domain dot-separated labels
+/// each a resource id (`project.iam.gserviceaccount.com`), so neither half can
+/// be `.` or `..`.
 fn is_service_account(sa: &str) -> bool {
-    sa.split_once('@')
-        .is_some_and(|(name, domain)| is_resource_id(name) && is_resource_id(domain))
+    sa.split_once('@').is_some_and(|(name, domain)| {
+        is_resource_id(name) && domain.contains('.') && domain.split('.').all(is_resource_id)
+    })
 }
 
 #[cfg(test)]
@@ -1344,6 +1364,15 @@ mod tests {
             "projects/1/locations/global/workloadIdentityPools/gh/providers/a?x=1".to_string(),
             "projects/1/locations/global/workloadIdentityPools/gh/providers/a b".to_string(),
             "projects/1/locations/global/workloadIdentityPools/gh/providers/é".to_string(),
+            // Path segments a URL normalizer would collapse, and uppercase,
+            // which no GCP id contains.
+            "projects/./locations/global/workloadIdentityPools/gh/providers/acme".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/../providers/acme".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/..".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/a.b".to_string(),
+            "projects/1/locations/Global/workloadIdentityPools/gh/providers/acme".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/GH/providers/acme".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/a_b".to_string(),
             // A deferred value: an audience selects the token, so it is hashed.
             "${read://infra:wif}".to_string(),
             String::new(),
@@ -1354,7 +1383,23 @@ mod tests {
             assert!(format!("{err:#}").contains("provider"), "{p:?}: {err:#}");
         }
 
-        for sa in ["deployer", "a/b@p.iam", "@p", "d@", "d@p/x"] {
+        for sa in [
+            "deployer",
+            "a/b@p.iam",
+            "@p",
+            "d@",
+            "d@p/x",
+            // No dot in the domain, and `.`/`..` on either side.
+            "d@p",
+            "..@p.iam.gserviceaccount.com",
+            ".@p.iam.gserviceaccount.com",
+            "d@..",
+            "d@p..iam.gserviceaccount.com",
+            "d@.p.iam.gserviceaccount.com",
+            // Uppercase, which no GCP id contains.
+            "Deployer@p.iam.gserviceaccount.com",
+            "d@P.iam.gserviceaccount.com",
+        ] {
             call(
                 "gcp_workload_identity",
                 vec![s(WIF_PROVIDER)],
@@ -1362,6 +1407,51 @@ mod tests {
             )
             .expect_err(&format!("{sa:?} must be refused"));
         }
+        for sa in [
+            "deployer@acme.iam.gserviceaccount.com",
+            "d-1@my-project-42.iam.gserviceaccount.com",
+        ] {
+            call(
+                "gcp_workload_identity",
+                vec![s(WIF_PROVIDER)],
+                &[("service_account", s(sa))],
+            )
+            .unwrap_or_else(|e| panic!("{sa:?} must be accepted: {e:#}"));
+        }
+    }
+
+    /// The signature holds a BUILD file to `ci` in [`OIDC_PROVIDERS`] and
+    /// offers no `present`; a plugin calling through the registry is held to
+    /// neither, so the body enforces both.
+    #[test]
+    fn gcp_workload_identity_holds_a_registry_caller_to_its_signature() {
+        let err = call(
+            "gcp_workload_identity",
+            vec![s(WIF_PROVIDER)],
+            &[("ci", s("gitlab"))],
+        )
+        .expect_err("an unknown ci");
+        assert!(format!("{err:#}").contains("`ci`"), "{err:#}");
+
+        let v = call(
+            "gcp_workload_identity",
+            vec![s(WIF_PROVIDER)],
+            &[(
+                "present",
+                map(vec![("env", map(vec![("X", s("${id_token}"))]))]),
+            )],
+        )
+        .expect("call");
+        let src = SourceDecl::parse(&v).expect("parse");
+        let present = src.present.as_ref().expect("a presentation");
+        assert!(present.env.is_empty(), "the caller's `present` won: {v:?}");
+        assert_eq!(
+            present
+                .helper
+                .as_ref()
+                .map(|h| h.dialect().expect("dialect")),
+            Some(Dialect::Gcp)
+        );
     }
 
     #[test]
