@@ -5,6 +5,7 @@ use crate::plugingo::addr_util::{
 use crate::plugingo::driver_compile::{CompileParams, build_compile_spec};
 use crate::plugingo::factors::Factors;
 use crate::plugingo::listed;
+use crate::plugingo::testify::{self, SuiteRunner};
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hplugin::provider::{Annotations, TargetSpec};
@@ -515,26 +516,89 @@ pub(crate) fn test_annotations(files: &[String]) -> Annotations {
     ])
 }
 
-/// A companion's annotations: a file button and a button per test function.
-pub(crate) fn companion_annotations(companion: Companion, files: &[String]) -> Annotations {
-    let strs = |items: &[&str]| -> Value {
-        Value::List(
-            items
-                .iter()
-                .map(|s| Value::String((*s).to_string()))
-                .collect(),
-        )
-    };
-    let symbols = |label: &str, args: &[&str]| -> Value {
-        Value::Map(HashMap::from([
-            ("label".to_string(), Value::String(label.to_string())),
+fn strs(items: &[&str]) -> Value {
+    Value::List(
+        items
+            .iter()
+            .map(|s| Value::String((*s).to_string()))
+            .collect(),
+    )
+}
+
+fn symbols_value(label: &str, pattern: &str, args: &[&str]) -> Value {
+    Value::Map(HashMap::from([
+        ("label".to_string(), Value::String(label.to_string())),
+        ("pattern".to_string(), Value::String(pattern.to_string())),
+        ("args".to_string(), strs(args)),
+    ]))
+}
+
+fn delve_value() -> Value {
+    Value::Map(HashMap::from([(
+        "protocol".to_string(),
+        Value::String("delve".to_string()),
+    )]))
+}
+
+/// A companion's annotations: a file button and a button per test function,
+/// and, for each testify suite with one runner (`suites`, sorted), a button
+/// per suite method. With no suite, `heph.source` is the one entry, as a
+/// dict; with suites, a list of them, the companion's own first.
+pub(crate) fn companion_annotations(
+    companion: Companion,
+    files: &[String],
+    suites: &[SuiteRunner],
+) -> Annotations {
+    let own = companion_entry(companion, files);
+    if suites.is_empty() {
+        return Annotations::from([(hannotations::SOURCE_KEY.to_string(), own)]);
+    }
+    let entries = std::iter::once(own)
+        .chain(suites.iter().map(|s| suite_entry(companion, files, s)))
+        .collect();
+    Annotations::from([(hannotations::SOURCE_KEY.to_string(), Value::List(entries))])
+}
+
+/// A suite's entry: symbol buttons only, one per method on
+/// [`testify::method_pattern`], running the runner with testify's own method
+/// filter, `-testify.m`. The label names the suite: a file can hold several.
+fn suite_entry(companion: Companion, files: &[String], s: &SuiteRunner) -> Value {
+    let pattern = testify::method_pattern(&s.suite);
+    let run = format!("^{}$", hannotations::escape_symbol_re(&s.runner));
+    let filter = ["-test.run", run.as_str(), "-testify.m", "^{symbol_re}$"];
+    let fields = match companion.action {
+        CompanionAction::Run => vec![
+            ("action", Value::String("test".to_string())),
+            ("files", files_value(files)),
+            ("scope", Value::String("symbols".to_string())),
             (
-                "pattern".to_string(),
-                Value::String(TEST_FUNC_PATTERN.to_string()),
+                "symbols",
+                symbols_value(&format!("run ({})", s.suite), &pattern, &filter),
             ),
-            ("args".to_string(), strs(args)),
-        ]))
+        ],
+        CompanionAction::Debug => {
+            let args: Vec<&str> = ["--listen=127.0.0.1:{port}", "--"]
+                .into_iter()
+                .chain(filter)
+                .collect();
+            vec![
+                ("action", Value::String("debug".to_string())),
+                ("files", files_value(files)),
+                ("scope", Value::String("symbols".to_string())),
+                (
+                    "symbols",
+                    symbols_value(&format!("debug ({})", s.suite), &pattern, &args),
+                ),
+                ("debug", delve_value()),
+            ]
+        }
     };
+    entry_value(fields)
+}
+
+fn companion_entry(companion: Companion, files: &[String]) -> Value {
+    let symbols =
+        |label: &str, args: &[&str]| -> Value { symbols_value(label, TEST_FUNC_PATTERN, args) };
     let fields = match companion.action {
         CompanionAction::Run => vec![
             ("action", Value::String("test".to_string())),
@@ -558,24 +622,23 @@ pub(crate) fn companion_annotations(companion: Companion, files: &[String]) -> A
                     &["--listen=127.0.0.1:{port}", "--", "-test.run", "^{symbol}$"],
                 ),
             ),
-            (
-                "debug",
-                Value::Map(HashMap::from([(
-                    "protocol".to_string(),
-                    Value::String("delve".to_string()),
-                )])),
-            ),
+            ("debug", delve_value()),
         ],
     };
-    source_annotation(fields)
+    entry_value(fields)
 }
 
 fn source_annotation(fields: Vec<(&str, Value)>) -> Annotations {
-    let entry = fields
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-    Annotations::from([(hannotations::SOURCE_KEY.to_string(), Value::Map(entry))])
+    Annotations::from([(hannotations::SOURCE_KEY.to_string(), entry_value(fields))])
+}
+
+fn entry_value(fields: Vec<(&str, Value)>) -> Value {
+    Value::Map(
+        fields
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    )
 }
 
 /// `files` holds globs: a file name with a glob metacharacter is escaped so
@@ -1688,7 +1751,7 @@ mod tests {
     fn companion_annotations_pass_the_strict_schema() {
         let files = vec!["a_test.go".to_string()];
         for name in COMPANION_NAMES {
-            let a = companion_annotations(companion(name), &files);
+            let a = companion_annotations(companion(name), &files, &[]);
             let entries = source_entry(&a);
             assert_eq!(entries.len(), 1, "{name}");
             let Some(Value::Map(m)) = a.get(hannotations::SOURCE_KEY) else {
@@ -1712,6 +1775,86 @@ mod tests {
                 )),
                 "{name}"
             );
+        }
+    }
+
+    /// Each suite with a runner adds a symbols-only entry after the
+    /// companion's own, in the order given, over the same files: its methods'
+    /// pattern, a label naming the suite, and the runner filtered by
+    /// `-testify.m`; under `debug`, delve's `--listen` first, as the
+    /// companion's own symbol row has it.
+    #[test]
+    fn suite_entries_follow_the_companions_own() {
+        let files = vec!["a_test.go".to_string(), "b[1]_test.go".to_string()];
+        let suites = [
+            SuiteRunner {
+                suite: "ASuite".to_string(),
+                runner: "TestA".to_string(),
+            },
+            SuiteRunner {
+                suite: "BSuite".to_string(),
+                runner: "TestB".to_string(),
+            },
+        ];
+        let s = |v: &[&str]| -> Vec<Value> {
+            v.iter().map(|s| Value::String((*s).to_string())).collect()
+        };
+        for name in COMPANION_NAMES {
+            let a = companion_annotations(companion(name), &files, &suites);
+            let entries = source_entry(&a);
+            assert_eq!(entries.len(), 3, "{name}");
+            let Some(Value::List(raw)) = a.get(hannotations::SOURCE_KEY) else {
+                panic!("{name}: {a:?}");
+            };
+            let mut it = entries.iter().zip(raw);
+            let Some((own, _)) = it.next() else {
+                panic!("{name}: no entry");
+            };
+            assert_eq!(own.scope, hannotations::Scope::Both, "{name}");
+            let debug =
+                Companion::from_name(name).map(|c| c.action) == Some(CompanionAction::Debug);
+            let verb = if debug { "debug" } else { "run" };
+            for ((entry, raw), suite) in it.zip(&suites) {
+                assert_eq!(entry.scope, hannotations::Scope::Symbols, "{name}");
+                assert_eq!(entry.action, own.action, "{name}");
+                assert_eq!(entry.files, own.files, "{name}");
+                assert_eq!(entry.debug.is_some(), debug, "{name}");
+                assert_eq!(
+                    entry.symbol_label(),
+                    format!("{verb} ({})", suite.suite),
+                    "{name}"
+                );
+                let Some(symbols) = &entry.symbols else {
+                    panic!("{name}: no symbols");
+                };
+                assert_eq!(
+                    symbols.pattern_source,
+                    testify::method_pattern(&suite.suite),
+                    "{name}"
+                );
+                let Value::Map(raw) = raw else {
+                    panic!("{name}: {raw:?}");
+                };
+                let Some(Value::Map(raw_symbols)) = raw.get("symbols") else {
+                    panic!("{name}: {raw:?}");
+                };
+                let run = format!("^{}$", suite.runner);
+                let filter = ["-test.run", &run, "-testify.m", "^{symbol_re}$"];
+                let want: Vec<&str> = if debug {
+                    ["--listen=127.0.0.1:{port}", "--"]
+                        .into_iter()
+                        .chain(filter)
+                        .collect()
+                } else {
+                    filter.to_vec()
+                };
+                assert_eq!(
+                    raw_symbols.get("args"),
+                    Some(&Value::List(s(&want))),
+                    "{name}"
+                );
+                assert!(!raw.contains_key("args"), "{name}: no file row args");
+            }
         }
     }
 

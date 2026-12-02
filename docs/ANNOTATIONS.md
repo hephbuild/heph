@@ -493,6 +493,55 @@ for its own. `heph validate` has no dedicated warning for this (user
 decision); its listed-facts check reports the shadowed name as `NotResolver`,
 as it does when a BUILD file shadows `build`.
 
+### testify suites
+
+A [testify](https://github.com/stretchr/testify) suite's methods
+(`func (s *FooSuite) TestX()`) are not test functions: `go test` reaches them
+through a runner, `func TestFoo(t *testing.T) { suite.Run(t, new(FooSuite)) }`,
+and runs one of them with `-test.run '^TestFoo$' -testify.m '^TestX$'`. So a
+companion whose test binary runs suites carries one more `heph.source` entry
+per suite, after its own (the value is then a list):
+
+| Companion | Per-method button, label `run (FooSuite)` / `debug (FooSuite)` |
+|---|---|
+| `test_run` / `xtest_run` | `-test.run '^TestFoo$' -testify.m '^<Method>$'` |
+| `test_debug` / `xtest_debug` | `--listen=127.0.0.1:{port} -- -test.run '^TestFoo$' -testify.m '^<Method>$'` |
+
+The entry is `scope = "symbols"` over the binary's test files, with the
+pattern `^func\s*\(\s*(?:\w+\s+)?\*?\s*FooSuite(?:\[[^\]]*\])?\s*\)\s*(Test\w*)\s*\(`:
+pointer and value receivers, named or not, and a generic suite's type
+parameters. Every `Test`-prefixed method matches, as testify runs every one
+(`Testify` too); one that takes arguments matches as well, and testify fails
+it when it runs.
+
+**The gate.** Only a test binary whose `go list` imports
+(`TestImports` for `test_*`, `XTestImports` for `xtest_*`) name
+`github.com/stretchr/testify/suite` is looked at; every other package's
+companions are built without reading a file. A first-party binary that
+passes the gate has its test files read from the package directory when the
+companion is resolved. What is read reaches the annotations only, never a
+hash (I1/I2), and `:test` and `build_test` are untouched.
+
+**The runner scan.** A runner is a top-level `func TestR(t *testing.T)` (any
+parameter name) whose body calls `suite.Run(<t>, new(S))`, `&S{…}` or
+`S{…}`, under whatever name the file imports `suite` as; comments and string
+literals are not read. It is lexical, and conservative:
+
+- a suite run by **two** test functions gets no button: which one to run is
+  a guess;
+- a suite built by a **helper** (`suite.Run(t, newFooSuite())`) or held in a
+  **variable** gets no button: the scan does not follow it;
+- a **dot-imported** `suite`, a suite of **another package**
+  (`new(other.S)`), and `suite.Run` outside a `Test…` function get none;
+- a runner that runs two suites runs `-testify.m` over both, so a method
+  name the two share runs in each.
+
+Such a suite's methods are simply without buttons; the runner keeps its own
+per-test button, which runs the whole suite. There is no `--explain` reason
+for the missing ones yet (`heph inspect file --explain` lists no skip for
+them), and a file that cannot be read when the companion resolves costs the
+suite buttons with a warning, never the companion.
+
 ### Delve
 
 `test_debug` and `xtest_debug` run the test binary under delve, never the

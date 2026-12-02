@@ -20,6 +20,7 @@ use crate::plugingo::target_lib;
 use crate::plugingo::target_modfiles;
 use crate::plugingo::target_std;
 use crate::plugingo::target_test;
+use crate::plugingo::testify;
 use crate::plugingo::thirdparty;
 use crate::plugingo::toolchain;
 use crate::plugingo::variant;
@@ -1919,6 +1920,51 @@ fn test_response(
     checked_response(spec, target_test::test_annotations(files))
 }
 
+/// The testify suites of one test binary that have a single runner, for its
+/// companions' per-method buttons (see [`testify`]). Only a first-party
+/// package whose binary imports testify's `suite` is read: its test `files`,
+/// from the package directory, off the async workers.
+///
+/// What is read reaches only annotations, which never reach a hash. A file
+/// that cannot be read (gone since `go list` read it, over the scan cap)
+/// costs the suite buttons, never the companion: a warning, and none.
+async fn testify_suites(
+    kind: &GoPackageKind,
+    imports: &[String],
+    files: &[String],
+) -> Vec<testify::SuiteRunner> {
+    let GoPackageKind::FirstParty { src_dir, .. } = kind else {
+        return Vec::new();
+    };
+    if !testify::imports_suite(imports) {
+        return Vec::new();
+    }
+    let paths: Vec<PathBuf> = files.iter().map(|f| src_dir.join(f)).collect();
+    let scanned = hcore::blocking::run(move || -> anyhow::Result<_> {
+        let texts = paths
+            .iter()
+            .map(|p| match hannotations::read_file_capped(p)? {
+                hannotations::FileText::Text(bytes) => {
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                hannotations::FileText::TooLarge { size, cap } => {
+                    anyhow::bail!("{} is {size} bytes, over the {cap}-byte cap", p.display())
+                }
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(testify::suite_runners(texts.iter().map(String::as_str)))
+    })
+    .await;
+    scanned.unwrap_or_else(|e| {
+        tracing::warn!(
+            dir = %src_dir.display(),
+            error = %format!("{e:#}"),
+            "go: testify suites not scanned; their methods get no buttons",
+        );
+        Vec::new()
+    })
+}
+
 /// The spec with annotations plugin-go wrote, held to the strict schema: they
 /// never pass through BUILD evaluation, so this is their only check before
 /// the editor reads them.
@@ -3099,14 +3145,15 @@ impl ProviderInner {
                 let Some(companion) = target_test::Companion::from_name(name) else {
                     return Err(GetError::NotFound);
                 };
-                let files = if companion.xtest {
-                    &pkg.xtest_go_files
+                let (files, imports) = if companion.xtest {
+                    (&pkg.xtest_go_files, &pkg.xtest_imports)
                 } else {
-                    &pkg.test_go_files
+                    (&pkg.test_go_files, &pkg.test_imports)
                 };
                 if files.is_empty() {
                     return Err(GetError::NotFound);
                 }
+                let suites = testify_suites(&kind, imports, files).await;
                 let build_test_addr =
                     self.make_addr_with_name(&addr.package, companion.build_name(), &vref);
                 let data_query_addr = go_test_data_query_addr(addr.package.as_str());
@@ -3119,7 +3166,10 @@ impl ProviderInner {
                     &data_query_addr,
                     &test_env,
                 );
-                checked_response(spec, target_test::companion_annotations(companion, files))
+                checked_response(
+                    spec,
+                    target_test::companion_annotations(companion, files, &suites),
+                )
             }
             // `embed` / `embed_test` / `embed_xtest` targets are gone — the
             // `go_compile` driver resolves the embedcfg in-process. They are also

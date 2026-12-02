@@ -720,6 +720,148 @@ async fn go_file_open_runs_golist_at_most_once_per_package() -> anyhow::Result<(
     Ok(())
 }
 
+// ---- testify suites ----
+
+/// A symbol button the resolver makes on a file: its row's target name, its
+/// label, the symbol, and the argv after the command's `--` (the companion's
+/// args).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Button {
+    target: String,
+    label: String,
+    symbol: String,
+    args: Vec<String>,
+}
+
+/// Every symbol button the resolver makes on `path`, as an editor opening it
+/// gets them.
+async fn buttons(ws: &htestkit::Workspace, path: &str) -> anyhow::Result<Vec<Button>> {
+    let actions = Arc::clone(&ws.engine)
+        .file_actions(ws.engine.new_state(), ws.dir.path(), Path::new(path), None)
+        .await?;
+    let mut out = Vec::new();
+    for row in actions.rows {
+        let target = parse_addr(&row.addr)?.name.clone();
+        for s in row.symbols {
+            let args = s
+                .command
+                .iter()
+                .position(|a| a == "--")
+                .and_then(|i| s.command.get(i + 1..))
+                .unwrap_or_default()
+                .to_vec();
+            out.push(Button {
+                target: target.clone(),
+                label: s.label,
+                symbol: s.name,
+                args,
+            });
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The (target, label, symbol) of the buttons labelled with a suite.
+fn suite_buttons(buttons: &[Button]) -> Vec<(&str, &str, &str)> {
+    buttons
+        .iter()
+        .filter(|b| b.label.ends_with(')'))
+        .map(|b| (b.target.as_str(), b.label.as_str(), b.symbol.as_str()))
+        .collect()
+}
+
+// O17: a testify suite with one runner gets a button per method on the
+// companions of its own test binary, labelled with the suite, whichever file
+// of the binary the runner is in. A suite built by a helper (`OrphanSuite`)
+// or run by two test functions (`TwiceSuite`) gets none; the external
+// binary's suite (`ExtSuite`) is on `xtest_*` only.
+#[tokio::test]
+async fn go_testify_suite_methods_get_buttons() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("companions")?)?;
+
+    let internal = buttons(&ws, "suites/math_test.go").await?;
+    assert_eq!(
+        suite_buttons(&internal),
+        [
+            ("test_debug", "debug (MathSuite)", "TestAdd"),
+            ("test_debug", "debug (MathSuite)", "TestAddZero"),
+            ("test_run", "run (MathSuite)", "TestAdd"),
+            ("test_run", "run (MathSuite)", "TestAddZero"),
+        ],
+        "{internal:#?}"
+    );
+    // The runners keep their own per-test buttons.
+    for runner in ["TestOrphan", "TestTwiceA", "TestPlain"] {
+        assert!(
+            internal
+                .iter()
+                .any(|b| b.target == "test_run" && b.label == "run test" && b.symbol == runner),
+            "{runner}: {internal:#?}"
+        );
+    }
+
+    let external = buttons(&ws, "suites/suites_ext_test.go").await?;
+    assert_eq!(
+        suite_buttons(&external),
+        [
+            ("xtest_debug", "debug (ExtSuite)", "TestExtAdd"),
+            ("xtest_run", "run (ExtSuite)", "TestExtAdd"),
+        ],
+        "{external:#?}"
+    );
+
+    // A package without testify keeps its single entry.
+    let plain = buttons(&ws, "pay/pay_test.go").await?;
+    assert!(suite_buttons(&plain).is_empty(), "{plain:#?}");
+    Ok(())
+}
+
+// A suite method's button, run through `:test_run`, runs that method alone:
+// `-testify.m` is anchored, so `TestAddZero` stays out, and `-test.run` names
+// the runner, so no other test runs. The debug row's args after delve's `--`
+// are the same filter.
+#[tokio::test]
+async fn go_testify_symbol_row_runs_one_method() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("companions")?)?;
+    let all = buttons(&ws, "suites/math_test.go").await?;
+    let button = |target: &str| {
+        all.iter()
+            .find(|b| b.target == target && b.symbol == "TestAdd" && b.label.ends_with(')'))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no {target} button for TestAdd: {all:#?}"))
+    };
+    let run = button("test_run")?;
+    assert_eq!(
+        run.args,
+        ["-test.run", "^TestMath$", "-testify.m", "^TestAdd$"]
+    );
+    let debug = button("test_debug")?;
+    let after_delve = match debug.args.iter().position(|a| a == "--") {
+        Some(i) => &debug.args[i + 1..],
+        None => anyhow::bail!("no `--` in {:?}", debug.args),
+    };
+    assert_eq!(after_delve, run.args.as_slice());
+
+    let addr = "//suites:test_run@v=host";
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("one");
+    let argv: Vec<&str> = run.args.iter().map(String::as_str).collect();
+    assert_eq!(invoke(&ws, addr, &argv, &out, &[]).await?, Exit::Code(0));
+    assert_eq!(recorded(&out), ["MathSuite.TestAdd"]);
+
+    // Not vacuous: unfiltered, the other method and the other tests run too.
+    let out = tmp.path().join("all");
+    assert_eq!(invoke(&ws, addr, &[], &out, &[]).await?, Exit::Code(0));
+    let ran = recorded(&out);
+    for line in ["MathSuite.TestAddZero", "TestPlain"] {
+        assert!(ran.iter().any(|l| l == line), "{line}: {ran:?}");
+    }
+    Ok(())
+}
+
 // ---- test_debug and delve ----
 
 /// The package of plugin-go's pinned delve: `@heph/go/dlv/<version>`.

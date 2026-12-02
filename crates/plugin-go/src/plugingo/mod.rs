@@ -27,6 +27,7 @@ mod target_lib;
 mod target_modfiles;
 mod target_std;
 mod target_test;
+mod testify;
 mod thirdparty;
 mod tool_log;
 mod toolchain;
