@@ -3914,6 +3914,13 @@ struct FakeState {
     rows: Vec<Value>,
     stats: usize,
     snapshots: std::collections::HashMap<String, usize>,
+    /// The next `stat` panics, killing the poller thread.
+    panic_on_stat: bool,
+}
+
+/// What a buggy session reader does: the poller thread dies.
+fn reader_panics() -> ! {
+    panic!("the session reader panicked")
 }
 
 /// An [`LspSessions`] held in memory, counting every read.
@@ -3936,6 +3943,11 @@ impl LspSessions for FakeSessions {
 
     fn stat(&self) -> anyhow::Result<Vec<LspSessionStat>> {
         let mut s = self.state.lock().expect("fake lock");
+        if s.panic_on_stat {
+            // Released before the panic, so the lock is not poisoned.
+            drop(s);
+            reader_panics();
+        }
         s.stats += 1;
         self.polled.notify_all();
         Ok(s.sessions
@@ -4396,4 +4408,33 @@ fn lsp_session_poller_stops_on_shutdown() {
     let polls = fake.stats();
     timer.elapse();
     assert_eq!(fake.stats(), polls, "nothing is read after exit");
+}
+
+#[test]
+fn lsp_session_poller_death_ends_progress() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(kinds(&lsp.progress_on("heph/session/a")), ["begin"]);
+
+    // The poller dies with `a` shown: no view says `a` ended, so the item
+    // would spin in the editor until it restarts the server.
+    fake.state.lock().expect("fake lock").panic_on_stat = true;
+    timer.elapse();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while kinds(&lsp.progress_on("heph/session/a")) != ["begin", "end"] {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the poller died and the progress never ended: {:?}",
+            lsp.progress
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        lsp.barrier();
+    }
+    // The server outlives its poller.
+    assert_eq!(lsp.request("heph/sessions", Value::Null), json!([]));
+    lsp.shutdown_and_exit().expect("clean exit");
 }
