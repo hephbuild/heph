@@ -171,10 +171,28 @@ left out when it would be empty.
 
 ## Listing
 
-Address completion (`//pkg`, `//pkg:name`) and the `Listed targets` container
-list through the engine (`LspEngine::list_packages` / `list_targets`), so
-every provider answers, as `heph query` would. A package with no BUILD file
-completes.
+Address completion (`//pkg`, `//pkg:name`, `:name`), the `Listed targets`
+container and `heph/packageTargets` list through the engine
+(`LspEngine::list_packages` / `list_targets`), so every provider answers, as
+`heph query` would. A package with no BUILD file completes.
+
+- **Targets that resolve, not candidates.** A provider's `list` is a candidate
+  set: go lists `build` for every variant of a library and `test` in every
+  package, and `get` declines the ones `go list` rules out. `list_targets`
+  resolves each candidate's spec (`Engine::query_existing`) and keeps the ones
+  that exist, so every site above offers only addresses a build would accept.
+  A candidate whose `get` says it does not exist is dropped silently; one
+  whose `get` fails is dropped and logged with the provider skips (`lsp:
+  listing skipped a provider or a target that failed to resolve`). The
+  completion sites share the one listing, so completion pays the same price
+  as the outline: offering an address `get` declines would complete a
+  dependency the build then rejects.
+- **The cost** is a `get` per listed target, on top of the listing. For a
+  BUILD file that is a lookup in the package's evaluation; for a go package
+  it is building `_golist` (one `go list` per variant, a cache hit once
+  built) before the first of its targets resolves. That `go list` is the
+  seconds `$/progress` reports, and the cache below keeps it to one listing
+  per package per save.
 
 - **Cached.** Each answer is reused for 2 seconds (`RunOptions.listing_ttl`):
   per package for targets, per directory for packages (`//tools/he` and
@@ -199,9 +217,9 @@ result or errors breaks the extension; add a field rather than change one.
 
 ### `heph/packageTargets`
 
-Every provider's targets in one package, for a view that lists a folder's
-targets. The package need not have a BUILD file: that is the point of the
-request.
+Every provider's targets in one package that resolve (see "Listing"), for a
+view that lists a folder's targets and copies their addresses. The package
+need not have a BUILD file: that is the point of the request.
 
 - **Params:** `{ "uri": "<file or folder URI>", "workDoneToken"?: <token> }`.
 - **Package:** the server works it out, since an extension's workspace folder

@@ -74,20 +74,35 @@ impl hplugin::lsp::LspEngine for EngineLsp {
         Ok(packages)
     }
 
-    /// `heph query //<package>:` on a request of its own. A provider that
-    /// cannot list the package is skipped, not fatal, as in shell completion:
-    /// the other providers' targets are still worth offering. The skips are
-    /// logged, since they are the only explanation for a short list.
+    /// `heph query //<package>:` on a request of its own, keeping only the
+    /// targets that resolve: a provider's listing is a candidate set (go lists
+    /// `build` for every variant and `test` in every package, and `get`
+    /// declines what `go list` rules out), and every site this feeds presents
+    /// a name as a real target. So each candidate's spec is resolved
+    /// ([`Engine::query_existing`]); one that does not exist is dropped.
+    ///
+    /// A provider that cannot list the package, or a candidate whose `get`
+    /// fails, is skipped, not fatal, as in shell completion: the other
+    /// targets are still worth offering. The skips are logged, since they are
+    /// the only explanation for a short list.
     fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>> {
         let m = Matcher::Package(PkgBuf::from(package));
         let gaps = Gaps::new(format!("//{package}"));
         let rs = self.engine.new_state();
-        let walk = Arc::clone(&self.engine).query(rs, &m, Discovery::KeepGoing(Arc::clone(&gaps)));
+        let walk = Arc::clone(&self.engine).query_existing(
+            rs,
+            &m,
+            Discovery::KeepGoing(Arc::clone(&gaps)),
+        );
         let mut names: Vec<String> =
             futures::executor::block_on(walk.map_ok(|addr| addr.name.clone()).try_collect())
                 .with_context(|| format!("listing the targets of //{package}"))?;
         if !gaps.is_empty() {
-            tracing::warn!(package, gaps = ?gaps.report(), "lsp: listing skipped a provider");
+            tracing::warn!(
+                package,
+                gaps = ?gaps.report(),
+                "lsp: listing skipped a provider or a target that failed to resolve"
+            );
         }
         names.sort_unstable();
         names.dedup();
