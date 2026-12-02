@@ -111,11 +111,22 @@ impl Ws {
 
     /// [`Self::engine`], with `extra` registering more before it is shared.
     fn engine_with(&self, extra: impl FnOnce(&mut Engine)) -> Arc<Engine> {
+        self.engine_around(|_| {}, extra)
+    }
+
+    /// [`Self::engine_with`], with `first` registering before the builtins,
+    /// so a provider it adds is the first one every `get` asks.
+    fn engine_around(
+        &self,
+        first: impl FnOnce(&mut Engine),
+        extra: impl FnOnce(&mut Engine),
+    ) -> Arc<Engine> {
         let root = self.dir.path();
         let file = config_yaml::load_from_root(root).expect("load .hephconfig");
         let config = file.resolve(root).expect("resolve config");
         let home = config.home_dir.to_path_buf();
         let mut e = Engine::new(config).expect("engine");
+        first(&mut e);
         bootstrap::register_builtin_plugins(&mut e, &home).expect("builtin plugins");
         bootstrap::register_builtin_factories_with(&mut e, &home, self.shadowed.clone())
             .expect("builtin factories");
@@ -999,4 +1010,59 @@ async fn driver_kwargs_reach_no_target_def() {
         assert_eq!(spec, &first.1, "{label}: spec, against {}", first.0);
         assert_eq!(hash, &first.2, "{label}: def hash, against {}", first.0);
     }
+}
+
+/// The check targets are listed in every BUILD package with their
+/// annotation keys known (none), as the package's own targets are: resolving
+/// a file of a BUILD package with the checks on `get`s only its annotated
+/// targets, and its listing is trusted (no `no_listed_facts` skip). With the
+/// checks' keys unknown, each check was a shrug: `get` three times per
+/// package, and the whole package reported as untrusted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspect_file_trusts_the_check_targets_listing() {
+    use heph::engine::fault_provider::{FaultProvider, Faults};
+    let ws = Ws::new(
+        &[
+            (
+                "pkg/BUILD",
+                concat!(
+                    r#"target(name = "a", driver = "bash", run = "true", out = "o.txt", "#,
+                    r#"annotations = {"heph.source": {"action": "test", "files": ["*.go"]}})"#,
+                    "\n",
+                    r#"target(name = "plain", driver = "bash", run = "true", out = "o.txt")"#,
+                    "\n",
+                ),
+            ),
+            ("pkg/x.go", "package pkg\n"),
+        ],
+        "",
+    );
+    // Lists nothing and answers no `get`, but is asked first: every `get` is
+    // logged here before the buildfile provider answers it.
+    let spy = FaultProvider::new(vec![], Faults::default()).expect("spy provider");
+    let gets = spy.gets();
+    let engine = ws.engine_around(
+        |e| e.register_provider(move |_| Box::new(spy)).expect("spy"),
+        |_| {},
+    );
+    let root = ws.dir.path();
+    let a = Arc::clone(&engine)
+        .file_actions(
+            engine.new_state(),
+            root,
+            std::path::Path::new("pkg/x.go"),
+            None,
+        )
+        .await
+        .expect("file actions");
+    let reasons: Vec<&str> = a.skipped.iter().map(|s| s.reason()).collect();
+    assert!(reasons.is_empty(), "{:?}", a.skipped);
+    let rows: Vec<(&str, &str)> = a
+        .rows
+        .iter()
+        .map(|r| (r.addr.as_str(), r.action.as_str()))
+        .collect();
+    assert_eq!(rows, [("//pkg:a", "test")]);
+    let got: Vec<String> = gets.addrs().iter().map(|a| a.format()).collect();
+    assert_eq!(got, ["//pkg:a"]);
 }

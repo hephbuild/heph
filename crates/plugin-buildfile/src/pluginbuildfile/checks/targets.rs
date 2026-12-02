@@ -78,12 +78,16 @@ impl CheckKind {
     }
 
     /// What `list` reports for this kind without building its spec. Every
-    /// field is known, and held to the spec and def by a test.
+    /// field is known, and held to the spec and def by a test. A check
+    /// carries no annotations (`get` answers it with none): left unknown,
+    /// the three checks every BUILD package lists would each be `get` by
+    /// an annotation query, and mark the whole package's listing untrusted.
     pub(crate) fn facts(self) -> ListedFacts {
         ListedFacts::default()
             .with_labels(self.labels().iter().copied())
             .with_driver(self.driver())
             .with_has_codegen(self.has_codegen())
+            .with_annotation_keys(std::iter::empty::<String>())
     }
 }
 

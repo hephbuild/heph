@@ -2114,7 +2114,8 @@ provider_state(provider = "go", root = "src", strict = True)
     }
 
     /// Every fact `list` reports for a check equals what `get` and the
-    /// driver's `parse` give: the labels and driver from the spec, and
+    /// driver's `parse` give: the annotation keys beside the spec (none),
+    /// the labels and driver from the spec, and
     /// `has_codegen` from whether the def has an `in_place` output.
     #[tokio::test]
     async fn check_listed_facts_equal_spec_and_def() {
@@ -2127,10 +2128,17 @@ provider_state(provider = "go", root = "src", strict = True)
             true,
         );
         for entry in listed(&provider, "pkg").await {
-            let spec = get_check(&provider, "pkg", &entry.addr.name)
+            let resp = get_check(&provider, "pkg", &entry.addr.name)
                 .await
-                .expect("get")
-                .target_spec;
+                .expect("get");
+            let keys: Vec<String> = resp.annotations.keys().cloned().collect();
+            assert_eq!(
+                entry.facts.annotation_keys(),
+                Some(&keys[..]),
+                "{}",
+                entry.addr.name
+            );
+            let spec = resp.target_spec;
             let mut labels = spec.labels.clone();
             labels.sort();
             assert_eq!(entry.facts.labels(), Some(&labels[..]));
