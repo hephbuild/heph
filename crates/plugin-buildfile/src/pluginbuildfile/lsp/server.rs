@@ -465,8 +465,11 @@ impl Server<'_> {
                 recv(views) -> view => {
                     match view {
                         Ok(view) => self.show_sessions(view),
-                        // The poller is gone: no more views.
+                        // The poller is gone (it panicked): no more views, so
+                        // end every item it showed rather than leave them
+                        // spinning.
                         Err(_) => {
+                            self.show_sessions(Vec::new());
                             if let Some(mut p) = self.poller.take() {
                                 p.stop();
                             }
