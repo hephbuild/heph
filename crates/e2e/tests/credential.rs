@@ -55,6 +55,18 @@ impl Drop for EnvVar {
     }
 }
 
+/// Held by every test that sets a CI OIDC variable or relies on none being
+/// set. Those variables are shared: the chain reads `HEPH_OIDC_TOKEN*` and
+/// `ACTIONS_ID_TOKEN_REQUEST_*` by name, so two such tests running as threads
+/// of one `cargo test` process see each other's endpoint. nextest's process per
+/// test never races; a plain `cargo test` did. Taken before any `EnvVar`, so it
+/// is released after them.
+static OIDC_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn oidc_env() -> tokio::sync::MutexGuard<'static, ()> {
+    OIDC_ENV.lock().await
+}
+
 async fn def_hash(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Result<Vec<u8>> {
     let addr = heph::htaddr::parse_addr(addr)?;
     let def = Arc::clone(engine)
@@ -445,6 +457,7 @@ target(name = "b", driver = "auth.credential",
 #[tokio::test]
 async fn the_first_applicable_source_wins_and_its_material_reaches_the_target() -> anyhow::Result<()>
 {
+    let _oidc = oidc_env().await;
     let _guard = EnvVar::set("HEPH_E2E_CRED_TOKEN", "sekrit-token-value");
     let ws = Workspace::new();
     ws.write_build_file(
@@ -478,6 +491,7 @@ target(
 /// walk, with the fix attached to the line that failed.
 #[tokio::test]
 async fn a_chain_that_applies_nowhere_prints_the_walk_and_the_fix() -> anyhow::Result<()> {
+    let _oidc = oidc_env().await;
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
@@ -982,6 +996,7 @@ async fn a_passthrough_with_a_missing_path_is_skipped() -> anyhow::Result<()> {
 /// heph can find it. Deliberately generic — a provider list has no end.
 #[tokio::test]
 async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Result<()> {
+    let _oidc = oidc_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let token = dir.path().join("token");
     // A trailing newline is what every CI system writes.
@@ -1263,6 +1278,7 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
 /// token pinned at start.
 #[tokio::test]
 async fn the_gcp_helper_keeps_the_adc_and_token_file_names() -> anyhow::Result<()> {
+    let _oidc = oidc_env().await;
     let _guard = EnvVar::set("HEPH_OIDC_TOKEN", "pinned-oidc-token-value");
     let ws = Workspace::new();
     ws.write_build_file(
@@ -1293,6 +1309,7 @@ async fn the_gcp_helper_keeps_the_adc_and_token_file_names() -> anyhow::Result<(
 /// is read from its `exp` claim.
 #[tokio::test]
 async fn gcp_workload_identity_presents_a_refreshing_external_account() -> anyhow::Result<()> {
+    let _oidc = oidc_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let token = dir.path().join("token");
     // `{"alg":"none"}` . `{"exp":4102444800}` . sig — 2100-01-01.
@@ -1403,6 +1420,7 @@ fn logs_containing(ws: &Workspace, needle: &str) -> Vec<String> {
 #[tokio::test]
 async fn the_ci_request_token_in_a_pin_is_scrubbed_from_the_log() -> anyhow::Result<()> {
     const REQUEST_TOKEN: &str = "gha-job-scoped-request-token-0123456789";
+    let _oidc = oidc_env().await;
     let url = serve_github_oidc(future_jwt("sig"));
     let _url = EnvVar::set("ACTIONS_ID_TOKEN_REQUEST_URL", &url);
     let _token = EnvVar::set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", REQUEST_TOKEN);
@@ -1433,6 +1451,7 @@ async fn the_ci_request_token_in_a_pin_is_scrubbed_from_the_log() -> anyhow::Res
 /// to the scrub list, so a log that prints the pin keeps the path readable.
 #[tokio::test]
 async fn a_token_file_handle_adds_nothing_to_the_scrub_list() -> anyhow::Result<()> {
+    let _oidc = oidc_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let token = dir.path().join("projected-token-file");
     std::fs::write(&token, future_jwt("sig")).expect("write");
@@ -1462,6 +1481,7 @@ async fn a_token_file_handle_adds_nothing_to_the_scrub_list() -> anyhow::Result<
 /// second process reads the token file again.
 #[tokio::test]
 async fn oidc_material_is_never_left_at_rest() -> anyhow::Result<()> {
+    let _oidc = oidc_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let token = dir.path().join("token");
     let first = future_jwt("first-job");
@@ -1506,6 +1526,8 @@ async fn oidc_material_is_never_left_at_rest() -> anyhow::Result<()> {
 fn the_oidc_refresh_handle_is_read_from_the_host_environment() {
     use hbuiltins::plugincredential::{SourceDecl, SourceKind};
     use heph::engine::credential::OidcRefresh;
+    // Not in a runtime: a plain `#[test]` may block on the lock.
+    let _oidc = OIDC_ENV.blocking_lock();
     fn source(kind: SourceKind) -> SourceDecl {
         SourceDecl {
             kind,
