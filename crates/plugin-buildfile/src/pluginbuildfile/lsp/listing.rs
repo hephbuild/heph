@@ -11,7 +11,7 @@
 //! per-package [`Entries`] cache, kept until a change drops them (D14), and
 //! rendered against the buffer on every call.
 
-use super::entries::{Clock, ENTRIES_CAP, Entries};
+use super::entries::{Clock, ENTRIES_CAP, Entries, Hit};
 use anyhow::Context as _;
 use hannotations::actions::{FileActions, FileRef, Text, render};
 use hplugin::lsp::LspEngine;
@@ -146,10 +146,11 @@ impl Listing {
     /// The file's package entries come from the cache ([`Entries`], D14)
     /// when its directory's owner is cached; otherwise the engine resolves
     /// them under progress like a listing, since that lists the file's
-    /// ancestor packages (and plugin-go's `get` runs `go list`). A failed
-    /// resolution, or a file no package owns, is not cached. The symbol scan
-    /// and substitution ([`render`]) run on every call, against the buffer
-    /// as it is now.
+    /// ancestor packages (and plugin-go's `get` runs `go list`). A directory
+    /// no package owns, and a failed resolution, are cached too, so neither
+    /// re-walks on every request; a cached failure is returned as it was
+    /// first. The symbol scan and substitution ([`render`]) run on every
+    /// call, against the buffer as it is now.
     pub(crate) fn file_actions(
         &self,
         path: &std::path::Path,
@@ -159,18 +160,31 @@ impl Listing {
         let dir = file.dir();
         let cached = self.entries().get(dir, self.clock.now());
         let entries = match cached {
-            Some(e) => Some(e),
+            Some(Hit::Owned(e)) => Some(e),
+            Some(Hit::Unowned) => None,
+            Some(Hit::Failed(e)) => return Err(SharedError(e).into()),
             None => {
                 let resolved = {
                     let _work = self
                         .progress
                         .begin(&format!("Resolving the actions of {}", file.rel));
                     let _rt = self.runtime.enter();
-                    self.engine.package_entries(&file.rel)?
+                    self.engine.package_entries(&file.rel)
                 };
                 // Timed from when it was resolved: the backstop is 60 s of
                 // use, not 60 s minus a slow `go list`.
-                resolved.map(|e| self.entries().insert(dir, e, self.clock.now()))
+                let now = self.clock.now();
+                match resolved {
+                    Ok(Some(e)) => Some(self.entries().insert(dir, e, now)),
+                    Ok(None) => {
+                        self.entries().insert_unowned(dir, now);
+                        None
+                    }
+                    Err(e) => {
+                        let e = self.entries().insert_failed(dir, e, now);
+                        return Err(SharedError(e).into());
+                    }
+                }
             }
         };
         let root = self.engine.root();
@@ -287,6 +301,24 @@ impl Listing {
             },
         );
         Ok(names)
+    }
+}
+
+/// A failed resolution as the entries cache holds it, returned as itself:
+/// its message is the failure's, its causes the failure's causes, so a
+/// cached failure reads exactly as the first one did.
+#[derive(Debug)]
+struct SharedError(Arc<anyhow::Error>);
+
+impl std::fmt::Display for SharedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for SharedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        (**self.0).source()
     }
 }
 

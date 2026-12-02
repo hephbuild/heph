@@ -105,19 +105,28 @@ A lens or `heph/fileActions` request locates the file
 `heph.source` entries (`LspEngine::package_entries`, which is
 `Engine::file_package_entries`), under `$/progress` like a listing. Those
 entries are cached per package (`entries.rs`), so a request on an unchanged
-package lists nothing and reads no target. A failed resolution, or a file no
-package owns, is not cached. The symbol scan and the `{…}` substitution are
-not cached: they run on every request against the buffer as it is.
+package lists nothing and reads no target. The other two answers are cached
+per directory, so a file in neither kind of package re-walks nothing either:
+a directory no package owns, and a resolution that failed (answered as it
+failed the first time, and tried again 10 s after it failed, since a
+provider's failure may be transient). The symbol scan and the `{…}`
+substitution are not cached: they run on every request against the buffer
+as it is.
 
-- **Bounded:** 256 packages, least recently used evicted.
+- **Bounded:** 256 packages, least recently used evicted; 256 unowned and
+  256 failed directories, likewise.
 - **Dropped everywhere** when a file that can shape targets in many
   packages changes: a BUILD file (any of the buildfile provider's patterns;
   a new or removed package moves every file below it), a `*.star` or
   `*.bzl` file, the workspace config (`.hephconfig`, `*.hephconfig`,
   `.hephconfig2`, `*.hephconfig2`), or `go.mod` / `go.sum` / `go.work`.
 - **Dropped for one package** when any other file changes: the package
-  owning its directory, the nearest cached ancestor. A change reaches the
-  server as `textDocument/didSave` or `workspace/didChangeWatchedFiles`.
+  owning its directory, the nearest cached ancestor, located as a lens
+  request locates the file (so a path spelled through a link to the root
+  drops the same entry). The same change drops every unowned directory at
+  or below the file's own (a package there could now own it) and every
+  failed one. A change reaches the server as `textDocument/didSave` or
+  `workspace/didChangeWatchedFiles`.
 - **Watchers:** on `initialized`, heph registers
   `workspace/didChangeWatchedFiles` for `**/<pattern>` of each BUILD
   pattern plus the globs above, only when the client declares

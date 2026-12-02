@@ -4723,6 +4723,82 @@ fn lsp_codelens_symlinked_workspace_folder() {
     assert_eq!(lsp.listed.action_calls(), 3);
 }
 
+/// D14: a file no package owns is cached as unowned, per directory, so
+/// repeated lens requests on it resolve once. A change in that directory or
+/// above it drops the answer (a new package there could own it); a change
+/// beside it does not.
+#[test]
+fn lsp_codelens_unowned_file_is_cached() {
+    let mut lsp = Lsp::new();
+    lsp.initialize_with(watching_client());
+    for _ in 0..3 {
+        assert!(lsp.lens_on("loose/x_test.go").is_empty());
+    }
+    assert!(lsp.lens_on("loose/y_test.go").is_empty());
+    assert_eq!(lsp.listed.action_calls(), 1, "one resolution per directory");
+
+    lsp.save("other/z.go");
+    assert_eq!(lsp.refreshes(), 0, "a change beside it keeps it");
+    lsp.lens_on("loose/x_test.go");
+    assert_eq!(lsp.listed.action_calls(), 1);
+
+    lsp.save("loose/z.go");
+    assert_eq!(lsp.refreshes(), 1, "a change in its directory drops it");
+    lsp.lens_on("loose/x_test.go");
+    assert_eq!(lsp.listed.action_calls(), 2);
+
+    lsp.save("top.go");
+    assert_eq!(lsp.refreshes(), 1, "a change above it drops it");
+    lsp.listed
+        .annotate("loose", "//loose:test", go_test_source());
+    assert_eq!(lsp.lens_on("loose/x_test.go").len(), 3, "now owned");
+    assert_eq!(lsp.listed.action_calls(), 3);
+}
+
+/// D14: a failed resolution is cached too, so repeated lens requests on a
+/// failing package resolve once. It is tried again 10 s after it failed, or
+/// at once after any change on disk; `heph/fileActions` answers the cached
+/// failure as it answered the first.
+#[test]
+fn lsp_codelens_failed_resolution_is_cached() {
+    let clock = TestClock::default();
+    let mut lsp = Lsp::with_clock(&clock);
+    lsp.initialize_with(watching_client());
+    lsp.listed
+        .failing
+        .lock()
+        .expect("listed lock")
+        .push("bad".to_string());
+    for _ in 0..3 {
+        assert!(lsp.lens_on("bad/x_test.go").is_empty());
+    }
+    let err = lsp
+        .request_raw("heph/fileActions", json!({"uri": lsp.uri("bad/x_test.go")}))
+        .response_result
+        .expect_err("the cached failure");
+    assert_eq!(err.code, REQUEST_FAILED, "{err:?}");
+    assert!(
+        err.message.contains("provider `go` failed to list //bad"),
+        "{}",
+        err.message
+    );
+    assert_eq!(lsp.listed.action_calls(), 1, "one resolution");
+
+    clock.advance(9);
+    lsp.lens_on("bad/x_test.go");
+    assert_eq!(lsp.listed.action_calls(), 1, "9 s: still the failure");
+    clock.advance(1);
+    lsp.lens_on("bad/x_test.go");
+    assert_eq!(lsp.listed.action_calls(), 2, "10 s: tried again");
+
+    lsp.listed.failing.lock().expect("listed lock").clear();
+    lsp.listed.annotate("bad", "//bad:test", go_test_source());
+    lsp.save("elsewhere/z.go");
+    assert_eq!(lsp.refreshes(), 1, "any change drops a failure");
+    assert_eq!(lsp.lens_on("bad/x_test.go").len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 3);
+}
+
 /// D14: a client that cannot register watchers re-resolves an entry 60 s
 /// after it was resolved, on the next request; a watching client's entries
 /// do not expire. Read off an injected clock, so nothing sleeps.

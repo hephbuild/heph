@@ -4,10 +4,18 @@
 //! nothing. The symbol scan and substitution are not cached: they re-run on
 //! every request against the buffer as it is, being pure and cheap.
 //!
-//! Bounded by package count ([`ENTRIES_CAP`]), least recently used evicted.
+//! The two other answers a resolution gives are cached too, per directory,
+//! so a file in neither kind of package re-walks nothing either: a directory
+//! no package owns ([`Hit::Unowned`]), and a resolution that failed
+//! ([`Hit::Failed`], also expired [`FAILURE_TTL`] after it failed, since a
+//! provider's failure may be transient).
+//!
+//! Bounded by package count ([`ENTRIES_CAP`]), least recently used evicted;
+//! the unowned and failed directories by [`DIRS_CAP`] each.
 //! Dropped by [`Entries::drop_all`] (a BUILD, `.star`, `.hephconfig` or Go
 //! module file changed) and [`Entries::drop_file`] (any other file: its own
-//! package); for a client that cannot watch files, also expired
+//! package, the unowned directories at or below its own, and every
+//! failure); for a client that cannot watch files, also expired
 //! [`BACKSTOP`] after it was resolved.
 
 use hannotations::actions::PackageEntries;
@@ -19,6 +27,16 @@ use std::time::{Duration, Instant};
 
 /// How many packages' entries the cache holds (O15's proposed cap).
 pub(crate) const ENTRIES_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+
+/// How many unowned directories, and how many failed ones, the cache holds
+/// each, least recently used evicted.
+pub(crate) const DIRS_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+
+/// How long a failed resolution is answered from the cache when no change
+/// drops it first: long enough that a burst of lens requests (one per edit)
+/// resolves once, short enough that a transient failure (a network blip in
+/// `go list`) clears without the user touching a file.
+pub(crate) const FAILURE_TTL: Duration = Duration::from_secs(10);
 
 /// How long an entry lives for a client that cannot register file watchers:
 /// its only refresh, since no change of a file it did not save reaches the
@@ -54,17 +72,32 @@ impl std::fmt::Debug for Clock {
     }
 }
 
-/// The cache: entries per owning package, and the owning package of every
-/// directory a request named a file in.
+/// The cache: entries per owning package, the owning package of every
+/// directory a request named a file in, and the directories whose
+/// resolution found no owner or failed.
 pub(crate) struct Entries {
     packages: LruCache<String, Cached>,
     /// Directory (workspace-relative, `""` the root) → the package owning
     /// its files. Only packages in `packages` are named here: evicting or
     /// dropping a package removes its directories.
     owners: HashMap<String, String>,
+    /// Directory → when its resolution found that no package owns it.
+    unowned: LruCache<String, Instant>,
+    /// Directory → when its resolution failed, and why.
+    failed: LruCache<String, (Instant, Arc<anyhow::Error>)>,
     /// `Some`: entries expire this long after they were resolved (a client
     /// without file watching). `None`: only a change drops them.
     expiry: Option<Duration>,
+}
+
+/// What the cache knows of a directory's files.
+pub(crate) enum Hit {
+    /// Their package's entries.
+    Owned(Arc<PackageEntries>),
+    /// No package owns them.
+    Unowned,
+    /// Resolving their package failed, for this reason.
+    Failed(Arc<anyhow::Error>),
 }
 
 struct Cached {
@@ -79,24 +112,72 @@ impl Entries {
         Entries {
             packages: LruCache::new(cap),
             owners: HashMap::new(),
+            unowned: LruCache::new(DIRS_CAP),
+            failed: LruCache::new(DIRS_CAP),
             expiry,
         }
     }
 
-    /// The entries of the package owning `dir`'s files, when cached and not
-    /// expired at `now`. A hit makes the package the most recently used.
-    pub(crate) fn get(&mut self, dir: &str, now: Instant) -> Option<Arc<PackageEntries>> {
-        let package = self.owners.get(dir)?;
-        let cached = self.packages.get(package)?;
-        if self
-            .expiry
-            .is_some_and(|ttl| now.saturating_duration_since(cached.at) >= ttl)
-        {
-            let package = package.clone();
-            self.remove(&package);
+    /// What is cached for `dir`'s files and not expired at `now`. A hit
+    /// makes its package (or directory) the most recently used.
+    pub(crate) fn get(&mut self, dir: &str, now: Instant) -> Option<Hit> {
+        let expired = |at: Instant, ttl: Option<Duration>| {
+            ttl.is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
+        };
+        if let Some(package) = self.owners.get(dir) {
+            let cached = self.packages.get(package)?;
+            if expired(cached.at, self.expiry) {
+                let package = package.clone();
+                self.remove(&package);
+                return None;
+            }
+            return Some(Hit::Owned(Arc::clone(&cached.entries)));
+        }
+        if let Some(&at) = self.unowned.get(dir) {
+            if expired(at, self.expiry) {
+                self.unowned.pop(dir);
+                return None;
+            }
+            return Some(Hit::Unowned);
+        }
+        let (at, error) = self.failed.get(dir)?;
+        let ttl = self.expiry.map_or(FAILURE_TTL, |e| e.min(FAILURE_TTL));
+        if expired(*at, Some(ttl)) {
+            self.failed.pop(dir);
             return None;
         }
-        Some(Arc::clone(&cached.entries))
+        Some(Hit::Failed(Arc::clone(error)))
+    }
+
+    /// No package owns `dir`'s files, as resolved at `at`.
+    pub(crate) fn insert_unowned(&mut self, dir: &str, at: Instant) {
+        self.disown(dir);
+        self.failed.pop(dir);
+        self.unowned.put(dir.to_string(), at);
+    }
+
+    /// Resolving `dir`'s package failed at `at` with `error`, returned
+    /// shared.
+    pub(crate) fn insert_failed(
+        &mut self,
+        dir: &str,
+        error: anyhow::Error,
+        at: Instant,
+    ) -> Arc<anyhow::Error> {
+        self.disown(dir);
+        self.unowned.pop(dir);
+        let error = Arc::new(error);
+        self.failed.put(dir.to_string(), (at, Arc::clone(&error)));
+        error
+    }
+
+    /// `dir` is no longer owned by the package `owners` names for it.
+    fn disown(&mut self, dir: &str) {
+        if let Some(old) = self.owners.remove(dir)
+            && let Some(c) = self.packages.peek_mut(&old)
+        {
+            c.dirs.retain(|d| d != dir);
+        }
     }
 
     /// `entries`, resolved at `at` for a file in `dir`, as its package's
@@ -110,6 +191,8 @@ impl Entries {
     ) -> Arc<PackageEntries> {
         let package = entries.package.clone();
         let entries = Arc::new(entries);
+        self.unowned.pop(dir);
+        self.failed.pop(dir);
         // `dir` named another package before (one dropped since, or one that
         // expired): it no longer does.
         if let Some(old) = self.owners.get(dir).filter(|p| **p != package)
@@ -138,20 +221,47 @@ impl Entries {
         entries
     }
 
-    /// Drop every package's entries. Whether any were held.
+    /// Drop everything cached. Whether anything was held.
     pub(crate) fn drop_all(&mut self) -> bool {
-        let held = !self.packages.is_empty();
+        let held = !(self.packages.is_empty() && self.unowned.is_empty() && self.failed.is_empty());
         self.packages.clear();
         self.owners.clear();
+        self.unowned.clear();
+        self.failed.clear();
         held
     }
 
-    /// A file in `dir` changed: drop the entries of the package owning it.
-    /// The owner is the nearest ancestor of `dir` (itself included) that is
-    /// a cached package or a directory a request resolved; a farther
-    /// ancestor is dropped only when the owner was never cached, which costs
-    /// a re-listing and never a stale lens. Whether anything was dropped.
+    /// A file in `dir` changed: drop the entries of the package owning it,
+    /// every unowned directory at or below `dir` (a package there could now
+    /// own it), and every failure (which file a failing provider reads is
+    /// unknown). The owner is the nearest ancestor of `dir` (itself
+    /// included) that is a cached package or a directory a request resolved;
+    /// a farther ancestor is dropped only when the owner was never cached,
+    /// which costs a re-listing and never a stale lens. Whether anything was
+    /// dropped.
     pub(crate) fn drop_file(&mut self, dir: &str) -> bool {
+        let mut dropped = !self.failed.is_empty();
+        self.failed.clear();
+        let below: Vec<String> = self
+            .unowned
+            .iter()
+            .map(|(d, _)| d)
+            .filter(|d| {
+                dir.is_empty()
+                    || d.strip_prefix(dir)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .cloned()
+            .collect();
+        for d in below {
+            self.unowned.pop(&d);
+            dropped = true;
+        }
+        self.drop_owner(dir) || dropped
+    }
+
+    /// [`Self::drop_file`]'s walk to the owning package.
+    fn drop_owner(&mut self, dir: &str) -> bool {
         let mut d = dir;
         loop {
             if self.packages.contains(d) {
@@ -217,7 +327,10 @@ mod tests {
         e.insert("a/sub", pkg("a"), now);
         assert_eq!(e.len(), 1);
         assert_eq!(
-            e.get("a/sub", now).map(|p| p.package.clone()),
+            match e.get("a/sub", now) {
+                Some(Hit::Owned(p)) => Some(p.package.clone()),
+                _ => None,
+            },
             Some("a".to_string())
         );
         assert!(e.get("a/other", now).is_none(), "never resolved there");
