@@ -43,6 +43,14 @@ bytes. A laptop resolving through one profile and a runner resolving through a
 federated role in another region would otherwise compute the same input hash and
 serve each other's artifacts.
 
+The profile a *presentation* names is the exception, because it points the other
+way: `heph.auth.aws_process(profile = "ecr")` writes `[profile ecr]` into a
+config heph generates, and the consumer's own hashed command selects it
+(`aws --profile ecr`). The name is a handle for one of the target's credentials.
+Which account sits behind it is that credential's identity, which the contract
+above already keeps out of the output. What stays a selector is a profile in the
+*ambient* config, which picks an account nothing declared.
+
 **How far the vocabulary enforces it.** A presentation accepts exactly three
 keys, so `present = {"region": …}` is rejected outright. A content-selecting
 *value* is not caught: `present = {"env": {"AWS_REGION": "eu-west-1"}}` parses,
@@ -147,6 +155,84 @@ syntax:
 - **heph does not reimplement Okta.** On the laptop it drives `aws sso login`,
   whose browser hop already lands on the corporate identity provider.
 
+### Two AWS accounts on one target
+
+Each AWS credential presents as a named profile, and every AWS credential on a
+target is written into **one** generated config, so `AWS_CONFIG_FILE` is set
+once. Both presets take `profile` (and `default = True`, to be `[default]` as
+well). The CI half writes a web-identity section (`role_arn`,
+`web_identity_token_file`, `role_session_name`) into the same file, so the
+target works the same under OIDC as on a laptop.
+
+```python
+# //auth/BUILD
+ecr = target(
+    name    = "ecr",
+    driver  = "auth.credential",
+    sources = [
+        heph.auth.oidc("github_actions", audience = "sts.amazonaws.com",
+                       present = heph.auth.aws_web_identity(
+                           role = "arn:aws:iam::111111111111:role/ecr-push",
+                           profile = "ecr")),
+        # The repository commits tools/aws/config: an `sso-session` block and
+        # one profile per account. Nobody writes profiles into ~/.aws, and the
+        # SSO session cache under ~/.aws/sso/cache is the CLI's own, shared.
+        heph.auth.exec(["aws", "configure", "export-credentials",
+                        "--profile", "ecr", "--format", "process"],
+                       fields  = {"access_key_id": "AccessKeyId",
+                                  "secret_access_key": "SecretAccessKey",
+                                  "session_token": "SessionToken"},
+                       expires = "Expiration",
+                       env     = {"AWS_CONFIG_FILE": "${workspace}/tools/aws/config"},
+                       login   = [["aws", "sso", "login", "--sso-session", "corp"]],
+                       present = heph.auth.aws_process(profile = "ecr")),
+    ],
+)
+# `env` (profile "env", default = True) is declared the same way.
+
+# //svc/BUILD
+target(
+    name        = "push",
+    driver      = "bash",
+    credentials = [ecr, env],
+    tools       = [terraform],
+    env         = {"AWS_REGION": "eu-west-1"},
+    # provider "aws" { alias = "ecr"  profile = "ecr" }, and the default
+    # provider on `[default]`, which is the `env` credential.
+    run         = "terraform apply -auto-approve",
+    cache       = False,
+)
+```
+
+With named profiles only, a tool must name its profile: `aws --profile ecr`,
+or `profile` on a Terraform provider. `cat "$AWS_CONFIG_FILE"` inside the target
+shows each section under a comment naming its credential's address.
+
+Rules:
+
+- Every source of one credential presents the same AWS profiles. A CI source on
+  `[profile ecr]` beside a laptop source on `[default]` is refused when the
+  credential is parsed, because one target would select a different section in
+  each environment.
+- Two credentials on one target may not claim one profile (`[default]`
+  included). That is refused when the target's credentials are resolved, across
+  every source's presentation, so a clash only the laptop source would hit fails
+  in CI too.
+- A credential that presents an AWS identity through `env` (`AWS_ROLE_ARN`,
+  `AWS_ACCESS_KEY_ID` and the like, which `aws_web_identity` without `profile`
+  does) counts as `[default]`. It may not share a target with any other AWS
+  credential: SDKs read those variables before any profile, so `aws --profile
+  ecr` would use its identity. Give both credentials a `profile`.
+- An `aws` helper may not present those variables in its own `env`.
+- `AWS_PROFILE` is always set: `default` when some credential is `[default]`,
+  otherwise `heph:no-default`, a name no section has, so a tool that names no
+  profile fails rather than reach an identity nothing declared.
+- `AWS_SHARED_CREDENTIALS_FILE` points at an empty file beside the config, so
+  `~/.aws/credentials` cannot shadow a section.
+- Instance metadata (IMDS) on a cloud runner is not blocked. A tool that names
+  no profile and ignores `AWS_PROFILE` can still reach the runner's role, so
+  name the profile.
+
 ## The chain
 
 > A probe answers **"is this source applicable here?"**, not **"will it
@@ -164,13 +250,24 @@ have, which is precisely the class of accident this feature exists to prevent.
 |---|---|---|---|
 | `env` | named variables are set | read them | — |
 | `file` | path exists | read raw, or pick fields out of JSON | — |
-| `exec` | program resolves (inside `runner`) | run argv; parse stdout through a field map | a *list* of argvs |
+| `exec` | program resolves (inside `runner`) | run argv with its `env`; parse stdout through a field map | a *list* of argvs, with the same `env` |
 | `passthrough` | host paths exist | expose them in place | optional |
 | `oidc` | the named CI provider is detected | mint a token for `audience` | — |
 | *an address* | selected by `when` | build it, or delegate to it | delegates |
 
 A bare address in `sources` is a reference; there is no `ref` kind to learn. Every
 source additionally accepts `when`, `credentials`, `present` and `hint`.
+
+`exec`'s `env` sets variables for its command, its `login` and its in-sandbox
+refresh, over the acquire allowlist (see "The security boundary"). Its one
+template token is `${workspace}`, the workspace root, so a source can point a
+vendor CLI at a config the repository commits. `PATH` is refused: the probe
+looks `run[0]` up on the host's (or the runner's) `PATH`, and a source that
+replaced it would run a different program from the one the probe found. `env`
+is part of the declaration, so of the resolution key, and it is keyed rendered,
+so two checkouts sharing one heph home never share material. `env` is the
+command's environment only and is never presented to the consumer: a
+consumer's `AWS_CONFIG_FILE` is the config heph generates for it.
 
 `when` is a **fixed vocabulary** evaluated by heph, deliberately not an expression
 language: `ci`, `ci:<provider>`, `interactive`, `env:NAME`, `os:linux`,
@@ -343,7 +440,7 @@ heph must produce byte-exactly, so each has a pinned conformance test.
 
 | Dialect | How it is presented | Wire shape |
 |---|---|---|
-| `aws` | a config file naming the helper as the profile's `credential_process`, plus `AWS_CONFIG_FILE` | JSON on stdout: `Version` (must be 1), `AccessKeyId`, `SecretAccessKey`, `SessionToken`, RFC 3339 `Expiration` |
+| `aws` | one config file per target, one section per AWS credential (`[default]`, or `[profile <name>]` with `profile`) naming the helper as its `credential_process`, plus `AWS_CONFIG_FILE`. With `role`, the section is a web identity instead and nothing calls back | JSON on stdout: `Version` (must be 1), `AccessKeyId`, `SecretAccessKey`, `SessionToken`, RFC 3339 `Expiration` |
 | `gcp` | an `external_account` file whose `credential_source.executable` names the helper, plus `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1` | JSON on stdout: `version`, `success`, `token_type`, the token, `expiration_time` |
 | `docker` | a generated `DOCKER_CONFIG` directory pointing per-registry at a `docker-credential-heph` shim | the bare registry URL on stdin; `{"ServerURL","Username","Secret"}` on stdout, `Username` = `<token>` for an identity token |
 | `git` | `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, so no gitconfig is written and the developer's own is never touched | `key=value` lines terminated by a blank line, including `password_expiry_utc` |
@@ -424,6 +521,13 @@ looping when the material lives shorter than the wait.
   otherwise), not a user-level directory, so credentials are per checkout and
   `rm -rf .heph` is a logout.
 - **No daemon.** Same reasoning as the local build cache.
+
+An `exec` source's `env` is keyed with `${workspace}` rendered, so two checkouts
+sharing one heph home never share material. The *contents* of the files its
+command reads are not keyed: a committed `tools/aws/config` that changes keeps
+the cached material, as an edited `~/.aws/config` always has. That is an
+accepted exemption. To recover, run `heph auth login --force <addr>`, which
+forgets the cached material, or wait for it to expire.
 
 The key separates *declarations*, not identities. A parent's key is a function of
 what it declares, so material derived under two different tokens that arrived
@@ -639,7 +743,7 @@ restores reproducibility, not access control.
 |---|---|
 | `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. `--json` is an array, one `{addr, state, source, expires_at, login}` per credential; the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
 | `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won. `--json` is `{addr, sources}`, one entry per source in chain order; it exits 0 when nothing applies. |
-| `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
+| `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper` | hidden. Speaks one callback dialect; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
 
@@ -723,7 +827,8 @@ more than is true:
   re-acquire there, and says so rather than guessing. A credential that must
   survive expiry mid-run needs a source that can be re-run from nothing.
 - **An acquire subprocess gets a fixed environment**: `PATH`, `HOME`, `TMPDIR`,
-  `LANG`, `LC_ALL`, `TERM`, plus whatever its own `credentials` present. Not the
+  `LANG`, `LC_ALL`, `TERM`, plus its source's own `env` and whatever its own
+  `credentials` present. Not the
   host's whole environment — that is how a source quietly picks up an identity
   the declaration never mentioned — and not an empty one, which is how a vendor
   CLI fails to find the session the probe just decided was there.
@@ -759,6 +864,9 @@ forced under each and compare — which is a short CI script rather than a flag.
   so referencing it twice does nothing.
 - **Two credentials claiming one variable** on the same consumer are refused, for
   the same reason.
+- **Two credentials claiming one AWS profile** on the same consumer are refused
+  too. Two AWS credentials with *different* profiles are not: they share one
+  generated config, and both carry the same `AWS_CONFIG_FILE`.
 
 ## ABI
 

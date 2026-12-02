@@ -1041,6 +1041,182 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
     Ok(())
 }
 
+/// Two AWS accounts on one target: each credential is a profile in the one
+/// config the target sees. Both used to set `AWS_CONFIG_FILE`, and the run was
+/// refused. The CI half is a web identity in that same file, so a target using
+/// two accounts works under OIDC too, not only on a laptop.
+#[tokio::test]
+async fn two_aws_credentials_are_two_profiles_in_one_config() -> anyhow::Result<()> {
+    let _guard = EnvVar::set("HEPH_E2E_AWS_ECR", "ecr-material");
+    let _guard2 = EnvVar::set("HEPH_E2E_AWS_JWT", "jwt-material");
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "ecr", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_AWS_ECR"])],
+       present = heph.auth.aws_process(profile = "ecr"))
+target(name = "env", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_AWS_JWT"])],
+       present = {"files": {"token": "${heph_e2e_aws_jwt}"},
+                  "helper": {"dialect": "aws", "profile": "env", "default": True,
+                             "role": "arn:aws:iam::222:role/deployer",
+                             "session_name": "ci"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:ecr", "//auth:env"],
+       run = ["cat \"$AWS_CONFIG_FILE\" > o.txt",
+              "test \"$AWS_PROFILE\" = default",
+              "test -f \"$AWS_SHARED_CREDENTIALS_FILE\"",
+              "test ! -s \"$AWS_SHARED_CREDENTIALS_FILE\"",
+              "test \"$(dirname \"$AWS_SHARED_CREDENTIALS_FILE\")\" = \"$(dirname \"$AWS_CONFIG_FILE\")\"",
+              "tok=$(sed -n 's/^web_identity_token_file = //p' o.txt | head -n 1)",
+              "test \"$(cat \"$tok\")\" = jwt-material"])"#,
+    );
+    let cfg = common::artifact_string(&*ws.run("//app:a").await?);
+    let sections: Vec<&str> = cfg.lines().filter(|l| l.starts_with('[')).collect();
+    assert_eq!(
+        sections,
+        ["[default]", "[profile ecr]", "[profile env]"],
+        "{cfg}"
+    );
+    // Each section under its credential's address.
+    let comments: Vec<&str> = cfg.lines().filter(|l| l.starts_with('#')).collect();
+    assert_eq!(
+        comments,
+        ["# //auth:env", "# //auth:ecr", "# //auth:env"],
+        "{cfg}"
+    );
+    // A section's body: from its header to the next comment or header.
+    let section = |header: &str| {
+        cfg.split(header)
+            .nth(1)
+            .and_then(|s| s.split(['[', '#']).next())
+            .unwrap_or_default()
+    };
+    let ecr = section("[profile ecr]");
+    assert!(ecr.contains("credential_process = "), "{cfg}");
+    assert!(ecr.contains("__auth-helper aws --pin "), "{cfg}");
+    // `default = True`: the same section under both names.
+    let default = section("[default]");
+    let env = section("[profile env]");
+    assert_eq!(default, env, "{cfg}");
+    assert!(
+        env.contains("role_arn = arn:aws:iam::222:role/deployer"),
+        "{cfg}"
+    );
+    assert!(env.contains("role_session_name = ci"), "{cfg}");
+    assert!(
+        !env.contains("credential_process"),
+        "a web identity is not a callback: {cfg}"
+    );
+    Ok(())
+}
+
+/// Two credentials claiming one AWS profile are refused when the target's
+/// credentials are resolved, naming both, before anything is acquired.
+#[tokio::test]
+async fn two_aws_credentials_claiming_one_profile_are_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "a", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_NEVER_SET_A"])],
+       present = heph.auth.aws_process(profile = "shared"))
+target(name = "b", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_NEVER_SET_B"])],
+       present = heph.auth.aws_process(profile = "shared"))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:a", "//auth:b"], run = ["true > o.txt"])"#,
+    );
+    let err = expect_err(ws.run("//app:x").await, "one profile, two credentials");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("AWS profile `shared`"), "{msg}");
+    assert!(
+        msg.contains("//auth:a") && msg.contains("//auth:b"),
+        "{msg}"
+    );
+    Ok(())
+}
+
+/// An `exec` source's `env` reaches its command, with `${workspace}` as the
+/// workspace root: a repository can commit the AWS config its credential
+/// command reads, instead of every user writing one into `~/.aws`.
+#[tokio::test]
+async fn an_exec_source_env_reaches_its_command_with_the_workspace_root() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let cfg = ws.dir.path().join("tools/aws/config");
+    std::fs::create_dir_all(cfg.parent().context("parent")?)?;
+    std::fs::write(&cfg, "[sso-session corp]\n")?;
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"%s\"}' \"$AWS_CONFIG_FILE\""],
+           fields = {"token": "t"},
+           env = {"AWS_CONFIG_FILE": "${workspace}/tools/aws/config"})],
+       present = {"env": {"CFG": "${token}"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$CFG\" > o.txt"])"#,
+    );
+    let got = common::artifact_string(&*ws.run("//app:a").await?);
+    assert_eq!(
+        std::fs::canonicalize(&got).with_context(|| format!("{got:?} names a real file"))?,
+        std::fs::canonicalize(&cfg)?,
+        "the command saw the workspace's config"
+    );
+    Ok(())
+}
+
+/// An `exec` source's `env` and a credential presented to its command both
+/// setting one variable is refused, as two credentials on a target are: the
+/// `aws` helper presents `AWS_CONFIG_FILE`, and the source already points it
+/// elsewhere.
+#[tokio::test]
+async fn an_exec_source_env_colliding_with_a_credential_it_names_is_refused() -> anyhow::Result<()>
+{
+    let _guard = EnvVar::set("HEPH_E2E_AWS_SRC_ENV", "src-material");
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "aws", driver = "auth.credential",
+       sources = [heph.auth.env(["HEPH_E2E_AWS_SRC_ENV"])],
+       present = heph.auth.aws_process())
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo '{\"t\":\"x\"}'"],
+           fields = {"token": "t"},
+           env = {"AWS_CONFIG_FILE": "x"},
+           credentials = ["//auth:aws"])],
+       present = {"env": {"CFG": "${token}"}})
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["true > o.txt"])"#,
+    );
+    let err = expect_err(ws.run("//app:a").await, "the source's env collides");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("credential //auth:aws presents `AWS_CONFIG_FILE`, but this source's `env` already sets it"),
+        "{msg}"
+    );
+    Ok(())
+}
+
 /// The GCP helper writes an `external_account` document whose
 /// `credential_source.executable` names the callback — and sets the opt-in
 /// without which no Google SDK will run an executable credential source at all.

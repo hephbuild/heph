@@ -70,6 +70,10 @@ pub(crate) fn helper_ty() -> ParamType {
             ("hosts", strs()),
             ("audience", ParamType::String),
             ("impersonate", ParamType::String),
+            ("profile", ParamType::String),
+            ("default", ParamType::Bool),
+            ("role", ParamType::String),
+            ("session_name", ParamType::String),
         ]),
     ])
 }
@@ -86,6 +90,26 @@ pub(crate) fn presentation_ty() -> ParamType {
         ("files", str_map()),
         ("helper", helper_ty()),
     ])
+}
+
+/// `profile` and `default`, which both AWS presets take.
+fn aws_profile_params() -> Vec<Param> {
+    vec![
+        Param::optional("profile", ParamType::String, Value::Null()),
+        Param::optional("default", ParamType::Bool, Value::Bool(false)),
+    ]
+}
+
+/// The helper fields `profile` and `default` set, when the author passed them.
+fn aws_profile_fields(args: &FnArgs) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    if let Some(p) = opt_str(args, "profile") {
+        out.push(("profile", s(p)));
+    }
+    if let Some(d @ Value::Bool(true)) = args.named.get("default") {
+        out.push(("default", d.clone()));
+    }
+    out
 }
 
 /// The shape a source constructor returns: one struct covering every inline
@@ -109,6 +133,7 @@ pub(crate) fn source_ty() -> ParamType {
         // `parse_login`'s two shapes.
         ("login", ParamType::list(strs())),
         ("runner", ParamType::String),
+        ("env", str_map()),
         ("paths", str_map()),
         ("provider", oidc_provider_ty()),
         ("audience", ParamType::String),
@@ -311,15 +336,21 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::optional("expires", ParamType::String, Value::Null()),
                 Param::optional("login", ParamType::list(strs()), Value::Null()),
                 Param::optional("runner", ParamType::String, Value::Null()),
+                Param::optional("env", str_map(), Value::Null()),
             ],
             "A source running one command whose **stdout** is the credential. Probes \
              that `run[0]` resolves inside `runner`, then runs it there. Stdout is JSON \
              and `fields` maps material field → JSON key (keys may be dotted paths). \
              `login` is a *list* of argvs, because some tools keep more than one login \
              store; `heph auth login` runs them when the probe skips this source or \
-             acquiring from it fails, and `--force` runs them regardless. A command \
-             that writes files is a target, not a source — there is deliberately no \
-             way to name output files here.",
+             acquiring from it fails, and `--force` runs them regardless. `env` sets \
+             variables for the command and its `login` — the command's environment, \
+             not a presentation — and `${workspace}` in a value is the workspace \
+             root, so `env = {\"AWS_CONFIG_FILE\": \"${workspace}/aws/config\"}` points \
+             the CLI at a config the repository commits. `PATH` is refused: the probe \
+             looks the program up on this host's. A command that writes files is a \
+             target, not a source — there is deliberately no way to name output files \
+             here.",
             |args| {
                 let run = positional_strings(args, "exec", "`run`")?;
                 let mut out = HashMap::from([
@@ -329,7 +360,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         Value::List(run.into_iter().map(Value::String).collect()),
                     ),
                 ]);
-                for k in ["fields", "expires", "login", "runner"] {
+                for k in ["fields", "expires", "login", "runner", "env"] {
                     if let Some(v) = args.named.get(k)
                         && !matches!(v, Value::Null())
                     {
@@ -433,33 +464,70 @@ pub fn definitions() -> Vec<PluginFnDef> {
         present_def(
             "aws_process",
             vec![],
-            vec![],
+            aws_profile_params(),
             "Present the credential as an AWS **credential process**: heph writes a \
-             config file naming `heph __auth-helper aws <addr>` as the profile's \
+             config file naming `heph __auth-helper aws <addr>` as a profile's \
              `credential_process`, and points `AWS_CONFIG_FILE` at it. The only AWS \
              shape that survives expiry mid-run, because the SDK re-invokes the helper \
-             whenever it needs a fresh credential.",
-            |_args| Ok(map(vec![("helper", map(vec![("dialect", s("aws"))]))])),
+             whenever it needs a fresh credential. Without `profile` it is \
+             `[default]`. With `profile = \"ecr\"` it is `[profile ecr]`, which the \
+             target selects with `aws --profile ecr`; `default = True` makes it \
+             `[default]` too, which is how to choose what a tool naming no profile \
+             uses. `AWS_PROFILE` is always presented: `default` when some credential \
+             is `[default]`, otherwise a name no section has, so a tool naming no \
+             profile fails rather than reach an ambient identity. Every AWS \
+             credential on one target shares one generated file, so a target can use \
+             one account per profile.",
+            |args| {
+                let mut helper = vec![("dialect", s("aws"))];
+                helper.extend(aws_profile_fields(args));
+                Ok(map(vec![("helper", map(helper))]))
+            },
         ),
         present_def(
             "aws_web_identity",
             vec![],
-            vec![
-                Param::required("role", ParamType::String),
-                Param::optional("session_name", ParamType::String, s("heph")),
-            ],
+            {
+                let mut p = vec![
+                    Param::required("role", ParamType::String),
+                    Param::optional("session_name", ParamType::String, s("heph")),
+                ];
+                p.extend(aws_profile_params());
+                p
+            },
             "Present an OIDC token as an AWS web identity: a `0600` token file plus \
              `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN` and \
              `AWS_ROLE_SESSION_NAME`. heph performs **no token exchange** — the AWS \
              SDK does it, and re-reads the token file on every refresh, so a long \
              build is fine as long as something keeps the file current. \
-             Expands to exactly `{\"files\": {\"token\": \"${id_token}\"}, \"env\": \
-             {...three variables...}}`.",
+             Without `profile` it expands to exactly `{\"files\": {\"token\": \
+             \"${id_token}\"}, \"env\": {...three variables...}}`. With `profile` \
+             the three become a `[profile <name>]` section (`role_arn`, \
+             `web_identity_token_file`, `role_session_name`) in the target's one \
+             generated AWS config instead, so the CI half of a credential can carry \
+             the same profile as its `aws_process(profile = …)` laptop half.",
             |args| {
                 let role = req_str(args, "role", "aws_web_identity")?;
                 let session = opt_str(args, "session_name").unwrap_or_else(|| "heph".to_string());
+                let token = ("files", map(vec![("token", s("${id_token}"))]));
+                if opt_str(args, "profile").is_some() {
+                    let mut helper = vec![
+                        ("dialect", s("aws")),
+                        ("role", s(role)),
+                        ("session_name", s(session)),
+                    ];
+                    helper.extend(aws_profile_fields(args));
+                    return Ok(map(vec![token, ("helper", map(helper))]));
+                }
+                if matches!(args.named.get("default"), Some(Value::Bool(true))) {
+                    anyhow::bail!(
+                        "heph.auth.aws_web_identity: `default = True` needs a `profile` — \
+                         without one the role is presented through the environment, which \
+                         every tool already uses"
+                    );
+                }
                 Ok(map(vec![
-                    ("files", map(vec![("token", s("${id_token}"))])),
+                    token,
                     (
                         "env",
                         map(vec![
@@ -919,8 +987,17 @@ mod tests {
         };
         let mut schema: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
         schema.sort_unstable();
+        // Every field set: the AWS ones are skipped when unset, so that a
+        // declaration using none of them keeps its resolution key.
+        let every = Helper {
+            profile: Some("p".to_string()),
+            default: true,
+            role: Some(hplugin::driver::Deferred::new("r")),
+            session_name: Some("s".to_string()),
+            ..Helper::default()
+        };
         let serde_json::Value::Object(helper) =
-            serde_json::to_value(Helper::default()).expect("serialize Helper")
+            serde_json::to_value(every).expect("serialize Helper")
         else {
             panic!("Helper serializes to an object");
         };
@@ -933,10 +1010,25 @@ mod tests {
     fn every_presentation_preset_parses_as_a_presentation() {
         let cases: Vec<Case> = vec![
             ("aws_process", vec![], vec![]),
+            ("aws_process", vec![], vec![("profile", s("ecr"))]),
+            (
+                "aws_process",
+                vec![],
+                vec![("profile", s("ecr")), ("default", Value::Bool(true))],
+            ),
             (
                 "aws_web_identity",
                 vec![],
                 vec![("role", s("arn:aws:iam::123:role/deployer"))],
+            ),
+            (
+                "aws_web_identity",
+                vec![],
+                vec![
+                    ("role", s("arn:aws:iam::123:role/deployer")),
+                    ("profile", s("ecr")),
+                    ("default", Value::Bool(true)),
+                ],
             ),
             (
                 "gcp",
@@ -989,6 +1081,64 @@ mod tests {
             Some("heph")
         );
         assert!(p.helper.is_none(), "web identity is not a callback");
+    }
+
+    /// With a `profile`, the role moves out of the environment and into the
+    /// target's one AWS config: three variables can name one role per target,
+    /// a profile section one role per profile.
+    #[test]
+    fn aws_web_identity_with_a_profile_is_a_section_not_three_variables() {
+        let v = call(
+            "aws_web_identity",
+            vec![],
+            &[
+                ("role", s("arn:aws:iam::123:role/deployer")),
+                ("profile", s("ecr")),
+                ("session_name", s("ci")),
+            ],
+        )
+        .expect("call");
+        let p = Presentation::parse(&v).expect("parse");
+        assert_eq!(p.files.get("token").map(|d| d.raw()), Some("${id_token}"));
+        assert!(p.env.is_empty(), "no AWS_* variable may claim the target");
+        let h = p.helper.expect("an aws helper");
+        assert_eq!(h.dialect, Some(Dialect::Aws));
+        assert_eq!(h.profile.as_deref(), Some("ecr"));
+        assert_eq!(
+            h.role.as_ref().map(|r| r.raw()),
+            Some("arn:aws:iam::123:role/deployer")
+        );
+        assert_eq!(h.session_name.as_deref(), Some("ci"));
+        assert!(!h.default);
+
+        // `default` alone is the environment form already, so it is refused
+        // rather than silently ignored.
+        let err = call(
+            "aws_web_identity",
+            vec![],
+            &[
+                ("role", s("arn:aws:iam::123:role/deployer")),
+                ("default", Value::Bool(true)),
+            ],
+        )
+        .expect_err("default without a profile");
+        assert!(format!("{err:#}").contains("needs a `profile`"), "{err:#}");
+    }
+
+    #[test]
+    fn aws_process_with_a_profile_names_it_on_the_helper() {
+        let p = Presentation::parse(
+            &call(
+                "aws_process",
+                vec![],
+                &[("profile", s("ecr")), ("default", Value::Bool(true))],
+            )
+            .expect("call"),
+        )
+        .expect("parse");
+        let h = p.helper.expect("an aws helper");
+        assert_eq!(h.aws_profiles().collect::<Vec<_>>(), ["ecr", "default"]);
+        assert!(h.role.is_none(), "a callback, not a web identity");
     }
 
     #[test]

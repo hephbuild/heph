@@ -42,7 +42,9 @@ use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hbuiltins::plugincredential::{
     CredentialDef, DRIVER_NAME, Dialect, Presentation, SourceDecl, SourceKind, When,
-    parse_declaration, source::detected_ci_provider,
+    parse_declaration,
+    present::{AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, validate_aws_profile_name},
+    source::{detected_ci_provider, render_exec_env},
 };
 use hcore::template::Ref;
 use hdriver_support::credential::is_credential;
@@ -394,7 +396,7 @@ impl Engine {
             });
         }
 
-        check_env_collisions(consumer, &resolved)?;
+        check_presentation_collisions(consumer, &resolved)?;
         Ok(resolved)
     }
 
@@ -517,7 +519,7 @@ impl Engine {
 
         let key = crate::engine::credential_store::resolution_key(
             &addr.format(),
-            &source_config_key(source),
+            &source_config_key(source, &self.cfg.root)?,
             inner.keys(),
         );
 
@@ -651,7 +653,7 @@ impl Engine {
         }
         let key = crate::engine::credential_store::resolution_key(
             &addr.format(),
-            &source_config_key(source),
+            &source_config_key(source, &self.cfg.root)?,
             &[],
         );
         self.acquire_from(rs, addr, source, &key, &Chain::root())
@@ -693,14 +695,25 @@ impl Engine {
             None => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
             Some(_) => PathBuf::from(program),
         };
+        // A login is interactive and belongs to the user, not to a build, so it
+        // gets the user's own environment rather than the acquire allowlist: a
+        // browser flow reads `BROWSER`, `DISPLAY`, proxy settings and whatever
+        // else the vendor CLI needs to open a page. The source's own `env` goes
+        // on top: a login that read a different `AWS_CONFIG_FILE` from the one
+        // its command reads would sign in to a session the command never sees.
+        let own_env = source_env(source, &self.cfg.root)?;
+        let env = std::env::vars_os()
+            .filter(|(k, _)| !own_env.iter().any(|(n, _)| k.as_os_str() == n.as_str()))
+            .chain(
+                own_env
+                    .iter()
+                    .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
+            )
+            .collect();
         let spec = hproc::proc_exec::Spec {
             program: program_path,
             args: args.iter().map(std::ffi::OsString::from).collect(),
-            // A login is interactive and belongs to the user, not to a build, so
-            // it gets the user's own environment rather than the acquire
-            // allowlist: a browser flow reads `BROWSER`, `DISPLAY`, proxy
-            // settings and whatever else the vendor CLI needs to open a page.
-            env: std::env::vars_os().collect(),
+            env,
             cwd: self.cfg.root.clone(),
             stdin: hproc::proc_exec::StdioSpec::Inherit,
             stdout: hproc::proc_exec::StdioSpec::Inherit,
@@ -1088,7 +1101,17 @@ impl Engine {
         // presentation fails) or by being dropped (cancellation), and both used to
         // leave a 0600 token on disk with nothing to collect it.
         let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = acquire_base_env();
+        // The source's own `env`, over the allowlist: what the author wrote is
+        // what the command gets, `HOME` included if they chose to set it.
+        let own_env = source_env(source, &self.cfg.root)?;
+        env.retain(|(k, _)| !own_env.iter().any(|(n, _)| k.as_os_str() == n.as_str()));
+        env.extend(
+            own_env
+                .iter()
+                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
+        );
         let mut presented = CredentialTeardown::none();
+        let mut source_mounts = Vec::with_capacity(source.credentials.len());
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let cred_spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
@@ -1107,15 +1130,32 @@ impl Engine {
             // A source credential's own declaration may name deferred values too.
             let cred_refs = self.deferred_refs(&cred_spec, &cred_spec.driver)?;
             let values = self.deferred_values(rs, &cred_refs, &cred_addr).await?;
-            let mount = self
-                .present_material(&cred_addr, present, &acquired, &dir, &values)
-                .with_context(|| format!("present {cred_addr} to a credential command"))?;
-            env.extend(
-                mount
-                    .env
-                    .into_iter()
-                    .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
+            source_mounts.push(
+                self.present_material(&cred_addr, present, &acquired, &dir, &values)
+                    .with_context(|| format!("present {cred_addr} to a credential command"))?,
             );
+        }
+        let store_root = self.credential_store().root().to_path_buf();
+        let mounts = finish_aws_config(source_mounts, || presented.add_under(&store_root))
+            .context("present AWS credentials to a credential command")?;
+        for mount in mounts {
+            for (k, v) in mount.env {
+                // The source's `env` and a credential it names both setting
+                // one variable is a conflict, refused as it is on a target.
+                // The same value is already in `env`.
+                if let Some((_, mine)) = own_env.iter().find(|(n, _)| *n == k) {
+                    if *mine == v {
+                        continue;
+                    }
+                    anyhow::bail!(
+                        "credential {} presents `{k}`, but this source's `env` already sets it. \
+                         One would shadow the other — drop it from the source's `env`, or change \
+                         the variable on the credential's presentation",
+                        mount.addr
+                    );
+                }
+                env.push((std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+            }
         }
 
         let runner_addr = runner
@@ -1284,7 +1324,7 @@ impl Engine {
         // first credential's files must not outlive it in a failed sandbox
         // kept by `--keep-failed-sandboxes`.
         let teardown = CredentialTeardown::at(root.clone());
-        let mut mounts = Vec::with_capacity(credentials.held.len());
+        let mut presented = Vec::with_capacity(credentials.held.len());
         for (rc, acquired) in &credentials.held {
             let source = rc.def.sources.get(acquired.source_index).ok_or_else(|| {
                 anyhow::anyhow!("credential {} chose a source that vanished", rc.addr)
@@ -1298,15 +1338,21 @@ impl Engine {
                 .deferred_values(rs, &rc.deferred, &rc.addr)
                 .await
                 .with_context(|| format!("resolve deferred values for credential {}", rc.addr))?;
-            let mount = self
-                .present_material(&rc.addr, present, acquired, &dir, &values)
-                .with_context(|| format!("present credential {} to {consumer}", rc.addr))?;
-            mounts.push(mount);
+            presented.push(
+                self.present_material(&rc.addr, present, acquired, &dir, &values)
+                    .with_context(|| format!("present credential {} to {consumer}", rc.addr))?,
+            );
         }
+        let mounts = finish_aws_config(presented, || Ok(root.clone()))
+            .with_context(|| format!("present AWS credentials to {consumer}"))?;
         Ok((mounts, teardown))
     }
 
     /// Turn material plus a presentation into a mount, writing any files.
+    ///
+    /// An AWS helper writes no file here: it returns its section, and
+    /// [`finish_aws_config`] writes every AWS credential of one consumer into
+    /// the one config that consumer sees.
     pub(crate) fn present_material(
         self: &Arc<Self>,
         addr: &Addr,
@@ -1314,13 +1360,16 @@ impl Engine {
         acquired: &Acquired,
         dir: &Path,
         deferred: &BTreeMap<String, String>,
-    ) -> anyhow::Result<CredentialMount> {
+    ) -> anyhow::Result<Presented> {
         let material = &acquired.material;
         let helper_command = helper_command()?;
 
         // Written before anything that might name it, because every helper
-        // document's argv points at it. Only for a helper presentation: nothing
-        // else calls back, so nothing else needs the material on disk.
+        // document's argv points at it. For every helper, an AWS web identity
+        // included: it calls nothing back itself, but its presentation's
+        // templates may still name `${helper:command}`/`${helper:args}`, whose
+        // argv points here. Nothing without a helper needs the material on
+        // disk.
         let pin_path = dir.join(HELPER_PIN_FILE);
         if present.helper.is_some() {
             let pin = HelperPin {
@@ -1404,21 +1453,49 @@ impl Engine {
         }
 
         // Helper documents, which are files heph writes rather than the author.
+        let mut aws = None;
         if let Some(helper) = &present.helper {
             let dialect = helper.dialect()?;
             match dialect {
+                // A section, not a file: the consumer's other AWS credentials
+                // go in the same document, which `finish_aws_config` writes.
                 Dialect::Aws => {
-                    let body = format!(
-                        "[default]\ncredential_process = {}\n",
-                        shell_join(&helper_command, &helper_args(dialect))
-                    );
-                    let path = dir.join("aws-config");
-                    crate::engine::credential_store::write_private_file(&path, body.as_bytes())?;
-                    env.insert(
-                        "AWS_CONFIG_FILE".to_string(),
-                        path.to_string_lossy().into_owned(),
-                    );
-                    env.insert("AWS_PROFILE".to_string(), "default".to_string());
+                    let body = match &helper.role {
+                        None => ini_line(
+                            "credential_process",
+                            &shell_join(&helper_command, &helper_args(dialect)),
+                        )?,
+                        // A web identity: the SDK assumes the role with the
+                        // token file itself, and re-reads it on refresh.
+                        Some(role) => {
+                            let role = render(role.raw(), &ctx, &files)
+                                .with_context(|| format!("credential {addr}: the aws `role`"))?;
+                            let token = files.get(AWS_WEB_IDENTITY_TOKEN_FILE).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "credential {addr}: an aws web identity needs the presented \
+                                     file `{AWS_WEB_IDENTITY_TOKEN_FILE}`"
+                                )
+                            })?;
+                            let token = token.to_str().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "credential {addr}: the token file path {} is not UTF-8",
+                                    token.display()
+                                )
+                            })?;
+                            let session = helper.session_name.as_deref().unwrap_or("heph");
+                            [
+                                ini_line("role_arn", &role)?,
+                                ini_line("web_identity_token_file", token)?,
+                                ini_line("role_session_name", session)?,
+                            ]
+                            .concat()
+                        }
+                    };
+                    aws = Some(AwsSection {
+                        addr: addr.clone(),
+                        names: helper.aws_profiles().map(str::to_string).collect(),
+                        body,
+                    });
                 }
                 Dialect::Gcp => {
                     let audience = helper.audience.clone().unwrap_or_default();
@@ -1540,7 +1617,7 @@ impl Engine {
             env.insert(name.clone(), value);
         }
 
-        Ok(CredentialMount {
+        let mount = CredentialMount {
             addr: addr.clone(),
             env,
             path_prefix,
@@ -1563,7 +1640,8 @@ impl Engine {
                 .filter(|s| s.len() >= hplugin::driver::REDACT_MIN_LEN)
                 .map(str::to_string)
                 .collect(),
-        })
+        };
+        Ok(Presented { mount, aws })
     }
 
     /// Drop every credential this process has acquired. `heph auth logout`.
@@ -1721,6 +1799,170 @@ impl Drop for CredentialTeardown {
     }
 }
 
+/// An `exec` source's `env`, rendered for this workspace; empty for any other
+/// kind. Its command, its login and its in-sandbox refresh all take it from
+/// here, so the three cannot disagree about which config the CLI reads.
+pub(crate) fn source_env(
+    source: &SourceDecl,
+    root: &Path,
+) -> anyhow::Result<Vec<(String, String)>> {
+    match &source.kind {
+        SourceKind::Exec { env, .. } if !env.is_empty() => render_exec_env(env, root),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// One credential presented: its mount, and its part of the consumer's AWS
+/// config when it speaks the aws helper.
+pub(crate) struct Presented {
+    pub(crate) mount: CredentialMount,
+    aws: Option<AwsSection>,
+}
+
+/// One credential's section of a consumer's generated AWS config.
+struct AwsSection {
+    /// The credential: the comment above its section, and a collision message.
+    addr: Addr,
+    /// The section names it claims, from [`Helper::aws_profiles`] when it was
+    /// built: `default` is `[default]`, any other `[profile <name>]`.
+    ///
+    /// [`Helper::aws_profiles`]: hbuiltins::plugincredential::Helper::aws_profiles
+    names: Vec<String>,
+    /// The section's `key = value` lines, without the header.
+    body: String,
+}
+
+/// `AWS_PROFILE` on a target none of whose credentials is `[default]`.
+///
+/// A name no section can have (`validate_aws_profile_name` refuses `:`), so a
+/// tool that names no profile fails with "profile (heph:no-default) could not
+/// be found" instead of falling through the SDK's chain to an identity
+/// nothing declared.
+pub const AWS_NO_DEFAULT_PROFILE: &str = "heph:no-default";
+
+/// Write the AWS sections of one consumer's credentials into the one config
+/// it sees, and point each AWS credential's mount at it.
+///
+/// One file, because `AWS_CONFIG_FILE` names one file and AWS config has no
+/// include: two credentials each writing their own both claimed the variable,
+/// so a target could use one AWS account at most. Every AWS mount carries the
+/// same three values, which the drivers' collision check accepts:
+///
+/// - `AWS_CONFIG_FILE`, the generated config, each section under a comment
+///   naming its credential;
+/// - `AWS_SHARED_CREDENTIALS_FILE`, an empty file beside it, so the user's
+///   `~/.aws/credentials` (found through the passwd entry even without
+///   `HOME`) cannot shadow a section;
+/// - `AWS_PROFILE`: `default` when some credential is `[default]`, and
+///   [`AWS_NO_DEFAULT_PROFILE`] otherwise, so a tool that selects no profile
+///   fails rather than reach an ambient identity.
+///
+/// `dir` is asked for only when there is an AWS section to write.
+fn finish_aws_config(
+    presented: Vec<Presented>,
+    dir: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Vec<CredentialMount>> {
+    if presented.iter().all(|p| p.aws.is_none()) {
+        return Ok(presented.into_iter().map(|p| p.mount).collect());
+    }
+    let (mut mounts, sections): (Vec<CredentialMount>, Vec<Option<AwsSection>>) =
+        presented.into_iter().map(|p| (p.mount, p.aws)).unzip();
+    let mut by_name: BTreeMap<&str, &AwsSection> = BTreeMap::new();
+    for s in sections.iter().flatten() {
+        for name in &s.names {
+            if let Some(other) = by_name.insert(name, s) {
+                anyhow::bail!("{} and {} {}", other.addr, s.addr, aws_profile_clash(name));
+            }
+        }
+    }
+    // `[default]` first, then the named profiles in name order: the file is a
+    // function of the declarations, whatever order the credentials came in.
+    let has_default = by_name.contains_key(AWS_DEFAULT_PROFILE);
+    let mut doc = String::new();
+    for (name, s) in by_name
+        .get_key_value(AWS_DEFAULT_PROFILE)
+        .into_iter()
+        .chain(by_name.iter().filter(|(n, _)| **n != AWS_DEFAULT_PROFILE))
+    {
+        let addr = s.addr.format();
+        if addr.contains(['\n', '\r']) {
+            anyhow::bail!("credential address {addr:?} cannot be one AWS config comment line");
+        }
+        doc.push_str("# ");
+        doc.push_str(&addr);
+        doc.push('\n');
+        if *name == AWS_DEFAULT_PROFILE {
+            doc.push_str("[default]\n");
+        } else {
+            // Checked on the declaration already; checked again where it
+            // becomes a header, since nothing else stops it closing one.
+            validate_aws_profile_name(name)?;
+            doc.push_str("[profile ");
+            doc.push_str(name);
+            doc.push_str("]\n");
+        }
+        doc.push_str(&s.body);
+    }
+    let dir = dir()?;
+    let config = dir.join(AWS_CONFIG_NAME);
+    crate::engine::credential_store::write_private_file(&config, doc.as_bytes())
+        .context("write the generated AWS config")?;
+    let credentials = dir.join(AWS_CREDENTIALS_NAME);
+    crate::engine::credential_store::write_private_file(&credentials, b"")
+        .context("write the empty AWS shared-credentials file")?;
+    let path = config.to_string_lossy().into_owned();
+    let credentials = credentials.to_string_lossy().into_owned();
+    let profile = if has_default {
+        AWS_DEFAULT_PROFILE
+    } else {
+        AWS_NO_DEFAULT_PROFILE
+    };
+    for (mount, s) in mounts.iter_mut().zip(&sections) {
+        if s.is_none() {
+            continue;
+        }
+        let mut set = |k: &str, v: &str| {
+            if let Some(existing) = mount.env.get(k)
+                && existing != v
+            {
+                anyhow::bail!(
+                    "credential {}: `{k}` is set both by the `aws` helper and by this \
+                     presentation's `env`. One would shadow the other — drop it from `env`, or \
+                     use a different variable",
+                    mount.addr
+                );
+            }
+            mount.env.insert(k.to_string(), v.to_string());
+            Ok(())
+        };
+        set("AWS_CONFIG_FILE", &path)?;
+        set("AWS_SHARED_CREDENTIALS_FILE", &credentials)?;
+        set("AWS_PROFILE", profile)?;
+    }
+    Ok(mounts)
+}
+
+/// The file name of a consumer's generated AWS config, directly under its
+/// credential directory. A credential's own directory is its sanitized address,
+/// which always starts with `__` (`//` sanitized), so the two cannot collide.
+const AWS_CONFIG_NAME: &str = "aws-config";
+
+/// The empty shared-credentials file beside [`AWS_CONFIG_NAME`], by the same
+/// rule.
+const AWS_CREDENTIALS_NAME: &str = "aws-credentials";
+
+/// One `key = value` line of an AWS config section.
+///
+/// A value that could end the line is refused: everything here is either
+/// heph's own (a path, the helper argv) or a role ARN, and an ARN with a line
+/// break in it is a mistake, or an attempt to add a key nobody declared.
+fn ini_line(key: &str, value: &str) -> anyhow::Result<String> {
+    if value.contains(['\n', '\r']) {
+        anyhow::bail!("the AWS config value for `{key}` contains a line break");
+    }
+    Ok(format!("{key} = {value}\n"))
+}
+
 /// The host variables an acquire subprocess is handed, and nothing else.
 ///
 /// An explicit allowlist rather than an empty environment or the whole host's.
@@ -1756,8 +1998,21 @@ fn acquire_base_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// on that alone would let a build under `when = "env:STAGING"` be served the
 /// entry a build under `when = "env:PROD"` wrote — which is a build acting as the
 /// wrong principal, the one thing this key exists to prevent.
-fn source_config_key(source: &SourceDecl) -> String {
-    serde_json::to_string(source).unwrap_or_default()
+///
+/// An `exec` source's `env` is keyed **rendered** as well: `${workspace}` is
+/// the same text in every checkout, and two checkouts sharing one heph home
+/// whose commands read two different `AWS_CONFIG_FILE`s must not share
+/// material. A source with no `env` keeps the bare declaration as its key, so
+/// its cached material outlives the field's introduction. What the command
+/// reads from those files is not keyed, as `~/.aws/config` never was.
+fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String> {
+    let mut key = serde_json::to_string(source).context("serialize the source declaration")?;
+    let env = source_env(source, root)?;
+    if !env.is_empty() {
+        key.push('\n');
+        key.push_str(&serde_json::to_string(&env).context("serialize the source's `env`")?);
+    }
+    Ok(key)
 }
 
 /// Where a run's presented credential files go: beside the workspace directory,
@@ -2172,24 +2427,43 @@ fn material_from_json_object(text: &str) -> anyhow::Result<Material> {
     })
 }
 
-/// Two credentials on one target claiming the same environment variable.
+/// Every presentation a credential could use: each source's override, and the
+/// credential's own. Which one wins is not known until acquisition, and a
+/// collision that only appears on a laptop is worse than one that appears
+/// everywhere.
+fn every_presentation(rc: &ResolvedCredential) -> impl Iterator<Item = &Presentation> {
+    rc.def
+        .sources
+        .iter()
+        .filter_map(|s| s.present.as_ref())
+        .chain(rc.def.present.as_ref())
+}
+
+/// Why two credentials may not both present one AWS section, for a message.
+fn aws_profile_clash(name: &str) -> String {
+    if name == AWS_DEFAULT_PROFILE {
+        "both present as `[default]` (a credential with no `profile`, one with `default = True`, \
+         or one presenting AWS_* variables) — give one of them a `profile`"
+            .to_string()
+    } else {
+        format!("both present the AWS profile `{name}` — give one of them another `profile`")
+    }
+}
+
+/// Two credentials on one target presenting the same thing: one environment
+/// variable, one AWS profile, or an AWS identity in the environment beside an
+/// AWS profile.
 ///
 /// Rejected rather than resolved: silently winning either way leaves one of the
 /// two identities inoperative with nothing to see, and "which credential am I
 /// actually using?" is the question this whole feature exists to answer.
-fn check_env_collisions(consumer: &Addr, resolved: &[ResolvedCredential]) -> anyhow::Result<()> {
+fn check_presentation_collisions(
+    consumer: &Addr,
+    resolved: &[ResolvedCredential],
+) -> anyhow::Result<()> {
     let mut seen: BTreeMap<&str, &Addr> = BTreeMap::new();
     for rc in resolved {
-        // Every presentation this credential could use, since which one wins is
-        // not known until acquisition — and a collision that only appears on a
-        // laptop is worse than one that appears everywhere.
-        let presentations = rc
-            .def
-            .sources
-            .iter()
-            .filter_map(|s| s.present.as_ref())
-            .chain(rc.def.present.as_ref());
-        for present in presentations {
+        for present in every_presentation(rc) {
             for name in present.env.keys() {
                 if let Some(other) = seen.insert(name, &rc.addr)
                     && other != &rc.addr
@@ -2202,6 +2476,50 @@ fn check_env_collisions(consumer: &Addr, resolved: &[ResolvedCredential]) -> any
                     );
                 }
             }
+        }
+    }
+
+    // The AWS profiles each credential could claim, by the same rule: every
+    // presentation, so a clash that only one environment's source would hit
+    // is refused in all of them. One credential claiming a profile through
+    // two sources (its CI web identity and its laptop callback) is the point.
+    // An identity in the environment claims `[default]`.
+    let mut profiles: BTreeMap<&str, &Addr> = BTreeMap::new();
+    for rc in resolved {
+        let claimed: std::collections::BTreeSet<&str> = every_presentation(rc)
+            .flat_map(Presentation::aws_profiles)
+            .collect();
+        for name in claimed {
+            if let Some(other) = profiles.insert(name, &rc.addr)
+                && other != &rc.addr
+            {
+                anyhow::bail!(
+                    "{consumer} declares both {other} and {}, and {}",
+                    rc.addr,
+                    aws_profile_clash(name)
+                );
+            }
+        }
+    }
+
+    // An identity in the environment beside any other AWS credential. SDKs
+    // read `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` before any
+    // profile, so `aws --profile ecr` would assume the variables' role
+    // instead of `ecr`'s, with nothing to say so.
+    for rc in resolved {
+        let Some(var) = every_presentation(rc).find_map(Presentation::aws_identity_env) else {
+            continue;
+        };
+        let other = resolved.iter().find(|o| {
+            o.addr != rc.addr && every_presentation(o).any(|p| !p.aws_profiles().is_empty())
+        });
+        if let Some(other) = other {
+            let (a, b) = (&rc.addr, &other.addr);
+            anyhow::bail!(
+                "{consumer} declares both {a} and {b}, and {a} presents `{var}`, which an AWS SDK \
+                 reads before any profile: a tool selecting {b}'s profile would still use {a}'s \
+                 identity. Present both as named profiles — `profile = …` on each"
+            );
         }
     }
     Ok(())
@@ -2416,10 +2734,406 @@ mod tests {
             "deploy".to_string(),
             Default::default(),
         );
-        assert!(check_env_collisions(&consumer, &[mk("a", "TOKEN"), mk("b", "OTHER")]).is_ok());
-        let err = check_env_collisions(&consumer, &[mk("a", "TOKEN"), mk("b", "TOKEN")])
+        assert!(
+            check_presentation_collisions(&consumer, &[mk("a", "TOKEN"), mk("b", "OTHER")]).is_ok()
+        );
+        let err = check_presentation_collisions(&consumer, &[mk("a", "TOKEN"), mk("b", "TOKEN")])
             .expect_err("must fail");
         assert!(format!("{err:#}").contains("shadow"), "{err:#}");
+    }
+
+    fn aws_credential(name: &str, sources: &[Option<(&str, bool)>]) -> ResolvedCredential {
+        use hbuiltins::plugincredential::{Helper, Presentation};
+        let present = |p: &Option<(&str, bool)>| Presentation {
+            helper: Some(Helper {
+                dialect: Some(Dialect::Aws),
+                profile: p.map(|(n, _)| n.to_string()),
+                default: p.is_some_and(|(_, d)| d),
+                ..Helper::default()
+            }),
+            ..Presentation::default()
+        };
+        ResolvedCredential {
+            addr: Addr::new(
+                hmodel::htpkg::PkgBuf::from("auth"),
+                name.to_string(),
+                Default::default(),
+            ),
+            def: CredentialDef {
+                sources: sources
+                    .iter()
+                    .map(|p| SourceDecl {
+                        kind: SourceKind::Env {
+                            names: vec!["X".to_string()],
+                        },
+                        when: None,
+                        credentials: vec![],
+                        present: Some(present(p)),
+                        hint: None,
+                    })
+                    .collect(),
+                present: None,
+                ttl: None,
+            },
+            deferred: vec![],
+        }
+    }
+
+    /// Two AWS credentials on one target are fine as two profiles, and refused
+    /// as one — whichever source of each would win here, since a clash only a
+    /// laptop's source hits must fail in CI too.
+    #[test]
+    fn two_credentials_claiming_one_aws_profile_are_refused() {
+        let consumer = Addr::new(
+            hmodel::htpkg::PkgBuf::from("svc"),
+            "deploy".to_string(),
+            Default::default(),
+        );
+        let ecr = aws_credential("ecr", &[Some(("ecr", false)), Some(("ecr", false))]);
+        let env = aws_credential("env", &[None]);
+        check_presentation_collisions(&consumer, &[ecr, env]).expect("a profile and [default]");
+
+        // The clash is on the second source only.
+        let a = aws_credential("a", &[Some(("x", false)), Some(("shared", false))]);
+        let b = aws_credential("b", &[Some(("shared", false))]);
+        let err = check_presentation_collisions(&consumer, &[a, b])
+            .expect_err("one profile, two accounts");
+        assert!(
+            format!("{err:#}").contains("AWS profile `shared`"),
+            "{err:#}"
+        );
+
+        // `default = True` claims `[default]` beside its own name.
+        let a = aws_credential("a", &[Some(("x", true))]);
+        let b = aws_credential("b", &[None]);
+        let err = check_presentation_collisions(&consumer, &[a, b]).expect_err("two defaults");
+        assert!(
+            format!("{err:#}").contains("both present as `[default]`"),
+            "{err:#}"
+        );
+    }
+
+    /// A credential presenting `var` through its `env`, and nothing else.
+    fn env_credential(name: &str, var: &str) -> ResolvedCredential {
+        ResolvedCredential {
+            addr: Addr::new(
+                hmodel::htpkg::PkgBuf::from("auth"),
+                name.to_string(),
+                Default::default(),
+            ),
+            def: CredentialDef {
+                sources: vec![],
+                present: Some(Presentation {
+                    env: BTreeMap::from([(var.to_string(), Deferred::new("${token}"))]),
+                    ..Presentation::default()
+                }),
+                ttl: None,
+            },
+            deferred: vec![],
+        }
+    }
+
+    /// An AWS identity in the environment is `[default]`, and it may share a
+    /// target with no other AWS credential: SDKs read `AWS_ROLE_ARN` before any
+    /// profile, so `aws --profile ecr` beside it would assume its role.
+    #[test]
+    fn an_aws_identity_in_the_environment_shares_a_target_with_no_aws_profile() {
+        let consumer = Addr::new(
+            hmodel::htpkg::PkgBuf::from("svc"),
+            "deploy".to_string(),
+            Default::default(),
+        );
+        for creds in [
+            [
+                env_credential("web", "AWS_ROLE_ARN"),
+                aws_credential("ecr", &[Some(("ecr", false))]),
+            ],
+            [
+                aws_credential("ecr", &[Some(("ecr", false))]),
+                env_credential("web", "AWS_ROLE_ARN"),
+            ],
+        ] {
+            let err = check_presentation_collisions(&consumer, &creds)
+                .expect_err("an env role beside a named profile");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("//auth:web presents `AWS_ROLE_ARN`"), "{msg}");
+            assert!(msg.contains("//auth:ecr"), "{msg}");
+            assert!(msg.contains("`profile = …` on each"), "{msg}");
+        }
+
+        // Beside a `[default]` callback, both are `[default]`.
+        let err = check_presentation_collisions(
+            &consumer,
+            &[
+                env_credential("keys", "AWS_ACCESS_KEY_ID"),
+                aws_credential("cb", &[None]),
+            ],
+        )
+        .expect_err("two `[default]`s");
+        assert!(
+            format!("{err:#}").contains("both present as `[default]`"),
+            "{err:#}"
+        );
+
+        // Beside a credential that is not AWS at all, nothing clashes.
+        check_presentation_collisions(
+            &consumer,
+            &[
+                env_credential("web", "AWS_ROLE_ARN"),
+                env_credential("gh", "GH_TOKEN"),
+            ],
+        )
+        .expect("not an AWS credential");
+    }
+
+    fn section(addr: &str, profile: Option<&str>, also_default: bool) -> Presented {
+        let addr = Addr::new(
+            hmodel::htpkg::PkgBuf::from("auth"),
+            addr.to_string(),
+            Default::default(),
+        );
+        let helper = hbuiltins::plugincredential::Helper {
+            dialect: Some(Dialect::Aws),
+            profile: profile.map(str::to_string),
+            default: also_default,
+            ..Default::default()
+        };
+        let names = helper.aws_profiles().map(str::to_string).collect();
+        Presented {
+            mount: CredentialMount {
+                addr: addr.clone(),
+                env: BTreeMap::new(),
+                path_prefix: vec![],
+                redact: vec![],
+            },
+            aws: Some(AwsSection {
+                addr,
+                names,
+                body: format!("credential_process = cb {}\n", profile.unwrap_or("default")),
+            }),
+        }
+    }
+
+    /// The consumer's one AWS config: `[default]` first, then the named
+    /// profiles in name order whatever order the credentials came in, and every
+    /// AWS mount pointing at the same file.
+    #[test]
+    fn every_aws_credential_of_a_target_lands_in_one_config() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let plain = Presented {
+            mount: CredentialMount {
+                addr: Addr::new(
+                    hmodel::htpkg::PkgBuf::from("auth"),
+                    "gh".to_string(),
+                    Default::default(),
+                ),
+                env: BTreeMap::from([("GH_TOKEN".to_string(), "t".to_string())]),
+                path_prefix: vec![],
+                redact: vec![],
+            },
+            aws: None,
+        };
+        let mounts = finish_aws_config(
+            vec![
+                section("z", Some("zeta"), false),
+                plain,
+                section("e", Some("ecr"), true),
+            ],
+            || Ok(root.path().to_path_buf()),
+        )
+        .expect("merge");
+        let path = root.path().join(AWS_CONFIG_NAME);
+        let doc = std::fs::read_to_string(&path).expect("written");
+        // Each section under a comment naming its credential, so `cat
+        // "$AWS_CONFIG_FILE"` in a target says which account is which.
+        assert_eq!(
+            doc,
+            "# //auth:e\n[default]\ncredential_process = cb ecr\n\
+             # //auth:e\n[profile ecr]\ncredential_process = cb ecr\n\
+             # //auth:z\n[profile zeta]\ncredential_process = cb zeta\n"
+        );
+        let want = path.to_string_lossy();
+        let creds = root.path().join(AWS_CREDENTIALS_NAME);
+        let want_creds = creds.to_string_lossy();
+        for i in [0, 2] {
+            let env = &mounts.get(i).expect("mount").env;
+            assert_eq!(env.get("AWS_CONFIG_FILE").map(String::as_str), Some(&*want));
+            assert_eq!(
+                env.get("AWS_SHARED_CREDENTIALS_FILE").map(String::as_str),
+                Some(&*want_creds)
+            );
+            assert_eq!(env.get("AWS_PROFILE").map(String::as_str), Some("default"));
+        }
+        // Empty, so `~/.aws/credentials` cannot shadow a section; private like
+        // the config beside it.
+        assert_eq!(std::fs::read(&creds).expect("written"), b"");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for f in [&path, &creds] {
+                let mode = std::fs::metadata(f).expect("stat").permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{}", f.display());
+            }
+        }
+        let gh = &mounts.get(1).expect("mount").env;
+        assert!(!gh.contains_key("AWS_CONFIG_FILE"), "not an AWS credential");
+        assert!(!gh.contains_key("AWS_PROFILE"), "not an AWS credential");
+
+        // Named profiles only: `AWS_PROFILE` names no section, so a tool that
+        // names none fails instead of reaching an ambient identity.
+        let mounts = finish_aws_config(vec![section("z", Some("zeta"), false)], || {
+            Ok(root.path().to_path_buf())
+        })
+        .expect("merge");
+        assert_eq!(
+            mounts
+                .first()
+                .expect("mount")
+                .env
+                .get("AWS_PROFILE")
+                .map(String::as_str),
+            Some(AWS_NO_DEFAULT_PROFILE)
+        );
+        validate_aws_profile_name(AWS_NO_DEFAULT_PROFILE)
+            .expect_err("the placeholder is a name no profile can have");
+
+        // The presentation-time backstop for a clash the declaration check
+        // could not see (a source's own `credentials`).
+        let err = finish_aws_config(
+            vec![
+                section("a", Some("p"), false),
+                section("b", Some("p"), false),
+            ],
+            || Ok(root.path().to_path_buf()),
+        )
+        .expect_err("one profile, two credentials");
+        assert!(format!("{err:#}").contains("AWS profile `p`"), "{err:#}");
+        let err = finish_aws_config(
+            vec![section("a", None, false), section("b", Some("p"), true)],
+            || Ok(root.path().to_path_buf()),
+        )
+        .expect_err("two `[default]`s");
+        assert!(
+            format!("{err:#}").contains("both present as `[default]`"),
+            "{err:#}"
+        );
+
+        // No AWS credential, no file and no directory asked for.
+        let mounts =
+            finish_aws_config(vec![], || anyhow::bail!("must not be asked")).expect("none");
+        assert!(mounts.is_empty());
+    }
+
+    /// Credentials with no AWS section come back exactly as they went in, and
+    /// no directory is asked for.
+    #[test]
+    fn credentials_with_no_aws_section_are_returned_unchanged() {
+        let mount = |name: &str, var: &str| CredentialMount {
+            addr: Addr::new(
+                hmodel::htpkg::PkgBuf::from("auth"),
+                name.to_string(),
+                Default::default(),
+            ),
+            env: BTreeMap::from([(var.to_string(), "v".to_string())]),
+            path_prefix: vec![PathBuf::from("/bin")],
+            redact: vec!["secret-value".to_string()],
+        };
+        let want = vec![mount("gh", "GH_TOKEN"), mount("cf", "CLOUDFLARE_API_TOKEN")];
+        let got = finish_aws_config(
+            want.iter()
+                .cloned()
+                .map(|mount| Presented { mount, aws: None })
+                .collect(),
+            || anyhow::bail!("must not be asked"),
+        )
+        .expect("no AWS section");
+        assert_eq!(got, want);
+    }
+
+    /// A variable the aws helper sets, already on the mount: the same value
+    /// is no conflict, a different one is refused rather than overwritten.
+    #[test]
+    fn an_aws_variable_already_on_the_mount_must_agree() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let with = |value: String| {
+            let mut p = section("e", Some("ecr"), false);
+            p.mount.env.insert("AWS_CONFIG_FILE".to_string(), value);
+            p
+        };
+        let err = finish_aws_config(vec![with("/elsewhere".to_string())], || {
+            Ok(root.path().to_path_buf())
+        })
+        .expect_err("another config");
+        assert!(format!("{err:#}").contains("`AWS_CONFIG_FILE`"), "{err:#}");
+
+        let same = root
+            .path()
+            .join(AWS_CONFIG_NAME)
+            .to_string_lossy()
+            .into_owned();
+        let mounts = finish_aws_config(vec![with(same.clone())], || Ok(root.path().to_path_buf()))
+            .expect("the same config");
+        assert_eq!(
+            mounts.first().expect("mount").env.get("AWS_CONFIG_FILE"),
+            Some(&same)
+        );
+    }
+
+    /// An `exec` source's `env` is keyed rendered, so two checkouts sharing
+    /// one heph home never share material through `${workspace}`; a source
+    /// without one keeps the bare declaration as its key.
+    #[test]
+    fn a_source_key_holds_its_rendered_env() {
+        let exec = |env: BTreeMap<String, String>| SourceDecl {
+            kind: SourceKind::Exec {
+                run: vec!["aws".to_string()],
+                fields: BTreeMap::new(),
+                expires: None,
+                login: vec![],
+                runner: None,
+                env,
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        };
+        let with_env = exec(BTreeMap::from([(
+            "AWS_CONFIG_FILE".to_string(),
+            "${workspace}/tools/aws/config".to_string(),
+        )]));
+        let a = source_config_key(&with_env, Path::new("/ws/a")).expect("key");
+        let b = source_config_key(&with_env, Path::new("/ws/b")).expect("key");
+        assert_ne!(a, b, "two checkouts, two keys");
+        assert!(a.contains("/ws/a/tools/aws/config"), "{a}");
+
+        for plain in [
+            exec(BTreeMap::new()),
+            SourceDecl {
+                kind: SourceKind::Env {
+                    names: vec!["TOKEN".to_string()],
+                },
+                when: None,
+                credentials: vec![],
+                present: None,
+                hint: None,
+            },
+        ] {
+            let want = serde_json::to_string(&plain).expect("serialize");
+            for root in ["/ws/a", "/ws/b"] {
+                assert_eq!(
+                    source_config_key(&plain, Path::new(root)).expect("key"),
+                    want
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_aws_config_value_cannot_end_its_line() {
+        ini_line("role_arn", "arn:aws:iam::1:role/r").expect("an ARN");
+        for bad in ["a\nb", "a\rb", "arn\n[profile evil]"] {
+            ini_line("role_arn", bad).expect_err(bad);
+        }
     }
 
     #[test]
