@@ -84,7 +84,11 @@ in the editor.
 - **The command is `heph.runAction`.** Its arguments are `[row]` for a file
   lens and `[row, symbol]` for a symbol lens. `row` is the row exactly as
   `heph/fileActions` returns it except that its `symbols` is always `[]`
-  (a symbol lens carries its own symbol; the file lens runs none of them);
+  (a symbol lens carries its own symbol; the file lens runs none of them),
+  while every other field, `truncated` included, is kept. So the
+  argument's `symbols: []` is not the file's symbol list: a `truncated:
+  true` beside it means the scan stopped early, not that it found nothing.
+  A client that wants the file's symbols asks `heph/fileActions`.
   `symbol` is that row's `symbols` element. A click runs `symbol.command`
   when there is a symbol, else `row.command`, with `row.env` and, for a
   debug row, `row.debug`; it fills the `{port}` slots `port_slots` names

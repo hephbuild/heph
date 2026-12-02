@@ -113,5 +113,6 @@ impl hplugin::lsp::LspEngine for EngineLsp {
     ) -> anyhow::Result<Option<hannotations::actions::PackageEntries>> {
         let rs = self.engine.new_state();
         futures::executor::block_on(Arc::clone(&self.engine).file_package_entries(rs, rel))
+            .with_context(|| format!("resolving the actions of {rel}"))
     }
 }
