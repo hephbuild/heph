@@ -280,12 +280,22 @@ fn poll_loop(
     }
 }
 
-/// What the poller remembers of a session between polls.
+/// What the poller remembers of a session between polls: its stat at the
+/// last read, and what that read found.
 struct Known {
     stat: SessionStat,
+    read: Read,
+}
+
+/// What a session's last read found.
+enum Read {
+    /// Its `workspace_root` is another workspace's: never read again.
+    Foreign,
     /// Its `workspace_root` is this workspace's.
-    ours: bool,
-    live: bool,
+    Ours { live: bool },
+    /// Nothing readable: no `meta.json` yet, a torn file, or removed after
+    /// the stat. Read again once its files change.
+    Unreadable,
 }
 
 /// The poller's cache: each session's `workspace_root`, read once per id,
@@ -305,7 +315,8 @@ impl PollState {
 
     /// The live sessions of this workspace, sorted by id. Stats every
     /// session; reads only one that is new, was live, or whose files changed
-    /// since a read found it ended. Another workspace's session is read once.
+    /// since a read found it ended or unreadable. Another workspace's session
+    /// is read once.
     pub(crate) fn poll(&mut self, sessions: &dyn LspSessions) -> Vec<LspSession> {
         let stats = match sessions.stat() {
             Ok(s) => s,
@@ -319,34 +330,43 @@ impl PollState {
         let mut view = Vec::new();
         for stat in &stats {
             match self.known.get(&stat.id) {
-                Some(k) if !k.ours => continue,
-                Some(k) if !k.live && k.stat == *stat => continue,
+                Some(Known {
+                    read: Read::Foreign,
+                    ..
+                }) => continue,
+                Some(Known {
+                    stat: known,
+                    read: Read::Ours { live: false } | Read::Unreadable,
+                }) if known == stat => continue,
                 _ => {}
             }
-            match sessions.snapshot(&stat.id) {
+            let read = match sessions.snapshot(&stat.id) {
                 Ok(Some(s)) => {
-                    let ours = s.workspace_root.as_deref() == Some(self.root.as_str());
-                    self.known.insert(
-                        stat.id.clone(),
-                        Known {
-                            stat: stat.clone(),
-                            ours,
-                            live: s.live,
-                        },
-                    );
-                    if ours && s.live {
-                        view.push(s);
+                    if s.workspace_root.as_deref() != Some(self.root.as_str()) {
+                        Read::Foreign
+                    } else {
+                        let live = s.live;
+                        if live {
+                            view.push(s);
+                        }
+                        Read::Ours { live }
                     }
                 }
-                // Gone meanwhile, or not readable yet: read again next time.
-                Ok(None) => {
-                    self.known.remove(&stat.id);
-                }
+                // Gone meanwhile (the next stat drops it), or not readable
+                // yet: read again once its files change.
+                Ok(None) => Read::Unreadable,
                 Err(e) => {
                     tracing::debug!(session = %stat.id, error = %format!("{e:#}"), "skipping session");
-                    self.known.remove(&stat.id);
+                    Read::Unreadable
                 }
-            }
+            };
+            self.known.insert(
+                stat.id.clone(),
+                Known {
+                    stat: stat.clone(),
+                    read,
+                },
+            );
         }
         view.sort_by(|a, b| a.id.cmp(&b.id));
         view
