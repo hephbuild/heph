@@ -498,6 +498,8 @@ with the provider's Go toolchain, under `GOTOOLCHAIN=local`, `GOWORK=off`,
 `GOFLAGS=-mod=readonly` and `GOENV=off`. With `GOENV=off` a `go env -w`
 setting is not read: proxy and private-module settings reach the fetch only
 as environment variables (`GOPROXY`, `GOPRIVATE`, `GONOSUMDB`, `GOAUTH`, …).
+The host's `GOFLAGS` is never passed through, whatever the toolchain: it would
+replace the hashed `-mod=readonly`.
 
 The companions name delve only through `${src://…}`, so it is built lazily on
 the first `test_debug`, never by `test`, `test_run`, a listing or a query.

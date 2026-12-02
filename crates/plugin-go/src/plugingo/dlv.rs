@@ -146,12 +146,15 @@ pub fn build_spec(addr: Addr, go_version: &str) -> TargetSpec {
 }
 
 /// Add [`FETCH_ACCESS_ENV`] to the `runtime_pass_env` a non-hermetic toolchain
-/// may already have put on `config`, keeping its names.
+/// may already have put on `config`, keeping its names except `GOFLAGS`: the
+/// exec driver applies a passed-through name after `env`, so the host's
+/// `GOFLAGS` would replace the hashed `-mod=readonly` with flags no hash sees.
 fn merge_fetch_pass_env(config: &mut HashMap<String, Value>) {
     let mut names: Vec<Value> = match config.remove("runtime_pass_env") {
         Some(Value::List(names)) => names,
         _ => Vec::new(),
     };
+    names.retain(|name| !matches!(name, Value::String(n) if n == "GOFLAGS"));
     for name in FETCH_ACCESS_ENV {
         let name = Value::String((*name).to_string());
         if !names.contains(&name) {
@@ -341,6 +344,26 @@ mod tests {
         assert!(pass.iter().any(|n| n == "PATH"), "{pass:?}");
         for name in FETCH_ACCESS_ENV {
             assert_eq!(pass.iter().filter(|n| n == name).count(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn dlv_spec_never_lets_the_host_goflags_through() {
+        // The exec driver applies `runtime_pass_env` after `env`, so a host
+        // `GOFLAGS` passed through would replace the hashed `-mod=readonly`
+        // with flags (`-tags=…`, `-ldflags=…`) no hash sees.
+        for toolchain in ["host", "//tools/go:go", "1.27.4"] {
+            let spec = build_spec(addr(), toolchain);
+            let pass = strings(spec.config.get("runtime_pass_env"));
+            assert!(
+                !pass.iter().any(|n| n == "GOFLAGS"),
+                "{toolchain}: {pass:?}"
+            );
+            assert_eq!(
+                env_of(&spec).get("GOFLAGS").map(String::as_str),
+                Some("-mod=readonly"),
+                "{toolchain}"
+            );
         }
     }
 
