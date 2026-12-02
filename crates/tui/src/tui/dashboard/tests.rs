@@ -165,6 +165,7 @@ fn target_frame(s: &BuildState, t: &mut TargetScreen, now: u64, redact: &Redact)
         redact,
         now_ms: T0 + now,
         detach: false,
+        ended: None,
     };
     t.frame(&title(), &inp, 120, 30).iter().map(text).collect()
 }
@@ -721,6 +722,7 @@ fn target_screen_narrow_and_short() {
         redact: &redact,
         now_ms: T0 + 1_000,
         detach: false,
+        ended: None,
     };
     for tab in [TargetTab::Overview, TargetTab::Log, TargetTab::Outputs] {
         let mut t = open_on(&s, "//t:run", tab, None);

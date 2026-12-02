@@ -33,6 +33,14 @@ pub const SNAPSHOT_ROWS: u16 = 15;
 const FINISHED_DASHBOARD_HINTS: &str =
     "↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched · q or esc leave";
 
+/// The dashboard's key hints after an attached view's ended notice: the view
+/// holds the session's end on every screen, so `esc` goes back to the line
+/// and only `q` (or Ctrl-C) leaves.
+const ENDED_DASHBOARD_HINTS: &str = "q quit · ↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched · esc close dashboard";
+
+/// After an attached view's ended notice on the line.
+const ENDED_LINE_KEYS: &str = "q to quit · tab dashboard";
+
 /// A target is considered "taking long" once its execute span exceeds this.
 pub const LONG_RUNNING_THRESHOLD_MS: u64 = 5_000;
 
@@ -323,6 +331,9 @@ enum Outcome {
     Failed,
     /// A user stop, whatever finished before it.
     Stopped,
+    /// An attached session whose process went away without recording its
+    /// end: nothing says how it went, so never a success.
+    Lost,
 }
 
 /// The finished line's split of the failed count, from
@@ -1658,6 +1669,88 @@ impl TuiProgressView {
         }
     }
 
+    /// How the attached session ended, once the viewer stays on its end.
+    /// Always `None` in a live view.
+    fn session_end(&self) -> Option<crate::tui::session::SessionEnd> {
+        match &self.role {
+            Role::Attached { feed, .. } => feed.ended(),
+            Role::Live { .. } => None,
+        }
+    }
+
+    /// What an attached view says once its session is over, and whether that
+    /// is a success: `✓ session <id> succeeded · ended 12s ago`, `✗ session
+    /// <id> failed · 3 failed · exit 1 · ended …`, `✗ session <id>
+    /// cancelled · exit 130 · ended …`, or `✗ session <id> lost: …`. `None`
+    /// while it runs and in a live view. Measured against `now_ms`, so the
+    /// age counts on while the view holds.
+    fn ended_notice(&self, now_ms: u64) -> Option<(String, bool)> {
+        use crate::tui::session::EndKind;
+        let Role::Attached { id, feed, .. } = &self.role else {
+            return None;
+        };
+        let end = feed.ended()?;
+        let ago = hcore::units::human_duration(std::time::Duration::from_millis(
+            now_ms.saturating_sub(end.at_ms),
+        ));
+        Some(match end.kind {
+            EndKind::Exited(Some(0)) => {
+                (format!("✓ session {id} succeeded · ended {ago} ago"), true)
+            }
+            EndKind::Exited(Some(code)) => {
+                let how = if self.stopped || feed.stopped() {
+                    "cancelled".to_owned()
+                } else {
+                    let (_, _, failed) = self.state.count_fields(CountScope::Matched);
+                    if failed.starts_with("0 ") {
+                        "failed".to_owned()
+                    } else {
+                        format!("failed · {failed}")
+                    }
+                };
+                (
+                    format!("✗ session {id} {how} · exit {code} · ended {ago} ago"),
+                    false,
+                )
+            }
+            EndKind::Exited(None) => (
+                format!(
+                    "✗ session {id} ended without an exit code (killed by a signal, or it panicked) · ended {ago} ago"
+                ),
+                false,
+            ),
+            EndKind::Lost => (
+                format!(
+                    "✗ session {id} lost: its process died without recording its end · last event {ago} ago"
+                ),
+                false,
+            ),
+        })
+    }
+
+    /// The row above the line while an attached view holds its ended
+    /// session: [`Self::ended_notice`] and how to leave, green or red bold.
+    fn ended_row(&self, now_ms: u64, width: u16) -> Option<Line<'static>> {
+        let (notice, ok) = self.ended_notice(now_ms)?;
+        let keys = if self.model.has_dashboard() {
+            ENDED_LINE_KEYS
+        } else {
+            "q to quit"
+        };
+        let text = format!("{notice} · {keys}");
+        let color = if ok {
+            ratatui::style::Color::Green
+        } else {
+            ratatui::style::Color::Red
+        };
+        Some(Line::styled(
+            crate::tui::text::cut_right(&text, usize::from(width)).into_owned(),
+            ratatui::style::Style::default()
+                .fg(color)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ))
+    }
+
     /// The approval queue, in a live view that has one.
     fn approval_center(&self) -> Option<&crate::tui::approval::ApprovalCenter> {
         match &self.role {
@@ -1763,9 +1856,15 @@ impl TuiProgressView {
         let elapsed = paint(elapsed.trim_start(), |s| s.bold());
         let mark = match self.outcome() {
             // A user stop is never a success, whatever finished before it;
-            // the word says why the counts stop short.
-            Outcome::Stopped => {
-                let stopped = paint("✗ stopped", red_bold);
+            // the word says why the counts stop short. Nor is a lost
+            // session's end, which nothing recorded.
+            outcome @ (Outcome::Stopped | Outcome::Lost) => {
+                let word = if outcome == Outcome::Lost {
+                    "✗ lost"
+                } else {
+                    "✗ stopped"
+                };
+                let stopped = paint(word, red_bold);
                 if segment.is_empty() {
                     return Some(format!("{stopped} · {elapsed}"));
                 }
@@ -1781,6 +1880,11 @@ impl TuiProgressView {
     fn outcome(&self) -> Outcome {
         if self.stopped {
             Outcome::Stopped
+        } else if self
+            .session_end()
+            .is_some_and(|end| end.kind == crate::tui::session::EndKind::Lost)
+        {
+            Outcome::Lost
         } else if self.state.unsuccessful() {
             Outcome::Failed
         } else {
@@ -1796,6 +1900,7 @@ impl TuiProgressView {
         self.finished_at_ms?;
         let (text, ok) = match self.outcome() {
             Outcome::Stopped => ("✗ stopped".to_owned(), false),
+            Outcome::Lost => ("✗ lost".to_owned(), false),
             Outcome::Failed => {
                 let (_, _, failed) = self.state.count_fields(CountScope::Matched);
                 if failed.starts_with("0 ") {
@@ -1861,6 +1966,10 @@ impl TuiProgressView {
             format!("/{filter}▏  enter keep · esc clear").into()
         } else if !filter.is_empty() {
             format!("filter: {filter} · / edit · esc clear").into()
+        } else if let Some((notice, _)) = self.ended_notice(now_ms) {
+            // The session is over and the view holds it: say so first, so a
+            // narrow row cuts the keys, never the notice.
+            format!("{notice} · {ENDED_DASHBOARD_HINTS}").into()
         } else {
             let keys = if self.finished_at_ms.is_some() {
                 FINISHED_DASHBOARD_HINTS
@@ -1967,7 +2076,7 @@ impl TuiProgressView {
         ));
         let status = match self.finished_at_ms {
             Some(_) => line::Status::Finished {
-                failed: self.state.unsuccessful(),
+                failed: self.outcome() != Outcome::Done,
                 stopped: self.stopped,
             },
             None => line::Status::Running(spinner),
@@ -2043,12 +2152,14 @@ impl TuiProgressView {
     fn target_lines(&mut self, now_ms: u64, cols: u16, rows: u16) -> Option<Vec<Line<'static>>> {
         let parts = self.title_parts(now_ms);
         let title = parts.title();
+        let ended = self.ended_notice(now_ms).map(|(notice, _)| notice);
         let inputs = crate::tui::dashboard::TargetInputs {
             model: &self.state.dash,
             waits: &self.state,
             redact: &self.state.redact,
             now_ms: self.clock_at(now_ms),
             detach: matches!(self.role, Role::Attached { .. }),
+            ended: ended.as_deref(),
         };
         let target = self.target.as_mut()?;
         Some(target.frame(&title, &inputs, cols, rows))
@@ -2135,9 +2246,10 @@ impl TUIAppView for TuiProgressView {
     }
 
     fn rows(&self, _term_height: u16) -> u16 {
-        // The line, and the approval prompt above it while one is pending.
-        // The dashboard is drawn on the alternate screen, never here.
-        1 + u16::from(self.approval_pending().is_some())
+        // The line, the approval prompt above it while one is pending, and
+        // an attached view's ended notice once its session is over. The
+        // dashboard is drawn on the alternate screen, never here.
+        1 + u16::from(self.approval_pending().is_some()) + u16::from(self.session_end().is_some())
     }
 
     fn full_screen(&self) -> bool {
@@ -2501,6 +2613,7 @@ impl TUIAppView for TuiProgressView {
     fn render(&self, spinner: &str, now_ms: u64, width: u16, _height: u16) -> Vec<Line<'static>> {
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(2);
         lines.extend(self.approval_prompt(now_ms));
+        lines.extend(self.ended_row(now_ms, width));
         lines.push(self.line(spinner, now_ms, width, true));
         lines
     }
@@ -2508,10 +2621,14 @@ impl TUIAppView for TuiProgressView {
     fn hold_after_finish(&self) -> bool {
         // Auto-exit only from the line; while the dashboard is up, keep it
         // until the user leaves (I: closing it under their cursor loses
-        // their place). `--dashboard` holds on every screen. A viewer never
-        // holds: the session's end prints its summary and report, and attach
-        // exits with its code (I11).
-        !matches!(self.role, Role::Attached { .. }) && (self.full_screen() || self.pinned)
+        // their place). `--dashboard` holds on every screen. A viewer holds
+        // its session's end on every screen, saying how it ended, until `q`
+        // or Ctrl-C; one that detached (`q` while the session ran) or never
+        // saw the end leaves at once.
+        match &self.role {
+            Role::Attached { feed, .. } => feed.ended().is_some(),
+            Role::Live { .. } => self.full_screen() || self.pinned,
+        }
     }
 
     fn set_stopped(&mut self) {
@@ -2526,11 +2643,14 @@ impl TUIAppView for TuiProgressView {
         // Freeze the elapsed clock at the finish instant; the viewport keeps
         // rendering while held but the time must stop counting. A viewer
         // freezes it where the run's own summary did, once it was recorded,
-        // and says "stopped" if the run's did.
+        // and says "stopped" if the run's did; a lost session at the last
+        // thing it recorded, not when the viewer found it gone.
         let at = match &self.role {
             Role::Attached { feed, .. } => {
                 self.stopped |= feed.stopped();
-                feed.finished_at_ms().unwrap_or(at_ms)
+                feed.finished_at_ms()
+                    .or_else(|| feed.ended().map(|end| end.at_ms))
+                    .unwrap_or(at_ms)
             }
             Role::Live { .. } => at_ms,
         };

@@ -69,6 +69,9 @@ pub struct TargetInputs<'a> {
     /// Drawn for `heph session attach`: the hints end in `q detach`, as the
     /// list's do there (I11).
     pub detach: bool,
+    /// An attached view holding its ended session: this notice leads the
+    /// hints, then `q quit`, in place of `q detach`.
+    pub ended: Option<&'a str>,
 }
 
 /// One open target screen. Dropping it ends its reader thread and closes
@@ -521,10 +524,10 @@ impl TargetScreen {
         };
         // A search's own hints say what its keys do; `q` types into it.
         let searching = self.tab == TargetTab::Log && self.pane.search_hint().is_some();
-        let hints = if inp.detach && !searching {
-            format!("{hints} · q detach")
-        } else {
-            hints
+        let hints = match inp.ended {
+            Some(notice) if !searching => format!("{notice} · q quit · {hints}"),
+            _ if inp.detach && !searching => format!("{hints} · q detach"),
+            _ => hints,
         };
         let (tabs, rule) = tab_rows(addr, self.tab, &status, c, &mut self.drawn.tabs);
         out.push(tabs);
