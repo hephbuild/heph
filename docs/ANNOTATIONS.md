@@ -181,6 +181,51 @@ detail.
 | `file_too_large` | The file is over its cap, so no symbol button is made. |
 | `invalid_entry` | The entry fails the strict schema, including an entry written for a newer heph. |
 
+### "There is no button on my file"
+
+Take the example at the top: `cmd/server/BUILD` declares `:dev` with
+`files = ["main.go"]`, and `cmd/server/internal/BUILD` declares a plain
+`:lib`. Ask heph what each file gets, then ask `--explain` why:
+
+```console
+$ heph inspect file cmd/server/config.go
+no actions for cmd/server/config.go
+`heph inspect file --explain cmd/server/config.go` says why
+$ heph inspect file --explain cmd/server/config.go
+no actions for cmd/server/config.go
+skipped:
+  no_listed_facts  //cmd/server: its listing left annotation keys unknown, so every target was fetched
+  glob_miss  //cmd/server:dev: config.go matches none of main.go
+```
+
+`glob_miss`: the package has an annotated target, but its `files` does not
+cover this file. Add the file, or a glob such as `*.go`, to the entry's
+`files`. (`no_listed_facts` is informational: it says the package was
+searched by fetching every target.)
+
+```console
+$ heph inspect file --explain cmd/server/internal/db.go
+no actions for cmd/server/internal/db.go
+skipped:
+  no_listed_facts  //cmd/server/internal: its listing left annotation keys unknown, so every target was fetched
+  no_annotated_targets  //cmd/server/internal: no target has `heph.source`; this package owns the file, and packages above it are not considered. A button comes from a `heph.source` annotation on a target here (e.g. plugin-go annotates `:test` in a package with `_test.go` files)
+```
+
+`no_annotated_targets`: the file belongs to the nearest package that lists
+a target, here `//cmd/server/internal`, even though `//cmd/server`'s
+`:dev` is annotated. A parent's glob never reaches into a child package
+(step 2 above). Annotate a target in the owning package.
+
+```console
+$ heph inspect file --explain README.md
+no actions for README.md
+skipped:
+  no_package  README.md: no package with targets contains it; add a BUILD target whose `heph.source` covers it
+```
+
+`no_package`: no directory from the file up to the root holds a BUILD file
+with a target.
+
 ## What a click runs
 
 A click is always the row's `command`, and that is always
@@ -294,6 +339,18 @@ file lists another `go` produced.
 A pinned `gotool` version is unaffected. Accepted by the user (D21): host
 mode already trusts whichever `go` is on `PATH`.
 
+### Resolving a Go file builds what `_golist` needs (E5)
+
+"Builds nothing except `_golist`" holds only up to `_golist`'s own inputs.
+Resolving a Go file (`heph inspect file`, a code lens opening) builds
+everything plugin-go's `_golist` depends on: the Go SDK, `_go_mod`, the
+source globs, and the `go_src` / `go_codegen_deps` codegen lane. A
+`codegen = "copy"` generator in that lane writes its files into your tree,
+as a terminal build would. Every one of those results is keyed as a terminal
+build keys it, so no wrong artifact is ever served; the cost is that the
+first lens on a cold tree waits for that work. Accepted by the user (review
+round 1).
+
 ## Known gaps
 
 - **Nested symbols (O7).** A line pattern sees only one line, so it finds
@@ -313,10 +370,10 @@ target's annotation keys (`ListedFacts.annotation_keys`), so a target listed
 without the key is dropped with no `get`. Only an unknown listing is fetched.
 `heph validate` checks the listed keys against the annotations `get` returns.
 
-`annotation()` is accepted **only by the top-level `heph query -e`**. It is
-refused, at any depth under `&&`, `||` and `!`, wherever a query can shape
-the graph (D19), so that no target's declaration or deps can depend on
-another target's annotations:
+`annotation()` is accepted **only in a selection typed on the command line**:
+`heph query -e` and `heph run -e`. It is refused, at any depth under `&&`,
+`||` and `!`, wherever a query can shape the graph (D19), so that no
+target's declaration or deps can depend on another target's annotations:
 
 - in a BUILD file's `query()`;
 - at the engine's query entry used by providers and the guest ABI
@@ -347,6 +404,21 @@ patch, with `MIN_PLUGIN_ABI` unchanged. See
 
 Between BUILD files and heph versions:
 
+- **A heph from before annotations refuses an annotated target at its
+  def.** Its `target()` keeps only `name`, `driver`, `labels`, `transitive`
+  and `approval` for itself and passes every other keyword to the driver as
+  an option, so `annotations = {...}` becomes a driver option there. BUILD
+  evaluation, listing and a `heph query` that needs no def still work. A
+  `heph run` of the target, or of anything that depends on it, fails at
+  `parse`: every builtin driver parses its options with `#[derive(Spec)]`
+  (exec, bash, group, fs, template, textfile, archive, plugin-go's drivers),
+  which refuses `unknown entries found: ["annotations"]`. No def is made, so
+  no key is computed and nothing is written to the cache. A driver that
+  ignores options it does not know (`hostbin`) hashes none of them either.
+  **No cache entry is poisoned**: the old heph never makes a key for an
+  annotated target, and a new heph drops `annotations` before the driver
+  (D20), so its key for that target is the old heph's key for the same target
+  without the keyword. The two share a cache.
 - **An older heph fails closed.** The resolver re-checks strictly, so an
   older heph turns an entry that uses a newer field into
   `skipped: invalid_entry`.

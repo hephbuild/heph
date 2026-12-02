@@ -261,8 +261,13 @@ skipped in silence.
   | --- | --- | --- |
   | old (before 0.21.4) | new | Its targets carry no annotations, so they get no buttons. An old plugin-go leaves `annotation_keys` unknown, so the engine `get`s every target in the candidate packages (`no_listed_facts`). |
   | new | old | The host drops the new proto fields; the plugin works as before. |
+  | new, sending an `annotation` matcher in a `query()` | old | The host fails to decode the query, and the plugin's call fails. A new host refuses the same query (D19), so no plugin can rely on it. |
 
-  No plugin must be rebuilt.
+  No plugin must be rebuilt. It is a Rust **source** change for a plugin that
+  builds a `GetResponse` with a struct literal: `GetResponse` is now
+  `#[non_exhaustive]`, so a plugin built against the 0.21.4 SDK constructs it
+  with `GetResponse::new(spec)` or `GetResponse::with_annotations(spec,
+  annotations)`. A binary built before stays loadable.
 - **0.21.3** (additive patch) — host paths.
   `RunResponse.host_paths` and `ManagedRunResponse.host_paths` (2, `repeated
   string`) list host paths whose nix closures cover what a run's outputs name;
