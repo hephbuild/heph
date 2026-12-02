@@ -1469,6 +1469,61 @@ async fn attach_mirrors_the_session_exit() {
     assert_eq!(exit_code(&err), Some(125));
 }
 
+/// The end the follow saw goes into the feed, so the interactive view holds
+/// it, with the exit code attach mirrors unchanged; a lost session is shown
+/// at its last record. A `q` or Ctrl-C that raced the end is a request to
+/// leave, so nothing holds.
+#[test]
+fn an_ended_session_is_held_unless_the_user_already_left() {
+    use crate::tui::session::{EndKind, SessionEnd};
+    let id = SessionId::new(T0, 1);
+    let global = crate::commands::GlobalOptions::default();
+    let app = |detach_rx| {
+        attach::AttachApp::new(
+            &global,
+            meta(id, 1, &["heph", "run"]),
+            true,
+            crate::tui::session::HolderNames::default(),
+            futures::stream::empty().boxed(),
+            detach_rx,
+            false,
+        )
+    };
+
+    let (_detach_tx, detach_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut held = app(detach_rx);
+    assert_eq!(
+        held.ended(Some(3), false, Some(T0 + 5)),
+        Outcome::Ended(Some(3))
+    );
+    assert_eq!(
+        held.feed().ended(),
+        Some(SessionEnd {
+            kind: EndKind::Exited(Some(3)),
+            at_ms: T0 + 5,
+        })
+    );
+    let (_detach_tx, detach_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut lost = app(detach_rx);
+    assert_eq!(lost.ended(None, true, Some(T0 + 9)), Outcome::Lost);
+    assert_eq!(
+        lost.feed().ended(),
+        Some(SessionEnd {
+            kind: EndKind::Lost,
+            at_ms: T0 + 9,
+        })
+    );
+
+    let (detach_tx, detach_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut left = app(detach_rx);
+    detach_tx.send(()).expect("detach");
+    assert_eq!(
+        left.ended(Some(3), false, Some(T0)),
+        Outcome::Ended(Some(3))
+    );
+    assert_eq!(left.feed().ended(), None, "a Ctrl-C raced the end");
+}
+
 /// The detach listener is armed when `trigger_on` returns, not when its task
 /// is first polled: the signal is raised on this current-thread runtime
 /// before it yields, so the task cannot have run yet. With the listener

@@ -880,3 +880,112 @@ fn notice_unavailable_never_a_path() {
     assert!(joined.contains("//a:sourceless"), "{joined}");
     assert_no_path(&frame, home.path());
 }
+
+/// A viewer that saw its session end holds it on every screen, saying how
+/// and when it ended and that `q` leaves; one that never saw the end (it
+/// detached while the session ran) holds nothing. A lost session is never a
+/// success, and every clock stops at the session's last record.
+#[test]
+fn an_ended_session_holds_with_its_outcome() {
+    let id = SessionId::new(BASE, 7);
+    // The last record, 5s before the frames are drawn, 7s into the run.
+    let ended_at = NOW - 5_000;
+    let cases = [
+        (
+            EndKind::Exited(Some(0)),
+            None,
+            format!("✓ session {id} succeeded · ended 5s ago"),
+        ),
+        (
+            EndKind::Exited(Some(1)),
+            Some("exit 3"),
+            format!("✗ session {id} failed · 1 failed · exit 1 · ended 5s ago"),
+        ),
+        (
+            EndKind::Exited(None),
+            None,
+            format!(
+                "✗ session {id} ended without an exit code (killed by a signal, or it panicked) · ended 5s ago"
+            ),
+        ),
+        (
+            EndKind::Lost,
+            None,
+            format!(
+                "✗ session {id} lost: its process died without recording its end · last event 5s ago"
+            ),
+        ),
+    ];
+    for (kind, error, notice) in cases {
+        let feed = SessionFeed::default();
+        let mut view = viewer(&feed, None);
+        view.apply(&ev(
+            BASE,
+            BuildEventKind::ResultStart {
+                addr: "//a:b".into(),
+            },
+        ));
+        view.apply(&ev(BASE, crate::tui::progress::test_events::exec("//a:b")));
+        if kind != EndKind::Lost {
+            view.apply(&ev(BASE + 2_000, result_end("//a:b", error)));
+        }
+
+        // Not seen to end (a detach): nothing holds, nothing is said.
+        assert!(!view.hold_after_finish(), "{kind:?}: held before the end");
+        assert_eq!(view.rows(HEIGHT), 1, "{kind:?}");
+
+        feed.set_ended(SessionEnd {
+            kind,
+            at_ms: ended_at,
+        });
+        view.set_finished(NOW);
+        assert!(view.hold_after_finish(), "{kind:?}: the line holds");
+        assert_eq!(view.rows(HEIGHT), 2, "{kind:?}: the notice row");
+        let rows = paint(view.render("⠋", NOW, WIDTH, 2), WIDTH);
+        assert_eq!(
+            rows[0],
+            format!("{notice} · q to quit · tab dashboard"),
+            "{kind:?}"
+        );
+        // The line says what the build said (a session killed after a green
+        // build drew ✓); the notice says how the session ended. A lost one
+        // drew nothing final, so its line is never a ✓.
+        let mark = match kind {
+            EndKind::Exited(Some(0) | None) => "✓ 7s",
+            EndKind::Exited(Some(_)) | EndKind::Lost => "✗ 7s",
+        };
+        assert!(rows[1].starts_with(mark), "{kind:?}: {}", rows[1]);
+        if kind == EndKind::Lost {
+            let last = view.final_line().unwrap_or_default();
+            assert!(last.starts_with("✗ lost · 7.000s"), "{last}");
+        }
+
+        // The dashboard and a target screen hold too, the notice first.
+        view.open_dashboard();
+        assert!(view.hold_after_finish(), "{kind:?}: the dashboard holds");
+        let frame = draw(&mut view);
+        let hints = frame.last().expect("a hint row");
+        assert!(
+            hints
+                .trim_start()
+                .starts_with(&format!("{notice} · q quit")),
+            "{kind:?}: {hints}"
+        );
+        assert!(!hints.contains("q detach"), "{hints}");
+        if kind == EndKind::Lost {
+            assert!(
+                frame.iter().any(|r| r.contains("✗ lost")),
+                "the title's verdict: {frame:?}"
+            );
+        }
+        view.open_selected(false);
+        let frame = draw(&mut view);
+        let hints = frame.last().expect("a hint row");
+        assert!(
+            hints
+                .trim_start()
+                .starts_with(&format!("{notice} · q quit")),
+            "{kind:?}: target screen: {hints}"
+        );
+    }
+}

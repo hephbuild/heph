@@ -42,6 +42,10 @@ struct FeedState {
     /// `End`'s time: the fallback clock when no `Finished` was recorded (a
     /// line-backend run, or a heph from before `Finished`).
     ended_at_ms: Option<u64>,
+    /// The follow saw the session end, and the viewer stays on it
+    /// ([`SessionFeed::set_ended`]). `None` while it runs, and when the
+    /// viewer was asked to leave as the end arrived.
+    ended: Option<SessionEnd>,
     /// Each addr's newest `RunLog`, for the viewer's log readers: the same
     /// records `heph log` finds the run's live file through, read off the
     /// stream the viewer follows anyway instead of rescanning the session's
@@ -55,6 +59,26 @@ struct FeedState {
     /// `ExecuteStart`'s time, until the run's first byte (its `RunLog`) or
     /// its `ResultEnd`: `run_logs.rs`'s rule, off the same stream.
     not_streamed: std::collections::HashMap<String, u64>,
+}
+
+/// How the followed session ended, as the attached view says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub kind: EndKind,
+    /// The time of the session's last record: its `End` for an exit, the
+    /// last thing it recorded for a lost one (when it died is not
+    /// recorded anywhere).
+    pub at_ms: u64,
+}
+
+/// What [`SessionEnd`] says about the session's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndKind {
+    /// It wrote its `End`, with this exit code (`None`: killed by a
+    /// signal, or it panicked).
+    Exited(Option<i32>),
+    /// Its process went away without writing `End`.
+    Lost,
 }
 
 /// An addr's newest `RunLog` in the followed session.
@@ -232,6 +256,17 @@ impl SessionFeed {
     /// Whether the run's `Finished` recorded a user stop.
     pub fn stopped(&self) -> bool {
         self.lock().stopped
+    }
+
+    /// The session is over and the viewer stays on it: the view says how it
+    /// ended, and holds until the user quits.
+    pub fn set_ended(&self, end: SessionEnd) {
+        self.lock().ended = Some(end);
+    }
+
+    /// How the session ended, once [`Self::set_ended`] said so.
+    pub fn ended(&self) -> Option<SessionEnd> {
+        self.lock().ended
     }
 }
 

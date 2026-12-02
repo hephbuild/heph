@@ -54,7 +54,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-pub use feed::{Routed, SessionFeed};
+pub use feed::{EndKind, Routed, SessionEnd, SessionFeed};
 pub use format::{
     ApprovalPrompt, ApprovalPromptNotice, ApprovalQueued, ApprovalStanding, CAPABILITY_INFLIGHT,
     HeaderKind, META_FORMAT, NoticeUnavailable, RunLogRecord, SNAPSHOT_VERSION, STATUS_LIST_CAP,

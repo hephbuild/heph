@@ -2170,6 +2170,50 @@ mod tests {
         }
     }
 
+    /// `heph session attach`: a viewer that saw its session end stays up on
+    /// the line, where a run's own view would leave, until `q` or a Ctrl-C
+    /// (the stop under way); one that detached leaves at once.
+    #[test]
+    fn an_attached_view_holds_its_ended_session_until_quit() {
+        use crate::tui::app::TUIAppView;
+        use crate::tui::progress::TuiProgressView;
+        use crate::tui::session::{EndKind, SessionEnd, SessionFeed, SessionId};
+
+        let viewer = |feed: &SessionFeed| {
+            TuiProgressView::new("run").attached(SessionId::new(1, 7), feed.clone(), || {})
+        };
+        let end = SessionEnd {
+            kind: EndKind::Exited(Some(3)),
+            at_ms: 1_000,
+        };
+
+        // Detached: the follow never saw the end.
+        let feed = SessionFeed::default();
+        let mut view = viewer(&feed);
+        let mut run = RunEnd::new();
+        run.app_done(3, 2_000, false, &mut view);
+        assert!(view.is_on_main_view());
+        assert_eq!(run.exit(true, false, &view), Some(3), "a detach leaves");
+
+        for quit_by_stop in [false, true] {
+            let feed = SessionFeed::default();
+            let mut view = viewer(&feed);
+            feed.set_ended(end);
+            let mut run = RunEnd::new();
+            run.app_done(3, 2_000, false, &mut view);
+            assert!(run.holds(&view), "q leaves from here");
+            for _ in 0..3 {
+                assert_eq!(run.exit(true, false, &view), None, "held on the line");
+            }
+            if quit_by_stop {
+                assert_eq!(run.exit(true, true, &view), Some(3), "ctrl-c leaves");
+            } else {
+                run.quit = true;
+                assert_eq!(run.exit(true, false, &view), Some(3), "q leaves");
+            }
+        }
+    }
+
     /// Regression: resizing the terminal broke inline-viewport rendering. The
     /// `Event::Resize` arm only updated the local width; the viewport itself was
     /// never re-anchored in a window where the DSR cursor query could run safely,

@@ -11,6 +11,12 @@
 //! the run printed below its final summary is printed below this viewer's,
 //! once its TUI is torn down. `q` and Ctrl-C detach — they end this viewer,
 //! never the session — and the viewer records no session of its own.
+//!
+//! When the session ends (or was over when attached), the interactive view
+//! stays up, frozen at the final state with a notice saying how and when it
+//! ended, until `q` or Ctrl-C; only then does `attach` exit, with the code
+//! it always had. The line form exits at the end, as nobody is there to
+//! press a key.
 
 use crate::tui::session::SessionSlot;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -425,6 +431,9 @@ impl App for AttachApp {
 
     async fn run(mut self, ctx: AppContext) -> anyhow::Result<Outcome> {
         let events = ctx.event_sender();
+        // The time of the last record read: the instant a session's end is
+        // shown against.
+        let mut last_at = None;
         loop {
             let item = tokio::select! {
                 item = self.stream.next() => item,
@@ -434,34 +443,64 @@ impl App for AttachApp {
             // A follower that stopped without saying how: nothing more will
             // come, and nothing says the session ended cleanly.
             let Some(item) = item else {
-                return Ok(Outcome::Lost);
+                return Ok(self.ended(None, true, last_at));
             };
-            match item? {
-                SessionItem::Record(record) => match self.feed.route(*record) {
-                    Routed::Event(ev) => {
-                        if let Some(tx) = &events {
-                            // The renderer is gone only when the backend is
-                            // tearing down; the next select ends the loop.
-                            drop(tx.send(ev));
-                        }
-                    }
-                    // The run's own colours, on a viewer that takes colour.
-                    Routed::Print(text) => ctx
-                        .sink()
-                        .write_diagnostic(&escape_replayed(&text, ctx.sink().color_enabled())),
-                    Routed::AfterTeardown(text) => self
-                        .after
-                        .push(&escape_replayed(&text, ctx.sink().color_enabled())),
-                    Routed::Nothing => {}
-                },
+            let record = match item? {
+                SessionItem::Record(record) => record,
                 SessionItem::CaughtUp { skipped } => {
                     if skipped > 0 {
                         tracing::warn!(skipped, "some recorded lines could not be read");
                     }
+                    continue;
                 }
-                SessionItem::Ended { lost: true, .. } => return Ok(Outcome::Lost),
-                SessionItem::Ended { exit, lost: false } => return Ok(Outcome::Ended(exit)),
+                SessionItem::Ended { exit, lost } => {
+                    return Ok(self.ended(exit, lost, last_at));
+                }
+            };
+            last_at = Some(record.at_unix_ms);
+            match self.feed.route(*record) {
+                Routed::Event(ev) => {
+                    if let Some(tx) = &events {
+                        // The renderer is gone only when the backend is
+                        // tearing down; the next select ends the loop.
+                        drop(tx.send(ev));
+                    }
+                }
+                // The run's own colours, on a viewer that takes colour.
+                Routed::Print(text) => ctx
+                    .sink()
+                    .write_diagnostic(&escape_replayed(&text, ctx.sink().color_enabled())),
+                Routed::AfterTeardown(text) => self
+                    .after
+                    .push(&escape_replayed(&text, ctx.sink().color_enabled())),
+                Routed::Nothing => {}
             }
         }
+    }
+}
+
+impl AttachApp {
+    /// The session is over: the outcome `attach` exits with, and, unless the
+    /// user asked to leave as the end arrived, the end in the feed, so the
+    /// interactive view holds it on screen, saying how it ended, until `q`
+    /// or Ctrl-C. The line backend never holds: nobody is there to press a
+    /// key. `last_at`: the time of the session's last record read.
+    pub(super) fn ended(&mut self, exit: Option<i32>, lost: bool, last_at: Option<u64>) -> Outcome {
+        use crate::tui::session::{EndKind, SessionEnd};
+        let (outcome, kind) = if lost {
+            (Outcome::Lost, EndKind::Lost)
+        } else {
+            (Outcome::Ended(exit), EndKind::Exited(exit))
+        };
+        // A `q` or Ctrl-C that raced the end was a request to leave: honour
+        // it rather than hold for another press.
+        let leaving = self.quit_rx.try_recv().is_ok() || self.detach_rx.try_recv().is_ok();
+        if !leaving {
+            self.feed.set_ended(SessionEnd {
+                kind,
+                at_ms: last_at.unwrap_or_else(hcore::events::now_unix_ms),
+            });
+        }
+        outcome
     }
 }
