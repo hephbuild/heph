@@ -322,9 +322,9 @@ the session's directory and the LSP never writes there (I10).
 - **Poll cost.** Each poll stats every session directory's `meta.json` and
   `status.json` first, remembers each session's workspace by id, and reads
   (`SessionSource::snapshot`) only a session that is new, was live, or whose
-  files changed since a read found it ended: another workspace's session is
-  read once, and 1,000 finished sessions cost a stat each. It never reads
-  `events.ndjson`.
+  files changed since a read found it ended or unreadable (no `meta.json`
+  yet, a torn file): another workspace's session is read once, and 1,000
+  finished sessions cost a stat each. It never reads `events.ndjson`.
 
 ## Broken documents
 

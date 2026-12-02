@@ -4309,6 +4309,39 @@ fn lsp_session_torn_status() {
 }
 
 #[test]
+fn lsp_session_unreadable_read_again_only_when_changed() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    // Half created (no readable `meta.json` yet), and torn.
+    fake.put_read("half", FakeRead::Gone, 1);
+    fake.put_read("torn", FakeRead::Err, 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), IDLE);
+    for _ in 0..3 {
+        timer.elapse();
+        assert_eq!(lsp.settle(&timer), IDLE);
+    }
+    assert_eq!(fake.stats(), 4);
+    assert_eq!(
+        (fake.snapshots("half"), fake.snapshots("torn")),
+        (1, 1),
+        "an unreadable session whose files did not change is not read again"
+    );
+
+    // Its files changed: read again, and shown.
+    fake.put(session("half", &root, true, None), 2);
+    fake.put(session("torn", &root, true, None), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!((fake.snapshots("half"), fake.snapshots("torn")), (2, 2));
+    assert_eq!(
+        lsp.created_tokens(),
+        ["heph/session/half", "heph/session/torn"]
+    );
+}
+
+#[test]
 fn lsp_two_sessions_distinct_tokens() {
     let fake = Arc::new(FakeSessions::default());
     let (mut lsp, timer) = Lsp::with_sessions(&fake);
