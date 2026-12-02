@@ -70,6 +70,8 @@ pub fn lines(text: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
 /// Run `pattern` over `text`'s lines.
 pub fn scan(text: &[u8], pattern: &Regex) -> Scan {
     let mut out = Scan::default();
+    // One set of capture slots for the whole file, not a `Captures` per line.
+    let mut locs = pattern.capture_locations();
     for (line, bytes) in lines(text) {
         if bytes.len() > MAX_LINE_BYTES {
             continue;
@@ -78,9 +80,9 @@ pub fn scan(text: &[u8], pattern: &Regex) -> Scan {
             continue;
         };
         let Some(name) = pattern
-            .captures(s)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
+            .captures_read(&mut locs, s)
+            .and_then(|_| locs.get(1))
+            .and_then(|(start, end)| s.get(start..end))
             .filter(|n| !n.is_empty())
         else {
             continue;

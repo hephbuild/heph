@@ -630,7 +630,11 @@ fn parse_env(
     stdio: bool,
 ) -> anyhow::Result<BTreeMap<String, Template>> {
     let mut out = BTreeMap::new();
-    for (k, v) in m {
+    // In name order, so that of several bad entries the error always names the
+    // same one: a `HashMap`'s order differs from one run to the next.
+    let mut entries: Vec<_> = m.iter().collect();
+    entries.sort_unstable_by_key(|(k, _)| *k);
+    for (k, v) in entries {
         if k.is_empty() || k.contains('=') || k.contains('\0') {
             bail!("{path}: {k:?} is not an environment variable name");
         }
@@ -922,6 +926,25 @@ mod tests {
             assert!(err.contains(want), "{name}: {err}");
             // A refusal is a refusal at evaluation too: only unknown fields warn.
             assert!(parse(&v, Mode::Eval).is_err(), "{name} at eval");
+        }
+    }
+
+    /// Of several bad `env` entries, the error names the first by name, every
+    /// time. Each map is built afresh, so each has its own `HashMap` order:
+    /// unsorted, 20 runs agreeing by chance is (1/3)^19.
+    #[test]
+    fn env_error_names_the_first_bad_key() {
+        for _ in 0..20 {
+            let v = with(vec![(
+                "env",
+                map(vec![
+                    ("Z", Value::Int(1)),
+                    ("HEPH_X", s("x")),
+                    ("A=", s("x")),
+                ]),
+            )]);
+            let err = format!("{:#}", parse(&v, Mode::Strict).expect_err("bad env"));
+            assert!(err.contains("\"A=\" is not an environment"), "{err}");
         }
     }
 
