@@ -192,8 +192,8 @@ impl Skipped {
     pub fn describe(&self) -> String {
         match self {
             Self::NoPackage { path } => format!(
-                "{path}: no package with targets contains it; add a BUILD target whose \
-                 `heph.source` covers it"
+                "{path}: no package with targets contains it; add a BUILD file with a \
+                 target whose `heph.source` covers it"
             ),
             Self::NoListedFacts { package } => format!(
                 "{package}: its listing left annotation keys unknown, so every target was fetched"
@@ -1073,7 +1073,7 @@ mod tests {
         }
         .describe();
         assert!(
-            none.contains("add a BUILD target whose `heph.source` covers it"),
+            none.contains("add a BUILD file with a target whose `heph.source` covers it"),
             "{none}"
         );
         let bare = Skipped::NoAnnotatedTargets {

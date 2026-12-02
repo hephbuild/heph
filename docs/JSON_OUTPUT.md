@@ -305,7 +305,15 @@ Every row and symbol field is always present: an empty one is `[]`, `{}` or
 `null`, never an absent key. Row fields are additive-only, as everywhere in
 this document, and so are the values of `reason`, `source` and `scope`: a value
 may be added, never renamed or removed. A reader treats a `reason` it does not
-know as a skip with no detail. The text output lists at most 20 `skipped`
+know as a skip with no detail.
+
+Rows have no unique key. Several rows can share `addr` and `action`: there is
+one per `heph.source` entry, and a target can carry several (plugin-go's
+`test_run` and `test_debug` companions carry one more entry per testify
+suite, each a `run` or `debug` row on the same target). `label` tells them
+apart; a reader must not key rows by `(addr, action)`.
+
+The text output lists at most 20 `skipped`
 lines (under `--explain`), then `N more`; `--json` is never truncated.
 
 A path outside the workspace root, a symlink pointing out of it included, or

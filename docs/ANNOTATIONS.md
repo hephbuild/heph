@@ -194,20 +194,23 @@ no actions for cmd/server/config.go
 $ heph inspect file --explain cmd/server/config.go
 no actions for cmd/server/config.go
 skipped:
-  no_listed_facts  //cmd/server: its listing left annotation keys unknown, so every target was fetched
   glob_miss  //cmd/server:dev: config.go matches none of main.go
 ```
 
 `glob_miss`: the package has an annotated target, but its `files` does not
 cover this file. Add the file, or a glob such as `*.go`, to the entry's
-`files`. (`no_listed_facts` is informational: it says the package was
-searched by fetching every target.)
+`files`.
+
+A BUILD package lists its targets' annotation keys, so the examples here
+show no `no_listed_facts` line. It appears only for a package whose provider
+leaves the keys unknown (an older plugin) or under `HEPH_NO_LISTED_FACTS=1`,
+and is informational: it says the package was searched by fetching every
+target.
 
 ```console
 $ heph inspect file --explain cmd/server/internal/db.go
 no actions for cmd/server/internal/db.go
 skipped:
-  no_listed_facts  //cmd/server/internal: its listing left annotation keys unknown, so every target was fetched
   no_annotated_targets  //cmd/server/internal: no target has `heph.source`; this package owns the file, and packages above it are not considered. A button comes from a `heph.source` annotation on a target here (e.g. plugin-go annotates `:test` in a package with `_test.go` files)
 ```
 
@@ -220,7 +223,7 @@ a target, here `//cmd/server/internal`, even though `//cmd/server`'s
 $ heph inspect file --explain README.md
 no actions for README.md
 skipped:
-  no_package  README.md: no package with targets contains it; add a BUILD target whose `heph.source` covers it
+  no_package  README.md: no package with targets contains it; add a BUILD file with a target whose `heph.source` covers it
 ```
 
 `no_package`: no directory from the file up to the root holds a BUILD file
@@ -418,7 +421,12 @@ Between BUILD files and heph versions:
   **No cache entry is poisoned**: the old heph never makes a key for an
   annotated target, and a new heph drops `annotations` before the driver
   (D20), so its key for that target is the old heph's key for the same target
-  without the keyword. The two share a cache.
+  without the keyword. The two share a cache. The one exception is a
+  third-party driver that ignores options it does not know *and* hashes its
+  raw options: on an older heph, `annotations` reaches its key, so the two
+  hephs compute different keys for that target. That splits the cache for
+  those targets (each heph misses on the other's entries). It never poisons
+  it, because neither heph can read an entry written under the other's key.
 - **An older heph fails closed.** The resolver re-checks strictly, so an
   older heph turns an entry that uses a newer field into
   `skipped: invalid_entry`.

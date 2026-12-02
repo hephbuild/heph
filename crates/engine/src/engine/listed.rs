@@ -201,7 +201,10 @@ impl fmt::Display for ListedFactMismatch {
             } => write!(
                 f,
                 "provider `{provider}` lists {} with listed facts, but provider `{resolved_by}` \
-                 resolves it. Every lister of a name describes its targets, so `{provider}`'s \
+                 resolves it. If `{provider}` has its own target of that name, \
+                 `{resolved_by}`'s shadows it and `{provider}`'s is never used; if you \
+                 declared `{resolved_by}`'s, rename it to get `{provider}`'s back. Every \
+                 lister of a name describes its targets, so `{provider}`'s \
                  facts decide for `{resolved_by}`'s target: list it with no facts, or with \
                  facts equal to what `{resolved_by}` resolves; {KILL_SWITCH_HINT}",
                 addr.format(),
@@ -387,6 +390,32 @@ mod tests {
              Provider `go` must list exactly what its `get` returns, or leave the field \
              unknown; set HEPH_NO_LISTED_FACTS=1 to resolve every target instead of trusting \
              listed facts"
+        );
+    }
+
+    /// A user's BUILD target named like a plugin's (a `test_run` in a Go
+    /// package, D27) is reported as this mismatch; the text says the user's
+    /// target shadows the plugin's, not only that a provider listed wrong.
+    #[test]
+    fn not_resolver_display_names_the_shadowing() {
+        let m = ListedFactMismatch::NotResolver {
+            addr: Addr::new(
+                PkgBuf::from("p"),
+                "test_run".to_string(),
+                Default::default(),
+            ),
+            provider: "go".to_string(),
+            resolved_by: "buildfile".to_string(),
+        };
+        assert_eq!(
+            m.to_string(),
+            "provider `go` lists //p:test_run with listed facts, but provider `buildfile` \
+             resolves it. If `go` has its own target of that name, `buildfile`'s shadows it \
+             and `go`'s is never used; if you declared `buildfile`'s, rename it to get \
+             `go`'s back. Every lister of a name describes its targets, so `go`'s facts \
+             decide for `buildfile`'s target: list it with no facts, or with facts equal to \
+             what `buildfile` resolves; set HEPH_NO_LISTED_FACTS=1 to resolve every target \
+             instead of trusting listed facts"
         );
     }
 
