@@ -199,18 +199,6 @@ impl Root {
                 .is_ok_and(|pc| self.canonical.as_ref().is_some_and(|c| pc.starts_with(c)))
     }
 
-    /// The directory holding `p`, relative to the root as given or as
-    /// canonical, `/`-separated (`""` the root itself); `None` outside it.
-    fn rel_dir(&self, p: &std::path::Path) -> Option<String> {
-        let dir = p.parent()?;
-        let rel = dir.strip_prefix(&self.path).ok().or_else(|| {
-            self.canonical
-                .as_ref()
-                .and_then(|c| dir.strip_prefix(c).ok())
-        })?;
-        Some(rel.to_str()?.to_string())
-    }
-
     /// Whether `p`, symlinks resolved, lies inside the root: a symlink out of
     /// it is outside, as `heph inspect file` decides. A file that does not
     /// exist (an unsaved buffer) is judged by its directory.
@@ -1360,9 +1348,7 @@ impl Server<'_> {
         if self.shapes_many_packages(path) {
             return listing.drop_all_entries();
         }
-        self.root
-            .rel_dir(path)
-            .is_some_and(|dir| listing.drop_entries_of(&dir))
+        listing.drop_entries_of(path)
     }
 
     /// A change to `path` can change targets in any number of packages: a

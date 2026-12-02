@@ -383,15 +383,34 @@ impl LspEngine for FakeEngine {
         names.dedup();
         Ok(names)
     }
+    /// As the engine locates a file: the path as written when it is
+    /// lexically under the (canonical) root, else its canonical path (its
+    /// directory's, for an unsaved buffer) under the root, so a file named
+    /// through a link to the root is still found.
     fn locate_file(
         &self,
         path: &Path,
         _buffer_present: bool,
     ) -> anyhow::Result<hannotations::actions::LocatedFile> {
-        let rel = path
-            .strip_prefix(&self.root)?
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("not UTF-8"))?;
+        let canon;
+        let rel = match path.strip_prefix(&self.root) {
+            Ok(rel) => rel,
+            Err(_) => {
+                canon = match path.canonicalize() {
+                    Ok(c) => c,
+                    Err(_) => path
+                        .parent()
+                        .ok_or_else(|| anyhow::anyhow!("not a file"))?
+                        .canonicalize()?
+                        .join(
+                            path.file_name()
+                                .ok_or_else(|| anyhow::anyhow!("not a file"))?,
+                        ),
+                };
+                canon.strip_prefix(&self.root)?
+            }
+        };
+        let rel = rel.to_str().ok_or_else(|| anyhow::anyhow!("not UTF-8"))?;
         Ok(hannotations::actions::LocatedFile {
             path: path.to_path_buf(),
             rel: rel.to_string(),
@@ -4653,6 +4672,55 @@ fn lsp_codelens_cache_invalidation() {
             assert_eq!(lsp.listed.action_calls(), before + 2, "{how} {rel}");
         }
     }
+}
+
+/// D14 under a workspace folder that is a symlink to the root: the editor
+/// names every file through the link, and a change to one, saved or
+/// watched, drops the entries cached for the directory the engine located
+/// the file in. (The drop once keyed the path as written against the root,
+/// found no directory, and left the lenses stale.)
+#[test]
+fn lsp_codelens_symlinked_workspace_folder() {
+    let mut lsp = Lsp::new();
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let link = elsewhere
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join("ws");
+    std::os::unix::fs::symlink(lsp.root(), &link).expect("symlink");
+    lsp.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": file_uri(&link),
+            "workspaceFolders": [{"uri": file_uri(&link), "name": "ws"}],
+            "capabilities": watching_client(),
+        }),
+    );
+    lsp.notify("initialized", json!({}));
+    lsp.listed.annotate("a", "//a:test", go_test_source());
+    lsp.write("a/x_test.go", GO_TEST);
+    let lens_uri = file_uri(&link.join("a/x_test.go"));
+    assert_eq!(lsp.code_lens(&lens_uri).len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 1);
+
+    let other = file_uri(&link.join("a/other.go"));
+    lsp.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": other}}),
+    );
+    assert_eq!(lsp.refreshes(), 1, "the save through the link dropped `a`");
+    assert_eq!(lsp.code_lens(&lens_uri).len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 2, "`a` resolved again");
+
+    lsp.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": other, "type": 2}]}),
+    );
+    assert_eq!(lsp.refreshes(), 1, "the watched change dropped `a`");
+    assert_eq!(lsp.code_lens(&lens_uri).len(), 3);
+    assert_eq!(lsp.listed.action_calls(), 3);
 }
 
 /// D14: a client that cannot register watchers re-resolves an entry 60 s

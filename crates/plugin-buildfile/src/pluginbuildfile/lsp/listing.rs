@@ -199,10 +199,23 @@ impl Listing {
         self.entries().drop_all()
     }
 
-    /// Any other file changed, `dir` its directory (workspace-relative): drop
-    /// the entries of the package owning it (D14). Whether any were held.
-    pub(crate) fn drop_entries_of(&self, dir: &str) -> bool {
-        self.entries().drop_file(dir)
+    /// Any other file changed, `path` (absolute): drop the entries of the
+    /// package owning it (D14). Whether any were held.
+    ///
+    /// Its directory is located as [`Self::file_actions`] locates it, by
+    /// [`LspEngine::locate_file`], so the key dropped is the key cached
+    /// however the editor spells the path (through a link to the root, or
+    /// the root's canonical form). A path the engine cannot locate (outside
+    /// the root, or its directory gone) was never cached under any key:
+    /// nothing is dropped.
+    pub(crate) fn drop_entries_of(&self, path: &std::path::Path) -> bool {
+        match self.engine.locate_file(path, true) {
+            Ok(file) => self.entries().drop_file(file.dir()),
+            Err(e) => {
+                tracing::debug!(error = ?e, path = %path.display(), "lsp: a changed file not located");
+                false
+            }
+        }
     }
 
     /// How many packages' entries are cached.
