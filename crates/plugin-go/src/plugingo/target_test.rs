@@ -370,7 +370,14 @@ use crate::plugingo::dlv::DLV_ADDR;
 
 /// The line pattern a `_test.go` file's test functions match: the function
 /// name is the first capture, `{symbol}` in a symbol button's args.
-pub(crate) const TEST_FUNC_PATTERN: &str = r"^func ((?:Test|Benchmark|Fuzz)(?:[A-Z0-9_]\w*)?)\(";
+///
+/// Only what `-test.run` runs by name: `Test*` taking `*testing.T` and `Fuzz*`
+/// taking `*testing.F` (its seed corpus), the name after the prefix not
+/// starting with a lowercase letter (`go test`'s rule, so `TestÉtat` is one
+/// and `Testing` is not). `TestMain` takes `*testing.M`; a `Benchmark*` runs
+/// only under `-test.bench`.
+pub(crate) const TEST_FUNC_PATTERN: &str =
+    r"^func ((?:Test|Fuzz)(?:[\w&&\P{Ll}]\w*)?)\(\w+ \*testing\.[TF]\)";
 
 /// What an IDE companion does with the test binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1719,20 +1726,37 @@ mod tests {
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string())
         };
-        assert_eq!(name("func TestAdd(t *testing.T) {"), Some("TestAdd".into()));
-        assert_eq!(name("func Test(t *testing.T) {"), Some("Test".into()));
-        assert_eq!(name("func Test_x(t *testing.T) {"), Some("Test_x".into()));
-        assert_eq!(
-            name("func BenchmarkX(b *testing.B) {"),
-            Some("BenchmarkX".into())
-        );
-        assert_eq!(
-            name("func FuzzParse(f *testing.F) {"),
-            Some("FuzzParse".into())
-        );
-        assert_eq!(name("func Testify(t *testing.T) {"), None);
-        assert_eq!(name("func helperTest(t *testing.T) {"), None);
-        assert_eq!(name("\tfunc TestIndented(t *testing.T) {"), None);
-        assert_eq!(name("func (s *S) TestMethod() {"), None);
+        let cases: &[(&str, Option<&str>)] = &[
+            ("func TestAdd(t *testing.T) {", Some("TestAdd")),
+            ("func Test(t *testing.T) {", Some("Test")),
+            ("func Test_x(t *testing.T) {", Some("Test_x")),
+            ("func Test1(t *testing.T) {", Some("Test1")),
+            // `go test`'s rule is "not lowercase", so a non-ASCII capital is one.
+            ("func TestÉtat(t *testing.T) {", Some("TestÉtat")),
+            ("func Test_(_ *testing.T) {", Some("Test_")),
+            ("func FuzzParse(f *testing.F) {", Some("FuzzParse")),
+            ("func Fuzz(f *testing.F) {", Some("Fuzz")),
+            // `-test.run` runs neither of these.
+            ("func TestMain(m *testing.M) {", None),
+            ("func BenchmarkX(b *testing.B) {", None),
+            // Lowercase after the prefix: not a test to `go test`.
+            ("func Testing(t *testing.T) {", None),
+            ("func Testify(t *testing.T) {", None),
+            ("func Testétat(t *testing.T) {", None),
+            ("func Fuzzy(f *testing.F) {", None),
+            // Helpers: no `*testing.T` alone, a generic, more parameters.
+            ("func TestHelper(t testing.TB) {", None),
+            ("func TestGen[T any](t *testing.T) {", None),
+            ("func TestTwo(t *testing.T, n int) {", None),
+            ("func TestNone() {", None),
+            ("func helperTest(t *testing.T) {", None),
+            ("\tfunc TestIndented(t *testing.T) {", None),
+            ("func (s *S) TestMethod(t *testing.T) {", None),
+            ("// func TestCommented(t *testing.T) {", None),
+            ("", None),
+        ];
+        for (line, want) in cases {
+            assert_eq!(name(line).as_deref(), *want, "{line:?}");
+        }
     }
 }

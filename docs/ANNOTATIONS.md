@@ -458,8 +458,10 @@ selections never pick one up), and takes the click's arguments:
 | `test_run` / `xtest_run` | `./test_binary -test.v …` | `-test.run '^(?:<tests in the file>)$'` | `-test.run '^<Test>$'` |
 | `test_debug` / `xtest_debug` | `dlv exec --headless --api-version=2 --accept-multiclient ./test_binary …` | `--listen=127.0.0.1:{port} -- -test.v` | `--listen=127.0.0.1:{port} -- -test.run '^<Test>$'` |
 
-A per-test button is placed on each top-level `func Test…(`, `func
-Benchmark…(` and `func Fuzz…(` line. A debug
+A per-test button is placed on each top-level function `go test` runs by
+name: `func TestXxx(t *testing.T)` and `func FuzzXxx(f *testing.F)` (its seed
+corpus), where `Xxx` does not start with a lowercase letter. `TestMain` and
+`Benchmark…` get none: `-test.run` runs neither. A debug
 entry says `debug.protocol = "delve"`: the editor attaches to the port.
 
 What a companion takes from `:test`:
