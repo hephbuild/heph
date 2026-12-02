@@ -1868,6 +1868,7 @@ dependencies = [
  "async-recursion",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "borsh",
  "builtins",
  "chrono",

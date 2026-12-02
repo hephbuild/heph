@@ -129,6 +129,15 @@ fn material_for(inv: &Invocation) -> anyhow::Result<crate::engine::Material> {
         return Ok(pin.material);
     }
 
+    // An OIDC source re-mints from the handle the host pinned. The sandbox has
+    // no CI endpoint in its environment, so the engine's refresh below could
+    // only say it cannot.
+    if let Some(oidc) = &pin.oidc {
+        return oidc
+            .mint_blocking()
+            .with_context(|| format!("refresh credential {} from its OIDC source", pin.addr));
+    }
+
     // The sandbox has its own cwd, so the workspace is named by the pin.
     std::env::set_current_dir(&pin.root)
         .with_context(|| format!("enter workspace {}", pin.root.display()))?;
@@ -483,6 +492,46 @@ mod tests {
             doc["status"]["expirationTimestamp"],
             "2030-01-01T00:00:00+00:00"
         );
+    }
+
+    /// A lapsed OIDC token is re-minted from the handle the host pinned, with
+    /// no engine and no workspace: the sandbox has no CI endpoint in its
+    /// environment, so this is the only way a Google SDK's hourly re-exchange
+    /// gets a token that is still valid. A fresh one is answered as is.
+    #[test]
+    fn a_lapsed_oidc_pin_is_reminted_from_its_handle() {
+        use crate::engine::credential::{HelperPin, OidcRefresh};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, "fresh-token\n").expect("write token");
+        let pin_path = dir.path().join("pin.json");
+        let write_pin = |expires_at: u64| {
+            let pin = HelperPin {
+                addr: "//auth:gcp".to_string(),
+                // Nonexistent on purpose: reaching the engine would fail here.
+                root: dir.path().join("no-workspace"),
+                source_index: 0,
+                acquired_at: 1,
+                material: material(&[("id_token", "pinned-token")], Some(expires_at)),
+                oidc: Some(OidcRefresh::File {
+                    path: token_file.clone(),
+                }),
+            };
+            std::fs::write(&pin_path, serde_json::to_vec(&pin).expect("ser")).expect("pin");
+        };
+        let inv = Invocation {
+            dialect: "gcp".to_string(),
+            pin: pin_path.clone(),
+            operation: None,
+        };
+
+        write_pin(2);
+        let doc = json(&answer(&inv).expect("refresh"));
+        assert_eq!(doc["id_token"], "fresh-token");
+
+        write_pin(4_000_000_000);
+        let doc = json(&answer(&inv).expect("pinned"));
+        assert_eq!(doc["id_token"], "pinned-token");
     }
 
     /// A tool asking heph to *write* a credential must not be able to substitute
