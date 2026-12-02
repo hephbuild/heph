@@ -147,6 +147,28 @@ async fn invoke_in(
     }
 }
 
+/// The per-test button's args of the companion `addr`, as an editor renders
+/// them for `symbol`, on `port` when the row asks for one.
+async fn symbol_row(
+    ws: &htestkit::Workspace,
+    addr: &str,
+    symbol: &str,
+    port: Option<u16>,
+) -> anyhow::Result<Vec<String>> {
+    let spec = resolve(ws, addr)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("{addr} does not resolve"))?;
+    let symbols = match source(&spec).and_then(|s| s.get("symbols")) {
+        Some(Value::Map(m)) => m,
+        other => panic!("{addr}: symbols is {other:?}"),
+    };
+    let port = port.map(|p| p.to_string()).unwrap_or_default();
+    Ok(strings(symbols.get("args"))
+        .iter()
+        .map(|a| a.replace("{symbol}", symbol).replace("{port}", &port))
+        .collect())
+}
+
 /// The lines the fixture's tests recorded, or none when nothing ran.
 fn recorded(out: &Path) -> Vec<String> {
     std::fs::read_to_string(out)
@@ -577,17 +599,7 @@ async fn go_test_run_runs_one_test() -> anyhow::Result<()> {
     require_go!();
     let ws = make_workspace(fixture("companions")?)?;
     let addr = "//pay:test_run@v=host";
-    let spec = resolve(&ws, addr)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("{addr} does not resolve"))?;
-    let symbols = match source(&spec).and_then(|s| s.get("symbols")) {
-        Some(Value::Map(m)) => m,
-        other => panic!("{addr}: symbols is {other:?}"),
-    };
-    let args: Vec<String> = strings(symbols.get("args"))
-        .iter()
-        .map(|a| a.replace("{symbol}", "TestA"))
-        .collect();
+    let args = symbol_row(&ws, addr, "TestA", None).await?;
     assert_eq!(args, ["-test.run", "^TestA$"]);
 
     let tmp = tempfile::tempdir()?;
@@ -601,6 +613,36 @@ async fn go_test_run_runs_one_test() -> anyhow::Result<()> {
     assert_eq!(invoke(&ws, addr, &[], &out, &[]).await?, Exit::Code(0));
     let all = recorded(&out);
     assert!(all.contains(&"TestAB".to_string()), "{all:?}");
+    Ok(())
+}
+
+// The debug per-test row, rendered as an editor renders it, is delve's
+// `--listen` and then, after `--`, the test binary's filter, which runs
+// `TestA` alone. No debugger needed: what follows `--` reaches the binary
+// verbatim, so running it through `:test_run` runs what delve would.
+// `go_test_debug_builds_dlv_lazily` runs the row under delve itself.
+#[tokio::test]
+async fn go_test_debug_symbol_row_runs_one_test() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("companions")?)?;
+    let row = symbol_row(&ws, "//pay:test_debug@v=host", "TestA", Some(4711)).await?;
+    assert_eq!(
+        row,
+        ["--listen=127.0.0.1:4711", "--", "-test.run", "^TestA$"]
+    );
+    let test_args = match row.iter().position(|a| a == "--") {
+        Some(i) => &row[i + 1..],
+        None => anyhow::bail!("no `--` in {row:?}"),
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("one");
+    let argv: Vec<&str> = test_args.iter().map(String::as_str).collect();
+    assert_eq!(
+        invoke(&ws, "//pay:test_run@v=host", &argv, &out, &[]).await?,
+        Exit::Code(0)
+    );
+    assert_eq!(recorded(&out), ["TestA"]);
     Ok(())
 }
 
@@ -664,9 +706,10 @@ async fn dlv_call(
 }
 
 /// Attach to the headless delve on `port` as an editor would, once it
-/// listens: list the debugged binary's source files matching `filter`, then
-/// detach, killing the test process, which ends delve.
-async fn dlv_sources(port: u16, filter: &str) -> anyhow::Result<Vec<String>> {
+/// listens: list the debugged binary's source files matching `filter`,
+/// continue the test process (no breakpoint is set) until it exits, then
+/// detach, which ends delve.
+async fn dlv_session(port: u16, filter: &str) -> anyhow::Result<Vec<String>> {
     // Delve is built first: give the build its time, then the connect.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1800);
     let stream = loop {
@@ -693,11 +736,24 @@ async fn dlv_sources(port: u16, filter: &str) -> anyhow::Result<Vec<String>> {
             .collect(),
         None => anyhow::bail!("ListSources: no Sources in {listed}"),
     };
+    // Headless delve holds the process at its entry: run it to its exit, so
+    // the tests the row selected run and record.
+    let state = dlv_call(
+        &mut conn,
+        2,
+        "RPCServer.Command",
+        serde_json::json!({"name": "continue"}),
+    )
+    .await?;
+    anyhow::ensure!(
+        state.pointer("/State/exited") == Some(&serde_json::Value::Bool(true)),
+        "continue did not run the test process to its exit: {state}"
+    );
     // The server stops on detach and may close the connection before it
     // replies; what matters is that delve exits, which the invoke reports.
     let _detached = dlv_call(
         &mut conn,
-        2,
+        3,
         "RPCServer.Detach",
         serde_json::json!({"Kill": true}),
     )
@@ -720,9 +776,10 @@ fn debugging_unauthorized() -> bool {
 
 // Delve is built when `:test_debug` runs, and not before: listing the
 // package, resolving the companion's spec, running `:test` and invoking
-// `:test_run` never ask for it. Then `:test_debug` builds it from the pinned
-// module and runs the test binary under it; an editor attaching sees the
-// sources the binary names.
+// `:test_run` never ask for it. Then `:test_debug`, invoked with the rendered
+// per-test debug row for `TestA`, builds it from the pinned module and runs
+// the test binary under it: an editor attaching sees the sources the binary
+// names, and continuing runs `TestA` alone.
 #[tokio::test]
 async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
     require_go!();
@@ -781,21 +838,26 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
     );
     assert!(!started.iter().any(|a| is_dlv(a)), "{started:?}");
 
+    // The per-test debug button, rendered as an editor renders it.
     let port = free_port()?;
-    let listen = format!("--listen=127.0.0.1:{port}");
-    let args = [listen.as_str()];
+    let row = symbol_row(&ws, "//pay:test_debug@v=host", "TestA", Some(port)).await?;
+    let args: Vec<&str> = row.iter().map(String::as_str).collect();
+    let out = tmp.path().join("debug");
     let rs = ws.engine.new_state_with_events(true, Some(tx));
     let session = invoke_in(&ws, rs, "//pay:test_debug@v=host", &args, &out, &[]);
     tokio::pin!(session);
     let sources = tokio::select! {
         exit = &mut session => anyhow::bail!("test_debug ended before delve listened: {exit:?}"),
-        sources = dlv_sources(port, "pay") => sources?,
+        sources = dlv_session(port, "pay") => sources?,
     };
     assert_eq!(session.await?, Exit::Code(0));
     assert!(
         sources.iter().any(|s| s == "pay/pay.go"),
         "delve sees the package-relative source: {sources:?}"
     );
+    // The row's filter reached the test binary through delve: `TestA` ran,
+    // `TestAB` did not.
+    assert_eq!(recorded(&out), ["TestA"]);
 
     let (started, outcomes) = drain_events(&mut rx);
     assert!(started.iter().any(|a| is_dlv(a)), "{started:?}");
