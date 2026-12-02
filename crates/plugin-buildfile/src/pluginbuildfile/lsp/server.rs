@@ -469,7 +469,7 @@ impl Server<'_> {
                         // end every item it showed rather than leave them
                         // spinning.
                         Err(_) => {
-                            self.show_sessions(Vec::new());
+                            self.show_sessions(super::sessions::SessionView::default());
                             if let Some(mut p) = self.poller.take() {
                                 p.stop();
                             }
@@ -1075,7 +1075,7 @@ impl Server<'_> {
     }
 
     /// Move the session progress items the client shows to `view`.
-    fn show_sessions(&mut self, view: Vec<super::sessions::LspSession>) {
+    fn show_sessions(&mut self, view: super::sessions::SessionView) {
         let next_request = &mut self.next_request;
         let messages = self.session_progress.update(view, || {
             let id = RequestId::from(format!("heph/{next_request}"));

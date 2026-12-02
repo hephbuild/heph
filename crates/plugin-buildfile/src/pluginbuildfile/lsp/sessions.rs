@@ -6,6 +6,7 @@
 //! reads: nothing here writes into a session directory (I10), and nothing
 //! read here reaches anything but progress items and `heph/sessions` (I12).
 
+use anyhow::Context as _;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use lsp_server::{Message, Notification, Request, RequestId};
 use lsp_types::{
@@ -14,7 +15,7 @@ use lsp_types::{
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 /// The poll interval while a session of this workspace is live.
@@ -141,7 +142,7 @@ impl ManualTimer {
     fn record(&self, timeout: Option<Duration>) {
         self.waits
             .lock()
-            .expect("manual timer lock")
+            .unwrap_or_else(PoisonError::into_inner)
             .push_back(timeout);
         self.changed.notify_all();
     }
@@ -150,7 +151,7 @@ impl ManualTimer {
     /// with no timeout (unfocused). `None` if none starts within `within`.
     pub fn next_wait(&self, within: Duration) -> Option<Option<Duration>> {
         let deadline = std::time::Instant::now() + within;
-        let mut waits = self.waits.lock().expect("manual timer lock");
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(w) = waits.pop_front() {
                 return Some(w);
@@ -159,7 +160,7 @@ impl ManualTimer {
             waits = self
                 .changed
                 .wait_timeout(waits, left)
-                .expect("manual timer lock")
+                .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
     }
@@ -184,11 +185,21 @@ enum Waited {
     Closed,
 }
 
+/// What one poll sends the loop.
+#[derive(Debug, Default)]
+pub(crate) struct SessionView {
+    /// The live sessions of this workspace, sorted by id.
+    pub(crate) live: Vec<LspSession>,
+    /// The sessions read before and no longer listed: their directories are
+    /// gone, so their ids never come back.
+    pub(crate) removed: Vec<String>,
+}
+
 /// The poller thread and the loop's ends of its channels.
 pub(crate) struct Poller {
     commands: Option<Sender<PollCommand>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    pub(crate) views: Receiver<Vec<LspSession>>,
+    pub(crate) views: Receiver<SessionView>,
 }
 
 impl Poller {
@@ -204,7 +215,7 @@ impl Poller {
         let thread = std::thread::Builder::new()
             .name("heph-lsp-sessions".to_owned())
             .spawn(move || poll_loop(&*sessions, &root, &timer, intervals, &command_rx, &view_tx))
-            .map_err(|e| anyhow::anyhow!("starting the session poller: {e}"))?;
+            .context("starting the session poller")?;
         Ok(Poller {
             commands: Some(commands),
             thread: Some(thread),
@@ -243,7 +254,7 @@ fn poll_loop(
     timer: &SessionTimer,
     (live_interval, idle_interval): (Duration, Duration),
     commands: &Receiver<PollCommand>,
-    views: &Sender<Vec<LspSession>>,
+    views: &Sender<SessionView>,
 ) {
     let mut state = PollState::new(root);
     let mut sent: Vec<LspSession> = Vec::new();
@@ -251,11 +262,11 @@ fn poll_loop(
     loop {
         if focused {
             let view = state.poll(sessions);
-            if view != sent {
-                if views.send(view.clone()).is_err() {
+            if view.live != sent || !view.removed.is_empty() {
+                sent.clone_from(&view.live);
+                if views.send(view).is_err() {
                     return;
                 }
-                sent = view;
             }
         }
         // Wait for the next poll: the interval, or a regained focus.
@@ -316,17 +327,27 @@ impl PollState {
     /// The live sessions of this workspace, sorted by id. Stats every
     /// session; reads only one that is new, was live, or whose files changed
     /// since a read found it ended or unreadable. Another workspace's session
-    /// is read once.
-    pub(crate) fn poll(&mut self, sessions: &dyn LspSessions) -> Vec<LspSession> {
+    /// is read once. Also reports each session read before and no longer
+    /// listed.
+    pub(crate) fn poll(&mut self, sessions: &dyn LspSessions) -> SessionView {
         let stats = match sessions.stat() {
             Ok(s) => s,
+            // Nothing listed, but nothing known to be removed either: a
+            // failed listing forgets no session.
             Err(e) => {
                 tracing::debug!(error = %format!("{e:#}"), "listing sessions for the editor");
-                Vec::new()
+                return SessionView::default();
             }
         };
         let present: HashSet<&str> = stats.iter().map(|s| s.id.as_str()).collect();
-        self.known.retain(|id, _| present.contains(id.as_str()));
+        let mut removed = Vec::new();
+        self.known.retain(|id, _| {
+            let listed = present.contains(id.as_str());
+            if !listed {
+                removed.push(id.clone());
+            }
+            listed
+        });
         let mut view = Vec::new();
         for stat in &stats {
             match self.known.get(&stat.id) {
@@ -369,7 +390,10 @@ impl PollState {
             );
         }
         view.sort_by(|a, b| a.id.cmp(&b.id));
-        view
+        SessionView {
+            live: view,
+            removed,
+        }
     }
 }
 
@@ -377,7 +401,8 @@ impl PollState {
 pub(crate) struct Progress {
     shown: HashMap<String, (NumberOrString, LspSession)>,
     /// Tokens already used, per session id, so a session shown again after
-    /// its end (its `status.json` read again) never reuses one.
+    /// its end (its `status.json` read again) never reuses one. Kept until
+    /// the session is no longer listed.
     generations: HashMap<String, u32>,
 }
 
@@ -394,9 +419,16 @@ impl Progress {
     /// `end` for one no longer live. `request_id` names each `create`.
     pub(crate) fn update(
         &mut self,
-        view: Vec<LspSession>,
+        view: SessionView,
         mut request_id: impl FnMut() -> RequestId,
     ) -> Vec<Message> {
+        let SessionView {
+            live: view,
+            removed,
+        } = view;
+        for id in &removed {
+            self.generations.remove(id);
+        }
         let mut out = Vec::new();
         let ids: HashSet<&str> = view.iter().map(|s| s.id.as_str()).collect();
         let gone: Vec<String> = self
@@ -530,6 +562,13 @@ mod tests {
         assert_eq!(percentage(&live("a", None)), None);
     }
 
+    fn shown(live: Vec<LspSession>) -> SessionView {
+        SessionView {
+            live,
+            removed: Vec::new(),
+        }
+    }
+
     #[test]
     fn a_session_shown_again_gets_a_new_token() {
         let mut p = Progress::new();
@@ -538,14 +577,67 @@ mod tests {
             n += 1;
             RequestId::from(n)
         };
-        let begun = p.update(vec![live("a", None)], &mut next);
+        let begun = p.update(shown(vec![live("a", None)]), &mut next);
         assert_eq!(begun.len(), 2, "create, begin");
-        let ended = p.update(Vec::new(), &mut next);
+        let ended = p.update(shown(Vec::new()), &mut next);
         assert_eq!(ended.len(), 1, "end");
-        let again = p.update(vec![live("a", None)], &mut next);
+        let again = p.update(shown(vec![live("a", None)]), &mut next);
         let Message::Request(create) = &again[0] else {
             panic!("create first: {again:?}");
         };
         assert_eq!(create.params["token"], "heph/session/a/1");
+    }
+
+    /// Answers a stat listing the sessions in `listed`, each unreadable.
+    #[derive(Debug)]
+    struct Listed(Mutex<Vec<&'static str>>);
+
+    impl LspSessions for Listed {
+        fn list(&self, _workspace_root: &str) -> anyhow::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+
+        fn stat(&self) -> anyhow::Result<Vec<SessionStat>> {
+            let listed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            Ok(listed
+                .iter()
+                .map(|id| SessionStat {
+                    id: (*id).to_owned(),
+                    meta: None,
+                    status: None,
+                })
+                .collect())
+        }
+
+        fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>> {
+            Ok(Some(live(id, None)))
+        }
+    }
+
+    #[test]
+    fn a_session_no_longer_listed_is_forgotten() {
+        let sessions = Listed(Mutex::new(vec!["a", "b"]));
+        let mut state = PollState::new("/w");
+        let mut p = Progress::new();
+        let mut n = 0;
+        let mut next = || {
+            n += 1;
+            RequestId::from(n)
+        };
+        let view = state.poll(&sessions);
+        assert!(view.removed.is_empty());
+        assert_eq!(p.update(view, &mut next).len(), 4, "create, begin each");
+
+        // `a`'s directory is removed (a clean, a gc).
+        *sessions.0.lock().unwrap_or_else(PoisonError::into_inner) = vec!["b"];
+        let view = state.poll(&sessions);
+        assert_eq!(view.removed, ["a"]);
+        assert_eq!(p.update(view, &mut next).len(), 1, "a's end");
+        assert!(
+            !p.generations.contains_key("a") && p.generations.contains_key("b"),
+            "a removed session's token count is dropped, a listed one's kept: {:?}",
+            p.generations
+        );
+        assert!(state.poll(&sessions).removed.is_empty(), "reported once");
     }
 }
