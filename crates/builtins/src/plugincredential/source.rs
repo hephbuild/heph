@@ -119,6 +119,16 @@ pub enum SourceKind {
         /// host for a program that lives in a devenv shell answers the wrong
         /// question.
         runner: Option<String>,
+        /// Variables set for the command and its `login`, over the acquire
+        /// allowlist. `${workspace}` in a value is the workspace root, so a
+        /// source can point a vendor CLI at a config the repository commits
+        /// instead of one every user writes by hand. Part of the declaration,
+        /// so part of the resolution key: two `env`s never share material.
+        /// Left out of the serialization when empty, so a source that sets
+        /// none keeps the key (and the cached material) it had before `env`
+        /// existed.
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
     },
     /// Host paths and variables exposed in place — `~/.aws`, `~/.config/gcloud`.
     /// Nothing is copied into the credential store.
@@ -396,6 +406,12 @@ impl SourceDecl {
                     anyhow::bail!("an `exec` credential source needs a non-empty `run` argv");
                 }
                 let runner = m.get("runner").map(|v| string(v, "runner")).transpose()?;
+                let env = m
+                    .get("env")
+                    .map(|v| str_map(v, "env"))
+                    .transpose()?
+                    .unwrap_or_default();
+                validate_exec_env(&env)?;
                 reject(
                     m,
                     &[
@@ -409,6 +425,7 @@ impl SourceDecl {
                         "expires",
                         "login",
                         "runner",
+                        "env",
                     ],
                     "exec",
                 )?;
@@ -421,6 +438,7 @@ impl SourceDecl {
                     // in heph (the exec driver's `runner`), so it means the same
                     // here rather than naming a target called `local`.
                     runner: runner.filter(|r| r != "local"),
+                    env,
                 }
             }
             InlineKind::Passthrough => {
@@ -492,6 +510,82 @@ impl SourceDecl {
             hint,
         })
     }
+}
+
+/// The one template token an `exec` source's `env` values understand.
+pub const WORKSPACE_TOKEN: &str = "workspace";
+
+/// Check an `exec` source's `env` on the declaration, where its author sees it.
+///
+/// `PATH` is refused because the probe answers "does `run[0]` resolve" against
+/// the host's (or the runner's) `PATH`: a source that replaced it would run a
+/// program other than the one the probe found, and the chain would have chosen
+/// it for the wrong reason. A tool from elsewhere is a `runner`'s job.
+///
+/// A value is a template with exactly one token, `${workspace}`, plus `$$` for
+/// a literal `$`. Anything else is refused rather than passed through, so a
+/// shell-ism like `${HOME}` fails here instead of reaching the vendor CLI as
+/// literal text.
+fn validate_exec_env(env: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    for (name, value) in env {
+        if name.is_empty() || name.contains('=') || name.contains('\0') {
+            anyhow::bail!("an `exec` source's `env` has an invalid variable name {name:?}");
+        }
+        if name == "PATH" {
+            anyhow::bail!(
+                "an `exec` source may not set `PATH` in its `env`: the probe looks `run[0]` up \
+                 on the host's `PATH` (or the runner's), so a source that replaced it would run \
+                 a different program from the one the probe found. Put the tool in a `runner`"
+            );
+        }
+        if value.contains('\0') {
+            anyhow::bail!("an `exec` source's `env` value for `{name}` contains a NUL byte");
+        }
+        for piece in hcore::template::parse(value)
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
+            .map_err(|e| anyhow::anyhow!("an `exec` source's `env` value for `{name}`: {e}"))?
+        {
+            if let hcore::template::Piece::Ref(r) = piece
+                && !(r.kind.is_none() && r.arg == WORKSPACE_TOKEN)
+            {
+                anyhow::bail!(
+                    "`{}` in the `exec` source's `env` value for `{name}`: the only token there is \
+                     `${{{WORKSPACE_TOKEN}}}` (the workspace root). Write a literal `$` as `$$`",
+                    r.raw
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An `exec` source's `env` with `${workspace}` resolved to `root`, ready to
+/// set on its command, its `login` and its in-sandbox refresh — all three run
+/// against the same workspace, so all three see the same values.
+pub fn render_exec_env(
+    env: &BTreeMap<String, String>,
+    root: &std::path::Path,
+) -> anyhow::Result<Vec<(String, String)>> {
+    use anyhow::Context as _;
+    env.iter()
+        .map(|(name, value)| {
+            let rendered = hcore::template::render(value, |r| {
+                if r.kind.is_none() && r.arg == WORKSPACE_TOKEN {
+                    root.to_str().map(str::to_string).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "the workspace root {} is not UTF-8, so `${{{WORKSPACE_TOKEN}}}` cannot \
+                             be written into `{name}`",
+                            root.display()
+                        )
+                    })
+                } else {
+                    anyhow::bail!("`{}` is not a token here", r.raw)
+                }
+            })
+            .with_context(|| format!("the `exec` source's `env` value for `{name}`"))?;
+            Ok((name.clone(), rendered))
+        })
+        .collect()
 }
 
 /// `login` is a list of argvs, but one argv is by far the common case, so a
@@ -588,6 +682,103 @@ mod tests {
         assert_eq!(run.first().map(String::as_str), Some("vault"));
         assert_eq!(fields.get("token").map(String::as_str), Some("data.token"));
         assert_eq!(d.credentials, vec!["//auth:vault".to_string()]);
+    }
+
+    fn exec_with_env(env: Value) -> anyhow::Result<SourceDecl> {
+        SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", list(&["aws", "configure", "export-credentials"])),
+            ("env", env),
+        ]))
+    }
+
+    /// `env` on an exec source: `${workspace}` is the only token, `$$` the only
+    /// escape, and `PATH` is the probe's to answer.
+    #[test]
+    fn an_exec_source_env_takes_the_workspace_token_and_nothing_else() {
+        let d = exec_with_env(map(&[
+            ("AWS_CONFIG_FILE", s("${workspace}/tools/aws/config")),
+            ("PRICE", s("$$5")),
+        ]))
+        .expect("parse");
+        let SourceKind::Exec { env, .. } = &d.kind else {
+            panic!("expected exec")
+        };
+        let rendered =
+            render_exec_env(env, std::path::Path::new("/repo")).expect("render the workspace");
+        assert_eq!(
+            rendered,
+            [
+                (
+                    "AWS_CONFIG_FILE".to_string(),
+                    "/repo/tools/aws/config".to_string()
+                ),
+                ("PRICE".to_string(), "$5".to_string()),
+            ]
+        );
+
+        let cases: [(&str, Value, &str); 6] = [
+            (
+                "PATH",
+                map(&[("PATH", s("/opt/bin"))]),
+                "may not set `PATH`",
+            ),
+            (
+                "a shell-ism",
+                map(&[("X", s("${HOME}/x"))]),
+                "the only token there is",
+            ),
+            (
+                "a near-miss token",
+                map(&[("X", s("${workspaces}/x"))]),
+                "the only token there is",
+            ),
+            (
+                "a kinded token",
+                map(&[("X", s("${file:workspace}"))]),
+                "the only token there is",
+            ),
+            (
+                "a deferred value",
+                map(&[("X", s("${read://infra:cfg}"))]),
+                "deferred",
+            ),
+            ("a bad name", map(&[("A=B", s("x"))]), "invalid variable"),
+        ];
+        for (what, env, want) in cases {
+            let err = exec_with_env(env).expect_err(what);
+            assert!(format!("{err:#}").contains(want), "{what}: {err:#}");
+        }
+    }
+
+    /// A declaration using none of the new fields serializes as it did before
+    /// them: the serialization is the credential store's resolution key, so a
+    /// new key would make every existing cached credential unreachable after
+    /// an upgrade, and re-acquire it.
+    #[test]
+    fn an_unchanged_declaration_keeps_its_resolution_key() {
+        let d = SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", list(&["aws"])),
+            ("present", map(&[("helper", s("aws"))])),
+        ]))
+        .expect("parse");
+        assert_eq!(
+            serde_json::to_string(&d).expect("serialize"),
+            r#"{"kind":{"Exec":{"run":["aws"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":{"env":{},"files":{},"helper":{"dialect":"Aws","registries":[],"hosts":[],"audience":null,"impersonate":null}},"hint":null}"#
+        );
+    }
+
+    /// Two exec sources differing only in `env` are two declarations, so they
+    /// key two different stores of material.
+    #[test]
+    fn an_exec_source_env_is_part_of_the_declaration() {
+        let a = exec_with_env(map(&[("AWS_CONFIG_FILE", s("${workspace}/a"))])).expect("a");
+        let b = exec_with_env(map(&[("AWS_CONFIG_FILE", s("${workspace}/b"))])).expect("b");
+        assert_ne!(
+            serde_json::to_string(&a).expect("a"),
+            serde_json::to_string(&b).expect("b")
+        );
     }
 
     #[test]
@@ -746,6 +937,7 @@ mod tests {
                 expires: None,
                 login: vec![],
                 runner: None,
+                env: BTreeMap::new(),
             },
             SourceKind::Passthrough {
                 paths: BTreeMap::from([("c".to_string(), "~/.aws".to_string())]),

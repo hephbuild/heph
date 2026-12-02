@@ -170,6 +170,25 @@ fn parse_ttl(v: &Value) -> anyhow::Result<Option<Duration>> {
     ))
 }
 
+/// The AWS sections a presentation claims, for a message: `` `[default]`,
+/// `[profile ecr]` ``, or "no AWS profile".
+fn describe_aws_profiles(profiles: &std::collections::BTreeSet<&str>) -> String {
+    if profiles.is_empty() {
+        return "no AWS profile".to_string();
+    }
+    profiles
+        .iter()
+        .map(|p| {
+            if *p == present::AWS_DEFAULT_PROFILE {
+                "`[default]`".to_string()
+            } else {
+                format!("`[profile {p}]`")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn parse_declaration(spec: &hplugin::provider::TargetSpec) -> anyhow::Result<CredentialDef> {
     let CredentialSpec {
         sources,
@@ -185,17 +204,44 @@ pub fn parse_declaration(spec: &hplugin::provider::TargetSpec) -> anyhow::Result
         );
     }
 
-    // A source that overrides nothing and a credential that presents nothing
-    // between them leave a consumer with no identity. Caught here so the failure
-    // names the declaration rather than surfacing as a 403 from a tool.
     let def = CredentialDef {
         sources,
         present,
         ttl,
     };
+    // A source that overrides nothing and a credential that presents nothing
+    // between them leave a consumer with no identity. Caught here so the failure
+    // names the declaration rather than surfacing as a 403 from a tool.
+    //
+    // And every source presents the same AWS profiles. A CI source presenting
+    // `[profile ecr]` beside a laptop source presenting `[default]` makes one
+    // target select a different section, or none, depending on where it runs.
+    let mut first: Option<(usize, std::collections::BTreeSet<&str>)> = None;
     for (i, s) in def.sources.iter().enumerate() {
-        def.presentation_for(s)
-            .with_context(|| format!("sources[{i}]"))?;
+        let profiles = def
+            .presentation_for(s)
+            .with_context(|| format!("sources[{i}]"))?
+            .aws_profiles();
+        match &first {
+            None => first = Some((i, profiles)),
+            Some((j, theirs)) if *theirs != profiles => {
+                let other = def
+                    .sources
+                    .get(*j)
+                    .map(SourceDecl::label)
+                    .unwrap_or_default();
+                anyhow::bail!(
+                    "sources[{j}] {other} presents {} and sources[{i}] {} presents {}. Every \
+                     source of one credential presents the same AWS profiles, or a target \
+                     selects a different identity in CI from the one it selects on a laptop — \
+                     give both the same `profile` (and `default`)",
+                    describe_aws_profiles(theirs),
+                    s.label(),
+                    describe_aws_profiles(&profiles)
+                );
+            }
+            Some(_) => {}
+        }
     }
     Ok(def)
 }
@@ -367,6 +413,89 @@ mod tests {
         assert_eq!(def.sources.len(), 2);
         assert_eq!(def.sources[0].label(), "oidc(github_actions)");
         assert_eq!(def.sources[1].label(), "exec(aws)");
+        // The CI half's role variables and the laptop half's callback are both
+        // `[default]`, which is why the two may share one credential.
+        for src in &def.sources {
+            let p = def.presentation_for(src).expect("presentation");
+            assert_eq!(
+                p.aws_profiles(),
+                std::collections::BTreeSet::from([present::AWS_DEFAULT_PROFILE]),
+                "{}",
+                src.label()
+            );
+        }
+    }
+
+    /// The sources of one credential present the same AWS profiles: a CI
+    /// source on `[profile ecr]` beside a laptop source on `[default]` would
+    /// make one target pick a different section in each environment.
+    #[test]
+    fn every_source_of_a_credential_presents_the_same_aws_profiles() {
+        let oidc = |helper: Vec<(&str, Value)>| {
+            let mut h = vec![
+                ("dialect", s("aws")),
+                ("role", s("arn:aws:iam::1:role/ecr")),
+                ("session_name", s("heph")),
+            ];
+            h.extend(helper);
+            map(&[
+                ("kind", s("oidc")),
+                ("provider", s("github_actions")),
+                ("audience", s("sts.amazonaws.com")),
+                (
+                    "present",
+                    map(&[
+                        ("files", map(&[("token", s("${id_token}"))])),
+                        ("helper", map(&h)),
+                    ]),
+                ),
+            ])
+        };
+        let exec = |helper: Vec<(&str, Value)>| {
+            let mut h = vec![("dialect", s("aws"))];
+            h.extend(helper);
+            map(&[
+                ("kind", s("exec")),
+                ("run", list(vec![s("aws"), s("configure")])),
+                ("present", map(&[("helper", map(&h))])),
+            ])
+        };
+
+        let err = parse_declaration(&spec(&[(
+            "sources",
+            list(vec![oidc(vec![("profile", s("ecr"))]), exec(vec![])]),
+        )]))
+        .expect_err("`[profile ecr]` in CI, `[default]` on a laptop");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("sources[0] oidc(github_actions) presents `[profile ecr]`"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("sources[1] exec(aws) presents `[default]`"),
+            "{msg}"
+        );
+
+        // `default = True` on one half only is a different set too.
+        parse_declaration(&spec(&[(
+            "sources",
+            list(vec![
+                oidc(vec![("profile", s("ecr")), ("default", Value::Bool(true))]),
+                exec(vec![("profile", s("ecr"))]),
+            ]),
+        )]))
+        .expect_err("`default` on one half only");
+
+        // docs/CREDENTIALS.md, "Two AWS accounts on one target": both halves
+        // on `[profile ecr]`.
+        parse_declaration(&spec(&[(
+            "sources",
+            list(vec![
+                oidc(vec![("profile", s("ecr"))]),
+                exec(vec![("profile", s("ecr"))]),
+            ]),
+        )]))
+        .expect("both halves present `[profile ecr]`");
     }
 
     #[test]

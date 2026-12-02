@@ -32,7 +32,9 @@ use crate::tui::session::SessionSlot;
 use crate::tui::{self, AppContext, LogSink};
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
-use hbuiltins::plugincredential::{CredentialDef, DRIVER_NAME, parse_declaration};
+use hbuiltins::plugincredential::{
+    CredentialDef, DRIVER_NAME, SourceDecl, SourceKind, parse_declaration,
+};
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
 use std::io::Write as _;
@@ -598,6 +600,13 @@ async fn login_body(
 
     let pauser = ctx.pauser();
     let mut ran = 0usize;
+    // Sign-ins this invocation already ran, so one that several credentials
+    // share runs once. Without `--force` the walk below already mostly sees to
+    // that — each credential is probed and acquired *after* the previous one
+    // signed in, so seven credentials on one SSO session find it fresh — but
+    // `--force` signs in to every chosen source regardless, and one credential
+    // can list a command on two stale sources.
+    let mut signed_in: std::collections::HashSet<LoginKey> = std::collections::HashSet::new();
     for (addr, def) in &creds {
         let walk = engine.walk_chain(&rs, addr, def).await;
         let chosen = walk.iter().position(|s| s.skipped.is_none());
@@ -643,6 +652,18 @@ async fn login_body(
                 if argv.is_empty() {
                     continue;
                 }
+                if !signed_in.insert(LoginKey::new(addr, src, argv)?) {
+                    tui::paused!(ctx, {
+                        writeln!(
+                            std::io::stdout(),
+                            "{addr}: `{}` already ran above (the same sign-in: same command, \
+                             runner and source env)",
+                            argv.join(" ")
+                        )
+                    })
+                    .context("writing the sign-in notice")?;
+                    continue;
+                }
                 // The vendor command gets the terminal for as long as it runs:
                 // the TUI steps aside — cooked mode, and its key reader torn
                 // down so it cannot eat the keystrokes a device-code prompt
@@ -679,6 +700,40 @@ async fn login_body(
         .context("writing the sign-in summary")?;
     }
     crate::commands::errors::require_complete_selection(&gaps)
+}
+
+/// What makes two sign-ins the same one: the command, where it runs, and the
+/// variables its source sets — the same argv under another `runner`, or
+/// reading another `AWS_CONFIG_FILE`, signs in to something else.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct LoginKey {
+    argv: Vec<String>,
+    /// The runner's address, resolved: `:runner` in two packages is two.
+    runner: Option<Addr>,
+    env: Vec<(String, String)>,
+}
+
+impl LoginKey {
+    fn new(addr: &Addr, src: &SourceDecl, argv: &[String]) -> anyhow::Result<Self> {
+        let (runner, env) = match &src.kind {
+            SourceKind::Exec { runner, env, .. } => (
+                runner
+                    .as_deref()
+                    .map(|r| {
+                        hmodel::htaddr::parse_addr_with_base(r, &addr.package)
+                            .with_context(|| format!("{addr}: runner {r:?}"))
+                    })
+                    .transpose()?,
+                env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            ),
+            _ => (None, Vec::new()),
+        };
+        Ok(Self {
+            argv: argv.to_vec(),
+            runner,
+            env,
+        })
+    }
 }
 
 /// `heph auth logout --json`.
@@ -931,30 +986,41 @@ mod tests {
         root: &std::path::Path,
         sources: Vec<Value>,
     ) -> anyhow::Result<Arc<Engine>> {
+        credentials_engine(root, vec![("//auth:token", sources)])
+    }
+
+    /// An engine whose targets are the credentials given, each `(addr, sources)`.
+    fn credentials_engine(
+        root: &std::path::Path,
+        credentials: Vec<(&str, Vec<Value>)>,
+    ) -> anyhow::Result<Arc<Engine>> {
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root)
         })?;
-        let credential = pluginstatictarget::Target {
-            addr: "//auth:token".to_string(),
-            driver: DRIVER_NAME.to_string(),
-            raw_config: [
-                ("sources".to_string(), Value::List(sources)),
-                (
-                    "present".to_string(),
-                    Value::Map(
-                        [(
-                            "env".to_string(),
-                            Value::Map([("TOKEN".to_string(), s("${token}"))].into()),
-                        )]
-                        .into(),
+        let targets = credentials
+            .into_iter()
+            .map(|(addr, sources)| pluginstatictarget::Target {
+                addr: addr.to_string(),
+                driver: DRIVER_NAME.to_string(),
+                raw_config: [
+                    ("sources".to_string(), Value::List(sources)),
+                    (
+                        "present".to_string(),
+                        Value::Map(
+                            [(
+                                "env".to_string(),
+                                Value::Map([("TOKEN".to_string(), s("${token}"))].into()),
+                            )]
+                            .into(),
+                        ),
                     ),
-                ),
-            ]
-            .into(),
-            ..Default::default()
-        };
-        let provider = pluginstatictarget::Provider::new(vec![credential])?;
+                ]
+                .into(),
+                ..Default::default()
+            })
+            .collect();
+        let provider = pluginstatictarget::Provider::new(targets)?;
         engine.register_provider(move |_| Box::new(provider))?;
         Ok(Arc::new(engine))
     }
@@ -1151,6 +1217,150 @@ mod tests {
         )?)
         .await?;
         assert!(!marker.exists(), "an unreached source is not signed in to");
+        Ok(())
+    }
+
+    /// An `exec` source with `run` and a sign-in that appends a line to
+    /// `marker`, so a test can count how often it ran.
+    fn counting_exec_source(run: &str, marker: &std::path::Path) -> Value {
+        let mut m = match installed_exec_source(run, marker) {
+            Value::Map(m) => m,
+            other => panic!("a source is a map, got {other:?}"),
+        };
+        m.insert(
+            "login".to_string(),
+            Value::List(vec![
+                s("sh"),
+                s("-c"),
+                s(&format!("echo x >> '{}'", marker.display())),
+            ]),
+        );
+        Value::Map(m)
+    }
+
+    fn lines(path: &std::path::Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+    }
+
+    /// `source` with `env = {name: value}`.
+    fn with_source_env(source: Value, name: &str, value: &str) -> Value {
+        let mut m = match source {
+            Value::Map(m) => m,
+            other => panic!("a source is a map, got {other:?}"),
+        };
+        m.insert(
+            "env".to_string(),
+            Value::Map([(name.to_string(), s(value))].into()),
+        );
+        Value::Map(m)
+    }
+
+    /// A sign-in runs in its source's `env`, `${workspace}` rendered: a login
+    /// reading another `AWS_CONFIG_FILE` from its command's would sign in to a
+    /// session the command never sees.
+    #[tokio::test]
+    async fn a_sign_in_runs_with_its_source_env() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let marker = root.path().join("seen");
+        let mut m = match stale_exec_source("unused") {
+            Value::Map(m) => m,
+            other => panic!("a source is a map, got {other:?}"),
+        };
+        m.insert(
+            "login".to_string(),
+            Value::List(vec![
+                s("sh"),
+                s("-c"),
+                s(&format!("printf %s \"$HEPH_T_X\" > '{}'", marker.display())),
+            ]),
+        );
+        let src = with_source_env(Value::Map(m), "HEPH_T_X", "${workspace}/x");
+        run_login(credential_engine(root.path(), vec![src])?).await?;
+        assert_eq!(
+            std::fs::read_to_string(&marker)?,
+            format!("{}/x", root.path().display())
+        );
+        Ok(())
+    }
+
+    /// `login --force` over every credential: one shared sign-in (one SSO
+    /// session behind seven credentials) used to open one browser per
+    /// credential. It runs once; a different command still runs.
+    #[tokio::test]
+    async fn login_runs_a_shared_sign_in_once() -> anyhow::Result<()> {
+        let working = r#"echo '{"t":"tok"}'"#;
+        let root = tempfile::tempdir()?;
+        let shared = root.path().join("shared");
+        let other = root.path().join("other");
+        let by_env = root.path().join("by-env");
+        let engine = credentials_engine(
+            root.path(),
+            vec![
+                ("//auth:a", vec![counting_exec_source(working, &shared)]),
+                ("//auth:b", vec![counting_exec_source(working, &shared)]),
+                ("//auth:c", vec![counting_exec_source(working, &shared)]),
+                ("//auth:d", vec![counting_exec_source(working, &other)]),
+                // One argv, two source `env`s: two sign-ins.
+                (
+                    "//auth:e",
+                    vec![with_source_env(
+                        counting_exec_source(working, &by_env),
+                        "AWS_CONFIG_FILE",
+                        "${workspace}/a",
+                    )],
+                ),
+                (
+                    "//auth:f",
+                    vec![with_source_env(
+                        counting_exec_source(working, &by_env),
+                        "AWS_CONFIG_FILE",
+                        "${workspace}/b",
+                    )],
+                ),
+            ],
+        )?;
+        let (shutdown, _rx) = hcore::shutdown::ShutdownTrigger::new();
+        let session = Arc::new(SessionSlot::new());
+        let sink = LogSink::new_direct_with(Arc::clone(&session));
+        run_with_progress("t", sink, &session, true, false, shutdown, move |ctx| {
+            login_body(
+                engine,
+                Wanted::All(Matcher::PackagePrefix(PkgBuf::from(""))),
+                true,
+                false,
+                ctx,
+            )
+        })
+        .await?;
+        assert_eq!(lines(&shared), 1, "one shared sign-in, run once");
+        assert_eq!(lines(&other), 1, "a different sign-in still runs");
+        assert_eq!(
+            lines(&by_env),
+            2,
+            "the same argv under another source `env` is another sign-in"
+        );
+        Ok(())
+    }
+
+    /// One credential listing the same sign-in on two stale sources runs it
+    /// once.
+    #[tokio::test]
+    async fn login_runs_a_sign_in_two_stale_sources_share_once() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let marker = root.path().join("signed-in");
+        let stale = || {
+            let mut m = match counting_exec_source("exit 1", &marker) {
+                Value::Map(m) => m,
+                other => panic!("a source is a map, got {other:?}"),
+            };
+            m.insert(
+                "run".to_string(),
+                Value::List(vec![s("heph-auth-test-no-such-tool")]),
+            );
+            Value::Map(m)
+        };
+        run_login(credential_engine(root.path(), vec![stale(), stale()])?).await?;
+        assert_eq!(lines(&marker), 1);
         Ok(())
     }
 
