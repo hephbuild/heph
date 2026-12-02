@@ -119,9 +119,11 @@ fn wait_engaged(pty: &Pty, before: usize) {
 /// detaches with 0, and so does one ctrl-c (the attached clause of
 /// `tui_pty::ctrl_c_twice_on_full_screens`: there is no second press to
 /// arm, the viewer owns no build); the run goes on and succeeds. Attached
-/// at a failing build's end, with the dashboard open, the viewer exits with
-/// the build's code instead of holding. `-D` is refused at once, naming
-/// the flag: a viewer has no build to open the dashboard on.
+/// at a failing build's end, with the dashboard open, the viewer holds with
+/// a notice saying the session failed until `q`, then exits with the
+/// build's code; attached to that session once it is over, it does the
+/// same. `-D` is refused at once, naming the flag: a viewer has no build to
+/// open the dashboard on.
 #[test]
 fn attach_detaches_without_stopping() {
     let dist = Dist::locate();
@@ -183,19 +185,25 @@ echo "after-ctrl-c=$?="; read -r _
     std::fs::write(&open, b"").expect("open the gate");
     assert!(run.wait().success(), "{}", run.stderr());
 
-    // Attached when a failing build ends, on the dashboard.
+    // Attached when a failing build ends, on the dashboard: the view holds,
+    // saying how the session ended, until `q`. Then attached to the session
+    // already over: the same notice, the same `q`.
     let mut run = Bg::spawn(&ws, &dist, &["run", "//pkg:fails"]);
     run.wait_executing("//pkg:fails");
     let script = format!(
         r#"
 echo "before-""attach"; read -r _
-"$HEPH" session attach {}
+"$HEPH" session attach {id}
 echo "after-end=$?="; read -r _
+"$HEPH" session attach {id}
+echo "after-over=$?="; read -r _
 "#,
-        run.id
+        id = run.id
     );
+    let failed = format!("✗ session {} failed", run.id);
     let mut pty = Pty::script(&dist, ws.root(), &script, &[("HOME", &home)]);
     pty.wait_for("before-attach", SHORT);
+    let before = pty.termios();
     pty.send(b"\n");
     wait_engaged(&pty, 0);
     pty.wait_for("//pkg:fails", SHORT);
@@ -205,6 +213,23 @@ echo "after-end=$?="; read -r _
     let status = run.wait();
     let code = status.code().expect("the run exited with a code");
     assert_ne!(code, 0, "the failing build succeeded\n{}", run.stderr());
+    pty.wait_screen("the ended notice on the dashboard", SHORT, |s| {
+        s.alternate_screen()
+            && common::pty::screen_rows(s).any(|r| r.contains(&failed) && r.contains("q quit"))
+    });
+    // Held, not merely painted on the way out.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !pty.seen().contains("after-end="),
+        "attach exited at the session's end\n{}",
+        pty.seen()
+    );
+    assert!(
+        pty.alternate_screen(),
+        "the dashboard went\n{}",
+        pty.screen()
+    );
+    pty.send(b"q");
     pty.wait_for("after-end=", SHORT);
     assert_eq!(pty.number_after("after-end="), code, "{}", pty.seen());
     assert!(
@@ -212,6 +237,26 @@ echo "after-end=$?="; read -r _
         "the dashboard was left up\n{}",
         pty.screen()
     );
+    assert_eq!(pty.termios(), before, "attach left the terminal changed");
+    assert!(pty.cursor_visible(), "cursor left hidden\n{}", pty.screen());
+
+    let queries = pty.dsr_queries();
+    pty.send(b"\n");
+    wait_engaged(&pty, queries);
+    pty.wait_screen("the ended notice on the line", SHORT, |s| {
+        common::pty::screen_rows(s).any(|r| r.contains(&failed) && r.contains("q to quit"))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !pty.seen().contains("after-over="),
+        "attach to an ended session exited on its own\n{}",
+        pty.seen()
+    );
+    pty.send(b"q");
+    pty.wait_for("after-over=", SHORT);
+    assert_eq!(pty.number_after("after-over="), code, "{}", pty.seen());
+    assert_eq!(pty.termios(), before, "attach left the terminal changed");
+    assert!(pty.cursor_visible(), "cursor left hidden\n{}", pty.screen());
     pty.send(b"\n");
     assert_eq!(pty.wait_exit(DEADLINE), Ended::Code(0), "{}", pty.seen());
 }

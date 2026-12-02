@@ -89,11 +89,14 @@ pub enum SessionCommands {
     ///
     /// `heph session show 48213 --json`
     Show(ShowArgs),
-    /// Follow a session live, until it ends or you detach
+    /// Follow a session live, until you quit or detach
     ///
-    /// `q` (or Ctrl-C) detaches and leaves the session running. Exits with the
-    /// session's exit code once it ends, 0 on detach, and 125 when heph cannot
-    /// follow it. A 125 that is the session's own is named on stderr.
+    /// `q` (or Ctrl-C) detaches and leaves the session running. Once the
+    /// session has ended, the view stays up with a notice saying how it
+    /// ended until `q` (or Ctrl-C); without a terminal, it exits at the end.
+    /// Exits with the session's exit code once it has ended, 0 on detach,
+    /// and 125 when heph cannot follow it. A 125 that is the session's own is
+    /// named on stderr.
     ///
     /// Examples:
     ///

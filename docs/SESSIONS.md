@@ -32,7 +32,7 @@ prefix.
 | --- | --- | --- |
 | `list` | One row per session of this workspace (`--all`: every workspace; outside a workspace, every one, with a note on stderr), live first: ID, WORKTREE, COMMAND, STATE, EXIT, PROGRESS, NOW. Reads `meta.json` and `status.json` only. | 0 |
 | `show <id>` | The TUI's frame printed once as text, then a "Stuck on" block: lock waits naming the session that holds the lock (followed to the root of the chain, falling back to the pid), admission waits, targets running over 30s, and one `Next:` line. | 0 |
-| `attach <id>` | The interactive TUI on the session, following it until it ends; `q` or Ctrl-C detaches and never cancels it. Without a terminal it follows in line form. | the session's exit code; 0 on detach |
+| `attach <id>` | The interactive TUI on the session, following it live; `q` or Ctrl-C detaches and never cancels it. Once the session has ended (or if it was over when attached) the view stays up with a notice saying how it ended, until `q` or Ctrl-C. Without a terminal it follows in line form and exits at the end. | the session's exit code, on quit after the end; 0 on detach |
 | `inflight <id>` | The session's in-flight report (what the `SIGQUIT` dump carries), asked for through the session directory; waits 5s. | 0 |
 
 Every error of `heph session` itself exits **125**: no such session, an
@@ -413,7 +413,8 @@ the only things that differ between the two:
 | Approval queue | the engine's; `y`/`n`/Enter answer it | none: the keys are inert |
 | Approval banner | shared `approval_banner`, with the keys and the `enter view` preview | the same banner from the recorded `Approval`, with no keys and no preview |
 | `q` while running | nothing (Ctrl-C cancels the run) | detaches (Ctrl-C detaches too) |
-| Help row | the keys | the keys, then ` · session <id> · q detach` |
+| `q` after the end | the run has exited already | quits, with the session's exit code (Ctrl-C too) |
+| Help row | the keys | the keys, then ` · session <id> · q detach`; after the end, the ended notice leads it |
 | Bottom label | the header model's | the latest recorded `Label`, else `meta.json`'s |
 | Summary clock (`set_finished`) | the run's teardown | the recorded `Finished`, else `End` |
 
@@ -450,6 +451,35 @@ same sessions directory (`SessionSource::holder_names`), excluding the
 attached session itself. The residual: the viewer resolves a pid when it
 folds that wait, possibly long after the run did, so a holder that has
 exited by then is shown as `pid N` where the run showed its session.
+
+### After the end
+
+An interactive `attach` does not exit when the session ends. It holds the
+final state on every screen, through the same hold a run uses for a build
+that ended on a full screen (`hold_after_finish` in
+`crates/tui/src/tui/backend/interactive.rs`, true for an attached view once
+its feed has ended), and
+says the session is over, how, and how long ago (the age counts on while the
+view holds):
+
+- `✓ session <id> succeeded · ended 5s ago`
+- `✗ session <id> failed · 3 failed · exit 1 · ended 5s ago`
+- `✗ session <id> cancelled · exit 130 · ended 5s ago`
+- `✗ session <id> ended without an exit code (killed by a signal, or it panicked) · ended 5s ago`
+- `✗ session <id> lost: its process died without recording its end · last event 5s ago`
+
+On the line the notice is a row of its own above it, ending
+` · q to quit · tab dashboard`; on the dashboard it leads the hint row,
+before `q quit`; on a target's screen it leads the hints. `q` or Ctrl-C
+quits (Esc on the dashboard only navigates back), and `attach` then exits
+with the code it always had: the session's, or 125 for a lost one. A
+session that was over when attached shows the same notice at once.
+
+A `q` or Ctrl-C already queued when the end arrives was a request to leave,
+so the viewer leaves at once rather than wait for another press
+(`AttachApp::ended` in `src/commands/session/attach.rs`). The line form
+(no terminal, or `--no-tui`) still exits at the end: nobody is there to
+press a key.
 
 On a terminal, `attach` always draws the TUI, even for a session the run
 recorded with the line backend (`meta.json` `interactive: false`): the viewer's
