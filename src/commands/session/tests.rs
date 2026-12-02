@@ -974,7 +974,7 @@ async fn session_show_next_hint_only_for_culprits() {
                 path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
-                addr: addr.into(),
+                addr: self::at(addr),
                 error: Some("boom".to_owned()),
                 upstream_of: upstream_of.map(Into::into),
                 exit_status: None,

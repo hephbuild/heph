@@ -1165,7 +1165,7 @@ async fn self_cycle_counts_as_failed() {
                 upstream_of,
                 duplicate,
                 ..
-            } if addr == "//c:me" => {
+            } if *addr == parse_addr("//c:me").expect("addr") => {
                 Some((error.is_some(), *cancelled, upstream_of.clone(), *duplicate))
             }
             _ => None,

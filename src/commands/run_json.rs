@@ -1546,7 +1546,7 @@ mod tests {
         );
         let bad = entries
             .iter()
-            .find(|e| e.addr.as_deref() == Some("//p:bad"))
+            .find(|e| e.addr == Some(at("//p:bad")))
             .expect("the culprit");
         assert_eq!(bad.stage, Some(Stage::Eval));
         let loc = bad.location.as_ref().expect("a location");
@@ -1587,7 +1587,7 @@ mod tests {
 
         let ok = entries
             .iter()
-            .find(|e| e.addr.as_deref() == Some("//p:ok"))
+            .find(|e| e.addr == Some(at("//p:ok")))
             .expect("the success");
         let json = serde_json::to_value(ok).expect("json");
         assert_eq!(json["stage"], serde_json::Value::Null);

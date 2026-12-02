@@ -227,7 +227,7 @@ async fn result_end_carries_log_reference_not_text() -> anyhow::Result<()> {
     let end = seen
         .events
         .iter()
-        .find(|e| matches!(&e.kind, BuildEventKind::ResultEnd { addr, error: Some(_), .. } if addr == "//a:t"))
+        .find(|e| matches!(&e.kind, BuildEventKind::ResultEnd { addr, error: Some(_), .. } if *addr == parse_addr("//a:t").expect("addr")))
         .unwrap_or_else(|| panic!("no failing end: {:#?}", seen.events));
     let BuildEventKind::ResultEnd {
         log_tail, failure, ..

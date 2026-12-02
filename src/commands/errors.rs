@@ -2061,12 +2061,8 @@ mod tests {
     /// args and all, and boxes its sibling.
     #[test]
     fn ci_end_leaves_out_a_variant_printed_live() {
-        let failure =
-            |a: &str| Arc::new(TargetFailure::new(addr(a), None, anyhow::anyhow!("boom")));
-        let (live, not_live) = (
-            failure("//web:lint@os=linux"),
-            failure("//web:lint@os=darwin"),
-        );
+        let boom = |a: &str| failure(a, rec(a, "boom"));
+        let (live, not_live) = (boom("//web:lint@os=linux"), boom("//web:lint@os=darwin"));
 
         let mut sink: Vec<u8> = Vec::new();
         let ft = FailedTargets::reported(

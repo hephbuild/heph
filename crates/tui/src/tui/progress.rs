@@ -2996,8 +2996,9 @@ pub struct CiProgressView {
     /// The culprits whose box went out, in print order (an address, or the
     /// file that did not evaluate): the totals line names them.
     culprits: Vec<String>,
-    /// Matched targets whose `skipped:` line went out: one each.
-    skipped_printed: HashSet<String>,
+    /// Matched targets whose `skipped:` line went out: one each, keyed by
+    /// the typed address the end carries.
+    skipped_printed: HashSet<hcore::events::Addr>,
 }
 
 /// `heph run --log-lines`' default: how many tail lines a failure prints live
@@ -3235,7 +3236,7 @@ impl CIAppView for CiProgressView {
                     ),
                 };
                 self.print_box(&block);
-                self.culprits.push(addr.clone());
+                self.culprits.push(addr.format());
             }
             // A source file that did not evaluate: its block, once, headed by
             // the file (it is not a target).
@@ -3277,12 +3278,15 @@ impl CIAppView for CiProgressView {
                 duplicate,
                 ..
             } if (upstream_of.is_some() || (*duplicate && upstream_file.is_some()))
-                && self.core.state.is_matched(addr)
-                && !self.skipped_printed.contains(addr) =>
+                && !self.skipped_printed.contains(addr)
+                && self.core.state.is_matched(&addr.format()) =>
             {
                 if let Some(root) = upstream_file.as_deref().or(upstream_of.as_deref()) {
                     self.skipped_printed.insert(addr.clone());
-                    self.print_line(&crate::tui::failure_report::skipped_line(addr, root));
+                    self.print_line(&crate::tui::failure_report::skipped_line(
+                        &addr.format(),
+                        root,
+                    ));
                 }
             }
             _ => {}
@@ -5033,7 +5037,7 @@ mod tests {
         let want = crate::tui::failure_report::render_box(&rec, &view.render_ctx());
         let file_failed = BuildEventKind::FileFailed {
             file: "d/BUILD".into(),
-            entry: "//d:t".into(),
+            entry: hcore::events::test_support::addr("//d:t"),
             error: "evaluating d/BUILD: flat".into(),
             path: vec!["//d:t".into()],
             failure: Some(Box::new(rec)),
@@ -5085,7 +5089,7 @@ mod tests {
             failed_end("//a:stopped", Some("//c:y"), true, None),
             BuildEventKind::FileFailed {
                 file: "d/BUILD".into(),
-                entry: "//d:t".into(),
+                entry: hcore::events::test_support::addr("//d:t"),
                 error: "evaluating d/BUILD: boom".into(),
                 path: vec!["//d:t".into()],
                 failure: None,

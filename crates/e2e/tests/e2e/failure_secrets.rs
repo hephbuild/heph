@@ -252,13 +252,14 @@ target(name = "plain", driver = "bash", out = "v.txt",
 target(name = "spawn", driver = "exec", out = "o.txt", run = ["${read://val:plain}"])
 "#,
     );
-    let m = Matcher::Addr(parse_addr("//app:spawn")?);
+    let m_addr = parse_addr("//app:spawn")?;
+    let m = Matcher::Addr(m_addr.clone());
     let run = run_json(&ws.engine, &m, &["--json"], None).await;
     assert!(run.res.is_err(), "//app:spawn must fail");
     assert_eq!(run.entry("//app:spawn")["outcome"], "failed");
     let quoted = run.events.iter().any(|ev| {
         matches!(&ev.kind, heph::engine::event::BuildEventKind::ResultEnd { addr, error: Some(e), .. }
-            if addr == "//app:spawn" && e.contains(READ_VALUE))
+            if *addr == m_addr && e.contains(READ_VALUE))
     });
     assert!(
         quoted,

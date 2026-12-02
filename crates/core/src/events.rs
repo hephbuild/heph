@@ -2680,7 +2680,7 @@ mod tests {
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
                 duplicate: false,
-                addr: "//a:x".into(),
+                addr: addr_of("//a:x"),
                 error: Some("boom".into()),
                 upstream_of: None,
                 upstream_file: None,
@@ -2703,7 +2703,7 @@ mod tests {
             at_unix_ms: 8,
             kind: BuildEventKind::FileFailed {
                 file: "d/BUILD".into(),
-                entry: "//d:t".into(),
+                entry: addr_of("//d:t"),
                 error: "bad".into(),
                 path: vec!["//d:t".into()],
                 failure: Some(Box::new(file_rec.clone())),
