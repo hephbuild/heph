@@ -1202,6 +1202,110 @@ fn raw_prints_only_the_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A stdio debug server: it greets with one framed message, then echoes every
+/// byte it reads. Its closure is a cacheable build (cold in a fresh workspace)
+/// and a slow uncached one that would hold a TUI up long enough to paint.
+const DAP_BUILD: &str = r#"
+target(name = "slow", driver = "bash", run = "sleep 1", cache = False)
+target(name = "cold", driver = "bash", out = "cold.txt", run = "echo cold > $OUT")
+target(name = "dap", driver = "bash", entrypoint = True,
+       deps = {"c": ":cold", "s": ":slow"},
+       annotations = {"heph.source": {
+           "action": "debug", "label": "debug", "files": ["dap.txt"],
+           "debug": {"protocol": "dap", "transport": "stdio"},
+       }},
+       run = """
+printf 'Content-Length: 2\\r\\n\\r\\n{}'
+exec cat
+""")
+"#;
+
+/// `raw_entrypoint_stdio_is_byte_exact` (I9): the command of a stdio debug
+/// row, as `heph inspect file` gives it to an editor, run with stdin and stdout
+/// pipes and the terminal on stderr, over a closure built cold. Framed
+/// messages carrying CRLF, NUL and invalid UTF-8 go through both ways
+/// unchanged, stdout holds the tool's bytes and nothing before or after them,
+/// and the terminal on stderr gets nothing of heph's: a run that succeeds
+/// writes no line there.
+#[test]
+fn raw_entrypoint_stdio_is_byte_exact() -> anyhow::Result<()> {
+    let dist = Dist::locate();
+    let ws = Workspace::new()?;
+    ws.write("dap/BUILD", DAP_BUILD)?;
+    ws.write("dap/dap.txt", "")?;
+
+    let out = ws.run(&dist, &["inspect", "file", "--json", "dap/dap.txt"])?;
+    assert!(out.status.success(), "{}", common::describe(&out));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let rows = doc["rows"].as_array().cloned().unwrap_or_default();
+    let [row] = rows.as_slice() else {
+        panic!("want one row: {doc:#}");
+    };
+    assert_eq!(row["debug"]["transport"], "stdio", "{doc:#}");
+    let argv: Vec<&str> = row["command"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let Some((&"heph", args)) = argv.split_first() else {
+        panic!("a row's command starts with heph: {doc:#}");
+    };
+    // Every element is a flag or an address: no quoting needed.
+    assert!(
+        args.iter()
+            .all(|a| a.bytes().all(|b| b.is_ascii_graphic() && b != b'\'')),
+        "{argv:?}"
+    );
+
+    let frame = |body: &[u8]| -> Vec<u8> {
+        let mut m = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        m.extend_from_slice(body);
+        m
+    };
+    let mut input = frame(b"{\"seq\":1,\"command\":\"initialize\"}\0\xff\xfe");
+    input.extend(frame(b"\x80\x00raw\r\n\xc3\x28\x00"));
+    input.extend(frame(b""));
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("in"), &input)?;
+
+    let command = format!(
+        r#"set -o pipefail; cat "$D/in" | "$HEPH" {} | cat > "$D/out""#,
+        args.join(" ")
+    );
+    let (pty, status) = run_held(
+        &dist,
+        &ws,
+        &command,
+        &[("D", &dir.path().to_string_lossy())],
+        |_| {},
+    );
+    assert_eq!(status, 0, "{}", pty.seen());
+
+    let mut want = frame(b"{}");
+    want.extend_from_slice(&input);
+    assert_eq!(
+        std::fs::read(dir.path().join("out"))?,
+        want,
+        "stdout is the tool's bytes alone\n{}",
+        pty.seen()
+    );
+    // The terminal is stderr's, which carries only failures: around the run
+    // it shows the script's own lines and nothing of heph's (no session line,
+    // no progress, no TUI), and nothing asked it where its cursor is. Without
+    // `--raw` stdout stays exact here too (a piped stdout turns the TUI off),
+    // but heph's session and progress lines land on stderr.
+    let screen = pty.screen();
+    let shown: Vec<&str> = screen
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(shown, ["before-run", "after-run=0="], "{}", pty.seen());
+    assert_eq!(pty.dsr_queries(), 0, "{}", pty.seen());
+    Ok(())
+}
+
 /// Every signal sent to heph, or to heph's group, reaches the tool exactly once,
 /// and a resize once, through the PTY. A USR2 relayed behind each is the barrier
 /// a duplicate would have to beat, and is counted as well.
