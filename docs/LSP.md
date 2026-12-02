@@ -113,8 +113,10 @@ provider's failure may be transient). The symbol scan and the `{…}`
 substitution are not cached: they run on every request against the buffer
 as it is.
 
-- **Bounded:** 256 packages, least recently used evicted; 256 unowned and
-  256 failed directories, likewise.
+- **Bounded:** 256 packages, least recently used evicted, each remembering
+  at most 64 directories it owns (the earliest named forgotten: one walk to
+  find its owner again); 256 unowned and 256 failed directories, least
+  recently used evicted.
 - **Dropped everywhere** when a file that can shape targets in many
   packages changes: a BUILD file (any of the buildfile provider's patterns;
   a new or removed package moves every file below it), a `*.star` or

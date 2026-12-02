@@ -11,7 +11,8 @@
 //! provider's failure may be transient).
 //!
 //! Bounded by package count ([`ENTRIES_CAP`]), least recently used evicted;
-//! the unowned and failed directories by [`DIRS_CAP`] each.
+//! each package remembers at most [`DIRS_PER_PACKAGE`] directories it owns;
+//! the unowned and failed directories are bounded by [`DIRS_CAP`] each.
 //! Dropped by [`Entries::drop_all`] (a BUILD, `.star`, `.hephconfig` or Go
 //! module file changed) and [`Entries::drop_file`] (any other file: its own
 //! package, the unowned directories at or below its own, and every
@@ -31,6 +32,11 @@ pub(crate) const ENTRIES_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(25
 /// How many unowned directories, and how many failed ones, the cache holds
 /// each, least recently used evicted.
 pub(crate) const DIRS_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+
+/// How many directories one package is remembered as the owner of, the
+/// earliest named forgotten first: a forgotten directory costs one walk
+/// to find its owner again, never a stale lens.
+pub(crate) const DIRS_PER_PACKAGE: usize = 64;
 
 /// How long a failed resolution is answered from the cache when no change
 /// drops it first: long enough that a burst of lens requests (one per edit)
@@ -103,7 +109,8 @@ pub(crate) enum Hit {
 struct Cached {
     at: Instant,
     entries: Arc<PackageEntries>,
-    /// The directories whose owner this package is, in `owners`.
+    /// The directories whose owner this package is, in `owners`, the
+    /// earliest named first; at most [`DIRS_PER_PACKAGE`].
     dirs: Vec<String>,
 }
 
@@ -202,8 +209,14 @@ impl Entries {
         }
         let dirs = match self.packages.pop(&package) {
             Some(mut prev) => {
-                if !prev.dirs.iter().any(|d| d == dir) {
-                    prev.dirs.push(dir.to_string());
+                // `dir` becomes the most recently named.
+                prev.dirs.retain(|d| d != dir);
+                prev.dirs.push(dir.to_string());
+                if prev.dirs.len() > DIRS_PER_PACKAGE {
+                    let forgotten = prev.dirs.remove(0);
+                    if self.owners.get(&forgotten).is_some_and(|p| *p == package) {
+                        self.owners.remove(&forgotten);
+                    }
                 }
                 prev.dirs
             }
@@ -341,6 +354,37 @@ mod tests {
         assert!(e.get("a/sub", now).is_none());
         assert!(e.owners.is_empty());
         assert!(!e.drop_file("a/sub"), "nothing left to drop");
+    }
+
+    /// A package owning more directories than [`DIRS_PER_PACKAGE`] forgets
+    /// the earliest named, so `owners` is bounded by the package cap times
+    /// it; the unowned and failed directories are bounded by [`DIRS_CAP`].
+    #[test]
+    fn directories_are_bounded() {
+        let now = Instant::now();
+        let mut e = Entries::new(cap(4), None);
+        for i in 0..=DIRS_PER_PACKAGE {
+            e.insert(&format!("a/d{i}"), pkg("a"), now);
+        }
+        assert_eq!(e.owners.len(), DIRS_PER_PACKAGE);
+        assert!(e.get("a/d0", now).is_none(), "the earliest forgotten");
+        assert!(e.get(&format!("a/d{DIRS_PER_PACKAGE}"), now).is_some());
+        assert!(e.get("a/d1", now).is_some());
+        // Naming a remembered directory again keeps it; the earliest other
+        // goes.
+        e.insert("a/d1", pkg("a"), now);
+        e.insert("a/new", pkg("a"), now);
+        assert!(e.get("a/d1", now).is_some());
+        assert!(e.get("a/d2", now).is_none());
+        assert_eq!(e.owners.len(), DIRS_PER_PACKAGE);
+
+        for i in 0..=DIRS_CAP.get() {
+            e.insert_unowned(&format!("u{i}"), now);
+            e.insert_failed(&format!("f{i}"), anyhow::anyhow!("failed"), now);
+        }
+        assert_eq!(e.unowned.len(), DIRS_CAP.get());
+        assert_eq!(e.failed.len(), DIRS_CAP.get());
+        assert!(e.get("u0", now).is_none() && e.get("f0", now).is_none());
     }
 
     #[test]
