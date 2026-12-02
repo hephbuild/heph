@@ -89,7 +89,8 @@ fn write_file_cmd(file: &str, content: &str) -> String {
 /// (`go env -w` could otherwise add a `GOFLAGS` or `GOEXPERIMENT` no hash sees).
 /// The module fetch reads the host's [`FETCH_ACCESS_ENV`] at run time,
 /// unhashed: `go.sum` pins every module, so where it is fetched from cannot
-/// change the bytes. The module and build caches are sandbox-local.
+/// change the bytes. No `env` name is passed through from the host. The module
+/// and build caches are sandbox-local.
 pub fn build_spec(addr: Addr, go_version: &str) -> TargetSpec {
     let mut run = go_run_prelude(go_version);
     run.extend([
@@ -110,7 +111,6 @@ pub fn build_spec(addr: Addr, go_version: &str) -> TargetSpec {
     config.insert("run".to_string(), to_run_value(run));
     config.insert("deps".to_string(), Value::Map(deps));
     insert_toolchain_config(&mut config, go_version);
-    merge_fetch_pass_env(&mut config);
     config.insert(
         "out".to_string(),
         Value::Map(HashMap::from([(
@@ -127,6 +127,7 @@ pub fn build_spec(addr: Addr, go_version: &str) -> TargetSpec {
         ("GOFLAGS", "-mod=readonly".to_string()),
         ("GOENV", "off".to_string()),
     ];
+    merge_fetch_pass_env(&mut config, env.iter().map(|(k, _)| *k));
     config.insert(
         "env".to_string(),
         Value::Map(
@@ -146,21 +147,25 @@ pub fn build_spec(addr: Addr, go_version: &str) -> TargetSpec {
 }
 
 /// Add [`FETCH_ACCESS_ENV`] to the `runtime_pass_env` a non-hermetic toolchain
-/// may already have put on `config`, keeping its names except `GOFLAGS`: the
-/// exec driver applies a passed-through name after `env`, so the host's
-/// `GOFLAGS` would replace the hashed `-mod=readonly` with flags no hash sees.
-fn merge_fetch_pass_env(config: &mut HashMap<String, Value>) {
+/// may already have put on `config`, then drop every name in `hashed`, the
+/// spec's `env` keys: the exec driver applies a passed-through name after
+/// `env`, so the host's value (a `GOFLAGS` of `-tags=…`, a `GOOS`) would
+/// replace the hashed one with a value no hash sees.
+fn merge_fetch_pass_env<'a>(
+    config: &mut HashMap<String, Value>,
+    hashed: impl Iterator<Item = &'a str> + Clone,
+) {
     let mut names: Vec<Value> = match config.remove("runtime_pass_env") {
         Some(Value::List(names)) => names,
         _ => Vec::new(),
     };
-    names.retain(|name| !matches!(name, Value::String(n) if n == "GOFLAGS"));
     for name in FETCH_ACCESS_ENV {
         let name = Value::String((*name).to_string());
         if !names.contains(&name) {
             names.push(name);
         }
     }
+    names.retain(|name| !matches!(name, Value::String(n) if hashed.clone().any(|h| h == n)));
     config.insert("runtime_pass_env".to_string(), Value::List(names));
 }
 
@@ -363,6 +368,22 @@ mod tests {
                 env_of(&spec).get("GOFLAGS").map(String::as_str),
                 Some("-mod=readonly"),
                 "{toolchain}"
+            );
+        }
+    }
+
+    #[test]
+    fn dlv_spec_passes_no_name_its_hashed_env_sets() {
+        // Any name in both would have the host's value replace the hashed one
+        // at run time, whichever toolchain put it on the pass-through list.
+        for toolchain in ["host", "//tools/go:go", "1.27.4"] {
+            let spec = build_spec(addr(), toolchain);
+            let pass = strings(spec.config.get("runtime_pass_env"));
+            let env = env_of(&spec);
+            let both: Vec<&String> = pass.iter().filter(|n| env.contains_key(*n)).collect();
+            assert!(
+                both.is_empty(),
+                "{toolchain}: {both:?} are hashed and passed"
             );
         }
     }
