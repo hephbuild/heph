@@ -232,6 +232,10 @@ skipped:
 `no_package`: no directory from the file up to the root holds a BUILD file
 with a target.
 
+A Go file whose test functions have buttons but whose testify suite methods
+have none gets no `--explain` reason: see "A testify suite has no button"
+under [testify suites](#testify-suites) for the causes.
+
 ## What a click runs
 
 A click is always the row's `command`, and that is always
@@ -525,22 +529,25 @@ hash (I1/I2), and `:test` and `build_test` are untouched.
 **The runner scan.** A runner is a top-level `func TestR(t *testing.T)` (any
 parameter name) whose body calls `suite.Run(<t>, new(S))`, `&S{…}` or
 `S{…}`, under whatever name the file imports `suite` as; comments and string
-literals are not read. It is lexical, and conservative:
+literals are not read. It is lexical, and conservative: a suite gets
+buttons only when the runner it would run is unambiguous.
 
-- a suite run by **two** test functions gets no button: which one to run is
-  a guess;
-- a suite built by a **helper** (`suite.Run(t, newFooSuite())`) or held in a
-  **variable** gets no button: the scan does not follow it;
-- a **dot-imported** `suite`, a suite of **another package**
-  (`new(other.S)`), and `suite.Run` outside a `Test…` function get none;
-- a runner that runs two suites runs `-testify.m` over both, so a method
-  name the two share runs in each.
+**A testify suite has no button.** The suite's methods are simply without
+buttons, for one of these causes; the runner keeps its own per-test button,
+which runs the whole suite.
 
-Such a suite's methods are simply without buttons; the runner keeps its own
-per-test button, which runs the whole suite. There is no `--explain` reason
-for the missing ones yet (`heph inspect file --explain` lists no skip for
-them), and a file that cannot be read when the companion resolves costs the
-suite buttons with a warning, never the companion.
+| Cause | Why |
+|---|---|
+| The suite is run by **two** test functions | Which one a button should run is a guess. |
+| Its runner **runs another suite** too (`suite.Run(t, new(A))` then `suite.Run(t, new(B))`) | `-testify.m` filters the methods of every suite the runner runs, so a button on `A.TestX` would run `B.TestX` as well. Neither suite gets buttons. |
+| The suite is built by a **helper** (`suite.Run(t, newFooSuite())`) or held in a **variable** | The scan does not follow it. |
+| `suite` is **dot-imported**, or `suite.Run` is called outside a top-level `Test…` function | There is no qualifier, or no runner, to find. |
+| The suite is of **another package** (`new(other.S)`) | Its methods are not in this binary's files. |
+| The method is **promoted from an embedded suite** (`type FooSuite struct{ BaseSuite }`, `func (s *BaseSuite) TestShared()`) | The method's receiver is `BaseSuite`, so it is matched only for `BaseSuite`, which gets buttons only with a runner of its own. `FooSuite`'s own methods keep theirs. |
+| A test file of the binary **cannot be scanned** (gone since `go list` read it, over the 8 MiB scan cap, not UTF-8) | The whole binary's suites lose their buttons, with a warning in the log; the companion keeps its own entry. |
+
+There is no `--explain` reason for any of these yet: `heph inspect file
+--explain` lists no skip for a suite without buttons.
 
 ### Delve
 
