@@ -773,9 +773,10 @@ fn suite_buttons(buttons: &[Button]) -> Vec<(&str, &str, &str)> {
 
 // O17: a testify suite with one runner gets a button per method on the
 // companions of its own test binary, labelled with the suite, whichever file
-// of the binary the runner is in. A suite built by a helper (`OrphanSuite`)
-// or run by two test functions (`TwiceSuite`) gets none; the external
-// binary's suite (`ExtSuite`) is on `xtest_*` only.
+// of the binary the runner is in. A suite built by a helper (`OrphanSuite`),
+// run by two test functions (`TwiceSuite`) or by a runner that runs another
+// suite too (`PairASuite`, `PairBSuite`) gets none; the external binary's
+// suite (`ExtSuite`) is on `xtest_*` only.
 #[tokio::test]
 async fn go_testify_suite_methods_get_buttons() -> anyhow::Result<()> {
     require_go!();
@@ -793,7 +794,7 @@ async fn go_testify_suite_methods_get_buttons() -> anyhow::Result<()> {
         "{internal:#?}"
     );
     // The runners keep their own per-test buttons.
-    for runner in ["TestOrphan", "TestTwiceA", "TestPlain"] {
+    for runner in ["TestOrphan", "TestTwiceA", "TestPair", "TestPlain"] {
         assert!(
             internal
                 .iter()

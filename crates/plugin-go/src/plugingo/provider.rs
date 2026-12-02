@@ -1926,8 +1926,15 @@ fn test_response(
 /// from the package directory, off the async workers.
 ///
 /// What is read reaches only annotations, which never reach a hash. A file
-/// that cannot be read (gone since `go list` read it, over the scan cap)
-/// costs the suite buttons, never the companion: a warning, and none.
+/// that cannot be scanned (gone since `go list` read it, over the scan cap,
+/// not UTF-8) costs the suite buttons, never the companion: a warning, and
+/// none.
+///
+/// Not memoized: `test_run` and `test_debug` each scan the same files. The
+/// provider's memos are keyed by `_golist` addrs, whose content the engine
+/// hashes; a scan memo would need its own key on file stamps and its own
+/// invalidation, for a read that is already gated on the `suite` import and
+/// capped per file.
 async fn testify_suites(
     kind: &GoPackageKind,
     imports: &[String],
@@ -1940,21 +1947,7 @@ async fn testify_suites(
         return Vec::new();
     }
     let paths: Vec<PathBuf> = files.iter().map(|f| src_dir.join(f)).collect();
-    let scanned = hcore::blocking::run(move || -> anyhow::Result<_> {
-        let texts = paths
-            .iter()
-            .map(|p| match hannotations::read_file_capped(p)? {
-                hannotations::FileText::Text(bytes) => {
-                    Ok(String::from_utf8_lossy(&bytes).into_owned())
-                }
-                hannotations::FileText::TooLarge { size, cap } => {
-                    anyhow::bail!("{} is {size} bytes, over the {cap}-byte cap", p.display())
-                }
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(testify::suite_runners(texts.iter().map(String::as_str)))
-    })
-    .await;
+    let scanned = hcore::blocking::run(move || testify::scan_files(&paths)).await;
     scanned.unwrap_or_else(|e| {
         tracing::warn!(
             dir = %src_dir.display(),
@@ -7947,6 +7940,48 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             )],
         )];
         assert!(pick_test_env(&states, "foo").is_err());
+    }
+
+    /// A test file that cannot be scanned costs the suite entries, never the
+    /// companion: `testify_suites` answers none (and warns) instead of an
+    /// error, so the companion keeps its own entry.
+    #[tokio::test]
+    async fn testify_suites_answers_none_for_a_file_it_cannot_scan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("good_test.go"),
+            "package p\nimport (\n\t\"testing\"\n\t\"github.com/stretchr/testify/suite\"\n)\n\
+             func TestR(t *testing.T) { suite.Run(t, new(S)) }\n",
+        )
+        .expect("write");
+        std::fs::write(dir.path().join("bad_test.go"), b"package p\n// \xff\n").expect("write");
+        let kind = GoPackageKind::FirstParty {
+            module_root: dir.path().to_path_buf(),
+            module_path: "example.com/m".to_string(),
+            import_path: "example.com/m".to_string(),
+            src_dir: dir.path().to_path_buf(),
+        };
+        let imports = vec![testify::SUITE_IMPORT.to_string()];
+        let good = vec!["good_test.go".to_string()];
+        assert_eq!(testify_suites(&kind, &imports, &good).await.len(), 1);
+        for bad in ["bad_test.go", "gone_test.go"] {
+            let files = vec!["good_test.go".to_string(), bad.to_string()];
+            let suites = testify_suites(&kind, &imports, &files).await;
+            assert!(suites.is_empty(), "{bad}: {suites:?}");
+            let annotations = target_test::companion_annotations(
+                target_test::Companion::from_name("test_run").expect("a companion"),
+                &files,
+                &suites,
+            );
+            // The companion's own entry, as a dict: no suite list.
+            assert!(
+                matches!(
+                    annotations.get(hannotations::SOURCE_KEY),
+                    Some(Value::Map(_))
+                ),
+                "{bad}: {annotations:?}"
+            );
+        }
     }
 
     /// C25: a `test` state `get` would reject lists the test driver as

@@ -77,6 +77,29 @@ func TestTwiceB(t *testing.T) {
 	suite.Run(t, &TwiceSuite{})
 }
 
+// PairASuite and PairBSuite share one runner, so `-testify.m '^TestSame$'`
+// on it would run both suites' TestSame: neither gets a button.
+type PairASuite struct {
+	suite.Suite
+}
+
+func (s *PairASuite) TestSame() {
+	record(s.T(), "PairASuite.TestSame")
+}
+
+type PairBSuite struct {
+	suite.Suite
+}
+
+func (s *PairBSuite) TestSame() {
+	record(s.T(), "PairBSuite.TestSame")
+}
+
+func TestPair(t *testing.T) {
+	suite.Run(t, new(PairASuite))
+	suite.Run(t, new(PairBSuite))
+}
+
 func TestPlain(t *testing.T) {
 	record(t, "TestPlain")
 }

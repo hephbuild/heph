@@ -8,9 +8,12 @@
 //!
 //! The scan is lexical and conservative: a suite gets a runner only when
 //! exactly one test function in the binary passes it to `suite.Run` written
-//! out as `new(S)`, `&S{…}` or `S{…}`. A suite built by a helper or held in a
-//! variable, one run by two test functions, a dot-imported `suite` and a
-//! suite of another package get no runner, and so no button.
+//! out as `new(S)`, `&S{…}` or `S{…}`, and that function runs no other suite.
+//! A suite built by a helper or held in a variable, one run by two test
+//! functions, every suite of a function that runs two, a dot-imported `suite`
+//! and a suite of another package get no runner, and so no button. A method
+//! promoted from an embedded suite is the embedded type's, and gets a button
+//! only if that type has a runner of its own.
 
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,63 +56,108 @@ static RUNNER_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
-/// The suites each runner of `files` (the test binary's files, as text) runs,
-/// sorted by suite then runner. A suite run by more than one test function is
-/// left out: which one a button should run is a guess.
-pub(crate) fn suite_runners<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<SuiteRunner> {
-    let mut runners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for text in files {
-        scan_file(text, &mut runners);
-    }
-    runners
-        .into_iter()
-        .filter_map(|(suite, rs)| {
-            let mut it = rs.into_iter();
-            match (it.next(), it.next()) {
-                (Some(runner), None) => Some(SuiteRunner { suite, runner }),
-                _ => None,
-            }
-        })
-        .collect()
+/// `<q>.Run(<t>, new(S))`, `&S{…}` or `S{…}`, a generic suite's type
+/// arguments allowed: group 1 is the qualifier `q`, checked against the
+/// file's names for the import; group 2 or 3 is `S`.
+static CALL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[^\w.])(\w+)\s*\.\s*Run\s*\(\s*\w+\s*,\s*(?:new\s*\(\s*(\w+)\s*(?:\[[^\]]*\]\s*)?\)|&?\s*(\w+)\s*(?:\[[^\]]*\]\s*)?\{)",
+    )
+    .ok()
+});
+
+/// The suites a test binary's runners run, gathered one file at a time
+/// ([`SuiteScan::add_file`]) so no file's text outlives its scan.
+#[derive(Debug, Default)]
+pub(crate) struct SuiteScan {
+    /// Suite → the test functions passing it to `suite.Run`.
+    runs: BTreeMap<String, BTreeSet<String>>,
 }
 
-fn scan_file(text: &str, runners: &mut BTreeMap<String, BTreeSet<String>>) {
-    let (Some(import_re), Some(runner_re)) = (IMPORT_RE.as_ref(), RUNNER_RE.as_ref()) else {
-        return;
-    };
-    let (no_comments, code) = blank(text);
-    let names: BTreeSet<&str> = import_re
-        .captures_iter(&no_comments)
-        .map(|c| c.get(1).map_or("suite", |m| m.as_str()))
-        .filter(|n| *n != "_" && *n != ".")
-        .collect();
-    if names.is_empty() {
-        return;
-    }
-    let alts: Vec<String> = names.iter().map(|n| regex::escape(n)).collect();
-    // `<name>.Run(<t>, new(S))`, `&S{…}` or `S{…}`; a generic suite's type
-    // arguments are allowed. Group 1 or 2 is `S`.
-    let call = format!(
-        r"(?:^|[^\w.])(?:{})\s*\.\s*Run\s*\(\s*\w+\s*,\s*(?:new\s*\(\s*(\w+)\s*(?:\[[^\]]*\]\s*)?\)|&?\s*(\w+)\s*(?:\[[^\]]*\]\s*)?\{{)",
-        alts.join("|")
-    );
-    let Ok(call) = Regex::new(&call) else {
-        return;
-    };
-    for header in runner_re.captures_iter(&code) {
-        let (Some(name), Some(whole)) = (header.get(1), header.get(0)) else {
-            continue;
+impl SuiteScan {
+    /// Record the `suite.Run` calls in one of the binary's files.
+    pub(crate) fn add_file(&mut self, text: &str) {
+        let (Some(import_re), Some(runner_re), Some(call_re)) =
+            (IMPORT_RE.as_ref(), RUNNER_RE.as_ref(), CALL_RE.as_ref())
+        else {
+            return;
         };
-        let body = body_after(&code, whole.end());
-        for c in call.captures_iter(body) {
-            if let Some(suite) = c.get(1).or_else(|| c.get(2)) {
-                runners
-                    .entry(suite.as_str().to_string())
-                    .or_default()
-                    .insert(name.as_str().to_string());
+        let (no_comments, code) = blank(text);
+        let names: BTreeSet<&str> = import_re
+            .captures_iter(&no_comments)
+            .map(|c| c.get(1).map_or("suite", |m| m.as_str()))
+            .filter(|n| *n != "_" && *n != ".")
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        for header in runner_re.captures_iter(&code) {
+            let (Some(name), Some(whole)) = (header.get(1), header.get(0)) else {
+                continue;
+            };
+            let body = body_after(&code, whole.end());
+            for c in call_re.captures_iter(body) {
+                if !c.get(1).is_some_and(|q| names.contains(q.as_str())) {
+                    continue;
+                }
+                if let Some(suite) = c.get(2).or_else(|| c.get(3)) {
+                    self.runs
+                        .entry(suite.as_str().to_string())
+                        .or_default()
+                        .insert(name.as_str().to_string());
+                }
             }
         }
     }
+
+    /// Each suite with exactly one runner that runs no other suite, sorted by
+    /// suite. A suite run by two test functions is left out (which one a
+    /// button should run is a guess), and so is every suite of a runner that
+    /// runs two: `-testify.m` filters the methods of all of them, so a button
+    /// on one would run the other's same-named methods too.
+    pub(crate) fn finish(self) -> Vec<SuiteRunner> {
+        let mut suites_of: BTreeMap<&str, usize> = BTreeMap::new();
+        for runner in self.runs.values().flatten() {
+            *suites_of.entry(runner.as_str()).or_default() += 1;
+        }
+        self.runs
+            .iter()
+            .filter_map(|(suite, rs)| {
+                let mut it = rs.iter();
+                match (it.next(), it.next()) {
+                    (Some(runner), None) if suites_of.get(runner.as_str()) == Some(&1) => {
+                        Some(SuiteRunner {
+                            suite: suite.clone(),
+                            runner: runner.clone(),
+                        })
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The suites the test binary's `paths` run, read and scanned one at a time.
+/// Any file that cannot be read, is over [`hannotations::MAX_SCAN_FILE_BYTES`]
+/// or is not UTF-8 (not Go source) fails the whole scan: a runner in the
+/// unread file could make a suite found elsewhere ambiguous.
+pub(crate) fn scan_files(paths: &[std::path::PathBuf]) -> anyhow::Result<Vec<SuiteRunner>> {
+    use anyhow::Context as _;
+    let mut scan = SuiteScan::default();
+    for p in paths {
+        match hannotations::read_file_capped(p)? {
+            hannotations::FileText::Text(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .with_context(|| format!("{} is not UTF-8", p.display()))?;
+                scan.add_file(&text);
+            }
+            hannotations::FileText::TooLarge { size, cap } => {
+                anyhow::bail!("{} is {size} bytes, over the {cap}-byte cap", p.display())
+            }
+        }
+    }
+    Ok(scan.finish())
 }
 
 /// The text from `start` (just past a function's `{`) to its matching `}`,
@@ -233,7 +281,11 @@ mod tests {
     use super::*;
 
     fn runners(files: &[&str]) -> Vec<(String, String)> {
-        suite_runners(files.iter().copied())
+        let mut scan = SuiteScan::default();
+        for f in files {
+            scan.add_file(f);
+        }
+        scan.finish()
             .into_iter()
             .map(|s| (s.suite, s.runner))
             .collect()
@@ -270,7 +322,89 @@ mod tests {
 
     #[test]
     fn the_fixed_patterns_compile() {
-        assert!(IMPORT_RE.is_some() && RUNNER_RE.is_some());
+        // A `None` here would make every scan find nothing, silently.
+        assert!(IMPORT_RE.is_some(), "IMPORT_RE");
+        assert!(RUNNER_RE.is_some(), "RUNNER_RE");
+        assert!(CALL_RE.is_some(), "CALL_RE");
+    }
+
+    #[test]
+    fn a_method_promoted_from_an_embedded_suite_gets_no_button_of_the_outer() {
+        // `FooSuite` embeds `BaseSuite`; testify runs `TestShared` as a
+        // `FooSuite` method, but its receiver is `BaseSuite`, which has no
+        // runner: only `FooSuite`'s own method gets a button.
+        let f = with_import(
+            "type BaseSuite struct{ suite.Suite }\n\
+             func (s *BaseSuite) TestShared() {}\n\
+             type FooSuite struct{ BaseSuite }\n\
+             func (s *FooSuite) TestOwn() {}\n\
+             func TestFoo(t *testing.T) { suite.Run(t, new(FooSuite)) }\n",
+        );
+        assert_eq!(runners(&[&f]), [pair("FooSuite", "TestFoo")]);
+        let re = hannotations::compile_pattern(&method_pattern("FooSuite")).expect("has group 1");
+        let scan = hannotations::scan(f.as_bytes(), &re);
+        let names: Vec<&str> = scan.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["TestOwn"]);
+    }
+
+    fn write(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).expect("write");
+        p
+    }
+
+    #[test]
+    fn scan_files_reads_each_file_of_the_binary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = [
+            write(
+                dir.path(),
+                "a_test.go",
+                b"package p\nfunc (s *S) TestX() {}\n",
+            ),
+            write(
+                dir.path(),
+                "b_test.go",
+                with_import("func TestR(t *testing.T) { suite.Run(t, new(S)) }\n").as_bytes(),
+            ),
+        ];
+        let got = scan_files(&paths).expect("scans");
+        assert_eq!(
+            got,
+            [SuiteRunner {
+                suite: "S".to_string(),
+                runner: "TestR".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn scan_files_fails_whole_on_a_file_it_cannot_scan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let good = write(
+            dir.path(),
+            "good_test.go",
+            with_import("func TestR(t *testing.T) { suite.Run(t, new(S)) }\n").as_bytes(),
+        );
+        let over_cap = dir.path().join("big_test.go");
+        std::fs::File::create(&over_cap)
+            .and_then(|f| f.set_len(hannotations::MAX_SCAN_FILE_BYTES + 1))
+            .expect("sparse over-cap file");
+        let not_utf8 = write(dir.path(), "latin1_test.go", b"package p\n// caf\xe9\n");
+        let cases = [
+            (
+                "unreadable (gone since go list)",
+                dir.path().join("gone_test.go"),
+                "reading",
+            ),
+            ("over the cap", over_cap, "byte cap"),
+            ("not UTF-8", not_utf8, "not UTF-8"),
+        ];
+        for (name, bad, want) in cases {
+            // After the good file, so a partial result would show.
+            let err = scan_files(&[good.clone(), bad]).expect_err(name);
+            assert!(format!("{err:#}").contains(want), "{name}: {err:#}");
+        }
     }
 
     /// (case, the binary's files, the (suite, runner) pairs it yields).
@@ -327,6 +461,34 @@ mod tests {
                 "one runner calling Run twice for a suite",
                 &[&with_import(
                     "func TestR(t *testing.T) {\n\tsuite.Run(t, new(S))\n\tsuite.Run(t, &S{x: 1})\n}\n",
+                )],
+                &[("S", "TestR")],
+            ),
+            (
+                "one runner running two suites: -testify.m would filter both",
+                &[&with_import(
+                    "func TestR(t *testing.T) {\n\tsuite.Run(t, new(A))\n\tsuite.Run(t, new(B))\n}\nfunc TestC(t *testing.T) { suite.Run(t, new(C)) }\n",
+                )],
+                &[("C", "TestC")],
+            ),
+            (
+                "a runner running two suites, one also run elsewhere",
+                &[&with_import(
+                    "func TestR(t *testing.T) {\n\tsuite.Run(t, new(A))\n\tsuite.Run(t, new(B))\n}\nfunc TestQ(t *testing.T) { suite.Run(t, new(A)) }\n",
+                )],
+                &[],
+            ),
+            (
+                "Run nested in t.Run",
+                &[&with_import(
+                    "func TestR(t *testing.T) {\n\tt.Run(\"s\", func(t *testing.T) {\n\t\tsuite.Run(t, new(S))\n\t})\n}\n",
+                )],
+                &[("S", "TestR")],
+            ),
+            (
+                "Run in a loop",
+                &[&with_import(
+                    "func TestR(t *testing.T) {\n\tfor i := 0; i < 2; i++ {\n\t\tsuite.Run(t, &S{n: i})\n\t}\n}\n",
                 )],
                 &[("S", "TestR")],
             ),
