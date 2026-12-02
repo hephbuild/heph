@@ -252,7 +252,7 @@ have, which is precisely the class of accident this feature exists to prevent.
 | `file` | path exists | read raw, or pick fields out of JSON | — |
 | `exec` | program resolves (inside `runner`) | run argv with its `env`; parse stdout through a field map | a *list* of argvs, with the same `env` |
 | `passthrough` | host paths exist | expose them in place | optional |
-| `oidc` | the named CI provider is detected | mint a token for `audience` | — |
+| `oidc` | the named CI provider is detected | mint a token for `audience`; it expires at its `exp` claim | — |
 | *an address* | selected by `when` | build it, or delegate to it | delegates |
 
 A bare address in `sources` is a reference; there is no `ref` kind to learn. Every
@@ -433,6 +433,14 @@ the reason, rather than quietly acquiring something else.
 
 The pin is `0600`, lives inside the run's sandbox, and is deleted with it.
 
+**An `oidc` source is the one that refreshes inside the sandbox.** A CI OIDC
+token lives minutes, and the sandbox has no CI endpoint in its environment. So
+when the chosen source is `oidc`, the pin also carries what minting needs:
+GitHub Actions' request URL and its job-scoped request token, with the pinned
+audience, or the `HEPH_OIDC_TOKEN_FILE` path for `generic`. A callback whose
+token has lapsed mints from that handle directly, with no engine. A token read
+from `HEPH_OIDC_TOKEN` has nothing to refresh from and is pinned as is.
+
 ### The dialects the helper speaks
 
 One hidden subcommand wearing five protocol hats. Each is a third-party grammar
@@ -453,6 +461,47 @@ executable name; and the **git** dialect deliberately writes no file.
 The `gcp` variable is not optional decoration — no Google SDK will run an
 executable credential source without it, and forgetting it by hand produces an
 error from inside the SDK rather than from heph.
+
+### Google Cloud: workload identity federation
+
+```python
+gcp = target(
+    name    = "gcp",
+    driver  = "auth.credential",
+    sources = [
+        heph.auth.gcp_workload_identity(
+            "projects/123456/locations/global/workloadIdentityPools/github/providers/acme",
+            service_account = "deployer@acme.iam.gserviceaccount.com",
+        ),
+    ],
+)
+```
+
+It takes what `google-github-actions/auth` takes: the provider's resource name
+and the service account. heph mints the CI's OIDC token for
+`https://iam.googleapis.com/<provider>`, the provider's default allowed
+audience, and presents it for STS at `//iam.googleapis.com/<provider>`. Those
+two strings are one fact in two spellings, so nobody writes them. A provider
+written as either audience, a pool without its provider, or anything that
+would change the URL it lands in is refused when the BUILD file is evaluated.
+`ci = "generic"` reads the token from `HEPH_OIDC_TOKEN_FILE` instead of
+GitHub's endpoint.
+
+It expands to an ordinary `oidc` source whose presentation is
+`heph.auth.gcp(audience = …, impersonate = …)`: the `gcp` helper. That sets
+`GOOGLE_APPLICATION_CREDENTIALS` and `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`
+to one `external_account` document, so client libraries, `gcloud`, `gsutil`
+and `bq` all use it, plus `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1`. A
+Google SDK runs the helper for a subject token whenever it exchanges one,
+about hourly, and the helper mints a fresh one once the pinned token has
+lapsed. A `terraform apply` longer than the token's lifetime keeps working.
+A file holding the token minted at the start would fail on the first
+re-exchange.
+
+What is deliberately not copied from the action: `CLOUDSDK_CORE_PROJECT` and
+the other project variables. The project selects which data a tool talks to,
+so it is configuration on the consumer (`--project`, or hashed `env`), not
+presentation.
 
 ### Template vocabulary
 
@@ -538,7 +587,8 @@ material is never persisted, which is the next rule.
 cached for an hour is a convenience; a long-lived API token written to
 `<home>/auth/` is a durable secret at rest that nothing will ever clean up.
 Declare a `ttl` to make such material cacheable — set it *under* the true
-lifetime, never at it.
+lifetime, never at it. An OIDC token is bounded by its own `exp` claim, so a
+later `heph` in the same CI job reuses it until then instead of minting again.
 
 That covers *files* too, which a producer target produces before anything knows
 whether they have an expiry. They are staged under `<home>/auth/files/live/<pid>/`
@@ -823,9 +873,16 @@ more than is true:
   disk. heph cannot detect the mistake.
 - **A helper refresh runs inside the target's sandbox.** The host pins which
   source it chose, so a callback can never *silently* pick a different identity —
-  but a source that needs `$HOME`, a vendor session or a CI OIDC endpoint cannot
-  re-acquire there, and says so rather than guessing. A credential that must
-  survive expiry mid-run needs a source that can be re-run from nothing.
+  but a source that needs `$HOME` or a vendor session cannot re-acquire there,
+  and says so rather than guessing. A credential that must survive expiry
+  mid-run needs a source that can be re-run from nothing.
+- **A helper-presented `oidc` credential hands the target its CI's minting
+  handle.** The pin carries GitHub Actions' request token (see "The callback
+  is pinned"), so while the run lasts a target that names the credential can
+  mint OIDC tokens for any audience, not only the one declared. That is what
+  `google-github-actions/auth` does for the whole job; here it is one target,
+  for one run. The request token is scrubbed from the log like material. An
+  `env` or `files` presentation writes no pin and hands over only the token.
 - **An acquire subprocess gets a fixed environment**: `PATH`, `HOME`, `TMPDIR`,
   `LANG`, `LC_ALL`, `TERM`, plus its source's own `env` and whatever its own
   `credentials` present. Not the

@@ -1258,6 +1258,63 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
     Ok(())
 }
 
+/// `heph.auth.gcp_workload_identity`, the whole federation from one resource
+/// name: the ADC document carries the STS audience and the impersonation URL,
+/// both variables point at it, and the pin beside it carries the handle a
+/// callback re-mints from once the token lapses mid-run. The token's expiry
+/// is read from its `exp` claim.
+#[tokio::test]
+async fn gcp_workload_identity_presents_a_refreshing_external_account() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = dir.path().join("token");
+    // `{"alg":"none"}` . `{"exp":4102444800}` . sig — 2100-01-01.
+    std::fs::write(&token, "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig\n").expect("write");
+    let _guard = EnvVar::set("HEPH_OIDC_TOKEN_FILE", &token.to_string_lossy());
+
+    let provider = "projects/123/locations/global/workloadIdentityPools/gh/providers/acme";
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.gcp_workload_identity("{provider}",
+                      service_account = "d@p.iam.gserviceaccount.com", ci = "generic")])"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"],
+       run = ["test \"$GOOGLE_APPLICATION_CREDENTIALS\" = \"$CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE\"",
+              "test \"$GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES\" = 1",
+              "d=$(dirname \"$GOOGLE_APPLICATION_CREDENTIALS\")",
+              "printf '{\"adc\":%s,\"pin\":%s}' \"$(cat \"$GOOGLE_APPLICATION_CREDENTIALS\")\" \"$(cat \"$d/pin.json\")\" > o.txt"])"#,
+    );
+    let out: serde_json::Value =
+        serde_json::from_str(&common::artifact_string(&*ws.run("//app:a").await?))
+            .expect("valid json");
+    let adc = &out["adc"];
+    assert_eq!(adc["type"], "external_account");
+    assert_eq!(adc["audience"], format!("//iam.googleapis.com/{provider}"));
+    assert!(
+        adc["credential_source"]["executable"]["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("__auth-helper gcp")),
+        "{adc}"
+    );
+    assert!(
+        adc["service_account_impersonation_url"]
+            .as_str()
+            .is_some_and(|u| u.contains("/serviceAccounts/d@p.iam.gserviceaccount.com:")),
+        "{adc}"
+    );
+    let pin = &out["pin"];
+    assert_eq!(pin["oidc"]["kind"], "file");
+    assert_eq!(pin["oidc"]["path"], token.to_string_lossy().as_ref());
+    assert_eq!(pin["material"]["expires_at"], 4_102_444_800u64);
+    Ok(())
+}
+
 /// The Docker helper writes a `credHelpers` config, a `docker-credential-heph`
 /// shim, and puts the shim's directory on `PATH` — which is the only presentation
 /// that touches `PATH`, because Docker resolves a helper by executable name.
