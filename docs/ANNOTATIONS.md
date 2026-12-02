@@ -119,7 +119,10 @@ element that is not a slot. An `env` value with `{port}` reaches the run as its
 buttons does this file get?" with the same resolver. Like `heph query`, it
 builds nothing: no def, no hash, no driver run (I3). The one exception is
 plugin-go's `get`, which needs `TestGoFiles` and so runs `_golist` once per
-package, memoized and cached like any result.
+package, memoized and cached like any result. Only the file's own Go package
+pays it, never a `testdata`, `vendor`, `.`- or `_`-prefixed directory, and a
+package with no tests pays it too (a codegen target may yet write its
+`_test.go`).
 
 1. **The path.** A CLI path is relative to the current directory. An LSP
    `file://` URI is percent-decoded. The path is resolved against the

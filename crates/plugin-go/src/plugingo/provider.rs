@@ -452,6 +452,22 @@ impl Provider {
 /// a `go.mod` at or above the current dir, every descendant inherits it and we
 /// skip the per-dir `find_go_mod` lookup. The `find_go_mod` cache absorbs the
 /// cost when the flag is unset.
+/// Whether the package walk skips a directory named `name`: dot/underscore
+/// prefixed, or the go-convention non-package `vendor` / `testdata`. By raw
+/// bytes: a leading `.`/`_` is a single ASCII byte and UTF-8
+/// lead/continuation bytes are all >= 0x80, so the compare can't misfire on a
+/// multibyte name.
+fn is_pruned_go_dir(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    matches!(bytes.first(), Some(b'.' | b'_')) || bytes == b"vendor" || bytes == b"testdata"
+}
+
+/// Whether the first-party package `pkg` (workspace-relative) lies in a
+/// directory the package walk prunes with [`is_pruned_go_dir`].
+fn is_under_pruned_go_dir(pkg: &str) -> bool {
+    pkg.split('/').any(is_pruned_go_dir)
+}
+
 fn collect_go_packages(
     walker: &CachedWalker,
     dir: &Path,
@@ -507,13 +523,7 @@ fn collect_go_packages(
         if entry.kind != EntryKind::Dir {
             continue;
         }
-        // Skip dot/underscore-prefixed dirs and the go-convention non-package
-        // dirs by raw bytes. A leading `.`/`_` is a single ASCII byte and UTF-8
-        // lead/continuation bytes are all >= 0x80, so a byte compare can't
-        // misfire on a multibyte name.
-        let bytes = entry.name.as_bytes();
-        if matches!(bytes.first(), Some(b'.' | b'_')) || bytes == b"vendor" || bytes == b"testdata"
-        {
+        if is_pruned_go_dir(&entry.name) {
             continue;
         }
         let entry_path = dir.join(&entry.name);
@@ -979,11 +989,16 @@ impl ProviderInner {
             };
 
             // A first-party package inside a skipped subtree lists nothing —
-            // mirroring what the package walk (`collect_go_packages`) prunes.
+            // mirroring what the package walk (`collect_go_packages`) prunes:
+            // the ignore rules, and Go's own `testdata`/`vendor`/`.`/`_` dirs.
+            // A file opened under `pkg/testdata/…` otherwise ran a `_golist`
+            // for a directory that is no package.
             if matches!(&*kind, GoPackageKind::FirstParty { .. })
-                && self
-                    .skip
-                    .try_prunes_package(&self.workspace_root, Path::new(req.package.as_str()))?
+                && (is_under_pruned_go_dir(req.package.as_str())
+                    || self.skip.try_prunes_package(
+                        &self.workspace_root,
+                        Path::new(req.package.as_str()),
+                    )?)
             {
                 return empty();
             }
@@ -8447,6 +8462,47 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 is_known_go_target_name(name),
                 "list emitted `{name}`, which `get` does not own: {names:?}"
             );
+        }
+    }
+
+    /// `list` agrees with the package walk: a directory the walk prunes, or
+    /// one below it, is no package and lists nothing. Resolving a file under
+    /// `pkg/testdata/…` asks each ancestor directory's listing, and a listed
+    /// `test` there cost a `_golist` for a directory `go` never builds.
+    #[tokio::test]
+    async fn list_emits_nothing_under_a_dir_the_walk_prunes() {
+        let sandbox = copy_fixture("with_test");
+        for dir in [
+            "pkg/testdata",
+            "pkg/testdata/a/b",
+            "pkg/vendor/x",
+            "pkg/_gen",
+            "pkg/.hidden",
+        ] {
+            let path = sandbox.path().join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("x_test.go"), "package x\n").unwrap();
+        }
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        assert!(
+            !provider_list(&p, "pkg").await.is_empty(),
+            "not vacuous: the owner lists"
+        );
+        for dir in [
+            "pkg/testdata",
+            "pkg/testdata/a/b",
+            "pkg/vendor/x",
+            "pkg/_gen",
+            "pkg/.hidden",
+        ] {
+            assert_eq!(provider_list(&p, dir).await, Vec::<String>::new(), "{dir}");
+        }
+        // A name that merely contains a pruned word is a package.
+        for dir in ["pkg/mytestdata", "pkg/vendored", "pkg/a_b"] {
+            let path = sandbox.path().join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("x.go"), "package x\n").unwrap();
+            assert!(!provider_list(&p, dir).await.is_empty(), "{dir}");
         }
     }
 

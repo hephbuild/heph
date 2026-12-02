@@ -646,6 +646,80 @@ async fn go_test_debug_symbol_row_runs_one_test() -> anyhow::Result<()> {
     Ok(())
 }
 
+// I3, D13: resolving a file builds nothing but its package's `_golist`
+// (plugin-go's `get` needs `TestGoFiles`), at most once per package however
+// many of its files are opened, however often, and however deep below it the
+// file sits (`testdata` is not a package of its own).
+//
+// A non-test file in a package with no tests still runs its package's
+// `_golist`, once: `list` cannot report a trusted "no `heph.source`" for that
+// package's `test`, since a `go_src` codegen target (a label query only `get`
+// resolves) may write a `_test.go` that is not on disk yet.
+#[tokio::test]
+async fn go_file_open_runs_golist_at_most_once_per_package() -> anyhow::Result<()> {
+    require_go!();
+    let dir = fixture("companions")?;
+    let deep = dir.path().join("pay/testdata/a/b");
+    std::fs::create_dir_all(&deep)?;
+    std::fs::write(deep.join("x.go"), "package b\n")?;
+    std::fs::create_dir_all(dir.path().join("lib"))?;
+    std::fs::write(
+        dir.path().join("lib/lib.go"),
+        "package lib\n\nfunc F() int { return 1 }\n",
+    )?;
+    let ws = make_workspace(dir)?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Each open is its own request, as an editor's are.
+    let open = |path: &'static str| {
+        let ws = &ws;
+        let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
+        async move {
+            Arc::clone(&ws.engine)
+                .file_actions(rs, ws.dir.path(), Path::new(path), None)
+                .await
+        }
+    };
+    // Each `_golist` the opens since the last call started, and how many of
+    // them ran (a cache miss) rather than being served.
+    let mut drain = || {
+        let (started, outcomes) = drain_events(&mut rx);
+        let golist = |addr: &String| addr.contains(":_golist");
+        let lists: BTreeSet<String> = started.into_iter().filter(golist).collect();
+        let runs = outcomes
+            .iter()
+            .filter(|(a, o)| golist(a) && *o == hcore::events::CacheOutcomeKind::Miss)
+            .count();
+        (lists, runs)
+    };
+
+    for _ in 0..2 {
+        let lib = open("lib/lib.go").await?;
+        assert!(lib.rows.is_empty(), "{:?}", lib.rows);
+    }
+    let (lists, runs) = drain();
+    assert!(lists.iter().all(|a| a.starts_with("//lib:")), "{lists:?}");
+    assert!(runs <= 1, "go list ran {runs} times for lib");
+
+    let mut rows = BTreeSet::new();
+    for _ in 0..2 {
+        for path in ["pay/testdata/a/b/x.go", "pay/pay.go", "pay/pay_test.go"] {
+            rows.extend(open(path).await?.rows.into_iter().map(|r| r.addr));
+        }
+    }
+    assert!(
+        rows.iter().any(|a| a.starts_with("//pay:test")),
+        "not vacuous: pay's files have rows: {rows:?}"
+    );
+    let (lists, runs) = drain();
+    assert!(
+        !lists.is_empty() && lists.iter().all(|a| a.starts_with("//pay:")),
+        "only the owner's go list ran: {lists:?}"
+    );
+    assert_eq!(runs, 1, "go list ran once for pay: {lists:?}");
+    Ok(())
+}
+
 // ---- test_debug and delve ----
 
 /// The package of plugin-go's pinned delve: `@heph/go/dlv/<version>`.
