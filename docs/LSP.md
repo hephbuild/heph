@@ -92,7 +92,9 @@ in the editor.
   `symbol` is that row's `symbols` element. A click runs `symbol.command`
   when there is a symbol, else `row.command`, with `row.env` and, for a
   debug row, `row.debug`; it fills the `{port}` slots `port_slots` names
-  and nothing else.
+  and nothing else. Two lenses' `row`s can share `addr` and `action`; a
+  client tells them apart by `label`, never by `(addr, action)` (see
+  `heph/fileActions`).
 - **A client contract, additive-only.** The command id `heph.runAction`
   and the shape of its arguments are what an editor plugin codes against: a
   field may be added to the row or the symbol, never renamed or removed, and
@@ -348,6 +350,11 @@ JetBrains gutter icons, the VS Code test explorer). Sibling of
   always present: an empty `env` is `{}`, `debug` is `null` on a non-debug
   row, never an absent key. A reader treats an unknown `skipped` reason as a
   skip with no detail.
+- **Rows have no unique key.** There is one row per `heph.source` entry, and
+  a target can carry several, so several rows can share `addr` and `action`
+  (plugin-go's `test_run` and `test_debug` companions carry one more entry
+  per testify suite). A client must not key rows, or the lens arguments, by
+  `(addr, action)`: `label` tells them apart.
 - **Errors:**
   - `InvalidParams` (-32602) for a URI that is not a local `file:` URI, a
     path that is not open and does not exist or cannot be read, a directory,
