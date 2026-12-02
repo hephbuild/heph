@@ -12,7 +12,7 @@ use crate::engine::discovery::Discovery;
 use crate::engine::query::Candidate;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
-use futures::{TryFutureExt as _, TryStreamExt as _};
+use futures::{StreamExt as _, TryFutureExt as _, TryStreamExt as _};
 use hannotations::actions::{FileActions, FileRef, PackageEntries, TargetEntries, Text};
 use hannotations::{SOURCE_KEY, parse_source_entries};
 use hmodel::htmatcher::{MatchResult, Matcher};
@@ -182,12 +182,17 @@ impl Engine {
                 }
             }
         }
-        let specs = futures::future::try_join_all(fetch.into_iter().map(|addr| {
+        // Bounded as the query walk's spec resolutions are: a package of
+        // thousands of targets with unknown facts must not put every `get` in
+        // flight at once. Unordered: the targets are sorted below.
+        let specs: Vec<_> = futures::stream::iter(fetch.into_iter().map(|addr| {
             let name = addr.format();
             Arc::clone(&self)
                 .resolve_candidate_spec(Arc::clone(&rs), None, addr)
                 .map_ok(move |spec| (name, spec))
         }))
+        .buffer_unordered(crate::engine::fanout::discovery_concurrency())
+        .try_collect()
         .await?;
         let mut targets: Vec<TargetEntries> = specs
             .into_iter()
@@ -267,5 +272,58 @@ mod tests {
         assert_eq!(parent_dir("a/b/c.go"), "a/b");
         assert_eq!(parent_dir("c.go"), "");
         assert_eq!(parent_dir("a"), "");
+    }
+
+    /// A package whose listing leaves annotation keys unknown has every
+    /// target fetched, and no more of those `get`s are in flight at once than
+    /// the discovery bound, however many targets the package holds.
+    #[tokio::test]
+    async fn package_entries_bounds_its_gets() -> anyhow::Result<()> {
+        use crate::engine::Config;
+        use crate::engine::fanout::discovery_concurrency;
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use hbuiltins::pluginstatictarget::Target;
+
+        let bound = discovery_concurrency();
+        let count = bound.saturating_mul(3);
+        let targets = (0..count)
+            .map(|i| Target {
+                addr: format!("//pkg:t{i}"),
+                driver: "exec".to_string(),
+                run: Some("true".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let provider = FaultProvider::new(
+            targets,
+            Faults {
+                facts_unknown: true,
+                slow_get: Some(std::time::Duration::from_millis(20)),
+                ..Default::default()
+            },
+        )?;
+        let gets = provider.gets();
+
+        let root = hcore::fsutil::tempdir()?;
+        std::fs::create_dir(root.path().join("pkg"))?;
+        let mut engine = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(root.path())
+        })?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+
+        let rs = engine.new_state();
+        let fa = Arc::clone(&engine)
+            .file_actions(rs, root.path(), Path::new("pkg/f.txt"), Some(b""))
+            .await?;
+        assert!(fa.rows.is_empty());
+        assert_eq!(gets.addrs().len(), count, "every target fetched");
+        let max = gets.max_in_flight();
+        assert!(
+            (2..=bound).contains(&max),
+            "{max} gets in flight at once, bound {bound}"
+        );
+        Ok(())
     }
 }
