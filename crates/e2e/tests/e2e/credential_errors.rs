@@ -251,6 +251,26 @@ async fn a_command_that_prints_nothing_is_refused() -> anyhow::Result<()> {
     assert_no_secret(&ws, &run)
 }
 
+/// 3d: a netrc value with whitespace is refused where it is rendered, naming
+/// the field and never the value or the sandbox path. The value holds the
+/// planted secret, so a message quoting it fails the secret search too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_netrc_value_with_whitespace_is_refused_at_render() -> anyhow::Result<()> {
+    let ws = workspace(
+        &format!(
+            r#"heph.auth.exec(["sh", "-c", "printf '{{\"username\":\"u\",\"token\":\"a {SECRET}\"}}'"],
+               fields = {{"username": "username", "token": "token"}})"#
+        ),
+        r#"heph.auth.netrc(["files.example"])"#,
+    );
+    let run = failed(&ws).await;
+    let err = error(&run);
+    assert!(err.contains("`token` holds whitespace"), "{err}");
+    assert!(!err.contains("sandbox"), "{err}");
+    assert!(!err.contains("a [redacted]"), "{err}");
+    assert_no_secret(&ws, &run)
+}
+
 /// A source's stderr is kept to its last lines: the end of a long one, and
 /// how much was left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

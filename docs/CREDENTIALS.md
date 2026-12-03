@@ -459,6 +459,7 @@ error from inside the SDK rather than from heph.
 | Token | Resolves to |
 |---|---|
 | `${<field>}` | a material field, by name |
+| `${netrc:<field>}` | a material field as one netrc token: refused when it is empty, holds whitespace or starts with `"`, naming the field and never the value |
 | `${file:<name>}` | the absolute path of a presented file |
 | `${helper:command}` | absolute path of the heph binary |
 | `${helper:args}` | the argv tail selecting a dialect and this credential |
@@ -667,8 +668,9 @@ files = target(
     name    = "files",
     driver  = "auth.credential",
     # `USERNAME` and `TOKEN` are read from the environment heph runs in: your
-    # shell, or CI secrets. `heph.auth.netrc` writes `login ${username} password
-    # ${token}` by default; pass `login =` / `password =` for other field names.
+    # shell, or CI secrets. `heph.auth.netrc` writes `login ${netrc:username}
+    # password ${netrc:token}` by default; pass `login = "${user}"` /
+    # `password = "${pat}"` for other field names.
     sources = [heph.auth.env(["USERNAME", "TOKEN"])],
     present = heph.auth.netrc(["files.acme.dev"]),
 )
@@ -711,10 +713,16 @@ share one entry. The rules are the registry drivers' rules:
 - **A 401 or 403 says how the request went out**: anonymously (and how to add
   `credentials`), or from which credential's `machine` entry.
 
-netrc cannot hold an empty value or one containing whitespace. Material like
-that renders into a file the driver cannot read, and the error says why
-without quoting the file. curl's quoted tokens are refused rather than sent
-with their quotes.
+netrc cannot hold an empty value or one containing whitespace.
+`heph.auth.netrc` writes each material field of its `login` and `password` as
+`${netrc:<field>}`, so such material is refused when the credential is
+presented, before any driver reads the file: "material field `token` holds
+whitespace", naming the field and never the value. A value starting with `"`
+is refused the same way, since curl reads it as a quoted token. Whitespace in
+the literal text of `login` or `password` is refused when the BUILD file is
+evaluated. A hand-written netrc presentation that uses a bare `${<field>}`
+gets no such check; the driver's reader still refuses the file without
+quoting it.
 
 The residual risk applies here too, and more directly: the rendered URL is the
 whole key, and a server can serve different bytes per identity. It includes no

@@ -693,11 +693,16 @@ pub fn definitions() -> Vec<PluginFnDef> {
              a snapshot. It is here because Go's module fetch over HTTPS honours it, \
              and private Go modules otherwise have no credential path at all. It is \
              also what `http_fetch` reads: the entry naming the URL's host is sent as \
-             basic auth.",
+             basic auth. Each material field in `login` and `password` is written as \
+             `${netrc:<field>}`, so a value that is not one netrc token (empty, holding \
+             whitespace, or starting with `\"`) is refused when presented, naming the \
+             field and never the value.",
             |args| {
                 let machines = positional_strings(args, "netrc", "`machines`")?;
                 let login = opt_str(args, "login").unwrap_or_else(|| "${username}".to_string());
                 let password = opt_str(args, "password").unwrap_or_else(|| "${token}".to_string());
+                let login = as_netrc_tokens("login", &login)?;
+                let password = as_netrc_tokens("password", &password)?;
                 let body = machines
                     .iter()
                     .map(|m| format!("machine {m} login {login} password {password}\n"))
@@ -709,6 +714,39 @@ pub fn definitions() -> Vec<PluginFnDef> {
             },
         ),
     ]
+}
+
+/// `heph.auth.netrc`'s `login` or `password` template, with each material
+/// field `${name}` written as `${netrc:name}`, which the host refuses at render
+/// when the value is not one netrc token (empty, whitespace, a leading `"`).
+///
+/// The literal text around the fields is known here, so it is checked here:
+/// whitespace in it would split the token whatever the material is. Every
+/// other reference is kept as written.
+fn as_netrc_tokens(param: &str, tmpl: &str) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    use hcore::template::Piece;
+    let mut out = String::with_capacity(tmpl.len() + 8);
+    for piece in hcore::template::parse(tmpl).with_context(|| format!("`{param}`"))? {
+        match piece {
+            Piece::Text(t) => {
+                if t.chars().any(char::is_whitespace) {
+                    anyhow::bail!("`{param}` holds whitespace, which would split its netrc token");
+                }
+                out.push_str(t);
+            }
+            Piece::Escape => out.push_str("$$"),
+            Piece::Ref(r) if r.kind.is_none() => {
+                out.push_str("${");
+                out.push_str(super::present::NETRC_KIND);
+                out.push(':');
+                out.push_str(r.arg);
+                out.push('}');
+            }
+            Piece::Ref(r) => out.push_str(r.raw),
+        }
+    }
+    Ok(out)
 }
 
 /// The `external_account` document `heph.auth.gcp` generates.
@@ -1168,9 +1206,35 @@ mod tests {
         assert_eq!(
             p.files.get("netrc").map(|d| d.raw()),
             Some(
-                "machine a.corp login ${username} password ${token}\nmachine b.corp login ${username} password ${token}\n"
+                "machine a.corp login ${netrc:username} password ${netrc:token}\nmachine b.corp login ${netrc:username} password ${netrc:token}\n"
             )
         );
+    }
+
+    /// 3d: each material field in `login`/`password` becomes a netrc token the
+    /// host checks at render; literal text that cannot be one token is
+    /// refused here, naming the argument.
+    #[test]
+    fn netrc_fields_are_written_as_netrc_tokens() {
+        let v = call(
+            "netrc",
+            vec![list(&["a.corp"])],
+            &[("login", s("ci-${user}")), ("password", s("$${token}"))],
+        )
+        .expect("call");
+        let p = Presentation::parse(&v).expect("parse");
+        assert_eq!(
+            p.files.get("netrc").map(|d| d.raw()),
+            Some("machine a.corp login ci-${netrc:user} password $${token}\n")
+        );
+        for (param, value, want) in [
+            ("login", "my user", "`login` holds whitespace"),
+            ("password", "${token} x", "`password` holds whitespace"),
+        ] {
+            let err =
+                call("netrc", vec![list(&["a.corp"])], &[(param, s(value))]).expect_err(value);
+            assert!(format!("{err:#}").contains(want), "{value:?}: {err:#}");
+        }
     }
 
     #[test]

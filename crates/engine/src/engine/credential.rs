@@ -43,7 +43,9 @@ use anyhow::Context as _;
 use hbuiltins::plugincredential::{
     CredentialDef, DRIVER_NAME, Dialect, Presentation, SourceDecl, SourceKind, When,
     parse_declaration,
-    present::{AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, validate_aws_profile_name},
+    present::{
+        AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, NETRC_KIND, validate_aws_profile_name,
+    },
     source::{detected_ci_provider, render_exec_env},
 };
 use hcore::template::Ref;
@@ -2522,14 +2524,31 @@ fn render(
     files: &BTreeMap<String, PathBuf>,
 ) -> anyhow::Result<String> {
     let material = ctx.material;
-    hcore::template::render(tmpl, |r: &Ref<'_>| match r.kind {
-        None => material.fields.get(r.arg).cloned().ok_or_else(|| {
+    let field = |name: &str| {
+        material.fields.get(name).ok_or_else(|| {
             anyhow::anyhow!(
-                "no material field `{}` — this source yields {}",
-                r.arg,
+                "no material field `{name}` — this source yields {}",
                 render_names(material.fields.keys())
             )
-        }),
+        })
+    };
+    hcore::template::render(tmpl, |r: &Ref<'_>| match r.kind {
+        None => field(r.arg).cloned(),
+        // A material field written as one netrc token. A netrc line is
+        // whitespace-separated, so a value that is empty, holds whitespace or
+        // opens with a quote changes what the line means to whichever reader
+        // parses it — and that reader's error quotes its own copy of the file.
+        // Refused here instead, naming the field and never the value.
+        Some(NETRC_KIND) => {
+            let value = field(r.arg)?;
+            if let Some(problem) = NetrcTokenProblem::of(value) {
+                anyhow::bail!(
+                    "material field `{}` {problem}, so it cannot be written as a netrc token",
+                    r.arg
+                );
+            }
+            Ok(value.clone())
+        }
         Some("file") => files
             .get(r.arg)
             .map(|p| p.to_string_lossy().into_owned())
@@ -2576,6 +2595,39 @@ fn render(
         }
         Some(other) => anyhow::bail!("unknown template kind `{other}`"),
     })
+}
+
+/// Why a value cannot be one netrc token. Its `Display` never quotes the
+/// value, which is material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetrcTokenProblem {
+    Empty,
+    Whitespace,
+    LeadingQuote,
+}
+
+impl NetrcTokenProblem {
+    fn of(value: &str) -> Option<Self> {
+        if value.is_empty() {
+            Some(Self::Empty)
+        } else if value.chars().any(char::is_whitespace) {
+            Some(Self::Whitespace)
+        } else if value.starts_with('"') {
+            Some(Self::LeadingQuote)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for NetrcTokenProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "is empty",
+            Self::Whitespace => "holds whitespace",
+            Self::LeadingQuote => "starts with `\"`",
+        })
+    }
 }
 
 fn render_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
@@ -3101,6 +3153,64 @@ mod tests {
         // substituting an empty string.
         let err = render("${nope}", &with_dialect, &files).expect_err("must fail");
         assert!(format!("{err:#}").contains("token"), "{err:#}");
+    }
+
+    /// 3d: `${netrc:<field>}` renders a field that is one netrc token, and
+    /// refuses one that is not, naming the field and never the value.
+    #[test]
+    fn a_netrc_token_that_is_not_one_is_refused_by_field_name() {
+        let secret = "s3cr3t";
+        let fields = [
+            ("ok", "tok".to_string()),
+            ("empty", String::new()),
+            ("space", format!("a {secret}")),
+            ("newline", format!("{secret}\nmachine evil")),
+            ("tab", format!("{secret}\t")),
+            ("quote", format!("\"{secret}")),
+        ];
+        let material = Material {
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+            files: BTreeMap::new(),
+            expires_at: None,
+        };
+        let args = |_d: Dialect| Vec::new();
+        let cmd = PathBuf::from("/usr/local/bin/heph");
+        let deferred = BTreeMap::new();
+        let pkg = hmodel::htpkg::PkgBuf::from("auth");
+        let ctx = RenderCtx {
+            material: &material,
+            dialect: None,
+            helper_command: &cmd,
+            helper_args: &args,
+            deferred: &deferred,
+            pkg: &pkg,
+        };
+        let files = BTreeMap::new();
+        assert_eq!(
+            render("password ${netrc:ok}", &ctx, &files).expect("render"),
+            "password tok"
+        );
+        for (field, want) in [
+            ("empty", "`empty` is empty"),
+            ("space", "`space` holds whitespace"),
+            ("newline", "`newline` holds whitespace"),
+            ("tab", "`tab` holds whitespace"),
+            ("quote", "`quote` starts with `\"`"),
+        ] {
+            let err =
+                render(&format!("password ${{netrc:{field}}}"), &ctx, &files).expect_err(field);
+            let text = format!("{err:#}");
+            assert!(text.contains(want), "{field}: {text}");
+            assert!(!text.contains(secret), "{field} quotes its value: {text}");
+        }
+        // A bare `${field}` is unchanged: only the netrc kind holds the rule.
+        assert_eq!(
+            render("${space}", &ctx, &files).expect("render"),
+            format!("a {secret}")
+        );
     }
 
     #[test]

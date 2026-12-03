@@ -172,6 +172,11 @@ pub struct Helper {
 /// for a credential presented as `[default]`.
 pub const AWS_DEFAULT_PROFILE: &str = "default";
 
+/// `${netrc:<field>}`: a material field written as one netrc token, refused
+/// at render when it is empty, holds whitespace or starts with `"`. What
+/// `heph.auth.netrc` writes for its `login` and `password`.
+pub const NETRC_KIND: &str = "netrc";
+
 /// The presented file an AWS web-identity helper (`role`) reads its token
 /// from: `files = {"token": …}`, which `heph.auth.aws_web_identity` writes.
 pub const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "token";
@@ -436,6 +441,9 @@ impl Presentation {
                     // acquisition — where the error names the credential, the
                     // field and the source that produced the material.
                     None => {}
+                    // A material field as one netrc token: checked at render,
+                    // like a bare `${name}`, plus its token rule.
+                    Some(NETRC_KIND) => {}
                     Some("file") => {}
                     // A deferred value: an ARN, an audience, a registry —
                     // configuration whose owner is the Terraform that created it
@@ -468,7 +476,8 @@ impl Presentation {
                     ),
                     Some(other) => anyhow::bail!(
                         "unknown template kind {other:?} in `{name}` — a presentation understands \
-                         `${{<field>}}` (material), `${{file:<name>}}`, `${{helper:command}}`, \
+                         `${{<field>}}` (material), `${{netrc:<field>}}` (material as one netrc \
+                         token), `${{file:<name>}}`, `${{helper:command}}`, \
                          `${{helper:args}}` and `${{read://pkg:name}}` (a deferred value). Write a \
                          literal `$` as `$$`"
                     ),
