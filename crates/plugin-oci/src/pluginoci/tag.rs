@@ -274,12 +274,10 @@ impl ManagedDriver for Driver {
         )?;
         let pinned = registry::tag(&reference, &tags, def.insecure, &creds)
             .await
-            .with_context(|| {
-                format!(
-                    "tag {reference} as {} ({})",
-                    tags.join(", "),
-                    creds.failure_hint()
-                )
+            .map_err(|e| {
+                let what = format!("tag {reference} as {}", tags.join(", "));
+                let context = creds.failure_context(what, &e);
+                e.context(context)
             })?;
         tracing::debug!(target_addr = %req.request.target.addr.format(), %reference, ?tags, %pinned, "tagged");
 
@@ -692,7 +690,10 @@ mod tests {
         .await;
         let err = format!("{:#}", res.err().expect("a wrong password is refused"));
         assert!(!err.contains("nothing to tag"), "{err}");
-        assert!(err.contains("declared credentials"), "{err}");
+        assert!(
+            err.contains("(authenticated with credential //auth:c0)"),
+            "the refused credential is named: {err}"
+        );
         assert!(
             !reg.requests().iter().any(|r| r.starts_with("PUT")),
             "{:?}",

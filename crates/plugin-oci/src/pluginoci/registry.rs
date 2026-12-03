@@ -264,6 +264,27 @@ fn is_not_found(e: &oci_client::errors::OciDistributionError) -> bool {
     }
 }
 
+/// Whether the registry refused the request's identity, anywhere in `err`'s
+/// chain: a 401 or 403 the client typed (`UnauthorizedError`, a
+/// `ServerError` or HTTP status of 401 or 403), an error envelope whose codes
+/// say `UNAUTHORIZED` or `DENIED` (the client keeps no status beside an
+/// envelope, so its codes are the typed fact), or a token exchange the auth
+/// endpoint refused (`AuthenticationFailure`, which the client raises for
+/// that answer alone). Never read off the error's text.
+pub(crate) fn is_refused(err: &anyhow::Error) -> bool {
+    use oci_client::errors::{OciDistributionError as E, OciErrorCode as C};
+    err.chain().any(|e| match e.downcast_ref::<E>() {
+        Some(E::UnauthorizedError { .. } | E::AuthenticationFailure(_)) => true,
+        Some(E::ServerError { code, .. }) => matches!(code, 401 | 403),
+        Some(E::RegistryError { envelope, .. }) => envelope
+            .errors
+            .iter()
+            .any(|err| matches!(err.code, C::Unauthorized | C::Denied)),
+        Some(E::RequestError(r)) => r.status().is_some_and(|s| matches!(s.as_u16(), 401 | 403)),
+        _ => false,
+    })
+}
+
 /// Authenticate `client` for each of `ops` on `reference`'s repository, up
 /// front, and return the credential resolved for its registry.
 ///
@@ -1254,6 +1275,47 @@ mod tests {
         ] {
             assert_eq!(is_not_found(&e), missing, "{e}");
         }
+    }
+
+    /// A refusal is the registry typing a 401 or 403 (status, `UNAUTHORIZED`
+    /// or `DENIED`, a refused token exchange), wherever in the chain; a
+    /// missing image, an outage or a bare message is not one, whatever its
+    /// text says.
+    #[test]
+    fn only_a_typed_401_or_403_is_a_refusal() {
+        use oci_client::errors::{OciDistributionError as E, OciEnvelope, OciError, OciErrorCode};
+        let env = |code: OciErrorCode| E::RegistryError {
+            envelope: OciEnvelope {
+                errors: vec![OciError {
+                    code,
+                    message: String::new(),
+                    detail: serde_json::Value::Null,
+                }],
+            },
+            url: "u".into(),
+        };
+        let server = |code| E::ServerError {
+            code,
+            url: "u".into(),
+            message: String::new(),
+        };
+        for (e, refused) in [
+            (E::UnauthorizedError { url: "u".into() }, true),
+            (E::AuthenticationFailure("no".into()), true),
+            (server(401), true),
+            (server(403), true),
+            (env(OciErrorCode::Unauthorized), true),
+            (env(OciErrorCode::Denied), true),
+            (server(404), false),
+            (server(500), false),
+            (env(OciErrorCode::ManifestUnknown), false),
+            (E::GenericError(Some("401 Unauthorized".into())), false),
+        ] {
+            let shown = e.to_string();
+            let err = anyhow::Error::new(e).context("look up x");
+            assert_eq!(is_refused(&err), refused, "{shown}");
+        }
+        assert!(!is_refused(&anyhow::anyhow!("HTTP 401 Unauthorized")));
     }
 
     #[test]

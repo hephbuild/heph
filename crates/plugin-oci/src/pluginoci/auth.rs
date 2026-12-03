@@ -59,6 +59,10 @@ pub(crate) enum RegistryCredentials<'a> {
         /// plugin process's cwd, which a plugin must not assume anything about.
         cwd: &'a Path,
         ctoken: &'a (dyn Cancellable + Send + Sync),
+        /// The address of the credential [`resolve`](Self::resolve) picked,
+        /// so a refusal names the one the registry saw. Set once: an
+        /// operation talks to one registry.
+        sent: std::sync::OnceLock<String>,
     },
 }
 
@@ -92,19 +96,37 @@ impl<'a> RegistryCredentials<'a> {
             mounts,
             cwd,
             ctoken,
+            sent: std::sync::OnceLock::new(),
         })
     }
 
-    /// What to add to a failed registry operation, so a 401 on an anonymous
-    /// request says how to authenticate rather than only that it did not.
-    pub(crate) fn failure_hint(&self) -> &'static str {
+    /// Who the request went as: the credential sent, by address, the host's
+    /// docker config, or nobody, with what an anonymous request needs.
+    pub(crate) fn identity(&self) -> String {
         match self {
-            Self::None => {
-                "the request was anonymous: this target names no `credentials` and does not set \
-                 `ambient_credentials = True`. A private image needs one of them"
-            }
-            Self::Ambient => "authenticated with the host's own docker config",
-            Self::Declared { .. } => "authenticated with the target's declared credentials",
+            Self::None => "the request was anonymous: this target names no `credentials` and \
+                           does not set `ambient_credentials = True`. A private image needs one \
+                           of them"
+                .to_string(),
+            Self::Ambient => "authenticated with the host's own docker config".to_string(),
+            Self::Declared { sent, .. } => match sent.get() {
+                Some(addr) => format!("authenticated with credential {addr}"),
+                // A refusal follows a request, which follows `resolve`.
+                None => "authenticated with the target's declared credentials".to_string(),
+            },
+        }
+    }
+
+    /// The context for registry operation `what` failing with `err`: `what`,
+    /// plus [`identity`](Self::identity) when the registry refused it (see
+    /// [`is_refused`](super::registry::is_refused)). Any other failure (an
+    /// unreachable registry, a bad manifest) is no credential's doing, and
+    /// says nothing about one.
+    pub(crate) fn failure_context(&self, what: String, err: &anyhow::Error) -> String {
+        if super::registry::is_refused(err) {
+            format!("{what} ({})", self.identity())
+        } else {
+            what
         }
     }
 
@@ -123,8 +145,12 @@ impl<'a> RegistryCredentials<'a> {
                 mounts,
                 cwd,
                 ctoken,
+                sent,
             } => {
                 let (mount, helper) = select(mounts, registry)?;
+                // Already set only by an earlier resolve of this operation,
+                // for the same registry and so the same mount.
+                sent.get_or_init(|| mount.addr.format());
                 call_helper(mount, &helper, cwd, *ctoken).await
             }
         }
