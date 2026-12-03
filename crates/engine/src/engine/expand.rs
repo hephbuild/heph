@@ -598,9 +598,43 @@ impl Engine {
                 }
                 .into());
             }
+            // A credential listed as an ordinary input has no outputs: the
+            // consumer would run without the identity it named. Decided by the
+            // input's driver; a `credentials` entry is the one place it goes.
+            if def.driver == hbuiltins::plugincredential::DRIVER_NAME
+                && !crate::engine::credential::is_credential_input(input)
+            {
+                return Err(Box::pin(credential_as_input(rs, declarer, merged, input)).await);
+            }
             Ok((input, def))
         }
     }
+}
+
+/// The refusal of a credential `input` listed by `declarer` (or by the dep
+/// whose `transitive` merged it), located at the option that lists it.
+async fn credential_as_input(
+    rs: &RequestState,
+    declarer: &Addr,
+    merged: &MergedTransitives,
+    input: &Input,
+) -> anyhow::Error {
+    let decl = merged.get(input);
+    let declarer = decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
+    let declared = decl.map_or(DeclaredIn::Own(input.origin), |decl| {
+        DeclaredIn::Transitive(decl.option)
+    });
+    let option = match declared {
+        DeclaredIn::Own(origin) => origin.field(),
+        DeclaredIn::Transitive(option) => Some(option.name()),
+    };
+    crate::engine::credential::CredentialAsInput {
+        consumer: declarer.clone(),
+        credential: input.r#ref.r#ref.clone(),
+        option,
+        at: rs.decl_field_loc(declarer, declared.field()).await,
+    }
+    .into()
 }
 
 #[cfg(test)]

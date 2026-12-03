@@ -2396,6 +2396,12 @@ fn culprit_location(
     {
         return d.at.clone();
     }
+    // A credential listed under `deps`/`tools`: at that option.
+    if let Some(c) = hcore::hmemoizer::find::<crate::engine::credential::CredentialAsInput>(e)
+        && &c.consumer == culprit
+    {
+        return c.at.clone();
+    }
     let no_driver = downcast_chain_ref::<hplugin::error::DriverNotFound>(e).is_some();
     if stage != hcore::diagnostic::Stage::Parse && !no_driver {
         return None;

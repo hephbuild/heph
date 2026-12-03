@@ -915,6 +915,11 @@ forced under each and compare — which is a short CI script rather than a flag.
 - **Two credentials claiming one AWS profile** on the same consumer are refused
   too. Two AWS credentials with *different* profiles are not: they share one
   generated config, and both carry the same `AWS_CONFIG_FILE`.
+- **A credential named in `deps` or `tools`** is refused, located at that option:
+  it would be run as an input and the target would run without the identity.
+  `heph run //auth:c` is refused too: a credential is acquired for the targets
+  that name it, never run on its own, and the error points at `heph auth
+  explain //auth:c`.
 
 ## ABI
 

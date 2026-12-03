@@ -497,6 +497,71 @@ impl std::fmt::Display for NotACredential {
 
 impl std::error::Error for NotACredential {}
 
+/// A credential listed as an ordinary input (`deps`, `tools`, …): the
+/// inverse of [`NotACredential`]. Refused rather than given nothing: an input
+/// of an `auth.credential` target has no outputs, so the consumer ran without
+/// the identity it named, with nothing to say so. Decided by the input's
+/// driver, never by its name.
+#[derive(Debug)]
+pub struct CredentialAsInput {
+    pub consumer: Addr,
+    pub credential: Addr,
+    /// The option that lists it, as the consumer's call spells it (`deps`,
+    /// `transitive.tools`); `None` when its builder did not say.
+    pub option: Option<&'static str>,
+    /// That option located, when the consumer's provider reports a source.
+    pub at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for CredentialAsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            credential, option, ..
+        } = self;
+        match option {
+            Some(option) => write!(
+                f,
+                "{credential} is a credential: name it in `credentials = [...]`, not `{option}`"
+            ),
+            None => write!(
+                f,
+                "{credential} is a credential: name it in `credentials = [...]`, not as an input"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CredentialAsInput {}
+
+/// `heph run <credential>`: a credential is acquired for the targets that
+/// name it, never run on its own.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{addr} is a credential: it is acquired for the targets that name it in `credentials = \
+     [...]`, never run on its own. `heph auth explain {addr}` shows which source it would use"
+)]
+pub struct CredentialNotRunnable {
+    pub addr: Addr,
+}
+
+impl Engine {
+    /// Refuse `addr` when it is a credential, for a command that would run
+    /// it directly. Decided by its spec's driver; a spec that does not
+    /// resolve is left for the run to report.
+    pub async fn refuse_credential_run(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<()> {
+        match Arc::clone(self).get_spec(rs.clone(), addr).await {
+            Ok(spec) if spec.driver == DRIVER_NAME => {
+                Err(CredentialNotRunnable { addr: addr.clone() }.into())
+            }
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+}
+
 /// A `present` template naming what its credential does not have: a
 /// material field the chosen source does not yield, a file the presentation
 /// does not write, a `${helper:…}` it has no dialect or no such argument

@@ -343,6 +343,64 @@ async fn a_wrong_kind_credential_is_located_at_its_credentials() -> anyhow::Resu
     Ok(())
 }
 
+/// 6b: a credential listed under `deps` or `tools` is refused, located at
+/// that option. It used to be given nothing, silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_in_deps_or_tools_is_refused_at_that_option() -> anyhow::Result<()> {
+    for option in ["deps", "tools"] {
+        let ws = Workspace::new();
+        ws.write_build_file(
+            "auth",
+            &format!(
+                r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.env(["CRED_ERRORS_NEVER_READ"])], present = {ENV_VALUE})"#
+            ),
+        );
+        let call = r#"target(name = "use", driver = "bash", out = "o.txt", "#;
+        ws.write_build_file(
+            "app",
+            &format!(r#"{call}{option} = ["//auth:c"], run = "true > o.txt")"#),
+        );
+        let run = failed(&ws).await;
+        let use_ = run.entry("//app:use");
+        assert!(
+            error(&run).contains(&format!(
+                "//auth:c is a credential: name it in `credentials = [...]`, not `{option}`"
+            )),
+            "{use_}"
+        );
+        assert_eq!(
+            use_["location"],
+            serde_json::json!({"file": "app/BUILD", "line": 1, "col": call.len() + 1, "stale": false}),
+            "at `{option}`: {use_}"
+        );
+    }
+    Ok(())
+}
+
+/// 6b: `heph run <credential>` is refused, pointing at `heph auth explain`:
+/// a credential is acquired for the targets that name it, never run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_a_credential_points_at_auth_explain() -> anyhow::Result<()> {
+    let ws = workspace(r#"heph.auth.env(["CRED_ERRORS_NEVER_READ"])"#, ENV_VALUE);
+    let m = Matcher::Addr(parse_addr("//auth:c")?);
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_json(&ws.engine, &m, &["--json"], None),
+    )
+    .await
+    .expect("the run ends");
+    let err = format!(
+        "{:#}",
+        run.res.expect_err("running a credential is refused")
+    );
+    assert!(
+        err.contains("//auth:c is a credential") && err.contains("heph auth explain //auth:c"),
+        "{err}"
+    );
+    Ok(())
+}
+
 /// A source's stderr is kept to its last lines: the end of a long one, and
 /// how much was left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
