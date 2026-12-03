@@ -935,9 +935,8 @@ async fn a_credential_that_is_its_own_source_fails_rather_than_hanging() -> anyh
         .expect("a self-referencing credential must fail, not hang");
     let err = expect_err(res, "a cycle must fail");
     let msg = format!("{err:#}");
-    assert!(msg.contains("its own source"), "{msg}");
     assert!(
-        msg.contains("//auth:t → //auth:t"),
+        msg.contains("credential loop: //auth:t → //auth:t"),
         "must name the loop: {msg}"
     );
     Ok(())

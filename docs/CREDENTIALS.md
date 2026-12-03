@@ -379,6 +379,12 @@ heph.auth.exec(["vault", "kv", "get", "-field=token", "secret/cloudflare"],
 Secret managers therefore need no source kind of their own and no preset: they are
 `exec` with a field map, or a target when the tool lives in an environment.
 
+A source may not need, directly or through other credentials, the credential it is
+acquired for. Such a loop fails as `credential loop: //auth:a → //auth:b → //auth:a`,
+in walk order from the first member reached. The failure belongs to the credential
+whose source closes the loop (`//auth:b` here), and it points at that credential's
+`sources`. The fix is usually a bootstrap credential that reads no state of its own.
+
 ### Does the produced file hold a secret?
 
 That question decides whether a credential is involved at all.

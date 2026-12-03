@@ -117,31 +117,39 @@ fn walk(run: &JsonRun) -> String {
 
 /// Panic if any output of `run` holds [`SECRET`].
 fn assert_no_secret(ws: &Workspace, run: &JsonRun) -> anyhow::Result<()> {
-    let addr = parse_addr("//app:use")?;
+    assert_no_secret_for(ws, run, &["//app:use"])
+}
+
+/// [`assert_no_secret`], reading `inspect failure --json` and the slot's
+/// `diagnostic.json` of each of `addrs`.
+fn assert_no_secret_for(ws: &Workspace, run: &JsonRun, addrs: &[&str]) -> anyhow::Result<()> {
     let mut outputs = vec![
         ("run --json", serde_json::to_string(&run.entries)?),
         ("the CI boxes", run.boxes.clone()),
         ("the report", run.report.clone()),
         ("the events", format!("{:?}", run.events)),
     ];
-    let view = inspect_view(&ws.engine, &addr)?;
-    let json = output::JsonArgs::<FailureView>::try_parse_from(["--json"])?;
-    let mut buf = Vec::new();
-    print_to(
-        &json,
-        &addr,
-        view.as_ref(),
-        &mut buf,
-        output::Style::Compact,
-    )?;
-    outputs.push(("inspect failure --json", String::from_utf8(buf)?));
-    let diag = ws
-        .engine
-        .failure_slots()
-        .slot_dir(&addr)
-        .join("diagnostic.json");
-    if let Ok(text) = std::fs::read_to_string(&diag) {
-        outputs.push(("diagnostic.json", text));
+    for addr in addrs {
+        let addr = parse_addr(addr)?;
+        let view = inspect_view(&ws.engine, &addr)?;
+        let json = output::JsonArgs::<FailureView>::try_parse_from(["--json"])?;
+        let mut buf = Vec::new();
+        print_to(
+            &json,
+            &addr,
+            view.as_ref(),
+            &mut buf,
+            output::Style::Compact,
+        )?;
+        outputs.push(("inspect failure --json", String::from_utf8(buf)?));
+        let diag = ws
+            .engine
+            .failure_slots()
+            .slot_dir(&addr)
+            .join("diagnostic.json");
+        if let Ok(text) = std::fs::read_to_string(&diag) {
+            outputs.push(("diagnostic.json", text));
+        }
     }
     for (what, text) in outputs {
         assert!(!text.contains(SECRET), "{what} holds the secret:\n{text}");
@@ -399,6 +407,157 @@ async fn running_a_credential_points_at_auth_explain() -> anyhow::Result<()> {
         "{err}"
     );
     Ok(())
+}
+
+/// The start of credential `name`'s call in [`loop_workspace`], up to its
+/// `sources` option.
+fn loop_call(name: &str) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "auth.credential", present = {{"env": {{"C_{name}": "${{value}}"}}}}, "#
+    )
+}
+
+/// How a credential of [`loop_workspace`] needs another.
+#[derive(Clone, Copy)]
+enum Needs<'a> {
+    /// Its exec source lists it under `credentials`.
+    Exec(&'a str),
+    /// Its source is that credential (a delegation).
+    Delegate(&'a str),
+}
+
+/// `auth/BUILD` holding `//auth:held` (line 1), whose material is
+/// [`SECRET`], then one credential per `(name, needs)` on its own line (line
+/// 2 onwards), whose one source needs `//auth:<needs>`. `//app:use` holds
+/// `//auth:held`, then `//auth:<first>`.
+fn loop_workspace(creds: &[(&str, Needs<'_>)], first: &str) -> Workspace {
+    let ws = Workspace::new();
+    let mut build = format!(
+        r#"target(name = "held", driver = "auth.credential", sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{SECRET}\"}}'"], fields = {{"token": "token"}})], present = {{"env": {{"HELD": "${{token}}"}}}})"#
+    );
+    for (name, needs) in creds {
+        build.push('\n');
+        build.push_str(&loop_call(name));
+        build.push_str(&match needs {
+            Needs::Exec(needs) => format!(
+                r#"sources = [heph.auth.exec(["sh", "-c", "printf {name}"], credentials = ["//auth:{needs}"])])"#
+            ),
+            Needs::Delegate(needs) => format!(r#"sources = ["//auth:{needs}"])"#),
+        });
+    }
+    build.push('\n');
+    ws.write_build_file("auth", &build);
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:held", "//auth:{first}"], run = "true > o.txt")"#
+        ),
+    );
+    ws
+}
+
+/// 6c: a credential loop is the failure of the credential whose source
+/// closes it, located at that credential's `sources`, the option that names
+/// the earlier member. The text is the loop alone, in walk order from the
+/// member the walk reached first, as a dependency cycle's is; the consumer
+/// is skipped behind the culprit; heph exits 1.
+async fn a_loop_blames_its_closing_credential(
+    creds: &[(&str, Needs<'_>)],
+    first: &str,
+    culprit: &str,
+    line: usize,
+    path: &str,
+) -> anyhow::Result<()> {
+    let ws = loop_workspace(creds, first);
+    let m = Matcher::Addr(parse_addr("//app:use")?);
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_json(&ws.engine, &m, &["--json"], None),
+    )
+    .await?;
+    ws.engine.failure_slots().writes_drained().await;
+    let err = run.res.as_ref().expect_err("//app:use must fail");
+    // Exit 1: neither a cancel (130) nor an output failure (2).
+    assert!(!heph::commands::errors::is_cancelled(err), "{err:#}");
+    assert_eq!(output::exit_code(err), None, "{err:#}");
+    let use_ = run.entry("//app:use");
+    assert_eq!(use_["outcome"], "skipped", "{use_}");
+    assert_eq!(use_["root"], culprit, "{use_}");
+    let c = run.entry(culprit);
+    assert_eq!(c["outcome"], "failed", "{c}");
+    assert_eq!(c["root"], culprit, "{c}");
+    let loop_text = format!("credential loop: {path}");
+    assert_eq!(c["error"], loop_text, "{c}");
+    let hint = format!("give {culprit}'s source a bootstrap credential");
+    assert!(c["hints"].to_string().contains(&hint), "{c}");
+    let name = culprit.trim_start_matches("//auth:");
+    assert_eq!(
+        c["location"],
+        serde_json::json!({"file": "auth/BUILD", "line": line, "col": loop_call(name).len() + 1, "stale": false}),
+        "at the closing credential's `sources`: {c}"
+    );
+    assert_eq!(run.box_count(), 1, "{}", run.boxes);
+    assert_eq!(run.boxes.matches(&loop_text).count(), 1, "{}", run.boxes);
+    assert_no_secret_for(&ws, &run, &["//app:use", culprit])
+}
+
+/// 6c: `a` needs `b`, `b` needs `a`: `b` closes the loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_two_credential_loop_blames_the_closing_credential() -> anyhow::Result<()> {
+    a_loop_blames_its_closing_credential(
+        &[("a", Needs::Exec("b")), ("b", Needs::Exec("a"))],
+        "a",
+        "//auth:b",
+        3,
+        "//auth:a → //auth:b → //auth:a",
+    )
+    .await
+}
+
+/// 6c: a credential whose source names itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_loop_blames_the_credential() -> anyhow::Result<()> {
+    a_loop_blames_its_closing_credential(
+        &[("a", Needs::Exec("a"))],
+        "a",
+        "//auth:a",
+        2,
+        "//auth:a → //auth:a",
+    )
+    .await
+}
+
+/// 6c: the same through delegations, `a`'s source being `b` and `b`'s `a`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegation_loop_blames_the_closing_credential() -> anyhow::Result<()> {
+    a_loop_blames_its_closing_credential(
+        &[("a", Needs::Delegate("b")), ("b", Needs::Delegate("a"))],
+        "a",
+        "//auth:b",
+        3,
+        "//auth:a → //auth:b → //auth:a",
+    )
+    .await
+}
+
+/// 6c: the consumer names `x`, which needs `a`; `a` → `b` → `c` → `a` is
+/// the loop, `c` closes it, and `x`, outside it, is not in its text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_three_credential_loop_reached_through_another_blames_its_closing_credential()
+-> anyhow::Result<()> {
+    a_loop_blames_its_closing_credential(
+        &[
+            ("x", Needs::Exec("a")),
+            ("a", Needs::Exec("b")),
+            ("b", Needs::Exec("c")),
+            ("c", Needs::Exec("a")),
+        ],
+        "x",
+        "//auth:c",
+        5,
+        "//auth:a → //auth:b → //auth:c → //auth:a",
+    )
+    .await
 }
 
 /// A source's stderr is kept to its last lines: the end of a long one, and

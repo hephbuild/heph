@@ -235,6 +235,10 @@ pub(crate) fn compact(
     if let Some(a) = downcast_chain_ref::<crate::engine::credential::AuthRequiredError>(e) {
         diagnostic.hints.push(a.hint());
     }
+    // A credential loop: how to break it.
+    if let Some(l) = downcast_chain_ref::<crate::engine::credential::CredentialLoop>(e) {
+        diagnostic.hints.push(l.hint());
+    }
     // A source with a sign-in whose command failed: the sign-in may repair it.
     if let Some(h) = downcast_chain_ref::<crate::engine::credential::AcquireFailed>(e)
         .and_then(crate::engine::credential::AcquireFailed::hint)

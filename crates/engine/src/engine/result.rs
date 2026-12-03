@@ -2379,10 +2379,11 @@ fn first_member(e: anyhow::Error) -> anyhow::Error {
 /// the driver's spec parse refused, an unknown option, the `driver` no plugin
 /// registered), else the call itself for a failure to parse the spec. `None`
 /// for any other failure: a run, a link or a cache failure is not about the
-/// declaration, even when its chain happens to name an option. Two
-/// credential failures carry the option they are about, typed, at any stage:
-/// a credential's `present` naming what it does not have, and a target
-/// listed under `credentials` that is none.
+/// declaration, even when its chain happens to name an option. Credential
+/// failures carry the option they are about, typed, at any stage: a
+/// credential's `present` naming what it does not have, the `sources` of the
+/// credential closing a credential loop, and a target listed under
+/// `credentials` that is none.
 fn culprit_location(
     rs: &RequestState,
     culprit: &Addr,
@@ -2395,6 +2396,12 @@ fn culprit_location(
         && &d.credential == culprit
     {
         return d.at.clone();
+    }
+    // A credential loop: at the closing credential's `sources`.
+    if let Some(l) = hcore::hmemoizer::find::<crate::engine::credential::CredentialLoop>(e)
+        && &l.closing == culprit
+    {
+        return l.at.clone();
     }
     // A credential listed under `deps`/`tools`: at that option.
     if let Some(c) = hcore::hmemoizer::find::<crate::engine::credential::CredentialAsInput>(e)
@@ -3201,6 +3208,8 @@ fn without_stops(e: anyhow::Error) -> anyhow::Error {
 ///   file, entered through it; a credential whose `present` names what it
 ///   does not have ([`PresentDefect`](crate::engine::credential::PresentDefect))
 ///   counts as such a frame: its declaration's defect, not its consumer's;
+///   so does the credential whose source closes a credential loop
+///   ([`CredentialLoop`](crate::engine::credential::CredentialLoop));
 /// - else the error is `addr`'s own (or its file's, for a requested target
 ///   in a source file that did not evaluate).
 ///
@@ -3254,6 +3263,9 @@ fn chain_blame(e: &anyhow::Error) -> ChainBlame<'_> {
         }
         if let Some(d) = f.downcast_ref::<crate::engine::credential::PresentDefect>() {
             out.frame = Some(&d.credential);
+        }
+        if let Some(l) = f.downcast_ref::<crate::engine::credential::CredentialLoop>() {
+            out.frame = Some(&l.closing);
         }
     }
     out

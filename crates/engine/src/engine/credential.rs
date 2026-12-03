@@ -162,19 +162,17 @@ impl Chain {
         }
     }
 
-    /// `Err` when `addr` is already being acquired further up, naming the loop.
-    fn enter(&self, addr: &Addr) -> anyhow::Result<()> {
-        if !self.visited.iter().any(|a| a == addr) {
-            return Ok(());
-        }
-        let mut path: Vec<String> = self.visited.iter().map(Addr::format).collect();
-        path.push(addr.format());
-        anyhow::bail!(
-            "credential {addr} is its own source, directly or through another credential: {}. A chain \
-             cannot depend on itself — the fix is usually a second, bootstrap credential \
-             that reads no state of its own",
-            path.join(" → ")
-        )
+    /// The loop entering `addr` would close, when `addr` is already being
+    /// acquired further up: from `addr` to the credential whose source names
+    /// it (the last one entered, the loop's closing credential), then `addr`
+    /// again. The credentials before `addr` led into the loop and are not
+    /// part of it.
+    fn loop_through(&self, addr: &Addr) -> Option<(Vec<Addr>, &Addr)> {
+        let start = self.visited.iter().position(|a| a == addr)?;
+        let closing = self.visited.last()?;
+        let mut path: Vec<Addr> = self.visited.get(start..)?.to_vec();
+        path.push(addr.clone());
+        Some((path, closing))
     }
 
     /// The chain as seen by the sources *of* `addr`.
@@ -464,6 +462,53 @@ impl AcquireFailed {
         self.sign_in.then(|| sign_in_hint(&self.addr))
     }
 }
+
+/// A credential whose source needs a credential already being acquired
+/// further up, under the source's `credentials` or as the source itself (a
+/// delegation): a loop, which no acquisition can finish. Its failure is the
+/// closing credential's, the one whose source names the earlier member
+/// (`blame`), located at that credential's `sources`, the option both
+/// spellings sit in; a consumer that led into it is skipped behind it. A target
+/// dependency cycle is the requested target's instead: it has no one site
+/// that closes it, where a loop is caught at the edge that does.
+#[derive(Debug)]
+pub struct CredentialLoop {
+    /// The loop in walk order, from the member the walk reached first back
+    /// to it: `a → b → a`, `a → a` for a source that needs its own
+    /// credential. The credentials that led into it are not in it.
+    pub path: Vec<Addr>,
+    /// The credential whose source names the first member of `path`.
+    pub closing: Addr,
+    /// `closing`'s `sources` option, when its provider reports a source.
+    pub at: Option<hplugin::provider::DeclAt>,
+}
+
+impl CredentialLoop {
+    /// How to break it.
+    pub fn hint(&self) -> hcore::diagnostic::Hint {
+        hcore::diagnostic::Hint::new(
+            hcore::diagnostic::HintKind::Other,
+            format!(
+                "a credential cannot need itself, directly or through another: give {}'s source \
+                 a bootstrap credential that reads no state of its own",
+                self.closing
+            ),
+        )
+    }
+}
+
+impl std::fmt::Display for CredentialLoop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("credential loop")?;
+        for (i, addr) in self.path.iter().enumerate() {
+            f.write_str(if i == 0 { ": " } else { " → " })?;
+            f.write_str(&addr.format())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CredentialLoop {}
 
 /// A target that is no credential, listed under a consumer's `credentials`.
 /// Typed so the record is located at the option that lists it, not at the
@@ -804,7 +849,15 @@ impl Engine {
         // Before anything takes a lock. A credential that names itself would
         // otherwise park on its own cell forever — a one-line BUILD typo turning
         // into a wedged build with no diagnostic, no timeout and no error.
-        chain.enter(addr)?;
+        if let Some((path, closing)) = chain.loop_through(addr) {
+            let at = rs.decl_field_loc(closing, Some("sources")).await;
+            return Err(CredentialLoop {
+                path,
+                closing: closing.clone(),
+                at,
+            }
+            .into());
+        }
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
         if spec.driver != DRIVER_NAME {
             anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
@@ -907,7 +960,17 @@ impl Engine {
             let got = self
                 .acquire_credential(rs, &cred_addr, &inner)
                 .await
-                .with_context(|| format!("{addr} source {} needs {cred_addr}", step.label))?;
+                .map_err(|e| {
+                    // A loop is the closing credential's failure, and its
+                    // path names each hop of it: no hop restates one, and
+                    // none that led into it (a consumer's route is the
+                    // record's path, as a dependency cycle's is).
+                    if e.is::<CredentialLoop>() {
+                        e
+                    } else {
+                        e.context(format!("{addr} source {} needs {cred_addr}", step.label))
+                    }
+                })?;
             inner = inner.with_key(got.key);
         }
 
@@ -960,6 +1023,11 @@ impl Engine {
             .acquire_from(rs, addr, source, &key, &inner)
             .await
             .map_err(|e| {
+                // A delegation that closes a loop: the loop's failure, as
+                // above.
+                if e.is::<CredentialLoop>() {
+                    return e;
+                }
                 let sign_in = !source_login(source).is_empty()
                     && hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
                 e.context(AcquireFailed {
