@@ -253,15 +253,27 @@ impl SourceDecl {
             SourceKind::File { path, .. } => {
                 format!("create {path}, or sign in with the tool that writes it")
             }
-            SourceKind::Exec { run, login, .. } => {
+            // An exec source has no `tools`: its program is looked up where it
+            // runs, on this host's PATH or in its runner. A name with a `/` is
+            // a path, as `execvp` reads it, and is never looked up.
+            SourceKind::Exec {
+                run, login, runner, ..
+            } => {
                 let program = run.first().map(String::as_str).unwrap_or("the command");
+                let fix = match runner {
+                    _ if program.contains('/') => {
+                        format!("create {program}, or point `run` at an executable that exists")
+                    }
+                    None => format!(
+                        "install {program} on this host's PATH, or give the source a `runner` \
+                         that provides it"
+                    ),
+                    Some(r) => format!("install {program} in the runner {r}"),
+                };
                 if login.is_empty() {
-                    format!("install {program}, or add it to the target's tools")
+                    fix
                 } else {
-                    format!(
-                        "install {program}, or add it to the target's tools; then run \
-                         `heph auth login`"
-                    )
+                    format!("{fix}; then run `heph auth login`")
                 }
             }
             SourceKind::Passthrough { paths, .. } => {
@@ -960,6 +972,43 @@ mod tests {
                 hint: None,
             };
             assert!(!d.default_hint().is_empty(), "{} has no hint", d.label());
+        }
+    }
+
+    /// An exec source has no `tools`, so its hint never says to add one: it
+    /// names where the program is looked up (this host's PATH, or its runner),
+    /// and a path is created, not installed.
+    #[test]
+    fn an_exec_hint_names_where_the_program_is_looked_up() {
+        let exec = |program: &str, runner: Option<&str>| SourceDecl {
+            kind: SourceKind::Exec {
+                run: vec![program.to_string()],
+                fields: BTreeMap::new(),
+                expires: None,
+                login: vec![],
+                runner: runner.map(str::to_string),
+                env: BTreeMap::new(),
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        };
+        let host = exec("vault", None).default_hint();
+        assert_eq!(
+            host,
+            "install vault on this host's PATH, or give the source a `runner` that provides it"
+        );
+        assert_eq!(
+            exec("vault", Some("//tools:devenv")).default_hint(),
+            "install vault in the runner //tools:devenv"
+        );
+        assert_eq!(
+            exec("/opt/bin/vault", None).default_hint(),
+            "create /opt/bin/vault, or point `run` at an executable that exists"
+        );
+        for h in [&host, &exec("vault", Some("//t:r")).default_hint()] {
+            assert!(!h.contains("tools"), "{h}");
         }
     }
 
