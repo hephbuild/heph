@@ -16,7 +16,7 @@
 //! (`LabelSource::Resolved`) is the exact answer.
 
 use crate::engine::Engine;
-use crate::engine::discovery::{Discovery, Stage, is_cancellation, provider_of};
+use crate::engine::discovery::{Discovery, GapScope, Stage, is_cancellation, provider_of};
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::provider::TargetSpec;
 use crate::engine::query::{Candidate, skip_unresolvable};
@@ -229,16 +229,9 @@ impl Engine {
                 let gaps = gaps.clone();
                 async move {
                     let pkg = PkgBuf::from(pkg);
-                    let res = Arc::clone(&engine)
+                    Arc::clone(&engine)
                         .package_mismatches(&rs, &executor, m, &pkg, gaps.as_deref())
-                        .await;
-                    match (res, &gaps) {
-                        (Err(e), Some(gaps)) if !is_cancellation(&rs, &e) => {
-                            gaps.record(Stage::List, provider_of(&e), format!("//{pkg}"), &e);
-                            Ok(Vec::new())
-                        }
-                        (res, _) => res,
-                    }
+                        .await
                 }
             })
             .buffered(crate::engine::fanout::discovery_concurrency());
@@ -259,11 +252,16 @@ impl Engine {
         pkg: &PkgBuf,
         gaps: Option<&crate::engine::discovery::Gaps>,
     ) -> anyhow::Result<Vec<ListedFactMismatch>> {
-        // Not keep-going: a package whose probe or `list` fails is one gap,
-        // recorded whole by the caller.
-        let scan = Arc::clone(&self)
-            .scan_package(rs, executor, pkg.clone(), false)
+        // Keep-going with a sink, as the walks scan: a failed probe is the
+        // probe skip they record and a failed `list` the listing skip, each
+        // under the provider that failed, so the one sink counts it once
+        // (EVAL-11). The other providers' listings are still checked.
+        let mut scan = Arc::clone(&self)
+            .scan_package(rs, executor, pkg.clone(), gaps.is_some())
             .await?;
+        if let Some(gaps) = gaps {
+            scan.record_skips(rs, gaps);
+        }
 
         // Each provider's own claims, one per distinct (provider, addr,
         // facts): a provider listing an addr twice the same way is one claim,
@@ -300,7 +298,13 @@ impl Engine {
                 Ok(None) => continue,
                 Err(e) => match gaps {
                     Some(gaps) if !is_cancellation(rs, &e) => {
-                        gaps.record(Stage::Spec, provider_of(&e), addr.format(), &e);
+                        gaps.record(
+                            rs,
+                            Stage::Spec,
+                            provider_of(&e),
+                            GapScope::Target(addr.clone()),
+                            &e,
+                        );
                         continue;
                     }
                     _ => return Err(e),
@@ -320,7 +324,13 @@ impl Engine {
                     Ok(def) => def,
                     Err(e) => match gaps {
                         Some(gaps) if !is_cancellation(rs, &e) => {
-                            gaps.record(Stage::Def, &spec.provider, addr.format(), &e);
+                            gaps.record(
+                                rs,
+                                Stage::Def,
+                                &spec.provider,
+                                GapScope::Target(addr.clone()),
+                                &e,
+                            );
                             None
                         }
                         _ => return Err(e),

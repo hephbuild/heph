@@ -276,7 +276,7 @@ pub async fn status(
     let mut unresolved: BTreeMap<String, String> = BTreeMap::new();
     for g in gaps.report().groups {
         for ex in g.examples {
-            unresolved.entry(ex.scope).or_insert(ex.cause);
+            unresolved.entry(ex.scope.to_string()).or_insert(ex.cause);
         }
     }
     for (addr, e) in &copy.failed {

@@ -307,7 +307,10 @@ async fn listed_match_failures_follow_the_walk_rules() -> anyhow::Result<()> {
     let report = gaps.report();
     assert_eq!(report.skipped, 1, "the ghost is not a skip: {report:?}");
     assert_eq!(report.groups[0].stage, Stage::Spec);
-    assert_eq!(report.groups[0].examples[0].scope, "//a:bad");
+    assert_eq!(
+        report.groups[0].examples[0].scope,
+        heph::engine::discovery::GapScope::Target(parse_addr("//a:bad")?)
+    );
 
     let (ws, _) = workspace(targets(), faults()?)?;
     let (res, _) = run(&ws, &label("x"), &ResultOptions::default()).await;

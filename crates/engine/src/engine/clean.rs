@@ -623,7 +623,12 @@ mod tests {
         assert!(!present(&engine, &good, "h1"));
         let report = gaps.report();
         assert_eq!(report.skipped, 1, "{report:?}");
-        assert_eq!(report.groups[0].examples[0].scope, "//pkg:bad");
+        assert_eq!(
+            report.groups[0].examples[0].scope,
+            crate::engine::discovery::GapScope::Target(
+                hmodel::htaddr::parse_addr("//pkg:bad").expect("addr")
+            )
+        );
     }
 
     #[tokio::test]

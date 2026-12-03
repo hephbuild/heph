@@ -7,7 +7,7 @@
 
 use crate::common;
 
-use heph::engine::discovery::Stage;
+use heph::engine::discovery::{GapScope, Stage};
 use heph::engine::fault_provider::{FaultProvider, Faults};
 use heph::engine::{Discovery, Gaps, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
@@ -118,7 +118,10 @@ async fn run_keeps_going_past_a_candidate_that_cannot_resolve() -> anyhow::Resul
     let report = gaps.report();
     assert_eq!(report.skipped, 1, "{report:?}");
     assert_eq!(report.groups[0].stage, Stage::Spec);
-    assert_eq!(report.groups[0].examples[0].scope, "//a:t3");
+    assert_eq!(
+        report.groups[0].examples[0].scope,
+        GapScope::Target(parse_addr("//a:t3")?)
+    );
 
     let failed: Vec<String> = rs.take_failures().iter().map(|f| f.addr.format()).collect();
     assert!(failed.contains(&"//b:t2".to_string()), "{failed:?}");
@@ -156,17 +159,31 @@ async fn root_build_broken_reports_one_group() -> anyhow::Result<()> {
     assert_eq!(group.stage, Stage::Probe, "{report:?}");
     // Every package the walk listed, each counted once: at least the root,
     // `a` and `b` (built-in packages probe the root too and count with them).
-    let scopes: Vec<&str> = group.examples.iter().map(|e| e.scope.as_str()).collect();
-    for want in ["//", "//a", "//b"] {
-        assert!(scopes.contains(&want), "{want} missing: {report:?}");
+    let scopes: Vec<&GapScope> = group.examples.iter().map(|e| &e.scope).collect();
+    for want in ["", "a", "b"] {
+        let want = GapScope::Package(PkgBuf::from(want));
+        assert!(scopes.contains(&&want), "{want} missing: {report:?}");
     }
     assert_eq!(group.count, scopes.len(), "{report:?}");
     assert_eq!(report.skipped, group.count);
-    assert!(
-        group.examples[0].cause.contains("Parse error"),
-        "the root cause is what the line keeps: {:?}",
-        group.examples[0].cause
-    );
+    // S1: each example is the root BUILD file's record, blamed on it, never
+    // the error's chain (`probing package …`).
+    for example in &group.examples {
+        let rec = &example.record;
+        assert!(
+            rec.diagnostic.message.contains("Parse error"),
+            "the file's own diagnostic: {rec:?}"
+        );
+        assert_eq!(rec.file.as_deref(), Some("BUILD"), "{rec:?}");
+        assert!(
+            !example.own,
+            "the file's failure, not the package's: {rec:?}"
+        );
+        assert!(
+            !rec.diagnostic.message.contains("probing package"),
+            "{rec:?}"
+        );
+    }
     assert!(
         heph::commands::errors::require_non_empty_unless_incomplete(batch.ok, &gaps).is_ok(),
         "an empty match with skips reports the skips, not the selector"
@@ -204,7 +221,10 @@ async fn validate_reports_skips_and_still_checks_the_rest() -> anyhow::Result<()
     assert_eq!(overlaps.len(), 1, "the healthy overlap is still reported");
     let report = gaps.report();
     assert_eq!(report.skipped, 1, "{report:?}");
-    assert_eq!(report.groups[0].examples[0].scope, "//broken:x");
+    assert_eq!(
+        report.groups[0].examples[0].scope,
+        GapScope::Target(parse_addr("//broken:x")?)
+    );
     Ok(())
 }
 

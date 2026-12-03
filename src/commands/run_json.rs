@@ -2138,11 +2138,15 @@ mod tests {
     fn may_close_table() {
         let clean = crate::engine::Gaps::new("//...");
         let skipped = crate::engine::Gaps::new("//...");
-        skipped.record(
+        skipped.record_example(
             crate::engine::discovery::Stage::List,
             "go",
-            "//a".into(),
-            &anyhow::anyhow!("boom"),
+            crate::engine::discovery::GapScope::Package(crate::htpkg::PkgBuf::from("a")),
+            hcore::failure::FailureRecord::new(hcore::diagnostic::Diagnostic::new(
+                hcore::diagnostic::Stage::Eval,
+                "boom",
+            )),
+            true,
         );
         for whole in [false, true] {
             for gaps in [&clean, &skipped] {

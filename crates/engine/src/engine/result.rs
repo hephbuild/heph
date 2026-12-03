@@ -2577,6 +2577,36 @@ pub async fn failure_record_of(
     culprit_record(rs, addr, e, &culprit, &entry, &path)
 }
 
+/// The record a keep-going walk keeps for `e`, which skipped the target
+/// `at`, or a package or a provider's listing (`None`), with whether the
+/// failure is the skipped scope's own (S1): what the incomplete-selection
+/// block draws for an example, with the box's own rows. Blamed as a box's
+/// record is ([`blame`]); a skip of no target is blamed only on what its
+/// chain names ([`culprit_on_chain`]), and with nothing named the record
+/// is the error alone, the scope's own. Recorded nowhere, and given no path:
+/// the block's first column says what was reached.
+pub(crate) fn gap_record(
+    rs: &RequestState,
+    at: Option<&Addr>,
+    e: &anyhow::Error,
+) -> (hcore::failure::FailureRecord, bool) {
+    if let Some(addr) = at {
+        let (culprit, entry) = blame(addr, e);
+        let own = culprit.target() == Some(addr);
+        return (culprit_record(rs, addr, e, &culprit, &entry, &[]), own);
+    }
+    let (culprit, entry) = named_culprit(e);
+    match (&culprit, entry) {
+        (Some(c), Some(entry)) => (culprit_record(rs, entry, e, c, entry, &[]), false),
+        _ => {
+            let scrub = rs.scrub_for(&[]);
+            let record =
+                crate::engine::failure_record::compact_as(e, culprit.as_ref(), None, &scrub);
+            (record, culprit.is_none())
+        }
+    }
+}
+
 /// Records `e` against `culprit`, entered through `entry`, and returns the
 /// marker naming it, with whether this call's record won the claim.
 fn record_culprit(
@@ -3276,17 +3306,24 @@ fn chain_blame(e: &anyhow::Error) -> ChainBlame<'_> {
 /// whose spec or def raised it. `None` for an error that names no target,
 /// which [`blame`] puts on the target that hit it.
 pub fn culprit_on_chain(e: &anyhow::Error) -> Option<Culprit> {
+    named_culprit(e).0
+}
+
+/// [`culprit_on_chain`], with the target the failure was entered through
+/// when the chain names one: the declarer of a missing dep, else the
+/// innermost spec or def frame.
+fn named_culprit(e: &anyhow::Error) -> (Option<Culprit>, Option<&Addr>) {
     let ChainBlame {
         missing,
         frame,
         file,
     } = chain_blame(e);
     if let Some(m) = missing {
-        return Some(Culprit::Target(m.declarer.clone()));
+        return (Some(Culprit::Target(m.declarer.clone())), Some(&m.declarer));
     }
     match file {
-        Some(f) => Some(Culprit::File(Arc::clone(&f.file))),
-        None => frame.map(|a| Culprit::Target(a.clone())),
+        Some(f) => (Some(Culprit::File(Arc::clone(&f.file))), frame),
+        None => (frame.map(|a| Culprit::Target(a.clone())), frame),
     }
 }
 
@@ -4408,7 +4445,7 @@ impl Engine {
             rs.emit(result_end_event(rs, &addr, Some(detail), end, None));
             gaps.withdraw(
                 crate::engine::discovery::Stage::Probe,
-                &format!("//{}", addr.package),
+                &crate::engine::discovery::GapScope::Package(addr.package.clone()),
             );
             blamed.push((addr, marker));
         }

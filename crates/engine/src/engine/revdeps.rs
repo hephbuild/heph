@@ -7,7 +7,7 @@ use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
 
 use crate::engine::Engine;
-use crate::engine::discovery::{Discovery, Gaps, Stage, is_cancellation, provider_of};
+use crate::engine::discovery::{Discovery, GapScope, Gaps, Stage, is_cancellation, provider_of};
 use crate::engine::error::CycleError;
 use crate::engine::query::skip_unresolvable;
 use crate::engine::request_state::RequestState;
@@ -77,7 +77,13 @@ async fn resolve_dependent(
         (Ok(Some(def)), _) => def,
         (Ok(None), _) => return Ok(None),
         (Err(e), Some(gaps)) if !is_cancellation(rs, &e) => {
-            gaps.record(Stage::Def, provider_of(&e), candidate.format(), &e);
+            gaps.record(
+                rs,
+                Stage::Def,
+                provider_of(&e),
+                GapScope::Target(candidate),
+                &e,
+            );
             return Ok(None);
         }
         (Err(e), _) => return Err(e),
@@ -235,7 +241,10 @@ mod tests {
         assert_eq!(users, [parse_addr("//app:a")?]);
         let report = gaps.report();
         assert_eq!(report.skipped, 1, "{report:?}");
-        assert_eq!(report.groups[0].examples[0].scope, "//go/broken:x");
+        assert_eq!(
+            report.groups[0].examples[0].scope,
+            GapScope::Target(parse_addr("//go/broken:x")?)
+        );
 
         let complete: anyhow::Result<Vec<Addr>> = Arc::clone(&engine)
             .revdeps(engine.new_state(), core, &scope, Discovery::Complete)

@@ -119,17 +119,13 @@ fn render_incomplete(
             group.stage.noun(group.count),
             group.stage.phrase(),
         ));
-        let width = group
-            .examples
-            .iter()
-            .map(|e| e.scope.chars().count())
-            .max()
-            .unwrap_or(0);
-        for example in &group.examples {
+        let scopes: Vec<String> = group.examples.iter().map(|e| e.scope.to_string()).collect();
+        let width = scopes.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+        for (example, scope) in group.examples.iter().zip(&scopes) {
             let scope = if color {
-                format!("{:<width$}", example.scope).dim().to_string()
+                format!("{scope:<width$}").dim().to_string()
             } else {
-                format!("{:<width$}", example.scope)
+                format!("{scope:<width$}")
             };
             out.push_str(&format!("      {scope}   {}\n", example.cause));
         }
@@ -1505,23 +1501,39 @@ mod tests {
         }
     }
 
+    /// A skip's record, as the walk would keep it: `message`, blamed on
+    /// nothing else.
+    fn gap_rec(message: &str) -> FailureRecord {
+        FailureRecord::new(Diagnostic::new(Stage::Eval, message))
+    }
+
+    fn target_scope(addr: &str) -> crate::engine::discovery::GapScope {
+        crate::engine::discovery::GapScope::Target(crate::htaddr::parse_addr(addr).expect("addr"))
+    }
+
+    fn package_scope(pkg: &str) -> crate::engine::discovery::GapScope {
+        crate::engine::discovery::GapScope::Package(crate::htpkg::PkgBuf::from(pkg))
+    }
+
     /// A sink holding what one walk skipped: 7 go specs and one probe.
     fn some_gaps() -> Arc<crate::engine::Gaps> {
         use crate::engine::discovery::Stage;
         let gaps = crate::engine::Gaps::new("label(nix) && //...");
         for i in 0..7 {
-            gaps.record(
+            gaps.record_example(
                 Stage::Spec,
                 "go",
-                format!("//svc/api:t{i}"),
-                &anyhow::anyhow!("go list: exit status 1"),
+                target_scope(&format!("//svc/api:t{i}")),
+                gap_rec("go list: exit status 1"),
+                true,
             );
         }
-        gaps.record(
+        gaps.record_example(
             Stage::Probe,
             "",
-            "//broken".to_string(),
-            &anyhow::anyhow!("BUILD: syntax error"),
+            package_scope("broken"),
+            gap_rec("BUILD: syntax error"),
+            true,
         );
         gaps
     }
@@ -1557,17 +1569,19 @@ mod tests {
     fn package_listing_failure_is_its_own_sentence_and_not_counted() {
         use crate::engine::discovery::Stage;
         let gaps = crate::engine::Gaps::new("//...");
-        gaps.record(
+        gaps.record_example(
             Stage::Packages,
             "go",
-            "all packages".to_string(),
-            &anyhow::anyhow!("go env: not found"),
+            crate::engine::discovery::GapScope::Listing,
+            gap_rec("go env: not found"),
+            true,
         );
-        gaps.record(
+        gaps.record_example(
             Stage::Packages,
             "",
-            "//vendor".to_string(),
-            &anyhow::anyhow!("permission denied"),
+            package_scope("vendor"),
+            gap_rec("permission denied"),
+            true,
         );
         let only_listings = gaps.report();
         assert_eq!(
@@ -1590,11 +1604,12 @@ mod tests {
             "{}",
             render_incomplete(&only_listings, false, false)
         );
-        gaps.record(
+        gaps.record_example(
             Stage::Spec,
             "go",
-            "//svc:t".to_string(),
-            &anyhow::anyhow!("go list: exit status 1"),
+            target_scope("//svc:t"),
+            gap_rec("go list: exit status 1"),
+            true,
         );
         let err = IncompleteSelection {
             report: gaps.report(),

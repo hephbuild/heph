@@ -13,6 +13,7 @@
 
 use crate::engine::request_state::RequestState;
 use hcore::hmemoizer::downcast_chain_ref;
+use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
@@ -132,13 +133,37 @@ pub const EXAMPLES_PER_GROUP: usize = 5;
 /// under `--fail-fast`.
 const CAUSE_MAX_CHARS: usize = 160;
 
+/// What one skip lost: a provider's whole package listing, one package, or
+/// one target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GapScope {
+    /// A provider's `list_packages` ([`Stage::Packages`]).
+    Listing,
+    /// A package's probe or `list` ([`Stage::Probe`], [`Stage::List`]).
+    Package(PkgBuf),
+    /// A candidate's spec or def ([`Stage::Spec`], [`Stage::Def`]).
+    Target(Addr),
+}
+
+impl std::fmt::Display for GapScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Listing => f.write_str("all packages"),
+            Self::Package(pkg) => write!(f, "//{pkg}"),
+            Self::Target(addr) => f.write_str(&addr.format()),
+        }
+    }
+}
+
 /// Everything a keep-going walk skipped, aggregated as it is recorded.
 ///
 /// What it renders is bounded: one group per (stage, provider) holding an
-/// exact count and the [`EXAMPLES_PER_GROUP`] smallest examples with one cause
-/// line each. The dedup set is one small key per skipped scope — linear in what
-/// was skipped, tens of bytes each — and no error object is kept, because every
-/// Go candidate in a workspace can be skipped at once.
+/// exact count and the [`EXAMPLES_PER_GROUP`] smallest examples, each with the
+/// failure record a box would draw for it. The dedup set is one small key per
+/// skipped scope — linear in what was skipped, tens of bytes each — and no
+/// error object is kept, because every Go candidate in a workspace can be
+/// skipped at once: a record is built only for a skip that is kept as an
+/// example.
 ///
 /// One sink may serve several walks — `heph validate` runs three on one request
 /// — and a scope skipped by more than one of them counts once.
@@ -153,14 +178,27 @@ pub struct Gaps {
 
 #[derive(Debug, Default)]
 struct GapsInner {
-    seen: FxHashSet<(Stage, String, String)>,
+    seen: FxHashSet<(Stage, String, GapScope)>,
     groups: BTreeMap<(Stage, String), Group>,
 }
 
 #[derive(Debug, Default)]
 struct Group {
     count: usize,
-    examples: BTreeMap<String, String>,
+    /// Keyed by the scope's text, which is only the order examples are
+    /// kept and shown in: the smallest, whatever order the walk met them.
+    examples: BTreeMap<String, GapExample>,
+}
+
+impl Group {
+    /// Whether a scope written `key` is among the examples this group keeps.
+    fn keeps(&self, key: &str) -> bool {
+        self.examples.len() < EXAMPLES_PER_GROUP
+            || self
+                .examples
+                .last_key_value()
+                .is_some_and(|(largest, _)| key < largest.as_str())
+    }
 }
 
 impl Gaps {
@@ -190,39 +228,83 @@ impl Gaps {
         self.inner.lock().seen.is_empty()
     }
 
-    /// Record one skipped scope — a provider, a package or an addr — at `stage`.
+    /// Record one skipped scope — a provider's listing, a package or an addr
+    /// — at `stage`, met on `rs`.
     ///
     /// `provider` may be empty when the failure carries no provider (the
     /// report then names only the stage).
-    pub fn record(&self, stage: Stage, provider: &str, scope: String, err: &anyhow::Error) {
+    ///
+    /// The count is exact; a skip kept as an example gets the record a box
+    /// would draw for it ([`gap_record`](crate::engine::result::gap_record)),
+    /// built outside the lock: compacting reads the chain and the request's
+    /// scrubs and suggestions, and every walk of the request records here.
+    pub fn record(
+        &self,
+        rs: &RequestState,
+        stage: Stage,
+        provider: &str,
+        scope: GapScope,
+        err: &anyhow::Error,
+    ) {
+        let key = scope.to_string();
+        {
+            let mut inner = self.inner.lock();
+            if !inner
+                .seen
+                .insert((stage, provider.to_owned(), scope.clone()))
+            {
+                return;
+            }
+            // The full error, once per skip: a skip past the examples has no
+            // record, so this is where the rest lives. Formatted only when
+            // debug is on.
+            tracing::debug!(
+                stage = stage.as_str(),
+                provider,
+                scope = key,
+                error = %format!("{err:#}"),
+                "selection incomplete: skipped"
+            );
+            let group = inner
+                .groups
+                .entry((stage, provider.to_owned()))
+                .or_default();
+            group.count += 1;
+            if !group.keeps(&key) {
+                return;
+            }
+        }
+        let (record, own) = match &scope {
+            GapScope::Target(addr) => crate::engine::result::gap_record(rs, Some(addr), err),
+            GapScope::Listing | GapScope::Package(_) => {
+                crate::engine::result::gap_record(rs, None, err)
+            }
+        };
+        let cause = cause_line(err, &key);
         let mut inner = self.inner.lock();
-        let key = (stage, provider.to_string());
-        if !inner.seen.insert((key.0, key.1.clone(), scope.clone())) {
+        // Withdrawn while the record was built: nothing to keep.
+        if !inner
+            .seen
+            .contains(&(stage, provider.to_owned(), scope.clone()))
+        {
             return;
         }
-        // The full error, once per skip. The report keeps one line of it, and
-        // a skip no target caused (a BUILD syntax error, a provider's `get`)
-        // never reaches the failure boxes, so this is where the rest lives.
-        // Formatted only when debug is on.
-        tracing::debug!(
-            stage = stage.as_str(),
-            provider,
-            scope,
-            error = %format!("{err:#}"),
-            "selection incomplete: skipped"
+        let Some(group) = inner.groups.get_mut(&(stage, provider.to_owned())) else {
+            return;
+        };
+        // Smaller scopes may have filled the examples meanwhile.
+        if !group.keeps(&key) {
+            return;
+        }
+        group.examples.insert(
+            key,
+            GapExample {
+                scope,
+                record,
+                own,
+                cause,
+            },
         );
-        let group = inner.groups.entry(key).or_default();
-        group.count += 1;
-        let keep = group.examples.len() < EXAMPLES_PER_GROUP
-            || group
-                .examples
-                .last_key_value()
-                .is_some_and(|(largest, _)| scope < *largest);
-        if !keep {
-            return;
-        }
-        let cause = cause_line(err, &scope);
-        group.examples.insert(scope, cause);
         if group.examples.len() > EXAMPLES_PER_GROUP {
             group.examples.pop_last();
         }
@@ -233,9 +315,9 @@ impl Gaps {
     /// selection names only addresses blames the source file a named package
     /// could not be probed through (U2), and every target the selection could
     /// have found there then has its record.
-    pub fn withdraw(&self, stage: Stage, scope: &str) {
+    pub fn withdraw(&self, stage: Stage, scope: &GapScope) {
         let mut inner = self.inner.lock();
-        let gone: Vec<(Stage, String, String)> = inner
+        let gone: Vec<(Stage, String, GapScope)> = inner
             .seen
             .iter()
             .filter(|(s, _, sc)| *s == stage && sc == scope)
@@ -247,10 +329,52 @@ impl Gaps {
             let group_key = (stage, provider);
             if let Some(group) = inner.groups.get_mut(&group_key) {
                 group.count = group.count.saturating_sub(1);
-                group.examples.remove(&scope);
+                group.examples.remove(&scope.to_string());
                 if group.count == 0 {
                     inner.groups.remove(&group_key);
                 }
+            }
+        }
+    }
+
+    /// A kept example as [`record`](Self::record) would keep it, from a
+    /// record built elsewhere: a test's way to put a report in front of a
+    /// renderer without a request.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_example(
+        &self,
+        stage: Stage,
+        provider: &str,
+        scope: GapScope,
+        record: hcore::failure::FailureRecord,
+        own: bool,
+    ) {
+        let mut inner = self.inner.lock();
+        if !inner
+            .seen
+            .insert((stage, provider.to_owned(), scope.clone()))
+        {
+            return;
+        }
+        let group = inner
+            .groups
+            .entry((stage, provider.to_owned()))
+            .or_default();
+        group.count += 1;
+        let key = scope.to_string();
+        if group.keeps(&key) {
+            let cause = record.diagnostic.message.clone();
+            group.examples.insert(
+                key,
+                GapExample {
+                    scope,
+                    record,
+                    own,
+                    cause,
+                },
+            );
+            if group.examples.len() > EXAMPLES_PER_GROUP {
+                group.examples.pop_last();
             }
         }
     }
@@ -269,14 +393,7 @@ impl Gaps {
                     stage: *stage,
                     provider: provider.clone(),
                     count: group.count,
-                    examples: group
-                        .examples
-                        .iter()
-                        .map(|(scope, cause)| GapExample {
-                            scope: scope.clone(),
-                            cause: cause.clone(),
-                        })
-                        .collect(),
+                    examples: group.examples.values().cloned().collect(),
                 })
                 .collect(),
         }
@@ -312,7 +429,7 @@ impl GapReport {
                         .examples
                         .iter()
                         .map(|e| SelectionGapExample {
-                            scope: e.scope.clone(),
+                            scope: e.scope.to_string(),
                             cause: e.cause.clone(),
                         })
                         .collect(),
@@ -333,10 +450,17 @@ pub struct GapGroup {
     pub examples: Vec<GapExample>,
 }
 
+/// One skipped scope a report shows, with why: the record a failure box
+/// would draw for the error that skipped it, blamed, compacted and scrubbed
+/// as a box's is, so a renderer draws it with the box's own rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GapExample {
-    /// The addr, package (`//pkg`) or provider listing that was skipped.
-    pub scope: String,
+    pub scope: GapScope,
+    pub record: hcore::failure::FailureRecord,
+    /// The failure is the skipped scope's own: the record blames the skipped
+    /// target itself, or, for a package or a listing, no target and no file.
+    /// When it is not, a renderer names the culprit the record blames.
+    pub own: bool,
     pub cause: String,
 }
 
@@ -415,7 +539,7 @@ pub struct InProvider {
     /// The target a `get` was resolving, which `what` names; `None` for a
     /// package probe. A failure record of that target drops the frame: its
     /// header names the address already (STAGE-01).
-    pub target: Option<hmodel::htaddr::Addr>,
+    pub target: Option<Addr>,
 }
 
 impl std::fmt::Display for InProvider {
@@ -473,13 +597,32 @@ mod tests {
         anyhow::anyhow!("{msg}")
     }
 
+    fn target(s: &str) -> GapScope {
+        GapScope::Target(hmodel::htaddr::parse_addr(s).expect("addr"))
+    }
+
+    fn pkg(s: &str) -> GapScope {
+        GapScope::Package(PkgBuf::from(s))
+    }
+
+    fn rec(msg: &str) -> hcore::failure::FailureRecord {
+        hcore::failure::FailureRecord::new(hcore::diagnostic::Diagnostic::new(
+            hcore::diagnostic::Stage::Eval,
+            msg,
+        ))
+    }
+
+    fn skip(gaps: &Gaps, stage: Stage, provider: &str, scope: GapScope) {
+        gaps.record_example(stage, provider, scope, rec("boom"), true);
+    }
+
     #[test]
     fn a_scope_counts_once_whichever_walk_records_it() {
         let gaps = Gaps::new("//...");
         for _ in 0..3 {
-            gaps.record(Stage::Spec, "go", "//a:x".into(), &err("boom"));
+            skip(&gaps, Stage::Spec, "go", target("//a:x"));
         }
-        gaps.record(Stage::Spec, "go", "//a:y".into(), &err("boom"));
+        skip(&gaps, Stage::Spec, "go", target("//a:y"));
         let report = gaps.report();
         assert_eq!(report.skipped, 2);
         assert_eq!(report.groups.len(), 1);
@@ -491,16 +634,17 @@ mod tests {
     #[test]
     fn withdraw_removes_one_scope_at_one_stage() {
         let gaps = Gaps::new("//d:t1 + //d:t2");
-        gaps.record(Stage::Probe, "buildfile", "//d".into(), &err("boom"));
-        gaps.record(Stage::Probe, "buildfile", "//e".into(), &err("boom"));
-        gaps.record(Stage::List, "buildfile", "//d".into(), &err("boom"));
-        gaps.withdraw(Stage::Probe, "//d");
+        skip(&gaps, Stage::Probe, "buildfile", pkg("d"));
+        skip(&gaps, Stage::Probe, "buildfile", pkg("e"));
+        skip(&gaps, Stage::List, "buildfile", pkg("d"));
+        gaps.withdraw(Stage::Probe, &pkg("d"));
         let report = gaps.report();
         assert_eq!(report.skipped, 2);
         let probe = &report.groups[0];
         assert_eq!((probe.stage, probe.count), (Stage::Probe, 1));
-        gaps.withdraw(Stage::Probe, "//e");
-        gaps.withdraw(Stage::List, "//d");
+        assert_eq!(probe.examples[0].scope, pkg("e"));
+        gaps.withdraw(Stage::Probe, &pkg("e"));
+        gaps.withdraw(Stage::List, &pkg("d"));
         assert!(gaps.is_empty());
         assert!(gaps.report().groups.is_empty());
     }
@@ -509,19 +653,19 @@ mod tests {
     fn examples_are_the_smallest_whatever_the_insert_order() {
         let forward = Gaps::new("//...");
         let backward = Gaps::new("//...");
-        let scopes: Vec<String> = (0..20).map(|i| format!("//p:t{i:02}")).collect();
+        let scopes: Vec<GapScope> = (0..20).map(|i| target(&format!("//p:t{i:02}"))).collect();
         for s in &scopes {
-            forward.record(Stage::Spec, "go", s.clone(), &err("boom"));
+            skip(&forward, Stage::Spec, "go", s.clone());
         }
         for s in scopes.iter().rev() {
-            backward.record(Stage::Spec, "go", s.clone(), &err("boom"));
+            skip(&backward, Stage::Spec, "go", s.clone());
         }
         let (f, b) = (forward.report(), backward.report());
         assert_eq!(f, b);
-        let kept: Vec<&str> = f.groups[0]
+        let kept: Vec<String> = f.groups[0]
             .examples
             .iter()
-            .map(|e| e.scope.as_str())
+            .map(|e| e.scope.to_string())
             .collect();
         assert_eq!(
             kept,
