@@ -455,6 +455,22 @@ impl AcquireFailed {
     }
 }
 
+/// Why the program at `path` cannot be run, if it cannot: it is not there,
+/// or it is not an executable file.
+fn program_path_unusable(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Some(format!("{} does not exist", path.display()))
+        }
+        Err(e) => Some(format!("{} cannot be read: {e}", path.display())),
+        Ok(m) if !m.is_file() || m.permissions().mode() & 0o111 == 0 => {
+            Some(format!("{} is not executable", path.display()))
+        }
+        Ok(_) => None,
+    }
+}
+
 /// The hint that runs `addr`'s sign-in.
 pub(crate) fn sign_in_hint(addr: &Addr) -> hcore::diagnostic::Hint {
     hcore::diagnostic::Hint::new(
@@ -1082,6 +1098,12 @@ impl Engine {
         runner: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
         let Some(runner) = runner else {
+            // A name with a `/` is a path, as `execvp` reads it: never looked
+            // up on PATH, so say what is wrong with the path itself. A
+            // relative one is from the workspace root, where it is spawned.
+            if program.contains('/') {
+                return Ok(program_path_unusable(&self.cfg.root.join(program)));
+            }
             return Ok(which::which(program)
                 .is_err()
                 .then(|| format!("`{program}` not found on PATH")));

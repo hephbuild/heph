@@ -211,6 +211,34 @@ async fn a_failing_command_says_its_code_and_offers_the_sign_in() -> anyhow::Res
     assert_no_secret(&ws, &run)
 }
 
+/// 2b: a program named by path is checked as a path: one that is not there
+/// "does not exist", one that cannot run "is not executable" — neither is
+/// "not found on PATH".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_path_says_what_is_wrong_with_it() -> anyhow::Result<()> {
+    let ws = workspace(r#"heph.auth.exec(["/heph-e2e/no/such/tool"])"#, ENV_VALUE);
+    let run = failed(&ws).await;
+    let w = walk(&run);
+    assert!(w.contains("/heph-e2e/no/such/tool does not exist"), "{w}");
+    assert!(!w.contains("on PATH"), "{w}");
+    assert_no_secret(&ws, &run)?;
+
+    let tools = tempfile::tempdir()?;
+    let tool = tools.path().join("notexec");
+    std::fs::write(&tool, "#!/bin/sh\necho hi\n")?;
+    let ws = workspace(
+        &format!(r#"heph.auth.exec(["{}"])"#, tool.display()),
+        ENV_VALUE,
+    );
+    let run = failed(&ws).await;
+    let w = walk(&run);
+    assert!(
+        w.contains(&format!("{} is not executable", tool.display())),
+        "{w}"
+    );
+    assert_no_secret(&ws, &run)
+}
+
 /// A source's stderr is kept to its last lines: the end of a long one, and
 /// how much was left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
