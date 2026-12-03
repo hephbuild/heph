@@ -1328,7 +1328,7 @@ mod tests {
 
         let rs = engine.new_state();
         let inputs = declaring(vec![
-            input("//pkg:ep", "dep|0", &[]),
+            input("//pkg:ep", "dep|o1-origin|0", &[]),
             input("//pkg:bad", "dep|1", &[]),
         ]);
         let res = tokio::time::timeout(
@@ -1348,7 +1348,13 @@ mod tests {
             .downcast_ref::<EntrypointAsInput>()
             .unwrap_or_else(|| panic!("want input 0's EntrypointAsInput, got: {err:#}"));
         assert_eq!(refused.entrypoint, ep);
-        assert_eq!(refused.origin_id, "dep|0");
+        assert_eq!(refused.origin_id, "dep|o1-origin|0");
+        // O1: the id correlates; the message never says it, before or after
+        // the consumer is named.
+        let said = format!("{err:#}");
+        assert!(!said.contains("o1-origin"), "{said}");
+        let named = EntrypointAsInput::name_consumer(err, &ep);
+        assert!(!format!("{named:#}").contains("o1-origin"), "{named:#}");
         Ok(())
     }
 
