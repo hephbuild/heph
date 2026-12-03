@@ -210,3 +210,21 @@ async fn a_failing_command_says_its_code_and_offers_the_sign_in() -> anyhow::Res
     );
     assert_no_secret(&ws, &run)
 }
+
+/// A source's stderr is kept to its last lines: the end of a long one, and
+/// how much was left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_stderr_is_capped_to_its_tail() -> anyhow::Result<()> {
+    let ws = workspace(
+        &format!(
+            r#"heph.auth.exec(["sh", "-c", "echo {SECRET} >&2; i=1; while [ $i -le 100 ]; do printf 'line-%03d\n' $i >&2; i=$((i+1)); done; exit 1"])"#
+        ),
+        ENV_VALUE,
+    );
+    let run = failed(&ws).await;
+    let err = error(&run);
+    assert!(err.contains("line-100"), "{err}");
+    assert!(!err.contains("line-050"), "{err}");
+    assert!(err.contains("earlier lines of stderr not shown"), "{err}");
+    assert_no_secret(&ws, &run)
+}

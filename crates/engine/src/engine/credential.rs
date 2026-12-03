@@ -360,7 +360,7 @@ impl CommandExit {
 pub struct CommandFailedError {
     pub program: String,
     pub exit: CommandExit,
-    pub stderr: String,
+    pub stderr: StderrTail,
 }
 
 impl std::fmt::Display for CommandFailedError {
@@ -370,10 +370,59 @@ impl std::fmt::Display for CommandFailedError {
             CommandExit::Code(code) => write!(f, "`{program}` exited with code {code}")?,
             CommandExit::Signal(sig) => write!(f, "`{program}` was killed by signal {sig}")?,
         }
-        if !self.stderr.is_empty() {
-            write!(f, ": {}", self.stderr)?;
+        let StderrTail { text, omitted } = &self.stderr;
+        match (*omitted, text.is_empty()) {
+            (0, true) => Ok(()),
+            (0, false) => write!(f, ": {text}"),
+            (n, _) => write!(f, ": ({n} earlier lines of stderr not shown)\n{text}"),
         }
-        Ok(())
+    }
+}
+
+/// The lines of a source's stderr that a failure keeps.
+const STDERR_LINES: usize = 20;
+/// The bytes of a source's stderr that a failure keeps, so twenty long
+/// lines cannot fill a message, a record and a session's events.
+const STDERR_BYTES: usize = 4096;
+
+/// The end of a source's stderr, as a failure records it: its last
+/// [`STDERR_LINES`] lines within [`STDERR_BYTES`], and how many earlier
+/// lines were left out. Whatever is kept is recorded wherever the failure
+/// goes (the message, `diagnostic.json`, the session's events).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StderrTail {
+    pub text: String,
+    /// Lines before `text` not shown.
+    pub omitted: usize,
+}
+
+impl StderrTail {
+    fn of(raw: &[u8]) -> Self {
+        let all = String::from_utf8_lossy(raw);
+        let lines: Vec<&str> = all.trim().lines().collect();
+        let mut kept = 0usize;
+        let mut bytes = 0usize;
+        for line in lines.iter().rev().take(STDERR_LINES) {
+            // The newline joining it to the line after it.
+            let len = line.len() + usize::from(kept > 0);
+            if kept > 0 && bytes + len > STDERR_BYTES {
+                break;
+            }
+            bytes += len;
+            kept += 1;
+        }
+        let omitted = lines.len() - kept;
+        let mut text = lines.get(omitted..).unwrap_or_default().join("\n");
+        // One last line over the cap on its own: its end, which is where a
+        // command says what went wrong.
+        if text.len() > STDERR_BYTES {
+            let mut cut = text.len() - STDERR_BYTES;
+            while !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            text = format!("…{}", text.get(cut..).unwrap_or_default());
+        }
+        Self { text, omitted }
     }
 }
 
@@ -1391,7 +1440,7 @@ impl Engine {
             return Err(CommandFailedError {
                 program: program.clone(),
                 exit,
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                stderr: StderrTail::of(&out.stderr),
             }
             .into());
         }
@@ -2754,6 +2803,55 @@ fn check_presentation_collisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_stderr_keeps_its_last_lines_within_its_bytes() {
+        // Short: all of it, nothing left out.
+        assert_eq!(
+            StderrTail::of(b"\n  one\ntwo\n\n"),
+            StderrTail {
+                text: "one\ntwo".to_owned(),
+                omitted: 0
+            }
+        );
+        assert_eq!(StderrTail::of(b"").text, "");
+
+        // Long: the last twenty lines, and how many came before.
+        let long: String = (1..=100).map(|i| format!("line-{i:03}\n")).collect();
+        let tail = StderrTail::of(long.as_bytes());
+        assert_eq!(tail.omitted, 80);
+        assert!(tail.text.starts_with("line-081\n"), "{}", tail.text);
+        assert!(tail.text.ends_with("line-100"), "{}", tail.text);
+
+        // Wide: fewer lines, so the bytes stay bounded.
+        let wide: String = (0..10)
+            .map(|i| format!("{i}{}\n", "x".repeat(1000)))
+            .collect();
+        let tail = StderrTail::of(wide.as_bytes());
+        assert!(tail.text.len() <= STDERR_BYTES, "{}", tail.text.len());
+        assert_eq!(tail.omitted, 6);
+        assert!(tail.text.starts_with('6'), "{}", tail.text);
+
+        // One line over the cap: its end, cut on a character boundary.
+        let one = format!("{}end", "é".repeat(STDERR_BYTES));
+        let tail = StderrTail::of(one.as_bytes());
+        assert_eq!(tail.omitted, 0);
+        assert!(tail.text.starts_with('…') && tail.text.ends_with("éend"));
+        assert!(tail.text.len() <= STDERR_BYTES + '…'.len_utf8());
+
+        let failed = CommandFailedError {
+            program: "sh".to_owned(),
+            exit: CommandExit::Code(1),
+            stderr: StderrTail::of(long.as_bytes()),
+        }
+        .to_string();
+        assert!(
+            failed.starts_with(
+                "`sh` exited with code 1: (80 earlier lines of stderr not shown)\nline-081\n"
+            ),
+            "{failed}"
+        );
+    }
 
     #[test]
     fn forgetting_a_credential_drops_its_cells_under_every_parent_and_no_other() {

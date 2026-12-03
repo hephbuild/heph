@@ -782,6 +782,13 @@ of it is scrubbed too. A refresh a credential helper calls back from
 inside the sandbox has no consumer in hand, and its material does not reach that
 scrub yet.
 
+A source command that fails has its **stderr recorded**: the failure keeps its
+last 20 lines (at most 4 KiB, saying how many earlier lines are not shown), and
+that tail reaches everything the failure does — the message, `run --json`,
+`diagnostic.json` and the session's events. It is scrubbed as above, but a
+command that prints a secret it was not handed by heph (its own vendor token,
+say) has it recorded. Its stdout is the credential and is never recorded.
+
 One residual is accepted (E11): when a credential's source is a **target** (a
 producer), the credentials that target itself declares (`credentials = [...]`
 on the producer) are scrubbed from the producer's own records and log, not from
