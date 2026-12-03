@@ -1054,6 +1054,22 @@ mod tests {
                 "{other}"
             );
         }
+        // Shell nesting is somebody else's text, in a deferrable field too.
+        let shell = "${INF_PUBLIC_MGMT_DOMAIN:-${INF_MGMT_DOMAIN}}";
+        assert!(
+            collect(&env_cfg("env", shell), &pkg())
+                .expect("passes through")
+                .is_empty()
+        );
+        assert_eq!(
+            collect(
+                &env_cfg("env", &format!("{shell} ${{resource:cpu}}")),
+                &pkg()
+            )
+            .expect("collected")
+            .len(),
+            1
+        );
         // Unterminated and nested fail in the tokenizer, naming the field.
         for broken in ["-j${resource:cpu", "${X:-${resource:cpu}}"] {
             let err = collect(&env_cfg("env", broken), &pkg()).expect_err(broken);

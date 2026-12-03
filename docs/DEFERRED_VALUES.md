@@ -218,6 +218,7 @@ starts with `//`.
 | `${src::3}` | bash: the first three characters of `$src` |
 | `${src:0:3}` | bash: the same, spelled with an explicit offset |
 | `${FOO:-default}` | bash: `$FOO`, or `default` |
+| `${FOO:-${BAR}}` | bash: `$FOO`, or else `$BAR` |
 
 The `:name` and `./` relative forms an address elsewhere accepts are deliberately
 **not** claimed here: `${src::3}` is the exact text of a real bash idiom, and no
@@ -225,10 +226,13 @@ diagnostic is worth taking it over. One predicate (`template::claims`) answers
 "is this heph's?" for the spec decoder, the engine walk and the substitution
 alike — two answers would be the silent misclassification this exists to prevent.
 
-**A `${` inside a `${…}` is refused.** `${FOO:-${read://a:b}}` closes on the
-inner `}`, so the outer form would tokenize as an unknown kind, be reproduced
-verbatim, and the inner reference would silently never resolve. `${VAR:-default}`
-is the commonest bash brace form there is, so this one is loud.
+**Brace forms nest, and a `}` closes the `${` it matches by depth**, so
+`${FOO:-${BAR}}` is one form, somebody else's, reproduced byte for byte. **A
+reference heph resolves inside one is refused**: `${FOO:-${read://a:b}}` is
+reproduced verbatim as `FOO`'s, so the inner reference would silently never
+resolve. `${VAR:-default}` is the commonest bash brace form there is, so this
+one is loud. A missing outer `}` (`${FOO:-${BAR}`) is unterminated, as it is to
+bash.
 
 ## The refusal
 
