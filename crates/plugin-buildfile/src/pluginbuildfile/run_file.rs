@@ -21,7 +21,7 @@ use starlark::syntax::AstModule;
 use starlark::values::dict::DictRef;
 use starlark::values::float::UnpackFloat;
 use starlark::values::list::{AllocList, ListRef, UnpackList};
-use starlark::values::{UnpackValue, Value, ValueOfUnchecked};
+use starlark::values::{Heap, UnpackValue, Value, ValueOfUnchecked};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1669,6 +1669,33 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
             HostAmount::Cores(c) => Ok(heap.alloc(c)),
             HostAmount::Bytes(b) => Ok(heap.alloc(b)),
         }
+    }
+
+    /// `value` as a compact JSON string. `None` is `null`, a list or tuple an
+    /// array, a dict an object with its keys in insertion order (an int key is
+    /// written as its decimal string), so the same value always encodes to the
+    /// same string. A value with no JSON form (a function, a target) is an
+    /// error.
+    fn json_encode(#[starlark(require = pos)] value: Value) -> starlark::Result<String> {
+        value
+            .to_json()
+            .context("heph.core.json_encode: the value has no JSON form")
+            .map_err(starlark::Error::new_other)
+    }
+
+    /// The value a JSON string `s` holds: `null` is `None`, an array a list, an
+    /// object a dict with its keys sorted (not in the document's order; a
+    /// repeated key keeps its last value), a number an int when it has no
+    /// fraction or exponent (of any size), else a float. Malformed JSON is an
+    /// error.
+    fn json_decode<'v>(
+        #[starlark(require = pos)] s: &str,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        let value: serde_json::Value = serde_json::from_str(s)
+            .context("heph.core.json_decode: invalid JSON")
+            .map_err(starlark::Error::new_other)?;
+        Ok(heap.alloc(value))
     }
 
     /// The package currently being evaluated.
@@ -4668,6 +4695,89 @@ target(
             // it's a positive integer.
             Some(htvalue::Value::Int(i)) => assert!(*i >= 1, "num_cpu should be >= 1, got {i}"),
             other => panic!("expected num_cpu int, got {other:?}"),
+        }
+    }
+
+    /// `json_encode` keeps a dict's insertion order and maps each Starlark
+    /// type to its JSON form; `json_decode` of that string gives the value
+    /// back, and reads a document's nesting, a repeated key (last wins) and an
+    /// int past 64 bits, with an object's keys sorted.
+    #[test]
+    fn core_json_encode_and_decode_round_trip() {
+        let content = r#"
+v = {"b": [1, None, True, 1.5, ("t", -2)], "a": "x\"y", "é": {}}
+enc = heph.core.json_encode(v)
+doc = heph.core.json_decode('{"z": {"k": [null, false]}, "a": 1, "a": 2, "n": 123456789012345678901234567890, "f": 2.5e0}')
+target(
+    name = "t",
+    driver = "d",
+    enc = enc,
+    round_trip = heph.core.json_decode(enc) == {"b": [1, None, True, 1.5, ["t", -2]], "a": "x\"y", "é": {}},
+    keys = list(doc.keys()),
+    doc_ok = doc == {"z": {"k": [None, False]}, "a": 2, "n": 123456789012345678901234567890, "f": 2.5},
+    scalar = heph.core.json_decode(" \"s\" "),
+    null_is_none = heph.core.json_decode("null") == None,
+    int_key = heph.core.json_encode({1: 2}),
+)
+"#;
+        let config = run_target_config(content);
+        let string = |key: &str| match config.get(key) {
+            Some(htvalue::Value::String(s)) => s.clone(),
+            other => panic!("{key}: expected a string, got {other:?}"),
+        };
+        let truth = |key: &str| match config.get(key) {
+            Some(htvalue::Value::Bool(b)) => assert!(*b, "{key} is false"),
+            other => panic!("{key}: expected a bool, got {other:?}"),
+        };
+        assert_eq!(
+            string("enc"),
+            r#"{"b":[1,null,true,1.5,["t",-2]],"a":"x\"y","é":{}}"#
+        );
+        truth("round_trip");
+        truth("doc_ok");
+        truth("null_is_none");
+        assert_eq!(string("scalar"), "s");
+        assert_eq!(string("int_key"), r#"{"1":2}"#);
+        match config.get("keys") {
+            Some(htvalue::Value::List(keys)) => {
+                let keys: Vec<_> = keys
+                    .iter()
+                    .map(|k| match k {
+                        htvalue::Value::String(s) => s.as_str(),
+                        other => panic!("key {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(keys, ["a", "f", "n", "z"]);
+            }
+            other => panic!("keys: expected a list, got {other:?}"),
+        }
+    }
+
+    /// A value with no JSON form and malformed JSON fail the evaluation, and
+    /// the error names the builtin.
+    #[test]
+    fn core_json_errors_name_the_builtin() {
+        for (expr, want) in [
+            (
+                "heph.core.json_encode([heph.core.os])",
+                "heph.core.json_encode",
+            ),
+            (
+                "heph.core.json_decode('{')",
+                "heph.core.json_decode: invalid JSON",
+            ),
+            (
+                "heph.core.json_decode('')",
+                "heph.core.json_decode: invalid JSON",
+            ),
+            (
+                "heph.core.json_decode('[1] x')",
+                "heph.core.json_decode: invalid JSON",
+            ),
+        ] {
+            let err =
+                run_target_config_err(&format!(r#"target(name = "t", driver = "d", v = {expr})"#));
+            assert!(err.contains(want), "{expr}: {err}");
         }
     }
 
