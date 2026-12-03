@@ -544,9 +544,16 @@ fn parse_supervisor_args() -> Option<i32> {
 /// neither read `.hephconfig` nor touch the build graph, so a missing workspace
 /// must not block them: `version` prints the build string, `gen-docs` emits the
 /// CLI reference from clap, `tool config-schema` prints the config's JSON
-/// Schema. Inside a workspace the self-upgrade still runs first, which is what
-/// makes a pinned workspace's schema its own version's.
-const NO_CONFIG_COMMANDS: &[&[&str]] = &[&["version"], &["gen-docs"], &["tool", "config-schema"]];
+/// Schema, `tool completions` prints a shell's registration script (sourced
+/// from a shell rc, in whatever directory the shell starts in). Inside a
+/// workspace the self-upgrade still runs first, which is what makes a pinned
+/// workspace's schema its own version's.
+const NO_CONFIG_COMMANDS: &[&[&str]] = &[
+    &["version"],
+    &["gen-docs"],
+    &["tool", "config-schema"],
+    &["tool", "completions"],
+];
 
 fn raw_requested(soft_match: &Result<clap::ArgMatches, clap::Error>) -> bool {
     soft_match.as_ref().is_ok_and(|m| {
@@ -679,6 +686,19 @@ mod tests {
         // Only that tool command: its siblings read the workspace.
         assert!(!no_config_tolerable(&soft(&["heph", "tool", "gc"])));
         assert!(!no_config_tolerable(&soft(&["heph", "tool"])));
+    }
+
+    #[test]
+    fn completions_tolerate_missing_workspace() {
+        // `source <(heph tool completions zsh)` runs from a shell rc, in
+        // whatever directory the shell starts in. The script is the binary's
+        // own; candidates are resolved later, per tab press.
+        for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
+            assert!(
+                no_config_tolerable(&soft(&["heph", "tool", "completions", shell])),
+                "{shell}"
+            );
+        }
     }
 
     #[test]
