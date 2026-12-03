@@ -416,7 +416,8 @@ pub(crate) fn dep_input<'r>(
     req: &'r ManagedRunRequest<'_, '_>,
     origin_id: &str,
 ) -> anyhow::Result<&'r ManagedRunInput> {
-    find_dep_input(req, origin_id).with_context(|| format!("no dep input {origin_id:?} in sandbox"))
+    // The origin id is internal correlation: never said (O1).
+    find_dep_input(req, origin_id).context("no such dep input in the sandbox")
 }
 
 /// [`dep_input`], `None` when the request has no such input.
@@ -440,13 +441,16 @@ pub(crate) fn dep_single_file(
     req: &ManagedRunRequest<'_, '_>,
     origin_id: &str,
 ) -> anyhow::Result<PathBuf> {
-    let mut paths = read_dep_list(dep_input(req, origin_id)?)?.into_iter();
+    let m = dep_input(req, origin_id)?;
+    let producer = &m.input.source_addr;
+    let mut paths = read_dep_list(m)?.into_iter();
     let first = paths
         .next()
-        .with_context(|| format!("dep {origin_id:?} produced no files"))?;
+        .with_context(|| format!("dep {} produced no files", producer.format()))?;
     anyhow::ensure!(
         paths.next().is_none(),
-        "dep {origin_id:?} produced more than one file; expected exactly one file"
+        "dep {} produced more than one file; expected exactly one file",
+        producer.format()
     );
     Ok(first)
 }
@@ -760,7 +764,7 @@ mod tests {
             "{:#}",
             dep_single_file(&req, "missing").expect_err("missing")
         );
-        assert!(err.contains("no dep input \"missing\""), "got: {err}");
+        assert!(err.contains("no such dep input"), "got: {err}");
 
         assert!(dep_files(&req, "empty").expect("empty").is_empty());
         let err = format!("{:#}", dep_single_file(&req, "empty").expect_err("empty"));
@@ -772,5 +776,16 @@ mod tests {
         assert_eq!(dep_files(&req, "two").expect("two"), vec![a, b]);
         let err = format!("{:#}", dep_single_file(&req, "two").expect_err("two"));
         assert!(err.contains("more than one file"), "got: {err}");
+
+        // O1: the origin is internal correlation; an error names the dep's
+        // producer when it has one, and nothing otherwise.
+        for origin in ["o1-origin", "empty", "two"] {
+            let err = format!("{:#}", dep_single_file(&req, origin).expect_err(origin));
+            assert!(!err.contains(&format!("{origin:?}")), "got: {err}");
+            assert!(!err.contains("o1-origin"), "got: {err}");
+            if origin != "o1-origin" {
+                assert!(err.contains("//test:dep"), "got: {err}");
+            }
+        }
     }
 }
