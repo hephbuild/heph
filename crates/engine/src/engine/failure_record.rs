@@ -1671,6 +1671,154 @@ mod tests {
         assert_eq!(rec.diagnostic.message, "boom");
     }
 
+    /// `n` sources of `//auth:tok`, none applying, as the credentials
+    /// boundary of `//p:t` raises them.
+    fn no_source_applies(n: usize, skipped: impl Fn(usize) -> String) -> anyhow::Error {
+        use crate::engine::credential::WalkStep;
+        let walk = (0..n)
+            .map(|index| WalkStep {
+                index,
+                label: format!("env(TOKEN_{index})"),
+                skipped: Some(skipped(index)),
+                hint: format!("set TOKEN_{index} in this environment"),
+            })
+            .collect();
+        hplugin::diagnostic::with_stage(
+            anyhow::Error::new(NoApplicableSourceError {
+                addr: addr("//auth:tok"),
+                walk,
+            }),
+            hplugin::diagnostic::Boundary::Credentials,
+            &addr("//p:t"),
+        )
+    }
+
+    /// Finding 1a: a credential none of whose sources applies is typed in
+    /// the record — its walk one source per step, each skip's fix a hint of
+    /// kind `credential_source`, the boundary `credentials` — and the
+    /// message is its sentence alone, the credential named once. A probe's
+    /// words are scrubbed like any other text.
+    #[test]
+    fn credential_walk_is_typed_and_the_message_says_its_address_once() {
+        let e = no_source_applies(3, |i| match i {
+            1 => "file holds hunter2-hunter2, not a token".to_owned(),
+            _ => format!("TOKEN_{i} unset"),
+        });
+        let rec = compact(
+            &e,
+            &target("//p:t"),
+            &addr("//p:t"),
+            &Scrub::new(["hunter2-hunter2".to_owned()]),
+        );
+        assert_eq!(rec.boundary.as_deref(), Some("credentials"));
+        assert_eq!(
+            rec.diagnostic.message,
+            "credential //auth:tok — no source applies here"
+        );
+        let walk = rec.credential_walk.as_ref().expect("walk typed");
+        assert_eq!((walk.addr.as_str(), walk.more), ("//auth:tok", 0));
+        let sources: Vec<(u32, &str, bool, Option<&str>, &str)> = walk
+            .sources
+            .iter()
+            .map(|s| {
+                (
+                    s.index,
+                    s.source.as_str(),
+                    s.chosen,
+                    s.skipped.as_deref(),
+                    s.hint.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (
+                    0,
+                    "env(TOKEN_0)",
+                    false,
+                    Some("TOKEN_0 unset"),
+                    "set TOKEN_0 in this environment"
+                ),
+                (
+                    1,
+                    "env(TOKEN_1)",
+                    false,
+                    Some("file holds [redacted], not a token"),
+                    "set TOKEN_1 in this environment"
+                ),
+                (
+                    2,
+                    "env(TOKEN_2)",
+                    false,
+                    Some("TOKEN_2 unset"),
+                    "set TOKEN_2 in this environment"
+                ),
+            ]
+        );
+        let hints: Vec<(HintKind, &str)> = rec
+            .diagnostic
+            .hints
+            .iter()
+            .map(|h| (h.kind, h.text.as_str()))
+            .collect();
+        assert_eq!(
+            hints,
+            (0..3)
+                .map(|i| (HintKind::CredentialSource, walk.sources[i].hint.as_str()))
+                .collect::<Vec<_>>()
+        );
+        // Said once: not in a cause, nor a context over the walk.
+        let all = serde_json::to_string(&rec).expect("json");
+        assert!(!all.contains("hunter2"), "{all}");
+        let said = std::iter::once(&rec.diagnostic.message)
+            .chain(&rec.causes)
+            .map(|t| t.matches("//auth:tok").count())
+            .sum::<usize>();
+        assert_eq!(said, 1, "{:?} {:?}", rec.diagnostic.message, rec.causes);
+        assert!(
+            !rec.diagnostic.message.contains("skipped") && rec.causes.is_empty(),
+            "the walk is not text: {rec:?}"
+        );
+    }
+
+    /// The walk keeps [`WALK_SOURCES_CAP`] sources and counts the rest, and
+    /// a record over [`RECORD_CAP`] sheds sources from the end, counting
+    /// them too.
+    #[test]
+    fn credential_walk_caps_sources_and_counts_the_rest() {
+        let rec = of(&no_source_applies(WALK_SOURCES_CAP + 4, |i| {
+            format!("TOKEN_{i} unset")
+        }));
+        let walk = rec.credential_walk.as_ref().expect("walk");
+        assert_eq!((walk.sources.len(), walk.more), (WALK_SOURCES_CAP, 4));
+        assert_eq!(
+            walk.sources.last().map(|s| s.index),
+            Some(count(WALK_SOURCES_CAP - 1))
+        );
+        assert!(rec.diagnostic.truncated);
+
+        let rec = of(&no_source_applies(WALK_SOURCES_CAP, |i| {
+            format!("{i}{}", "x".repeat(CAUSE_CAP * 2))
+        }));
+        assert!(rec.text_len() <= RECORD_CAP, "{}", rec.text_len());
+        let walk = rec.credential_walk.as_ref().expect("walk");
+        assert!(
+            walk.sources.len() < WALK_SOURCES_CAP,
+            "{}",
+            walk.sources.len()
+        );
+        assert_eq!(
+            walk.sources.len() + usize::try_from(walk.more).expect("more"),
+            WALK_SOURCES_CAP
+        );
+        assert!(
+            walk.sources
+                .iter()
+                .all(|s| s.skipped.as_ref().is_some_and(|w| w.len() <= CAUSE_CAP))
+        );
+    }
+
     /// Whether the location is the culprit file's own is decided from the
     /// paths as resolved, before the scrub: a needle in the path cleans the
     /// location's file but not the culprit's, and the record still says the

@@ -1996,3 +1996,54 @@ fn report_box_fixes_rows() {
         "✗ //web:lint\n  boom\n  fixes not written: killed by signal 9\n"
     );
 }
+
+/// Finding 1a: a credential none of whose sources applies draws one row
+/// per source from the typed walk, its fix on the row, then the sources the
+/// record left out; the same fixes as `credential_source` hints are not
+/// drawn again. Another kind of hint still is.
+#[test]
+fn credential_walk_one_row_per_source_and_no_hint_twice() {
+    let source = |index: u32, var: &str| hcore::failure::CredentialSourceData {
+        index,
+        source: format!("env({var})"),
+        chosen: false,
+        skipped: Some(format!("{var} unset")),
+        hint: format!("set {var} in this environment"),
+    };
+    let walk = CredentialWalkData {
+        addr: "//auth:tok".into(),
+        sources: vec![source(0, "API_TOKEN"), source(1, "CI_TOKEN")],
+        more: 3,
+    };
+    let mut d = Diagnostic::new(Stage::Run, "credential //auth:tok — no source applies here");
+    for s in &walk.sources {
+        d = d.with_hint(Hint::new(HintKind::CredentialSource, s.hint.clone()));
+    }
+    let rec = FailureRecord {
+        boundary: Some("credentials".into()),
+        credential_walk: Some(walk),
+        ..target(
+            "//p:t",
+            d.with_hint(Hint::new(HintKind::Other, "see heph auth explain")),
+        )
+    };
+    for mode in MODES {
+        let b = render_box(
+            &rec,
+            &RenderCtx {
+                mode,
+                ..RenderCtx::default()
+            },
+        );
+        assert_eq!(
+            b,
+            "✗ //p:t\n\
+             \x20 credential //auth:tok — no source applies here\n\
+             \x20 1. env(API_TOKEN): API_TOKEN unset → set API_TOKEN in this environment\n\
+             \x20 2. env(CI_TOKEN): CI_TOKEN unset → set CI_TOKEN in this environment\n\
+             \x20 +3 more sources\n\
+             \x20 see heph auth explain\n",
+            "{mode:?}"
+        );
+    }
+}
