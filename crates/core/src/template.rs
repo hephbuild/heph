@@ -16,6 +16,7 @@
 //! $$          a literal `$`
 //! ${name}     a reference with no kind
 //! ${kind:arg} a reference with a kind (split at the FIRST colon)
+//! ${A:-${B}}  one reference: a `}` closes the `${` it matches by depth
 //! $           anything else after a `$` is a literal `$`
 //! ```
 //!
@@ -187,28 +188,9 @@ pub fn parse(s: &str) -> anyhow::Result<Vec<Piece<'_>>> {
                 lit_start = i;
             }
             Some(&b'{') => {
-                let Some(close) = s.get(i + 2..).and_then(|rest| rest.find('}')) else {
-                    anyhow::bail!(
-                        "unterminated `${{` in template {s:?} — every `${{` needs a closing `}}`, \
-                         and a literal `$` is written `$$`"
-                    );
-                };
-                let end = i + 2 + close + 1;
+                let end = matching_close(s, i)?;
                 push_text(&mut out, s.get(lit_start..i));
                 let body = s.get(i + 2..end - 1).unwrap_or_default();
-                // `${FOO:-${read://a:b}}` closes on the *inner* `}`, so the
-                // outer form would tokenize as kind `FOO` with a mangled arg and
-                // a stray `}` of text — an unknown kind, reproduced verbatim, so
-                // the inner reference never resolves and never complains. Loud,
-                // because the silent version is indistinguishable from working.
-                if body.contains("${") {
-                    anyhow::bail!(
-                        "nested `${{` inside `{raw}` — heph does not expand a reference within a \
-                         reference, and this would otherwise be passed through untouched. Put the \
-                         inner reference in its own field, or write a literal `$` as `$$`",
-                        raw = s.get(i..end).unwrap_or_default()
-                    );
-                }
                 let raw = s.get(i..end).unwrap_or_default();
                 let (kind, arg) = match body.split_once(':') {
                     Some((k, a)) => (Some(k), a),
@@ -225,6 +207,77 @@ pub fn parse(s: &str) -> anyhow::Result<Vec<Piece<'_>>> {
     }
     push_text(&mut out, s.get(lit_start..));
     Ok(out)
+}
+
+/// The index just past the `}` that closes the `${` at `open`, counting depth.
+///
+/// Shell brace forms nest — `${A:-${B}}` is bash's "A, or else B" — so the
+/// outer form closes on the *last* `}`, not the first. Closing on the first
+/// split it into kind `A`, arg `-${B` and a stray `}`, which is why nesting was
+/// once refused outright; matched by depth, the whole form is one reference
+/// heph does not own, reproduced byte for byte like any other.
+///
+/// The one nesting still refused is a reference heph **resolves** inside one it
+/// does not: `${FOO:-${read://a:b}}` is reproduced verbatim as `FOO`'s, so the
+/// inner reference would never resolve and never complain. Loud, because the
+/// silent version is indistinguishable from working.
+///
+/// A stack rather than recursion, so a string of a million `${` cannot
+/// overflow the stack; each entry is an open `${` and whether a `${` opened
+/// inside it before it closed.
+fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
+    let bytes = s.as_bytes();
+    let mut stack: Vec<(usize, bool)> = vec![(open, false)];
+    // The first nested reference heph owns, reported once the outer form's
+    // extent is known — an unterminated outer is reported as that instead.
+    let mut claimed: Option<(usize, usize)> = None;
+    let mut j = open + 2;
+    while let Some(&b) = bytes.get(j) {
+        match (b, bytes.get(j + 1)) {
+            (b'$', Some(&b'$')) => j += 2,
+            (b'$', Some(&b'{')) => {
+                if let Some(parent) = stack.last_mut() {
+                    parent.1 = true;
+                }
+                stack.push((j, false));
+                j += 2;
+            }
+            (b'}', _) => {
+                let Some((start, has_child)) = stack.pop() else {
+                    break;
+                };
+                if stack.is_empty() {
+                    if let Some((a, b)) = claimed {
+                        anyhow::bail!(
+                            "`{inner}` is nested inside `{outer}` — heph does not expand a \
+                             reference within another `${{…}}` form, and the outer one is passed \
+                             through untouched, so this would never resolve. Put the reference \
+                             in its own field, or write a literal `$` as `$$`",
+                            inner = s.get(a..b).unwrap_or_default(),
+                            outer = s.get(open..=j).unwrap_or_default(),
+                        );
+                    }
+                    return Ok(j + 1);
+                }
+                // An innermost reference: the only shape heph's own kinds take,
+                // since an address or a pool name holds no `${`.
+                let body = s.get(start + 2..j).unwrap_or_default();
+                let (kind, arg) = match body.split_once(':') {
+                    Some((k, a)) => (Some(k), a),
+                    None => (None, body),
+                };
+                if claimed.is_none() && !has_child && claims(kind, arg, DEFERRED_KINDS) {
+                    claimed = Some((start, j + 1));
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    anyhow::bail!(
+        "unterminated `${{` in template {s:?} — every `${{` needs a closing `}}`, and a literal \
+         `$` is written `$$`"
+    )
 }
 
 fn push_text<'a>(out: &mut Vec<Piece<'a>>, t: Option<&'a str>) {
@@ -457,19 +510,75 @@ mod tests {
         assert!(!has_deferred_ref("${OUT}"));
     }
 
-    /// `${VAR:-default}` is the commonest bash brace form there is, and a
-    /// reference inside one closes on the inner `}` — so without this the outer
-    /// form tokenizes as an unknown kind, is reproduced verbatim, and the inner
-    /// reference silently never resolves.
+    /// `${VAR:-default}` is the commonest bash brace form there is, and the
+    /// outer form is reproduced verbatim — so a reference heph resolves inside
+    /// one would silently never resolve.
     #[test]
     fn a_reference_nested_inside_another_brace_form_is_refused() {
-        let err = parse("${FOO:-${read://a:b}}").expect_err("must fail");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("nested"), "{msg}");
+        for s in [
+            "${FOO:-${read://a:b}}",
+            "x ${FOO:-${src://a:b}} y",
+            "${FOO:-${BAR:-${resource:cpu}}}",
+            "${FOO:-${BAR} ${read://a:b}}",
+            "${read://a:${read://b:c}}",
+        ] {
+            let msg = format!("{:#}", parse(s).expect_err(s));
+            assert!(msg.contains("nested"), "{s}: {msg}");
+        }
+        // The message names the inner reference and the whole outer form.
+        let msg = format!("{:#}", parse("a ${FOO:-${read://a:b}} b").unwrap_err());
+        assert!(
+            msg.contains("`${read://a:b}` is nested inside `${FOO:-${read://a:b}}`"),
+            "{msg}"
+        );
         // An inner `$$` is not a reference and does not trip it.
         parse("${FOO:-$$}").expect("an escape is not a nested reference");
         // Neither does a `${` that is merely *after* a complete reference.
         parse("${read://a:b} ${FOO:-d}").expect("two siblings are fine");
+    }
+
+    /// Shell nesting heph does not own is one reference, closed by depth, and
+    /// reproduced byte for byte — beside a real reference too.
+    #[test]
+    fn shell_brace_forms_nest() {
+        assert_eq!(
+            refs("${A:-${B}}"),
+            vec![(Some("A".to_string()), "-${B}".to_string())]
+        );
+        let sub = |s: &str| {
+            substitute(s, &[READ_KIND], |r| {
+                assert_eq!(r.raw, "${read://a:b}");
+                Ok("V".to_string())
+            })
+            .expect(s)
+        };
+        for shell in [
+            "${INF_PUBLIC_MGMT_DOMAIN:-${INF_MGMT_DOMAIN}}",
+            "${A:-${B:-${C}}}",
+            "${A:+${B}x${C}}",
+            "${A:-$${B}}",
+            "${A:-${B}}}",
+            "${src:0:${N}}",
+            "${read:-${X}}",
+            "${A:-${read:-x}}",
+            "${A:-${read:0:3}}",
+            "${A:-${resource:CPU}}",
+            "${A:-${ü}}ß",
+            "${A:-\n${B}\n}",
+        ] {
+            assert!(!has_deferred_ref(shell), "{shell}");
+            assert_eq!(sub(shell), shell);
+            let mixed = format!("{shell} ${{read://a:b}}");
+            assert_eq!(sub(&mixed), format!("{shell} V"), "{mixed}");
+        }
+        // A missing outer `}` is unterminated, not silently closed early.
+        for broken in ["${A:-${B}", "${A:-${B:-${C}}", "${A:-${read://a:b}"] {
+            let msg = format!("{:#}", parse(broken).expect_err(broken));
+            assert!(msg.contains("unterminated"), "{broken}: {msg}");
+        }
+        // Deep nesting is a loop, not recursion.
+        let deep = format!("{}{}", "${A:-".repeat(100_000), "}".repeat(100_000));
+        assert_eq!(parse(&deep).expect("deep").len(), 1);
     }
 
     /// An unterminated `${` is a shell program's business. Refusing it in every
@@ -551,7 +660,16 @@ mod tests {
     #[test]
     fn has_ref_agrees_with_parse() {
         for s in [
-            "", "plain", "$", "$$", "$${x}", "${x}", "a${x}b", "$$${x}", "$ {x}",
+            "",
+            "plain",
+            "$",
+            "$$",
+            "$${x}",
+            "${x}",
+            "a${x}b",
+            "$$${x}",
+            "$ {x}",
+            "${x:-${y}}",
         ] {
             let parsed = parse(s)
                 .map(|ps| ps.iter().any(|p| matches!(p, Piece::Ref(_))))

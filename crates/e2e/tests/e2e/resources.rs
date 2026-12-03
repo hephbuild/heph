@@ -1465,6 +1465,21 @@ async fn non_pool_shaped_resource_reference_passes_through() -> anyhow::Result<(
     Ok(())
 }
 
+/// A nested shell brace form (`${A:-${B}}`) is the shell's: the target builds,
+/// bash expands it, and a real reference in the same string still resolves.
+#[tokio::test]
+async fn nested_shell_brace_form_reaches_bash_untouched() -> anyhow::Result<()> {
+    let ws = tempfile::tempdir()?;
+    write_build(
+        ws.path(),
+        "p",
+        r#"target(name = "t", driver = "bash", run = 'B=b; echo "${A:-${B}} -j${resource:cpu}" > $OUT', out = "t.txt", resources = {"cpu": 2})"#,
+    );
+    let engine = engine(ws.path(), caps(&[("cpu", 4 * MICROS)]))?;
+    assert_eq!(output(&engine, "//p:t").await?, "b -j2");
+    Ok(())
+}
+
 /// Custom pools in other units: a `bytes` pool's amount is read as a size
 /// and rendered in bytes, a `cpu`-unit pool's fraction renders rounded up,
 /// and an amount its pool's unit refuses is a link error naming the target,
