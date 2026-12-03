@@ -464,6 +464,39 @@ impl AcquireFailed {
     }
 }
 
+/// A target that is no credential, listed under a consumer's `credentials`.
+/// Typed so the record is located at the option that lists it, not at the
+/// start of the consumer's call.
+#[derive(Debug)]
+pub struct NotACredential {
+    pub consumer: Addr,
+    pub addr: Addr,
+    /// The listed target's driver.
+    pub driver: String,
+    /// The consumer's option that lists it (the input's origin), when its
+    /// provider reports a source.
+    pub at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for NotACredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            consumer,
+            addr,
+            driver,
+            ..
+        } = self;
+        write!(
+            f,
+            "{consumer} lists {addr} under `credentials`, but {addr} is a `{driver}` target — \
+             `credentials` takes addresses of `{DRIVER_NAME}` targets. Did you mean to put it \
+             in `deps`?"
+        )
+    }
+}
+
+impl std::error::Error for NotACredential {}
+
 /// A `present` template naming what its credential does not have: a
 /// material field the chosen source does not yield, a file the presentation
 /// does not write, a `${helper:…}` it has no dialect or no such argument
@@ -665,12 +698,14 @@ impl Engine {
             };
 
             if spec.driver != DRIVER_NAME {
-                anyhow::bail!(
-                    "{consumer} lists {addr} under `credentials`, but {addr} is a `{}` target — \
-                     `credentials` takes addresses of `{DRIVER_NAME}` targets. Did you mean to \
-                     put it in `deps`?",
-                    spec.driver
-                );
+                let at = rs.decl_field_loc(consumer, input.origin.field()).await;
+                return Err(NotACredential {
+                    consumer: consumer.clone(),
+                    addr,
+                    driver: spec.driver.clone(),
+                    at,
+                }
+                .into());
             }
 
             let def = parse_declaration(&spec)

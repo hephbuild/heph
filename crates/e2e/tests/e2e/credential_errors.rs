@@ -318,6 +318,31 @@ async fn an_unknown_present_field_blames_the_credential() -> anyhow::Result<()> 
     assert_no_secret(&ws, &run)
 }
 
+/// 5: a target that is no credential, listed under `credentials`, is located
+/// at that `credentials` option, not at the start of the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_kind_credential_is_located_at_its_credentials() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "c", driver = "bash", out = "o.txt", run = "true > o.txt")"#,
+    );
+    let call = r#"target(name = "use", driver = "bash", out = "o.txt", "#;
+    ws.write_build_file(
+        "app",
+        &format!(r#"{call}credentials = ["//auth:c"], run = "true > o.txt")"#),
+    );
+    let run = failed(&ws).await;
+    let use_ = run.entry("//app:use");
+    assert!(error(&run).contains("is a `bash` target"), "{use_}");
+    assert_eq!(
+        use_["location"],
+        serde_json::json!({"file": "app/BUILD", "line": 1, "col": call.len() + 1, "stale": false}),
+        "at `credentials`: {use_}"
+    );
+    Ok(())
+}
+
 /// A source's stderr is kept to its last lines: the end of a long one, and
 /// how much was left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2379,7 +2379,10 @@ fn first_member(e: anyhow::Error) -> anyhow::Error {
 /// the driver's spec parse refused, an unknown option, the `driver` no plugin
 /// registered), else the call itself for a failure to parse the spec. `None`
 /// for any other failure: a run, a link or a cache failure is not about the
-/// declaration, even when its chain happens to name an option.
+/// declaration, even when its chain happens to name an option. Two
+/// credential failures carry the option they are about, typed, at any stage:
+/// a credential's `present` naming what it does not have, and a target
+/// listed under `credentials` that is none.
 fn culprit_location(
     rs: &RequestState,
     culprit: &Addr,
@@ -2396,6 +2399,12 @@ fn culprit_location(
     let no_driver = downcast_chain_ref::<hplugin::error::DriverNotFound>(e).is_some();
     if stage != hcore::diagnostic::Stage::Parse && !no_driver {
         return None;
+    }
+    // A target listed under `credentials` that is none: at that option.
+    if let Some(n) = downcast_chain_ref::<crate::engine::credential::NotACredential>(e)
+        && &n.consumer == culprit
+    {
+        return n.at.clone();
     }
     let field = hplugin::htspec::error_option(e)
         .or_else(|| no_driver.then_some(hplugin::error::DriverNotFound::FIELD));
