@@ -14,10 +14,11 @@
 )]
 
 use crate::common::Workspace;
-use crate::run_json::{JsonRun, run_json};
+use crate::run_json::{JsonRun, run_json, run_json_cancel_on_file};
 use heph::commands::inspect::failure::{FailureView, inspect_view, print_to};
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
+use serde_json::Value;
 
 /// The held credential's material.
 const SECRET: &str = "CRED-ERRORS-SECRET-9";
@@ -265,5 +266,41 @@ async fn a_long_stderr_is_capped_to_its_tail() -> anyhow::Result<()> {
     assert!(err.contains("line-100"), "{err}");
     assert!(!err.contains("line-050"), "{err}");
     assert!(err.contains("earlier lines of stderr not shown"), "{err}");
+    assert_no_secret(&ws, &run)
+}
+
+/// 8: Ctrl-C while a credential source runs is a cancellation: the request
+/// says so, the consumer's entry is `cancelled`, no box is printed and no
+/// failure slot is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_during_a_credential_source_is_a_cancellation() -> anyhow::Result<()> {
+    let marker_dir = tempfile::tempdir()?;
+    let marker = marker_dir.path().join("started");
+    let ws = workspace(
+        &format!(
+            r#"heph.auth.exec(["sh", "-c", "echo {SECRET} >&2; : > '{}'; sleep 20"])"#,
+            marker.display()
+        ),
+        ENV_VALUE,
+    );
+    let m = Matcher::Addr(parse_addr("//app:use")?);
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        run_json_cancel_on_file(&ws.engine, &m, &["--json"], &marker),
+    )
+    .await
+    .expect("the cancelled run ends");
+    ws.engine.failure_slots().writes_drained().await;
+    let err = run.res.as_ref().expect_err("cancelled");
+    assert!(heph::commands::errors::is_cancelled(err), "{err:#}");
+    let entry: &Value = run.entry("//app:use");
+    assert_eq!(entry["outcome"], "cancelled", "{entry}");
+    assert_eq!(run.box_count(), 0, "{}", run.boxes);
+    assert!(!run.report.contains('✗'), "{}", run.report);
+    let slot = ws
+        .engine
+        .failure_slots()
+        .slot_dir(&parse_addr("//app:use")?);
+    assert!(!slot.exists(), "no failure slot: {}", slot.display());
     assert_no_secret(&ws, &run)
 }

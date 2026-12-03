@@ -1575,7 +1575,21 @@ impl Engine {
             // which its record names, and the error names the credential.
             let acquired = self
                 .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
-                .await?;
+                .await
+                .map_err(|e| {
+                    // A stop while a source ran reaches here as that source's
+                    // own error (a spawn's "cancelled", a command killed): the
+                    // request's token decides, and the error says so by type,
+                    // as an execute's does, so nothing records it as this
+                    // consumer's failure.
+                    if !hplugin::error::is_cancelled(&e)
+                        && hcore::hasync::Cancellable::is_cancelled(rs.ctoken())
+                    {
+                        e.context(hplugin::error::CancelledError)
+                    } else {
+                        e
+                    }
+                })?;
             held.push((rc, acquired));
         }
         Ok(HeldCredentials { held })

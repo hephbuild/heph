@@ -119,11 +119,24 @@ pub(crate) async fn run_json_with(
     cancel_at: Option<&str>,
     fail_fast: bool,
 ) -> JsonRun {
-    run_json_full(engine, m, flags, cancel_at, fail_fast, false).await
+    run_json_full(engine, m, flags, cancel_at, fail_fast, false, None).await
+}
+
+/// [`run_json`], cancelled (Ctrl-C) once `marker` exists: for a stop in
+/// something that is not a target's run (a credential source), which no
+/// `ExecuteStart` announces.
+pub(crate) async fn run_json_cancel_on_file(
+    engine: &Arc<Engine>,
+    m: &Matcher,
+    flags: &[&str],
+    marker: &std::path::Path,
+) -> JsonRun {
+    run_json_full(engine, m, flags, None, false, false, Some(marker)).await
 }
 
 /// [`run_json_with`]; with `cancel_first`, the request is cancelled before
-/// the build starts, so the walk never runs.
+/// the build starts, so the walk never runs; with `cancel_on`, once that
+/// file exists.
 async fn run_json_full(
     engine: &Arc<Engine>,
     m: &Matcher,
@@ -131,6 +144,7 @@ async fn run_json_full(
     cancel_at: Option<&str>,
     fail_fast: bool,
     cancel_first: bool,
+    cancel_on: Option<&std::path::Path>,
 ) -> JsonRun {
     let args = RunArgs::try_parse_from(flags).expect("run flags");
     let out = &args.out;
@@ -158,15 +172,34 @@ async fn run_json_full(
         &opts,
         &gaps,
     );
-    let canceller = async {
-        let mut seen = Vec::new();
-        while let Some(ev) = shown.recv().await {
-            if let BuildEventKind::ExecuteStart { addr, .. } = &ev.kind
-                && cancel_at == Some(addr.as_str())
-            {
+    let on_file = async {
+        match cancel_on {
+            Some(marker) => {
+                while !marker.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
                 rs.ctoken().cancel();
             }
-            seen.push(ev);
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let canceller = async {
+        let mut seen = Vec::new();
+        tokio::pin!(on_file);
+        let mut filed = false;
+        loop {
+            tokio::select! {
+                ev = shown.recv() => {
+                    let Some(ev) = ev else { break };
+                    if let BuildEventKind::ExecuteStart { addr, .. } = &ev.kind
+                        && cancel_at == Some(addr.as_str())
+                    {
+                        rs.ctoken().cancel();
+                    }
+                    seen.push(ev);
+                }
+                () = &mut on_file, if !filed => filed = true,
+            }
         }
         seen
     };
@@ -1028,7 +1061,15 @@ async fn broken_named_package_cancelled_before_the_walk() {
 
     let run = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        run_json_full(&engine, &addr("//d:t"), &["--json"], None, false, true),
+        run_json_full(
+            &engine,
+            &addr("//d:t"),
+            &["--json"],
+            None,
+            false,
+            true,
+            None,
+        ),
     )
     .await
     .expect("the cancelled run ends");
