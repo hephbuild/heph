@@ -395,6 +395,12 @@ does not evaluate still leaves that package a gap.
 - An address-only selection that hits a source file that does not evaluate
   fails through the failure path (exit 1, a closed list), where it reported
   a selection gap.
+- `heph validate --json`'s `problems` are objects, where they were strings:
+  `check`, `addr`, `file`, `error`, `stage`, `location`, `hints`, `causes`,
+  `truncated` and `boundary`, with `run`'s meanings, and `stage` null for a
+  check's own finding (see `heph validate` below). The string a consumer
+  read is now `.problems[].error`, which no longer starts with the chain of
+  the engine's boundaries (`get_def: //a:top: get spec: …`).
 - `heph inspect failure --json`'s `addr`, `hashin` and `failed_at` are
   nullable: `addr` is `null` on a source file's record (its path is in
   `file`), and `hashin` and `failed_at` on every failure before the run. A
@@ -439,6 +445,24 @@ terminal, so with `--json`, `--fields` or `--jq` they exit 2 at parse time.
 it has no entry to report: `heph run <entrypoint> --json` is refused once the
 selector resolves, before anything runs, naming the target. It is a usage
 error, exit 2, like the flags refused at parse time.
+
+### `heph validate`
+
+`heph validate --json` prints one record, `{problems, warnings}`, whether or
+not the checks passed; a problem still fails the command (exit 1), and its
+boxes are on stderr as without `--json`. `warnings` are the lines the checks
+printed, each a string. `problems` has one object per box, in the order the
+boxes are drawn, with `heph run --json`'s fields and their meanings:
+
+| Field | Meaning |
+|---|---|
+| `check` | the check that found it: `link` (resolving and linking every target in scope), `codegen_overlap`, `gitignore`, `listed_facts` or `shadowed_check`. A failure several checks met is reported once, under the first |
+| `addr` | the target it is about: a failure's culprit when that is a target, the target a finding names (for an overlap, the first of the two); null when it is about a file or names neither |
+| `file` | the workspace-relative file it is about: a source file that did not evaluate, or `.gitignore`; null otherwise |
+| `error` | what is wrong, on one line. Its wording is not contract |
+| `stage` | as `run`'s; null for a check's own finding, which no stage raised |
+| `location` | as `run`'s; a shadowed check is located where it was declared |
+| `hints`, `causes`, `truncated`, `boundary` | as `run`'s; `boundary` is null for a finding |
 
 ### `heph inspect failure`
 
