@@ -2522,6 +2522,54 @@ async fn primed<T>(
     out
 }
 
+/// `e`'s record against `culprit`, entered through `entry` and reached by
+/// `path`, met at `addr`: compacted, with its suggestions and its
+/// declaration's location, as every box and `--json` read it.
+fn culprit_record(
+    rs: &RequestState,
+    addr: &Addr,
+    e: &anyhow::Error,
+    culprit: &Culprit,
+    entry: &Addr,
+    path: &[Addr],
+) -> hcore::failure::FailureRecord {
+    let scrub = match culprit.target() {
+        Some(c) => rs.scrub_for(&[addr, entry, c]),
+        None => rs.scrub_for(&[addr, entry]),
+    };
+    let mut record = crate::engine::failure_record::compact(e, culprit, entry, &scrub);
+    if let Culprit::Target(c) = culprit {
+        record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
+    }
+    record.path = path.iter().map(Addr::format).collect();
+    if record.diagnostic.location.is_none()
+        && let Culprit::Target(c) = culprit
+        && let Some(at) = culprit_location(rs, c, e, record.diagnostic.stage)
+    {
+        // A location the text may no longer be at says so, in the
+        // message both renderers show, within the caps `compact` kept.
+        crate::engine::failure_record::locate(&mut record, at);
+    }
+    record
+}
+
+/// The record `heph run` draws its box from, for `e`, a failure a walk met
+/// at `addr` outside [`Engine::result`] (`heph validate`'s checks): blamed,
+/// compacted, suggested, located and given its path from a target
+/// [`RequestState::mark_requested`] named, as a recorded failure is. It is
+/// recorded nowhere: no registry claim, no failure slot, no event.
+pub async fn failure_record_of(
+    engine: &Arc<Engine>,
+    rs: &Arc<RequestState>,
+    addr: &Addr,
+    e: &anyhow::Error,
+) -> hcore::failure::FailureRecord {
+    prime_not_found(engine, rs, addr, e).await;
+    let (culprit, entry) = blame(addr, e);
+    let path = rs.culprit_path(&entry);
+    culprit_record(rs, addr, e, &culprit, &entry, &path)
+}
+
 /// Records `e` against `culprit`, entered through `entry`, and returns the
 /// marker naming it, with whether this call's record won the claim.
 fn record_culprit(
@@ -2593,26 +2641,7 @@ fn record_culprit_ref(
     });
     // Compacted once, here, for the claim's winner only: the one choke point
     // where a failure is scrubbed and bounded (D7b, I7).
-    let record = unclaimed.then(|| {
-        let scrub = match culprit.target() {
-            Some(c) => rs.scrub_for(&[addr, &entry, c]),
-            None => rs.scrub_for(&[addr, &entry]),
-        };
-        let mut record = crate::engine::failure_record::compact(e, &culprit, &entry, &scrub);
-        if let Culprit::Target(c) = &culprit {
-            record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
-        }
-        record.path = path.iter().map(Addr::format).collect();
-        if record.diagnostic.location.is_none()
-            && let Culprit::Target(c) = &culprit
-            && let Some(at) = culprit_location(rs, c, e, record.diagnostic.stage)
-        {
-            // A location the text may no longer be at says so, in the
-            // message both renderers show, within the caps `compact` kept.
-            crate::engine::failure_record::locate(&mut record, at);
-        }
-        Arc::new(record)
-    });
+    let record = unclaimed.then(|| Arc::new(culprit_record(rs, addr, e, &culprit, &entry, &path)));
     let claim = record
         .as_ref()
         .filter(|r| !r.surface_top && !material)
