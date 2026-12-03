@@ -92,7 +92,7 @@ impl CleanView {
 /// reaches here; this covers the rest (e.g. flags but no selection), where clap
 /// sees arguments and does not fire.
 ///
-/// `allow_all` is on, as it is for `query` and not for `run`. `all //some/dir` is
+/// `dangerously_allow_all` is on, as it is for `query` and not for `run`. `all //some/dir` is
 /// how you name a package without naming a label, and it is the form that keeps
 /// `clean` off the graph entirely (`run` has no such stake — it must resolve
 /// whatever it selects, so the shorthand buys it nothing).

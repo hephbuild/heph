@@ -14,7 +14,7 @@ use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::run_json::{self, RunEntry};
 use crate::commands::terminal_tap;
-use crate::commands::utils::resolve_matcher;
+use crate::commands::utils::{DANGEROUSLY_ALLOW_ALL_WARNING, resolve_matcher};
 use crate::engine::{
     Discovery, Engine, Gaps, InteractiveWrapper, InvokeOutcome, InvokeRequest, OutputMatcher,
     ResultOptions, get_cwp,
@@ -63,14 +63,18 @@ Query language (-e / --expr):
 
   Examples:
     heph run -e '//some/... && label(foo)'
-    heph run -e '//app/... && !label(slow)' --allow-all
-    heph run -e '//... && !//vendor/...' --allow-all
+    heph run -e '//app/... && !label(slow)' --dangerously-allow-all
+    heph run -e '//... && !//vendor/...' --dangerously-allow-all
     heph run -e '(//a/... || //b/...) && tree_output(gen)'
 
-  `run` refuses an expression that takes whole packages unless --allow-all
-  is passed: one bounded only by package paths or a negation, like //pkg,
-  //pkg/... or !label(slow). An address, label(), driver() or tree_output()
-  joined with && bounds it. `query` never asks for the flag.
+  `run` refuses an expression that takes whole packages unless
+  --dangerously-allow-all is passed: one bounded only by package paths or a
+  negation, like //pkg, //pkg/... or !label(slow). An address, label(),
+  driver() or tree_output() joined with && bounds it. The flag is dangerous
+  and should be used very carefully: it runs every target the expression
+  matches, whatever each one does, which is probably not what was intended:
+  //... runs every package's build-format, which rewrites its BUILD files.
+  `query` never asks for the flag.
 
   `run` and `query` refuse an expression naming an exact address that does
   not exist: exit 1, with the nearest names. One under ! need not exist
@@ -120,11 +124,11 @@ pub struct RunArgs {
         conflicts_with = "arg1"
     )]
     pub expr: Option<String>,
-    /// Allow a selection of every target of whole packages (-e '//pkg', -e '//pkg/...', a negation, or `all <pkg>`)
+    /// Dangerous, use very carefully: run every target of whole packages (-e '//pkg', -e '//pkg/...', a negation, or `all <pkg>`), probably not what was intended
     ///
     /// Not needed once an address, label(), driver() or tree_output() is joined with `&&`; see below.
-    #[arg(long = "allow-all")]
-    pub allow_all: bool,
+    #[arg(long)]
+    pub dangerously_allow_all: bool,
     /// Force execution, ignoring any cached result
     ///
     /// Every target the selector matches, wherever the run reaches it; other dependencies still come from cache.
@@ -278,26 +282,38 @@ pub(crate) fn selection(
     // line that named one.
     let m = match (&shell, &args.expr, &args.arg1) {
         (ShellFlag::Target(addr), None, None) => Matcher::Addr(addr.clone()),
-        _ => resolve_matcher(&args.expr, &args.arg1, &args.arg2, base_pkg, args.allow_all)?,
+        _ => resolve_matcher(
+            &args.expr,
+            &args.arg1,
+            &args.arg2,
+            base_pkg,
+            args.dangerously_allow_all,
+        )?,
     };
     // The positional forms are an address, a label within packages, or `all
-    // <pkg>`, which `resolve_matcher` refuses without `--allow-all`: only `-e`
-    // can take whole packages past it.
+    // <pkg>`, which `resolve_matcher` refuses without `--dangerously-allow-all`:
+    // only `-e` can take whole packages past it.
     if let Some(expr) = &args.expr {
-        refuse_whole_packages(&m, expr, args.allow_all)?;
+        refuse_whole_packages(&m, expr, args.dangerously_allow_all)?;
     }
     Ok((shell, m))
 }
 
 /// A `-e` selection that takes whole packages
-/// ([`Matcher::selects_whole_packages`]) without `--allow-all`: `heph run -e
-/// //some/pkg` runs every target there, which is rarely what was meant.
-fn refuse_whole_packages(m: &Matcher, expr: &str, allow_all: bool) -> anyhow::Result<()> {
+/// ([`Matcher::selects_whole_packages`]) without `--dangerously-allow-all`:
+/// `heph run -e //some/pkg` runs every target there, which is rarely what was
+/// meant.
+fn refuse_whole_packages(
+    m: &Matcher,
+    expr: &str,
+    dangerously_allow_all: bool,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
-        allow_all || !m.selects_whole_packages(),
+        dangerously_allow_all || !m.selects_whole_packages(),
         "-e '{expr}' selects whole packages: no address, label(), driver() or tree_output() \
-         bounds it with &&; pass --allow-all to run every target it selects, or add such a \
-         bound to select fewer"
+         bounds it with &&, so it would run every target it matches, whatever each one does, \
+         which is probably not what was intended. Add such a bound to select fewer. \
+         {DANGEROUSLY_ALLOW_ALL_WARNING}"
     );
     Ok(())
 }
@@ -2293,11 +2309,11 @@ mod tests {
 
     /// `selection`, which `execute` calls before anything builds, from the
     /// command line as typed: whole packages, through `-e` or the positional
-    /// `all <pkg>`, are refused with a pointer at `--allow-all` and selected
-    /// with it; addresses, labels, `<label> <pkg>` and `--shell=ADDR` alone
-    /// never need it.
+    /// `all <pkg>`, are refused with a pointer at `--dangerously-allow-all`
+    /// that says why it is dangerous, and selected with it; addresses, labels,
+    /// `<label> <pkg>` and `--shell=ADDR` alone never need it.
     #[test]
-    fn whole_packages_need_allow_all() {
+    fn whole_packages_need_dangerously_allow_all() {
         let select = |argv: &[&str]| selection(&parse(argv), &PkgBuf::from(""));
         for argv in [
             &["-e", "//some/pkg"][..],
@@ -2307,13 +2323,20 @@ mod tests {
             &["--shell=//some/pkg:t", "-e", "//some/pkg"],
             &["all", "//some/..."],
         ] {
-            let err = select(argv).expect_err("refused without --allow-all");
+            let err = select(argv).expect_err("refused without --dangerously-allow-all");
             let msg = format!("{err:#}");
-            assert!(msg.contains("--allow-all"), "{argv:?}: {msg}");
+            assert!(msg.contains("--dangerously-allow-all"), "{argv:?}: {msg}");
+            for why in [
+                "every target",
+                "probably not what was intended",
+                "dangerous and should be used very carefully",
+            ] {
+                assert!(msg.contains(why), "{argv:?} says {why:?}: {msg}");
+            }
             let named = argv.last().expect("an argument");
             assert!(msg.contains(named), "{argv:?} names the selection: {msg}");
             let mut with_flag = argv.to_vec();
-            with_flag.push("--allow-all");
+            with_flag.push("--dangerously-allow-all");
             let (_, m) = select(&with_flag).unwrap_or_else(|e| panic!("{with_flag:?}: {e:#}"));
             assert!(m.selects_whole_packages(), "{with_flag:?}");
         }
@@ -2332,10 +2355,54 @@ mod tests {
     /// A lone package matcher on `run` points at the form that runs it, flag
     /// included, rather than at a `-e` that is refused in turn.
     #[test]
-    fn lone_package_matcher_hint_carries_allow_all() {
+    fn lone_package_matcher_hint_carries_dangerously_allow_all() {
         let err = selection(&parse(&["//some/..."]), &PkgBuf::from(""))
             .expect_err("a package is not an address");
         let msg = format!("{err:#}");
-        assert!(msg.contains("-e '//some/...' --allow-all"), "{msg}");
+        assert!(
+            msg.contains("-e '//some/...' --dangerously-allow-all"),
+            "{msg}"
+        );
+    }
+
+    /// `run --help` and `-h` both name the flag and say it is dangerous, and
+    /// why, on its first line, which is all `-h` shows.
+    #[test]
+    fn help_says_dangerously_allow_all_is_dangerous() {
+        use clap::CommandFactory as _;
+        for help in [
+            Cli::command().render_help().to_string(),
+            Cli::command().render_long_help().to_string(),
+        ] {
+            // Unwrapped: clap wraps the help to the terminal's width.
+            let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            let at = help
+                .find("--dangerously-allow-all")
+                .unwrap_or_else(|| panic!("help names the flag: {help}"));
+            // The flag's own entry, not the query-language text after it.
+            let line: String = help
+                .get(at..)
+                .expect("at a char")
+                .chars()
+                .take(300)
+                .collect();
+            for why in [
+                "Dangerous, use very carefully",
+                "every target",
+                "probably not what was intended",
+            ] {
+                assert!(line.contains(why), "help says {why:?}: {line}");
+            }
+        }
+    }
+
+    /// The old spelling is gone, with no alias: clap refuses it as an
+    /// unknown argument before anything resolves.
+    #[test]
+    fn allow_all_is_no_longer_accepted() {
+        let err = Cli::try_parse_from(["run", "-e", "//some/...", "--allow-all"])
+            .err()
+            .expect("--allow-all is not a flag");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
     }
 }

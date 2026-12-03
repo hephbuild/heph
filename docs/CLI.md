@@ -12,7 +12,7 @@ belongs to:
 | `--json`, `--fields`, `--jq`, `query --candidates` | [JSON_OUTPUT.md](JSON_OUTPUT.md) |
 | `run --raw`, entrypoint `ARGS`, `--shell` on an entrypoint | [ENTRYPOINTS.md](ENTRYPOINTS.md) |
 | `tool build-lsp --explain` | [LSP.md](LSP.md) |
-| `-e`, `--allow-all` | the query-language reference at the end of `heph run --help` |
+| `-e`, `--dangerously-allow-all` | the query-language reference at the end of `heph run --help` |
 
 The flags with no feature doc of their own are below.
 

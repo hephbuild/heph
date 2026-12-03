@@ -3072,7 +3072,7 @@ fn tty_tui_streamed() {
 fn tty_no_tui_not_streamed() {
     let b = boxed_while(
         live_build,
-        r#""$HEPH" run --no-tui -e '//pkg/...' --allow-all"#,
+        r#""$HEPH" run --no-tui -e '//pkg/...' --dangerously-allow-all"#,
         |pty, out| {
             pty.wait_for(&tail_row("tty-target-line"), DEADLINE);
             open_live_gate(out);
@@ -3128,7 +3128,7 @@ fn tty_stdout_redirected_not_streamed() {
 fn tty_stderr_redirected_not_streamed() {
     let b = boxed_while(
         live_build,
-        r#""$HEPH" run -e '//pkg/...' --allow-all 2> "$OUT/err""#,
+        r#""$HEPH" run -e '//pkg/...' --dangerously-allow-all 2> "$OUT/err""#,
         |_, out| {
             wait_file_has(&out.join("err"), &tail_row("tty-target-line"));
             open_live_gate(out);
