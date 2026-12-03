@@ -236,6 +236,28 @@ pub struct WalkStep {
     pub skipped: Option<String>,
     /// What to tell a human, when this source was skipped.
     pub hint: String,
+    /// Skipped for a reason running its `login` repairs: what the probe
+    /// looked for is what a sign-in writes. Never for a missing program, an
+    /// unmet `when` or a probe that failed: no sign-in fixes those.
+    pub sign_in_repairs: bool,
+}
+
+/// Why a probe skipped a source.
+#[derive(Debug, Clone)]
+struct Skip {
+    reason: String,
+    /// See [`WalkStep::sign_in_repairs`].
+    sign_in_repairs: bool,
+}
+
+impl Skip {
+    /// A skip no sign-in repairs.
+    fn because(reason: String) -> Self {
+        Self {
+            reason,
+            sign_in_repairs: false,
+        }
+    }
 }
 
 /// Every source was skipped. The commonest failure in CI, and today an
@@ -278,8 +300,14 @@ impl std::error::Error for NoApplicableSourceError {}
 /// A credential exists here but needs a human to sign in.
 ///
 /// A build never signs anyone in: it fails with the exact command to run, and a
-/// human runs it. The `login` argvs travel as structured data rather than as
-/// prose so `--json` consumers and the TUI render the same instruction.
+/// human runs it. The command is a hint ([`AuthRequiredError::hint`]), not
+/// part of the sentence, so no renderer glues the next cause onto the
+/// address; the `login` argvs travel as structured data so `--json`
+/// consumers and the TUI render the same instruction.
+///
+/// Raised only when a source with a `login` was skipped for a reason its
+/// sign-in repairs ([`WalkStep::sign_in_repairs`]); `source` names that
+/// source and `login` holds its sign-in commands.
 #[derive(Debug)]
 pub struct AuthRequiredError {
     pub addr: Addr,
@@ -291,15 +319,28 @@ impl std::fmt::Display for AuthRequiredError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "credential {} needs a sign-in ({}) — run: heph auth login {}",
-            self.addr, self.source, self.addr
+            "credential {} needs a sign-in ({})",
+            self.addr, self.source
         )
     }
 }
 
 impl std::error::Error for AuthRequiredError {}
 
+/// The hint that runs `addr`'s sign-in.
+pub(crate) fn sign_in_hint(addr: &Addr) -> hcore::diagnostic::Hint {
+    hcore::diagnostic::Hint::new(
+        hcore::diagnostic::HintKind::Other,
+        format!("run `heph auth login {addr}`"),
+    )
+}
+
 impl AuthRequiredError {
+    /// What to run about it.
+    pub fn hint(&self) -> hcore::diagnostic::Hint {
+        sign_in_hint(&self.addr)
+    }
+
     /// This error, with the chain walk that produced it as its cause.
     ///
     /// Both, deliberately: the walk says *why nothing applied*, and this says
@@ -526,18 +567,23 @@ impl Engine {
             // is the whole value of the message: one is a command to run, the
             // other is a configuration bug. The login argvs travel as structured
             // data so `--json` consumers and the terminal render the same
-            // instruction.
-            let repairable: Vec<Vec<String>> = walk
+            // instruction. Only a skip a sign-in repairs counts: a source whose
+            // program is not installed declares a `login` too, and running it
+            // would fail the same way.
+            let repairable: Vec<&WalkStep> = walk.iter().filter(|s| s.sign_in_repairs).collect();
+            let login: Vec<Vec<String>> = repairable
                 .iter()
                 .filter_map(|s| def.sources.get(s.index))
                 .flat_map(source_login)
                 .cloned()
                 .collect();
-            if !repairable.is_empty() {
+            if let Some(first) = repairable.first()
+                && !login.is_empty()
+            {
                 return Err(AuthRequiredError {
                     addr: addr.clone(),
-                    source: walk.first().map(|s| s.label.clone()).unwrap_or_default(),
-                    login: repairable,
+                    source: first.label.clone(),
+                    login,
                 }
                 .context(NoApplicableSourceError {
                     addr: addr.clone(),
@@ -692,10 +738,10 @@ impl Engine {
                  declaration changed while a target was running"
             )
         })?;
-        if let Some(reason) = self
+        if let Some(Skip { reason, .. }) = self
             .probe_source(rs, addr, source)
             .await
-            .unwrap_or_else(|e| Some(format!("{e:#}")))
+            .unwrap_or_else(|e| Some(Skip::because(format!("{e:#}"))))
         {
             anyhow::bail!(
                 "credential {addr} expired and its source {} cannot be re-run here: {reason}. A \
@@ -814,62 +860,70 @@ impl Engine {
                     label: source.label(),
                     skipped: Some("not reached: an earlier source applied".to_string()),
                     hint,
+                    sign_in_repairs: false,
                 });
                 continue;
             }
-            let skipped = match self.probe_source(rs, addr, source).await {
-                Ok(None) => None,
-                Ok(Some(reason)) => Some(reason),
+            let skip = match self.probe_source(rs, addr, source).await {
+                Ok(skip) => skip,
                 // A probe that *errors* is a skip with the error as the reason:
                 // it answers "not applicable here" just as well as a clean miss,
                 // and turning it into a build failure would make an unrelated
                 // broken tool on PATH fatal to a chain that has a working
                 // alternative below it.
-                Err(e) => Some(format!("{e:#}")),
+                Err(e) => Some(Skip::because(format!("{e:#}"))),
             };
-            chosen |= skipped.is_none();
+            chosen |= skip.is_none();
+            let sign_in_repairs = skip.as_ref().is_some_and(|s| s.sign_in_repairs);
             out.push(WalkStep {
                 index,
                 label: source.label(),
-                skipped,
+                skipped: skip.map(|s| s.reason),
                 hint,
+                sign_in_repairs,
             });
         }
         out
     }
 
-    /// `Ok(None)` = applicable. `Ok(Some(reason))` = skipped, with the reason.
+    /// `Ok(None)` = applicable. `Ok(Some(skip))` = skipped, with the reason.
     async fn probe_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         source: &SourceDecl,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<Skip>> {
         if let Some(when) = &source.when
             && let Some(reason) = when_unmet(when)
         {
-            return Ok(Some(reason));
+            return Ok(Some(Skip::because(reason)));
         }
         Ok(match &source.kind {
             SourceKind::Env { names } => names
                 .iter()
                 .find(|n| host_env(n).is_none())
-                .map(|n| format!("{n} unset")),
+                .map(|n| Skip::because(format!("{n} unset"))),
             SourceKind::File { path, .. } => {
                 let p = expand_home(path);
-                (!p.exists()).then(|| format!("{} does not exist", p.display()))
+                (!p.exists()).then(|| Skip::because(format!("{} does not exist", p.display())))
             }
             SourceKind::Exec { run, runner, .. } => {
                 let program = run.first().map(String::as_str).unwrap_or_default();
                 self.probe_program(rs, addr, program, runner.as_deref())
                     .await?
+                    .map(Skip::because)
             }
-            SourceKind::Passthrough { paths, .. } => paths
+            // What a passthrough exposes is what its tool's sign-in writes,
+            // so a missing path is the one skip its `login` repairs.
+            SourceKind::Passthrough { paths, login } => paths
                 .values()
                 .map(|p| expand_home(p))
                 .find(|p| !p.exists())
-                .map(|p| format!("{} does not exist", p.display())),
-            SourceKind::Oidc { provider, .. } => oidc_unavailable(provider),
+                .map(|p| Skip {
+                    reason: format!("{} does not exist", p.display()),
+                    sign_in_repairs: !login.is_empty(),
+                }),
+            SourceKind::Oidc { provider, .. } => oidc_unavailable(provider).map(Skip::because),
             // A target has no cheap probe — you cannot ask "is this applicable
             // here?" of a target without running it — so it is selected by `when`
             // alone, which is exactly right for the case it serves: "am I in CI"

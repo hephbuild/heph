@@ -1,0 +1,190 @@
+//! How a consumer's failure reads when one of its credentials could not be
+//! acquired or presented: what failed, in words that say what to do, with
+//! the sign-in command as a hint rather than prose — and never a secret.
+//!
+//! Every fixture holds a planted secret: the material of a credential the
+//! consumer holds first (`//auth:held`), which the failing source prints on
+//! its stderr where it runs at all. Each test then searches every output the
+//! failure reaches for it: `run --json`, the CI boxes, the interactive
+//! report, `inspect failure --json`, the events and the slot's
+//! `diagnostic.json`.
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use crate::common::Workspace;
+use crate::run_json::{JsonRun, run_json};
+use heph::commands::inspect::failure::{FailureView, inspect_view, print_to};
+use heph::htaddr::parse_addr;
+use heph::htmatcher::Matcher;
+
+/// The held credential's material.
+const SECRET: &str = "CRED-ERRORS-SECRET-9";
+
+/// `//auth:held`, whose material is [`SECRET`], plus `//auth:<name>` from
+/// `source` (a `heph.auth.*` source expression) presented as `present`, and
+/// `//app:use`, which holds both.
+fn workspace(source: &str, present: &str) -> Workspace {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "held", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{SECRET}\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"env": {{"HELD": "${{token}}"}}}})
+target(name = "c", driver = "auth.credential", sources = [{source}], present = {present})
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:held", "//auth:c"],
+       run = "true > o.txt")
+"#,
+    );
+    ws
+}
+
+/// An env presentation of `${value}`.
+const ENV_VALUE: &str = r#"{"env": {"C": "${value}"}}"#;
+
+/// `heph run //app:use --json`, which must fail; its slot written.
+async fn failed(ws: &Workspace) -> JsonRun {
+    let m = Matcher::Addr(parse_addr("//app:use").expect("addr"));
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_json(&ws.engine, &m, &["--json"], None),
+    )
+    .await
+    .expect("the run ends");
+    assert!(run.res.is_err(), "//app:use must fail");
+    ws.engine.failure_slots().writes_drained().await;
+    assert_eq!(
+        run.entry("//app:use")["outcome"],
+        "failed",
+        "{:?}",
+        run.entries
+    );
+    run
+}
+
+/// The consumer's `--json` `error`.
+fn error(run: &JsonRun) -> String {
+    run.entry("//app:use")["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The consumer's `--json` hint texts, but a walk's own: those of kind
+/// `credential_source` repeat a source's `hint`, read through [`walk`].
+fn hints(run: &JsonRun) -> Vec<String> {
+    run.entry("//app:use")["hints"]
+        .as_array()
+        .map(|hs| {
+            hs.iter()
+                .filter(|h| h["kind"] != "credential_source")
+                .filter_map(|h| h["text"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The consumer's `--json` `credential_walk`: each source's `skipped` and
+/// `hint`, one line each.
+fn walk(run: &JsonRun) -> String {
+    let mut lines = Vec::new();
+    let sources = run
+        .entry("//app:use")
+        .get("credential_walk")
+        .and_then(|w| w.get("sources"))
+        .and_then(serde_json::Value::as_array);
+    for s in sources.into_iter().flatten() {
+        lines.extend(
+            ["skipped", "hint"]
+                .into_iter()
+                .filter_map(|k| s.get(k).and_then(|v| v.as_str()).map(str::to_string)),
+        );
+    }
+    lines.join("\n")
+}
+
+/// Panic if any output of `run` holds [`SECRET`].
+fn assert_no_secret(ws: &Workspace, run: &JsonRun) -> anyhow::Result<()> {
+    let addr = parse_addr("//app:use")?;
+    let mut outputs = vec![
+        ("run --json", serde_json::to_string(&run.entries)?),
+        ("the CI boxes", run.boxes.clone()),
+        ("the report", run.report.clone()),
+        ("the events", format!("{:?}", run.events)),
+    ];
+    let view = inspect_view(&ws.engine, &addr)?;
+    let json = output::JsonArgs::<FailureView>::try_parse_from(["--json"])?;
+    let mut buf = Vec::new();
+    print_to(
+        &json,
+        &addr,
+        view.as_ref(),
+        &mut buf,
+        output::Style::Compact,
+    )?;
+    outputs.push(("inspect failure --json", String::from_utf8(buf)?));
+    let diag = ws
+        .engine
+        .failure_slots()
+        .slot_dir(&addr)
+        .join("diagnostic.json");
+    if let Ok(text) = std::fs::read_to_string(&diag) {
+        outputs.push(("diagnostic.json", text));
+    }
+    for (what, text) in outputs {
+        assert!(!text.contains(SECRET), "{what} holds the secret:\n{text}");
+    }
+    Ok(())
+}
+
+/// 1b: a program that is not installed is not something a sign-in fixes,
+/// even on a source that declares a `login`: no "needs a sign-in", no
+/// `heph auth login` hint, and the hint says where the program is looked up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_program_is_not_a_sign_in() -> anyhow::Result<()> {
+    let ws = workspace(
+        r#"heph.auth.exec(["heph-e2e-no-such-tool"], login = [["heph-e2e-no-such-tool", "login"]])"#,
+        ENV_VALUE,
+    );
+    let run = failed(&ws).await;
+    let (err, hints, w) = (error(&run), hints(&run), walk(&run));
+    assert!(!err.contains("sign-in"), "{err}");
+    assert!(!w.contains("sign-in"), "{w}");
+    assert!(err.contains("no source applies"), "{err}");
+    assert!(
+        hints.iter().all(|h| !h.contains("heph auth login")),
+        "{hints:?}"
+    );
+    assert!(w.contains("on this host's PATH"), "{w}");
+    assert_no_secret(&ws, &run)
+}
+
+/// 1b: a chain whose sign-in-fixable source is not its first names that
+/// source, and the command is a hint of its own, ending at the address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_out_source_is_named_and_its_command_is_a_hint() -> anyhow::Result<()> {
+    let ws = workspace(
+        r#"heph.auth.exec(["heph-e2e-no-such-tool"]),
+           heph.auth.passthrough(paths = {"cfg": "/heph-e2e/no/such/dir"}, login = [["true"]])"#,
+        r#"{"env": {"C": "${file:cfg}"}}"#,
+    );
+    let run = failed(&ws).await;
+    let (err, hints) = (error(&run), hints(&run));
+    assert!(err.contains("needs a sign-in (passthrough(cfg))"), "{err}");
+    assert!(!err.contains("heph auth login"), "{err}");
+    assert!(
+        hints.iter().any(|h| h == "run `heph auth login //auth:c`"),
+        "{hints:?}"
+    );
+    assert_no_secret(&ws, &run)
+}

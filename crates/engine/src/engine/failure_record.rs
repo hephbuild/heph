@@ -230,6 +230,11 @@ pub(crate) fn compact(
     if let Some(h) = downcast_chain_ref::<hplugin::error::RunHints>(e) {
         diagnostic.hints.extend(h.hints.iter().cloned());
     }
+    // A credential that needs a sign-in: the command is a hint of its own,
+    // never glued to the sentence.
+    if let Some(a) = downcast_chain_ref::<crate::engine::credential::AuthRequiredError>(e) {
+        diagnostic.hints.push(a.hint());
+    }
 
     let mut rec = FailureRecord::new(diagnostic);
     rec.addr = culprit.target().map(Addr::format);
@@ -1778,6 +1783,7 @@ mod tests {
                 label: format!("env(TOKEN_{index})"),
                 skipped: Some(skipped(index)),
                 hint: format!("set TOKEN_{index} in this environment"),
+                sign_in_repairs: false,
             })
             .collect();
         hplugin::diagnostic::with_stage(
