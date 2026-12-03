@@ -36,6 +36,7 @@ mod execrunner_gate;
 mod feature_unification;
 mod gc_cli;
 mod gen_script;
+mod incomplete_cli;
 mod json_cli;
 mod json_print_gate;
 mod lint_gate;
