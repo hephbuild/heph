@@ -274,7 +274,11 @@ then, it is stopped and the source fails with "`<program>` timed out after
 <timeout>", a failure and not a cancellation, so the chain's error and its
 sign-in hint read as for a command that exited non-zero. The clock runs from the
 spawn (under a `runner`, from its preparation, which the probe has already
-done). `timeout = "0s"` is refused. Unlike `env`, it is **not** part of the
+done). The default is `5m` so that a command which itself runs a browser or
+device-code sign-in still has time to finish; a command that can wait on a
+person longer sets a longer one (`timeout = "30m"`), or moves that wait to
+`login`, which has no bound. `timeout = "0s"` is refused, and there is no value
+that means "no limit". Unlike `env`, it is **not** part of the
 declaration's identity: it is never serialized, so it reaches no resolution key
 and setting it keeps the source's cached material. The in-sandbox refresh runs
 the same command under the same bound; `login`, which waits on a person, is not
