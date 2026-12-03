@@ -959,7 +959,11 @@ fn frozen_record(fc: &FrozenCheckError) -> hcore::failure::FailureRecord {
 ///
 /// `Some("")` is a deliberate case: [`FailedTargets::reported`] already
 /// printed at the failure site, so the error is handled but adds no output.
-fn render_anyhow_in(e: &anyhow::Error, color: bool, rel: &WorkspaceRel) -> Option<String> {
+pub(crate) fn render_anyhow_in(
+    e: &anyhow::Error,
+    color: bool,
+    rel: &WorkspaceRel,
+) -> Option<String> {
     // Registry failures from `finalize`. Interactive runs deferred their render
     // to here — the viewport is torn down and nothing repaints over stderr now.
     if let Some(ft) = downcast_chain_ref::<FailedTargets>(e) {
@@ -978,6 +982,10 @@ fn render_anyhow_in(e: &anyhow::Error, color: bool, rel: &WorkspaceRel) -> Optio
             return Some(String::new());
         }
         return Some(inc.render_to_string(color, rel));
+    }
+    // `heph validate`'s problems: each a box, as a failure's below.
+    if let Some(v) = downcast_chain_ref::<crate::commands::validate::ValidationFailed>(e) {
+        return Some(v.render(color, rel));
     }
     let ctx = RenderCtx {
         color,

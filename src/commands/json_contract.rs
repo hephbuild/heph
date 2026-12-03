@@ -506,6 +506,10 @@ mod tests {
             "CredentialSource" => {
                 Derived(crate::commands::run_json::CredentialSource::__OUTPUT_SHAPE)
             }
+            "ValidateProblem" => {
+                Derived(crate::commands::validate::ValidateProblem::__OUTPUT_SHAPE)
+            }
+            "Check" => Derived(crate::commands::validate::Check::__OUTPUT_SHAPE),
             // `hcore::diagnostic`'s, which cannot derive `output::Shape`
             // (`hcore` does not depend on `output`): each `serde` shape.
             "Stage" => Hand(&[
