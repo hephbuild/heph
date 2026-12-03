@@ -327,6 +327,85 @@ impl std::fmt::Display for AuthRequiredError {
 
 impl std::error::Error for AuthRequiredError {}
 
+/// How a credential command ended, when it did not succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandExit {
+    /// It exited with this non-zero code.
+    Code(i32),
+    /// A signal ended it.
+    Signal(i32),
+}
+
+impl CommandExit {
+    /// How `status` ended; `None` for a success.
+    fn of(status: std::process::ExitStatus) -> Option<Self> {
+        use std::os::unix::process::ExitStatusExt as _;
+        if status.success() {
+            return None;
+        }
+        Some(match (status.code(), status.signal()) {
+            (Some(code), _) => Self::Code(code),
+            (None, Some(sig)) => Self::Signal(sig),
+            // Neither a code nor a signal: a stopped child, which `wait`
+            // does not report for a process it did not trace.
+            (None, None) => Self::Code(-1),
+        })
+    }
+}
+
+/// A source's command ran and did not succeed: `program` as the source
+/// names it, how it ended, and what it said on stderr (never stdout, which
+/// is the credential).
+#[derive(Debug)]
+pub struct CommandFailedError {
+    pub program: String,
+    pub exit: CommandExit,
+    pub stderr: String,
+}
+
+impl std::fmt::Display for CommandFailedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let program = &self.program;
+        match self.exit {
+            CommandExit::Code(code) => write!(f, "`{program}` exited with code {code}")?,
+            CommandExit::Signal(sig) => write!(f, "`{program}` was killed by signal {sig}")?,
+        }
+        if !self.stderr.is_empty() {
+            write!(f, ": {}", self.stderr)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CommandFailedError {}
+
+/// The context on a source's failure to acquire: which credential, through
+/// which source, and whether its sign-in may repair it — typed, so the
+/// record offers `heph auth login` from the fact rather than from the words.
+#[derive(Debug)]
+pub struct AcquireFailed {
+    pub addr: Addr,
+    pub source: String,
+    /// The source declares a `login` and its command ran and failed: what
+    /// a lapsed sign-in looks like from here.
+    pub sign_in: bool,
+}
+
+impl std::fmt::Display for AcquireFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "credential {} via {}", self.addr, self.source)
+    }
+}
+
+impl std::error::Error for AcquireFailed {}
+
+impl AcquireFailed {
+    /// What to run about it, when a sign-in may repair it.
+    pub fn hint(&self) -> Option<hcore::diagnostic::Hint> {
+        self.sign_in.then(|| sign_in_hint(&self.addr))
+    }
+}
+
 /// The hint that runs `addr`'s sign-in.
 pub(crate) fn sign_in_hint(addr: &Addr) -> hcore::diagnostic::Hint {
     hcore::diagnostic::Hint::new(
@@ -662,7 +741,15 @@ impl Engine {
         let mut material = self
             .acquire_from(rs, addr, source, &key, &inner)
             .await
-            .with_context(|| format!("credential {addr} via {}", step.label))?;
+            .map_err(|e| {
+                let sign_in = !source_login(source).is_empty()
+                    && hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
+                e.context(AcquireFailed {
+                    addr: addr.clone(),
+                    source: step.label.clone(),
+                    sign_in,
+                })
+            })?;
 
         // A declared `ttl` fills in for material whose source reports no expiry —
         // and is also what makes such material cacheable at all.
@@ -1299,13 +1386,14 @@ impl Engine {
             .await
             .with_context(|| format!("run {program}"))?;
         drop(presented);
-        if !out.status.success() {
+        if let Some(exit) = CommandExit::of(out.status) {
             // stderr, never stdout: stdout is the credential.
-            anyhow::bail!(
-                "{program} exited with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            return Err(CommandFailedError {
+                program: program.clone(),
+                exit,
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            }
+            .into());
         }
         String::from_utf8(out.stdout)
             .with_context(|| format!("{program} printed something that is not UTF-8"))

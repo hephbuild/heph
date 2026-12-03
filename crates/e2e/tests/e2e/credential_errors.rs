@@ -188,3 +188,25 @@ async fn a_signed_out_source_is_named_and_its_command_is_a_hint() -> anyhow::Res
     );
     assert_no_secret(&ws, &run)
 }
+
+/// 2a: a command that fails says its exit code once, in heph's words, and a
+/// source with a `login` offers it as a hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_command_says_its_code_and_offers_the_sign_in() -> anyhow::Result<()> {
+    let ws = workspace(
+        &format!(
+            r#"heph.auth.exec(["sh", "-c", "echo 'denied for {SECRET}' >&2; exit 3"], login = [["true"]])"#
+        ),
+        ENV_VALUE,
+    );
+    let run = failed(&ws).await;
+    let (err, hints) = (error(&run), hints(&run));
+    assert!(err.contains("`sh` exited with code 3"), "{err}");
+    assert!(!err.contains("exit status"), "{err}");
+    assert!(err.contains("denied for [redacted]"), "{err}");
+    assert!(
+        hints.iter().any(|h| h == "run `heph auth login //auth:c`"),
+        "{hints:?}"
+    );
+    assert_no_secret(&ws, &run)
+}
