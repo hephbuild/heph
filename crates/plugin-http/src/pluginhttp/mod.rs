@@ -465,10 +465,15 @@ fn gated_and_unpinned(
     gated && sha256.is_empty() && cache.enabled && !declared_unpinned
 }
 
-/// A fetch the server refused (401 or 403), reported in place of the HTTP
-/// library's error: the status first, then the url once, and how the request
-/// was authenticated. The library's text and the path the download was going
-/// to say nothing a reader can act on, so neither is kept.
+/// A fetch the server refused (401 or 403), or answered 404 after a
+/// credential was sent, reported in place of the HTTP library's error: the
+/// status first, then the url once, and how the request was authenticated.
+/// The library's text and the path the download was going to say nothing a
+/// reader can act on, so neither is kept.
+///
+/// A 404 counts only with a credential: GitHub, among others, answers 404 for
+/// a repository the token cannot see, so "not found" may be the identity's
+/// scope. An anonymous 404 says nothing about identity.
 #[derive(Debug)]
 struct Refused {
     /// The response's status, read typed off the error, never off its text.
@@ -491,7 +496,8 @@ impl Refused {
     /// it carried. `None` for any other failure: a checksum mismatch, a
     /// connection error or a cancel says nothing about identity.
     fn of(err: &anyhow::Error, selected: Option<&auth::Selected>, url: &str) -> Option<Self> {
-        let status = hfetch::http_status(err).filter(|s| matches!(s, 401 | 403))?;
+        let status = hfetch::http_status(err)
+            .filter(|s| matches!(s, 401 | 403) || (*s == 404 && selected.is_some()))?;
         Some(Self {
             status,
             url: hfetch::redact_url(url).into_owned(),
@@ -507,6 +513,13 @@ impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { status, url, sent } = self;
         match sent {
+            Some(Sent { credential, .. }) if *status == 404 => write!(
+                f,
+                "sent credential {credential}; the server answered 404 for GET {url}: a server \
+                 may answer 404 for what an identity cannot see (GitHub does, for a repository \
+                 the token cannot read), so check that credential's scope on this server, then \
+                 the url"
+            ),
             Some(Sent { credential, host }) => write!(
                 f,
                 "server refused credential {credential} (HTTP {status}) for GET {url}: it was \
@@ -2586,7 +2599,16 @@ mod tests {
         );
 
         let missing = failed("404 Not Found").await;
-        assert_eq!(refused(&missing, None), None);
+        assert_eq!(
+            refused(&missing, None),
+            None,
+            "an anonymous 404 is no refusal"
+        );
+        let hidden = refused(&missing, Some(&selected)).expect("a 404 with a credential");
+        assert!(
+            hidden.starts_with("sent credential //auth:files; the server answered 404 for GET"),
+            "{hidden}"
+        );
 
         // A 404 on a url read from another target names that target, as an
         // address, and how to refresh a stale lookup; a literal url, or any

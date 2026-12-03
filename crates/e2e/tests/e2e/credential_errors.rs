@@ -428,3 +428,22 @@ async fn a_refused_credential_leads_with_the_status() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// 7′: a 404 to a request that carried a credential says the credential was
+/// sent: GitHub answers 404 for a repository the token cannot see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_404_with_a_credential_says_it_was_sent() -> anyhow::Result<()> {
+    let url = format!("{}/x", serve_status("404 Not Found"));
+    let ws = fetch_workspace(&url);
+    let run = failed(&ws).await;
+    let err = error(&run);
+    assert!(
+        err.starts_with("sent credential //auth:c; the server answered 404"),
+        "{err}"
+    );
+    assert_eq!(err.matches(&url).count(), 1, "the url once: {err}");
+    for noise in FETCH_NOISE {
+        assert!(!err.contains(noise), "{noise:?} in {err}");
+    }
+    assert_no_secret(&ws, &run)
+}
