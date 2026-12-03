@@ -2386,6 +2386,13 @@ fn culprit_location(
     e: &anyhow::Error,
     stage: hcore::diagnostic::Stage,
 ) -> Option<hplugin::provider::DeclAt> {
+    // A credential's `present` naming what it does not have: located where
+    // the presentation failed, at that credential's `present`.
+    if let Some(d) = hcore::hmemoizer::find::<crate::engine::credential::PresentDefect>(e)
+        && &d.credential == culprit
+    {
+        return d.at.clone();
+    }
     let no_driver = downcast_chain_ref::<hplugin::error::DriverNotFound>(e).is_some();
     if stage != hcore::diagnostic::Stage::Parse && !no_driver {
         return None;
@@ -3147,7 +3154,9 @@ fn without_stops(e: anyhow::Error) -> anyhow::Error {
 /// - else the innermost [`InputDefFailed`] input, or `get spec:` /
 ///   `get_def:` [`StageFrame`] address, is the target whose own spec or def
 ///   raised the error — or, when a [`FileEvalFailed`] is on the chain, that
-///   file, entered through it;
+///   file, entered through it; a credential whose `present` names what it
+///   does not have ([`PresentDefect`](crate::engine::credential::PresentDefect))
+///   counts as such a frame: its declaration's defect, not its consumer's;
 /// - else the error is `addr`'s own (or its file's, for a requested target
 ///   in a source file that did not evaluate).
 ///
@@ -3198,6 +3207,9 @@ fn chain_blame(e: &anyhow::Error) -> ChainBlame<'_> {
         }
         if let Some(x) = f.downcast_ref::<FileEvalFailed>() {
             out.file = Some(x);
+        }
+        if let Some(d) = f.downcast_ref::<crate::engine::credential::PresentDefect>() {
+            out.frame = Some(&d.credential);
         }
     }
     out

@@ -272,6 +272,48 @@ async fn a_netrc_value_with_whitespace_is_refused_at_render() -> anyhow::Result<
     assert_no_secret(&ws, &run)
 }
 
+/// 3c: a `present` naming a field the source does not yield is the
+/// credential's declaration defect, as a missing dep is its declarer's: the
+/// credential is the culprit, located at its `present`, and the consumer is
+/// skipped with the edge to it in its path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_present_field_blames_the_credential() -> anyhow::Result<()> {
+    let ws = workspace(
+        r#"heph.auth.exec(["sh", "-c", "printf tok"])"#,
+        r#"{"env": {"C": "${nope}"}}"#,
+    );
+    let m = Matcher::Addr(parse_addr("//app:use")?);
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_json(&ws.engine, &m, &["--json"], None),
+    )
+    .await?;
+    assert!(run.res.is_err(), "//app:use must fail");
+    ws.engine.failure_slots().writes_drained().await;
+    let use_ = run.entry("//app:use");
+    assert_eq!(use_["outcome"], "skipped", "{use_}");
+    assert_eq!(use_["root"], "//auth:c", "{use_}");
+    assert_eq!(
+        use_["path"],
+        serde_json::json!(["//app:use", "//auth:c"]),
+        "{use_}"
+    );
+    let c = run.entry("//auth:c");
+    assert_eq!(c["outcome"], "failed", "{c}");
+    assert_eq!(c["root"], "//auth:c", "{c}");
+    let err = c["error"].as_str().unwrap_or_default();
+    assert!(err.contains("no material field `nope`"), "{err}");
+    // `present = …` on the credential's line of `auth/BUILD`.
+    let line = "target(name = \"c\", driver = \"auth.credential\", sources = \
+                [heph.auth.exec([\"sh\", \"-c\", \"printf tok\"])], ";
+    assert_eq!(
+        c["location"],
+        serde_json::json!({"file": "auth/BUILD", "line": 6, "col": line.len() + 1, "stale": false}),
+        "at its `present`: {c}"
+    );
+    assert_no_secret(&ws, &run)
+}
+
 /// A source's stderr is kept to its last lines: the end of a long one, and
 /// how much was left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

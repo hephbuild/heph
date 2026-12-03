@@ -464,6 +464,49 @@ impl AcquireFailed {
     }
 }
 
+/// A `present` template naming what its credential does not have: a
+/// material field the chosen source does not yield, a file the presentation
+/// does not write, a `${helper:…}` it has no dialect or no such argument
+/// for, a template kind that does not exist. Raised by [`render`]; what
+/// makes a presentation failure the credential's own defect
+/// ([`PresentDefect`]) rather than its consumer's.
+#[derive(Debug)]
+struct UnknownPresentRef(String);
+
+impl std::fmt::Display for UnknownPresentRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnknownPresentRef {}
+
+/// The context on a presentation that failed because the credential's
+/// `present` names what it does not have ([`UnknownPresentRef`]): a defect
+/// of the credential's declaration, as a missing dep is its declarer's. Its
+/// failure is the credential's (`blame`), located at its `present`, and the
+/// consumer is skipped behind it.
+#[derive(Debug)]
+pub struct PresentDefect {
+    pub credential: Addr,
+    pub consumer: Addr,
+    /// The credential's `present` option, when its provider reports a
+    /// source.
+    pub at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for PresentDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "present credential {} to {}",
+            self.credential, self.consumer
+        )
+    }
+}
+
+impl std::error::Error for PresentDefect {}
+
 /// Why the program at `path` cannot be run, if it cannot: it is not there,
 /// or it is not an executable file.
 fn program_path_unusable(path: &Path) -> Option<String> {
@@ -1676,10 +1719,20 @@ impl Engine {
                 .deferred_values(rs, &rc.deferred, &rc.addr)
                 .await
                 .with_context(|| format!("resolve deferred values for credential {}", rc.addr))?;
-            presented.push(
-                self.present_material(&rc.addr, present, acquired, &dir, &values)
-                    .with_context(|| format!("present credential {} to {consumer}", rc.addr))?,
-            );
+            match self.present_material(&rc.addr, present, acquired, &dir, &values) {
+                Ok(p) => presented.push(p),
+                Err(e) if hcore::hmemoizer::find::<UnknownPresentRef>(&e).is_some() => {
+                    let at = rs.decl_field_loc(&rc.addr, Some("present")).await;
+                    return Err(e.context(PresentDefect {
+                        credential: rc.addr.clone(),
+                        consumer: consumer.clone(),
+                        at,
+                    }));
+                }
+                Err(e) => {
+                    return Err(e.context(format!("present credential {} to {consumer}", rc.addr)));
+                }
+            }
         }
         let mounts = finish_aws_config(presented, || Ok(root.clone()))
             .with_context(|| format!("present AWS credentials to {consumer}"))?;
@@ -2567,12 +2620,13 @@ fn render(
     files: &BTreeMap<String, PathBuf>,
 ) -> anyhow::Result<String> {
     let material = ctx.material;
+    let unknown = |what: String| anyhow::Error::new(UnknownPresentRef(what));
     let field = |name: &str| {
         material.fields.get(name).ok_or_else(|| {
-            anyhow::anyhow!(
+            unknown(format!(
                 "no material field `{name}` — this source yields {}",
                 render_names(material.fields.keys())
-            )
+            ))
         })
     };
     hcore::template::render(tmpl, |r: &Ref<'_>| match r.kind {
@@ -2596,24 +2650,24 @@ fn render(
             .get(r.arg)
             .map(|p| p.to_string_lossy().into_owned())
             .ok_or_else(|| {
-                anyhow::anyhow!(
+                unknown(format!(
                     "no presented file `{}` — this credential presents {}",
                     r.arg,
                     render_names(files.keys())
-                )
+                ))
             }),
         Some("helper") => {
             let dialect = ctx.dialect.ok_or_else(|| {
-                anyhow::anyhow!(
+                unknown(format!(
                     "`${{helper:{}}}` needs a `helper` dialect on this presentation",
                     r.arg
-                )
+                ))
             })?;
             match r.arg {
                 "command" => Ok(ctx.helper_command.to_string_lossy().into_owned()),
                 "args" => Ok(serde_json::to_string(&(ctx.helper_args)(dialect))
                     .unwrap_or_else(|_e| "[]".to_string())),
-                other => anyhow::bail!("unknown `${{helper:{other}}}`"),
+                other => Err(unknown(format!("unknown `${{helper:{other}}}`"))),
             }
         }
         // A deferred value: an ARN, an audience — config whose owner is somewhere
@@ -2636,7 +2690,7 @@ fn render(
                 )
             })
         }
-        Some(other) => anyhow::bail!("unknown template kind `{other}`"),
+        Some(other) => Err(unknown(format!("unknown template kind `{other}`"))),
     })
 }
 
