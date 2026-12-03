@@ -407,9 +407,13 @@ impl ManagedDriver for Driver {
         )
         .await;
         let checked = fetched.map_err(|err| {
-            match refusal_hint(&err, selected.as_ref())
-                .or_else(|| stale_url_hint(&err, def.url.raw(), &def.refresh))
-            {
+            // Read off the library's error before a refusal replaces it.
+            let stale = stale_url_hint(&err, def.url.raw(), &def.refresh);
+            let err = match Refused::of(&err, selected.as_ref(), &url) {
+                Some(refused) => anyhow::Error::new(refused),
+                None => err,
+            };
+            match stale {
                 Some(hint) => err.context(hint),
                 None => err,
             }
@@ -461,25 +465,65 @@ fn gated_and_unpinned(
     gated && sha256.is_empty() && cache.enabled && !declared_unpinned
 }
 
-/// What to add to a fetch the server refused (401 or 403), so the error says
-/// how the request was authenticated and what to check. `None` for any other
-/// failure: a checksum mismatch or a cancel says nothing about identity.
-fn refusal_hint(err: &anyhow::Error, selected: Option<&auth::Selected>) -> Option<String> {
-    if !matches!(hfetch::http_status(err), Some(401 | 403)) {
-        return None;
-    }
-    Some(match selected {
-        Some(s) => format!(
-            "sent basic auth from the netrc `machine {}` entry of credential {}, and the server \
-             refused it: check that credential's material and its scope on this server",
-            s.host, s.credential
-        ),
-        None => "the request was anonymous: this target names no `credentials`. A server that \
-                 needs auth takes `credentials = [...]` naming a credential presented with \
-                 `heph.auth.netrc([...])`"
-            .to_string(),
-    })
+/// A fetch the server refused (401 or 403), reported in place of the HTTP
+/// library's error: the status first, then the url once, and how the request
+/// was authenticated. The library's text and the path the download was going
+/// to say nothing a reader can act on, so neither is kept.
+#[derive(Debug)]
+struct Refused {
+    /// The response's status, read typed off the error, never off its text.
+    status: u16,
+    /// The url requested, without userinfo or query.
+    url: String,
+    /// The credential the request carried, `None` when it was anonymous.
+    sent: Option<Sent>,
 }
+
+/// The credential a refused request carried.
+#[derive(Debug)]
+struct Sent {
+    credential: String,
+    host: String,
+}
+
+impl Refused {
+    /// `err` as a refusal of the request to `url`, `selected` the credential
+    /// it carried. `None` for any other failure: a checksum mismatch, a
+    /// connection error or a cancel says nothing about identity.
+    fn of(err: &anyhow::Error, selected: Option<&auth::Selected>, url: &str) -> Option<Self> {
+        let status = hfetch::http_status(err).filter(|s| matches!(s, 401 | 403))?;
+        Some(Self {
+            status,
+            url: hfetch::redact_url(url).into_owned(),
+            sent: selected.map(|s| Sent {
+                credential: s.credential.clone(),
+                host: s.host.clone(),
+            }),
+        })
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { status, url, sent } = self;
+        match sent {
+            Some(Sent { credential, host }) => write!(
+                f,
+                "server refused credential {credential} (HTTP {status}) for GET {url}: it was \
+                 sent as basic auth from its netrc `machine {host}` entry; check that \
+                 credential's material and its scope on this server"
+            ),
+            None => write!(
+                f,
+                "server refused an anonymous request (HTTP {status}) for GET {url}: this target \
+                 names no `credentials`. A server that needs auth takes `credentials = [...]` \
+                 naming a credential presented with `heph.auth.netrc([...])`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// The `refresh` attribute as the def holds it: each address resolved against
 /// the target's package and written in full (`//pkg:name`), the form
@@ -2485,8 +2529,8 @@ mod tests {
         assert_eq!(seen.recv().expect("same-origin hop"), BASIC_U_P);
     }
 
-    /// A 401 or 403 says how the request was authenticated and what to check;
-    /// any other failure gets no identity hint.
+    /// A 401 or 403 leads with its status, then says how the request was
+    /// authenticated and what to check; any other failure is no refusal.
     #[tokio::test]
     async fn a_refused_fetch_says_how_it_was_authenticated() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2514,23 +2558,35 @@ mod tests {
             host: "files.example".to_string(),
         };
 
+        let url = "https://files.example/tool?sig=s3cr3t";
+        let refused = |err: &anyhow::Error, selected: Option<&auth::Selected>| {
+            Refused::of(err, selected, url).map(|r| r.to_string())
+        };
         let unauthorized = failed("401 Unauthorized").await;
-        let anonymous = refusal_hint(&unauthorized, None).expect("hint");
+        let anonymous = refused(&unauthorized, None).expect("refused");
         assert!(
-            anonymous.contains("the request was anonymous"),
+            anonymous.starts_with(
+                "server refused an anonymous request (HTTP 401) for GET https://files.example/tool:"
+            ),
             "{anonymous}"
         );
-        let declared = refusal_hint(&unauthorized, Some(&selected)).expect("hint");
+        let declared = refused(&unauthorized, Some(&selected)).expect("refused");
         assert!(
-            declared.contains("`machine files.example` entry of credential //auth:files"),
+            declared.starts_with("server refused credential //auth:files (HTTP 401)")
+                && declared.contains("netrc `machine files.example` entry"),
             "{declared}"
         );
 
         let forbidden = failed("403 Forbidden").await;
-        assert!(refusal_hint(&forbidden, Some(&selected)).is_some());
+        let declared = refused(&forbidden, Some(&selected)).expect("refused");
+        assert!(declared.contains("(HTTP 403)"), "{declared}");
+        assert!(
+            !declared.contains("s3cr3t"),
+            "the query is redacted: {declared}"
+        );
 
         let missing = failed("404 Not Found").await;
-        assert_eq!(refusal_hint(&missing, Some(&selected)), None);
+        assert_eq!(refused(&missing, None), None);
 
         // A 404 on a url read from another target names that target, as an
         // address, and how to refresh a stale lookup; a literal url, or any

@@ -19,6 +19,7 @@ use heph::commands::inspect::failure::{FailureView, inspect_view, print_to};
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use serde_json::Value;
+use std::io::{Read as _, Write as _};
 
 /// The held credential's material.
 const SECRET: &str = "CRED-ERRORS-SECRET-9";
@@ -344,4 +345,86 @@ async fn a_cancel_during_a_credential_source_is_a_cancellation() -> anyhow::Resu
         .slot_dir(&parse_addr("//app:use")?);
     assert!(!slot.exists(), "no failure slot: {}", slot.display());
     assert_no_secret(&ws, &run)
+}
+
+/// A loopback server answering every request with `status` (`"401
+/// Unauthorized"`) and no body, and its base url.
+fn serve_status(status: &'static str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { return };
+            let mut buf = [0u8; 4096];
+            // Best effort: a client that hung up gets nothing.
+            if sock.read(&mut buf).is_ok() {
+                let _sent: std::io::Result<()> = write!(
+                    sock,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        }
+    });
+    url
+}
+
+/// `//auth:c`, whose token is [`SECRET`], presented as the netrc entry for
+/// 127.0.0.1, and `//app:use`, an `http_fetch` of `url` sending it.
+fn fetch_workspace(url: &str) -> Workspace {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"username\":\"u\",\"token\":\"{SECRET}\"}}'"],
+           fields = {{"username": "username", "token": "token"}})],
+       present = heph.auth.netrc(["127.0.0.1"]))
+"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "http_fetch", url = "{url}", credentials = ["//auth:c"],
+       cache = False)
+"#
+        ),
+    );
+    ws
+}
+
+/// What a refused fetch's message must not carry: the HTTP library's own
+/// text and where the download was going.
+const FETCH_NOISE: [&str; 6] = [
+    "client error",
+    "Unauthorized",
+    "Forbidden",
+    "Not Found",
+    "download to",
+    "sandbox",
+];
+
+/// 4: a server refusing the credential sent says so first, with the
+/// response's status: the credential named, the url once, and nothing of the
+/// HTTP library's text or the sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_credential_leads_with_the_status() -> anyhow::Result<()> {
+    for (line, code) in [("401 Unauthorized", 401), ("403 Forbidden", 403)] {
+        let url = format!("{}/x", serve_status(line));
+        let ws = fetch_workspace(&url);
+        let run = failed(&ws).await;
+        let err = error(&run);
+        assert!(
+            err.starts_with(&format!("server refused credential //auth:c (HTTP {code})")),
+            "{err}"
+        );
+        assert_eq!(err.matches(&url).count(), 1, "the url once: {err}");
+        for noise in FETCH_NOISE {
+            assert!(!err.contains(noise), "{noise:?} in {err}");
+        }
+        assert_no_secret(&ws, &run)?;
+    }
+    Ok(())
 }
