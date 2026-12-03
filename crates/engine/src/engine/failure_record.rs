@@ -154,6 +154,21 @@ pub(crate) fn compact(
     entry: &Addr,
     scrub: &Scrub,
 ) -> FailureRecord {
+    compact_as(e, Some(culprit), Some(entry), scrub)
+}
+
+/// [`compact`], against `culprit` when there is one, entered through
+/// `entry` when there is one: a keep-going walk's skip of a package or of a
+/// provider's package listing, whose chain may blame no target and no file
+/// (S1). With no culprit the record has no `addr` and no `file`, and with
+/// no entry its `entry` is empty; with no diagnostic and no engine frame
+/// its stage is [`Stage::Eval`], a provider reading the workspace.
+pub(crate) fn compact_as(
+    e: &anyhow::Error,
+    culprit: Option<&Culprit>,
+    entry: Option<&Addr>,
+    scrub: &Scrub,
+) -> FailureRecord {
     let needles = scrub.needles();
     let clean = |s: &str| scrub_text(needles.as_ref(), s).into_owned();
 
@@ -186,8 +201,8 @@ pub(crate) fn compact(
             None
         };
     // The culprit declared a dependency on a target that does not exist.
-    let missing_dep =
-        downcast_chain_ref::<MissingDep>(e).filter(|m| culprit.target() == Some(&m.declarer));
+    let missing_dep = downcast_chain_ref::<MissingDep>(e)
+        .filter(|m| culprit.and_then(Culprit::target) == Some(&m.declarer));
     let frame = hplugin::diagnostic::innermost_stage_frame(e);
     let mut diagnostic = match found {
         // The frames under it are what it rests on (a plugin's host-callback
@@ -206,8 +221,8 @@ pub(crate) fn compact(
                 Stage::Link
             } else {
                 frame.map(StageFrame::stage).unwrap_or(match culprit {
-                    Culprit::File(_) => Stage::Eval,
-                    Culprit::Target(_) => Stage::Run,
+                    Some(Culprit::File(_)) | None => Stage::Eval,
+                    Some(Culprit::Target(_)) => Stage::Run,
                 })
             };
             let own = own_message(e, culprit, &mut causes, &mut more_causes, end.as_deref());
@@ -221,7 +236,7 @@ pub(crate) fn compact(
         }
     };
     if diagnostic.addr.is_none()
-        && let Culprit::Target(addr) = culprit
+        && let Some(Culprit::Target(addr)) = culprit
     {
         diagnostic.addr = Some(addr.format());
     }
@@ -247,15 +262,15 @@ pub(crate) fn compact(
     }
 
     let mut rec = FailureRecord::new(diagnostic);
-    rec.addr = culprit.target().map(Addr::format);
-    rec.file = culprit.file().map(str::to_owned);
+    rec.addr = culprit.and_then(Culprit::target).map(Addr::format);
+    rec.file = culprit.and_then(Culprit::file).map(str::to_owned);
     // Before `scrubbed` and `bound`, which clean and cap the location's
     // file but not the culprit's.
     rec.location_is_culprit_file = matches!(
-        (culprit.file(), &rec.diagnostic.location),
+        (culprit.and_then(Culprit::file), &rec.diagnostic.location),
         (Some(file), Some(loc)) if loc.file == file
     );
-    rec.entry = entry.format();
+    rec.entry = entry.map(Addr::format).unwrap_or_default();
     rec.causes = causes;
     rec.more_causes = more_causes;
     match end_in {
@@ -444,7 +459,7 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
 /// is left out.
 fn own_message(
     e: &anyhow::Error,
-    culprit: &Culprit,
+    culprit: Option<&Culprit>,
     causes: &mut Vec<String>,
     more: &mut u32,
     end: Option<&str>,
@@ -463,7 +478,7 @@ fn own_message(
                 *more = more.saturating_add(count(multi.0.len() - room));
                 format!("{} errors", multi.0.len())
             } else if let Some(changed) = f.downcast_ref::<RevisionChangedError>()
-                && culprit.target() == Some(&changed.addr)
+                && culprit.and_then(Culprit::target) == Some(&changed.addr)
             {
                 changed.what()
             } else if let Some(none) = f.downcast_ref::<NoApplicableSourceError>() {
@@ -472,7 +487,7 @@ fn own_message(
                 none.headline()
             } else if let Some(get) = f.downcast_ref::<crate::engine::discovery::InProvider>()
                 && get.target.is_some()
-                && culprit.target() == get.target.as_ref()
+                && culprit.and_then(Culprit::target) == get.target.as_ref()
             {
                 // ``resolving target `<culprit>` ``: the box's header names
                 // the address, so the message does not again (STAGE-01).
