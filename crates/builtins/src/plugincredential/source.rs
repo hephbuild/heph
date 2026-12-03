@@ -257,7 +257,11 @@ impl SourceDecl {
     /// Every kind ships a default so a chain that applies nowhere is never a bare
     /// "no source applies": the fix is attached to the line that failed. An
     /// author who knows better overrides it with `hint`.
-    pub fn default_hint(&self) -> String {
+    ///
+    /// `sign_in_repairs` is the walk's typed verdict on this source's skip
+    /// (the engine's `WalkStep::sign_in_repairs`): an exec source offers its
+    /// `login` only then, never for a program that is not there.
+    pub fn default_hint(&self, sign_in_repairs: bool) -> String {
         match &self.kind {
             SourceKind::Env { names } => format!(
                 "set {} in this environment, or add it to the job's secrets",
@@ -283,10 +287,10 @@ impl SourceDecl {
                     ),
                     Some(r) => format!("install {program} in the runner {r}"),
                 };
-                if login.is_empty() {
-                    fix
-                } else {
+                if sign_in_repairs && !login.is_empty() {
                     format!("{fix}; then run `heph auth login`")
+                } else {
+                    fix
                 }
             }
             SourceKind::Passthrough { paths, .. } => {
@@ -1034,7 +1038,11 @@ mod tests {
                 present: None,
                 hint: None,
             };
-            assert!(!d.default_hint().is_empty(), "{} has no hint", d.label());
+            assert!(
+                !d.default_hint(false).is_empty(),
+                "{} has no hint",
+                d.label()
+            );
         }
     }
 
@@ -1058,22 +1066,48 @@ mod tests {
             present: None,
             hint: None,
         };
-        let host = exec("vault", None).default_hint();
+        let host = exec("vault", None).default_hint(false);
         assert_eq!(
             host,
             "install vault on this host's PATH, or give the source a `runner` that provides it"
         );
         assert_eq!(
-            exec("vault", Some("//tools:devenv")).default_hint(),
+            exec("vault", Some("//tools:devenv")).default_hint(false),
             "install vault in the runner //tools:devenv"
         );
         assert_eq!(
-            exec("/opt/bin/vault", None).default_hint(),
+            exec("/opt/bin/vault", None).default_hint(false),
             "create /opt/bin/vault, or point `run` at an executable that exists"
         );
-        for h in [&host, &exec("vault", Some("//t:r")).default_hint()] {
+        for h in [&host, &exec("vault", Some("//t:r")).default_hint(false)] {
             assert!(!h.contains("tools"), "{h}");
         }
+    }
+
+    /// An exec source with a `login` offers it only when the walk says a
+    /// sign-in repairs its skip (typed), never for a missing program.
+    #[test]
+    fn an_exec_hint_offers_the_sign_in_only_when_it_repairs() {
+        let d = SourceDecl {
+            kind: SourceKind::Exec {
+                run: vec!["vault".to_string()],
+                fields: BTreeMap::new(),
+                expires: None,
+                login: vec![vec!["vault".to_string(), "login".to_string()]],
+                runner: None,
+                env: BTreeMap::new(),
+                timeout: EXEC_DEFAULT_TIMEOUT,
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        };
+        assert!(!d.default_hint(false).contains("heph auth login"));
+        assert!(
+            d.default_hint(true)
+                .ends_with("; then run `heph auth login`")
+        );
     }
 
     #[test]

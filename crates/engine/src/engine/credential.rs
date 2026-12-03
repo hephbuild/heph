@@ -1057,13 +1057,20 @@ impl Engine {
         let mut out = Vec::with_capacity(def.sources.len());
         let mut chosen = false;
         for (index, source) in def.sources.iter().enumerate() {
-            let hint = source.hint.clone().unwrap_or_else(|| source.default_hint());
+            // The default hint offers a sign-in only when the skip's typed
+            // `sign_in_repairs` says one repairs it.
+            let hint = |sign_in_repairs: bool| {
+                source
+                    .hint
+                    .clone()
+                    .unwrap_or_else(|| source.default_hint(sign_in_repairs))
+            };
             if chosen {
                 out.push(WalkStep {
                     index,
                     label: source.label(),
                     skipped: Some("not reached: an earlier source applied".to_string()),
-                    hint,
+                    hint: hint(false),
                     sign_in_repairs: false,
                 });
                 continue;
@@ -1083,7 +1090,7 @@ impl Engine {
                 index,
                 label: source.label(),
                 skipped: skip.map(|s| s.reason),
-                hint,
+                hint: hint(sign_in_repairs),
                 sign_in_repairs,
             });
         }

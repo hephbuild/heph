@@ -168,6 +168,10 @@ async fn a_missing_program_is_not_a_sign_in() -> anyhow::Result<()> {
         "{hints:?}"
     );
     assert!(w.contains("on this host's PATH"), "{w}");
+    assert!(
+        !w.contains("heph auth login"),
+        "no sign-in in its hint: {w}"
+    );
     assert_no_secret(&ws, &run)
 }
 
