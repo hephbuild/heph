@@ -239,6 +239,17 @@ async fn a_program_path_says_what_is_wrong_with_it() -> anyhow::Result<()> {
     assert_no_secret(&ws, &run)
 }
 
+/// 3b: a command that prints nothing is refused at acquire, rather than
+/// presented as an empty value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_that_prints_nothing_is_refused() -> anyhow::Result<()> {
+    let ws = workspace(r#"heph.auth.exec(["true"])"#, ENV_VALUE);
+    let run = failed(&ws).await;
+    let err = error(&run);
+    assert!(err.contains("`true` printed nothing"), "{err}");
+    assert_no_secret(&ws, &run)
+}
+
 /// A source's stderr is kept to its last lines: the end of a long one, and
 /// how much was left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

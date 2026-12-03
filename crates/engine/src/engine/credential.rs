@@ -1180,6 +1180,13 @@ impl Engine {
                 let stdout = self
                     .run_acquire_command(rs, addr, source, run, runner.as_deref(), chain)
                     .await?;
+                // A command that succeeded and printed nothing has no credential
+                // to give: refused here, rather than presented as an empty value
+                // a consumer finds out about from a server's refusal.
+                if stdout.trim().is_empty() {
+                    let program = run.first().map(String::as_str).unwrap_or_default();
+                    anyhow::bail!("`{program}` printed nothing");
+                }
                 material_from_text(&stdout, fields, expires.as_deref())
             }
             SourceKind::Passthrough { paths, .. } => {
