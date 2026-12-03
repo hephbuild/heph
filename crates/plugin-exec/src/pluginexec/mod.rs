@@ -2288,10 +2288,7 @@ impl Driver {
                 if let Some(m) = dep_members_of(&input.origin_id).next() {
                     let list_path = m.require_list_path()?;
                     let managed_list_f = std::fs::File::open(list_path).with_context(|| {
-                        format!(
-                            "open dep list file {:?} (origin_id={})",
-                            list_path, input.origin_id
-                        )
+                        format!("open dep list file {:?} of {}", list_path, input.r#ref)
                     })?;
                     for line in std::io::BufReader::new(managed_list_f).lines() {
                         let line = line
@@ -2406,8 +2403,8 @@ impl Driver {
                     let list_path = m.require_list_path()?;
                     let list_f = std::fs::File::open(list_path).with_context(|| {
                         format!(
-                            "open tool list {:?} (group={group}, origin_id={})",
-                            list_path, input.origin_id
+                            "open tool list {:?} of {} (group={group})",
+                            list_path, input.r#ref
                         )
                     })?;
                     let mut any = false;
@@ -2457,7 +2454,7 @@ impl Driver {
                             .with_context(|| format!("copy tool {file_path:?} -> {bin_path:?}"))?;
                     }
                     if !any {
-                        anyhow::bail!("tool '{}' produced no files", input.origin_id);
+                        anyhow::bail!("tool {} produced no files", input.r#ref);
                     }
                     roots.extend(
                         candidates
@@ -6657,13 +6654,28 @@ bash apply_transitive: fe449c83c9d9db5e
     }
 
     fn make_tool_target_def(run: Vec<String>, origin_id: &str, group: &str) -> EngineTargetDef {
+        make_tool_target_def_of(
+            run,
+            origin_id,
+            group,
+            hplugin::driver::TargetAddr::default(),
+        )
+    }
+
+    /// [`make_tool_target_def`] whose tool input declares `tool`.
+    fn make_tool_target_def_of(
+        run: Vec<String>,
+        origin_id: &str,
+        group: &str,
+        tool: hplugin::driver::TargetAddr,
+    ) -> EngineTargetDef {
         EngineTargetDef {
             raw_def: Arc::new(TargetDef {
                 run: run.into_iter().map(D::new).collect(),
                 tool_group_inputs: BTreeMap::from([(
                     group.to_string(),
                     vec![Input {
-                        r#ref: hplugin::driver::TargetAddr::default(),
+                        r#ref: tool,
                         origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
                         origin_id: origin_id.to_string(),
@@ -6716,6 +6728,54 @@ bash apply_transitive: fe449c83c9d9db5e
             bin_tool.symlink_metadata()?.file_type().is_symlink(),
             "bin/mytool should be a symlink"
         );
+        Ok(())
+    }
+
+    /// O1: a tool that staged no files is named by the address the target
+    /// declared, never by its internal origin id.
+    #[tokio::test]
+    async fn a_tool_with_no_files_is_named_by_its_address() -> anyhow::Result<()> {
+        const PLANTED: &str = "tool|o1-origin|0";
+        // An empty list, then none at all.
+        for listed in [true, false] {
+            let driver = Driver::new_exec();
+            let ctoken = StdCancellationToken::new();
+            let tmp = tempfile::tempdir()?;
+            let tool_path = make_tool_binary(tmp.path(), "mytool", "true")?;
+            let managed_input = make_tool_managed_input(PLANTED, &tool_path, tmp.path())?;
+            let list_path = managed_input.list_path.clone().context("a list file")?;
+            if listed {
+                std::fs::write(&list_path, "")?;
+            } else {
+                std::fs::remove_file(&list_path)?;
+            }
+            let target_def = make_tool_target_def_of(
+                vec!["true".to_string()],
+                PLANTED,
+                "",
+                hplugin::driver::TargetAddr::parse("//tools:cc", &hmodel::htpkg::PkgBuf::from(""))?,
+            );
+
+            let request_id = "test".to_string();
+            let req = RunRequest::new(&request_id, &target_def, tmp.path());
+            let err = driver
+                .run(
+                    ManagedRunRequest {
+                        sandbox_dir: tmp.path().to_path_buf(),
+                        sandbox_ws_dir: tmp.path().to_path_buf(),
+                        sandbox_pkg_dir: tmp.path().to_path_buf(),
+                        request: req,
+                        inputs: vec![managed_input],
+                    },
+                    &ctoken,
+                )
+                .await
+                .err()
+                .context("a tool with no files fails the run")?;
+            let said = format!("{err:#}");
+            assert!(said.contains("//tools:cc"), "{said}");
+            assert!(!said.contains("o1-origin"), "{said}");
+        }
         Ok(())
     }
 
