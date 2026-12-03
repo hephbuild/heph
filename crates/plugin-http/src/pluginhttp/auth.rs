@@ -4,7 +4,10 @@
 //! simply inherit a presented environment. It reads the one presentation an
 //! HTTP client already understands, a netrc file: `present =
 //! heph.auth.netrc(["host"])` writes one at `0600` and points `NETRC` at it,
-//! the same file curl, wget and Go's module fetch read.
+//! the same file curl, wget and Go's module fetch read. Several such
+//! credentials on one target share one merged netrc; each mount also carries
+//! its own credential's file (`CredentialMount::netrc`), which is what a host
+//! is attributed by.
 //!
 //! The mode is decided by the BUILD file, never by the host:
 //!
@@ -112,7 +115,15 @@ fn select(mounts: &[CredentialMount], host: &str) -> anyhow::Result<Selected> {
     let mut covers: Vec<String> = Vec::new();
     for m in mounts {
         let credential = m.addr.format();
-        let Some(path) = m.env.get(NETRC_ENV) else {
+        // The credential's own entries. `NETRC` names the target's merged
+        // netrc, which holds every netrc credential's entries; it is read
+        // only from a host that sends no `netrc` (before ABI 0.22.1) or for a
+        // hand-written netrc presentation, which is never merged.
+        let Some(path) = m
+            .netrc
+            .as_deref()
+            .or_else(|| m.env.get(NETRC_ENV).map(std::path::Path::new))
+        else {
             without_netrc.push(credential);
             continue;
         };
@@ -462,9 +473,64 @@ mod tests {
                 env: BTreeMap::from([(NETRC_ENV.to_string(), path.to_string_lossy().into_owned())]),
                 path_prefix: vec![],
                 redact: vec![],
+                netrc: None,
             };
             Self { _dir: dir, mount }
         }
+
+        /// Credentials presented as a 0.22.1 host merges them: each mount's
+        /// `NETRC` is the merged file of every body, and its `netrc` its own.
+        fn merged(creds: &[(&str, &str)]) -> (tempfile::TempDir, Vec<CredentialMount>) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let merged = dir.path().join("netrc");
+            let all: String = creds.iter().map(|(_, body)| *body).collect();
+            std::fs::write(&merged, all).expect("write merged netrc");
+            let mounts = creds
+                .iter()
+                .enumerate()
+                .map(|(i, (addr, body))| {
+                    let own = dir.path().join(format!("own-{i}"));
+                    std::fs::write(&own, body).expect("write own netrc");
+                    CredentialMount {
+                        addr: parse_addr(addr).expect("addr"),
+                        env: BTreeMap::from([(
+                            NETRC_ENV.to_string(),
+                            merged.to_string_lossy().into_owned(),
+                        )]),
+                        netrc: Some(own),
+                        ..CredentialMount::default()
+                    }
+                })
+                .collect();
+            (dir, mounts)
+        }
+    }
+
+    /// 6a: with the target's netrc credentials merged into one `NETRC`, each
+    /// host is still attributed to the one credential whose own file covers
+    /// it: the right entry is sent, and an uncovered host's error names what
+    /// each credential covers.
+    #[test]
+    fn a_merged_netrc_is_attributed_by_each_credentials_own_file() {
+        let (_dir, mounts) = Presented::merged(&[
+            ("//auth:a", "machine a.example login ua password pa\n"),
+            ("//auth:b", "machine b.example login ub password pb\n"),
+        ]);
+        for (url, user, credential) in [
+            ("https://a.example/f", "ua", "//auth:a"),
+            ("https://b.example/f", "ub", "//auth:b"),
+        ] {
+            let got = select_for(&mounts, url).expect(url);
+            assert_eq!(
+                (got.auth.username.as_str(), got.credential.as_str()),
+                (user, credential)
+            );
+        }
+        let err = select_err(&mounts, "https://c.example/f");
+        assert!(
+            err.contains("//auth:a covers a.example; //auth:b covers b.example"),
+            "{err}"
+        );
     }
 
     fn select_err(mounts: &[CredentialMount], url: &str) -> String {
@@ -536,6 +602,7 @@ mod tests {
             env: BTreeMap::from([("TOKEN".to_string(), "t".to_string())]),
             path_prefix: vec![],
             redact: vec![],
+            netrc: None,
         };
         let err = select_err(&[mount], "https://x.example/f");
         assert!(err.contains("not consulted: //auth:envonly"), "{err}");

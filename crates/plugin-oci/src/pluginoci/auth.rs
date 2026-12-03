@@ -479,6 +479,7 @@ pub(crate) mod tests {
                 )]),
                 path_prefix: vec![bin],
                 redact: vec![],
+                netrc: None,
             };
             Presented { dir, mount }
         }

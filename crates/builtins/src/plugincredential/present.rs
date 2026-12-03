@@ -334,11 +334,88 @@ pub struct Presentation {
     /// A callback protocol. The only presentation that survives expiry.
     #[spec(parse = parse_helper, ty = super::functions::helper_ty())]
     pub helper: Option<Helper>,
+    /// netrc entries, which the host renders and **merges** with every other
+    /// netrc credential of the same target into the one file `NETRC` names.
+    /// What `heph.auth.netrc` returns.
+    ///
+    /// Left out of the serialization when unset, so a declaration without it
+    /// keeps the resolution key (and the cached material) it had before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub netrc: Option<Netrc>,
+}
+
+/// A netrc presentation: one `machine <m> login <login> password <password>`
+/// entry per machine.
+///
+/// Typed rather than a `files` template so the host can merge the entries of
+/// every netrc credential a target holds into one file, refuse a machine two
+/// of them cover, and still tell a driver which credential covers which host
+/// (`CredentialMount::netrc`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Default, SpecStruct)]
+pub struct Netrc {
+    /// The hosts this credential covers, one entry each.
+    pub machines: Vec<String>,
+    /// The `login` token: a template over material, `${netrc:<field>}`.
+    pub login: Deferred<String>,
+    /// The `password` token, likewise.
+    pub password: Deferred<String>,
+}
+
+/// The variable a netrc presentation points at the consumer's merged netrc.
+pub const NETRC_ENV: &str = "NETRC";
+
+/// The name of a credential's own netrc file in its directory, which a
+/// `files` entry beside a `netrc` presentation may not take.
+pub const NETRC_FILE: &str = "netrc";
+
+/// Why a value cannot be one netrc token: netrc splits on whitespace, and
+/// curl reads a leading `"` as a quote. Its `Display` never quotes the value,
+/// which may be material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetrcTokenProblem {
+    Empty,
+    Whitespace,
+    LeadingQuote,
+}
+
+impl NetrcTokenProblem {
+    pub fn of(value: &str) -> Option<Self> {
+        if value.is_empty() {
+            Some(Self::Empty)
+        } else if value.chars().any(char::is_whitespace) {
+            Some(Self::Whitespace)
+        } else if value.starts_with('"') {
+            Some(Self::LeadingQuote)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for NetrcTokenProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "is empty",
+            Self::Whitespace => "holds whitespace",
+            Self::LeadingQuote => "starts with `\"`",
+        })
+    }
+}
+
+impl Netrc {
+    /// The machines, lowercased: what two credentials are compared by, since
+    /// a host name is case-insensitive.
+    pub fn machine_keys(&self) -> impl Iterator<Item = String> + '_ {
+        self.machines.iter().map(|m| m.to_ascii_lowercase())
+    }
 }
 
 impl Presentation {
     pub fn is_empty(&self) -> bool {
-        self.env.is_empty() && self.files.is_empty() && self.helper.is_none()
+        self.env.is_empty()
+            && self.files.is_empty()
+            && self.helper.is_none()
+            && self.netrc.is_none()
     }
 
     /// The AWS config sections this presentation claims on a target: its aws
@@ -421,12 +498,17 @@ impl Presentation {
             .as_ref()
             .and_then(|h| h.role.as_ref())
             .map(|r| (AWS_ROLE_FIELD, r));
+        let netrc = self
+            .netrc
+            .iter()
+            .flat_map(|n| [("netrc.login", &n.login), ("netrc.password", &n.password)]);
         for (name, tmpl) in self
             .env
             .iter()
             .chain(self.files.iter())
             .map(|(k, v)| (k.as_str(), v))
             .chain(role)
+            .chain(netrc)
         {
             for piece in hcore::template::parse(tmpl.raw())
                 .with_context_name(name)?
@@ -528,6 +610,46 @@ impl Presentation {
                      `${{helper:command}}` and `${{helper:args}}` in the `exec` stanza of the \
                      user you present"
                 );
+            }
+        }
+        if let Some(n) = &self.netrc {
+            n.validate()?;
+            if self.env.contains_key(NETRC_ENV) {
+                anyhow::bail!(
+                    "`{NETRC_ENV}` in `env` beside `netrc`: heph points `{NETRC_ENV}` at the netrc \
+                     it merges from every netrc credential of the target. Drop it from `env`"
+                );
+            }
+            if self.files.contains_key(NETRC_FILE) {
+                anyhow::bail!(
+                    "a `files` entry named `{NETRC_FILE}` beside `netrc`: that name is the \
+                     credential's own netrc file. Rename the entry"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Netrc {
+    /// Every machine one netrc token, and at least one: an entry with no
+    /// machine covers nothing, and heph writes no `default` entry.
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.machines.is_empty() {
+            anyhow::bail!(
+                "`netrc` needs at least one entry in `machines` — a netrc with no machine \
+                 authenticates nothing"
+            );
+        }
+        for m in &self.machines {
+            // A host name, not material: quoting it is safe.
+            if let Some(problem) = NetrcTokenProblem::of(m) {
+                anyhow::bail!("netrc machine {m:?} {problem}, so it cannot be one netrc token");
+            }
+        }
+        for (name, t) in [("login", &self.login), ("password", &self.password)] {
+            if t.raw().is_empty() {
+                anyhow::bail!("`netrc` needs a `{name}`");
             }
         }
         Ok(())

@@ -32,6 +32,21 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.22.1 (additive, a patch): `CredentialMount.netrc` (5, `string`), the
+/// path of this credential's own netrc file. The host now merges every
+/// `heph.auth.netrc` credential of one target into one netrc and points each
+/// such mount's `NETRC` at it, so a target can hold two netrc credentials for
+/// two hosts; a driver that attributes a host to a credential reads `netrc`
+/// instead. A path, never material, and never hashed. An existing field's
+/// meaning changes with it: on a 0.22.1 host a netrc mount's `env["NETRC"]`
+/// is the target's merged file, no longer the credential's own (the same
+/// entries with one netrc credential). The skew, both ways: a
+/// 0.22.0 plugin ignores the field and reads `NETRC`, which is right for one
+/// netrc credential, and for two finds every merged entry under each and
+/// refuses the host as covered twice (fails closed); a 0.22.1 plugin on a
+/// 0.22.0 host sees it absent and reads `NETRC`, which that host never
+/// merges. No plugin must be rebuilt.
+///
 /// 0.22.0 (a break): errors cross typed. Every error crosses as its chain's
 /// frames, never as joined text. `Error` moves to common.proto and loses
 /// `message` (2) and `KIND_CANCELLED` / `KIND_CYCLE`: its `typed` oneof
@@ -390,7 +405,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.22.0";
+pub const ABI_SEMVER: &str = "0.22.1";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
@@ -407,7 +422,7 @@ pub const MIN_PLUGIN_ABI: &str = "0.22.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.22.0";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.22.1";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with

@@ -44,7 +44,8 @@ use hbuiltins::plugincredential::{
     CredentialDef, DRIVER_NAME, Dialect, Presentation, SourceDecl, SourceKind, When,
     parse_declaration,
     present::{
-        AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, NETRC_KIND, validate_aws_profile_name,
+        AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, NETRC_ENV, NETRC_FILE, NETRC_KIND,
+        NetrcTokenProblem, validate_aws_profile_name,
     },
     source::{detected_ci_provider, render_exec_env},
 };
@@ -1578,8 +1579,8 @@ impl Engine {
             );
         }
         let store_root = self.credential_store().root().to_path_buf();
-        let mounts = finish_aws_config(source_mounts, || presented.add_under(&store_root))
-            .context("present AWS credentials to a credential command")?;
+        let mounts = finish_presented(source_mounts, || presented.add_under(&store_root))
+            .context("present AWS and netrc credentials to a credential command")?;
         for mount in mounts {
             for (k, v) in mount.env {
                 // The source's `env` and a credential it names both setting
@@ -1841,8 +1842,8 @@ impl Engine {
                 }
             }
         }
-        let mounts = finish_aws_config(presented, || Ok(root.clone()))
-            .with_context(|| format!("present AWS credentials to {consumer}"))?;
+        let mounts = finish_presented(presented, || Ok(root.clone()))
+            .with_context(|| format!("present AWS and netrc credentials to {consumer}"))?;
         Ok((mounts, teardown))
     }
 
@@ -1948,6 +1949,49 @@ impl Engine {
         }
         if let Some((name, err)) = stuck {
             return Err(err.context(format!("credential {addr}: presented file `{name}`")));
+        }
+
+        // netrc entries: this credential's own file, for a driver that needs
+        // to know which credential covers a host, and its part of the merged
+        // netrc `finish_presented` writes and points `NETRC` at.
+        let mut netrc = None;
+        let mut own_netrc = None;
+        if let Some(n) = &present.netrc {
+            let token = |what: &str, tmpl: &Deferred<String>| -> anyhow::Result<String> {
+                let value = render(tmpl.raw(), &ctx, &files)
+                    .with_context(|| format!("credential {addr}: the netrc `{what}`"))?;
+                // `${netrc:<field>}` checked each field; the whole token is
+                // checked too, for the literal text around them.
+                if let Some(problem) = NetrcTokenProblem::of(&value) {
+                    anyhow::bail!(
+                        "credential {addr}: the netrc `{what}` {problem}, so it cannot be one \
+                         netrc token"
+                    );
+                }
+                Ok(value)
+            };
+            let login = token("login", &n.login)?;
+            let password = token("password", &n.password)?;
+            let entries: Vec<(String, String)> = n
+                .machines
+                .iter()
+                .zip(n.machine_keys())
+                .map(|(m, key)| {
+                    (
+                        key,
+                        format!("machine {m} login {login} password {password}\n"),
+                    )
+                })
+                .collect();
+            let path = dir.join(NETRC_FILE);
+            let own: String = entries.iter().map(|(_, line)| line.as_str()).collect();
+            crate::engine::credential_store::write_private_file(&path, own.as_bytes())
+                .with_context(|| format!("write the netrc of credential {addr}"))?;
+            own_netrc = Some(path);
+            netrc = Some(NetrcSection {
+                addr: addr.clone(),
+                entries,
+            });
         }
 
         // Helper documents, which are files heph writes rather than the author.
@@ -2138,8 +2182,9 @@ impl Engine {
                 .filter(|s| s.len() >= hplugin::driver::REDACT_MIN_LEN)
                 .map(str::to_string)
                 .collect(),
+            netrc: own_netrc,
         };
-        Ok(Presented { mount, aws })
+        Ok(Presented { mount, aws, netrc })
     }
 
     /// Drop every credential this process has acquired. `heph auth logout`.
@@ -2310,11 +2355,100 @@ pub(crate) fn source_env(
     }
 }
 
-/// One credential presented: its mount, and its part of the consumer's AWS
-/// config when it speaks the aws helper.
+/// One credential presented: its mount, its part of the consumer's AWS
+/// config when it speaks the aws helper, and its netrc entries when it
+/// presents as netrc.
 pub(crate) struct Presented {
     pub(crate) mount: CredentialMount,
     aws: Option<AwsSection>,
+    netrc: Option<NetrcSection>,
+}
+
+/// One credential's entries in a consumer's merged netrc.
+struct NetrcSection {
+    /// The credential, for a collision message.
+    addr: Addr,
+    /// `(machine, line)`: the machine lowercased, which two credentials are
+    /// compared by, and its whole `machine … login … password …` line.
+    entries: Vec<(String, String)>,
+}
+
+/// Why two credentials may not both present one netrc machine.
+fn netrc_machine_clash(machine: &str) -> String {
+    format!(
+        "both present the netrc machine `{machine}` — a request carries one identity, so drop \
+         `{machine}` from one of them"
+    )
+}
+
+/// The file name of a consumer's merged netrc, directly under its credential
+/// directory; by [`AWS_CONFIG_NAME`]'s rule it cannot collide with a
+/// credential's own directory.
+const NETRC_MERGED_NAME: &str = "netrc";
+
+/// Finish one consumer's presentations: the merged netrc, then the AWS
+/// config. `dir` is asked for once, and only when either has something to
+/// write.
+fn finish_presented(
+    presented: Vec<Presented>,
+    dir: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Vec<CredentialMount>> {
+    if presented
+        .iter()
+        .all(|p| p.aws.is_none() && p.netrc.is_none())
+    {
+        return Ok(presented.into_iter().map(|p| p.mount).collect());
+    }
+    let dir = dir()?;
+    let presented = finish_netrc(presented, &dir)?;
+    finish_aws_config(presented, || Ok(dir))
+}
+
+/// Write the netrc entries of one consumer's credentials into the one netrc
+/// it sees, and point each netrc credential's `NETRC` at it.
+///
+/// One file, because `NETRC` names one file: two credentials each pointing
+/// it at their own both claimed the variable, so a target could hold one
+/// netrc credential at most. Every netrc mount carries the same `NETRC`,
+/// which the drivers' collision check accepts, and keeps its own file in
+/// [`CredentialMount::netrc`] for a driver that attributes a host.
+///
+/// A machine two credentials present is refused, naming both: curl takes the
+/// first entry, so one identity would silently lose.
+fn finish_netrc(mut presented: Vec<Presented>, dir: &Path) -> anyhow::Result<Vec<Presented>> {
+    let mut by_machine: BTreeMap<&str, (&Addr, &str)> = BTreeMap::new();
+    for s in presented.iter().filter_map(|p| p.netrc.as_ref()) {
+        for (machine, line) in &s.entries {
+            if let Some((other, _)) = by_machine.insert(machine, (&s.addr, line))
+                && *other != s.addr
+            {
+                anyhow::bail!("{other} and {} {}", s.addr, netrc_machine_clash(machine));
+            }
+        }
+    }
+    if by_machine.is_empty() {
+        return Ok(presented);
+    }
+    // In machine order: the file is a function of the declarations, whatever
+    // order the credentials came in.
+    let doc: String = by_machine.values().map(|(_, line)| *line).collect();
+    let path = dir.join(NETRC_MERGED_NAME);
+    crate::engine::credential_store::write_private_file(&path, doc.as_bytes())
+        .context("write the merged netrc")?;
+    let path = path.to_string_lossy().into_owned();
+    for p in presented.iter_mut().filter(|p| p.netrc.is_some()) {
+        if let Some(existing) = p.mount.env.get(NETRC_ENV)
+            && *existing != path
+        {
+            anyhow::bail!(
+                "credential {}: `{NETRC_ENV}` is set both by its `netrc` and by this \
+                 presentation's `env`. Drop it from `env`",
+                p.mount.addr
+            );
+        }
+        p.mount.env.insert(NETRC_ENV.to_string(), path.clone());
+    }
+    Ok(presented)
 }
 
 /// One credential's section of a consumer's generated AWS config.
@@ -2801,39 +2935,6 @@ fn render(
     })
 }
 
-/// Why a value cannot be one netrc token. Its `Display` never quotes the
-/// value, which is material.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NetrcTokenProblem {
-    Empty,
-    Whitespace,
-    LeadingQuote,
-}
-
-impl NetrcTokenProblem {
-    fn of(value: &str) -> Option<Self> {
-        if value.is_empty() {
-            Some(Self::Empty)
-        } else if value.chars().any(char::is_whitespace) {
-            Some(Self::Whitespace)
-        } else if value.starts_with('"') {
-            Some(Self::LeadingQuote)
-        } else {
-            None
-        }
-    }
-}
-
-impl std::fmt::Display for NetrcTokenProblem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Empty => "is empty",
-            Self::Whitespace => "holds whitespace",
-            Self::LeadingQuote => "starts with `\"`",
-        })
-    }
-}
-
 fn render_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     let v: Vec<&str> = names.map(String::as_str).collect();
     if v.is_empty() {
@@ -3050,6 +3151,45 @@ fn check_presentation_collisions(
                     );
                 }
             }
+        }
+    }
+
+    // netrc presentations merge into one file `NETRC` names, so they share
+    // the variable; a machine is what two of them may not share. A
+    // hand-written `NETRC` beside one would shadow the merged file.
+    let mut machines: BTreeMap<String, &Addr> = BTreeMap::new();
+    for rc in resolved {
+        let claimed: std::collections::BTreeSet<String> = every_presentation(rc)
+            .filter_map(|p| p.netrc.as_ref())
+            .flat_map(|n| n.machine_keys())
+            .collect();
+        for m in claimed {
+            if let Some(other) = machines.get(&m)
+                && *other != &rc.addr
+            {
+                anyhow::bail!(
+                    "{consumer} declares both {other} and {}, and {}",
+                    rc.addr,
+                    netrc_machine_clash(&m)
+                );
+            }
+            machines.insert(m, &rc.addr);
+        }
+    }
+    for own in resolved {
+        if !every_presentation(own).any(|p| p.env.contains_key(NETRC_ENV)) {
+            continue;
+        }
+        let merged = resolved
+            .iter()
+            .find(|o| o.addr != own.addr && every_presentation(o).any(|p| p.netrc.is_some()));
+        if let Some(merged) = merged {
+            let (a, b) = (&own.addr, &merged.addr);
+            anyhow::bail!(
+                "{consumer} declares both {a} and {b}, and {a} presents `{NETRC_ENV}` itself, \
+                 which would shadow the netrc heph merges for {b}. Present {a} with \
+                 `heph.auth.netrc([...])` too, so the two merge"
+            );
         }
     }
 
@@ -3641,12 +3781,14 @@ mod tests {
                 env: BTreeMap::new(),
                 path_prefix: vec![],
                 redact: vec![],
+                netrc: None,
             },
             aws: Some(AwsSection {
                 addr,
                 names,
                 body: format!("credential_process = cb {}\n", profile.unwrap_or("default")),
             }),
+            netrc: None,
         }
     }
 
@@ -3666,8 +3808,10 @@ mod tests {
                 env: BTreeMap::from([("GH_TOKEN".to_string(), "t".to_string())]),
                 path_prefix: vec![],
                 redact: vec![],
+                netrc: None,
             },
             aws: None,
+            netrc: None,
         };
         let mounts = finish_aws_config(
             vec![
@@ -3772,17 +3916,138 @@ mod tests {
             env: BTreeMap::from([(var.to_string(), "v".to_string())]),
             path_prefix: vec![PathBuf::from("/bin")],
             redact: vec!["secret-value".to_string()],
+            netrc: None,
         };
         let want = vec![mount("gh", "GH_TOKEN"), mount("cf", "CLOUDFLARE_API_TOKEN")];
-        let got = finish_aws_config(
+        let got = finish_presented(
             want.iter()
                 .cloned()
-                .map(|mount| Presented { mount, aws: None })
+                .map(|mount| Presented {
+                    mount,
+                    aws: None,
+                    netrc: None,
+                })
                 .collect(),
             || anyhow::bail!("must not be asked"),
         )
         .expect("no AWS section");
         assert_eq!(got, want);
+    }
+
+    fn netrc_presented(name: &str, machines: &[&str]) -> Presented {
+        let addr = Addr::new(
+            hmodel::htpkg::PkgBuf::from("auth"),
+            name.to_string(),
+            Default::default(),
+        );
+        Presented {
+            mount: CredentialMount {
+                addr: addr.clone(),
+                netrc: Some(PathBuf::from(format!("/own/{name}"))),
+                ..CredentialMount::default()
+            },
+            aws: None,
+            netrc: Some(NetrcSection {
+                addr,
+                entries: machines
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.to_ascii_lowercase(),
+                            format!("machine {m} login {name} password p\n"),
+                        )
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    /// 6a: every netrc credential of a target lands in one netrc, in machine
+    /// order, each mount's `NETRC` pointing at it and its own file kept; one
+    /// machine in two credentials is refused naming both.
+    #[test]
+    fn every_netrc_credential_of_a_target_lands_in_one_netrc() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mounts = finish_presented(
+            vec![
+                netrc_presented("z", &["z.example"]),
+                netrc_presented("a", &["b.example", "a.example"]),
+            ],
+            || Ok(root.path().to_path_buf()),
+        )
+        .expect("merge");
+        let merged = root.path().join(NETRC_MERGED_NAME);
+        assert_eq!(
+            std::fs::read_to_string(&merged).expect("merged"),
+            "machine a.example login a password p\nmachine b.example login a password p\n\
+             machine z.example login z password p\n"
+        );
+        for m in &mounts {
+            assert_eq!(
+                m.env.get(NETRC_ENV).map(String::as_str),
+                merged.to_str(),
+                "{m:?}"
+            );
+            assert!(m.netrc.is_some(), "its own file is kept: {m:?}");
+        }
+        let err = finish_presented(
+            vec![
+                netrc_presented("a", &["x.example"]),
+                netrc_presented("b", &["X.EXAMPLE"]),
+            ],
+            || Ok(root.path().to_path_buf()),
+        )
+        .expect_err("one machine twice");
+        assert!(
+            format!("{err:#}")
+                .contains("//auth:a and //auth:b both present the netrc machine `x.example`"),
+            "{err:#}"
+        );
+    }
+
+    /// 6a: on the declarations, one netrc machine in two credentials is
+    /// refused, and so is a hand-written `NETRC` beside a merged netrc; two
+    /// netrc credentials for two machines are not.
+    #[test]
+    fn netrc_collisions_are_refused_on_the_declarations() {
+        let consumer = Addr::new(
+            hmodel::htpkg::PkgBuf::from("app"),
+            "use".to_string(),
+            Default::default(),
+        );
+        let netrc = |name: &str, machines: &[&str]| {
+            let mut rc = env_credential(name, "UNUSED");
+            rc.def.present = Some(Presentation {
+                netrc: Some(hbuiltins::plugincredential::present::Netrc {
+                    machines: machines.iter().map(|m| m.to_string()).collect(),
+                    login: Deferred::new("${username}"),
+                    password: Deferred::new("${token}"),
+                }),
+                ..Presentation::default()
+            });
+            rc
+        };
+        check_presentation_collisions(&consumer, &[netrc("a", &["a.x"]), netrc("b", &["b.x"])])
+            .expect("two machines");
+        let err =
+            check_presentation_collisions(&consumer, &[netrc("a", &["a.x"]), netrc("b", &["A.X"])])
+                .expect_err("one machine");
+        assert!(
+            format!("{err:#}").contains(
+                "//app:use declares both //auth:a and //auth:b, and both present the netrc \
+                 machine `a.x`"
+            ),
+            "{err:#}"
+        );
+        let err = check_presentation_collisions(
+            &consumer,
+            &[env_credential("own", NETRC_ENV), netrc("b", &["b.x"])],
+        )
+        .expect_err("NETRC beside a merged netrc");
+        assert!(
+            format!("{err:#}").contains("//auth:own presents `NETRC` itself"),
+            "{err:#}"
+        );
     }
 
     /// A variable the aws helper sets, already on the mount: the same value

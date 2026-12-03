@@ -576,3 +576,141 @@ async fn a_404_with_a_credential_says_it_was_sent() -> anyhow::Result<()> {
     }
     assert_no_secret(&ws, &run)
 }
+
+/// `//auth:a` (login `ua`, token `<SECRET>-a`) presented as the netrc entry
+/// for `a_hosts`, `//auth:b` (`ub`, `<SECRET>-b`) for `b_hosts`, and one
+/// `http_fetch` per `(name, url)` in `//app`, each holding both.
+fn two_netrc_workspace(a_hosts: &str, b_hosts: &str, fetches: &[(&str, &str)]) -> Workspace {
+    let ws = Workspace::new();
+    let cred = |name: &str, user: &str, hosts: &str| {
+        format!(
+            r#"
+target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"username\":\"{user}\",\"token\":\"{SECRET}-{name}\"}}'"],
+           fields = {{"username": "username", "token": "token"}})],
+       present = heph.auth.netrc({hosts}))
+"#
+        )
+    };
+    ws.write_build_file(
+        "auth",
+        &[cred("a", "ua", a_hosts), cred("b", "ub", b_hosts)].concat(),
+    );
+    let app: String = fetches
+        .iter()
+        .map(|(name, url)| {
+            format!(
+                r#"
+target(name = "{name}", driver = "http_fetch", url = "{url}",
+       credentials = ["//auth:a", "//auth:b"], cache = False)
+"#
+            )
+        })
+        .collect();
+    ws.write_build_file("app", &app);
+    ws
+}
+
+/// A loopback server answering 200 to every request, and a channel of each
+/// request's `(Host, Authorization)` headers.
+fn serve_recording_hosts() -> (u16, std::sync::mpsc::Receiver<(String, String)>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { return };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+            let header = |name: &str| {
+                head.lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                            .map(|(_, v)| v.trim().to_string())
+                    })
+                    .unwrap_or_default()
+            };
+            let _sent = tx.send((header("host"), header("authorization")));
+            let _sent: std::io::Result<()> = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
+            );
+        }
+    });
+    (port, rx)
+}
+
+/// 6a: two netrc credentials covering two hosts work on one consumer: their
+/// presentations merge into one netrc, and each request sends the entry of
+/// the credential that covers its host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_netrc_credentials_for_two_hosts_each_send_their_own() -> anyhow::Result<()> {
+    let (port, seen) = serve_recording_hosts();
+    let ws = two_netrc_workspace(
+        r#"["127.0.0.1"]"#,
+        r#"["localhost"]"#,
+        &[
+            ("ip", &format!("http://127.0.0.1:{port}/x")),
+            ("name", &format!("http://localhost:{port}/x")),
+        ],
+    );
+    ws.run("//app:ip").await?;
+    ws.run("//app:name").await?;
+    let mut got: Vec<(String, String)> = seen.try_iter().collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            // base64("ua:<SECRET>-a")
+            (
+                format!("127.0.0.1:{port}"),
+                "Basic dWE6Q1JFRC1FUlJPUlMtU0VDUkVULTktYQ==".to_string()
+            ),
+            // base64("ub:<SECRET>-b")
+            (
+                format!("localhost:{port}"),
+                "Basic dWI6Q1JFRC1FUlJPUlMtU0VDUkVULTktYg==".to_string()
+            ),
+        ]
+    );
+    Ok(())
+}
+
+/// 6a: a 401 on a consumer holding two netrc credentials names the one whose
+/// entry was sent, and only that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_names_the_netrc_credential_that_was_sent() -> anyhow::Result<()> {
+    let url = format!("{}/x", serve_status("401 Unauthorized"));
+    let ws = two_netrc_workspace(r#"["localhost"]"#, r#"["127.0.0.1"]"#, &[("use", &url)]);
+    let run = failed(&ws).await;
+    let err = error(&run);
+    assert!(
+        err.starts_with("server refused credential //auth:b (HTTP 401)"),
+        "{err}"
+    );
+    assert!(!err.contains("//auth:a"), "{err}");
+    assert_no_secret(&ws, &run)
+}
+
+/// 6a: two netrc credentials covering one machine are refused before
+/// anything is acquired, naming both and the machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_machine_in_two_netrc_credentials_is_refused() -> anyhow::Result<()> {
+    let ws = two_netrc_workspace(
+        r#"["127.0.0.1", "localhost"]"#,
+        r#"["LOCALHOST"]"#,
+        &[("use", "http://127.0.0.1:1/x")],
+    );
+    let run = failed(&ws).await;
+    let err = error(&run);
+    assert!(
+        err.contains(
+            "//app:use declares both //auth:a and //auth:b, and both present the netrc machine \
+             `localhost`"
+        ),
+        "{err}"
+    );
+    assert_no_secret(&ws, &run)
+}

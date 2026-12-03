@@ -675,8 +675,21 @@ and `bases`, which is also the hermetic way to take one.
 ## `http_fetch`
 
 `http_fetch` downloads in-process too, so like the registry drivers it reads one
-presentation an HTTP client already understands: a netrc file, which
-`heph.auth.netrc([...])` writes at `0600` and points `NETRC` at.
+presentation an HTTP client already understands: a netrc file at `0600`, which
+`NETRC` points at.
+
+`heph.auth.netrc([...])` returns a typed presentation, `{"netrc": {machines,
+login, password}}`, not `{files, env}`, so heph knows which machines each
+credential covers and writes the file itself. A target naming several netrc
+credentials gets **one** merged netrc holding every credential's entries, in
+machine order, and each of them points `NETRC` at it, the way AWS credentials
+share one generated config. One machine in two
+of them is refused, naming both credentials and the machine: a request carries
+one identity. Each credential's own entries are also handed to the driver
+apart from the merged file, so `http_fetch` still says which credential a
+host's entry came from. A netrc written by hand as `files` plus `env.NETRC` is
+not merged: two of them still collide on `NETRC`, and one beside a
+`heph.auth.netrc` credential is refused, since it would shadow the merged file.
 
 ```python
 files = target(
@@ -708,7 +721,8 @@ share one entry. The rules are the registry drivers' rules:
 - **No `credentials` means anonymous.** The developer's own `~/.netrc` is never
   read. There is no `ambient_credentials` here.
 - **A host no credential covers is an error**, never an anonymous request, and
-  two credentials covering one host are refused. A netrc `default` entry covers
+  two credentials covering one host are refused. Two covering different hosts
+  share the one merged netrc. A netrc `default` entry covers
   no host. Honoring it would let a declaration written for one server
   authenticate a request to any other. The error says it was skipped.
 - **A credential that is not a netrc presentation is not consulted**, and the
@@ -915,6 +929,9 @@ forced under each and compare — which is a short CI script rather than a flag.
 - **Two credentials claiming one AWS profile** on the same consumer are refused
   too. Two AWS credentials with *different* profiles are not: they share one
   generated config, and both carry the same `AWS_CONFIG_FILE`.
+- **Two `heph.auth.netrc` credentials claiming one machine** are refused the same
+  way. With different machines they share one generated netrc, and both carry
+  the same `NETRC`.
 - **A credential named in `deps` or `tools`** is refused, located at that option:
   it would be run as an input and the target would run without the identity.
   `heph run //auth:c` is refused too: a credential is acquired for the targets

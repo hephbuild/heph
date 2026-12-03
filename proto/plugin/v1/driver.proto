@@ -109,6 +109,12 @@ message CredentialMount {
   // receives every env-presented value, so the marginal exposure is a file-only
   // credential a build step chose to `cat`.
   repeated string redact = 4;
+  // This credential's own netrc file (only its entries), when it presents as
+  // `heph.auth.netrc`; absent otherwise. `env.NETRC` points at the consumer's
+  // merged netrc, which holds every netrc credential's entries, so a driver
+  // that attributes a host to one credential reads this file instead (since
+  // ABI 0.22.1). Never hashed.
+  string netrc = 5;
 }
 
 message RunRequest {

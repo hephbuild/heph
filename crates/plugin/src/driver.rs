@@ -1628,6 +1628,15 @@ pub struct CredentialMount {
     /// corrupting ordinary output, so [`REDACT_MIN_LEN`] is a floor and is
     /// documented rather than hidden.
     pub redact: Vec<String>,
+    /// This credential's own netrc file, holding only its entries, when it
+    /// presents as `heph.auth.netrc`.
+    ///
+    /// `env["NETRC"]` is the consumer's **merged** netrc: every netrc
+    /// credential of one target shares one file, because `NETRC` names one
+    /// file. So a driver that needs to know which credential covers a host
+    /// (`http_fetch`, for its messages) reads this one instead. A path, never
+    /// material, and never hashed.
+    pub netrc: Option<std::path::PathBuf>,
 }
 
 /// The shortest material value worth scrubbing from a target's output.

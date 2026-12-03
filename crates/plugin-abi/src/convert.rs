@@ -1492,6 +1492,7 @@ pub fn credential_mount_to_pb(m: &hplugin::driver::CredentialMount) -> pb::Crede
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
         redact: m.redact.clone(),
+        netrc: m.netrc.as_ref().map(|p| p.to_string_lossy().into_owned()),
         ..Default::default()
     }
 }
@@ -1517,6 +1518,12 @@ pub fn credential_mount_from_pb(
             .map(std::path::PathBuf::from)
             .collect(),
         redact: m.redact,
+        // Absent from a host before 0.22.1 (and empty is absent): the driver
+        // then reads `env.NETRC`.
+        netrc: m
+            .netrc
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from),
     })
 }
 
@@ -3144,6 +3151,26 @@ mod tests {
         let mut args = BTreeMap::new();
         args.insert("goos".to_string(), "linux".to_string());
         Addr::new(PkgBuf::from(pkg), name.to_string(), args)
+    }
+
+    /// 0.22.1: a credential mount's own netrc crosses; absent (a 0.22.0
+    /// host) or empty reads as none, so the driver falls back to `NETRC`.
+    #[test]
+    fn a_credential_mounts_own_netrc_crosses() {
+        let m = hplugin::driver::CredentialMount {
+            addr: addr("auth", "c"),
+            netrc: Some(std::path::PathBuf::from("/creds/__auth__c/netrc")),
+            ..Default::default()
+        };
+        let back = credential_mount_from_pb(credential_mount_to_pb(&m)).expect("decode");
+        assert_eq!(back, m);
+        for absent in [None, Some(String::new())] {
+            let pb = pb::CredentialMount {
+                netrc: absent,
+                ..credential_mount_to_pb(&m)
+            };
+            assert_eq!(credential_mount_from_pb(pb).expect("decode").netrc, None);
+        }
     }
 
     #[test]

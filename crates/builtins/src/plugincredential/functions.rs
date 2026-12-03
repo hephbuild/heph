@@ -89,6 +89,14 @@ pub(crate) fn presentation_ty() -> ParamType {
         ("env", str_map()),
         ("files", str_map()),
         ("helper", helper_ty()),
+        (
+            "netrc",
+            ParamType::strukt(vec![
+                ("machines", strs()),
+                ("login", ParamType::String),
+                ("password", ParamType::String),
+            ]),
+        ),
     ])
 }
 
@@ -692,29 +700,34 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::optional("login", ParamType::String, s("${username}")),
                 Param::optional("password", ParamType::String, s("${token}")),
             ],
-            "Present the credential as a `0600` netrc file plus `NETRC` pointing at \
-             it. The fallback of last resort: no callback and no expiry field, so it is \
-             a snapshot. It is here because Go's module fetch over HTTPS honours it, \
-             and private Go modules otherwise have no credential path at all. It is \
-             also what `http_fetch` reads: the entry naming the URL's host is sent as \
-             basic auth. Each material field in `login` and `password` is written as \
-             `${netrc:<field>}`, so a value that is not one netrc token (empty, holding \
-             whitespace, or starting with `\"`) is refused when presented, naming the \
-             field and never the value.",
+            "Present the credential as netrc entries, one per machine, in a `0600` \
+             netrc file plus `NETRC` pointing at it. Every netrc credential of one \
+             target shares that file, so a target can hold one per host; two covering \
+             the same machine are refused. The fallback of last resort: no callback \
+             and no expiry field, so it is a snapshot. It is here because Go's module \
+             fetch over HTTPS honours it, and private Go modules otherwise have no \
+             credential path at all. It is also what `http_fetch` reads: the entry \
+             naming the URL's host is sent as basic auth. Each material field in \
+             `login` and `password` is written as `${netrc:<field>}`, so a value that \
+             is not one netrc token (empty, holding whitespace, or starting with `\"`) \
+             is refused when presented, naming the field and never the value.",
             |args| {
                 let machines = positional_strings(args, "netrc", "`machines`")?;
                 let login = opt_str(args, "login").unwrap_or_else(|| "${username}".to_string());
                 let password = opt_str(args, "password").unwrap_or_else(|| "${token}".to_string());
                 let login = as_netrc_tokens("login", &login)?;
                 let password = as_netrc_tokens("password", &password)?;
-                let body = machines
-                    .iter()
-                    .map(|m| format!("machine {m} login {login} password {password}\n"))
-                    .collect::<String>();
-                Ok(map(vec![
-                    ("files", map(vec![("netrc", s(body))])),
-                    ("env", map(vec![("NETRC", s("${file:netrc}"))])),
-                ]))
+                Ok(map(vec![(
+                    "netrc",
+                    map(vec![
+                        (
+                            "machines",
+                            Value::List(machines.into_iter().map(Value::String).collect()),
+                        ),
+                        ("login", s(login)),
+                        ("password", s(password)),
+                    ]),
+                )]))
             },
         ),
     ]
@@ -1204,15 +1217,61 @@ mod tests {
     }
 
     #[test]
-    fn the_netrc_body_is_one_line_per_machine() {
+    fn netrc_is_a_typed_presentation_of_every_machine() {
         let v = call("netrc", vec![list(&["a.corp", "b.corp"])], &[]).expect("call");
         let p = Presentation::parse(&v).expect("parse");
-        assert_eq!(
-            p.files.get("netrc").map(|d| d.raw()),
-            Some(
-                "machine a.corp login ${netrc:username} password ${netrc:token}\nmachine b.corp login ${netrc:username} password ${netrc:token}\n"
-            )
+        let n = p.netrc.expect("a typed netrc presentation");
+        assert_eq!(n.machines, ["a.corp", "b.corp"]);
+        assert_eq!(n.login.raw(), "${netrc:username}");
+        assert_eq!(n.password.raw(), "${netrc:token}");
+        // The host owns the file and `NETRC`: the preset writes neither.
+        assert!(
+            p.files.is_empty() && p.env.is_empty(),
+            "{:?}",
+            (p.files, p.env)
         );
+    }
+
+    /// A hand-written `netrc` presentation is checked on the declaration: a
+    /// machine that is not one token, none at all, or `NETRC` / a `netrc`
+    /// file of its own beside it.
+    #[test]
+    fn a_typed_netrc_is_checked_where_it_is_declared() {
+        let netrc = |machines: &[&str]| {
+            map(vec![
+                ("machines", list(machines)),
+                ("login", s("${username}")),
+                ("password", s("${token}")),
+            ])
+        };
+        for (v, want) in [
+            (
+                map(vec![("netrc", netrc(&["a corp"]))]),
+                "netrc machine \"a corp\" holds whitespace",
+            ),
+            (
+                map(vec![("netrc", netrc(&[]))]),
+                "at least one entry in `machines`",
+            ),
+            (
+                map(vec![
+                    ("netrc", netrc(&["a.corp"])),
+                    ("env", map(vec![("NETRC", s("/x"))])),
+                ]),
+                "`NETRC` in `env` beside `netrc`",
+            ),
+            (
+                map(vec![
+                    ("netrc", netrc(&["a.corp"])),
+                    ("files", map(vec![("netrc", s("x"))])),
+                ]),
+                "a `files` entry named `netrc` beside `netrc`",
+            ),
+        ] {
+            let err = Presentation::parse(&v).expect_err(want);
+            assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+        }
+        Presentation::parse(&map(vec![("netrc", netrc(&["a.corp"]))])).expect("well-formed");
     }
 
     /// 3d: each material field in `login`/`password` becomes a netrc token the
@@ -1226,10 +1285,13 @@ mod tests {
             &[("login", s("ci-${user}")), ("password", s("$${token}"))],
         )
         .expect("call");
-        let p = Presentation::parse(&v).expect("parse");
+        let n = Presentation::parse(&v)
+            .expect("parse")
+            .netrc
+            .expect("netrc");
         assert_eq!(
-            p.files.get("netrc").map(|d| d.raw()),
-            Some("machine a.corp login ci-${netrc:user} password $${token}\n")
+            (n.login.raw(), n.password.raw()),
+            ("ci-${netrc:user}", "$${token}")
         );
         for (param, value, want) in [
             ("login", "my user", "`login` holds whitespace"),
