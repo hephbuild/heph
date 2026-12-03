@@ -2287,12 +2287,12 @@ impl Driver {
             for input in inputs {
                 if let Some(m) = dep_members_of(&input.origin_id).next() {
                     let list_path = m.require_list_path()?;
-                    let managed_list_f = std::fs::File::open(list_path).with_context(|| {
-                        format!("open dep list file {:?} of {}", list_path, input.r#ref)
-                    })?;
+                    // Never the list's path: its name carries the origin id (O1).
+                    let managed_list_f = std::fs::File::open(list_path)
+                        .with_context(|| format!("open the dep list of {}", input.r#ref))?;
                     for line in std::io::BufReader::new(managed_list_f).lines() {
-                        let line = line
-                            .with_context(|| format!("read line from dep list {:?}", list_path))?;
+                        let line =
+                            line.with_context(|| format!("read the dep list of {}", input.r#ref))?;
                         if line.is_empty() {
                             continue;
                         }
@@ -2401,16 +2401,14 @@ impl Driver {
                         }
                     }
                     let list_path = m.require_list_path()?;
+                    // Never the list's path: its name carries the origin id (O1).
                     let list_f = std::fs::File::open(list_path).with_context(|| {
-                        format!(
-                            "open tool list {:?} of {} (group={group})",
-                            list_path, input.r#ref
-                        )
+                        format!("open the tool list of {} (group={group})", input.r#ref)
                     })?;
                     let mut any = false;
                     for line in std::io::BufReader::new(list_f).lines() {
-                        let file_path = line
-                            .with_context(|| format!("read line from tool list {:?}", list_path))?;
+                        let file_path =
+                            line.with_context(|| format!("read the tool list of {}", input.r#ref))?;
                         if file_path.is_empty() {
                             continue;
                         }

@@ -365,8 +365,9 @@ fn dep_files(req: &ManagedRunRequest<'_, '_>, origin_id: &str) -> anyhow::Result
 /// per line (see `driver_managed.rs::list_path_for`), blank lines skipped.
 fn read_dep_list(m: &ManagedRunInput) -> anyhow::Result<Vec<PathBuf>> {
     let list_path = m.require_list_path()?;
+    // Never the list's path: its name carries the origin id (O1).
     let content = std::fs::read_to_string(list_path)
-        .with_context(|| format!("read dep list {list_path:?}"))?;
+        .with_context(|| format!("read the dep list of {}", m.input.source_addr.format()))?;
     Ok(content
         .lines()
         .filter(|l| !l.is_empty())

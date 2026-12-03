@@ -51,6 +51,7 @@ impl ManagedRunInput {
     /// run's blocking job, or reads the list there through [`DepList`].
     pub fn listed_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
         read_listed_paths(self.require_list_path()?)
+            .with_context(|| format!("dep {}", self.input.source_addr.format()))
     }
 }
 
@@ -90,7 +91,7 @@ pub fn single_dep_file(inputs: &[ManagedRunInput], origin: &str) -> anyhow::Resu
 impl DepList {
     /// Every path the list names (see [`ManagedRunInput::listed_paths`]).
     pub fn paths(&self) -> anyhow::Result<Vec<PathBuf>> {
-        read_listed_paths(&self.list)
+        read_listed_paths(&self.list).with_context(|| format!("dep {}", self.producer))
     }
 
     /// The one file the list names. None, or several, have no defensible
@@ -120,9 +121,11 @@ impl DepList {
 
 /// The paths the list file at `list` names: one absolute materialized path
 /// per line, blank lines skipped. Blocking IO.
+///
+/// The error never names the file: its name carries the input's origin id,
+/// which is internal correlation (O1). A caller names the producer.
 pub fn read_listed_paths(list: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let content = fs::read_to_string(list)
-        .with_context(|| format!("read staged file list {}", list.display()))?;
+    let content = fs::read_to_string(list).context("read the staged file list")?;
     Ok(content
         .lines()
         .filter(|l| !l.is_empty())

@@ -126,15 +126,13 @@ impl DepGroups {
             else {
                 continue;
             };
-            // Named by its producer: the origin id is internal correlation (O1).
-            let f = std::fs::File::open(list_path).with_context(|| {
-                format!(
-                    "open dep list {list_path:?} of {}",
-                    m.input.source_addr.format()
-                )
-            })?;
+            // Named by its producer, never by the list's path, whose name
+            // carries the origin id: that id is internal correlation (O1).
+            let producer = m.input.source_addr.format();
+            let f = std::fs::File::open(list_path)
+                .with_context(|| format!("open the dep list of {producer}"))?;
             for line in std::io::BufReader::new(f).lines() {
-                let line = line.with_context(|| format!("read dep list {list_path:?}"))?;
+                let line = line.with_context(|| format!("read the dep list of {producer}"))?;
                 if !line.is_empty() {
                     out.push(line);
                 }
