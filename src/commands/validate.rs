@@ -429,11 +429,15 @@ impl Validate {
                 .codegen_copy_overlaps(rs.clone(), &overlap_matcher, discovery.clone())
                 .await;
 
-            // 3. The codegen checks (whole-workspace runs only).
+            // 3. The codegen checks (whole-workspace runs only). Their walk
+            //    is never short, and so fails on every package the other
+            //    walks skip: each one is a problem of its own, unless
+            //    `--fail-fast` (the walks run complete) stops at the first.
             let codegen = if scoped {
                 CodegenFindings::default()
             } else {
-                codegen_findings(engine, rs, root).await
+                let fail_fast = matches!(discovery, Discovery::Complete);
+                codegen_findings(engine, rs, root, fail_fast).await
             };
             let CodegenFindings {
                 failures: gitignore_res,
@@ -526,23 +530,24 @@ impl Validate {
                 Problem::Walked(w) if crate::commands::errors::is_cancelled(&w.error) => {
                     stopped = true;
                 }
-                Problem::Walked(Walked { check, at, error }) => {
-                    // A walk's failure without its target: the innermost
-                    // target its frames name.
-                    let at = at.or_else(|| {
-                        hplugin::diagnostic::innermost_stage_frame(&error).map(|s| s.addr.clone())
-                    });
-                    shown.push(match at {
-                        Some(at) => {
-                            let rec =
-                                crate::engine::failure_record_of(&self.engine, rs, &at, &error)
-                                    .await;
-                            Shown {
-                                check,
-                                stage: Some(rec.diagnostic.stage),
-                                what: What::Record(Box::new(rec)),
-                            }
-                        }
+                Problem::Walked(w) => {
+                    // Without a target it was entered through, the culprit
+                    // its chain names: a file that did not evaluate while a
+                    // complete walk scanned a package (EVAL-11), which no
+                    // target led into.
+                    let rec = match w.entry() {
+                        Some(at) => Some(
+                            crate::engine::failure_record_of(&self.engine, rs, at, &w.error).await,
+                        ),
+                        None => crate::engine::walk_failure_record(rs, &w.error),
+                    };
+                    let Walked { check, error, .. } = w;
+                    shown.push(match rec {
+                        Some(rec) => Shown {
+                            check,
+                            stage: Some(rec.diagnostic.stage),
+                            what: What::Record(Box::new(rec)),
+                        },
                         None => Shown {
                             check,
                             stage: None,
@@ -616,14 +621,23 @@ impl Default for CodegenFindings {
 /// commit decides, and a line whose target is missing is stale because no def
 /// emits it. Everything else `codegen status` lists is local to this checkout
 /// and only warned about; `validate` reads and settles nothing.
+///
+/// A walk that cannot read the whole workspace fails the stale-section
+/// check: at its first failure under `fail_fast`, else with every failure,
+/// one [`MultiError`] member each.
 pub async fn codegen_findings(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
     root: &Path,
+    fail_fast: bool,
 ) -> CodegenFindings {
     let failures: anyhow::Result<Vec<String>> = async {
         let entries = Arc::clone(engine)
-            .codegen_copy_gitignore_patterns(rs.clone(), &Matcher::TreeOutputTo(PkgBuf::from("")))
+            .codegen_copy_gitignore_patterns(
+                rs.clone(),
+                &Matcher::TreeOutputTo(PkgBuf::from("")),
+                fail_fast,
+            )
             .await?;
         let existing = crate::commands::tool::codegen::read_gitignore(root)?;
         // No codegen target and no section to keep fresh: a workspace that
@@ -715,6 +729,22 @@ struct Walked {
     error: anyhow::Error,
 }
 
+impl Walked {
+    /// The target the walk entered its error through: the one it met it at,
+    /// else the innermost target the error's stage frames name. An error
+    /// with one is drawn with how the request reached its culprit
+    /// ([`failure_record_of`](crate::engine::failure_record_of): the
+    /// record's path, and for a file that did not evaluate, the "evaluated
+    /// while looking up …" row); one with none is a package scan's
+    /// ([`walk_failure_record`](crate::engine::walk_failure_record)), drawn
+    /// with neither.
+    fn entry(&self) -> Option<&Addr> {
+        self.at
+            .as_ref()
+            .or_else(|| hplugin::diagnostic::innermost_stage_frame(&self.error).map(|s| &s.addr))
+    }
+}
+
 /// `problems`, in order, with the walked errors deduped
 /// ([`dedupe_by_cause`]) and each finding kept. A walked problem keeps the
 /// place and the check of its first arrival, and the target and error of
@@ -735,8 +765,12 @@ fn dedupe_problems(problems: Vec<Problem>) -> Vec<Problem> {
         }
     }
     let kept = {
-        let errs: Vec<&anyhow::Error> = walked.iter().flatten().map(|w| &w.error).collect();
-        dedupe_by_cause(&errs)
+        let arrivals: Vec<(&anyhow::Error, bool)> = walked
+            .iter()
+            .flatten()
+            .map(|w| (&w.error, w.entry().is_some()))
+            .collect();
+        dedupe_by_cause(&arrivals)
     };
     for (first, chosen) in kept {
         let Some(check) = walked.get(first).and_then(Option::as_ref).map(|w| w.check) else {
@@ -859,29 +893,45 @@ fn problem_key(e: &anyhow::Error, at: usize) -> ProblemKey {
 /// [`ProblemKey`]. The link walk reaches a broken target from each target
 /// that depends on it, and the other checks walk the workspace again, so one
 /// cause arrives once per path. Each problem keeps the place of its first
-/// arrival in `errs` and the shortest chain it arrived with, which is the
-/// culprit's own error when the walk reached it: one `(first, chosen)` pair
-/// of indexes into `errs` per problem, in order of first arrival.
-fn dedupe_by_cause(errs: &[&anyhow::Error]) -> Vec<(usize, usize)> {
-    // Every key is made while all of `errs` is alive (borrowed), so two
+/// arrival in `arrivals`, and the arrival that says most about it:
+/// - one entered through a target (each arrival's `bool`,
+///   [`Walked::entry`]) over one entered through none, whatever their
+///   order: only it draws how the request reached the culprit. A package
+///   scan reaches a file that did not evaluate through no target, with a
+///   shorter chain than the link walk's arrival through the target that
+///   looked it up;
+/// - among those equal on that, the shortest chain, which is the culprit's
+///   own error when the walk reached it.
+///
+/// One `(first, chosen)` pair of indexes into `arrivals` per problem, in
+/// order of first arrival.
+fn dedupe_by_cause(arrivals: &[(&anyhow::Error, bool)]) -> Vec<(usize, usize)> {
+    // Every key is made while all of `arrivals` is alive (borrowed), so two
     // errors' causes have one address only when they are one object:
     // comparing an `Object` cause compares objects, never freed memory.
-    let keys: Vec<(ProblemKey, usize)> = errs
+    // An arrival's rank, lowest kept: entered through a target first, then
+    // the shortest chain.
+    let keys: Vec<(ProblemKey, (bool, usize))> = arrivals
         .iter()
         .enumerate()
-        .map(|(i, e)| (problem_key(e, i), crate::hmemoizer::frames(e).len()))
+        .map(|(i, &(e, entered))| {
+            (
+                problem_key(e, i),
+                (!entered, crate::hmemoizer::frames(e).len()),
+            )
+        })
         .collect();
-    // Per problem: where it first arrived, which arrival is kept, its depth.
-    let mut kept: Vec<(usize, usize, usize)> = Vec::with_capacity(errs.len());
+    // Per problem: where it first arrived, which arrival is kept, its rank.
+    let mut kept: Vec<(usize, usize, (bool, usize))> = Vec::with_capacity(arrivals.len());
     let mut seen: std::collections::HashMap<ProblemKey, usize> =
-        std::collections::HashMap::with_capacity(errs.len());
-    for (i, (key, depth)) in keys.into_iter().enumerate() {
+        std::collections::HashMap::with_capacity(arrivals.len());
+    for (i, (key, rank)) in keys.into_iter().enumerate() {
         match seen.get(&key).and_then(|&k| kept.get_mut(k)) {
-            Some(k) if depth < k.2 => (k.1, k.2) = (i, depth),
+            Some(k) if rank < k.2 => (k.1, k.2) = (i, rank),
             Some(_) => {}
             None => {
                 seen.insert(key, kept.len());
-                kept.push((i, i, depth));
+                kept.push((i, i, rank));
             }
         }
     }
@@ -1263,6 +1313,61 @@ mod tests {
         assert_eq!(w.check, Check::Link, "the first arrival's check");
         assert_eq!(w.at, None, "the kept arrival's target");
         assert_eq!(hcore::hmemoizer::frames(&w.error).len(), 2);
+    }
+
+    /// One file that did not evaluate, reached by the link walk through a
+    /// target and by a package scan through none, is one problem, and the
+    /// arrival kept is the one entered through a target, whichever came
+    /// first and however much shorter the scan's chain is: only it draws
+    /// how the request reached the file ("evaluated while looking up …",
+    /// V1's `validate::validate_box_is_runs_box_less_its_took_down_row`).
+    #[test]
+    fn dedupe_keeps_the_arrival_entered_through_a_target() {
+        use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage};
+        let at = SourceLoc::checked("b/BUILD".to_owned(), 1, 5).expect("location");
+        let cause = hcore::hmemoizer::nest(
+            anyhow::Error::new(Diagnostic::new(Stage::Eval, "boom").with_location(at)).context(
+                hplugin::error::FileEvalFailed {
+                    file: "b/BUILD".into(),
+                },
+            ),
+        );
+        let top = parse_addr("//a:top").expect("addr");
+        let arrivals = || {
+            let again = hcore::hmemoizer::share(&cause).expect("a nested error is shared");
+            let looked_up = Problem::Walked(Walked {
+                check: Check::Link,
+                at: Some(top.clone()),
+                error: staged(
+                    staged(again, Boundary::GetSpec, "//b:missing"),
+                    Boundary::Link,
+                    "//a:top",
+                ),
+            });
+            let scanned = Problem::Walked(Walked {
+                check: Check::Gitignore,
+                at: None,
+                error: hcore::hmemoizer::share(&cause).expect("a nested error is shared"),
+            });
+            (looked_up, scanned)
+        };
+        let (looked_up, scanned) = arrivals();
+        let (again_looked_up, again_scanned) = arrivals();
+        for (order, problems, first) in [
+            ("looked up first", vec![looked_up, scanned], Check::Link),
+            (
+                "scanned first",
+                vec![again_scanned, again_looked_up],
+                Check::Gitignore,
+            ),
+        ] {
+            let kept = super::dedupe_problems(problems);
+            let [Problem::Walked(w)] = kept.as_slice() else {
+                panic!("{order}: one problem: {kept:#?}");
+            };
+            assert_eq!(w.check, first, "{order}: the first arrival's check");
+            assert_eq!(w.at.as_ref(), Some(&top), "{order}: the looked-up arrival");
+        }
     }
 
     /// A walk's aggregate failure is one problem per member, never one

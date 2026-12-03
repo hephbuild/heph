@@ -15,7 +15,7 @@ use crate::engine::request_state::FailFastStopped;
 use crate::hmemoizer::{chain_frames, downcast_chain_ref};
 use crate::htaddr::Addr;
 use crate::tui::color::stderr_color_enabled as color_enabled;
-use crate::tui::failure_report::{RenderCtx, RenderMode, render_box};
+use crate::tui::failure_report::{RenderCtx, RenderMode, gap_rows, render_box};
 use crate::tui::session::SessionSlot;
 use crate::tui::text::{Redact, WorkspaceRel, message};
 
@@ -78,9 +78,10 @@ fn render_failures<'a>(
 fn render_incomplete(
     report: &crate::engine::discovery::GapReport,
     after_failures: bool,
-    color: bool,
+    ctx: &RenderCtx,
 ) -> String {
     use crate::engine::discovery::Stage;
+    let color = ctx.color;
     let bang = if color {
         format!("{}", "!".yellow())
     } else {
@@ -95,12 +96,18 @@ fn render_incomplete(
                 format!("provider {}", group.provider)
             };
             // The stage is the fact: a listing that failed lost the
-            // provider's whole listing, so the scope's words are not read.
+            // provider's whole listing, so the scope is not shown.
             for example in &group.examples {
-                out.push_str(&format!(
-                    "  {who} could not list packages: {}\n",
-                    example.cause
-                ));
+                let rows = gap_rows(&example.record, example.own, ctx);
+                let mut rows = rows.iter();
+                out.push_str(&format!("  {who} could not list packages"));
+                match rows.next() {
+                    Some(first) => out.push_str(&format!(": {first}\n")),
+                    None => out.push('\n'),
+                }
+                for row in rows {
+                    out.push_str(&format!("    {row}\n"));
+                }
             }
             let more = group.count.saturating_sub(group.examples.len());
             if more > 0 {
@@ -121,13 +128,24 @@ fn render_incomplete(
         ));
         let scopes: Vec<String> = group.examples.iter().map(|e| e.scope.to_string()).collect();
         let width = scopes.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+        // Every row after the first sits under the first, past the scope.
+        let under = " ".repeat(6 + width + 3);
         for (example, scope) in group.examples.iter().zip(&scopes) {
             let scope = if color {
                 format!("{scope:<width$}").dim().to_string()
             } else {
                 format!("{scope:<width$}")
             };
-            out.push_str(&format!("      {scope}   {}\n", example.cause));
+            let rows = gap_rows(&example.record, example.own, ctx);
+            let mut rows = rows.iter();
+            out.push_str(&format!("      {scope}"));
+            match rows.next() {
+                Some(first) => out.push_str(&format!("   {first}\n")),
+                None => out.push('\n'),
+            }
+            for row in rows {
+                out.push_str(&format!("{under}{row}\n"));
+            }
         }
         let more = group.count.saturating_sub(group.examples.len());
         if more > 0 {
@@ -288,7 +306,12 @@ impl IncompleteSelection {
             .as_ref()
             .and_then(|c| render_anyhow_in(c, color, rel))
             .unwrap_or_default();
-        out.push_str(&render_incomplete(&self.report, false, color));
+        let ctx = RenderCtx {
+            color,
+            rel: rel.clone(),
+            ..RenderCtx::default()
+        };
+        out.push_str(&render_incomplete(&self.report, false, &ctx));
         out
     }
 
@@ -796,7 +819,14 @@ impl FailedTargets {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&render_incomplete(report, true, color));
+            out.push_str(&render_incomplete(
+                report,
+                true,
+                &RenderCtx {
+                    color,
+                    ..self.boxes.clone()
+                },
+            ));
         }
         out
     }
@@ -1538,11 +1568,72 @@ mod tests {
         gaps
     }
 
+    /// S1: an example is its record's rows, as a box draws them, never the
+    /// error's chain: a skip another target or a file caused names it (`in
+    /// //c:z`) unless its location is in that file, then says where, each
+    /// row under the first.
+    #[test]
+    fn an_incomplete_example_is_its_records_rows() {
+        use crate::engine::discovery::Stage;
+        let gaps = crate::engine::Gaps::new("//...");
+        let mut in_file = gap_rec("Variable `undefined_one` not found");
+        in_file.file = Some("c/BUILD".into());
+        in_file.diagnostic.location = Some(hcore::diagnostic::SourceLoc {
+            file: "c/BUILD".into(),
+            at: Some(hcore::diagnostic::LineCol { line: 1, col: 5 }),
+            stale: false,
+        });
+        in_file.location_is_culprit_file = true;
+        gaps.record_example(
+            Stage::Spec,
+            "buildfile",
+            target_scope("//d:y"),
+            in_file,
+            false,
+        );
+        let mut in_target = gap_rec("exit status 1");
+        in_target.addr = Some("//c:z".into());
+        in_target.diagnostic.hints = vec![hcore::diagnostic::Hint::new(
+            hcore::diagnostic::HintKind::DidYouMean,
+            "//c:zz",
+        )];
+        gaps.record_example(
+            Stage::Spec,
+            "buildfile",
+            target_scope("//d:x"),
+            in_target,
+            false,
+        );
+        gaps.record_example(
+            Stage::Spec,
+            "buildfile",
+            target_scope("//a:top"),
+            gap_rec("target not found: //b:nope"),
+            true,
+        );
+        let block = render_incomplete(&gaps.report(), false, &RenderCtx::default());
+        assert_eq!(
+            block.lines().take(9).collect::<Vec<_>>(),
+            [
+                "! selection incomplete: 3 skipped while matching `//...`",
+                "  3 targets could not be loaded (provider buildfile)",
+                "      //a:top   target not found: //b:nope",
+                "      //d:x     exit status 1",
+                "                in //c:z",
+                "                did you mean `//c:zz`?",
+                "      //d:y     Variable `undefined_one` not found",
+                "                at c/BUILD:1:5",
+                "  Targets that matched were still processed; 3 targets could not be checked \
+                 against the selector, so they may also have matched.",
+            ]
+        );
+    }
+
     #[test]
     fn incomplete_selection_groups_by_stage_and_provider_and_caps_examples() {
         let report = some_gaps().report();
         assert_eq!(
-            render_incomplete(&report, false, false),
+            render_incomplete(&report, false, &RenderCtx::default()),
             "! selection incomplete: 8 skipped while matching `label(nix) && //...`\n\
              \x20 1 package could not be read\n\
              \x20     //broken   BUILD: syntax error\n\
@@ -1569,11 +1660,13 @@ mod tests {
     fn package_listing_failure_is_its_own_sentence_and_not_counted() {
         use crate::engine::discovery::Stage;
         let gaps = crate::engine::Gaps::new("//...");
+        let mut go_env = gap_rec("go env: not found");
+        go_env.causes = vec!["exec: `go`".into()];
         gaps.record_example(
             Stage::Packages,
             "go",
             crate::engine::discovery::GapScope::Listing,
-            gap_rec("go env: not found"),
+            go_env,
             true,
         );
         gaps.record_example(
@@ -1584,25 +1677,27 @@ mod tests {
             true,
         );
         let only_listings = gaps.report();
+        let ctx = RenderCtx::default();
         assert_eq!(
-            render_incomplete(&only_listings, false, false)
+            render_incomplete(&only_listings, false, &ctx)
                 .lines()
-                .take(3)
+                .take(4)
                 .collect::<Vec<_>>(),
             [
                 "! selection incomplete while matching `//...`",
                 "  a provider could not list packages: permission denied",
                 "  provider go could not list packages: go env: not found",
+                "    - exec: `go`",
             ]
         );
         // PV-5: what the failed listings cost, with no double negative.
         assert!(
-            render_incomplete(&only_listings, false, false).contains(
+            render_incomplete(&only_listings, false, &ctx).contains(
                 "\n  Targets that matched were still processed; 2 package listings failed, so \
                  the packages under them are not in this selection.\n"
             ),
             "{}",
-            render_incomplete(&only_listings, false, false)
+            render_incomplete(&only_listings, false, &ctx)
         );
         gaps.record_example(
             Stage::Spec,
@@ -1698,7 +1793,7 @@ mod tests {
         // STAGE-04: and the block they are reported in says nothing ran.
         let report = gaps.report();
         assert!(report.nothing_matched);
-        let block = render_incomplete(&report, false, false);
+        let block = render_incomplete(&report, false, &RenderCtx::default());
         assert!(
             block.contains("\n  No target matched, so nothing ran.\n  Fix the cause"),
             "{block}"

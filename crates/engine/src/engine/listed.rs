@@ -298,12 +298,13 @@ impl Engine {
                 Ok(None) => continue,
                 Err(e) => match gaps {
                     Some(gaps) if !is_cancellation(rs, &e) => {
+                        let provider = provider_of(&e).to_owned();
                         gaps.record(
                             rs,
                             Stage::Spec,
-                            provider_of(&e),
+                            &provider,
                             GapScope::Target(addr.clone()),
-                            &e,
+                            e,
                         );
                         continue;
                     }
@@ -329,7 +330,7 @@ impl Engine {
                                 Stage::Def,
                                 &spec.provider,
                                 GapScope::Target(addr.clone()),
-                                &e,
+                                e,
                             );
                             None
                         }

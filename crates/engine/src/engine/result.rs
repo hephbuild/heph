@@ -2577,6 +2577,19 @@ pub async fn failure_record_of(
     culprit_record(rs, addr, e, &culprit, &entry, &path)
 }
 
+/// [`failure_record_of`] for a failure a walk met at no target: scanning a
+/// package (`heph validate`'s complete walk, EVAL-11). Blamed only on the
+/// culprit its chain names, as a keep-going walk's skip of no target is
+/// ([`gap_record`]), and given no path: no target led into it. `None` when
+/// the chain names no culprit. Recorded nowhere.
+pub fn walk_failure_record(
+    rs: &RequestState,
+    e: &anyhow::Error,
+) -> Option<hcore::failure::FailureRecord> {
+    culprit_on_chain(e)?;
+    Some(gap_record(rs, None, e).0)
+}
+
 /// The record a keep-going walk keeps for `e`, which skipped the target
 /// `at`, or a package or a provider's listing (`None`), with whether the
 /// failure is the skipped scope's own (S1): what the incomplete-selection

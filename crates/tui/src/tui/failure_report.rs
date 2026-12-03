@@ -267,6 +267,55 @@ fn walk_rows(walk: &CredentialWalkData, ctx: &RenderCtx) -> Vec<String> {
     rows
 }
 
+/// The rows under a box's header that say what failed: the message's lines,
+/// left out when the header's status says it; its causes, one `- ` row
+/// each, then `+N more`; an abandoned run's row; a credential's walk.
+fn message_rows(rec: &FailureRecord, ctx: &RenderCtx) -> Vec<String> {
+    let mut rows = Vec::new();
+    if let Some(shown) = shown_message(rec) {
+        let msg = message(shown, &ctx.redact, &ctx.rel);
+        rows.extend(msg.lines().map(str::to_owned));
+    }
+    for cause in &rec.causes {
+        rows.push(format!("- {}", message(cause, &ctx.redact, &ctx.rel)));
+    }
+    if rec.more_causes > 0 {
+        rows.push(format!("+{} more", rec.more_causes));
+    }
+    if rec.timed_out.as_ref().is_some_and(|t| t.abandoned) {
+        rows.push(hcore::failure::ABANDONED.to_owned());
+    }
+    if let Some(walk) = &rec.credential_walk {
+        rows.extend(walk_rows(walk, ctx));
+    }
+    rows
+}
+
+/// What the incomplete-selection block shows for one skipped scope, one
+/// row each, from the record a box would draw for it (S1): the header's
+/// status when there is one, the box's [`message_rows`]; when the failure is
+/// not the scope's `own`, `in <culprit>`, unless the location below names
+/// the culprit's own file; the location as `at <file>:<line>:<col>`; then
+/// every hint. Never the error's chain: the block's first column names the
+/// scope, and the record's message is what went wrong.
+pub fn gap_rows(rec: &FailureRecord, own: bool, ctx: &RenderCtx) -> Vec<String> {
+    let mut rows: Vec<String> = status(rec).into_iter().collect();
+    rows.extend(message_rows(rec, ctx));
+    let d = &rec.diagnostic;
+    let located_in_culprit = rec.file.is_some() && rec.location_is_culprit_file;
+    if !own && !located_in_culprit && (rec.addr.is_some() || rec.file.is_some()) {
+        rows.push(format!("in {}", culprit_name(rec, ctx)));
+    }
+    if let Some(loc) = &d.location {
+        rows.push(format!(
+            "at {}",
+            message(&loc.to_string(), &ctx.redact, &ctx.rel)
+        ));
+    }
+    rows.extend(d.hints.iter().map(|h| hint_text(h, ctx)));
+    rows
+}
+
 /// One failure's box, ending in a newline. See the module docs for the
 /// layout:
 /// 1. the header, `✗ //t · exit status 1` (or `✗ d/BUILD`);
@@ -289,25 +338,8 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let status = status(rec);
     b.header(&culprit_name(rec, ctx), status.as_deref());
 
-    if let Some(shown) = shown_message(rec) {
-        let msg = message(shown, &ctx.redact, &ctx.rel);
-        for line in msg.lines() {
-            b.row(line);
-        }
-    }
-    for cause in &rec.causes {
-        b.row(&format!("- {}", message(cause, &ctx.redact, &ctx.rel)));
-    }
-    if rec.more_causes > 0 {
-        b.row(&format!("+{} more", rec.more_causes));
-    }
-    if rec.timed_out.as_ref().is_some_and(|t| t.abandoned) {
-        b.row(hcore::failure::ABANDONED);
-    }
-    if let Some(walk) = &rec.credential_walk {
-        for row in walk_rows(walk, ctx) {
-            b.row(&row);
-        }
+    for row in message_rows(rec, ctx) {
+        b.row(&row);
     }
 
     let mut attached = None;

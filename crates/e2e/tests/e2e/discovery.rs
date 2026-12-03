@@ -368,7 +368,15 @@ async fn list_packages_error_is_its_own_sentence() -> anyhow::Result<()> {
         ),
         "{block}"
     );
-    for gone in ["1 skipped", "package listing", "all packages"] {
+    // S1: the record's rows, never an engine frame of the error's chain.
+    for gone in [
+        "1 skipped",
+        "package listing",
+        "all packages",
+        "list_packages",
+        "listing packages",
+        "probing package",
+    ] {
         assert!(!block.contains(gone), "{gone:?}: {block}");
     }
     Ok(())

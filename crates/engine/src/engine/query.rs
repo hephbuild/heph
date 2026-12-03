@@ -41,7 +41,7 @@ impl PackageScan {
     pub(super) fn record_skips(&mut self, rs: &RequestState, gaps: &Gaps) -> bool {
         let any = !self.skipped.is_empty();
         for skip in self.skipped.drain(..) {
-            gaps.record(rs, skip.stage, &skip.provider, skip.scope, &skip.error);
+            gaps.record(rs, skip.stage, &skip.provider, skip.scope, skip.error);
         }
         any
     }
@@ -378,7 +378,8 @@ impl Engine {
                                 Err(e) => match &gaps {
                                     Some(gaps) if !is_cancellation(&rs, &e) => {
                                         skipped_any = true;
-                                        gaps.record(&rs, Stage::Spec, provider_of(&e), GapScope::Target(addr.clone()), &e);
+                                        let provider = provider_of(&e).to_owned();
+                                        gaps.record(&rs, Stage::Spec, &provider, GapScope::Target(addr.clone()), e);
                                         continue;
                                     }
                                     _ => break 'walk Some(e),
@@ -403,7 +404,7 @@ impl Engine {
                                         Err(e) => match &gaps {
                                             Some(gaps) if !is_cancellation(&rs, &e) => {
                                                 skipped_any = true;
-                                                gaps.record(&rs, Stage::Def, &spec.provider, GapScope::Target(addr.clone()), &e);
+                                                gaps.record(&rs, Stage::Def, &spec.provider, GapScope::Target(addr.clone()), e);
                                                 continue;
                                             }
                                             _ => break 'walk Some(e),
@@ -747,12 +748,13 @@ impl Engine {
         match skip_unresolvable(&addr, self.get_spec(rs.clone(), &addr).await) {
             Err(e) => match &gaps {
                 Some(gaps) if !is_cancellation(&rs, &e) => {
+                    let provider = provider_of(&e).to_owned();
                     gaps.record(
                         &rs,
                         Stage::Spec,
-                        provider_of(&e),
+                        &provider,
                         GapScope::Target(addr.clone()),
-                        &e,
+                        e,
                     );
                     Ok(None)
                 }
@@ -784,7 +786,7 @@ impl Engine {
                 Err(e) if is_cancellation(rs, &e) => return Err(e),
                 Err(e) => {
                     skipped = true;
-                    gaps.record(rs, Stage::Packages, &provider.name, GapScope::Listing, &e);
+                    gaps.record(rs, Stage::Packages, &provider.name, GapScope::Listing, e);
                 }
             }
         }
@@ -900,12 +902,13 @@ impl Engine {
             Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => Ok(None),
             Err(e) => match &gaps {
                 Some(gaps) if !is_cancellation(&rs, &e) => {
+                    let provider = provider_of(&e).to_owned();
                     gaps.record(
                         &rs,
                         Stage::Spec,
-                        provider_of(&e),
+                        &provider,
                         GapScope::Target(addr.clone()),
-                        &e,
+                        e,
                     );
                     Ok(None)
                 }

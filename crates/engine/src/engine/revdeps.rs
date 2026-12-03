@@ -77,13 +77,8 @@ async fn resolve_dependent(
         (Ok(Some(def)), _) => def,
         (Ok(None), _) => return Ok(None),
         (Err(e), Some(gaps)) if !is_cancellation(rs, &e) => {
-            gaps.record(
-                rs,
-                Stage::Def,
-                provider_of(&e),
-                GapScope::Target(candidate),
-                &e,
-            );
+            let provider = provider_of(&e).to_owned();
+            gaps.record(rs, Stage::Def, &provider, GapScope::Target(candidate), e);
             return Ok(None);
         }
         (Err(e), _) => return Err(e),

@@ -13,9 +13,10 @@ use enclose::enclose;
 use futures::TryStreamExt;
 
 use crate::engine::Engine;
-use crate::engine::discovery::Discovery;
+use crate::engine::discovery::{Discovery, Gaps};
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::driver::targetdef::path::{CodegenMode, Content};
+use crate::engine::error::MultiError;
 use crate::engine::query::skip_unresolvable;
 use crate::engine::request_state::RequestState;
 use hmodel::htaddr::Addr;
@@ -47,18 +48,46 @@ impl Engine {
     /// Whole-workspace callers pass [`Matcher::TreeOutputTo`] with an empty
     /// package (reaches every codegen target); scoped callers pass the user's
     /// package matcher so only that slice of the dependency graph is walked.
+    ///
+    /// Never a short set: anything the walk cannot resolve fails the call.
+    /// With `fail_fast` the walk stops at the first such failure, which is
+    /// the error. Without it the walk reads every package it can, and the
+    /// error is a [`MultiError`] of every failure, one member each, so the
+    /// caller reports each one (`heph validate` boxes every BUILD file that
+    /// does not evaluate).
     pub async fn codegen_copy_gitignore_patterns(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         matcher: &Matcher,
+        fail_fast: bool,
     ) -> anyhow::Result<Vec<GitignoreEntry>> {
-        // Always complete: the patterns are written to a file, and a short set
+        // Always whole: the patterns are written to a file, and a short set
         // would delete the entries of every target the walk skipped — and make
-        // `heph validate` report a correct file as out of date.
-        let targets = self
-            .codegen_copy_targets(rs, matcher, Discovery::Complete, false)
-            .await?;
-        Ok(targets.entries())
+        // `heph validate` report a correct file as out of date. Keeping going
+        // only gathers the failures; any of them still fails the call.
+        if fail_fast {
+            let targets = self
+                .codegen_copy_targets(rs, matcher, Discovery::Complete, false)
+                .await?;
+            return Ok(targets.entries());
+        }
+        let gaps = Gaps::retaining();
+        let res = self
+            .codegen_copy_targets(rs, matcher, Discovery::KeepGoing(Arc::clone(&gaps)), false)
+            .await;
+        let mut errors = gaps.take_errors();
+        if errors.is_empty() {
+            return Ok(res?.entries());
+        }
+        // The walk's own failure beside its skips (a def that failed, or a
+        // stop), each member one more.
+        if let Err(e) = res {
+            match e.downcast::<MultiError>() {
+                Ok(MultiError(inner)) => errors.extend(inner),
+                Err(e) => errors.push(e),
+            }
+        }
+        Err(MultiError(errors).into())
     }
 
     /// Resolve every target matching `matcher` that declares a `codegen =
@@ -1075,29 +1104,77 @@ mod tests {
 
     /// The patterns are written to a file, so the walk behind them is always
     /// complete: one candidate that cannot be resolved fails the call instead
-    /// of producing a file missing that candidate's entries.
+    /// of producing a file missing that candidate's entries, whether the walk
+    /// stops there or keeps going to gather every failure.
     #[tokio::test]
     async fn gitignore_patterns_refuse_a_partial_selection() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let mut engine = Engine::new(Config {
-            parallelism: None,
-            ..Config::for_tests(root.path())
-        })?;
-        engine.register_provider(|_| {
-            Box::new(
-                crate::engine::fault_provider::FaultProvider::unresolvable(vec![
-                    parse_addr("//gen:bad").expect("addr"),
-                ])
-                .expect("fault provider"),
-            )
-        })?;
-        let engine = Arc::new(engine);
-        let rs = engine.new_state();
-        let res = Arc::clone(&engine)
-            .codegen_copy_gitignore_patterns(rs, &Matcher::TreeOutputTo(PkgBuf::from("")))
-            .await;
-        let err = res.expect_err("a partial set must not reach the file");
-        assert!(format!("{err:#}").contains("go list"), "{err:#}");
+        for fail_fast in [true, false] {
+            let root = tempfile::tempdir()?;
+            let mut engine = Engine::new(Config {
+                parallelism: None,
+                ..Config::for_tests(root.path())
+            })?;
+            engine.register_provider(|_| {
+                Box::new(
+                    crate::engine::fault_provider::FaultProvider::unresolvable(vec![
+                        parse_addr("//gen:bad").expect("addr"),
+                    ])
+                    .expect("fault provider"),
+                )
+            })?;
+            let engine = Arc::new(engine);
+            let rs = engine.new_state();
+            let res = Arc::clone(&engine)
+                .codegen_copy_gitignore_patterns(
+                    rs,
+                    &Matcher::TreeOutputTo(PkgBuf::from("")),
+                    fail_fast,
+                )
+                .await;
+            let err = res.expect_err("a partial set must not reach the file");
+            assert!(format!("{err:#}").contains("go list"), "{err:#}");
+        }
+        Ok(())
+    }
+
+    /// Keeping going, every package the walk cannot read is one member of
+    /// the error, so `heph validate` boxes each; failing fast, the first
+    /// one is the error. Either way the call fails.
+    #[tokio::test]
+    async fn gitignore_patterns_keep_every_package_that_cannot_be_read() -> anyhow::Result<()> {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        for fail_fast in [true, false] {
+            let root = tempfile::tempdir()?;
+            let mut engine = Engine::new(Config {
+                parallelism: None,
+                ..Config::for_tests(root.path())
+            })?;
+            let target = |addr: &str| hbuiltins::pluginstatictarget::Target {
+                addr: addr.to_string(),
+                driver: "exec".to_string(),
+                ..Default::default()
+            };
+            let provider = FaultProvider::new(
+                vec![target("//p:a"), target("//q:b")],
+                Faults {
+                    fail_probe: vec!["p".to_string(), "q".to_string()],
+                    ..Default::default()
+                },
+            )?;
+            engine.register_provider(move |_| Box::new(provider))?;
+            let engine = Arc::new(engine);
+            let res = Arc::clone(&engine)
+                .codegen_copy_gitignore_patterns(
+                    engine.new_state(),
+                    &Matcher::TreeOutputTo(PkgBuf::from("")),
+                    fail_fast,
+                )
+                .await;
+            let err = res.expect_err("a package that cannot be read fails the call");
+            let members = err.downcast_ref::<MultiError>().map(|m| m.0.len());
+            let want = if fail_fast { None } else { Some(2) };
+            assert_eq!(members, want, "{err:#}");
+        }
         Ok(())
     }
 
@@ -1142,7 +1219,7 @@ mod tests {
         let rs = engine.new_state();
 
         let entries = Arc::clone(&engine)
-            .codegen_copy_gitignore_patterns(rs, &Matcher::TreeOutputTo(PkgBuf::from("")))
+            .codegen_copy_gitignore_patterns(rs, &Matcher::TreeOutputTo(PkgBuf::from("")), false)
             .await?;
 
         let got: Vec<(&str, String)> = entries
@@ -1181,7 +1258,11 @@ mod tests {
         // resolution), so its `get_def` NotFound is what the skip must absorb:
         // no error, no entries.
         let entries = Arc::clone(&engine)
-            .codegen_copy_gitignore_patterns(rs, &Matcher::PackagePrefix(PkgBuf::from("virt")))
+            .codegen_copy_gitignore_patterns(
+                rs,
+                &Matcher::PackagePrefix(PkgBuf::from("virt")),
+                false,
+            )
             .await?;
 
         assert!(entries.is_empty(), "ghost target skipped: {entries:?}");

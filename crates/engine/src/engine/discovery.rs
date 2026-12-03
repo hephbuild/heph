@@ -126,13 +126,6 @@ impl Stage {
 /// the same on every run whatever order the walk completed in.
 pub const EXAMPLES_PER_GROUP: usize = 5;
 
-/// How long one example's cause line may get before it is cut. A cause is a
-/// flattened error chain, and a plugin error can carry a whole subprocess
-/// stderr. The full text is in the failure boxes when a target run caused the
-/// skip, in the `debug` log for every skip, and in front of the user again
-/// under `--fail-fast`.
-const CAUSE_MAX_CHARS: usize = 160;
-
 /// What one skip lost: a provider's whole package listing, one package, or
 /// one target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -167,6 +160,9 @@ impl std::fmt::Display for GapScope {
 ///
 /// One sink may serve several walks — `heph validate` runs three on one request
 /// — and a scope skipped by more than one of them counts once.
+///
+/// A [`retaining`](Self::retaining) sink also keeps every skip's error, for
+/// a walk that must fail on any skip and report each one.
 #[derive(Debug)]
 pub struct Gaps {
     selector: String,
@@ -180,6 +176,9 @@ pub struct Gaps {
 struct GapsInner {
     seen: FxHashSet<(Stage, String, GapScope)>,
     groups: BTreeMap<(Stage, String), Group>,
+    /// Every skip's error, keyed as the groups and examples are: `Some`
+    /// only for a [`retaining`](Gaps::retaining) sink.
+    errors: Option<BTreeMap<(Stage, String, String), anyhow::Error>>,
 }
 
 #[derive(Debug, Default)]
@@ -212,6 +211,33 @@ impl Gaps {
         })
     }
 
+    /// A sink that also keeps every skip's error, however many: for a walk
+    /// whose caller fails on any skip and reports each one
+    /// ([`take_errors`](Self::take_errors)). It reports nothing itself, so
+    /// it has no selector.
+    pub fn retaining() -> Arc<Self> {
+        Arc::new(Self {
+            selector: String::new(),
+            inner: Mutex::new(GapsInner {
+                errors: Some(BTreeMap::new()),
+                ..GapsInner::default()
+            }),
+            nothing_matched: AtomicBool::new(false),
+        })
+    }
+
+    /// The errors a [`retaining`](Self::retaining) sink kept, one per
+    /// skipped scope, in (stage, provider, scope) order whatever order the
+    /// walk met them in; taken out of the sink. Empty for any other sink.
+    pub fn take_errors(&self) -> Vec<anyhow::Error> {
+        self.inner
+            .lock()
+            .errors
+            .as_mut()
+            .map(|errors| std::mem::take(errors).into_values().collect())
+            .unwrap_or_default()
+    }
+
     /// The command acted on no target: the report says nothing ran, rather
     /// than that the targets that matched were still processed. Only a
     /// command that runs what it matched says this; a query's empty answer
@@ -238,17 +264,20 @@ impl Gaps {
     /// would draw for it ([`gap_record`](crate::engine::result::gap_record)),
     /// built outside the lock: compacting reads the chain and the request's
     /// scrubs and suggestions, and every walk of the request records here.
+    /// A [`retaining`](Self::retaining) sink keeps `err` too; any other
+    /// drops it.
     pub fn record(
         &self,
         rs: &RequestState,
         stage: Stage,
         provider: &str,
         scope: GapScope,
-        err: &anyhow::Error,
+        err: anyhow::Error,
     ) {
         let key = scope.to_string();
         {
-            let mut inner = self.inner.lock();
+            let mut guard = self.inner.lock();
+            let inner = &mut *guard;
             if !inner
                 .seen
                 .insert((stage, provider.to_owned(), scope.clone()))
@@ -271,23 +300,29 @@ impl Gaps {
                 .or_default();
             group.count += 1;
             if !group.keeps(&key) {
+                if let Some(errors) = &mut inner.errors {
+                    errors.insert((stage, provider.to_owned(), key), err);
+                }
                 return;
             }
         }
         let (record, own) = match &scope {
-            GapScope::Target(addr) => crate::engine::result::gap_record(rs, Some(addr), err),
+            GapScope::Target(addr) => crate::engine::result::gap_record(rs, Some(addr), &err),
             GapScope::Listing | GapScope::Package(_) => {
-                crate::engine::result::gap_record(rs, None, err)
+                crate::engine::result::gap_record(rs, None, &err)
             }
         };
-        let cause = cause_line(err, &key);
-        let mut inner = self.inner.lock();
+        let mut guard = self.inner.lock();
+        let inner = &mut *guard;
         // Withdrawn while the record was built: nothing to keep.
         if !inner
             .seen
             .contains(&(stage, provider.to_owned(), scope.clone()))
         {
             return;
+        }
+        if let Some(errors) = &mut inner.errors {
+            errors.insert((stage, provider.to_owned(), key.clone()), err);
         }
         let Some(group) = inner.groups.get_mut(&(stage, provider.to_owned())) else {
             return;
@@ -296,15 +331,9 @@ impl Gaps {
         if !group.keeps(&key) {
             return;
         }
-        group.examples.insert(
-            key,
-            GapExample {
-                scope,
-                record,
-                own,
-                cause,
-            },
-        );
+        group
+            .examples
+            .insert(key, GapExample { scope, record, own });
         if group.examples.len() > EXAMPLES_PER_GROUP {
             group.examples.pop_last();
         }
@@ -326,6 +355,9 @@ impl Gaps {
         for key in gone {
             inner.seen.remove(&key);
             let (stage, provider, scope) = key;
+            if let Some(errors) = &mut inner.errors {
+                errors.remove(&(stage, provider.clone(), scope.to_string()));
+            }
             let group_key = (stage, provider);
             if let Some(group) = inner.groups.get_mut(&group_key) {
                 group.count = group.count.saturating_sub(1);
@@ -363,16 +395,9 @@ impl Gaps {
         group.count += 1;
         let key = scope.to_string();
         if group.keeps(&key) {
-            let cause = record.diagnostic.message.clone();
-            group.examples.insert(
-                key,
-                GapExample {
-                    scope,
-                    record,
-                    own,
-                    cause,
-                },
-            );
+            group
+                .examples
+                .insert(key, GapExample { scope, record, own });
             if group.examples.len() > EXAMPLES_PER_GROUP {
                 group.examples.pop_last();
             }
@@ -430,7 +455,7 @@ impl GapReport {
                         .iter()
                         .map(|e| SelectionGapExample {
                             scope: e.scope.to_string(),
-                            cause: e.cause.clone(),
+                            cause: e.record.diagnostic.message.clone(),
                         })
                         .collect(),
                 })
@@ -461,58 +486,6 @@ pub struct GapExample {
     /// target itself, or, for a package or a listing, no target and no file.
     /// When it is not, a renderer names the culprit the record blames.
     pub own: bool,
-    pub cause: String,
-}
-
-/// One line of cause for a report: the error chain after the last frame that
-/// names `scope` (those only restate the report's first column), as its first
-/// non-blank line, cut at [`CAUSE_MAX_CHARS`].
-fn cause_line(err: &anyhow::Error, scope: &str) -> String {
-    // Split the flattened text rather than walking `chain()`: an error that
-    // went through a memoizer cell comes back as one frame already flattened
-    // with `{:#}`, so its frames are only recoverable from the `: ` separators.
-    let joined = format!("{err:#}");
-    let segments: Vec<&str> = joined.split(": ").collect();
-    // Through the last frame naming the scope — but never the final frame,
-    // which is the root cause however it reads. `get_def: //p:b: resolving
-    // target `//p:b`: go list: exit status 1` keeps `go list: exit status 1`.
-    let last = segments.len().saturating_sub(1);
-    let start = segments
-        .iter()
-        .take(last)
-        .rposition(|s| names(s, scope))
-        .map_or(0, |i| i + 1);
-    let rest = segments.get(start..).unwrap_or_default().join(": ");
-    // Plugin errors carry subprocess output; keep its bytes off the terminal.
-    let line: String = rest
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    // Cut from the front: a chain reads outermost context first, so the root
-    // cause — the part worth a line — is at the end.
-    let chars = line.chars().count();
-    if chars <= CAUSE_MAX_CHARS {
-        return line;
-    }
-    let tail: String = line.chars().skip(chars - CAUSE_MAX_CHARS).collect();
-    format!("…{tail}")
-}
-
-/// Whether `frame` names `scope` as a whole token: not `//p:ab` for `//p:a`,
-/// and not `//a/b` for `//a`, so a frame naming something longer — a
-/// dependency, a path under the package — is kept as part of the cause.
-fn names(frame: &str, scope: &str) -> bool {
-    let continues = |c: char| c.is_alphanumeric() || "_-./@=,:".contains(c);
-    frame.match_indices(scope).any(|(i, _)| {
-        // `match_indices` yields char boundaries, so both `get`s succeed.
-        let before = frame.get(..i).and_then(|s| s.chars().next_back());
-        let after = frame.get(i + scope.len()..).and_then(|s| s.chars().next());
-        !before.is_some_and(continues) && !after.is_some_and(continues)
-    })
 }
 
 /// True when `err` is the walk being cancelled rather than a candidate failing.
@@ -672,80 +645,6 @@ mod tests {
             ["//p:t00", "//p:t01", "//p:t02", "//p:t03", "//p:t04"]
         );
         assert_eq!(f.groups[0].count, 20);
-    }
-
-    #[test]
-    fn the_cause_drops_frames_that_restate_the_scope_and_is_cut() {
-        let e = err(&format!("{} the root cause", "x".repeat(400)))
-            .context("evaluating BUILD")
-            .context("resolving target `//a:b`");
-        let line = cause_line(&e, "//a:b");
-        assert!(line.ends_with("the root cause"), "{line}");
-        assert_eq!(line.chars().count(), CAUSE_MAX_CHARS + 1);
-        assert!(line.starts_with('…'));
-        assert!(!line.contains("//a:b"), "{line}");
-
-        let multi = err("first line\nsecond line");
-        assert_eq!(cause_line(&multi, "//a:b"), "first line");
-    }
-
-    /// Only the frame naming the scope itself is dropped: a dependency whose
-    /// `get_def` wraps with an unquoted addr ahead of the provider's frame,
-    /// and the error comes back through a memoizer cell flattened to one frame.
-    #[test]
-    fn the_cause_skips_every_frame_naming_the_scope() {
-        let e = err("go list: exit status 1")
-            .context("resolving target `//p:b`")
-            .context("get_def: //p:b");
-        // A second waiter on the cell keeps the `Arc` shared, which is when
-        // the memoizer hands back its flattening wrapper.
-        let arc = Arc::new(e);
-        let _other_waiter = Arc::clone(&arc);
-        let shared = hcore::hmemoizer::unwrap_arc_err(arc);
-        assert_eq!(cause_line(&shared, "//p:b"), "go list: exit status 1");
-    }
-
-    /// A package scope keeps a frame naming a path under it, and the root
-    /// package keeps a frame naming any package.
-    #[test]
-    fn the_cause_keeps_frames_naming_something_under_the_scope() {
-        let e = err("Parse error")
-            .context("evaluating `//a/b/BUILD`")
-            .context("probing package `//a`");
-        assert_eq!(
-            cause_line(&e, "//a"),
-            "evaluating `//a/b/BUILD`: Parse error"
-        );
-        let root = err("Parse error")
-            .context("evaluating `//a/BUILD`")
-            .context("probing package `//`");
-        assert_eq!(
-            cause_line(&root, "//"),
-            "evaluating `//a/BUILD`: Parse error"
-        );
-    }
-
-    /// The final frame is the root cause even when it names the scope.
-    #[test]
-    fn the_cause_never_drops_the_last_frame() {
-        let e = err("target //p:b not found");
-        assert_eq!(cause_line(&e, "//p:b"), "target //p:b not found");
-    }
-
-    /// Only the frame naming the scope itself is dropped: a dependency whose
-    /// name starts with the scope's is the cause, not a restatement.
-    #[test]
-    fn the_cause_keeps_a_frame_naming_a_longer_addr() {
-        let e = err("exit status 1")
-            .context("building `//p:ab`")
-            .context("resolving target `//p:a`");
-        assert_eq!(cause_line(&e, "//p:a"), "building `//p:ab`: exit status 1");
-    }
-
-    #[test]
-    fn the_cause_carries_no_control_bytes() {
-        let e = err("\u{1b}[31mred\u{1b}[0m failure");
-        assert_eq!(cause_line(&e, "//p:a"), "[31mred[0m failure");
     }
 
     #[test]
