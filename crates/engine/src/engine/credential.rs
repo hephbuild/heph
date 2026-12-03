@@ -336,6 +336,8 @@ pub enum CommandExit {
     Code(i32),
     /// A signal ended it.
     Signal(i32),
+    /// It was still running at the source's `timeout`, and was stopped.
+    TimedOut(std::time::Duration),
 }
 
 impl CommandExit {
@@ -371,6 +373,11 @@ impl std::fmt::Display for CommandFailedError {
         match self.exit {
             CommandExit::Code(code) => write!(f, "`{program}` exited with code {code}")?,
             CommandExit::Signal(sig) => write!(f, "`{program}` was killed by signal {sig}")?,
+            CommandExit::TimedOut(after) => write!(
+                f,
+                "`{program}` timed out after {}",
+                hcore::units::format_duration(after)
+            )?,
         }
         let StderrTail { text, omitted } = &self.stderr;
         match (*omitted, text.is_empty()) {
@@ -1177,10 +1184,11 @@ impl Engine {
                 fields,
                 expires,
                 runner,
+                timeout,
                 ..
             } => {
                 let stdout = self
-                    .run_acquire_command(rs, addr, source, run, runner.as_deref(), chain)
+                    .run_acquire_command(rs, addr, source, run, runner.as_deref(), *timeout, chain)
                     .await?;
                 // A command that succeeded and printed nothing has no credential
                 // to give: refused here, rather than presented as an empty value
@@ -1355,6 +1363,13 @@ impl Engine {
     /// source can name a runner and its command runs inside that environment —
     /// and so a source that shells out to a secret manager can be handed the
     /// credentials it needs, presented exactly as they would be to a consumer.
+    ///
+    /// Still running at `timeout`, the command is stopped and the source fails
+    /// with [`CommandExit::TimedOut`] — a failure, not a cancellation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one fact of the source being acquired; a struct of them would be built only to be taken apart here"
+    )]
     async fn run_acquire_command(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1362,6 +1377,7 @@ impl Engine {
         source: &SourceDecl,
         run: &[String],
         runner: Option<&str>,
+        timeout: std::time::Duration,
         chain: &Chain,
     ) -> anyhow::Result<String> {
         let (program, args) = run
@@ -1462,10 +1478,37 @@ impl Engine {
             Some(a) => hexecrunner::RunnerRef::target(rs.request_id(), a),
             None => hexecrunner::RunnerRef::local(),
         };
-        let out = hexecrunner::output(runner_ref, spec, rs.ctoken())
-            .await
-            .with_context(|| format!("run {program}"))?;
+        // The command's own token: the request's cancel forwarded to it, and
+        // cancelled as timed out at `timeout`. Watched from a task of its own
+        // rather than raced against the wait, because the wait may hold its
+        // thread (the output park on macOS) and a race would not be polled
+        // until it let go; cancelling the token is what stops the process.
+        // The clock covers the runner's preparation too, which the probe has
+        // already done for this request.
+        let deadline = hcore::hasync::StdCancellationToken::new();
+        let _watchdog = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(enclose::enclose!(
+            (rs.ctoken() => parent, deadline => token) async move {
+                tokio::select! {
+                    biased;
+                    () = hcore::hasync::Cancellable::cancelled(&parent) => token.cancel(),
+                    () = tokio::time::sleep(timeout) => token.cancel_timed_out(),
+                }
+            }
+        )));
+        let out = hexecrunner::output(runner_ref, spec, &deadline).await;
         drop(presented);
+        // Only a wait that was stopped: a command that exited as the clock
+        // ran out is reported as it ended.
+        if out.is_err() && deadline.timed_out() {
+            // What it printed before it was stopped is not kept by the wait.
+            return Err(CommandFailedError {
+                program: program.clone(),
+                exit: CommandExit::TimedOut(timeout),
+                stderr: StderrTail::of(b""),
+            }
+            .into());
+        }
+        let out = out.with_context(|| format!("run {program}"))?;
         if let Some(exit) = CommandExit::of(out.status) {
             // stderr, never stdout: stdout is the credential.
             return Err(CommandFailedError {
@@ -2946,6 +2989,14 @@ mod tests {
             ),
             "{failed}"
         );
+
+        let timed_out = CommandFailedError {
+            program: "sh".to_owned(),
+            exit: CommandExit::TimedOut(std::time::Duration::from_secs(90)),
+            stderr: StderrTail::of(b""),
+        }
+        .to_string();
+        assert_eq!(timed_out, "`sh` timed out after 1m30s");
     }
 
     #[test]
@@ -3615,6 +3666,7 @@ mod tests {
                 login: vec![],
                 runner: None,
                 env,
+                timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
             },
             when: None,
             credentials: vec![],

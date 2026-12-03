@@ -129,6 +129,13 @@ pub enum SourceKind {
         /// existed.
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        /// How long the command may run before it is stopped and the source
+        /// fails as timed out: [`EXEC_DEFAULT_TIMEOUT`] unless the source sets
+        /// `timeout`. How long to wait does not decide which material the
+        /// command yields, so it is never serialized: it reaches no
+        /// resolution key, and a source that sets it keeps its cached material.
+        #[serde(skip)]
+        timeout: std::time::Duration,
     },
     /// Host paths and variables exposed in place — `~/.aws`, `~/.config/gcloud`.
     /// Nothing is copied into the credential store.
@@ -183,6 +190,12 @@ impl InlineKind {
         Self::ALL.into_iter().find(|k| k.name() == s)
     }
 }
+
+/// How long an `exec` source's command may run when the source sets no
+/// `timeout`: long enough for a vendor CLI that waits on a browser sign-in or
+/// a device code, short enough that a hung one fails rather than blocking the
+/// build until Ctrl-C.
+pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The `provider` spellings an `oidc` source accepts; the parser checks against
 /// this list.
@@ -424,6 +437,23 @@ impl SourceDecl {
                     .transpose()?
                     .unwrap_or_default();
                 validate_exec_env(&env)?;
+                let timeout = match m.get("timeout") {
+                    None => EXEC_DEFAULT_TIMEOUT,
+                    Some(v) => {
+                        use anyhow::Context as _;
+                        let t = string(v, "timeout")?;
+                        let d = hcore::units::parse_duration(&t)
+                            .context("an `exec` source's `timeout`")?;
+                        if d.is_zero() {
+                            anyhow::bail!(
+                                "an `exec` source's `timeout` must be longer than zero; leave it \
+                                 out for the default ({})",
+                                hcore::units::format_duration(EXEC_DEFAULT_TIMEOUT)
+                            );
+                        }
+                        d
+                    }
+                };
                 reject(
                     m,
                     &[
@@ -438,6 +468,7 @@ impl SourceDecl {
                         "login",
                         "runner",
                         "env",
+                        "timeout",
                     ],
                     "exec",
                 )?;
@@ -451,6 +482,7 @@ impl SourceDecl {
                     // here rather than naming a target called `local`.
                     runner: runner.filter(|r| r != "local"),
                     env,
+                    timeout,
                 }
             }
             InlineKind::Passthrough => {
@@ -704,6 +736,36 @@ mod tests {
         ]))
     }
 
+    /// `timeout` on an exec source: 5m when unset, parsed as a duration, refused
+    /// when zero or not a duration — and never part of the resolution key, so
+    /// setting it keeps the source's cached material.
+    #[test]
+    fn an_exec_source_timeout_defaults_and_reaches_no_key() {
+        let exec = |timeout: Option<&str>| {
+            let mut m = vec![("kind", s("exec")), ("run", list(&["aws"]))];
+            if let Some(t) = timeout {
+                m.push(("timeout", s(t)));
+            }
+            SourceDecl::parse(&map(&m))
+        };
+        let timeout_of = |d: &SourceDecl| match &d.kind {
+            SourceKind::Exec { timeout, .. } => *timeout,
+            other => panic!("not exec: {other:?}"),
+        };
+        let default = exec(None).expect("default");
+        assert_eq!(timeout_of(&default), EXEC_DEFAULT_TIMEOUT);
+        let short = exec(Some("1s")).expect("1s");
+        assert_eq!(timeout_of(&short), std::time::Duration::from_secs(1));
+        assert_eq!(
+            serde_json::to_string(&default).expect("default"),
+            serde_json::to_string(&short).expect("short"),
+        );
+        for bad in ["0s", "soon"] {
+            let err = exec(Some(bad)).expect_err(bad);
+            assert!(format!("{err:#}").contains("timeout"), "{bad}: {err:#}");
+        }
+    }
+
     /// `env` on an exec source: `${workspace}` is the only token, `$$` the only
     /// escape, and `PATH` is the probe's to answer.
     #[test]
@@ -950,6 +1012,7 @@ mod tests {
                 login: vec![],
                 runner: None,
                 env: BTreeMap::new(),
+                timeout: EXEC_DEFAULT_TIMEOUT,
             },
             SourceKind::Passthrough {
                 paths: BTreeMap::from([("c".to_string(), "~/.aws".to_string())]),
@@ -988,6 +1051,7 @@ mod tests {
                 login: vec![],
                 runner: runner.map(str::to_string),
                 env: BTreeMap::new(),
+                timeout: EXEC_DEFAULT_TIMEOUT,
             },
             when: None,
             credentials: vec![],

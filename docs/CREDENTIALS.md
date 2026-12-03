@@ -269,6 +269,17 @@ so two checkouts sharing one heph home never share material. `env` is the
 command's environment only and is never presented to the consumer: a
 consumer's `AWS_CONFIG_FILE` is the config heph generates for it.
 
+`exec`'s `timeout` (a duration, default `5m`) bounds its command: still running
+then, it is stopped and the source fails with "`<program>` timed out after
+<timeout>", a failure and not a cancellation, so the chain's error and its
+sign-in hint read as for a command that exited non-zero. The clock runs from the
+spawn (under a `runner`, from its preparation, which the probe has already
+done). `timeout = "0s"` is refused. Unlike `env`, it is **not** part of the
+declaration's identity: it is never serialized, so it reaches no resolution key
+and setting it keeps the source's cached material. The in-sandbox refresh runs
+the same command under the same bound; `login`, which waits on a person, is not
+bounded by it.
+
 `when` is a **fixed vocabulary** evaluated by heph, deliberately not an expression
 language: `ci`, `ci:<provider>`, `interactive`, `env:NAME`, `os:linux`,
 `os:darwin`. The moment it becomes a language, BUILD files start containing

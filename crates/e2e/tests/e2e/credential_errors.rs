@@ -289,6 +289,27 @@ async fn a_long_stderr_is_capped_to_its_tail() -> anyhow::Result<()> {
     assert_no_secret(&ws, &run)
 }
 
+/// A source that hangs is stopped at its `timeout` and fails saying so: a
+/// failure, not a cancellation. It prints the planted secret first, so a
+/// timeout message carrying its stderr unredacted fails the secret search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_source_times_out() -> anyhow::Result<()> {
+    let ws = workspace(
+        &format!(r#"heph.auth.exec(["sh", "-c", "echo {SECRET} >&2; sleep 20"], timeout = "1s")"#),
+        ENV_VALUE,
+    );
+    let started = std::time::Instant::now();
+    let run = failed(&ws).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "stopped at its timeout: {:?}",
+        started.elapsed()
+    );
+    let err = error(&run);
+    assert!(err.contains("`sh` timed out after 1s"), "{err}");
+    assert_no_secret(&ws, &run)
+}
+
 /// 8: Ctrl-C while a credential source runs is a cancellation: the request
 /// says so, the consumer's entry is `cancelled`, no box is printed and no
 /// failure slot is written.

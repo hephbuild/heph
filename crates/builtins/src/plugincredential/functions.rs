@@ -134,6 +134,7 @@ pub(crate) fn source_ty() -> ParamType {
         ("login", ParamType::list(strs())),
         ("runner", ParamType::String),
         ("env", str_map()),
+        ("timeout", ParamType::String),
         ("paths", str_map()),
         ("provider", oidc_provider_ty()),
         ("audience", ParamType::String),
@@ -337,6 +338,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::optional("login", ParamType::list(strs()), Value::Null()),
                 Param::optional("runner", ParamType::String, Value::Null()),
                 Param::optional("env", str_map(), Value::Null()),
+                Param::optional("timeout", ParamType::String, Value::Null()),
             ],
             "A source running one command whose **stdout** is the credential. Probes \
              that `run[0]` resolves inside `runner`, then runs it there. Stdout is JSON \
@@ -348,9 +350,11 @@ pub fn definitions() -> Vec<PluginFnDef> {
              not a presentation — and `${workspace}` in a value is the workspace \
              root, so `env = {\"AWS_CONFIG_FILE\": \"${workspace}/aws/config\"}` points \
              the CLI at a config the repository commits. `PATH` is refused: the probe \
-             looks the program up on this host's. A command that writes files is a \
-             target, not a source — there is deliberately no way to name output files \
-             here.",
+             looks the program up on this host's. `timeout` (default `5m`) stops a \
+             command that has not exited by then and fails the source with \
+             \"`<program>` timed out after <timeout>\"; it reaches no key. A command \
+             that writes files is a target, not a source — there is deliberately no \
+             way to name output files here.",
             |args| {
                 let run = positional_strings(args, "exec", "`run`")?;
                 let mut out = HashMap::from([
@@ -360,7 +364,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         Value::List(run.into_iter().map(Value::String).collect()),
                     ),
                 ]);
-                for k in ["fields", "expires", "login", "runner", "env"] {
+                for k in ["fields", "expires", "login", "runner", "env", "timeout"] {
                     if let Some(v) = args.named.get(k)
                         && !matches!(v, Value::Null())
                     {
