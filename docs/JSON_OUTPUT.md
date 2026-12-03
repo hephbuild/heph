@@ -263,11 +263,13 @@ Each record is output contract 2 (`heph version --json` reports
 | `failure` | yes | `{log, out, fixes}`, as `heph inspect failure`; null unless it failed running |
 | `stage` | yes | on a failed culprit (a target or a file record): the stage of the build that raised it, `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; null elsewhere |
 | `location` | yes | on a failed culprit: `{file, line, col}`, where in a source file it was raised, `file` workspace-relative; `line` and `col` are both null when it names the file alone (a file that failed as a whole); null when it names no place, and elsewhere |
-| `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log` or `other`, and `text` is not contract. Empty elsewhere |
+| `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log`, `credential_source` (one per skipped source of `credential_walk`, in chain order, the same text as that source's `hint`) or `other`, and `text` is not contract. Empty elsewhere |
 | `causes` | yes | on a failed culprit: what its `error` rests on, each on one line, in order: an aggregate's members, or the frames under the failure's own diagnostic (a plugin's host-callback failure: what the host said), outermost first. Empty elsewhere. A cause's wording is not contract |
 | `truncated` | yes | on a failed culprit: a cap cut something from its record (the message, its causes, a source line); false elsewhere |
 | `log_replaced` | yes | on a failed culprit: a newer failed run filled its failure slot again, so the slot's log is no longer this failure's; false elsewhere |
 | `streamed` | yes | on a failed culprit: its run's output reached a terminal as it ran; false elsewhere |
+| `boundary` | yes | on a failed culprit: the engine boundary its failure crossed innermost (`get_spec`, `get_def`, `link`, `meta`, `execute`, `run`, or one of a run's own steps: `resolve_scratch`, `acquire_scratch`, `resolve_deferred`, `resolve_credentials`, `credentials`, `admit`); null when it crossed none (a source file that did not evaluate, say) and elsewhere. A name, not a closed set: a newer heph may add one, and a reader treats one it does not know as opaque. `credentials` is a failure to acquire or present a credential the target holds |
+| `credential_walk` | yes | on a failed culprit that needed a credential none of whose sources applies here: `{addr, sources, more}`, that credential's address and its chain's walk as `heph auth explain --json` reports it. `sources` is `[{index, source, chosen, skipped, hint}]` in chain order: `index` from 0, `source` as `heph auth status` names it (`env(TOKEN)`, a workspace path relative), `chosen` false on each (none applies), `skipped` why the source does not apply, `hint` what to do about it. At most 16 sources; `more` counts those left out, past 16 or shed to keep the record within its cap (`truncated` is then true), 0 when none were. The texts are facts a probe states (a variable's name, a path, a program), never a value, and their wording is not contract. Null on every other failure (a source that applied and then failed, a sign-in a human must run) and elsewhere. `error` then names the credential once and holds no walk |
 | `error_is_end` | yes | on a failed culprit: its `error` says how its process ended and nothing else (`exit status 1`; `exit_code` and `timed_out` hold that end, typed), so the text box leaves it out under a header that says it; false elsewhere. Known from where the error was made, never read from its words |
 | `error_without_end` | yes | on a failed culprit whose `error` says how its process ended beside other words (what a wrapper said: a remedy, a refused write-back): those words without the end, on one line, as the text box shows them under its header; null elsewhere. Its wording is not contract |
 | `outputs` | no | its output files, the set `--list-out` prints, narrowed by `--output`. Its tier is *free* (no spec, def or hash is added), but selecting it costs what `--list-out` does: a remote hit's outputs are downloaded, which the default fields never do. That is why it is not a default |
@@ -301,6 +303,7 @@ wording of a line is not contract; its field is.
 | the box's message | `error` |
 | its source excerpt (`d/BUILD:4:5`) | `location` |
 | a hint row | `hints[].text`, with its `kind` |
+| a credential's walk, one row per source, `1. env(TOKEN): TOKEN unset → set TOKEN in this environment`, then `+N more sources` | `credential_walk.sources[]` (`index` + 1, `source`, `skipped`, `hint`) and `credential_walk.more`; each row's fix is not drawn again as a hint row, though it is also in `hints` |
 | `exit status: 1`, `timed out after 1s (its timeout)` | `exit_code`, `timed_out` |
 | a box with no message under its `exit status 1` header | `error_is_end: true` |
 | the box's message under an `exit status 1` header, when its `error` also says the end | `error_without_end` |
@@ -371,11 +374,12 @@ does not evaluate still leaves that package a gap.
 - `root`, `root_file`, `more`, `path`, `selected` and `file` are added.
 - What a failure says is added, as fields any contract may add: on `run`,
   `stage`, `location`, `hints`, `causes`, `truncated`, `log_replaced`,
-  `streamed`, `error_is_end`, `error_without_end` and `path_elided`, and the
+  `streamed`, `error_is_end`, `error_without_end`, `path_elided`, `boundary`
+  and `credential_walk`, the hint kind `credential_source`, and the
   `cache` value `"none"` (a `cache = False` target that ran); on `heph inspect
   failure --json`, `file`, `stage`, `message`, `location`, `hints`, `causes`,
-  `truncated`, `message_is_end`, `message_without_end`, `log_lines` and
-  `log_replaced`. A consumer that ignores fields it does not know needs no
+  `truncated`, `message_is_end`, `message_without_end`, `boundary`,
+  `credential_walk`, `log_lines` and `log_replaced`. A consumer that ignores fields it does not know needs no
   change for them.
 - A culprit the selector did not match is now written, with
   `selected: false`. A consumer that wants only what it asked for filters on
@@ -453,6 +457,8 @@ has the example).
 | `truncated` | a cap cut something from the record |
 | `message_is_end` | `message` says how the process ended and nothing else, as `run --json`'s `error_is_end`; false on a slot with no `diagnostic.json` this heph reads (see `stage`) |
 | `message_without_end` | when `message` says how the process ended beside other words, those words without the end, on one line, as `run --json`'s `error_without_end`; null otherwise. Its wording is not contract |
+| `boundary` | the engine boundary the failure crossed innermost, as `run --json`'s `boundary`; null when it crossed none, and on a slot with no `diagnostic.json` this heph reads (see `stage`) |
+| `credential_walk` | `{addr, sources, more}` when no source of a credential it needed applies here, as `run --json`'s `credential_walk` (at most 16 sources, `more` the rest); null otherwise, and on a slot with no `diagnostic.json` this heph reads |
 | `hashin` | the input hash of the run that failed; null for a failure before the run |
 | `failed_at` | when it failed, ms since the Unix epoch; null for a failure before the run |
 | `log` | the run's full process log; null when it kept none, for a run that wrote nothing, and for a failure before the run |
