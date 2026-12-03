@@ -254,8 +254,9 @@ impl FailureRecord {
     ///
     /// What came after the exit of a process told so is not in that line,
     /// which was told before it: an `in_place` write-back on failure, a
-    /// `failure_out` keep that failed. It is told in lines of its own, never
-    /// by the box (U43, superseding U37): see [`Self::told_after_exit`].
+    /// `failure_out` keep that failed, the `failure_out` matches it kept, a
+    /// sandbox kept. It is told in lines of its own, never by the box (U43,
+    /// superseding U37): see [`Self::told_after_exit`].
     pub fn told_streamed(&self) -> bool {
         self.streamed && self.failed_in == FailedIn::Exec && !self.cancelled
     }
@@ -263,11 +264,15 @@ impl FailureRecord {
     /// A failure [`told_streamed`](Self::told_streamed) that still has
     /// something to say, in lines of its own after its streamed line (U43):
     /// its `failure_out` was not kept, or its `in_place` write-back wrote
-    /// fixes or says why it wrote none. False for any other failure.
+    /// fixes or says why it wrote none; or it kept `failure_out` matches, or
+    /// its sandbox was out of the ordinary (kept, RUN-20/RUN-25), each read
+    /// from its typed field. False for any other failure.
     pub fn told_after_exit(&self) -> bool {
         self.told_streamed()
             && self.left_behind.as_ref().is_some_and(|l| {
-                !l.outputs_not_kept.is_empty()
+                l.outputs.is_some()
+                    || l.sandbox.is_some()
+                    || !l.outputs_not_kept.is_empty()
                     || l.fixes.as_ref().is_some_and(|f| match f {
                         crate::events::FixesData::Written { paths, .. } => !paths.is_empty(),
                         crate::events::FixesData::NotWritten { .. } => true,
@@ -755,7 +760,8 @@ mod tests {
 
     /// U43: a streamed exec failure is told in its line, box left out,
     /// whatever came after the exit. What its line could not say (the
-    /// fixes, a failure_out not kept) is told in lines of its own; with
+    /// fixes, a failure_out kept or not, a kept sandbox) is told in lines
+    /// of its own; with
     /// nothing such, the line is all.
     #[test]
     fn told_streamed_with_lines_for_what_came_after_the_exit() {
@@ -795,6 +801,15 @@ mod tests {
             },
             LeftBehindData {
                 fixes: Some(written(vec!["a.go".into()])),
+                ..Default::default()
+            },
+            // RUN-20, RUN-25: what it kept is said after the line too.
+            LeftBehindData {
+                outputs: Some("/h/failures/t/out".into()),
+                ..Default::default()
+            },
+            LeftBehindData {
+                sandbox: Some("/h/sandbox/t (kept)".into()),
                 ..Default::default()
             },
         ] {

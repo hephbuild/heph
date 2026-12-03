@@ -46,7 +46,7 @@ use serde::Serialize;
 use unicode_width::UnicodeWidthChar;
 
 use crate::tui::failure_rows::{
-    LogRow, TailRows, fixes_rows, left_behind_rows_in, log_line_count, log_readable,
+    LogRow, TailRows, fixes_rows, kept_outputs, left_behind_rows_in, log_line_count, log_readable,
     reached_by_rows, shell_quote, tail_rows, took_down_row,
 };
 use crate::tui::text::{
@@ -440,7 +440,11 @@ pub fn render_failure(rec: &FailureRecord, ctx: &RenderCtx) -> String {
 /// - the `in_place` write-back on failure: `fixes written, …:` with the
 ///   paths and the restore under it, as the box words them; or `fixes not
 ///   written: <reason>`, with the refusal under it; or, when the write
-///   failed, `fixes not written: the write failed: <its error>`.
+///   failed, `fixes not written: the write failed: <its error>`;
+/// - then what it kept (RUN-20, RUN-25): `sandbox: <what became of it>`,
+///   the box's `sandbox:` row; `kept: <groups> · <where>`, the box's
+///   `outputs:` row ([`kept_outputs`]): the slot's `out/` in
+///   [`RenderMode::Line`], the command that lists them otherwise.
 ///
 /// A text's further lines follow its first, two spaces in. Every text is
 /// worded as the box words it (home redacted, workspace paths relative,
@@ -514,6 +518,22 @@ pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
                 }
             }
         }
+    }
+    // What it kept (RUN-20, RUN-25), after what failed, so an overflow line
+    // (its first) names a failure when there is one; in the box's order and
+    // in the box's text, from the typed fields: the sandbox as its
+    // `sandbox:` row names it, the matches as its `outputs:` row does.
+    if let Some(sandbox) = &left.sandbox {
+        out.push_str(&head);
+        out.push_str(" · sandbox: ");
+        out.push_str(sandbox);
+        out.push('\n');
+    }
+    if let Some(kept) = kept_outputs(log_addr(rec), left, ctx.mode == RenderMode::Line) {
+        out.push_str(&head);
+        out.push_str(" · kept: ");
+        out.push_str(&kept);
+        out.push('\n');
     }
     out
 }

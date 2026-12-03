@@ -72,20 +72,8 @@ pub fn left_behind_rows_in(
     if let Some(sandbox) = &left.sandbox {
         out.push_str(&format!("  sandbox: {sandbox}\n"));
     }
-    if let Some(outputs) = &left.outputs {
-        // What was kept, then where: the path, or the command that names it.
-        let what = kept_groups(left);
-        if paths && what.is_empty() {
-            out.push_str(&format!("  outputs: {outputs}\n"));
-        } else if paths {
-            out.push_str(&format!("  outputs: {what} · {outputs}\n"));
-        } else {
-            let what = if what.is_empty() { "kept" } else { &what };
-            out.push_str(&format!(
-                "  outputs: {what} · heph inspect failure {}\n",
-                shell_quote(addr)
-            ));
-        }
+    if let Some(kept) = kept_outputs(addr, left, paths) {
+        out.push_str(&format!("  outputs: {kept}\n"));
     }
     if let Some(why) = &not_kept {
         rows_of(&mut out, "  failure_out not kept: ", why);
@@ -127,6 +115,24 @@ pub fn left_behind_rows_in(
         }
     }
     out
+}
+
+/// The kept `failure_out` matches, as the box's `outputs:` row and a
+/// streamed failure's `kept:` line name them: what was kept, then where —
+/// the slot's `out/` when `paths`, else the command that lists them
+/// (`report/ (1 file) · heph inspect failure //t`). `None` when the run kept
+/// none ([`LeftBehindData::outputs`]).
+pub fn kept_outputs(addr: &str, left: &LeftBehindData, paths: bool) -> Option<String> {
+    let outputs = left.outputs.as_ref()?;
+    let what = kept_groups(left);
+    Some(if paths && what.is_empty() {
+        outputs.clone()
+    } else if paths {
+        format!("{what} · {outputs}")
+    } else {
+        let what = if what.is_empty() { "kept" } else { &what };
+        format!("{what} · heph inspect failure {}", shell_quote(addr))
+    })
 }
 
 /// `head` and `text`'s first line as one row, its further lines four spaces

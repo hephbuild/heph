@@ -742,6 +742,60 @@ async fn streamed_in_place_collect_failure_gets_its_lines() -> anyhow::Result<()
     Ok(())
 }
 
+/// RUN-20: a streamed run that kept its `failure_out` matches says so after
+/// its streamed line, which was told before they were kept: what it kept
+/// and the command that lists it, the box's text under the old TUI's
+/// `kept:`. No box, and nothing of the exec failure again.
+#[tokio::test]
+async fn streamed_failure_out_kept_gets_its_line() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "a",
+        r#"
+target(
+    name = "fo",
+    driver = "bash",
+    failure_out = "report/",
+    run = "mkdir -p report; printf r > report/r.txt; echo streamed-out; exit 1",
+)
+"#,
+    );
+
+    let addr = "//a:fo";
+    let (told, report) = told_then_report(&ws.engine, addr).await?;
+    told_once(addr, &told);
+    no_box(&report);
+    assert_eq!(
+        report.trim_start_matches('\n'),
+        format!("✗ {addr} · kept: report/ (1 file) · heph inspect failure {addr}\n"),
+    );
+    Ok(())
+}
+
+/// RUN-25: under `--keep-failed-sandboxes`, a streamed run's kept sandbox
+/// is named after its streamed line, as the box names it: the sandbox's
+/// path, then `(kept)`. No box.
+#[tokio::test]
+async fn streamed_kept_sandbox_gets_its_line() -> anyhow::Result<()> {
+    let ws = Workspace::keeping_failed_sandboxes();
+    ws.write_build_file(
+        "a",
+        r#"target(name = "root_fail", driver = "bash", cache = False, run = "echo streamed-out; exit 1")"#,
+    );
+
+    let addr = "//a:root_fail";
+    let (told, report) = told_then_report(&ws.engine, addr).await?;
+    told_once(addr, &told);
+    no_box(&report);
+    let sandbox = ws.engine.home.join("sandbox/a/__target_root_fail");
+    assert!(sandbox.is_dir(), "the kept sandbox is on disk: {sandbox:?}");
+    assert_eq!(
+        report.trim_start_matches('\n'),
+        format!("✗ {addr} · sandbox: {} (kept)\n", sandbox.display()),
+    );
+    Ok(())
+}
+
 /// U6, D6.1c "failed before it ran", through the real bash driver: an
 /// option the driver refuses fails the parse, under a wrapper that would
 /// have streamed. The process never ran, so the record is `BeforeRun`, not

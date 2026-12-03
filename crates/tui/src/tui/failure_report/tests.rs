@@ -2483,6 +2483,99 @@ fn after_exit_lines_tell_both_facts_in_order() {
     }
 }
 
+/// RUN-20, RUN-25: a streamed failure that kept its `failure_out` matches
+/// or its sandbox says so in lines of its own, as its box would: the kept
+/// groups and where they are (the slot's `out/` in a CI log, the command
+/// that lists them on the report) under the old TUI's `kept:`, and the
+/// sandbox as the box's `sandbox:` row names it. Each is told from its
+/// typed field; what failed after the exit comes first.
+#[test]
+fn streamed_failure_tells_what_it_kept() {
+    use hcore::events::{FixesData, KeptGroup};
+    let kept = LeftBehindData {
+        outputs: Some("/h/failures/p_t/out".into()),
+        kept: vec![KeptGroup {
+            name: "report".into(),
+            dir: true,
+            files: 1,
+        }],
+        ..LeftBehindData::default()
+    };
+    let sandbox = LeftBehindData {
+        sandbox: Some("/w/.heph/sandbox/p/__target_t (kept)".into()),
+        ..LeftBehindData::default()
+    };
+    let kept_row = |mode| match mode {
+        RenderMode::Line => "report/ (1 file) · /h/failures/p_t/out",
+        RenderMode::Report => "report/ (1 file) · heph inspect failure //p:t",
+    };
+    for mode in MODES {
+        let ctx = RenderCtx {
+            mode,
+            ..RenderCtx::default()
+        };
+        let rec = streamed_with(kept.clone());
+        assert!(rec.told_after_exit(), "{mode:?}");
+        assert_eq!(
+            render_failure(&rec, &ctx),
+            format!("✗ //p:t · kept: {}\n", kept_row(mode)),
+            "{mode:?}"
+        );
+        // The box's own row, so the two cannot word it differently.
+        let boxed = FailureRecord {
+            streamed: false,
+            ..rec
+        };
+        assert!(
+            render_box(&boxed, &ctx).contains(&format!("\n  outputs: {}\n", kept_row(mode))),
+            "{mode:?}"
+        );
+
+        let rec = streamed_with(sandbox.clone());
+        assert!(rec.told_after_exit(), "{mode:?}");
+        assert_eq!(
+            render_failure(&rec, &ctx),
+            "✗ //p:t · sandbox: /w/.heph/sandbox/p/__target_t (kept)\n",
+            "{mode:?}"
+        );
+
+        let rec = streamed_with(LeftBehindData {
+            fixes: Some(FixesData::Written {
+                root: "/w".into(),
+                paths: vec!["p/a.go".into()],
+                list: None,
+                paths_more: 0,
+            }),
+            ..LeftBehindData {
+                sandbox: sandbox.sandbox.clone(),
+                ..kept.clone()
+            }
+        });
+        let drawn = render_failure(&rec, &ctx);
+        let heads: Vec<&str> = drawn.lines().filter(|l| l.starts_with("✗ ")).collect();
+        assert_eq!(heads.len(), 3, "{mode:?}: {drawn}");
+        assert!(
+            heads
+                .first()
+                .is_some_and(|l| l.starts_with("✗ //p:t · fixes written")),
+            "{mode:?}: {drawn}"
+        );
+        assert_eq!(
+            heads.get(1..),
+            Some(
+                [
+                    "✗ //p:t · sandbox: /w/.heph/sandbox/p/__target_t (kept)",
+                    format!("✗ //p:t · kept: {}", kept_row(mode)).as_str(),
+                ]
+                .as_slice()
+            ),
+            "{mode:?}: {drawn}"
+        );
+    }
+    // Neither kept: the streamed line said it all.
+    assert!(streamed_with(LeftBehindData::default()).told_in_full());
+}
+
 /// FQ: `--frozen` and a signal wrote nothing and attempted nothing: a
 /// streamed failure's line says the reason alone, no detail under it.
 #[test]

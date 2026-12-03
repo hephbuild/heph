@@ -203,8 +203,15 @@ These lines come at the end of the run, where a box would have been:
 ✗ //t · fixes not written: an in_place source changed while the target ran; nothing was written, re-run
   web/a.ts changed while //t ran
 ✗ //t · fixes not written: the write failed: <the write's error>
+✗ //t · sandbox: /ws/.heph/sandbox/p/__target_t (kept)
+✗ //t · kept: report/ (1 file) · heph inspect failure //t
 ```
 
+- `sandbox:` and `kept:` say what the run kept, after what failed: the
+  sandbox under `--keep-failed-sandboxes`, as the box's `sandbox:` row names
+  it, and the kept `failure_out` matches, as the box's `outputs:` row names
+  them (the slot's `out/` instead of the command in a CI log). Each comes
+  from its typed field on the record.
 - `failure_out not kept` is a `failure_out` keep that failed (I7): this run's
   matches are gone, and its log is the record of what happened.
 - `fixes written` or `fixes not written` is an `in_place` run's write-back on
@@ -217,10 +224,11 @@ Where the line stops and the box starts:
 
 - **Lines only** (`told_after_exit` on the record): the process failed while
   its output streamed, and then its `failure_out` was not kept, or its
-  write-back wrote fixes, or it says why it wrote none.
+  write-back wrote fixes, or it says why it wrote none, or it kept
+  `failure_out` matches or its sandbox.
 - **Nothing more** (`told_in_full`): the process failed while its output
-  streamed, and nothing failed after its exit. The streamed line said it
-  all.
+  streamed, and nothing failed or was kept after its exit. The streamed
+  line said it all.
 - **A box**, as before: everything else. That covers a failure that did
   not stream, and a failure of heph's own after a streamed run, such as
   storing its outputs in the cache.
