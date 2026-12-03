@@ -359,8 +359,7 @@ fn build_slot_layers(
             }
             let Some(seekable) = input.artifact.content.seekable_reader().with_context(|| {
                 format!(
-                    "open seekable reader for input origin_id={} source_addr={}",
-                    input.origin_id,
+                    "open seekable reader for the input from {}",
                     input.source_addr.format()
                 )
             })?
@@ -368,7 +367,10 @@ fn build_slot_layers(
                 return Ok(None);
             };
             let mut index = TarIndex::build(seekable).with_context(|| {
-                format!("build tar index for input origin_id={}", input.origin_id)
+                format!(
+                    "build tar index for the input from {}",
+                    input.source_addr.format()
+                )
             })?;
             if !input.filters.is_empty() {
                 let filters = hcore::hartifactcontent::PathFilter::new(&input.filters);
@@ -384,10 +386,13 @@ fn build_slot_layers(
             // sqlite): every open re-reads the seek table and a read decodes
             // a whole frame, so read whole frames and keep them.
             let chunked = content.file_path().is_none();
-            let origin_id = input.origin_id.clone();
+            let source_addr = input.source_addr.clone();
             let opener: sandboxfuse::LayerOpener = Box::new(move || {
                 content.seekable_reader()?.ok_or_else(|| {
-                    anyhow::anyhow!("seekable_reader returned None for origin_id={origin_id}")
+                    anyhow::anyhow!(
+                        "seekable_reader returned None for the input from {}",
+                        source_addr.format()
+                    )
                 })
             });
             let mut layer = sandboxfuse::Layer::new(index, opener);

@@ -39,8 +39,8 @@ impl ManagedRunInput {
     pub fn require_list_path(&self) -> anyhow::Result<&Path> {
         self.list_path.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
-                "no list_path for input origin_id={} (support inputs have no list file)",
-                self.input.origin_id,
+                "no list file for the input from {} (support inputs have no list file)",
+                self.input.source_addr.format(),
             )
         })
     }
@@ -80,7 +80,7 @@ pub struct DepList {
 pub fn single_dep_file(inputs: &[ManagedRunInput], origin: &str) -> anyhow::Result<DepList> {
     let input = dep_inputs(inputs, origin)
         .next()
-        .ok_or_else(|| anyhow::anyhow!("no dep input {origin:?} was staged in the sandbox"))?;
+        .ok_or_else(|| anyhow::anyhow!("no dep input was staged in the sandbox"))?;
     Ok(DepList {
         list: input.require_list_path()?.to_path_buf(),
         producer: input.input.source_addr.format(),
@@ -467,9 +467,7 @@ fn staged_path(inputs: &[ManagedRunInput], origin_id: &str, arg: &str) -> anyhow
     let input = inputs
         .iter()
         .find(|m| m.input.origin_id == origin_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("`${{src:{arg}}}` was not staged (origin_id={origin_id})")
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("`${{src:{arg}}}` was not staged"))?;
     let mut listed = input.listed_paths()?;
     match listed.len() {
         0 => anyhow::bail!(
@@ -851,8 +849,7 @@ pub async fn unpack_input(
     .await
     .with_context(|| {
         format!(
-            "unpack input origin_id={} source_addr={} into {:?}",
-            input.origin_id,
+            "unpack the input from {} into {:?}",
             input.source_addr.format(),
             unpack_root,
         )
@@ -922,9 +919,7 @@ impl OutputClaims {
     pub fn claim_input(&mut self, unpack_root: &Path, input: &RunInput) -> anyhow::Result<()> {
         let paths = input.artifact.content.entry_paths().with_context(|| {
             format!(
-                "enumerate paths for output-collision check \
-                 (origin_id={}, source_addr={})",
-                input.origin_id,
+                "enumerate paths of the input from {} for output-collision check",
                 input.source_addr.format(),
             )
         })?;
@@ -2251,7 +2246,7 @@ mod source_map_tests {
         assert_eq!(file.expect("single"), PathBuf::from("/ws/p/one"));
 
         let err = format!("{:#}", single_dep_file(&inputs, "src").unwrap_err());
-        assert_eq!(err, "no dep input \"src\" was staged in the sandbox");
+        assert_eq!(err, "no dep input was staged in the sandbox");
 
         let err = format!(
             "{:#}",
@@ -2300,6 +2295,59 @@ mod source_map_tests {
         );
         let err = format!("{:#}", staged_path(&inputs, "gone", ":gone").unwrap_err());
         assert!(err.contains("was not staged"), "{err}");
+    }
+
+    /// Content whose every read fails, for the error paths that wrap one.
+    struct Unreadable;
+
+    impl Content for Unreadable {
+        fn reader(&self) -> anyhow::Result<Box<dyn Read>> {
+            anyhow::bail!("unreadable")
+        }
+        fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>> {
+            anyhow::bail!("unreadable")
+        }
+        fn hashout(&self) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    /// O1: an input's origin id is internal correlation, never said by an
+    /// error a user reads. The ones that name an input name its producer.
+    #[tokio::test]
+    async fn no_input_error_says_an_origin_id() {
+        const PLANTED: &str = "planted|o1-origin|0";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut support = make_input(PLANTED, "//p:sup", &[]);
+        support.list_path = None;
+        let mut broken = make_input(PLANTED, "//p:broken", &[]);
+        broken.input.artifact.content = Arc::new(Unreadable);
+        let unpacked = unpack_input(
+            &broken.input,
+            dir.path(),
+            None,
+            &StdCancellationToken::new(),
+        )
+        .await;
+        let errs = [
+            (support.listed_paths().unwrap_err(), Some("//p:sup")),
+            (single_dep_file(&[], PLANTED).unwrap_err(), None),
+            (staged_path(&[], PLANTED, ":gone").unwrap_err(), None),
+            (unpacked.unwrap_err(), Some("//p:broken")),
+            (
+                OutputClaims::default()
+                    .claim_input(dir.path(), &broken.input)
+                    .unwrap_err(),
+                Some("//p:broken"),
+            ),
+        ];
+        for (err, names) in errs {
+            let err = format!("{err:#}");
+            assert!(!err.contains("o1-origin"), "{err}");
+            if let Some(addr) = names {
+                assert!(err.contains(addr), "{err}");
+            }
+        }
     }
 }
 
