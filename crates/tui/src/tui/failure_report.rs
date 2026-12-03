@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use crossterm::style::Stylize;
 use hcore::diagnostic::{Hint, HintKind, SNIPPET_LINE_CAP, SNIPPET_LINES_CAP, SourceLoc, Stage};
 use hcore::events::{FailedIn, FailureRecord, LogRef};
-use hcore::failure::{DiffLine, DiffOp, FrozenDiff};
+use hcore::failure::{CredentialWalkData, DiffLine, DiffOp, FrozenDiff};
 use hcore::failure_log::{self, TAIL_LINES_CAP, TAIL_MAX_BYTES, TailRead};
 use serde::Serialize;
 use unicode_width::UnicodeWidthChar;
@@ -133,6 +133,12 @@ pub struct Contract2Fields {
     pub log_replaced: bool,
     /// The run's output reached a terminal while it ran.
     pub streamed: bool,
+    /// The engine boundary the failure crossed innermost
+    /// ([`FailureRecord::boundary`]).
+    pub boundary: Option<String>,
+    /// No source of a credential it needed applies here: the walk
+    /// ([`FailureRecord::credential_walk`]).
+    pub credential_walk: Option<CredentialWalkData>,
 }
 
 /// `rec`'s [`Contract2Fields`]. Reads the slot's manifest, as the box does,
@@ -149,6 +155,8 @@ pub fn json_facts(rec: &FailureRecord) -> Contract2Fields {
                 && matches!(failure_log::open_tail(log, 0, 0), TailRead::Replaced)
         }),
         streamed: rec.streamed,
+        boundary: rec.boundary.clone(),
+        credential_walk: rec.credential_walk.clone(),
     }
 }
 
@@ -232,6 +240,33 @@ fn hint_text(h: &Hint, ctx: &RenderCtx) -> String {
     }
 }
 
+/// A credential walk's rows, one per source in chain order:
+/// `1. env(TOKEN): TOKEN unset → set TOKEN in this environment`, then
+/// `+N more sources` for those the record left out.
+fn walk_rows(walk: &CredentialWalkData, ctx: &RenderCtx) -> Vec<String> {
+    let text = |s: &str| message(s, &ctx.redact, &ctx.rel).into_owned();
+    let mut rows: Vec<String> = walk
+        .sources
+        .iter()
+        .map(|s| {
+            let n = u64::from(s.index).saturating_add(1);
+            match &s.skipped {
+                Some(why) => format!(
+                    "{n}. {}: {} → {}",
+                    text(&s.source),
+                    text(why),
+                    text(&s.hint)
+                ),
+                None => format!("{n}. {}: applies", text(&s.source)),
+            }
+        })
+        .collect();
+    if walk.more > 0 {
+        rows.push(format!("+{} more sources", walk.more));
+    }
+    rows
+}
+
 /// One failure's box, ending in a newline. See the module docs for the
 /// layout:
 /// 1. the header, `✗ //t · exit status 1` (or `✗ d/BUILD`);
@@ -239,7 +274,8 @@ fn hint_text(h: &Hint, ctx: &RenderCtx) -> String {
 ///    process's exit or timeout with no diagnostic of its driver's, a diff);
 ///    then its causes, one `- ` row each: an aggregate's members, or the
 ///    frames under a diagnostic (a plugin's host-callback failure: the
-///    host's words), outermost first;
+///    host's words), outermost first; then a credential's walk, one row
+///    per source with its hint ([`walk_rows`]);
 /// 3. the location's excerpt (`╭─[p/BUILD:4:5]`) with a marker under the
 ///    span, the near-miss hint at its end; `at p/BUILD:4` when the file
 ///    cannot frame it;
@@ -267,6 +303,11 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     }
     if rec.timed_out.as_ref().is_some_and(|t| t.abandoned) {
         b.row(hcore::failure::ABANDONED);
+    }
+    if let Some(walk) = &rec.credential_walk {
+        for row in walk_rows(walk, ctx) {
+            b.row(&row);
+        }
     }
 
     let mut attached = None;
@@ -304,8 +345,10 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
             }
         }
     }
+    // A credential source's hint is drawn on its source's row.
+    let walk_drawn = rec.credential_walk.is_some();
     for (i, h) in d.hints.iter().enumerate() {
-        if Some(i) != attached {
+        if Some(i) != attached && !(walk_drawn && h.kind == HintKind::CredentialSource) {
             b.row(&hint_text(h, ctx));
         }
     }

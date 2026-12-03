@@ -141,6 +141,59 @@ pub struct FailureRecord {
     /// declared the dependency, on what, and the declaration's origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_dep: Option<MissingDepData>,
+    /// No source of a credential the failure needed applies here: the
+    /// credential and its chain's walk, one step per source, as `heph auth
+    /// explain` reports it. Each step's hint is also one of the
+    /// diagnostic's hints, of kind
+    /// [`CredentialSource`](crate::diagnostic::HintKind::CredentialSource).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_walk: Option<CredentialWalkData>,
+}
+
+/// The most sources a [`CredentialWalkData`] keeps, in chain order; the rest
+/// are counted in [`CredentialWalkData::more`].
+pub const WALK_SOURCES_CAP: usize = 16;
+
+/// A credential whose sources were all skipped ([`FailureRecord::credential_walk`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialWalkData {
+    /// The credential's address.
+    pub addr: String,
+    /// Every source of its chain, in order, up to [`WALK_SOURCES_CAP`].
+    pub sources: Vec<CredentialSourceData>,
+    /// How many sources were left out past the cap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+/// One source of a [`CredentialWalkData`]: what it is, whether it applies
+/// here, why not and what to do about it. Facts the probe states (an
+/// environment variable's name, a path, a program), never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialSourceData {
+    /// Its position in the chain, from 0.
+    pub index: u32,
+    /// The source, as `heph auth status` names it (`env(TOKEN)`).
+    pub source: String,
+    /// It is the one that applies here.
+    pub chosen: bool,
+    /// Why it was skipped; `None` for the chosen one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    /// What to do about the skip.
+    pub hint: String,
+}
+
+impl CredentialWalkData {
+    /// The bytes of text it holds, as [`FailureRecord::text_len`] counts them.
+    pub fn text_len(&self) -> usize {
+        self.addr.len()
+            + self
+                .sources
+                .iter()
+                .map(|s| s.source.len() + s.skipped.as_ref().map_or(0, String::len) + s.hint.len())
+                .sum::<usize>()
+    }
 }
 
 /// A dependency on a target that does not exist ([`FailureRecord::missing_dep`]).
@@ -188,6 +241,7 @@ impl FailureRecord {
             took_down: None,
             boundary: None,
             missing_dep: None,
+            credential_walk: None,
         }
     }
 
@@ -227,6 +281,10 @@ impl FailureRecord {
                 .missing_dep
                 .as_ref()
                 .map_or(0, |m| m.dep.len() + m.declarer.len())
+            + self
+                .credential_walk
+                .as_ref()
+                .map_or(0, CredentialWalkData::text_len)
     }
 
     /// How the failed process ended, in the words every renderer uses: its

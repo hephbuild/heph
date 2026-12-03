@@ -20,12 +20,23 @@ auth status	state	"unavailable"	free	default
 auth status	state	string	free	default
 inspect deps	ref	string	free	default
 inspect failure	addr	string?	free	default
+inspect failure	boundary	string?	free	default
 inspect failure	causes	[string]	free	default
+inspect failure	credential_walk	object?	free	default
+inspect failure	credential_walk.addr	string	free	default
+inspect failure	credential_walk.more	number	free	default
+inspect failure	credential_walk.sources	[object]	free	default
+inspect failure	credential_walk.sources[].chosen	bool	free	default
+inspect failure	credential_walk.sources[].hint	string	free	default
+inspect failure	credential_walk.sources[].index	number	free	default
+inspect failure	credential_walk.sources[].skipped	string?	free	default
+inspect failure	credential_walk.sources[].source	string	free	default
 inspect failure	failed_at	number?	free	default
 inspect failure	file	string?	free	default
 inspect failure	fixes	string?	free	default
 inspect failure	hashin	string?	free	default
 inspect failure	hints	[object]	free	default
+inspect failure	hints[].kind	"credential_source"	free	default
 inspect failure	hints[].kind	"declare_tool"	free	default
 inspect failure	hints[].kind	"did_you_mean"	free	default
 inspect failure	hints[].kind	"other"	free	default
@@ -81,12 +92,22 @@ query	labels	[string]?	free	default
 query	name	string	free	default
 query	package	string	free	default
 run	addr	string?	free	default
+run	boundary	string?	free	default
 run	cache	"local"	free	default
 run	cache	"miss"	free	default
 run	cache	"none"	free	default
 run	cache	"remote"	free	default
 run	cache	string?	free	default
 run	causes	[string]	free	default
+run	credential_walk	object?	free	default
+run	credential_walk.addr	string	free	default
+run	credential_walk.more	number	free	default
+run	credential_walk.sources	[object]	free	default
+run	credential_walk.sources[].chosen	bool	free	default
+run	credential_walk.sources[].hint	string	free	default
+run	credential_walk.sources[].index	number	free	default
+run	credential_walk.sources[].skipped	string?	free	default
+run	credential_walk.sources[].source	string	free	default
 run	duration_ms	number	free	default
 run	error	string?	free	default
 run	error_is_end	bool	free	default
@@ -99,6 +120,7 @@ run	failure.out	string?	free	default
 run	file	string?	free	default
 run	hashin	string?	built	opt-in
 run	hints	[object]	free	default
+run	hints[].kind	"credential_source"	free	default
 run	hints[].kind	"declare_tool"	free	default
 run	hints[].kind	"did_you_mean"	free	default
 run	hints[].kind	"other"	free	default

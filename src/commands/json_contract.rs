@@ -502,6 +502,10 @@ mod tests {
             "Outcome" => Derived(crate::commands::run_json::Outcome::__OUTPUT_SHAPE),
             "CacheTier" => Derived(crate::commands::run_json::CacheTier::__OUTPUT_SHAPE),
             "RunFailure" => Derived(crate::commands::run_json::RunFailure::__OUTPUT_SHAPE),
+            "CredentialWalk" => Derived(crate::commands::run_json::CredentialWalk::__OUTPUT_SHAPE),
+            "CredentialSource" => {
+                Derived(crate::commands::run_json::CredentialSource::__OUTPUT_SHAPE)
+            }
             // `hcore::diagnostic`'s, which cannot derive `output::Shape`
             // (`hcore` does not depend on `output`): each `serde` shape.
             "Stage" => Hand(&[
@@ -527,6 +531,7 @@ mod tests {
                 ("", "\"valid_values\""),
                 ("", "\"declare_tool\""),
                 ("", "\"see_log\""),
+                ("", "\"credential_source\""),
                 ("", "\"other\""),
             ]),
             _ => return None,
@@ -834,6 +839,17 @@ mod tests {
                 ("streamed", "bool"),
                 ("error_is_end", "bool"),
                 ("error_without_end", "string?"),
+                ("hints[].kind", "\"credential_source\""),
+                ("boundary", "string?"),
+                ("credential_walk", "object?"),
+                ("credential_walk.addr", "string"),
+                ("credential_walk.more", "number"),
+                ("credential_walk.sources", "[object]"),
+                ("credential_walk.sources[].index", "number"),
+                ("credential_walk.sources[].source", "string"),
+                ("credential_walk.sources[].chosen", "bool"),
+                ("credential_walk.sources[].skipped", "string?"),
+                ("credential_walk.sources[].hint", "string"),
             ] {
                 assert!(
                     kinds(lines, "run", field).iter().any(|k| k == kind),

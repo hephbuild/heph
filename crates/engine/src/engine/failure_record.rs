@@ -13,10 +13,12 @@
 //! Nothing here reaches a hash (I1): the record is built from the error after
 //! the run, and [`Scrub`] lives on the request, never on a def.
 
+use crate::engine::credential::NoApplicableSourceError;
 use crate::engine::failure_slot::{FailureSlot, RunStreamed};
-use hcore::diagnostic::{FILE_CAP, HINT_CAP, bound_text, one_line};
+use hcore::diagnostic::{FILE_CAP, HINT_CAP, Hint, HintKind, bound_text, one_line};
 use hcore::failure::{
-    CAUSE_CAP, CAUSES_CAP, ExitData, FailedIn, FailureRecord, LogRef, RECORD_CAP,
+    CAUSE_CAP, CAUSES_CAP, CredentialSourceData, CredentialWalkData, ExitData, FailedIn,
+    FailureRecord, LogRef, RECORD_CAP, WALK_SOURCES_CAP,
 };
 use hcore::hmemoizer::{MultiError, downcast_chain_ref};
 use hdriver_support::redact::{Needles, Redactor};
@@ -241,6 +243,17 @@ pub(crate) fn compact(
         dep: m.dep.format(),
         declarer: m.declarer.format(),
     });
+    if let Some(none) = downcast_chain_ref::<NoApplicableSourceError>(e) {
+        // Each skipped source's fix is a hint of its own, in chain order,
+        // as well as its step's: a reader of `hints` alone gets them all.
+        rec.diagnostic.hints.extend(
+            none.walk
+                .iter()
+                .filter(|s| s.skipped.is_some())
+                .map(|s| Hint::new(HintKind::CredentialSource, s.hint.clone())),
+        );
+        rec.credential_walk = Some(walk_data(none));
+    }
 
     (rec.exit, rec.timed_out) = (exit, timed_out);
     let frozen = downcast_chain_ref::<FrozenCheckError>(e);
@@ -300,6 +313,28 @@ pub(crate) fn compact(
     }
 
     bound(scrubbed(rec, &clean))
+}
+
+/// The record's [`CredentialWalkData`] of `none`: its walk as `heph auth
+/// explain` reports it, the sources past [`WALK_SOURCES_CAP`] counted.
+fn walk_data(none: &NoApplicableSourceError) -> CredentialWalkData {
+    let sources = none
+        .walk
+        .iter()
+        .take(WALK_SOURCES_CAP)
+        .map(|s| CredentialSourceData {
+            index: count(s.index),
+            source: s.label.clone(),
+            chosen: s.skipped.is_none(),
+            skipped: s.skipped.clone(),
+            hint: s.hint.clone(),
+        })
+        .collect();
+    CredentialWalkData {
+        addr: none.addr.format(),
+        sources,
+        more: count(none.walk.len().saturating_sub(WALK_SOURCES_CAP)),
+    }
 }
 
 /// How `e`'s process ended, when `e` is a process that failed: its exit
@@ -406,6 +441,10 @@ fn own_message(
                 && culprit.target() == Some(&changed.addr)
             {
                 changed.what()
+            } else if let Some(none) = f.downcast_ref::<NoApplicableSourceError>() {
+                // The walk is the record's `credential_walk`, drawn from
+                // there: the message keeps its sentence alone.
+                none.headline()
             } else {
                 f.error().to_string()
             };
@@ -501,7 +540,30 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         frozen_diff,
         exit,
         log,
+        credential_walk,
     } = &mut rec;
+    // A source's label, why it was skipped and its fix are facts the probe
+    // states (a variable's name, a path, a program), never a value; a probe
+    // that errored says its error, so each is scrubbed all the same.
+    if let Some(CredentialWalkData {
+        addr: _,
+        sources,
+        more: _,
+    }) = credential_walk
+    {
+        for CredentialSourceData {
+            index: _,
+            chosen: _,
+            source,
+            skipped,
+            hint,
+        } in sources
+        {
+            *source = clean(source);
+            opt(skipped);
+            *hint = clean(hint);
+        }
+    }
     let Diagnostic {
         stage: _,
         truncated: _,
@@ -565,7 +627,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
 /// end kept), each identity field within [`FILE_CAP`] and the exit status
 /// within [`HINT_CAP`], and then the whole within [`RECORD_CAP`] — dropping
 /// causes from the end, then the snippet, the frozen diff and the hints,
-/// then cutting the message, then its words without the end
+/// then a credential walk's sources from the end, then cutting the message, then its words without the end
 /// ([`FailureRecord::message_without_end`], within the message's cap
 /// already), and last cutting the identity fields, least telling first.
 fn bound(mut rec: FailureRecord) -> FailureRecord {
@@ -593,6 +655,17 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
     for cause in &mut rec.causes {
         *cause = bound_text(&one_line(cause), CAUSE_CAP, &mut cut);
     }
+    // One line per source, as every renderer draws it.
+    if let Some(walk) = &mut rec.credential_walk {
+        cut |= walk.more > 0;
+        for s in &mut walk.sources {
+            s.source = bound_text(&one_line(&s.source), FILE_CAP, &mut cut);
+            if let Some(why) = &mut s.skipped {
+                *why = bound_text(&one_line(why), CAUSE_CAP, &mut cut);
+            }
+            s.hint = bound_text(&one_line(&s.hint), HINT_CAP, &mut cut);
+        }
+    }
     if let Some(diff) = rec.frozen_diff.take() {
         rec.frozen_diff = Some(diff.bounded(&mut cut));
     }
@@ -611,6 +684,15 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
         cut = true;
     }
     while rec.text_len() > RECORD_CAP && rec.diagnostic.hints.pop().is_some() {
+        cut = true;
+    }
+    // A credential's walk, from its last source: each says what its own
+    // `hints` entry said, and a reader is told how many are left out.
+    while rec.text_len() > RECORD_CAP
+        && let Some(walk) = rec.credential_walk.as_mut()
+        && walk.sources.pop().is_some()
+    {
+        walk.more = walk.more.saturating_add(1);
         cut = true;
     }
     let len = rec.text_len();
@@ -648,6 +730,7 @@ fn identity(rec: &mut FailureRecord) -> impl Iterator<Item = &mut String> {
     };
     [
         rec.boundary.as_mut(),
+        rec.credential_walk.as_mut().map(|w| &mut w.addr),
         d.location.as_mut().map(|l| &mut l.file),
         rec.file.as_mut(),
         declarer,

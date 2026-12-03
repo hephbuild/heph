@@ -502,15 +502,47 @@ target(
     let err = expect_err(ws.run("//app:a").await, "no source applies");
     let msg = format!("{err:#}");
     assert!(msg.contains("no source applies here"), "{msg}");
+    // The walk is carried typed in the failure's record, which every
+    // renderer draws from, not in the error's text: `run` flattens a
+    // failure to its message, so read the recorded failure itself.
+    let rs = ws.engine.new_state();
+    let addr = heph::htaddr::parse_addr("//app:a")?;
+    let run = ws
+        .engine
+        .clone()
+        .result_addr(
+            rs.clone(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await;
+    assert!(run.is_err(), "no source applies: {msg}");
+    let failures = rs.take_failures();
+    let failure = failures.first().context("a recorded failure")?;
+    let walk = failure
+        .record
+        .credential_walk
+        .as_ref()
+        .with_context(|| format!("a typed walk: {:?}", failure.record))?;
+    assert_eq!(walk.addr, "//auth:t");
     // Every source, in order, with why it was skipped …
-    assert!(msg.contains("oidc(github_actions)"), "{msg}");
-    assert!(msg.contains("ACTIONS_ID_TOKEN_REQUEST_URL"), "{msg}");
-    assert!(msg.contains("HEPH_E2E_SURELY_UNSET"), "{msg}");
-    // … and the fix, on the line that failed.
-    assert!(
-        msg.contains("id-token: write"),
-        "the hint must be there: {msg}"
+    let sources: Vec<_> = walk.sources.iter().map(|s| s.source.as_str()).collect();
+    assert_eq!(
+        sources,
+        ["oidc(github_actions)", "env(HEPH_E2E_SURELY_UNSET)"],
+        "{walk:?}"
     );
+    assert!(walk.sources.iter().all(|s| !s.chosen), "{walk:?}");
+    let oidc = &walk.sources[0];
+    assert!(
+        oidc.skipped
+            .as_deref()
+            .is_some_and(|s| s.contains("ACTIONS_ID_TOKEN_REQUEST_URL")),
+        "{oidc:?}"
+    );
+    // … and the fix, on the source that failed.
+    assert!(oidc.hint.contains("id-token: write"), "{oidc:?}");
     Ok(())
 }
 

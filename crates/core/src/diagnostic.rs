@@ -256,6 +256,11 @@ pub enum HintKind {
     DeclareTool,
     /// Where the full log is.
     SeeLog,
+    /// How one source of a credential would apply here: one per source of
+    /// a credential none of whose sources applies, in chain order, each its
+    /// step's hint in the record's
+    /// [`credential_walk`](crate::failure::FailureRecord::credential_walk).
+    CredentialSource,
     /// Anything else.
     #[serde(other)]
     Other,
@@ -269,6 +274,7 @@ impl HintKind {
             Self::ValidValues => "valid_values",
             Self::DeclareTool => "declare_tool",
             Self::SeeLog => "see_log",
+            Self::CredentialSource => "credential_source",
             Self::Other => "other",
         }
     }
@@ -281,6 +287,7 @@ impl HintKind {
             "valid_values" => Self::ValidValues,
             "declare_tool" => Self::DeclareTool,
             "see_log" => Self::SeeLog,
+            "credential_source" => Self::CredentialSource,
             _ => Self::Other,
         }
     }
@@ -715,11 +722,12 @@ mod tests {
     /// stages; a name no kind writes (a newer peer's) reads as `Other`.
     #[test]
     fn every_hint_kind_spelling() {
-        const ROWS: [(HintKind, &str); 5] = [
+        const ROWS: [(HintKind, &str); 6] = [
             (HintKind::DidYouMean, "did_you_mean"),
             (HintKind::ValidValues, "valid_values"),
             (HintKind::DeclareTool, "declare_tool"),
             (HintKind::SeeLog, "see_log"),
+            (HintKind::CredentialSource, "credential_source"),
             (HintKind::Other, "other"),
         ];
         for (kind, name) in ROWS {
@@ -728,6 +736,7 @@ mod tests {
                 | HintKind::ValidValues
                 | HintKind::DeclareTool
                 | HintKind::SeeLog
+                | HintKind::CredentialSource
                 | HintKind::Other => {}
             }
             assert_eq!(kind.as_str(), name);

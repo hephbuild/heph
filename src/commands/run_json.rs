@@ -191,6 +191,18 @@ pub struct RunEntry {
     /// those words without the end, on one line, as the text box shows them
     /// under its header. Null elsewhere. Its wording is not contract.
     pub error_without_end: Option<String>,
+    /// On a failed culprit: the engine boundary its failure crossed
+    /// innermost, when it crossed one (`get_spec`, `get_def`, `link`,
+    /// `meta`, `execute`, `run`, or one of a run's own: `resolve_scratch`,
+    /// `acquire_scratch`, `resolve_deferred`, `resolve_credentials`,
+    /// `credentials`, `admit`). Null elsewhere. A name, not a closed set: a
+    /// newer heph may add one.
+    pub boundary: Option<String>,
+    /// On a failed culprit that needed a credential none of whose sources
+    /// applies here: that credential's walk, as `heph auth explain --json`
+    /// reports it. Each skipped source's hint is also in `hints`, of kind
+    /// `credential_source`. Null elsewhere.
+    pub credential_walk: Option<CredentialWalk>,
     /// Its output files, the set `--list-out` prints (narrowed by
     /// `--output`). Selecting it costs what `--list-out` does: a remote
     /// hit's outputs are downloaded, which the default fields never do.
@@ -202,6 +214,57 @@ pub struct RunEntry {
     /// Its input hash.
     #[record(built)]
     pub hashin: Option<String>,
+}
+
+/// A credential none of whose sources applies here: its chain, one step per
+/// source, as `heph auth explain --json` reports it. `run --json`'s and
+/// `inspect failure --json`'s `credential_walk`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct CredentialWalk {
+    /// The credential's address.
+    pub addr: String,
+    /// Its sources in chain order, the first 16.
+    pub sources: Vec<CredentialSource>,
+    /// How many sources past those were left out; 0 when none.
+    pub more: u64,
+}
+
+/// One source in [`CredentialWalk::sources`]. Its texts are facts the probe
+/// states (an environment variable's name, a path, a program), never a
+/// value, and their wording is not contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct CredentialSource {
+    /// Its position in the chain, from 0.
+    pub index: u64,
+    /// The source, as `heph auth status` names it (`env(TOKEN)`).
+    pub source: String,
+    /// Whether it is the one that applies here.
+    pub chosen: bool,
+    /// Why it was skipped; null for the chosen one.
+    pub skipped: Option<String>,
+    /// What to do about the skip.
+    pub hint: String,
+}
+
+impl CredentialWalk {
+    /// `walk`, each text through `line` (one line, scrubbed as `error`).
+    pub fn of(walk: &hcore::failure::CredentialWalkData, line: impl Fn(&str) -> String) -> Self {
+        Self {
+            addr: walk.addr.clone(),
+            sources: walk
+                .sources
+                .iter()
+                .map(|s| CredentialSource {
+                    index: u64::from(s.index),
+                    source: line(&s.source),
+                    chosen: s.chosen,
+                    skipped: s.skipped.as_deref().map(&line),
+                    hint: line(&s.hint),
+                })
+                .collect(),
+            more: u64::from(walk.more),
+        }
+    }
 }
 
 fn opt_paths<S: serde::Serializer>(ps: &Option<Vec<PathBuf>>, s: S) -> Result<S::Ok, S::Error> {
@@ -322,6 +385,8 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         streamed: false,
         error_is_end: false,
         error_without_end: None,
+        boundary: None,
+        credential_walk: None,
         outputs: None,
         hashin: None,
     }
@@ -377,6 +442,11 @@ impl Fold {
         entry.streamed = facts.streamed;
         entry.error_is_end = rec.message_is_end;
         entry.error_without_end = rec.message_without_end.as_deref().map(|w| self.line(w));
+        entry.boundary = facts.boundary;
+        entry.credential_walk = facts
+            .credential_walk
+            .as_ref()
+            .map(|w| CredentialWalk::of(w, |s| self.line(s)));
     }
 
     /// Fold one event; the entries it completes, in order.
@@ -1251,6 +1321,18 @@ mod tests {
             streamed: true,
             error_is_end: true,
             error_without_end: Some("a remedy".to_string()),
+            boundary: Some("credentials".to_string()),
+            credential_walk: Some(CredentialWalk {
+                addr: "//auth:tok".to_string(),
+                sources: vec![CredentialSource {
+                    index: 0,
+                    source: "env(TOKEN)".to_string(),
+                    chosen: false,
+                    skipped: Some("TOKEN unset".to_string()),
+                    hint: "set TOKEN".to_string(),
+                }],
+                more: 0,
+            }),
             outputs: Some(vec![PathBuf::from("o.txt")]),
             hashin: Some("h".to_string()),
         })

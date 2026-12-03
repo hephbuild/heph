@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
+use crate::commands::run_json::CredentialWalk;
 use crate::commands::utils::parse_addr_arg;
 use crate::engine::Engine;
 use crate::engine::failure_slot::{FIXES, FailureSlots, LOG, OUT, SlotFor, SlotManifest};
@@ -72,6 +73,12 @@ pub struct FailureView {
     /// the end, on one line, as `run --json`'s `error_without_end`. Null
     /// otherwise. Its wording is not contract.
     pub message_without_end: Option<String>,
+    /// The engine boundary the failure crossed innermost, as `run --json`'s
+    /// `boundary`; null when it crossed none, or no record was kept.
+    pub boundary: Option<String>,
+    /// A credential none of whose sources applies here: its walk, as `run
+    /// --json`'s `credential_walk`. Null otherwise.
+    pub credential_walk: Option<CredentialWalk>,
     /// The input hash of the run that failed. It may no longer be the
     /// target's: nothing is resolved to compare. Null for a failure before
     /// the run, which had no run to hash.
@@ -219,6 +226,11 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         .as_ref()
         .and_then(|r| r.message_without_end.as_deref())
         .map(|w| line(w, text));
+    let boundary = record.as_ref().and_then(|r| r.boundary.clone());
+    let credential_walk = record
+        .as_ref()
+        .and_then(|r| r.credential_walk.as_ref())
+        .map(|w| CredentialWalk::of(w, |s| line(s, text)));
     Ok(FailureView {
         addr,
         file,
@@ -230,6 +242,8 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         truncated,
         message_is_end,
         message_without_end,
+        boundary,
+        credential_walk,
         hashin: manifest.hashin.filter(|_| !before_run),
         failed_at: (!before_run).then_some(manifest.failed_at),
         log,
@@ -581,6 +595,8 @@ mod tests {
             truncated: false,
             message_is_end: false,
             message_without_end: None,
+            boundary: None,
+            credential_walk: None,
             hashin: Some("h".into()),
             failed_at: Some(1),
             log: None,
@@ -619,6 +635,8 @@ mod tests {
                 "truncated": false,
                 "message_is_end": false,
                 "message_without_end": null,
+                "boundary": null,
+                "credential_walk": null,
                 "hashin": "h1",
                 "failed_at": 42,
                 "log": dir.join(LOG),

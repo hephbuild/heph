@@ -247,9 +247,18 @@ pub struct NoApplicableSourceError {
     pub walk: Vec<WalkStep>,
 }
 
+impl NoApplicableSourceError {
+    /// What a failure record says of it: the sentence without the walk,
+    /// which the record carries typed (`FailureRecord::credential_walk`)
+    /// and every renderer draws from there.
+    pub fn headline(&self) -> String {
+        format!("credential {} — no source applies here", self.addr)
+    }
+}
+
 impl std::fmt::Display for NoApplicableSourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "credential {} — no source applies here", self.addr)?;
+        writeln!(f, "{}", self.headline())?;
         for step in &self.walk {
             let reason = step.skipped.as_deref().unwrap_or("skipped");
             writeln!(
@@ -482,10 +491,10 @@ impl Engine {
             return Ok(a.clone());
         }
 
-        let acquired = self
-            .walk_and_acquire(rs, addr, def, chain)
-            .await
-            .with_context(|| format!("acquire credential {addr}"))?;
+        // No context naming `addr` here: every error `walk_and_acquire`
+        // returns names it already, and a consumer's failure names the
+        // credential once.
+        let acquired = self.walk_and_acquire(rs, addr, def, chain).await?;
         scrub_for_consumer(rs, chain, &acquired);
         *held = Some(acquired.clone());
         Ok(acquired)
@@ -539,10 +548,9 @@ impl Engine {
             .into());
         };
         let index = step.index;
-        let source = def
-            .sources
-            .get(index)
-            .ok_or_else(|| anyhow::anyhow!("chain walk named a source that is not in the chain"))?;
+        let source = def.sources.get(index).ok_or_else(|| {
+            anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
+        })?;
 
         // The parents this source itself needs, acquired first — their keys are
         // what makes this credential's key identity-specific. `descend` is what
@@ -559,7 +567,8 @@ impl Engine {
 
         let key = crate::engine::credential_store::resolution_key(
             &addr.format(),
-            &source_config_key(source, &self.cfg.root)?,
+            &source_config_key(source, &self.cfg.root)
+                .with_context(|| format!("credential {addr} via {}", step.label))?,
             inner.keys(),
         );
 
@@ -583,7 +592,10 @@ impl Engine {
 
         // Cross-process lock, so two concurrent `heph` invocations do not both
         // drive an interactive vendor CLI for the same credential.
-        let _guard = self.credential_lock_guard(&key).await?;
+        let _guard = self
+            .credential_lock_guard(&key)
+            .await
+            .with_context(|| format!("lock credential {addr}"))?;
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
         if let Some(hit) = store.get(&key, SystemTime::now()) {
@@ -1336,11 +1348,11 @@ impl Engine {
             // The chain names the consumer, so `acquire_declared` scrubs the
             // consumer's failure, and its run's log, of every material it
             // holds, this one's and its sources' own credentials' (I7, H-M2,
-            // U20).
+            // U20). No context naming either: the failure is the consumer's,
+            // which its record names, and the error names the credential.
             let acquired = self
                 .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
-                .await
-                .with_context(|| format!("{consumer} needs credential {}", rc.addr))?;
+                .await?;
             held.push((rc, acquired));
         }
         Ok(HeldCredentials { held })
