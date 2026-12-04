@@ -12,10 +12,10 @@ use std::process::{Command, Output, Stdio};
 const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n";
 
 /// `fam` is a family: `test` is required and has no default. `dflt` is not:
-/// its `test` has a default.
+/// its `test` has a default. Only `fam` carries the label `ide`.
 const BUILD: &str = r#"
 target(name = "fam", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
-    params = {"test": heph.core.param()}, attach = ["a_test.go"])
+    params = {"test": heph.core.param()}, attach = ["a_test.go"], labels = ["ide"])
 target(name = "dflt", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
     params = {"test": heph.core.param(default = "x")})
 "#;
@@ -126,4 +126,25 @@ fn a_refused_param_prints_its_diagnostic() {
             }
         }
     }
+}
+
+/// A selection whose every match is a family runs nothing, and says so: the
+/// matches were families, and how to run one, with its missing param named.
+#[test]
+fn a_selection_of_only_families_says_how_to_run_one() {
+    let ws = workspace();
+    let args = ["run", "ide", "//p/..."];
+    let out = run(ws.path(), &args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(1), "{what}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the 1 target the selection matched is a family"),
+        "{what}"
+    );
+    assert!(
+        stderr.contains("heph run --param test=<value> //p:fam"),
+        "{what}"
+    );
+    assert!(!stderr.contains("Check the selector"), "{what}");
 }

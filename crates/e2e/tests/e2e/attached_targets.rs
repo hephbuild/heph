@@ -629,6 +629,11 @@ async fn family_skipped_by_selections() -> anyhow::Result<()> {
         let batch = res?;
         assert!(batch.errors.is_empty(), "{m:?}: {:?}", batch.errors);
         assert_eq!(batch.families_skipped, 1, "{m:?}");
+        assert_eq!(
+            batch.first_family.as_ref().map(Addr::format).as_deref(),
+            Some("//p:fam"),
+            "{m:?}"
+        );
         assert!(
             events
                 .iter()
