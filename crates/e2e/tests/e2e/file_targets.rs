@@ -313,6 +313,49 @@ async fn facts_unknown_cap() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A file on disk over the scan limit is never read: its size comes from its
+/// metadata, it is skipped as `file_too_large` with that size, and its file
+/// rows still appear. The file is sparse (4 GiB, no blocks), and unreadable:
+/// a resolver that opened it would fail the call.
+#[tokio::test]
+async fn file_too_large_on_disk_is_not_read() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        &format!(
+            r#"target(name = "t_run", driver = "bash", run = "echo ${{param:test}} > $OUT", out = "r",
+    params = {{"test": heph.core.param()}},
+    attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])
+target(name = "suite", driver = "bash", run = "echo s > $OUT", out = "s", attach = ["*_test.go"])
+"#
+        ),
+    );
+    ws.write_file("p/big_test.go", "");
+    let path = ws.dir.path().join("p/big_test.go");
+    let size: u64 = 4 << 30;
+    assert!(size > u64::try_from(hattach::MAX_SCAN_BYTES)?);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_len(size)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
+
+    let res = resolve(&ws.engine, "p/big_test.go", None, None).await;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    let ft = res?;
+    assert_eq!(addrs(&ft.rows), ["//p:suite"]);
+    assert!(
+        matches!(
+            ft.skipped.as_slice(),
+            [Skipped::Scan { addr: None, skip: hattach::ScanSkip::FileTooLarge { size: s } }] if *s == size
+        ),
+        "{:?}",
+        ft.skipped
+    );
+    Ok(())
+}
+
 /// BUILD evaluation, a query over `//...` and a run over `//...` never scan
 /// a file for `attach` (I5); `file_targets` on a file with a pattern entry
 /// does.

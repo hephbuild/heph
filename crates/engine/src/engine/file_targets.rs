@@ -371,17 +371,16 @@ impl Engine {
         }
         let scan = if hattach::patterns(&applied).next().is_some() {
             let bytes = match text {
-                Some(text) => text,
+                Some(text) => Ok(text),
                 None => {
                     let path = self.cfg.root.join(&file);
-                    hcore::blocking::run(move || {
-                        std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
-                    })
-                    .await?
-                    .into()
+                    hcore::blocking::run(move || read_capped(&path)).await?
                 }
             };
-            Some(self.scanner.scan(bytes, hattach::patterns(&applied)).await)
+            Some(match bytes {
+                Ok(bytes) => self.scanner.scan(bytes, hattach::patterns(&applied)).await,
+                Err(size) => Arc::new(hattach::Scan::too_large(size)),
+            })
         } else {
             None
         };
@@ -641,6 +640,31 @@ fn live(rs: &RequestState) -> anyhow::Result<()> {
         return Err(anyhow::Error::new(CancelledError));
     }
     Ok(())
+}
+
+/// The file's bytes for the scan, or (`Err`) its size when it is over
+/// [`hattach::MAX_SCAN_BYTES`]. The size comes from its metadata, so an
+/// oversized file is never opened; and at most one byte past the limit is
+/// read, so a file that grows after the stat costs no more.
+fn read_capped(path: &Path) -> anyhow::Result<Result<Arc<[u8]>, u64>> {
+    use std::io::Read as _;
+    let limit = u64::try_from(hattach::MAX_SCAN_BYTES).unwrap_or(u64::MAX);
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("reading the metadata of {}", path.display()))?
+        .len();
+    if size > limit {
+        return Ok(Err(size));
+    }
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() > hattach::MAX_SCAN_BYTES {
+        // Grew past the limit since the stat: at least this large.
+        return Ok(Err(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
+    }
+    Ok(Ok(bytes.into()))
 }
 
 /// The address a target's entrypoint flag is read from: the listed one for a

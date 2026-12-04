@@ -102,6 +102,12 @@ pub struct Scan {
 }
 
 impl Scan {
+    /// The scan of a file over [`MAX_SCAN_BYTES`], from its size alone: a
+    /// caller that knows the size from the file's metadata need not read it.
+    pub fn too_large(size: u64) -> Self {
+        Self::skipped(FileSkip::TooLarge { size })
+    }
+
     fn skipped(file: FileSkip) -> Self {
         Self {
             patterns: Arc::from([]),
