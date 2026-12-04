@@ -236,62 +236,23 @@ pub fn test_spec(
     test_env: &TestEnv,
     race: bool,
 ) -> TargetSpec {
-    // Both drivers run with cwd = the target's package dir, and the engine
-    // stages dep outputs at <pkg>/<file> under ws_dir
-    // (engine/driver_managed_os.rs:78). The `test` target is a sibling of
-    // `build_test` in the same package, so its `test_binary` output lands next
-    // to us and `./test_binary` resolves regardless of package depth.
-    let (driver, run) = if test_env.pre_run.is_empty() {
-        // exec driver passes argv literally — no shell expansion.
-        let run = Value::List(vec![
-            Value::String("./test_binary".to_string()),
-            Value::String("-test.v".to_string()),
-        ]);
-        (listed::test_driver(false), run)
-    } else {
-        // bash driver: each list element is one shell line, joined with `\n`.
-        // Run the user's `pre_run` lines first, then the test binary.
-        let mut lines: Vec<String> = test_env.pre_run.clone();
-        lines.push("./test_binary -test.v".to_string());
-        (listed::test_driver(true), to_run_value(lines))
+    let base = TestRunBase {
+        build_test_addr,
+        data_query_addr,
+        test_env,
     };
+    test_spec_from(addr, &base, race)
+}
 
-    let deps_map: HashMap<String, Value> = HashMap::from([
-        (
-            "bin".to_string(),
-            Value::List(vec![Value::String(build_test_addr.format())]),
-        ),
-        (
-            "data".to_string(),
-            Value::List(vec![Value::String(data_query_addr.format())]),
-        ),
-    ]);
-
+/// [`test_spec`] over a [`TestRunBase`] the caller shares with the binary's
+/// IDE entrypoints.
+pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetSpec {
     let mut config: HashMap<String, Value> = HashMap::new();
-    config.insert("run".to_string(), run);
-    config.insert("deps".to_string(), Value::Map(deps_map));
+    config.insert("run".to_string(), base.run(&["-test.v"], false));
+    config.insert("deps".to_string(), base.deps());
     config.insert("out".to_string(), Value::Map(HashMap::new()));
-
-    // Plumb package-scoped test env from provider_state. Omitted keys keep the
-    // spec minimal so cache fingerprints are unchanged for the common case.
-    if !test_env.env.is_empty() {
-        config.insert("env".to_string(), str_map_value(&test_env.env));
-    }
-    if !test_env.runtime_env.is_empty() {
-        config.insert(
-            "runtime_env".to_string(),
-            str_map_value(&test_env.runtime_env),
-        );
-    }
-    if !test_env.pass_env.is_empty() {
-        config.insert("pass_env".to_string(), str_list_value(&test_env.pass_env));
-    }
-    if !test_env.runtime_pass_env.is_empty() {
-        config.insert(
-            "runtime_pass_env".to_string(),
-            str_list_value(&test_env.runtime_pass_env),
-        );
-    }
+    base.insert_env(&mut config);
+    let test_env = base.test_env;
     // Omitted when unset, like every other key here: an always-present field
     // would change the spec — and so the cache fingerprint — of every existing
     // test target in every workspace, for a feature nobody enabled.
@@ -318,11 +279,132 @@ pub fn test_spec(
 
     TargetSpec {
         addr,
-        driver: driver.to_string(),
+        driver: base.driver().to_string(),
         config,
         labels,
         ..Default::default()
     }
+}
+
+/// What every runner of one test binary is built from: the cached `test` /
+/// `xtest` that CI runs, and the IDE entrypoints over the same binary
+/// ([`crate::plugingo::target_ide`]). Both take their driver, deps and env from
+/// here, so an entrypoint cannot drift from the target it stands in for (E3).
+#[derive(Debug)]
+pub struct TestRunBase<'a> {
+    /// `build_test` / `build_xtest`: its `test_binary` is staged next to the
+    /// runner, as `./test_binary`.
+    pub build_test_addr: Addr,
+    /// A `@heph/query` addr selecting the sibling targets labeled
+    /// `go_test_data`. The engine expands it lazily, so this provider does not
+    /// scan the package itself.
+    pub data_query_addr: &'a Addr,
+    pub test_env: &'a TestEnv,
+}
+
+impl TestRunBase<'_> {
+    /// `bash` when the package has a `pre_run`, so its lines run as shell
+    /// first; `exec` otherwise.
+    pub fn driver(&self) -> &'static str {
+        listed::test_driver(!self.test_env.pre_run.is_empty())
+    }
+
+    /// `./test_binary` with `args`. Under exec, a literal argv. Under bash, the
+    /// package's `pre_run` lines, then one line with each arg single-quoted
+    /// when it is not a plain word, and `"$@"` after them when the caller's
+    /// args are passed on.
+    ///
+    /// Both drivers run with cwd = the target's package dir, and the engine
+    /// stages dep outputs at `<pkg>/<file>` under the sandbox's workspace. A
+    /// runner is a sibling of `build_test` in the same package, so its
+    /// `test_binary` lands next to it and `./test_binary` resolves regardless
+    /// of package depth.
+    pub fn run(&self, args: &[&str], caller_args: bool) -> Value {
+        if self.test_env.pre_run.is_empty() {
+            // exec passes argv literally (no shell), and appends the caller's
+            // args itself.
+            return Value::List(
+                std::iter::once("./test_binary")
+                    .chain(args.iter().copied())
+                    .map(|a| Value::String(a.to_string()))
+                    .collect(),
+            );
+        }
+        // bash: each list element is one shell line, joined with `\n`.
+        let mut line = String::from("./test_binary");
+        for a in args {
+            line.push(' ');
+            push_shell_word(&mut line, a);
+        }
+        if caller_args {
+            line.push_str(" \"$@\"");
+        }
+        let mut lines: Vec<String> = self.test_env.pre_run.clone();
+        lines.push(line);
+        to_run_value(lines)
+    }
+
+    /// `bin`, the test binary, and `data`, the package's `go_test_data`.
+    pub fn deps(&self) -> Value {
+        Value::Map(HashMap::from([
+            (
+                "bin".to_string(),
+                Value::List(vec![Value::String(self.build_test_addr.format())]),
+            ),
+            (
+                "data".to_string(),
+                Value::List(vec![Value::String(self.data_query_addr.format())]),
+            ),
+        ]))
+    }
+
+    /// The package-scoped test env from provider_state. An empty knob is
+    /// omitted, keeping the spec minimal so cache fingerprints are unchanged
+    /// for the common case.
+    pub fn insert_env(&self, config: &mut HashMap<String, Value>) {
+        let test_env = self.test_env;
+        if !test_env.env.is_empty() {
+            config.insert("env".to_string(), str_map_value(&test_env.env));
+        }
+        if !test_env.runtime_env.is_empty() {
+            config.insert(
+                "runtime_env".to_string(),
+                str_map_value(&test_env.runtime_env),
+            );
+        }
+        if !test_env.pass_env.is_empty() {
+            config.insert("pass_env".to_string(), str_list_value(&test_env.pass_env));
+        }
+        if !test_env.runtime_pass_env.is_empty() {
+            config.insert(
+                "runtime_pass_env".to_string(),
+                str_list_value(&test_env.runtime_pass_env),
+            );
+        }
+    }
+}
+
+/// `word` as one bash word: as is when it holds only characters bash never
+/// reads specially, single-quoted otherwise (a `'` inside closes the quote,
+/// escapes itself and reopens it).
+fn push_shell_word(out: &mut String, word: &str) {
+    let plain = !word.is_empty()
+        && word.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'=' | b':' | b',')
+        });
+    if plain {
+        out.push_str(word);
+        return;
+    }
+    out.push('\'');
+    for c in word.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
 }
 
 // ---- helpers ----
