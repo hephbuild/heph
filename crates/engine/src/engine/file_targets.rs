@@ -1062,7 +1062,8 @@ mod tests {
         let shares = FileTargetsCache::stripe(&pkg("a")) == FileTargetsCache::stripe(&pkg("b"));
         assert_eq!(cache.insert(pkg("b"), b_ticket, entry()), !shares);
 
-        // A `.star` change invalidates every package, and every fill in
+        // Invalidating everything (the config file, or a provider's module
+        // such as a `.star` file) drops every package and every fill in
         // flight.
         let ticket = cache.ticket(&pkg("c"));
         let t2 = cache.ticket(&pkg("d"));
@@ -1070,6 +1071,41 @@ mod tests {
         cache.invalidate_all();
         assert_eq!(cache.len(), 0);
         assert!(!cache.insert(pkg("c"), ticket, entry()));
+    }
+
+    /// `Engine::invalidate_changed`: the config file drops every package; any
+    /// other file, a `.star` included (the engine names no plugin's files;
+    /// the buildfile LSP adds that itself), drops only its own directory's.
+    #[test]
+    fn invalidate_changed_scopes() {
+        let (engine, _dir) = crate::engine::cache_test_support::test_engine();
+        let cache = &engine.file_targets_cache;
+        let fill = || {
+            for p in ["", "a", "a/b", "c"] {
+                let t = cache.ticket(&pkg(p));
+                assert!(cache.insert(pkg(p), t, entry()));
+            }
+        };
+        let present = || {
+            ["", "a", "a/b", "c"]
+                .into_iter()
+                .filter(|p| cache.get(&pkg(p)).is_some())
+                .collect::<Vec<_>>()
+        };
+
+        fill();
+        engine.invalidate_changed("a/b/x_test.go");
+        assert_eq!(present(), ["", "a", "c"]);
+        engine.invalidate_changed("a/BUILD");
+        assert_eq!(present(), ["", "c"]);
+        engine.invalidate_changed("defs.star");
+        assert_eq!(present(), ["c"]);
+
+        for config in [hconfig::CONFIG_FILE_NAME, hconfig::CONFIG_FILE_NAME_LEGACY] {
+            fill();
+            engine.invalidate_changed(config);
+            assert!(present().is_empty(), "{config}");
+        }
     }
 
     #[test]
