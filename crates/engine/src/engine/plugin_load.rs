@@ -226,7 +226,14 @@ fn resolve_manifest_dylib(
         }
         config_yaml::PluginIdentifier::Url(u) => {
             // Manifest json is cached under ~/.heph/plugins alongside its artifacts.
-            let mp = download_plugin(u)?;
+            // A body that is not this manifest (an error page served as a 200) is
+            // refused before it is cached, so a re-run fetches it again.
+            let mp = download_plugin(u, |tmp| {
+                let bytes = std::fs::read(tmp).with_context(|| {
+                    format!("read downloaded plugin manifest {}", tmp.display())
+                })?;
+                parse_manifest(&bytes, manifest_checksum, u).map(drop)
+            })?;
             let bytes = std::fs::read(&mp)
                 .with_context(|| format!("read downloaded plugin manifest {}", mp.display()))?;
             let dir = mp
@@ -240,14 +247,7 @@ fn resolve_manifest_dylib(
         }
     };
 
-    // Verify the manifest against the config-pinned checksum before trusting any
-    // artifact URL/checksum it declares — the manifest is the root of the chain.
-    if let Some(expected) = manifest_checksum {
-        verify_checksum(&manifest_bytes, expected).context("verify plugin manifest checksum")?;
-    }
-
-    let manifest: PluginManifest =
-        serde_json::from_slice(&manifest_bytes).context("parse plugin manifest json")?;
+    let manifest = parse_manifest(&manifest_bytes, manifest_checksum, &manifest_src)?;
     // The manifest's `name` is the plugin's `heph.<name>` namespace and the
     // prefix of every provider/driver it ships: check it before loading.
     super::engine::validate_plugin_name(&manifest.name)
@@ -265,7 +265,7 @@ fn resolve_manifest_dylib(
         })?;
     let dylib = match (&art.path, &art.url) {
         (Some(p), None) => resolve_path(p, &manifest_dir),
-        (None, Some(u)) => download_plugin(u)?,
+        (None, Some(u)) => download_plugin(u, |_| Ok(()))?,
         _ => anyhow::bail!(
             "plugin `{}` artifact for {os}/{arch} must set exactly one of `path`/`url`",
             manifest.name
@@ -285,6 +285,36 @@ fn resolve_manifest_dylib(
         dylib,
     })
 }
+
+/// Check a manifest's bytes against the config-pinned checksum, then parse
+/// them. `src` (its path or URL) names the manifest in either error; a body
+/// that is not JSON also shows how it begins, which tells an error page from a
+/// truncated or corrupt manifest.
+#[cfg(unix)]
+fn parse_manifest(
+    bytes: &[u8],
+    checksum: Option<&str>,
+    src: &str,
+) -> anyhow::Result<PluginManifest> {
+    // Verify the manifest before trusting any artifact URL/checksum it
+    // declares — the manifest is the root of the chain.
+    if let Some(expected) = checksum {
+        verify_checksum(bytes, expected)
+            .with_context(|| format!("verify checksum of plugin manifest {src}"))?;
+    }
+    serde_json::from_slice(bytes).with_context(|| {
+        let head = String::from_utf8_lossy(bytes.get(..MANIFEST_PREVIEW).unwrap_or(bytes));
+        format!(
+            "parse plugin manifest json from {src} ({} bytes, beginning {:?})",
+            bytes.len(),
+            head.trim_start()
+        )
+    })
+}
+
+/// How many bytes of a manifest that fails to parse its error shows.
+#[cfg(unix)]
+const MANIFEST_PREVIEW: usize = 64;
 
 /// Verify `bytes` against an `algo:hex` checksum spec (currently only
 /// `sha256:<hex>`). Errors on an unknown/malformed spec or a digest mismatch.
@@ -727,17 +757,43 @@ fn cache_entry_name(url: &str) -> String {
 /// `~/.heph/plugins/<os>-<arch>/`, make it executable, and return its path. A
 /// previously-downloaded file is reused (no re-fetch). The URL is used verbatim —
 /// the manifest carries fully-qualified per-os/arch artifact URLs.
+///
+/// `accept` sees the downloaded file before it is cached: an error refuses it,
+/// and nothing is left behind for the next run to reuse.
 #[cfg(unix)]
-fn download_plugin(url: &str) -> anyhow::Result<std::path::PathBuf> {
+fn download_plugin(
+    url: &str,
+    accept: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<std::path::PathBuf> {
+    download_plugin_in(&plugin_cache_dir()?, url, DOWNLOAD_BACKOFF, accept)
+}
+
+/// The wait before each retry of a plugin download that failed transiently
+/// (see [`hfetch::is_transient`]): four attempts over about 7s, enough to ride
+/// out a short burst of 5xx from a release host.
+#[cfg(unix)]
+const DOWNLOAD_BACKOFF: &[std::time::Duration] = &[
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+
+/// [`download_plugin`] into `dir`, waiting `backoff[i]` before retry `i`.
+#[cfg(unix)]
+fn download_plugin_in(
+    dir: &std::path::Path,
+    url: &str,
+    backoff: &[std::time::Duration],
+    accept: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
     let name = cache_entry_name(url);
-    let dir = plugin_cache_dir()?;
     let dest = dir.join(&name);
     if dest.exists() {
         return Ok(dest);
     }
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
 
     // Serialize concurrent downloads of this artifact (across processes too): hold
     // an exclusive lock for the fetch, then re-check — another run may have just
@@ -750,7 +806,7 @@ fn download_plugin(url: &str) -> anyhow::Result<std::path::PathBuf> {
     // Download to a temp path then rename so a partial download is never seen as
     // a usable binary by a concurrent run.
     let tmp = dir.join(format!(".{name}.download"));
-    if let Err(err) = download_to(url, &tmp) {
+    if let Err(err) = download_retrying(url, &tmp, backoff).and_then(|()| accept(&tmp)) {
         // Best effort: a leftover is truncated by the next attempt anyway.
         if let Err(rm_err) = std::fs::remove_file(&tmp) {
             tracing::debug!(path = %tmp.display(), error = %rm_err, "remove partial plugin download");
@@ -764,6 +820,39 @@ fn download_plugin(url: &str) -> anyhow::Result<std::path::PathBuf> {
     Ok(dest)
 }
 
+/// [`download_to`], tried again after each wait in `backoff` while the failure
+/// is transient. A non-transient failure (a 404, a write error) returns at once.
+#[cfg(unix)]
+fn download_retrying(
+    url: &str,
+    dest: &std::path::Path,
+    backoff: &[std::time::Duration],
+) -> anyhow::Result<()> {
+    let mut waits = backoff.iter();
+    let mut attempt = 1usize;
+    loop {
+        let err = match download_to(url, dest) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        if !hfetch::is_transient(&err) {
+            return Err(err);
+        }
+        let Some(wait) = waits.next() else {
+            return Err(err.context(format!("download {url}: gave up after {attempt} attempts")));
+        };
+        tracing::warn!(
+            url,
+            attempt,
+            retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            error = format!("{err:#}"),
+            "plugin download failed, retrying"
+        );
+        std::thread::sleep(*wait);
+        attempt += 1;
+    }
+}
+
 /// Stream `url` into `dest` (created or truncated).
 #[cfg(unix)]
 fn download_to(url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
@@ -771,6 +860,135 @@ fn download_to(url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
     hfetch::get(url, &mut std::io::BufWriter::new(f))
         .with_context(|| format!("download plugin to {}", dest.display()))?;
     Ok(())
+}
+
+/// Fetching a manifest over HTTP: the status checked before parsing, transient
+/// failures retried, and a body that is not a manifest named and never cached.
+#[cfg(all(test, unix))]
+mod download_tests {
+    use super::{download_plugin_in, parse_manifest};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MANIFEST: &str = r#"{"name":"demo","artifacts":[]}"#;
+
+    /// Answer one request per entry of `responses` (status line, then body), in
+    /// order. Returns the URL and the count of requests answered.
+    fn serve(responses: Vec<(&'static str, &'static str)>) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&served);
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                // Counted before answering, so a client that has its answer
+                // sees the count.
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (format!("http://{addr}/heph-demo-plugin.json"), served)
+    }
+
+    /// No waits between retries: three retries, four attempts.
+    const NO_WAIT: &[std::time::Duration] = &[std::time::Duration::ZERO; 3];
+
+    fn fetch(dir: &std::path::Path, url: &str) -> anyhow::Result<std::path::PathBuf> {
+        download_plugin_in(dir, url, NO_WAIT, |tmp| {
+            parse_manifest(&std::fs::read(tmp)?, None, url).map(drop)
+        })
+    }
+
+    fn cached_files(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .filter(|n| !n.ends_with(".lock"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_200_with_a_manifest_loads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, served) = serve(vec![("200 OK", MANIFEST)]);
+        let path = fetch(dir.path(), &url).expect("loads");
+        let bytes = std::fs::read(&path).expect("read");
+        let m = parse_manifest(&bytes, None, &url).expect("parses");
+        assert_eq!(m.name, "demo");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+    }
+
+    /// A 404 is the server's answer: no retry, and the error names the URL and
+    /// the status.
+    #[test]
+    fn a_404_fails_at_once_naming_url_and_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, served) = serve(vec![("404 Not Found", "nope"), ("200 OK", MANIFEST)]);
+        let err = fetch(dir.path(), &url).expect_err("404 fails");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&url), "{msg}");
+        assert!(msg.contains("404"), "{msg}");
+        assert_eq!(served.load(Ordering::SeqCst), 1, "a 404 is not retried");
+        assert!(cached_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn two_503s_then_a_200_loads_after_retrying() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, served) = serve(vec![
+            ("503 Service Unavailable", "busy"),
+            ("503 Service Unavailable", "busy"),
+            ("200 OK", MANIFEST),
+        ]);
+        let path = fetch(dir.path(), &url).expect("loads after retrying");
+        assert_eq!(std::fs::read_to_string(path).expect("read"), MANIFEST);
+        assert_eq!(served.load(Ordering::SeqCst), 3);
+    }
+
+    /// Retries are bounded: a host that keeps answering 503 fails after the
+    /// last one, with the status and the attempt count.
+    #[test]
+    fn a_persistent_503_gives_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, served) = serve(vec![("503 Service Unavailable", "busy"); 5]);
+        let err = fetch(dir.path(), &url).expect_err("gives up");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("503"), "{msg}");
+        assert!(msg.contains("gave up after 4 attempts"), "{msg}");
+        assert_eq!(served.load(Ordering::SeqCst), 4);
+    }
+
+    /// An error page served as a 200 fails naming the URL and showing how the
+    /// body begins, and is not cached: the next run fetches again.
+    #[test]
+    fn a_200_with_html_fails_naming_the_url_and_is_not_cached() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, served) = serve(vec![
+            ("200 OK", "\n<!DOCTYPE html>\n<html>Unicorn!</html>"),
+            ("200 OK", MANIFEST),
+        ]);
+        let err = fetch(dir.path(), &url).expect_err("html is not a manifest");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&url), "{msg}");
+        assert!(msg.contains("<!DOCTYPE html>"), "{msg}");
+        assert_eq!(served.load(Ordering::SeqCst), 1, "a 200 is not retried");
+        assert!(cached_files(dir.path()).is_empty(), "nothing cached");
+
+        fetch(dir.path(), &url).expect("the next run fetches again");
+        assert_eq!(served.load(Ordering::SeqCst), 2);
+    }
 }
 
 #[cfg(all(test, unix))]

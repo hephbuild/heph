@@ -244,6 +244,20 @@ pub fn http_status(err: &anyhow::Error) -> Option<u16> {
         .map(|s| s.as_u16())
 }
 
+/// Whether a failed download is worth trying again: the server answered 5xx or
+/// 429, or the request failed before an answer (connect, timeout, a body cut
+/// short). Any other status is the server's answer and stays an error, and so
+/// does a failure on our side (writing the body, building the client), which
+/// carries no transport error.
+pub fn is_transient(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|e| e.downcast_ref::<reqwest::Error>())
+        .any(|e| match e.status() {
+            Some(s) => s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS,
+            None => e.is_connect() || e.is_timeout() || e.is_request() || e.is_body(),
+        })
+}
+
 /// A username and password sent as HTTP basic auth. See [`Fetcher::open_with`].
 pub struct BasicAuth {
     pub username: String,
@@ -607,6 +621,61 @@ mod tests {
         let err = get(&url, &mut out).expect_err("404 must fail");
         assert!(format!("{err:#}").contains("404"), "{err:#}");
         assert!(out.is_empty());
+    }
+
+    /// Serve `head` (status line and headers, no body) to one request.
+    fn serve_status(head: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).unwrap();
+            write!(
+                s,
+                "{head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        format!("http://{addr}/x")
+    }
+
+    /// 5xx and 429 retry; any other status does not.
+    #[test]
+    fn is_transient_by_status() {
+        for (head, want) in [
+            ("HTTP/1.1 503 Service Unavailable", true),
+            ("HTTP/1.1 500 Internal Server Error", true),
+            ("HTTP/1.1 429 Too Many Requests", true),
+            ("HTTP/1.1 404 Not Found", false),
+            ("HTTP/1.1 403 Forbidden", false),
+        ] {
+            let err = get(&serve_status(head), &mut Vec::new()).expect_err(head);
+            assert_eq!(is_transient(&err), want, "{head}: {err:#}");
+        }
+    }
+
+    /// A refused connection retries; a failure writing the body does not.
+    #[test]
+    fn is_transient_by_failure_kind() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = get(&format!("http://{addr}/x"), &mut Vec::new()).expect_err("refused");
+        assert!(is_transient(&err), "{err:#}");
+
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let url = serve_dribble(4, b"body", Duration::ZERO, Duration::ZERO);
+        let err = get(&url, &mut Full).expect_err("write fails");
+        assert!(!is_transient(&err), "{err:#}");
     }
 
     /// Batches written one after another hash as the whole body, and land in
