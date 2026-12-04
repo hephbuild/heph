@@ -144,25 +144,30 @@ impl Lenses {
     /// when they resolve within the wait, else the last ones the file had.
     pub(crate) fn rows(&self, file: &str, text: Arc<[u8]>) -> Arc<[Row]> {
         let deadline = Instant::now() + self.wait;
-        let mut slots = self.slots();
-        let generation = slots.generation;
-        let slot = slots.by_file.entry(file.to_string()).or_default();
-        // Asked about again: open, whatever a close said meanwhile.
-        slot.closed = false;
-        if let Some(rows) = slot.current(&text, generation) {
-            return Arc::clone(rows);
-        }
-        if slot.resolving(&text, generation) {
-            // Its answer will be current: anything still queued is an older
-            // text, which no request wants now.
-            slot.wanted = None;
-        } else if slot.wanted.as_deref() != Some(&*text) {
-            slot.wanted = Some(Arc::clone(&text));
-        }
-        if !slot.running {
-            slot.running = true;
+        let start = {
+            let mut slots = self.slots();
+            let generation = slots.generation;
+            let slot = slots.by_file.entry(file.to_string()).or_default();
+            // Asked about again: open, whatever a close said meanwhile.
+            slot.closed = false;
+            if let Some(rows) = slot.current(&text, generation) {
+                return Arc::clone(rows);
+            }
+            if slot.resolving(&text, generation) {
+                // Its answer will be current: anything still queued is an
+                // older text, which no request wants now.
+                slot.wanted = None;
+            } else if slot.wanted.as_deref() != Some(&*text) {
+                slot.wanted = Some(Arc::clone(&text));
+            }
+            !std::mem::replace(&mut slot.running, true)
+        };
+        // Outside the lock: a worker that cannot start releases the slot
+        // as it is dropped, which takes the lock.
+        if start {
             self.spawn(file.to_string());
         }
+        let mut slots = self.slots();
         loop {
             let generation = slots.generation;
             let slot = slots.by_file.entry(file.to_string()).or_default();
@@ -238,80 +243,135 @@ impl Lenses {
     }
 
     fn slots(&self) -> MutexGuard<'_, Slots> {
-        // A panic while held leaves at worst a stale answer.
-        self.state
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.state)
     }
 
-    /// Resolve `file`'s wanted text until none is left, storing each answer,
-    /// then refresh if a request was answered without it.
+    /// Start a worker on `file`, whose slot the caller marked running. If
+    /// the thread cannot start, std drops the closure, and with it the
+    /// [`Worker`], which releases the slot: the next request retries.
     fn spawn(&self, file: String) {
+        let worker = Worker {
+            state: Arc::clone(&self.state),
+            file,
+            finished: false,
+        };
         let engine = Arc::clone(&self.engine);
         let runtime = self.runtime.clone();
         let refresh = Arc::clone(&self.refresh);
-        let state = Arc::clone(&self.state);
-        std::thread::spawn(move || {
-            fn lock(state: &State) -> MutexGuard<'_, Slots> {
-                state
-                    .slots
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            }
-            loop {
-                let (text, generation) = {
-                    let mut slots = lock(&state);
-                    let generation = slots.generation;
-                    // Only this worker removes a running slot.
-                    let Some(slot) = slots.by_file.get_mut(&file) else {
+        let spawned = std::thread::Builder::new()
+            .name("heph-lsp-lens".to_string())
+            .spawn(move || worker.run(&*engine, &runtime, &*refresh));
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "lsp: starting a lens worker failed");
+        }
+    }
+}
+
+fn lock(state: &State) -> MutexGuard<'_, Slots> {
+    // A panic while held leaves at worst a stale answer.
+    state
+        .slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One worker's claim on its file's slot, which is `running` while it lives.
+/// Dropped before it finished (its resolution panicked, or its thread never
+/// started), it releases the slot: not running, and a text it was resolving
+/// answered with no rows, as a failed resolution is. Without it the slot
+/// stayed running forever and the file never got a lens again.
+struct Worker {
+    state: Arc<State>,
+    file: String,
+    finished: bool,
+}
+
+impl Worker {
+    /// Resolve the file's wanted text until none is left, storing each
+    /// answer, then refresh if a request was answered without it.
+    fn run(mut self, engine: &dyn LspEngine, runtime: &tokio::runtime::Handle, refresh: &dyn Fn()) {
+        loop {
+            let (text, generation) = {
+                let mut slots = lock(&self.state);
+                let generation = slots.generation;
+                // Only this worker removes a running slot.
+                let Some(slot) = slots.by_file.get_mut(&self.file) else {
+                    self.finished = true;
+                    return;
+                };
+                slot.in_flight = slot.wanted.take().map(|t| (t, generation));
+                match &slot.in_flight {
+                    Some((text, _)) => (Arc::clone(text), generation),
+                    None => {
+                        slot.running = false;
+                        let owed = std::mem::take(&mut slot.owed);
+                        if slot.closed {
+                            slots.by_file.remove(&self.file);
+                        }
+                        self.finished = true;
+                        drop(slots);
+                        if owed {
+                            refresh();
+                        }
                         return;
-                    };
-                    slot.in_flight = slot.wanted.take().map(|t| (t, generation));
-                    match &slot.in_flight {
-                        Some((text, _)) => (Arc::clone(text), generation),
-                        None => {
-                            slot.running = false;
-                            let owed = std::mem::take(&mut slot.owed);
-                            if slot.closed {
-                                slots.by_file.remove(&file);
-                            }
-                            drop(slots);
-                            if owed {
-                                refresh();
-                            }
-                            return;
-                        }
                     }
-                };
-                let rows: Arc<[Row]> = {
-                    let _rt = runtime.enter();
-                    match engine.file_targets(FileTargetsQuery {
-                        file: file.clone(),
-                        text: Some(Arc::clone(&text)),
-                        line: None,
-                        explain: false,
-                    }) {
-                        Ok(found) => found.rows.into(),
-                        Err(error) => {
-                            tracing::warn!(file, %error, "lsp: resolving a file's lenses failed");
-                            Arc::from([])
-                        }
-                    }
-                };
-                let mut slots = lock(&state);
-                if let Some(slot) = slots.by_file.get_mut(&file) {
-                    slot.in_flight = None;
-                    slot.answer = Some(Answer {
-                        text,
-                        generation,
-                        rows,
-                    });
                 }
-                drop(slots);
-                state.landed.notify_all();
+            };
+            let rows: Arc<[Row]> = {
+                let _rt = runtime.enter();
+                match engine.file_targets(FileTargetsQuery {
+                    file: self.file.clone(),
+                    text: Some(Arc::clone(&text)),
+                    line: None,
+                    explain: false,
+                }) {
+                    Ok(found) => found.rows.into(),
+                    Err(error) => {
+                        tracing::warn!(file = self.file, %error, "lsp: resolving a file's lenses failed");
+                        Arc::from([])
+                    }
+                }
+            };
+            let mut slots = lock(&self.state);
+            if let Some(slot) = slots.by_file.get_mut(&self.file) {
+                slot.in_flight = None;
+                slot.answer = Some(Answer {
+                    text,
+                    generation,
+                    rows,
+                });
             }
-        });
+            drop(slots);
+            self.state.landed.notify_all();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        tracing::warn!(
+            file = self.file,
+            "lsp: a lens worker stopped before finishing: its resolution panicked, or its thread never started"
+        );
+        let mut slots = lock(&self.state);
+        if let Some(slot) = slots.by_file.get_mut(&self.file) {
+            slot.running = false;
+            if let Some((text, generation)) = slot.in_flight.take() {
+                slot.answer = Some(Answer {
+                    text,
+                    generation,
+                    rows: Arc::from([]),
+                });
+            }
+            if slot.closed {
+                slots.by_file.remove(&self.file);
+            }
+        }
+        drop(slots);
+        self.state.landed.notify_all();
     }
 }
 
@@ -324,7 +384,7 @@ mod tests {
     use hplugin::lsp::{At, FileTargetsAnswer, FileTargetsError, FileTargetsQuery, LspEngine, Row};
     use hplugin::provider::StateSchema;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -339,6 +399,8 @@ mod tests {
         /// Closed while `true`.
         gated: Mutex<bool>,
         opened: Condvar,
+        /// `file_targets` panics while set.
+        panics: AtomicBool,
     }
 
     impl Fake {
@@ -384,11 +446,19 @@ mod tests {
         fn list_targets(&self, _package: &str) -> anyhow::Result<Vec<String>> {
             Ok(Vec::new())
         }
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "`panics` stands in for a resolver that panics"
+        )]
         fn file_targets(
             &self,
             query: FileTargetsQuery,
         ) -> Result<FileTargetsAnswer, FileTargetsError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                !self.panics.load(Ordering::SeqCst),
+                "the resolver panicked (on purpose)"
+            );
             let mut gated = self.gated.lock().expect("gate");
             while *gated {
                 gated = self.opened.wait(gated).expect("gate");
@@ -479,5 +549,29 @@ mod tests {
         engine.release();
         assert!(eventually(|| lenses.rows(FILE, text("two")).len() == 1));
         assert_eq!(slots(&lenses), 1);
+    }
+
+    /// A resolution that panics releases its slot: the waiting request is
+    /// woken with no rows (as for a failed resolution, not resolved again
+    /// for the same text), and the next text gets a worker and its rows.
+    #[test]
+    fn a_panicking_resolution_releases_its_slot() {
+        let wait = Duration::from_secs(5);
+        let (lenses, engine, _rt) = lenses(wait);
+        engine.panics.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(lenses.rows(FILE, text("one")).is_empty());
+        assert!(
+            started.elapsed() < wait,
+            "the request waited out the whole wait"
+        );
+        engine.panics.store(false, Ordering::SeqCst);
+        assert!(lenses.rows(FILE, text("one")).is_empty());
+        assert_eq!(engine.calls(), 1, "the text that panicked ran again");
+        assert_eq!(
+            lenses.rows(FILE, text("two")).len(),
+            1,
+            "the slot stayed running"
+        );
     }
 }

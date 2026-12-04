@@ -224,6 +224,43 @@ struct FileTargetsParams {
     explain: bool,
 }
 
+/// The one response a request answered off the loop owes its client.
+/// Dropped unsent (its thread panicked, or never started), it answers
+/// `RequestFailed`, so the client is never left waiting.
+struct OwedResponse {
+    sender: crossbeam_channel::Sender<Message>,
+    /// `None` once sent.
+    id: Option<RequestId>,
+}
+
+impl OwedResponse {
+    fn send(mut self, response: impl FnOnce(RequestId) -> Response) {
+        if let Some(id) = self.id.take() {
+            // The client hung up: nobody is left to answer.
+            let _sent = self.sender.send(Message::Response(response(id)));
+        }
+    }
+}
+
+impl Drop for OwedResponse {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let why = if std::thread::panicking() {
+            "resolving the file's targets panicked"
+        } else {
+            "the thread resolving the file's targets did not start"
+        };
+        tracing::error!(?id, "lsp: {why}");
+        let _sent = self.sender.send(Message::Response(Response::new_err(
+            id,
+            ErrorCode::RequestFailed as i32,
+            format!("{why} (see the server log)"),
+        )));
+    }
+}
+
 /// Serve on `connection` until `exit`, or until the client hangs up.
 pub(crate) fn run(connection: Connection, engine: Arc<dyn LspEngine>) -> anyhow::Result<()> {
     run_with(connection, engine, RunOptions::default())
@@ -993,25 +1030,32 @@ impl Server<'_> {
         };
         let engine = Arc::clone(&self.shared.engine);
         let runtime = self.backend.context.runtime().clone();
-        let sender = self.connection.sender.clone();
-        let id = req.id;
-        std::thread::spawn(move || {
-            let answer = {
-                let _rt = runtime.enter();
-                engine.file_targets(query)
-            };
-            let resp = match answer {
-                Ok(answer) => Response::new_ok(id, answer.json),
-                Err(FileTargetsError::Refused(why)) => {
-                    Response::new_err(id, ErrorCode::InvalidParams as i32, why)
-                }
-                Err(FileTargetsError::Failed(e)) => {
-                    Response::new_err(id, ErrorCode::RequestFailed as i32, format!("{e:#}"))
-                }
-            };
-            // The client hung up: nobody is left to answer.
-            let _sent = sender.send(Message::Response(resp));
-        });
+        let owed = OwedResponse {
+            sender: self.connection.sender.clone(),
+            id: Some(req.id),
+        };
+        // If the thread cannot start, std drops the closure, and with it the
+        // owed response, which answers `RequestFailed`.
+        let spawned = std::thread::Builder::new()
+            .name("heph-lsp-file-targets".to_string())
+            .spawn(move || {
+                let answer = {
+                    let _rt = runtime.enter();
+                    engine.file_targets(query)
+                };
+                owed.send(|id| match answer {
+                    Ok(answer) => Response::new_ok(id, answer.json),
+                    Err(FileTargetsError::Refused(why)) => {
+                        Response::new_err(id, ErrorCode::InvalidParams as i32, why)
+                    }
+                    Err(FileTargetsError::Failed(e)) => {
+                        Response::new_err(id, ErrorCode::RequestFailed as i32, format!("{e:#}"))
+                    }
+                });
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "lsp: starting a heph/fileTargets thread failed");
+        }
         None
     }
 
