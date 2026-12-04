@@ -7949,9 +7949,10 @@ impl Engine {
                     };
 
                     if let Some(transitive) = transitive {
-                        // `hash_str` digests the whole addr and formats it, so build
-                        // the id only once something will actually merge under it.
-                        let hash = spec.addr.hash_str();
+                        // `frozen_hash_str` digests the whole addr and formats it, so
+                        // build the id only once something will actually merge under
+                        // it. Frozen: the id reaches the consumer's def hash.
+                        let hash = spec.addr.frozen_hash_str();
                         let id = crate::engine::expand::transitive_id(&hash, i);
                         anyhow::Ok(Some((id, transitive, spec, group)))
                     } else {
@@ -8220,7 +8221,7 @@ impl Engine {
     }
 }
 
-/// Stamp `_origin = dest.hash_str()` (and, when known, `exclude_provider =
+/// Stamp `_origin = dest.frozen_hash_str()` (and, when known, `exclude_provider =
 /// dest_provider`) onto any input whose ref points at a query target.
 ///
 /// `_origin` makes each requesting target get its own per-dest variant of the
@@ -8250,7 +8251,9 @@ fn rewrite_query_inputs(
     for input in &mut def.inputs {
         let r = &input.r#ref.r#ref;
         if r.package.as_str() == hplugin_query::pluginquery::PACKAGE {
-            let origin = origin.get_or_insert_with(|| dest.hash_str());
+            // Frozen: `_origin` is an arg of a dep's address, which reaches
+            // the def hash.
+            let origin = origin.get_or_insert_with(|| dest.frozen_hash_str());
             let mut args = r.args.clone();
             args.insert("_origin".to_string(), origin.clone());
             if !dest_provider.is_empty() && !args.contains_key("exclude_provider") {
@@ -11655,7 +11658,7 @@ mod tests {
             .args
             .get("_origin")
             .expect("query input must be annotated with _origin");
-        assert_eq!(*origin, addr_a.hash_str());
+        assert_eq!(*origin, addr_a.frozen_hash_str());
         Ok(())
     }
 

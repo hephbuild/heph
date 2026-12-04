@@ -689,7 +689,7 @@ mod edge_future_size_tests {
 pub(crate) const TRANSITIVE_PREFIX: &str = "_transitive_";
 
 /// The origin id the transitive declarations of a consumer's `i`th dep merge
-/// under, where `hash` is that dep's `addr.hash_str()`. `merge_sandbox`
+/// under, where `hash` is that dep's `addr.frozen_hash_str()`. `merge_sandbox`
 /// appends `_<kind>_<member id>` to it, nested once per group the input came
 /// through.
 ///
@@ -1452,7 +1452,7 @@ mod tests {
             id: "dep||0".to_owned(),
             ..Default::default()
         });
-        let id = transitive_id(&decoy.hash_str(), 0);
+        let id = transitive_id(&decoy.frozen_hash_str(), 0);
         let mut merged_sb = Sandbox::default();
         let mut merged = MergedTransitives::default();
         merged.merge(&mut merged_sb, inbound, &id, &real, None);
