@@ -345,13 +345,24 @@ impl Provider for FaultProvider {
                 .filter(|res| !matches!(res, Ok(t) if self.faults.unlisted.contains(&t.addr)))
                 .map(|res| {
                     res.map(|t| {
-                        match self.faults.listed_labels.iter().find(|(a, _)| *a == t.addr) {
+                        let t = match self.faults.listed_labels.iter().find(|(a, _)| *a == t.addr) {
                             Some((_, lie)) => ListResponse::with_facts(
                                 t.addr,
                                 t.facts.with_labels(lie.iter().cloned()),
                             ),
                             None if self.faults.facts_unknown => ListResponse::addr_only(t.addr),
                             None => t,
+                        };
+                        // The static provider lists "no meta"; a target this
+                        // provider answers meta for is listed as it resolves.
+                        match self.faults.meta.iter().find(|(a, _)| *a == t.addr) {
+                            Some((_, meta)) if !t.facts.is_unknown() => ListResponse::with_facts(
+                                t.addr,
+                                t.facts
+                                    .with_attach_hint(meta.attach_hint())
+                                    .with_family(meta.is_family()),
+                            ),
+                            _ => t,
                         }
                     })
                 })

@@ -98,7 +98,11 @@ pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
         "format-check" => (FORMAT_CHECK, Some(DRIVER_FORMAT_CHECK), Some(false)),
         _ => return ListedFacts::default(),
     };
-    let mut facts = ListedFacts::default().with_labels(labels.iter().copied());
+    // `get` never answers meta: no go target is a family or attached to a file.
+    let mut facts = ListedFacts::default()
+        .with_labels(labels.iter().copied())
+        .with_attach_hint(std::iter::empty::<String>())
+        .with_family(false);
     if let Some(driver) = driver {
         facts = facts.with_driver(driver);
     }
@@ -160,7 +164,10 @@ mod tests {
             );
             let mut want = ListedFacts::default();
             if let Some(labels) = labels {
-                want = want.with_labels(labels.iter().copied());
+                want = want
+                    .with_labels(labels.iter().copied())
+                    .with_attach_hint(std::iter::empty::<String>())
+                    .with_family(false);
             }
             if let Some(driver) = driver {
                 want = want.with_driver(driver);
