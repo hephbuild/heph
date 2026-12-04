@@ -17,7 +17,7 @@ use hcore::events::CacheOutcomeKind;
 use hcore::hmemoizer::downcast_chain_ref;
 use heph::engine::event::BuildEventKind;
 use heph::engine::fault_provider::{FaultProvider, Faults};
-use heph::engine::{Engine, ParamError};
+use heph::engine::{Engine, FamilyUnbound, ParamError};
 use heph::htaddr::{Addr, ParamValueRule, parse_addr};
 use heph::htmatcher::Matcher;
 use hplugin::provider::{MetaDecl, TargetMeta};
@@ -460,5 +460,175 @@ async fn existing_def_hashes_unchanged() -> anyhow::Result<()> {
     for (a, want) in HASHES_AT_5C8EC15EA {
         assert_eq!(def_hash_of(&ws.engine, a).await?, want, "{a}");
     }
+    Ok(())
+}
+
+/// A family, a family with every param defaulted, a plain target, a non-family
+/// entrypoint, and a target that depends on the family.
+const FAMILIES: &str = r#"
+target(name = "fam", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt", labels = ["ide"],
+    params = {"test": heph.core.param()}, attach = ["a_test.go"])
+target(name = "dflt", driver = "bash", run = "echo ${param:test} > $OUT", out = "d.txt", labels = ["ide"],
+    params = {"test": heph.core.param(default = "x")})
+target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", labels = ["ide"])
+target(name = "user", driver = "bash", run = "cat $SRC > $OUT", deps = [":fam"], out = "u.txt")
+"#;
+
+/// The single-target build path `heph run` takes, the error as its caller gets it.
+async fn result_err(e: &Arc<Engine>, addr: &str) -> anyhow::Error {
+    let addr = parse_addr(addr).expect("addr");
+    Arc::clone(e)
+        .result_addr(
+            e.new_state(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await
+        .err()
+        .expect("refused")
+}
+
+/// `get_def`, a build, and a dep on a family refuse with the typed
+/// `FamilyUnbound` naming the missing param; the type survives the result
+/// path's failure record (D7b), and so does a `ParamError`.
+#[tokio::test]
+async fn family_unbound_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", FAMILIES);
+    let e = &ws.engine;
+    let check = |err: &anyhow::Error| {
+        let f = heph::engine::refusal::<FamilyUnbound>(err)
+            .unwrap_or_else(|| panic!("not FamilyUnbound: {err:#}"));
+        assert_eq!(f.addr.format(), "//p:fam");
+        assert_eq!(
+            f.missing.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
+            ["test"]
+        );
+        assert_eq!(f.attach, ["a_test.go"]);
+    };
+    check(&def_hash_of(e, "//p:fam").await.expect_err("get_def"));
+    check(&result_err(e, "//p:fam").await);
+    check(&result_err(e, "//p:user").await);
+
+    // The record the CLI's `--json` reads carries it typed.
+    let rs = e.new_state();
+    let addr = parse_addr("//p:fam")?;
+    Arc::clone(e)
+        .result_addr(
+            rs.clone(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await
+        .err()
+        .expect("refused");
+    let failures = rs.take_failures();
+    let rec = &failures.first().expect("recorded").record;
+    let data = rec.family_unbound.as_ref().expect("family_unbound");
+    assert_eq!(data.missing, ["test"]);
+    assert_eq!(data.attach, ["a_test.go"]);
+
+    // A param refusal is matched by type on the result path too.
+    let err = result_err(e, "//p:dflt@goos=linux").await;
+    assert!(
+        matches!(
+            heph::engine::refusal::<ParamError>(&err),
+            Some(ParamError::UndeclaredArg { .. })
+        ),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// Bound, a family builds with the value substituted.
+#[tokio::test]
+async fn family_bound_runs() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", FAMILIES);
+    let e = &ws.engine;
+    assert_eq!(
+        config_of(e, &parse_addr("//p:fam@test=TestA")?, "run").await?,
+        Some(s("echo TestA > $OUT"))
+    );
+    assert_eq!(
+        outcome(e, "//p:fam@test=TestA").await.ok(),
+        None,
+        "not listed"
+    );
+    let addr = parse_addr("//p:fam@test=TestA")?;
+    Arc::clone(e)
+        .result_addr(
+            e.new_state(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await?;
+    Ok(())
+}
+
+/// `//...`, `label("ide")` and a package matcher skip the family before the
+/// entrypoint check and count it; a target whose params all default is not a
+/// family and builds; a non-family entrypoint is still refused.
+#[tokio::test]
+async fn family_skipped_by_selections() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    // Without the target that depends on the family, which `//...` would build.
+    let build: Vec<&str> = FAMILIES
+        .lines()
+        .filter(|l| !l.contains(r#"name = "user""#))
+        .collect();
+    ws.write_build_file("p", &build.join("\n"));
+    let e = &ws.engine;
+    for m in [
+        Matcher::PackagePrefix("".into()),
+        Matcher::Label("ide".to_owned()),
+        Matcher::Package("p".into()),
+    ] {
+        let (res, events) = run_drain_events(e, &m).await;
+        let batch = res?;
+        assert!(batch.errors.is_empty(), "{m:?}: {:?}", batch.errors);
+        assert_eq!(batch.families_skipped, 1, "{m:?}");
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev.kind, BuildEventKind::FamiliesSkipped { count: 1 })),
+            "{m:?}"
+        );
+        let built: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match &ev.kind {
+                BuildEventKind::CacheOutcome { addr, .. } => Some(addr.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(built.iter().any(|a| a == "//p:dflt"), "{m:?}: {built:?}");
+        assert!(
+            !built.iter().any(|a| a.starts_with("//p:fam")),
+            "{m:?}: {built:?}"
+        );
+    }
+
+    // A non-family entrypoint is still refused in a selection.
+    ws.write_build_file(
+        "q",
+        r#"target(name = "ep", driver = "bash", run = "true", entrypoint = True)"#,
+    );
+    let e = ws.reopen()?;
+    let (res, _) = run_drain_events(&e, &Matcher::Package("q".into())).await;
+    let refused = match res {
+        Ok(b) => b.errors.into_iter().next().map(|(_, e)| e),
+        Err(e) => Some(e),
+    };
+    assert!(
+        refused.is_some_and(
+            |e| downcast_chain_ref::<heph::engine::invoke::EntrypointNotBuildable>(&e).is_some()
+                || heph::engine::refusal::<heph::engine::invoke::EntrypointNotBuildable>(&e)
+                    .is_some()
+        ),
+        "entrypoint not refused"
+    );
     Ok(())
 }

@@ -151,6 +151,9 @@ run	failure.fixes_not_written.detail	[string]?	free	default
 run	failure.log	string?	free	default
 run	failure.not_kept	[string]?	free	default
 run	failure.out	string?	free	default
+run	family_unbound	object?	free	default
+run	family_unbound.attach	[string]	free	default
+run	family_unbound.missing	[string]	free	default
 run	file	string?	free	default
 run	hashin	string?	built	opt-in
 run	hints	[object]	free	default

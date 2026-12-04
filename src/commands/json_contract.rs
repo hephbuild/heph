@@ -504,6 +504,9 @@ mod tests {
             "CacheTier" => Derived(crate::commands::run_json::CacheTier::__OUTPUT_SHAPE),
             "RunFailure" => Derived(crate::commands::run_json::RunFailure::__OUTPUT_SHAPE),
             "CredentialWalk" => Derived(crate::commands::run_json::CredentialWalk::__OUTPUT_SHAPE),
+            "FamilyUnboundJson" => {
+                Derived(crate::commands::run_json::FamilyUnboundJson::__OUTPUT_SHAPE)
+            }
             "CredentialSource" => {
                 Derived(crate::commands::run_json::CredentialSource::__OUTPUT_SHAPE)
             }
@@ -868,6 +871,9 @@ mod tests {
                 ("credential_walk.sources[].chosen", "bool"),
                 ("credential_walk.sources[].skipped", "string?"),
                 ("credential_walk.sources[].hint", "string"),
+                ("family_unbound", "object?"),
+                ("family_unbound.missing", "[string]"),
+                ("family_unbound.attach", "[string]"),
                 // What failed after the exit, typed (U44), on the slot's
                 // object: `inspect failure`'s own keys below.
                 // Each why is an error chain, a frame per error.

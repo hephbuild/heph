@@ -828,7 +828,8 @@ impl BuildState {
             | BuildEventKind::GcCacheDb { .. } => {}
             // Emitted once at the end, after the live view; the command prints
             // its own "incomplete selection" block.
-            BuildEventKind::SelectionIncomplete { .. } => {}
+            BuildEventKind::SelectionIncomplete { .. } | BuildEventKind::FamiliesSkipped { .. } => {
+            }
             // Codegen index diagnostics are log lines, not build counters.
             BuildEventKind::CodegenExcluded { .. } | BuildEventKind::CodegenImported { .. } => {}
             // Folded by `dash`: the gauges are the pool's own report.

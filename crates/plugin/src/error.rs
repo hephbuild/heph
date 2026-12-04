@@ -209,6 +209,40 @@ impl fmt::Display for RevisionChangedError {
 
 impl std::error::Error for RevisionChangedError {}
 
+/// A family requested without a value for each of its required params (I2):
+/// it has no def, so nothing of it resolves, builds or runs. Raised by the
+/// engine for `get_def`, and so for `result`, `invoke`, a dep and
+/// `${src://…}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyUnbound {
+    /// The address as requested.
+    pub addr: Addr,
+    /// The required params it binds no value for, in name order; never empty.
+    pub missing: Vec<hmodel::htaddr::ParamName>,
+    /// The paths and globs its `attach` entries name, sorted: where its
+    /// values come from.
+    pub attach: Vec<String>,
+}
+
+impl fmt::Display for FamilyUnbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} is a family: ", self.addr.format())?;
+        if let [one] = self.missing.as_slice() {
+            return write!(f, "param `{one}` has no value");
+        }
+        f.write_str("params ")?;
+        for (i, n) in self.missing.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "`{n}`")?;
+        }
+        f.write_str(" have no value")
+    }
+}
+
+impl std::error::Error for FamilyUnbound {}
+
 /// How many group members the `--shell` diagnostic lists before eliding.
 const SHELL_MEMBERS_SHOWN: usize = 5;
 
@@ -1218,6 +1252,12 @@ pub struct TargetFailure {
     /// because the chain it was read from is not (D7b); it holds an address
     /// and a hash, no text a scrub would have to see.
     pub revision_changed: Option<RevisionChangedError>,
+    /// The typed refusal the failure was, when it was one a caller matches
+    /// on (a [`FamilyUnbound`], a target's param refusal): kept beside the
+    /// record for the same reason as
+    /// [`revision_changed`](Self::revision_changed), and read with
+    /// [`refusal`](Self::refusal). Never rendered: the record says it.
+    refusal: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
     /// [`record`](Self::record) was set by [`with_record`](Self::with_record):
     /// the failure's own compacted record, not the placeholder `new` makes.
     compacted: bool,
@@ -1356,6 +1396,7 @@ impl TargetFailure {
             wrote_nothing: false,
             record: std::sync::Arc::new(record),
             revision_changed: None,
+            refusal: None,
             compacted: false,
         }
     }
@@ -1365,6 +1406,25 @@ impl TargetFailure {
     pub fn with_revision_changed(mut self, changed: Option<RevisionChangedError>) -> Self {
         self.revision_changed = changed;
         self
+    }
+
+    /// The same failure, keeping the typed refusal it was.
+    pub fn with_refusal(
+        mut self,
+        refusal: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        self.refusal = refusal;
+        self
+    }
+
+    /// The typed refusal this failure was, as a `T`.
+    pub fn refusal<T: std::error::Error + 'static>(&self) -> Option<&T> {
+        self.refusal.as_deref()?.downcast_ref::<T>()
+    }
+
+    /// The kept refusal itself, to carry onto another failure.
+    pub fn refusal_arc(&self) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
+        self.refusal.clone()
     }
 
     /// The same failure with its compacted record.

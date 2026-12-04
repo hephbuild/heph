@@ -21,10 +21,12 @@
 //!
 //! [`DriverField::deferred`]: hplugin::driver::DriverField::deferred
 
+use hcore::diagnostic::{Diagnostic, Hint, HintKind, Stage};
 use hcore::htvalue::Value;
 use hcore::template::{self, Piece, Ref};
 use hmodel::htaddr::{Addr, InvalidParamValue, ParamName, ParamValue};
 use hplugin::driver::DriverSchema;
+use hplugin::error::{FamilyUnbound, TargetFailure};
 use hplugin::provider::{TargetMeta, TargetSpec};
 use std::fmt;
 
@@ -379,6 +381,60 @@ impl Ctx<'_> {
         }
         Ok(Some(out))
     }
+}
+
+/// `addr`'s [`FamilyUnbound`] refusal when `meta` makes it a family `addr`
+/// does not bind (I2): the typed refusal under its diagnostic, which says it
+/// whole and how to give it a value. `None` for every other target.
+pub(crate) fn family_unbound(addr: &Addr, meta: Option<&TargetMeta>) -> Option<anyhow::Error> {
+    let meta = meta?;
+    let missing = meta.unbound_params(addr);
+    if missing.is_empty() {
+        return None;
+    }
+    let refusal = FamilyUnbound {
+        addr: addr.clone(),
+        missing,
+        attach: meta.attach_hint(),
+    };
+    let formatted = addr.format();
+    let mut d = Diagnostic::new(Stage::Spec, refusal.to_string()).with_addr(formatted.clone());
+    d.restates_source = true;
+    for name in &refusal.missing {
+        d.hints.push(Hint::new(
+            HintKind::Other,
+            format!("give it one: heph run --param {name}=<value> {formatted}"),
+        ));
+    }
+    if !refusal.attach.is_empty() {
+        d.hints.push(Hint::new(
+            HintKind::Other,
+            format!("its values come from: {}", refusal.attach.join(", ")),
+        ));
+    }
+    Some(anyhow::Error::new(refusal).context(d))
+}
+
+/// The typed refusal `e` is, as a `T`: on its chain, or kept on the
+/// [`TargetFailure`] a `result` hands its caller in place of the chain
+/// (D7b). Never read from text.
+pub fn refusal<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> Option<&T> {
+    hcore::hmemoizer::find::<T>(e)
+        .or_else(|| hcore::hmemoizer::find::<TargetFailure>(e).and_then(|tf| tf.refusal::<T>()))
+}
+
+/// The refusal a caller matches on that `e` is, to keep on its recorded
+/// [`TargetFailure`]: a [`FamilyUnbound`] or a [`ParamError`].
+pub(crate) fn kept_refusal(
+    e: &anyhow::Error,
+) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
+    if let Some(f) = hcore::hmemoizer::find::<FamilyUnbound>(e) {
+        return Some(std::sync::Arc::new(f.clone()));
+    }
+    if let Some(p) = hcore::hmemoizer::find::<ParamError>(e) {
+        return Some(std::sync::Arc::new(p.clone()));
+    }
+    hcore::hmemoizer::find::<TargetFailure>(e).and_then(TargetFailure::refusal_arc)
 }
 
 #[cfg(test)]
