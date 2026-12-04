@@ -76,6 +76,8 @@ pub enum ListedField {
     Labels,
     Driver,
     HasCodegen,
+    AttachHint,
+    Family,
 }
 
 impl fmt::Display for ListedField {
@@ -84,16 +86,24 @@ impl fmt::Display for ListedField {
             Self::Labels => "labels",
             Self::Driver => "driver",
             Self::HasCodegen => "has_codegen",
+            Self::AttachHint => "attach_hint",
+            Self::Family => "family",
         })
     }
 }
 
 /// Every known field of `facts` that differs from what the target resolved
-/// to, as `(field, listed, resolved)`. `def` is `None` when it was not
-/// resolved, and then `has_codegen` is not compared.
+/// to, as `(field, listed, resolved)`. `meta` is the `get` response's
+/// `meta`. `def` is `None` when it was not resolved, and then `has_codegen` is
+/// not compared.
+///
+/// A listed `attach_hint` is a covering set, not an exact one (D22): it is
+/// wrong only when it fails to cover a file the entries can match
+/// ([`hattach::hint_covers`]), since a "no" from it is trusted.
 pub fn listed_differences(
     facts: &ListedFacts,
     spec: &TargetSpec,
+    meta: Option<&hplugin::provider::TargetMeta>,
     def: Option<&TargetDef>,
 ) -> Vec<(ListedField, String, String)> {
     let mut out = Vec::new();
@@ -118,6 +128,26 @@ pub fn listed_differences(
         if listed != resolved {
             out.push((
                 ListedField::HasCodegen,
+                listed.to_string(),
+                resolved.to_string(),
+            ));
+        }
+    }
+    if let Some(listed) = facts.attach_hint() {
+        let entries = meta.map_or(&[][..], |m| m.attach.as_slice());
+        if !hattach::hint_covers(listed, entries) {
+            out.push((
+                ListedField::AttachHint,
+                format!("[{}]", listed.join(", ")),
+                format!("[{}]", hattach::attach_hint(entries).join(", ")),
+            ));
+        }
+    }
+    if let Some(listed) = facts.family() {
+        let resolved = meta.is_some_and(hplugin::provider::TargetMeta::is_family);
+        if listed != resolved {
+            out.push((
+                ListedField::Family,
                 listed.to_string(),
                 resolved.to_string(),
             ));
@@ -341,7 +371,9 @@ impl Engine {
                 None
             };
             let def = def.as_ref().map(|d| d.target_def.as_ref());
-            for (field, listed, resolved) in listed_differences(facts, &spec, def) {
+            for (field, listed, resolved) in
+                listed_differences(facts, &spec, spec.meta.as_deref(), def)
+            {
                 out.push(ListedFactMismatch::Field {
                     addr: addr.clone(),
                     provider: provider.to_string(),
@@ -363,6 +395,7 @@ mod tests {
     use crate::engine::matcher_spec::match_spec;
     use crate::engine::matcher_target::match_target;
     use hmodel::htpkg::PkgBuf;
+    use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta};
 
     /// The whole message `heph validate` prints for a lying field, pinned:
     /// it is what a user reads to find the provider and the way out.
@@ -412,28 +445,52 @@ mod tests {
         (spec, def)
     }
 
-    /// Every way a listing can describe `(spec, def)` truthfully: each field
-    /// unknown or exact.
-    fn honest_facts(spec: &TargetSpec, def: &TargetDef) -> Vec<ListedFacts> {
+    /// Every way a listing can describe `(spec, meta, def)` truthfully: each
+    /// field unknown or exact.
+    fn honest_facts(
+        spec: &TargetSpec,
+        meta: Option<&TargetMeta>,
+        def: &TargetDef,
+    ) -> Vec<ListedFacts> {
         let mut out = Vec::new();
-        for labels in [false, true] {
-            for driver in [false, true] {
-                for codegen in [false, true] {
-                    let mut f = ListedFacts::default();
-                    if labels {
-                        f = f.with_labels(spec.labels.iter().cloned());
-                    }
-                    if driver {
-                        f = f.with_driver(spec.driver.as_str());
-                    }
-                    if codegen {
-                        f = f.with_has_codegen(def_has_codegen(def));
-                    }
-                    out.push(f);
-                }
+        for known in 0u8..1 << 5 {
+            let mut f = ListedFacts::default();
+            if known & 1 != 0 {
+                f = f.with_labels(spec.labels.iter().cloned());
             }
+            if known & 2 != 0 {
+                f = f.with_driver(spec.driver.as_str());
+            }
+            if known & 4 != 0 {
+                f = f.with_has_codegen(def_has_codegen(def));
+            }
+            if known & 8 != 0 {
+                f = f.with_attach_hint(meta.map(TargetMeta::attach_hint).unwrap_or_default());
+            }
+            if known & 16 != 0 {
+                f = f.with_family(meta.is_some_and(TargetMeta::is_family));
+            }
+            out.push(f);
         }
         out
+    }
+
+    /// The target shapes the meta can give: none, a documented one, and a
+    /// family attached to a file.
+    fn metas() -> Vec<Option<TargetMeta>> {
+        let check = |decl: MetaDecl| TargetMeta::check(&decl).expect("valid meta").meta;
+        vec![
+            None,
+            check(MetaDecl {
+                doc: Some("Doc".to_string()),
+                ..Default::default()
+            }),
+            check(MetaDecl {
+                params: vec![("test".to_string(), None)],
+                attach: vec![AttachDecl::file("a_test.go"), AttachDecl::file("*.go")],
+                ..Default::default()
+            }),
+        ]
     }
 
     /// Every matcher over a small alphabet, `Not`/`And`/`Or` to depth 2.
@@ -479,20 +536,30 @@ mod tests {
             for driver in ["bash", "exec", "go_compile"] {
                 for codegen in [false, true] {
                     let (spec, def) = target(labels, driver, codegen);
-                    for m in matchers() {
-                        let resolved = match match_spec(&m, &spec) {
-                            MatchResult::MatchShrug => match_target(&m, &spec, &def),
-                            v => v,
-                        };
-                        assert_ne!(resolved, MatchResult::MatchShrug, "{m:?}");
-                        for facts in honest_facts(&spec, &def) {
-                            let listed = m.matches_listed(&spec.addr, &facts);
-                            if listed != MatchResult::MatchShrug {
-                                decided += 1;
-                                assert_eq!(
-                                    listed, resolved,
-                                    "{m:?} with {facts:?} on {labels:?}/{driver}/{codegen}"
-                                );
+                    for meta in metas() {
+                        let meta = meta.as_ref();
+                        let facts = honest_facts(&spec, meta, &def);
+                        for f in &facts {
+                            assert!(
+                                listed_differences(f, &spec, meta, Some(&def)).is_empty(),
+                                "an honest listing is not a mismatch: {f:?} / {meta:?}"
+                            );
+                        }
+                        for m in matchers() {
+                            let resolved = match match_spec(&m, &spec) {
+                                MatchResult::MatchShrug => match_target(&m, &spec, &def),
+                                v => v,
+                            };
+                            assert_ne!(resolved, MatchResult::MatchShrug, "{m:?}");
+                            for f in &facts {
+                                let listed = m.matches_listed(&spec.addr, f);
+                                if listed != MatchResult::MatchShrug {
+                                    decided += 1;
+                                    assert_eq!(
+                                        listed, resolved,
+                                        "{m:?} with {f:?} on {labels:?}/{driver}/{codegen}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -509,7 +576,9 @@ mod tests {
             .with_labels(["b"])
             .with_driver("exec")
             .with_has_codegen(false);
-        let fields: Vec<ListedField> = listed_differences(&lie, &spec, Some(&def))
+        let family = metas().pop().flatten().expect("a family meta");
+        let lie = lie.with_attach_hint(["b.go"]).with_family(false);
+        let fields: Vec<ListedField> = listed_differences(&lie, &spec, Some(&family), Some(&def))
             .into_iter()
             .map(|(f, _, _)| f)
             .collect();
@@ -518,14 +587,34 @@ mod tests {
             vec![
                 ListedField::Labels,
                 ListedField::Driver,
-                ListedField::HasCodegen
+                ListedField::HasCodegen,
+                ListedField::AttachHint,
+                ListedField::Family,
             ]
         );
         // Without the def, `has_codegen` is not compared.
-        assert_eq!(listed_differences(&lie, &spec, None).len(), 2);
+        assert_eq!(
+            listed_differences(&lie, &spec, Some(&family), None).len(),
+            4
+        );
         // Labels compare as a set.
         let shuffled = target(&["b", "a"], "bash", true).0;
         let honest = ListedFacts::default().with_labels(["a", "b", "a"]);
-        assert!(listed_differences(&honest, &shuffled, None).is_empty());
+        assert!(listed_differences(&honest, &shuffled, None, None).is_empty());
+        // A hint is a covering set: broader is honest, and no meta means no
+        // entries, so a claimed family or a missing entry glob lies.
+        let broader = ListedFacts::default().with_attach_hint(["**"]);
+        assert!(listed_differences(&broader, &spec, Some(&family), None).is_empty());
+        let by_glob = ListedFacts::default().with_attach_hint(["*.go"]);
+        assert_eq!(
+            listed_differences(&by_glob, &spec, Some(&family), None),
+            vec![],
+            "`*.go` names an entry glob and covers the literal file"
+        );
+        let claims_family = ListedFacts::default().with_family(true);
+        assert_eq!(
+            listed_differences(&claims_family, &spec, None, None)[0].0,
+            ListedField::Family
+        );
     }
 }

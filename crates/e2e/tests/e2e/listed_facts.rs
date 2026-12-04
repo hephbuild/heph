@@ -13,6 +13,7 @@ use heph::engine::discovery::Stage;
 use heph::engine::event::{BuildEvent, BuildEventKind};
 use heph::engine::fault_provider::{FactsFn, FaultProvider, Faults, GetLog};
 use heph::engine::listed::ListedFactsTrust;
+use heph::engine::provider::{AttachDecl, MetaDecl, TargetMeta};
 use heph::engine::request_state::RequestState;
 use heph::engine::{Discovery, Gaps, OutputMatcher, ResultOptions, StatesOptions};
 use heph::htaddr::{Addr, parse_addr};
@@ -1489,5 +1490,83 @@ async fn facts_add_no_list_call() -> anyhow::Result<()> {
         counts.push(lists.load(Ordering::SeqCst));
     }
     assert_eq!(counts[0], counts[1], "{counts:?}");
+    Ok(())
+}
+
+/// `//p:test` as a family attached to `*_test.go`; every other target has no
+/// meta.
+fn family_meta() -> anyhow::Result<Vec<(Addr, Arc<TargetMeta>)>> {
+    let decl = MetaDecl {
+        params: vec![("test".to_string(), None)],
+        attach: vec![AttachDecl::file("*_test.go")],
+        ..Default::default()
+    };
+    let meta = TargetMeta::check(&decl)?
+        .meta
+        .ok_or_else(|| anyhow::anyhow!("params are meta"))?;
+    Ok(vec![(parse_addr("//p:test")?, Arc::new(meta))])
+}
+
+/// `attach_hint` and `family` are listed facts like the others: an honest
+/// listing (a broader hint included) is no mismatch, and `heph validate`
+/// names each one a lying provider gets wrong, both ways.
+#[tokio::test]
+async fn listed_facts_attach_hint_family() -> anyhow::Result<()> {
+    let honest = |a: &Addr| {
+        let test = a.name == "test";
+        let hint: &[&str] = match a.name.as_str() {
+            "test" => &["*_test.go"],
+            // A covering set may be broader than the entries.
+            "lib" => &["**"],
+            _ => &[],
+        };
+        Some(
+            ListedFacts::default()
+                .with_attach_hint(hint.iter().copied())
+                .with_family(test),
+        )
+    };
+    let (ws, _) = workspace(
+        c1_targets(),
+        Faults {
+            name: Some("honest"),
+            meta: family_meta()?,
+            listed_facts: facts_fn(honest),
+            ..Default::default()
+        },
+    )?;
+    let found = mismatches(&ws).await?;
+    assert!(found.is_empty(), "{found:?}");
+
+    let liar = |a: &Addr| {
+        Some(match a.name.as_str() {
+            // Misses the entry's files, and denies the family.
+            "test" => ListedFacts::default()
+                .with_attach_hint(["main.go"])
+                .with_family(false),
+            // Claims a family that has no params at all.
+            "lib" => ListedFacts::default().with_family(true),
+            _ => ListedFacts::default().with_attach_hint(Vec::<String>::new()),
+        })
+    };
+    let (ws, _) = workspace(
+        c1_targets(),
+        Faults {
+            name: Some("liar"),
+            meta: family_meta()?,
+            listed_facts: facts_fn(liar),
+            ..Default::default()
+        },
+    )?;
+    let found = mismatches(&ws).await?;
+    assert_eq!(found.len(), 3, "{found:?}");
+    for want in [
+        "provider `liar` lists //p:lib with family true, but it resolves to family false",
+        "provider `liar` lists //p:test with attach_hint [main.go], but it resolves to \
+         attach_hint [*_test.go]",
+        "provider `liar` lists //p:test with family false, but it resolves to family true",
+    ] {
+        assert!(found.iter().any(|f| f.contains(want)), "{want}\n{found:?}");
+    }
     Ok(())
 }

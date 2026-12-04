@@ -179,7 +179,9 @@ fn warn_listed_mismatch(
     if facts.is_unknown() {
         return;
     }
-    for (field, listed, resolved) in crate::engine::listed::listed_differences(facts, spec, def) {
+    for (field, listed, resolved) in
+        crate::engine::listed::listed_differences(facts, spec, spec.meta.as_deref(), def)
+    {
         tracing::warn!(
             addr = %addr.format(),
             provider = %spec.provider,
