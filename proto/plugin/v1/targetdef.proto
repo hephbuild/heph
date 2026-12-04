@@ -97,6 +97,9 @@ enum InputOrigin {
   INPUT_ORIGIN_READ = 7;
   INPUT_ORIGIN_SRC = 8;
   INPUT_ORIGIN_RUNNER = 9;
+  // A `${runtime_read://…}` reference (since 0.23.0): read at run, never
+  // hashed. An older peer reads it as UNSPECIFIED.
+  INPUT_ORIGIN_RUNTIME_READ = 10;
 }
 
 // A value this build does not know is a decode error, never read as any of

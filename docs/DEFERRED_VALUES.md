@@ -133,6 +133,7 @@ there is nothing to remember there either.
 | Form | Resolves to | Edge | Transitives |
 |---|---|---|---|
 | `${read://pkg:name}` | contents of the producer's single output, surrounding whitespace trimmed | `(hashed, not staged)` | no |
+| `${runtime_read://pkg:name}` | as `${read:}`, but kept out of the key — a label; see [Config, label or credential](#config-label-or-credential) | `(not hashed, not staged)` | no |
 | `${src://pkg:name}` | the sandbox path of the producer's single file | `(hashed, staged)` | **no** |
 | `${resource:<pool>}` — any configured pool; in any deferrable field | this run's allotment of the pool, rendered by its unit: `cpu` whole CPUs rounded up, `bytes` and `count` the integer | none | **no** |
 
@@ -301,25 +302,90 @@ answer; `cache = False` states the freshness choice out loud instead of implying
 it; `heph inspect deps` shows `//:role` as an edge; and the refusals above apply
 to it like any other producer.
 
-## Config or credential
+## Config, label or credential
 
 A `${read:}` producer is an ordinary target, so its output is written to the cache
 — local and, if configured, remote and shared. That single fact decides the
-boundary between this and [credentials](CREDENTIALS.md):
+boundary between this and [credentials](CREDENTIALS.md), and two questions place
+a value in one of three boxes:
 
 > **Would you commit it?**
 >
-> Yes → it is configuration. `${read:}`, hashed, cached, an ordinary target.
-> No → it is a credential, and it belongs to the other mechanism: never hashed,
-> never cached, acquired at run.
+> No → it is a **credential**, and it belongs to the other mechanism: never
+> hashed, never cached, acquired at run.
+>
+> Yes → **would you accept a stale copy of it?**
+>
+> - No → it is **configuration**. `${read:}`: hashed, cached, an ordinary target.
+>   The value changing rebuilds everything that reads it.
+> - Yes → it is a **label**. `${runtime_read:}`: public, read at run, never
+>   hashed.
 
-An ARN, a project id, a registry host, a cluster endpoint: all public names. A
-token, a private key, a Rancher kubeconfig: not.
+An ARN, a project id, a registry host, a cluster endpoint: all public names, and
+all configuration — a build pointed at the wrong one is a wrong build. A token, a
+private key, a Rancher kubeconfig: credentials. A version string stamped into a
+binary, a build number, a commit id in an `--version` banner: labels.
 
-The corollary matters too: **there is no unhashed value reference.** A value that
-shapes a command and is not hashed is the silently-wrong-build direction
-`docs/EXEC_RUNNERS.md` warns about. If something must stay out of the key, that is
-a statement that it is a credential.
+### `${runtime_read://pkg:name}`: a label
+
+`${runtime_read://pkg:name}` (with `|group`, as for `${read:}`) is the contents of
+the producer's single output, read and substituted exactly as `${read:}` is — same
+trim, same 64 KiB cap, same single-line and single-file rules — with one
+difference: **the value never reaches the consumer's key.** The edge is
+`(not hashed, not staged)`: the def hash covers the reference text, and nothing of
+the producer's content reaches `hashin`.
+
+What you accept by writing one: **the artifact carries the value it was built
+with.** A later build whose value differs, and whose hashed inputs do not, is a
+cache hit — and gets the old value, from the local cache and from a shared remote
+cache alike. One CI job's artifact can carry another commit's build number. That
+is the point (a new version string does not relink every binary), and it is why
+the question above is "would you accept a stale copy?", not "is it public?".
+
+The producer is **built and read only on a miss.** A consumer hit, local or
+remote, builds and reads nothing, so a `${runtime_read:}` producer that is slow or
+flaky costs nothing on a warm build. Its target *definition* is still loaded while
+the consumer's inputs are expanded, so a deleted or unparseable producer fails a
+hit too; a producer that fails to build, or emits several files or more than
+64 KiB, fails only a miss.
+
+To refresh a stale label, make the consumer miss:
+
+- change a hashed input of the consumer (any source, dep or config it hashes), or
+- bypass the cache for that run: `heph run --force <consumer>` re-runs the
+  matched targets and reads the producer's current value.
+
+There is no third way, and no flag that rebuilds "only if the label moved":
+knowing that would mean building the producer on every hit, which is what the
+form exists to avoid.
+
+**A label, never a selector.** The value may describe what was built; it may not
+choose *what* is built, fetched or pushed — an unhashed selector would be the
+silently-wrong-build direction `docs/EXEC_RUNNERS.md` warns about. Where it is
+accepted:
+
+- `exec`/`bash` `run`, and `env`/`runtime_env` values;
+- the `go.link` driver's link flags (`-X main.version=${runtime_read://…}`);
+- the `template` driver's `vars`.
+
+Where it is refused at parse, with a message that names it:
+
+- `http_fetch`'s `url`, `oci.push`'s `ref`, and `oci.tag`/`oci.exists`'s `ref`
+  and `tags` — each selects content;
+- a credential declaration or presentation — what an identity is cannot be a
+  label;
+- every field that takes no reference at all: `out`, `deps`, `runner`, names, and
+  a dependency's `transitive`.
+
+A target whose config carries a `${runtime_read:}` folds a constant marker,
+`runtime_read/1`, into its def hash. A heph that predates the form passes the
+reference through as literal text and — since the edge adds nothing to `hashin` —
+would otherwise compute the same key, and could put an artifact stamped with the
+literal text into a shared cache. Targets without the form keep their keys.
+
+`${read:}` and `${runtime_read:}` of one producer on one target are two edges: the
+hashed one keeps the producer's content in the key, whatever order they are
+written in.
 
 ## Freshness, and the bootstrap cycle
 
@@ -353,6 +419,8 @@ which is the shape the credentials design already uses for delegation.
 | a `${src:}` producer emits several files | fail, listing them, pointing at `\|<group>` — checked against the staged file list, so the message is what is actually there |
 | a `${src:}` producer emits nothing | fail; there is no path to substitute |
 | a `${src:}` in a credential declaration | fail at parse: a credential has no sandbox |
+| a `${runtime_read:}` producer fails, or its output breaks a rule above | fail **on a miss only**: on a hit the producer is not built. Its definition is still loaded, so a deleted or unparseable producer fails a hit too |
+| a `${runtime_read:}` where it would select content (http `url`, oci `ref`/`tags`, a credential) | fail at parse, naming `${runtime_read://…}`: a label, never a selector |
 | a reference in a field that does not accept one | fail at parse, in every driver at once |
 | the driver's plugin predates this feature | fail at parse, naming the driver |
 
@@ -367,6 +435,9 @@ credential driver's presentation templates, the `exec` driver's `run`, `env`
 and `runtime_env` values in **both exec and bash mode**, `oci.push`'s `ref`, and the `template` driver's
 `vars` (`${read:}` only — it renders without a sandbox, so `${src:}` is refused at
 parse; see [TEMPLATE.md](TEMPLATE.md)), and `http_fetch`'s `url`.
+`${runtime_read://…}` ships with the same resolution and a narrower set of
+consumers: the label fields listed under
+[Config, label or credential](#config-label-or-credential).
 
 `http_fetch`'s `url` takes `${read:}` only: `${src:}` names no URL and
 `${resource:}` would make what is fetched depend on the allotment, so both are

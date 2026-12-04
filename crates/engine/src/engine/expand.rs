@@ -867,6 +867,7 @@ mod transitive_tests {
                 Some("credentials"),
             ),
             (DeclaredIn::Own(InputOrigin::Read), None),
+            (DeclaredIn::Own(InputOrigin::RuntimeRead), None),
             (DeclaredIn::Own(InputOrigin::Unspecified), None),
             (
                 DeclaredIn::Transitive(TransitiveOption::Deps),

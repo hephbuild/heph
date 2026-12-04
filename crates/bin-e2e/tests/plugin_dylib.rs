@@ -1456,7 +1456,7 @@ fn run_app(ws: &Workspace, dist: &Dist, args: &[&str], env: &[(&str, &str)]) -> 
 /// and writes `run=<nanoseconds>`, so equal bytes are a hit and new bytes a
 /// re-run: a second run hits, and with the path deleted the entry is stale
 /// and re-runs. (A plugin from before host paths can no longer load: see
-/// [`a_0_21_cdylib_is_refused_by_the_0_22_minimum`].)
+/// [`an_old_cdylib_is_refused_by_the_minimum`].)
 #[test]
 fn cdylib_host_paths_reach_the_manifest() {
     let dist = Dist::locate();
@@ -1495,10 +1495,11 @@ fn cdylib_host_paths_reach_the_manifest() {
 /// **P14 / U40: a real cdylib from the 0.21 lane is refused at load, exit 1.**
 /// With `HEPH_TEST_PLUGIN_ABI_0_21` the test cdylib reports 0.21.3, the last
 /// ABI before create errors: a create that failed there left `meta` empty,
-/// which this host would read as success, so the 0.22 minimum refuses it,
-/// naming both versions, before calling anything in it.
+/// which this host would read as success, so the minimum (0.22 then, 0.23
+/// since `${runtime_read://}`) refuses it, naming both versions, before
+/// calling anything in it.
 #[test]
-fn a_0_21_cdylib_is_refused_by_the_0_22_minimum() {
+fn an_old_cdylib_is_refused_by_the_minimum() {
     let dist = Dist::locate();
     let ws = entrypoint_workspace(
         &dist,
@@ -1515,7 +1516,7 @@ fn a_0_21_cdylib_is_refused_by_the_0_22_minimum() {
         &String::from_utf8_lossy(&out.stderr),
         &[
             "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.22.0)",
+            ", which loads ^0.23.0)",
         ],
     );
 }

@@ -679,16 +679,25 @@ fn file_name_of(url: &str) -> Option<String> {
 /// without braces.
 ///
 /// - `${src:}` is a sandbox path, which no URL names.
+/// - `${runtime_read:}` is kept out of the cache key, and a url selects what
+///   is fetched: a key that does not move with it would serve one url's
+///   download for another (a label, never a selector).
 /// - `${resource:}` is this run's allotment, and an output must not depend on
 ///   it (`docs/RESOURCES.md`).
 /// - A `{`/`}` elsewhere is refused rather than read either way: such a url is
 ///   not rendered from the addr args (an `{arg}` beside a reference would be
 ///   fetched as written), and a literal brace reads as one.
 fn check_deferred_url(raw: &str) -> anyhow::Result<()> {
-    use hcore::template::{Piece, READ_KIND, RESOURCE_KIND, SRC_KIND, claims};
+    use hcore::template::{Piece, READ_KIND, RESOURCE_KIND, RUNTIME_READ_KIND, SRC_KIND, claims};
     for piece in hcore::template::parse(raw).context("parse url")? {
         match piece {
             Piece::Ref(r) if claims(r.kind, r.arg, &[READ_KIND]) => {}
+            Piece::Ref(r) if claims(r.kind, r.arg, &[RUNTIME_READ_KIND]) => anyhow::bail!(
+                "`{}` in `url`: `${{runtime_read://…}}` is kept out of the cache key, and a url \
+                 selects what is fetched, so a cached download would be served for another url. \
+                 A runtime read is a label, never a selector: use `${{read://…}}`",
+                r.raw
+            ),
             Piece::Ref(r) if claims(r.kind, r.arg, &[SRC_KIND]) => anyhow::bail!(
                 "`{}` in `url`: a url names no sandbox path; use `${{read://…}}` for a \
                  producer's contents",
@@ -2018,6 +2027,14 @@ mod tests {
             ),
             ("${src://dl:other}".to_string(), "names no sandbox path"),
             ("${resource:cpu}".to_string(), "allotment"),
+            (
+                "${runtime_read://dl:other}".to_string(),
+                "`${runtime_read://…}` is kept out of the cache key",
+            ),
+            (
+                format!("{REF}/${{runtime_read://dl:other}}"),
+                "a label, never a selector",
+            ),
         ] {
             let Err(err) = parse_deferred(&url, &[out("t")]).await else {
                 panic!("{url} must be refused");

@@ -114,6 +114,7 @@ fn check_ref_template(raw: &str) -> anyhow::Result<()> {
         let hcore::template::Piece::Ref(r) = piece else {
             continue;
         };
+        super::refuse_runtime_read("oci_push", "ref", &r)?;
         let known = match r.kind {
             None => r.arg == IMAGE_HASHOUT,
             // Resolved by the host before the driver runs. Only `read`: a
@@ -613,6 +614,39 @@ mod tests {
             with_ref("${read://infra:r}/app:${image_hashout}"),
         )
         .await;
+    }
+
+    /// I3 / D16: `ref` selects where the image is pushed, so a
+    /// `${runtime_read://…}`, kept out of the cache key, is refused at parse
+    /// with a message naming it, not the generic "not something it
+    /// substitutes".
+    #[tokio::test]
+    async fn runtime_read_allowed_or_refused_per_driver() {
+        let with_ref = |r: &str| {
+            cfg(&[
+                ("image", Value::String(":img".to_string())),
+                ("ref", Value::String(r.to_string())),
+            ])
+        };
+        for bad in [
+            "${runtime_read://infra:r}/app:${image_hashout}",
+            "reg.io/app:${runtime_read://infra:v|grp}",
+        ] {
+            let err = Driver::new()
+                .parse(
+                    parse_req("//app:push", with_ref(bad)),
+                    &StdCancellationToken::new(),
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{bad} must be refused"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("refuses `${runtime_read://…}`")
+                    && msg.contains("a label, never a selector"),
+                "{bad}: {msg}"
+            );
+        }
     }
 
     #[tokio::test]

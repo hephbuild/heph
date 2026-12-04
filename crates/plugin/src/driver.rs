@@ -1127,6 +1127,9 @@ pub mod targetdef {
         /// `runner`: the exec runner the target's command runs inside, named
         /// on the target or by the driver's workspace-wide `runner:` option.
         Runner,
+        /// A `${runtime_read://…}` reference in the target's config: read at
+        /// run like `${read://…}`, but never hashed.
+        RuntimeRead,
     }
 
     impl InputOrigin {
@@ -1143,18 +1146,19 @@ pub mod targetdef {
                 Self::Read => "${read://}",
                 Self::Src => "${src://}",
                 Self::Runner => "runner",
+                Self::RuntimeRead => "${runtime_read://}",
             })
         }
 
         /// The option of the declaring call the input is listed in, as the
         /// call spells it: what a diagnostic about the input points at.
-        /// `None` when it names no option (a `${read://}` or `${src://}`
-        /// reference sits in whatever config field holds it, and an input
-        /// whose builder did not say has none), and the diagnostic points at
-        /// the call.
+        /// `None` when it names no option (a `${read://}`, `${runtime_read://}`
+        /// or `${src://}` reference sits in whatever config field holds it, and
+        /// an input whose builder did not say has none), and the diagnostic
+        /// points at the call.
         pub fn field(self) -> Option<&'static str> {
             match self {
-                Self::Unspecified | Self::Read | Self::Src => None,
+                Self::Unspecified | Self::Read | Self::RuntimeRead | Self::Src => None,
                 Self::Deps => Some("deps"),
                 Self::RuntimeDeps => Some("runtime_deps"),
                 Self::HashDeps => Some("hash_deps"),
@@ -2230,6 +2234,7 @@ mod input_origin_tests {
             (InputOrigin::Credentials, Some("credentials")),
             (InputOrigin::Read, None),
             (InputOrigin::Src, None),
+            (InputOrigin::RuntimeRead, None),
             (InputOrigin::Runner, Some("runner")),
         ] {
             assert_eq!(origin.field(), field, "{origin:?}");

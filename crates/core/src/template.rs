@@ -68,15 +68,39 @@ const DOLLAR: &str = "$";
 /// fails exactly the way this mechanism exists to prevent: silently, as a
 /// literal.
 ///
-/// `read` is a producer's *contents*; `src` is the sandbox *path* of its
-/// artifact; `resource` is a share of the run's allotment. There is deliberately no `env`: `${env:NAME}` is legal bash
-/// (`${var:offset}`) and a template form several tools use, and the value it
-/// would have carried composes from a `pass_env` producer plus `${read:}` with
-/// better provenance. See `docs/DEFERRED_VALUES.md`.
-pub const DEFERRED_KINDS: &[&str] = &[READ_KIND, SRC_KIND, RESOURCE_KIND];
+/// `read` is a producer's *contents*; `runtime_read` is the same contents kept
+/// out of the consumer's cache key; `src` is the sandbox *path* of its
+/// artifact; `resource` is a share of the run's allotment. There is
+/// deliberately no `env`: `${env:NAME}` is legal bash (`${var:offset}`) and a
+/// template form several tools use, and the value it would have carried
+/// composes from a `pass_env` producer plus `${read:}` with better provenance.
+/// See `docs/DEFERRED_VALUES.md`.
+pub const DEFERRED_KINDS: &[&str] = &[READ_KIND, RUNTIME_READ_KIND, SRC_KIND, RESOURCE_KIND];
+
+/// The kinds whose value is a producer's **contents**: what the host reads
+/// before the run and substitutes as text.
+///
+/// One list, because every site that asks "is this a value the host read?" has
+/// to agree. A site that spelled out `read` alone, once `runtime_read` existed,
+/// would leave the reference as literal text in the command and cache the run
+/// as a success.
+pub const VALUE_KINDS: &[&str] = &[READ_KIND, RUNTIME_READ_KIND];
 
 /// The contents of a producer's single output.
 pub const READ_KIND: &str = "read";
+
+/// The contents of a producer's single output, **kept out of the consumer's
+/// cache key**: the producer is built and read only when the consumer runs,
+/// and a consumer hit keeps the value it was built with.
+///
+/// A label, never a selector: a stamp such as a version string, never
+/// something that decides what the run fetches or where it writes.
+pub const RUNTIME_READ_KIND: &str = "runtime_read";
+
+/// Whether `kind` is one of the [`VALUE_KINDS`].
+pub fn is_value_kind(kind: &str) -> bool {
+    VALUE_KINDS.contains(&kind)
+}
 
 /// The sandbox path of a producer's artifact.
 pub const SRC_KIND: &str = "src";
@@ -102,6 +126,7 @@ pub const RESOURCE_KIND: &str = "resource";
 ///
 /// ```text
 /// ${src://infra:v}   heph — a bash arithmetic error, or "" for an unset `src`
+/// ${runtime_read://a:b} heph; every other `runtime_read` spelling is bash's
 /// ${src::3}          bash — the first three characters of $src
 /// ${src:0:3}         bash — the same, spelled with an explicit offset
 /// ${src:-default}    bash — $src, or "default" when unset
@@ -655,6 +680,73 @@ mod tests {
             first("ü${resource:cpu}ß").as_deref(),
             Some("${resource:cpu}")
         );
+    }
+
+    /// `${runtime_read:…}` is claimed exactly where `${read:…}` is — an absolute
+    /// address, with or without `|group` — and every other spelling is
+    /// somebody else's text.
+    #[test]
+    fn runtime_read_references_adversarial() {
+        let first = |s: &str| first_deferred_ref(s).map(|r| r.raw.to_string());
+        // Claimed.
+        for claimed in ["${runtime_read://a:b}", "${runtime_read://a:b|grp}"] {
+            assert_eq!(first(claimed).as_deref(), Some(claimed));
+            let r = first_deferred_ref(claimed).expect(claimed);
+            assert_eq!(r.kind, Some(RUNTIME_READ_KIND), "{claimed}");
+            assert!(is_value_kind(RUNTIME_READ_KIND));
+        }
+        // Not claimed: bash forms, an escape, other spellings, a near-miss kind.
+        for other in [
+            "${runtime_read}",
+            "${runtime_read:}",
+            "${runtime_read::3}",
+            "${runtime_read:-x}",
+            "${runtime_read:0:3}",
+            "$${runtime_read://x:y}",
+            "${ runtime_read://a:b }",
+            "${RUNTIME_READ://a:b}",
+            "${runtime_reads://x:y}",
+            "${runtime_rea://x:y}",
+        ] {
+            assert!(!has_deferred_ref(other), "{other}");
+            // Reproduced verbatim beside a claimed one.
+            let mixed = format!("{other} ${{runtime_read://a:b}}");
+            let out = substitute(&mixed, DEFERRED_KINDS, |r| {
+                assert_eq!(r.raw, "${runtime_read://a:b}");
+                Ok("V".to_string())
+            })
+            .expect(other);
+            assert_eq!(out, format!("{other} V"), "{mixed}");
+        }
+        // `runtime_reads` does not collide with `read` either way.
+        assert!(!claims(Some("runtime_reads"), "//x:y", DEFERRED_KINDS));
+        assert!(!claims(Some(RUNTIME_READ_KIND), "//x:y", &[READ_KIND]));
+        assert!(!claims(Some(READ_KIND), "//x:y", &[RUNTIME_READ_KIND]));
+        // Nested inside another: refused, naming the inner reference.
+        let msg = format!(
+            "{:#}",
+            parse("${runtime_read://${read://a:b}:c}").expect_err("nested")
+        );
+        assert!(msg.contains("`${read://a:b}` is nested"), "{msg}");
+        // A producer's bytes that look like a reference are never re-scanned.
+        let out = substitute("${runtime_read://a:b}", DEFERRED_KINDS, |_| {
+            Ok("${read://x:y}".to_string())
+        })
+        .expect("sub");
+        assert_eq!(out, "${read://x:y}");
+        // The same reference twice in one field: both substituted.
+        let mut seen = 0;
+        let out = substitute(
+            "${runtime_read://a:b}-${runtime_read://a:b}",
+            DEFERRED_KINDS,
+            |_| {
+                seen += 1;
+                Ok("V".to_string())
+            },
+        )
+        .expect("sub");
+        assert_eq!(out, "V-V");
+        assert_eq!(seen, 2);
     }
 
     #[test]

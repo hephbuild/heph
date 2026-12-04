@@ -822,6 +822,7 @@ impl Engine {
             let def = parse_declaration(&spec)
                 .with_context(|| format!("{consumer} references credential {addr}"))?;
             let deferred = self.deferred_refs(&spec, &spec.driver)?;
+            crate::engine::deferred::refuse_runtime_read_in_credential(&deferred, &addr)?;
             resolved.push(ResolvedCredential {
                 addr,
                 def,
@@ -1640,6 +1641,7 @@ impl Engine {
             let dir = presented.add_under(self.credential_store().root())?;
             // A source credential's own declaration may name deferred values too.
             let cred_refs = self.deferred_refs(&cred_spec, &cred_spec.driver)?;
+            crate::engine::deferred::refuse_runtime_read_in_credential(&cred_refs, &cred_addr)?;
             let values = self.deferred_values(rs, &cred_refs, &cred_addr).await?;
             source_mounts.push(
                 self.present_material(&cred_addr, present, &acquired, &dir, &values)
@@ -3310,6 +3312,31 @@ fn check_presentation_collisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// I6: a runtime read's edge has a credential's flags (`hashed: false,
+    /// runtime: false`) but not its annotation, so the predicate — and every
+    /// presentation path behind it — leaves it alone.
+    #[test]
+    fn a_runtime_read_edge_is_not_a_credential() {
+        let pkg = hmodel::htpkg::PkgBuf::from("p");
+        let config = std::collections::HashMap::from([(
+            "run".to_string(),
+            hcore::htvalue::Value::String("${runtime_read://infra:version}".to_string()),
+        )]);
+        let refs = crate::engine::deferred::collect(&config, &pkg).expect("collect");
+        let edges = crate::engine::deferred::inputs_for(&refs);
+        assert_eq!(edges.len(), 1);
+        assert!(
+            !edges[0].hashed && !edges[0].runtime,
+            "the shape a credential shares"
+        );
+        assert!(!is_credential_input(&edges[0]));
+
+        // The control: a real credential reference of the same producer is one.
+        let cred = hdriver_support::credential::inputs(&["//infra:version".to_string()], &pkg)
+            .expect("credential inputs");
+        assert!(is_credential_input(&cred[0]));
+    }
 
     #[test]
     fn a_source_stderr_keeps_its_last_lines_within_its_bytes() {

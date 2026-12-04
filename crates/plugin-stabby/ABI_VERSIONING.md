@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.22.0` = `>=0.22.0, <0.23.0`), compared as semver. A plugin
+   pre-1.0, `^0.23.0` = `>=0.23.0, <0.24.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -241,6 +241,14 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.23.0** (break, wire semantics) — `${runtime_read://pkg:name}`. The
+  wire gains `INPUT_ORIGIN_RUNTIME_READ` (10), display only (an older peer
+  reads it as `UNSPECIFIED`). The break is the reference kind itself: each
+  cdylib compiles in its own copy of `hcore::template::DEFERRED_KINDS`, which
+  its spec decoder and its managed run's `complete_deferred` consult, so a
+  0.22 plugin would pass `${runtime_read://…}` through a plain `String` field
+  as literal text, or leave it unsubstituted in a field that needs the
+  sandbox. `MIN_PLUGIN_ABI` rises to 0.23.0 and every plugin is rebuilt.
 - **0.22.1** (additive patch) — merged netrc. `CredentialMount.netrc` (5,
   `string`) is the path of this credential's own netrc file. The host merges
   every `heph.auth.netrc` credential of one target into one netrc that each
