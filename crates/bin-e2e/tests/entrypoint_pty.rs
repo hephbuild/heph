@@ -170,12 +170,13 @@ echo "tool-pid-$$."
 echo "quick-""end"
 exit 0
 """)
-target(name = "litter", driver = "bash", entrypoint = True, workdir = "sandbox", run = """
+target(name = "litter", driver = "bash", entrypoint = True, workdir = "sandbox", args = True, run = """
 # Removing these takes heph far longer than a TUI tick, once the tool has gone.
 mkdir -p d{1..100}/e{1..100}
-echo "tool-pid-$$."
-echo "heph-pid-$PPID."
-echo "litter-""end"
+# `$1` tells one run's lines from the last's.
+echo "tool-pid-$1-$$."
+echo "heph-pid-$1-$PPID."
+echo "litter-end-$1."
 exit 0
 """)
 target(name = "daemon", driver = "bash", entrypoint = True, run = """
@@ -312,9 +313,38 @@ fn daemon_pid(pidfile: &std::path::Path) -> anyhow::Result<i32> {
 }
 
 /// Whether `pid` is running: a zombie has already died.
+///
+/// Asked of the kernel, not of `ps`: a fork and exec of `ps` on a loaded runner
+/// takes long enough that its answer is about a later moment than the caller's.
+/// Waiting on it once failed a test whose process was still there when the test
+/// acted, and gone by the time `ps` looked.
 fn running(pid: i32) -> bool {
-    let state = common::proc_state(pid);
-    !state.is_empty() && !state.starts_with('Z')
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(size) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+            return false;
+        };
+        // SAFETY: `proc_bsdinfo` is plain integers and bytes, for which zero is
+        // a valid value.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        // SAFETY: the buffer is a `proc_bsdinfo` of exactly the size passed.
+        let got = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+        };
+        // A pid that has gone fails the call; a zombie may answer, as `SZOMB`.
+        got == size && info.pbi_status != libc::SZOMB
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // The state follows the parenthesised name, which may itself hold `)`.
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let (_, rest) = stat.rsplit_once(')')?;
+                rest.trim_start().chars().next()
+            })
+            .is_some_and(|state| !matches!(state, 'Z' | 'X'))
+    }
 }
 
 /// A shell at its prompt with `//app:<target>` stopped under it, having stopped
@@ -1458,20 +1488,38 @@ fn bytes_typed_after_exit_reach_the_shell() -> anyhow::Result<()> {
 /// since coming back means reading the terminal. The sandbox the tool filled
 /// takes heph long enough to remove that a resume would have happened, and
 /// taken the line.
+///
+/// How long heph finishes is how long the removal takes, which nothing in the
+/// test controls: on a loaded runner it can end before the test has seen the
+/// tool go. A line typed after heph left tests nothing, so that run is a miss
+/// and the test runs `//app:litter` again; only a line typed while heph was
+/// still there counts, and the test fails if no run catches it.
 #[test]
 fn bytes_typed_while_heph_finishes_reach_the_shell() -> anyhow::Result<()> {
+    const ATTEMPTS: u32 = 5;
     let dist = Dist::locate();
     let ws = workspace()?;
     let mut pty = Pty::shell(&dist, ws.root(), &[]);
-    pty.type_line(r#""$HEPH" run //app:litter"#);
-    pty.wait_for("litter-end", DEADLINE);
-    let (heph, tool) = (pty.number_after("heph-pid-"), pty.number_after("tool-pid-"));
-    common::wait_until("the tool to be gone", SHORT, || !common::alive(tool));
-    pty.type_line("echo typed''-while-finishing");
-    // Or the line went in after heph, which tests nothing.
-    assert!(running(heph), "heph had already left\n{}", pty.seen());
-    pty.wait_for("typed-while-finishing", SHORT);
-    Ok(())
+    for attempt in 1..=ATTEMPTS {
+        pty.type_line(&format!(r#""$HEPH" run //app:litter -- {attempt}"#));
+        pty.wait_for(&format!("litter-end-{attempt}."), DEADLINE);
+        let heph = pty.number_after(&format!("heph-pid-{attempt}-"));
+        let tool = pty.number_after(&format!("tool-pid-{attempt}-"));
+        common::wait_until("the tool to be gone", SHORT, || !common::alive(tool));
+        pty.type_line(&format!("echo typed''-while-finishing-{attempt}."));
+        // The line is in the terminal's queue once the write returns, so heph
+        // still running now means it was running when the line went in.
+        let caught = running(heph);
+        // Either way the line is the shell's, which runs it once heph is gone.
+        pty.wait_for(&format!("typed-while-finishing-{attempt}."), SHORT);
+        if caught {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "heph had already left when the line was typed, in all {ATTEMPTS} runs\n{}",
+        pty.seen()
+    )
 }
 
 /// The tool closes all of its stdio and carries on: that ends its output, not
