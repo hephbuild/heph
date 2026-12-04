@@ -492,8 +492,11 @@ target(name = "upper", driver = "bash", run = "echo u > $OUT", out = "u", attach
 }
 
 /// A file name that is not UTF-8 is never matched (no client can name it),
-/// and `--explain` names it, escaped. The behavior is the same on every OS;
-/// only whether such a name can exist differs (APFS, macOS's default,
+/// and `--explain` names it, escaped. Its package does not list at all: the
+/// walker refuses a directory holding such a name, as the build does, so a
+/// sibling's answer has no rows and one `list_failed` skip for the package.
+/// The behavior is the same on every
+/// OS; only whether such a name can exist differs (APFS, macOS's default,
 /// refuses it), and there the test has nothing to run.
 #[tokio::test]
 async fn attach_non_utf8_names() -> anyhow::Result<()> {
@@ -512,9 +515,16 @@ async fn attach_non_utf8_names() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // A sibling's explain names it; it does not take part in matching.
+    // A sibling's explain names it; the package it is in does not list, so
+    // the sibling has no rows, and the skip says which package and why.
     let ft = resolve(&ws.engine, "p/a_test.go", None, None).await?;
-    assert_eq!(addrs(&ft.rows), ["//p:t"]);
+    assert!(ft.rows.is_empty(), "{:?}", addrs(&ft.rows));
+    let failed = ft
+        .skipped
+        .iter()
+        .filter(|s| matches!(s, Skipped::ListFailed { package, .. } if package.as_str() == "p"))
+        .count();
+    assert_eq!(failed, 1, "{:?}", ft.skipped);
     assert_eq!(non_utf8_names(&ft), [r"p/caf\xe9_test.go"]);
 
     // A client's lossy spelling of it resolves to no file: with a buffer it
