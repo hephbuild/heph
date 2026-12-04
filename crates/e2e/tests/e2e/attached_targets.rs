@@ -1208,6 +1208,35 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt")
     Ok(())
 }
 
+/// A deferrable string that mentions `${param:` but does not tokenize (an
+/// unterminated `${` elsewhere in it) is refused with a typed `ParamError`
+/// in a target that declares params: the reference could not be
+/// substituted. A target with no params is never walked (board r1
+/// code-quality m2).
+#[tokio::test]
+async fn param_ref_in_malformed_template_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "t", driver = "bash", run = "echo ${param:msg} ${HOME", out = "o",
+    params = {"msg": heph.core.param(default = "hi")})
+target(name = "free", driver = "bash", run = "echo ${param:msg} ${HOME", out = "o")
+"#,
+    );
+    let e = &ws.engine;
+    let err = def_hash_of(e, "//p:t").await.expect_err("malformed");
+    assert!(
+        matches!(param_error(&err), ParamError::Malformed { field, .. } if field == "run"),
+        "{err:#}"
+    );
+    assert_eq!(
+        config_of(e, &parse_addr("//p:free")?, "run").await?,
+        Some(s("echo ${param:msg} ${HOME"))
+    );
+    Ok(())
+}
+
 /// The deps a group's single BUILD `query(...)` dep resolved to.
 async fn query_deps(e: &Arc<Engine>, group: &str) -> anyhow::Result<Vec<String>> {
     use hcore::htvalue::Value;

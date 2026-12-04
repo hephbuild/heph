@@ -97,6 +97,14 @@ pub enum ParamError {
         field: String,
         params: Vec<ParamName>,
     },
+    /// A string mentions `${param:` but does not tokenize as a template (an
+    /// unterminated `${` somewhere in it), so nothing in it can be
+    /// substituted: the reference would reach the driver as literal text.
+    #[error(
+        "{addr}: `{field}` mentions `${{param:…}}` but is not a well-formed template (an \
+         unterminated `${{`), so no param can be substituted into it"
+    )]
+    Malformed { addr: Addr, field: String },
 }
 
 /// `` `a`, `b` `` for a list of names, or "no params".
@@ -285,10 +293,15 @@ impl Ctx<'_> {
 
     /// `s` with its `${param:…}` substituted, or `None` when it claims none.
     fn string(&self, s: &str, field: &str) -> Result<Option<String>, ParamError> {
-        // An unterminated `${` is not a template: a shell program's business,
-        // reproduced as it is, as the deferred walk does.
+        // An unterminated `${` is not a template. Here the string mentions
+        // `${param:` (the caller's gate) in a target that declares params, so
+        // a reference in it could not be substituted: refused, typed, before
+        // any driver or deferred walk sees the literal.
         let Ok(pieces) = template::parse(s) else {
-            return Ok(None);
+            return Err(ParamError::Malformed {
+                addr: self.addr.clone(),
+                field: field.to_owned(),
+            });
         };
         // A reference inside one heph does not claim is refused even here.
         if let Some(inner) = nested_claim(&pieces) {
@@ -431,6 +444,13 @@ pub(crate) fn refused(err: ParamError) -> anyhow::Error {
                 HintKind::Other,
                 "a value ending in `$` before a literal `{` joins into `${`; bind another value, \
                  or put text between the reference and the `{`",
+            )],
+        ),
+        ParamError::Malformed { addr, .. } => (
+            addr,
+            vec![Hint::new(
+                HintKind::Other,
+                "every `${` needs a closing `}`, and a literal `$` is written `$$`",
             )],
         ),
     };
