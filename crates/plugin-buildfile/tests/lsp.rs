@@ -103,6 +103,8 @@ struct Attached {
     >,
     /// Every `invalidate_changed` argument, in order.
     invalidated: Mutex<Vec<String>>,
+    /// How many `invalidate_all_packages` calls reached it.
+    invalidated_all: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +149,11 @@ impl Attached {
 
     fn invalidated(&self) -> Vec<String> {
         self.invalidated.lock().expect("attached lock").clone()
+    }
+
+    fn invalidated_all(&self) -> usize {
+        self.invalidated_all
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Wait (bounded) until `n` queries reached the resolver.
@@ -493,6 +500,11 @@ impl LspEngine for FakeEngine {
             .lock()
             .expect("attached lock")
             .push(rel.to_string());
+    }
+    fn invalidate_all_packages(&self) {
+        self.attached
+            .invalidated_all
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -5245,15 +5257,20 @@ fn lsp_listing_invalidation() {
     assert_eq!(lsp.attached.queries().len(), 2, "served what landed");
 
     // Each other change that can change a listing: a save (`None`), or a
-    // watcher event.
+    // watcher event. A `.star` module or the config file can change every
+    // package: the LSP drops every package's cache itself, since the engine
+    // names no plugin's files.
+    assert_eq!(lsp.attached.invalidated_all(), 0);
     let changes = [
         ("go/pay/BUILD", None),
         ("go/pay/BUILD", Some(CHANGED)),
+        ("tools/defs.star", None),
         ("tools/defs.star", Some(CHANGED)),
         (".hephconfig", Some(CHANGED)),
         ("go/pay/refund_test.go", Some(DELETED)),
     ];
     for (i, (rel, event)) in changes.iter().enumerate() {
+        let all_before = lsp.attached.invalidated_all();
         match event {
             None => lsp.notify(
                 "textDocument/didSave",
@@ -5267,6 +5284,12 @@ fn lsp_listing_invalidation() {
             Some(*rel)
         );
         assert_eq!(lsp.attached.queries().len(), 3 + i, "{rel}: resolved again");
+        let every_package = rel.ends_with(".star") || *rel == ".hephconfig";
+        assert_eq!(
+            lsp.attached.invalidated_all() - all_before,
+            usize::from(every_package),
+            "{rel}: every package"
+        );
     }
     assert_eq!(lsp.attached.invalidated().len(), 1 + changes.len());
 }
