@@ -302,12 +302,18 @@ impl Engine {
         }
 
         // 3. Metas.
-        let resolved: Vec<anyhow::Result<Option<Arc<Resolved>>>> =
-            futures::stream::iter(cands.iter().map(|c| {
+        // Collected first: a stream over a borrowing closure held across the
+        // await makes this future not `Send` for every lifetime, which a
+        // command's future must be.
+        let metas: Vec<_> = cands
+            .iter()
+            .map(|c| {
                 let entry = entries.get(c.owner).cloned();
                 let addr = c.listed.addr.clone();
                 Arc::clone(&self).resolve_meta(Arc::clone(&rs), entry, addr)
-            }))
+            })
+            .collect();
+        let resolved: Vec<anyhow::Result<Option<Arc<Resolved>>>> = futures::stream::iter(metas)
             .buffered(self.fan_out.max(1))
             .collect()
             .await;
@@ -405,8 +411,10 @@ impl Engine {
         }
 
         // The entrypoint flag: of the target, or of a family's first row.
-        let probes: Vec<Option<anyhow::Result<Option<RunFlags>>>> =
-            futures::stream::iter(targets.iter().zip(&placed).map(|(target, rows)| {
+        let probe_futs: Vec<_> = targets
+            .iter()
+            .zip(&placed)
+            .map(|(target, rows)| {
                 let probe = rows.first().map(|(_, first)| {
                     probe_addr(
                         target.resolved.meta.as_deref(),
@@ -422,10 +430,13 @@ impl Engine {
                     let probe = probe?;
                     Some(engine.entrypoint(rs, entry, listed, probe).await)
                 }
-            }))
-            .buffered(self.fan_out.max(1))
-            .collect()
-            .await;
+            })
+            .collect();
+        let probes: Vec<Option<anyhow::Result<Option<RunFlags>>>> =
+            futures::stream::iter(probe_futs)
+                .buffered(self.fan_out.max(1))
+                .collect()
+                .await;
 
         for ((target, rows), probe) in targets.iter().zip(placed).zip(probes) {
             let addr = &target.cand.listed.addr;
