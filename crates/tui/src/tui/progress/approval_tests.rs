@@ -173,6 +173,45 @@ fn approve_armed_after_delay() {
     assert!(pending(&mut c), "Esc leaves it pending");
 }
 
+/// The run's view asks for the bell once per request that joins its queue:
+/// not again while it is pending, once for several queued between two
+/// asks, never for a decision, a request cancelled before it was asked
+/// about, or one a standing Y decided before it queued; and again for a
+/// request that joins later.
+#[test]
+fn a_request_joining_the_queue_rings_the_bell() {
+    let center = ApprovalCenter::new();
+    let mut v = view(&center);
+    assert!(!v.take_approval_bell(), "nothing pending");
+
+    let build = center.build();
+    let one = center.request(&build, "//p:one".into(), Vec::new());
+    assert!(v.take_approval_bell(), "the first request");
+    assert!(!v.take_approval_bell(), "still pending: it has rung");
+
+    let two = center.request(&build, "//p:two".into(), Vec::new());
+    let _three = center.request(&build, "//p:three".into(), Vec::new());
+    assert!(v.take_approval_bell(), "two queued between asks");
+    assert!(!v.take_approval_bell(), "both have rung");
+
+    drop(center.request(&build, "//p:gone".into(), Vec::new()));
+    assert!(
+        !v.take_approval_bell(),
+        "cancelled before it was asked about"
+    );
+
+    assert!(center.respond(one.seq, true, Vec::new()).is_some());
+    assert!(!v.take_approval_bell(), "a decision");
+
+    drop(center.set_standing(two.seq, ApprovalStanding::Approve));
+    let _four = center.request(&build, "//p:four".into(), Vec::new());
+    assert!(!v.take_approval_bell(), "decided by Y before it queued");
+
+    drop(build);
+    let _five = center.request(&center.build(), "//p:five".into(), Vec::new());
+    assert!(v.take_approval_bell(), "a request in a later build");
+}
+
 /// With a request pending, no decision key decides on the line, the
 /// dashboard (its list and the Approvals tab) or a target screen: the
 /// backend routes them only while the approval view is up, and the view

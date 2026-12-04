@@ -71,8 +71,19 @@ impl Termios {
     }
 }
 
+/// Counts the audible bells the terminal was asked to ring: a bell draws
+/// nothing, so only the emulator's callback sees it.
+#[derive(Default)]
+struct Bells(usize);
+
+impl vt100::Callbacks for Bells {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.0 += 1;
+    }
+}
+
 struct Shared {
-    parser: vt100::Parser,
+    parser: vt100::Parser<Bells>,
     /// Every screen, as rendered after each read, concatenated.
     seen: String,
     /// Every byte, in order.
@@ -201,7 +212,7 @@ impl Pty {
             pair.master.take_writer().expect("take pty writer"),
         )));
         let shared = Arc::new(Mutex::new(Shared {
-            parser: parser(ROWS, COLS),
+            parser: vt100::Parser::new_with_callbacks(dim(ROWS), dim(COLS), 0, Bells::default()),
             seen: String::new(),
             output: Vec::new(),
             dsr_queries: 0,
@@ -265,6 +276,16 @@ impl Pty {
     /// viewport asks; a run that keeps off the terminal must not.
     pub fn dsr_queries(&self) -> usize {
         self.shared.lock().expect("screen lock").dsr_queries
+    }
+
+    /// How many times the terminal rang its bell (`BEL`) so far.
+    pub fn bells(&self) -> usize {
+        self.shared
+            .lock()
+            .expect("screen lock")
+            .parser
+            .callbacks()
+            .0
     }
 
     /// Whether the terminal's cursor is visible now.

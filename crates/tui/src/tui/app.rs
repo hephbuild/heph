@@ -499,6 +499,16 @@ pub trait TUIAppView: Send {
         false
     }
 
+    /// Whether a request has joined this run's own approval queue since the
+    /// last call: the backend rings the terminal bell for it. A request
+    /// decided before it was queued (a standing Y/N) never joins it. A
+    /// viewer (`heph session attach`, of a live session or one that is
+    /// over) never rings: the terminal that runs the build does. Default
+    /// `false`.
+    fn take_approval_bell(&mut self) -> bool {
+        false
+    }
+
     /// A decision key in the approval view, pressed at `now_ms`. Dropped
     /// while the request on screen is locked out. No-op by default.
     fn approval_decide(&mut self, _decide: Decide, _now_ms: u64) {}

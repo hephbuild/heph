@@ -355,6 +355,12 @@ impl ApprovalCenter {
         !self.lock_pruned().queue.is_empty()
     }
 
+    /// The number of the newest pending request, `None` when idle. Numbers
+    /// grow with each request, so a larger one is a request queued since.
+    pub fn newest_seq(&self) -> Option<u64> {
+        self.lock_pruned().queue.back().map(|p| p.seq)
+    }
+
     /// Snapshot the front request for rendering, or `None` when idle.
     pub fn current(&self) -> Option<ApprovalView> {
         let inner = self.lock_pruned();
