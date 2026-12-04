@@ -409,7 +409,9 @@ impl Engine {
         // Build everything: the runtime inputs for their artifacts, and every
         // other input (hash-only deps, `${read://…}` producers) because the
         // invocation depends on them having been built — they are just not
-        // wired in.
+        // wired in. That includes a `${runtime_read://…}` producer, whose
+        // edge is unhashed: an invocation is never cached, so "built only on
+        // a miss" (I2) does not apply here, and it is outside that rule (D15).
         let fail_fast = rs.fail_fast();
         let hash_only = expanded.iter().filter(|i| !i.runtime).map(|input| {
             enclose::enclose!((Arc::clone(self) => engine, rs) async move {

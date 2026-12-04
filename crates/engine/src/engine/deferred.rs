@@ -78,6 +78,29 @@ use std::sync::Arc;
 /// The *contents* of a producer's single output.
 pub use hcore::template::READ_KIND as READ;
 
+/// The *contents* of a producer's single output, kept out of the consumer's
+/// cache key.
+///
+/// The fourth cell: `(not hashed, not staged)`. Read at run exactly like
+/// [`READ`], but the producer's content never reaches the consumer's
+/// `hashin`, so it is built and read only when the consumer misses, and a hit
+/// keeps whatever value it was built with — local and remote alike. That is
+/// the point: a version stamp that should not relink a binary every time it
+/// moves. The def hash still covers the reference text, plus
+/// [`RUNTIME_READ_DEF_HASH_MARKER`].
+pub use hcore::template::RUNTIME_READ_KIND as RUNTIME_READ;
+
+/// Folded into the def hash of every target whose config carries a claimed
+/// `${runtime_read://…}` (I9).
+///
+/// A heph from before the kind passes the reference through as literal text,
+/// and the edge adds nothing to `hashin`, so without a marker both versions
+/// compute one key for one target — and the older one can put an artifact
+/// stamped with the literal reference into a shared cache the newer one then
+/// hits. Targets without the form keep their keys. Bump the version if what a
+/// runtime read means ever changes.
+pub const RUNTIME_READ_DEF_HASH_MARKER: &[u8] = b"\0runtime_read/1";
+
 /// The sandbox *path* of a producer's artifact.
 ///
 /// The other edge shape: `(hashed, staged)`, because a path is only meaningful
@@ -119,7 +142,8 @@ pub const DEFERRED_SRC_ANNOTATION: &str = "heph.deferred.src";
 /// One producer a reference names, and what the author asked of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Producer {
-    /// [`READ`] or [`SRC`] — which decides the edge shape and who substitutes.
+    /// [`READ`], [`RUNTIME_READ`] or [`SRC`] — which decides the edge shape
+    /// and who substitutes.
     pub kind: &'static str,
     /// The target, with any `|group` and `[filters]` the author wrote. Parsed by
     /// [`TargetAddr::parse`], the same function `deps` goes through, so a
@@ -148,6 +172,37 @@ impl DeferredRef {
     pub fn needs_sandbox(&self) -> bool {
         self.producers.iter().any(|p| p.kind == SRC)
     }
+}
+
+/// Whether any reference in `refs` is a `${runtime_read://…}`: what decides
+/// [`RUNTIME_READ_DEF_HASH_MARKER`].
+pub fn has_runtime_read(refs: &[DeferredRef]) -> bool {
+    refs.iter()
+        .flat_map(|r| &r.producers)
+        .any(|p| p.kind == RUNTIME_READ)
+}
+
+/// Refuse a `${runtime_read://…}` among a credential declaration's references.
+///
+/// What a credential presents selects what its consumer may reach, and a
+/// runtime read is kept out of the cache key: a label, never a selector. The
+/// credential plugin refuses one in a presentation at parse; this is the
+/// host's own check, so a declaration from any plugin is held to it.
+pub fn refuse_runtime_read_in_credential(refs: &[DeferredRef], cred: &Addr) -> anyhow::Result<()> {
+    if let Some(r) = refs
+        .iter()
+        .find(|r| r.producers.iter().any(|p| p.kind == RUNTIME_READ))
+    {
+        anyhow::bail!(
+            "credential {cred}: `{}` in `{}` — a credential refuses `${{runtime_read://…}}`, \
+             which is kept out of the cache key. What a credential presents selects what its \
+             consumer reaches, and a runtime read is a label, never a selector: use \
+             `${{read://…}}`",
+            r.raw,
+            r.path
+        );
+    }
+    Ok(())
 }
 
 /// Every deferred reference in a target's config, in a stable order.
@@ -260,6 +315,7 @@ fn parse_refs(s: &str, pkg: &PkgBuf, path: &str) -> anyhow::Result<Option<Deferr
         }
         let kind = match r.kind {
             Some(SRC) => SRC,
+            Some(RUNTIME_READ) => RUNTIME_READ,
             // The run's allotment: no producer, so no edge. Accepted in every
             // deferrable field; whether it names a pool the target reserves is
             // checked at link against the engine's pools
@@ -331,19 +387,31 @@ pub(crate) fn declared_origin(input: &Input) -> Option<&'static str> {
 }
 
 pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Input> {
-    // Keyed on the *cell* as well as the address. Deduping on the address alone
-    // silently dropped one of them the moment two kinds existed: `collect` sorts
-    // refs by their whole field text, so `"${read://a:b}"` sorts before
-    // `"${src://a:b}"`, the `read` edge won, and the artifact was never staged —
-    // with the winner depending on the surrounding literal characters.
-    let mut seen: std::collections::BTreeSet<(String, bool)> = std::collections::BTreeSet::new();
+    // Keyed on the *kind* as well as the address: each kind is its own cell.
+    // Deduping on the address alone silently dropped one of them the moment two
+    // kinds existed: `collect` sorts refs by their whole field text, so
+    // `"${read://a:b}"` sorts before `"${src://a:b}"`, the `read` edge won, and
+    // the artifact was never staged — with the winner depending on the
+    // surrounding literal characters. Keyed on `staged` alone, the same sort
+    // would let an unhashed `${runtime_read://a:b}` edge swallow the hashed
+    // `${read://a:b}` one, and the producer's content would silently leave the
+    // key of a target that asked for it to be in it (D11).
+    let mut seen: std::collections::BTreeSet<(String, &'static str)> =
+        std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for r in refs {
         for p in &r.producers {
-            let staged = p.kind == SRC;
-            if !seen.insert((p.addr.to_string(), staged)) {
+            if !seen.insert((p.addr.to_string(), p.kind)) {
                 continue;
             }
+            let staged = p.kind == SRC;
+            // `${runtime_read://…}`: the fourth cell, `(not hashed, not
+            // staged)`. Unhashed is the whole point (I1); unstaged, because
+            // the host reads the bytes, and `runtime: false` also keeps the
+            // producer's `transitive` out of the consumer (I6). Never a
+            // credential: that predicate reads an annotation this edge does
+            // not carry.
+            let hashed = p.kind != RUNTIME_READ;
             let mut annotations = BTreeMap::new();
             if staged {
                 // The third cell: staged like a `deps` edge, but excluded from
@@ -360,12 +428,12 @@ pub fn inputs_for_labelled(refs: &[DeferredRef], via: Option<&Addr>) -> Vec<Inpu
                 mode: InputMode::Standard,
                 origin_id: origin_id_for(r, p, via),
                 annotations,
-                hashed: true,
+                hashed,
                 runtime: staged,
-                origin: if staged {
-                    InputOrigin::Src
-                } else {
-                    InputOrigin::Read
+                origin: match p.kind {
+                    SRC => InputOrigin::Src,
+                    RUNTIME_READ => InputOrigin::RuntimeRead,
+                    _ => InputOrigin::Read,
                 },
             });
         }
@@ -489,7 +557,7 @@ impl Engine {
                         reads: r
                             .producers
                             .iter()
-                            .filter(|p| p.kind == READ)
+                            .filter(|p| hcore::template::is_value_kind(p.kind))
                             .filter_map(|p| {
                                 by_addr
                                     .get(&p.addr.to_string())
@@ -514,17 +582,23 @@ impl Engine {
             //
             // Single-pass, over pieces of the *input*, so a producer whose output
             // contains `${` is never re-interpreted.
-            let rendered = hcore::template::substitute(&r.raw, &[READ, RESOURCE], |t| {
-                if t.kind == Some(RESOURCE) {
-                    return hplugin::driver::Allotment::reference(allotment, t, &def.addr)
-                        .with_context(|| format!("`{}` in `{}`", r.raw, r.path));
-                }
-                let addr = TargetAddr::parse(t.arg, &def.addr.package)?;
-                by_addr
-                    .get(&addr.to_string())
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("no value for {addr}"))
-            })?;
+            //
+            // Every kind heph resolves, not a hand-written list: a kind left
+            // out here would reach the command as literal text and the run
+            // would be cached as a success (D10). No `${src:}` reaches this
+            // point — a field naming one took the branch above.
+            let rendered =
+                hcore::template::substitute(&r.raw, hcore::template::DEFERRED_KINDS, |t| {
+                    if t.kind == Some(RESOURCE) {
+                        return hplugin::driver::Allotment::reference(allotment, t, &def.addr)
+                            .with_context(|| format!("`{}` in `{}`", r.raw, r.path));
+                    }
+                    let addr = TargetAddr::parse(t.arg, &def.addr.package)?;
+                    by_addr
+                        .get(&addr.to_string())
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("no value for {addr}"))
+                })?;
             values.insert(r.raw.clone(), DeferredValue::Ready(rendered));
         }
         Ok(values)
@@ -544,11 +618,23 @@ impl Engine {
     ) -> anyhow::Result<BTreeMap<String, String>> {
         let mut by_addr: BTreeMap<String, String> = BTreeMap::new();
         for r in refs {
-            for p in r.producers.iter().filter(|p| p.kind == READ) {
+            for p in r
+                .producers
+                .iter()
+                .filter(|p| hcore::template::is_value_kind(p.kind))
+            {
+                // One value per address whichever kind named it: `${read://a:b}`
+                // and `${runtime_read://a:b}` are the same bytes, and only the
+                // key differs.
                 let key = p.addr.to_string();
                 if by_addr.contains_key(&key) {
                     continue;
                 }
+                let origin = if p.kind == RUNTIME_READ {
+                    InputOrigin::RuntimeRead
+                } else {
+                    InputOrigin::Read
+                };
                 let value = match self.read_deferred_value_cached(rs, &p.addr).await {
                     Ok(value) => value,
                     Err(e) => {
@@ -557,8 +643,8 @@ impl Engine {
                                 e,
                                 &p.addr.r#ref,
                                 consumer,
-                                crate::engine::expand::DeclaredIn::Own(InputOrigin::Read),
-                                || InputOrigin::Read.label(),
+                                crate::engine::expand::DeclaredIn::Own(origin),
+                                || origin.label(),
                                 |e| e.context(format!("{consumer}: `{}` in `{}`", r.raw, r.path)),
                             )
                             .await);

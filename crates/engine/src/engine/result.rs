@@ -7653,6 +7653,16 @@ impl Engine {
         if def.hash.is_empty() {
             anyhow::bail!("missing hash");
         }
+        // I9: a `${runtime_read://…}` adds nothing to `hashin`, so without a
+        // marker a heph that predates the kind (which reads it as literal
+        // text) computes this target's key too, and can put a literal-stamped
+        // artifact into a shared cache. Folded in here, on the final def —
+        // after `apply_transitive`, which may rebuild the hash — and only for
+        // a target that carries one, so every other target keeps its key.
+        if crate::engine::deferred::has_runtime_read(&deferred_refs) {
+            def.hash
+                .extend_from_slice(crate::engine::deferred::RUNTIME_READ_DEF_HASH_MARKER);
+        }
 
         // Scratch references: resolve each to its declaration and reject an
         // incoherent set (a non-scratch addr, two claiming one env var, two
