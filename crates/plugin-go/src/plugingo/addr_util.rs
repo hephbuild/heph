@@ -306,12 +306,6 @@ pub fn import_path_to_dep_group(import_path: &str) -> String {
     format!("lib_{}", sanitized)
 }
 
-/// Convert a dep group name to its SRC env var name.
-/// e.g. "lib_fmt" → "SRC_LIB_FMT"
-pub fn dep_group_env_var(group: &str) -> String {
-    format!("SRC_{}", group.to_uppercase())
-}
-
 /// Dep group carrying the hermetic Go SDK tree into a build/test sandbox.
 /// Unused as an `$SRC_*` reference — the SDK is reached via the deterministic
 /// [`toolchain::staged_goroot`] path — but the dep edge is what makes the engine
@@ -399,22 +393,147 @@ pub fn go_host_pass_env_config(go_version: &str) -> Option<(String, Value)> {
     ))
 }
 
-/// Dep groups for a link: each lib in `libs` under its
-/// [`import_path_to_dep_group`] group, plus the Go SDK ([`go_sdk_dep`]).
-pub fn lib_dep_groups(libs: &[(String, Addr)], go_version: &str) -> BTreeMap<String, Value> {
-    let mut deps: BTreeMap<String, Value> = libs
+/// Dep group of a `bash` link holding every archive its importcfg names.
+///
+/// One group for all of them, whatever their number. The exec driver exports
+/// `$SRC_<GROUP>` and `$LIST_SRC_<GROUP>` for every dep group, so a group per
+/// archive made the link's environment grow with its dependency graph: a large
+/// binary's reached about 1 MB and `execve` refused it with `E2BIG`.
+///
+/// The link reads this group's list file (`$LIST_SRC_GOLIBS`), **never**
+/// `$SRC_GOLIBS`. The driver still exports that one, every archive's path
+/// space-joined, so it does grow with the graph. Past Linux's per-string limit
+/// (128 KiB, a few hundred archives) the driver's env filter drops it before
+/// the spawn, on every platform alike. A script that read it would work on a
+/// small binary and fail as an unbound variable on a large one.
+pub const LINK_LIBS_DEP_GROUP: &str = "golibs";
+
+/// What a `bash` link needs to stage and name its archives: the dep groups
+/// (every archive in [`LINK_LIBS_DEP_GROUP`], plus the Go SDK from
+/// [`go_sdk_dep`]) and the script that writes `$importcfg` from them.
+#[derive(Debug)]
+pub struct LinkLibs {
+    pub deps: BTreeMap<String, Value>,
+    pub importcfg_script: Vec<String>,
+}
+
+/// Build the archive dep groups and importcfg script of a `bash` link.
+///
+/// `skip` names an import path left out of both: the binary's main package,
+/// which the linker takes as a positional argument rather than through the
+/// importcfg.
+///
+/// The script pairs the n-th import path with the n-th line of
+/// `$LIST_SRC_GOLIBS`. That holds because the exec driver lists a group's deps
+/// in the order the spec gives them, and every lib target has exactly one
+/// output file. Both orders come from the one sorted list built here, and the
+/// script fails if the list file has more or fewer lines than there are
+/// archives, rather than writing a skewed importcfg.
+///
+/// The import paths are in the script, which the driver writes to a file once
+/// it is long, so their number costs neither argv nor environment.
+pub fn link_libs(libs: &[(String, Addr)], skip: Option<&str>, go_version: &str) -> LinkLibs {
+    let mut sorted: Vec<&(String, Addr)> = libs
         .iter()
-        .map(|(import_path, lib_addr)| {
-            (
-                import_path_to_dep_group(import_path),
-                Value::List(vec![Value::String(lib_addr.format())]),
-            )
-        })
+        .filter(|(ip, _)| skip != Some(ip.as_str()))
         .collect();
+    sorted.sort_by_key(|(ip, _)| ip.as_str());
+
+    let mut deps = BTreeMap::new();
     if let Some((sdk_group, sdk_val)) = go_sdk_dep(go_version) {
         deps.insert(sdk_group, sdk_val);
     }
-    deps
+
+    let mut script = vec![
+        "importcfg=\"$PWD/importcfg\"".to_string(),
+        "> \"$importcfg\"".to_string(),
+    ];
+    if sorted.is_empty() {
+        // No group, so no `$LIST_SRC_GOLIBS` to read: the importcfg stays empty.
+        return LinkLibs {
+            deps,
+            importcfg_script: script,
+        };
+    }
+    deps.insert(
+        LINK_LIBS_DEP_GROUP.to_string(),
+        Value::List(
+            sorted
+                .iter()
+                .map(|(_, addr)| Value::String(addr.format()))
+                .collect(),
+        ),
+    );
+
+    let mut import_paths = String::new();
+    for (ip, _) in &sorted {
+        import_paths.push(' ');
+        import_paths.push_str(&shell_squote(ip));
+    }
+    let list = format!("$LIST_SRC_{}", LINK_LIBS_DEP_GROUP.to_uppercase());
+    // One element: `--shell`'s `runN` evaluates each element on its own, and a
+    // `for` cut from its `done` does not parse.
+    script.push(
+        [
+            format!("exec 3<\"{list}\""),
+            format!("for ip in{import_paths}; do"),
+            format!(
+                "  IFS= read -r archive <&3 || {{ echo \"heph: {list} lists fewer archives \
+                 than the link imports (none for $ip)\" >&2; exit 1; }}"
+            ),
+            "  printf 'packagefile %s=%s\\n' \"$ip\" \"$archive\"".to_string(),
+            "done > \"$importcfg\"".to_string(),
+            format!(
+                "if IFS= read -r archive <&3; then echo \"heph: {list} lists more archives than \
+                 the link imports ($archive)\" >&2; exit 1; fi"
+            ),
+            "exec 3<&-".to_string(),
+        ]
+        .join("\n"),
+    );
+    LinkLibs {
+        deps,
+        importcfg_script: script,
+    }
+}
+
+/// `s` as one single-quoted shell word.
+fn shell_squote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The archive a link spec's importcfg gives each import path, paired the way
+/// its script pairs them: the n-th word of `for ip in …` with the n-th address
+/// of the [`LINK_LIBS_DEP_GROUP`] group.
+#[cfg(test)]
+pub(crate) fn link_importcfg_addrs(
+    spec: &hplugin::provider::TargetSpec,
+) -> BTreeMap<String, String> {
+    let strings = |v: &Value| match v {
+        Value::List(v) => v
+            .iter()
+            .map(|x| match x {
+                Value::String(s) => s.clone(),
+                other => panic!("expected a string, got {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("expected a list, got {other:?}"),
+    };
+    let run = strings(spec.config.get("run").expect("run"));
+    let ips: Vec<String> = run
+        .iter()
+        .flat_map(|element| element.lines())
+        .find_map(|l| l.strip_prefix("for ip in ")?.strip_suffix("; do"))
+        .expect("the importcfg loop")
+        .split(' ')
+        .map(|w| w.trim_matches('\'').to_string())
+        .collect();
+    let Some(Value::Map(deps)) = spec.config.get("deps") else {
+        panic!("expected a deps map");
+    };
+    let addrs = strings(deps.get(LINK_LIBS_DEP_GROUP).expect("the golibs group"));
+    assert_eq!(ips.len(), addrs.len(), "one archive per import path");
+    ips.into_iter().zip(addrs).collect()
 }
 
 /// Put the toolchain's sandbox config on a `sh`/exec target that runs `go`:
@@ -531,37 +650,6 @@ fn build_env(cgo_enabled: &str) -> Value {
 /// single script.
 pub fn to_run_value(lines: Vec<String>) -> Value {
     Value::List(lines.into_iter().map(Value::String).collect())
-}
-
-/// Build the importcfg shell fragment for a set of transitive libs.
-///
-/// Emits `importcfg="$PWD/importcfg"`, clears the file, then appends one
-/// `packagefile` line per library, sorted by import path for determinism.
-/// An optional `skip` import path is excluded (used by the linker to omit
-/// the main package from importcfg). Returns one shell command per element.
-pub fn write_importcfg_script(
-    transitive_libs: &[(String, Addr)],
-    skip: Option<&str>,
-) -> Vec<String> {
-    let mut sorted: Vec<&(String, Addr)> = transitive_libs.iter().collect();
-    sorted.sort_by_key(|(ip, _)| ip.as_str());
-
-    let mut lines = vec![
-        "importcfg=\"$PWD/importcfg\"".to_string(),
-        "> \"$importcfg\"".to_string(),
-    ];
-    for (import_path, _) in &sorted {
-        if skip.is_some_and(|s| *import_path == s) {
-            continue;
-        }
-        let group = import_path_to_dep_group(import_path);
-        let env_var = dep_group_env_var(&group);
-        lines.push(format!(
-            "printf \"packagefile {}=%s\\n\" \"${}\" >> \"$importcfg\"",
-            import_path, env_var
-        ));
-    }
-    lines
 }
 
 #[cfg(test)]
@@ -788,6 +876,127 @@ mod tests {
         }
     }
 
+    /// Run `link_libs`' importcfg script under bash, `list` as the golibs list
+    /// file. Returns the exit success, the importcfg written and stderr.
+    fn run_importcfg_script(script: &[String], list: &str) -> (bool, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let list_path = dir.path().join("golibs.list");
+        std::fs::write(&list_path, list).unwrap();
+        let out = std::process::Command::new("bash")
+            .args(["-u", "-e", "-c", &script.join("\n")])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("LIST_SRC_GOLIBS", &list_path)
+            .output()
+            .expect("run bash");
+        let importcfg = std::fs::read_to_string(dir.path().join("importcfg")).unwrap_or_default();
+        (
+            out.status.success(),
+            importcfg,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// The host toolchain stages no SDK, so `deps` holds only the archives.
+    const HOST_GO: &str = crate::plugingo::toolchain::HOST;
+
+    fn lib(pkg: &str) -> Addr {
+        Addr::new(
+            PkgBuf::from(pkg),
+            "build_lib".to_string(),
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn link_libs_pairs_each_import_path_with_its_listed_archive() {
+        // Given out of order, with the main package to skip: both the group
+        // and the script come out sorted by import path, main left out.
+        let libs = vec![
+            ("os".to_string(), lib("@heph/go/std/os")),
+            ("example.com/cmd".to_string(), lib("cmd")),
+            ("fmt".to_string(), lib("@heph/go/std/fmt")),
+        ];
+        let LinkLibs {
+            deps,
+            importcfg_script,
+        } = link_libs(&libs, Some("example.com/cmd"), HOST_GO);
+        assert_eq!(
+            deps.get(LINK_LIBS_DEP_GROUP),
+            Some(&Value::List(vec![
+                Value::String(lib("@heph/go/std/fmt").format()),
+                Value::String(lib("@heph/go/std/os").format()),
+            ]))
+        );
+
+        let (ok, importcfg, stderr) =
+            run_importcfg_script(&importcfg_script, "std/fmt/fmt.a\nstd/os/os.a\n");
+        assert!(ok, "{stderr}");
+        assert_eq!(
+            importcfg,
+            "packagefile fmt=std/fmt/fmt.a\npackagefile os=std/os/os.a\n"
+        );
+    }
+
+    /// A list file that does not line up with the import paths — a lib with no
+    /// output, or one with two — fails the link rather than writing an
+    /// importcfg that pairs a package with another one's archive.
+    #[test]
+    fn link_libs_refuses_a_list_that_does_not_line_up() {
+        let libs = vec![
+            ("fmt".to_string(), lib("@heph/go/std/fmt")),
+            ("os".to_string(), lib("@heph/go/std/os")),
+        ];
+        let script = link_libs(&libs, None, HOST_GO).importcfg_script;
+
+        let (ok, _, stderr) = run_importcfg_script(&script, "std/fmt/fmt.a\n");
+        assert!(!ok);
+        assert!(stderr.contains("lists fewer archives"), "{stderr}");
+        assert!(stderr.contains("(none for os)"), "{stderr}");
+
+        let (ok, _, stderr) = run_importcfg_script(&script, "a.a\nb.a\nc.a\n");
+        assert!(!ok);
+        assert!(stderr.contains("lists more archives"), "{stderr}");
+        assert!(stderr.contains("(c.a)"), "{stderr}");
+    }
+
+    /// Each element parses on its own, because `--shell`'s `runN` evaluates
+    /// the elements one at a time. And none reads `$SRC_GOLIBS`, which grows
+    /// with the graph and is dropped once it is large.
+    #[test]
+    fn link_libs_script_elements_stand_alone_and_skip_src_golibs() {
+        let libs = vec![
+            ("fmt".to_string(), lib("@heph/go/std/fmt")),
+            ("os".to_string(), lib("@heph/go/std/os")),
+        ];
+        for element in link_libs(&libs, None, HOST_GO).importcfg_script {
+            let out = std::process::Command::new("bash")
+                .args(["-n", "-c", &element])
+                .output()
+                .expect("run bash");
+            assert!(
+                out.status.success(),
+                "{element}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!element.contains("$SRC_GOLIBS"), "{element}");
+        }
+    }
+
+    #[test]
+    fn link_libs_with_no_libs_writes_an_empty_importcfg() {
+        let LinkLibs {
+            deps,
+            importcfg_script,
+        } = link_libs(&[], None, HOST_GO);
+        assert!(!deps.contains_key(LINK_LIBS_DEP_GROUP));
+        // No group means no `$LIST_SRC_GOLIBS`, which `bash -u` would refuse.
+        assert!(!importcfg_script.join("\n").contains("LIST_SRC_GOLIBS"));
+        let (ok, importcfg, stderr) = run_importcfg_script(&importcfg_script, "");
+        assert!(ok, "{stderr}");
+        assert_eq!(importcfg, "");
+    }
+
     #[test]
     fn test_import_path_to_dep_group() {
         assert_eq!(import_path_to_dep_group("fmt"), "lib_fmt");
@@ -802,15 +1011,6 @@ mod tests {
         assert_eq!(
             import_path_to_dep_group("github.com/foo-bar/baz"),
             "lib_github_com_foo_bar_baz"
-        );
-    }
-
-    #[test]
-    fn test_dep_group_env_var() {
-        assert_eq!(dep_group_env_var("lib_fmt"), "SRC_LIB_FMT");
-        assert_eq!(
-            dep_group_env_var("lib_github_com_foo_bar"),
-            "SRC_LIB_GITHUB_COM_FOO_BAR"
         );
     }
 

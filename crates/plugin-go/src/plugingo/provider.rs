@@ -1792,6 +1792,7 @@ fn pick_link(states: &[State], addr_pkg: &str) -> anyhow::Result<target_bin::Lin
                 .context("parsing link runtime_deps from go provider_state")?;
         }
     }
+    target_bin::check_link_groups(&out)?;
     Ok(out)
 }
 
@@ -6426,11 +6427,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Value::Map(m) => m.clone(),
             other => panic!("expected deps map: {other:?}"),
         };
-        let group = crate::plugingo::addr_util::import_path_to_dep_group("runtime/race");
+        let libs = crate::plugingo::addr_util::link_importcfg_addrs(&resp.target_spec);
         assert!(
-            deps.contains_key(&group),
+            libs.contains_key("runtime/race"),
             "race link must carry runtime/race: {:?}",
-            deps.keys().collect::<Vec<_>>()
+            libs.keys().collect::<Vec<_>>()
         );
         // And every staged archive must be a race one, stdlib included —
         // mixing instrumented and uninstrumented archives is a link error.
@@ -6457,12 +6458,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let resp = provider_get(&p, make_addr("pkg", "build_test"))
             .await
             .unwrap();
-        let deps = match resp.target_spec.config.get("deps").unwrap() {
-            Value::Map(m) => m.clone(),
-            other => panic!("expected deps map: {other:?}"),
-        };
-        let group = crate::plugingo::addr_util::import_path_to_dep_group("runtime/race");
-        assert!(!deps.contains_key(&group));
+        let libs = crate::plugingo::addr_util::link_importcfg_addrs(&resp.target_spec);
+        // Non-vacuous: the link does name archives, just not the race runtime.
+        assert!(libs.contains_key("runtime"), "{:?}", libs.keys());
+        assert!(!libs.contains_key("runtime/race"), "{:?}", libs.keys());
     }
 
     /// A `race` value other than `1` is rejected rather than ignored. Silently
@@ -6517,24 +6516,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let resp = provider_get(&p, make_addr("pkgb", "build_test"))
             .await
             .unwrap();
-        let deps = match resp.target_spec.config.get("deps").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!("expected map"),
-        };
         // Internal bin's importcfg entry for pkgb's import path must point at
         // build_test_lib (not normal build_lib).
-        let pkgb_group = deps
-            .iter()
-            .find(|(k, _)| k.as_str() == "lib_example_com_with_test_cycle_pkgb")
-            .map(|(_, v)| v)
-            .expect("build_test deps must include pkgb's lib group");
-        let pkgb_addr = match pkgb_group {
-            Value::List(v) => match &v[0] {
-                Value::String(s) => s.as_str(),
-                _ => panic!("expected string"),
-            },
-            _ => panic!("expected list"),
-        };
+        let libs = crate::plugingo::addr_util::link_importcfg_addrs(&resp.target_spec);
+        let pkgb_addr = libs
+            .get("example.com/with_test_cycle/pkgb")
+            .expect("build_test deps must include pkgb's lib");
         assert!(
             pkgb_addr.contains("build_test_lib"),
             "pkgb in internal build_test must reference build_test_lib: got {}",
@@ -6550,22 +6537,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let resp = provider_get(&p, make_addr("pkgb", "build_xtest"))
             .await
             .unwrap();
-        let deps = match resp.target_spec.config.get("deps").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!("expected map"),
-        };
         // pkgb (P) must be NORMAL build_lib — xtest_lib was compiled against
         // it; mismatch would occur if xtest bin substituted test_lib here.
-        let pkgb_group = deps
-            .get("lib_example_com_with_test_cycle_pkgb")
-            .expect("xtest bin must include pkgb's lib group");
-        let pkgb_addr = match pkgb_group {
-            Value::List(v) => match &v[0] {
-                Value::String(s) => s.as_str(),
-                _ => panic!(),
-            },
-            _ => panic!(),
-        };
+        let libs = crate::plugingo::addr_util::link_importcfg_addrs(&resp.target_spec);
+        let pkgb_addr = libs
+            .get("example.com/with_test_cycle/pkgb")
+            .expect("xtest bin must include pkgb's lib");
         assert!(
             pkgb_addr.contains("build_lib"),
             "pkgb in xtest bin must use build_lib (normal): got {}",
@@ -6578,16 +6555,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
 
         // P_test must point at build_xtest_lib.
-        let pkgb_test_group = deps
-            .get("lib_example_com_with_test_cycle_pkgb_test")
-            .expect("xtest bin must include pkgb_test (xtest_lib) group");
-        let pkgb_test_addr = match pkgb_test_group {
-            Value::List(v) => match &v[0] {
-                Value::String(s) => s.as_str(),
-                _ => panic!(),
-            },
-            _ => panic!(),
-        };
+        let pkgb_test_addr = libs
+            .get("example.com/with_test_cycle/pkgb_test")
+            .expect("xtest bin must include pkgb_test (xtest_lib)");
         assert!(
             pkgb_test_addr.contains("build_xtest_lib"),
             "pkgb_test must reference build_xtest_lib: got {}",
@@ -6595,18 +6565,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
 
         // pkga (the cycle dep) must be normal build_lib — no `for_test_of` flavoring.
-        let pkga_group = deps
-            .iter()
-            .find(|(k, _)| k.contains("pkga"))
-            .map(|(_, v)| v)
+        let pkga_addr = libs
+            .get("example.com/with_test_cycle/pkga")
             .expect("xtest bin must include pkga");
-        let pkga_addr = match pkga_group {
-            Value::List(v) => match &v[0] {
-                Value::String(s) => s.as_str(),
-                _ => panic!(),
-            },
-            _ => panic!(),
-        };
         assert!(
             !pkga_addr.contains("for_test_of"),
             "pkga must NOT carry for_test_of arg (split bin design): got {}",
@@ -7177,16 +7138,16 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let resp = provider_get(&p, make_addr("pkg", "build_xtest"))
             .await
             .unwrap();
-        let deps = match resp.target_spec.config.get("deps").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!(),
-        };
-        let p_group =
-            crate::plugingo::addr_util::import_path_to_dep_group("example.com/testonly/pkg");
+        let libs = crate::plugingo::addr_util::link_importcfg_addrs(&resp.target_spec);
         assert!(
-            !deps.contains_key(&p_group),
+            libs.contains_key("example.com/testonly/pkg_test"),
+            "the xtest lib is linked: {:?}",
+            libs.keys()
+        );
+        assert!(
+            !libs.contains_key("example.com/testonly/pkg"),
             "xtest-only bin must not reference build_lib for P: {:?}",
-            deps.keys().collect::<Vec<_>>()
+            libs.keys()
         );
     }
 
@@ -7309,22 +7270,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let resp = provider_get(&p, make_addr("pkg", "build_xtest"))
             .await
             .unwrap();
-        let deps = match resp.target_spec.config.get("deps").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!(),
-        };
-        let p_group =
-            crate::plugingo::addr_util::import_path_to_dep_group("example.com/testxtestonly/pkg");
-        let entry = deps
-            .get(&p_group)
-            .expect("xtest bin must include P's lib group");
-        let s = match entry {
-            Value::List(v) => match &v[0] {
-                Value::String(s) => s.clone(),
-                _ => panic!(),
-            },
-            _ => panic!(),
-        };
+        let libs = crate::plugingo::addr_util::link_importcfg_addrs(&resp.target_spec);
+        let s = libs
+            .get("example.com/testxtestonly/pkg")
+            .expect("xtest bin must include P's lib");
         assert!(
             s.contains("build_test_lib"),
             "P in xtest bin must reference build_test_lib for test+xtest-only pkg: {s}"
@@ -8193,6 +8142,46 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             format!("{err:#}").contains("bogus"),
             "error must name the bad key"
         );
+    }
+
+    /// A user `link` group may not land on one of the plugin's own groups,
+    /// spelled exactly or as another name the exec driver gives the same
+    /// variables; any other name, including a near miss, is the user's.
+    #[test]
+    fn pick_link_refuses_the_plugins_group_names() {
+        let group = |field: &str, name: &str| {
+            state_with_link_map(
+                "foo",
+                vec![(
+                    field,
+                    Value::Map(HashMap::from([(
+                        name.to_string(),
+                        Value::List(vec![Value::String("//x:a".to_string())]),
+                    )])),
+                )],
+            )
+        };
+        for (field, name, reserved) in [
+            ("deps", "golibs", "golibs"),
+            ("deps", "gomain", "gomain"),
+            ("deps", "gosdk", "gosdk"),
+            ("deps", "GoLibs", "golibs"),
+            ("deps", "link-deps", "link_deps"),
+            ("runtime_deps", "golibs", "golibs"),
+            ("runtime_deps", "link_deps", "link_deps"),
+        ] {
+            let err = pick_link(&[group(field, name)], "foo").unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains(&format!("`link.{field}` group `{name}` is reserved"))
+                    && err.contains(&format!("uses `{reserved}`")),
+                "{field}.{name}: {err}"
+            );
+        }
+        for name in ["golibs2", "go_libs", "mylibs", "main"] {
+            pick_link(&[group("deps", name)], "foo")
+                .unwrap_or_else(|e| panic!("{name} is the user's: {e:#}"));
+        }
     }
 
     #[tokio::test]

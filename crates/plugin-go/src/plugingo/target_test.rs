@@ -1,6 +1,6 @@
 use crate::plugingo::addr_util::{
-    go_run_prelude, insert_go_link_config, insert_toolchain_config, lib_dep_groups, to_run_value,
-    write_importcfg_script,
+    LinkLibs, go_run_prelude, insert_go_link_config, insert_toolchain_config, link_libs,
+    to_run_value,
 };
 use crate::plugingo::driver_compile::{CompileParams, build_compile_spec};
 use crate::plugingo::factors::Factors;
@@ -202,15 +202,19 @@ pub fn build_test_spec(
     all_libs: &[(String, Addr)],
     go_version: &str,
 ) -> TargetSpec {
+    let LinkLibs {
+        mut deps,
+        importcfg_script,
+    } = link_libs(all_libs, None, go_version);
     let mut script = go_run_prelude(go_version);
-    script.extend(write_importcfg_script(all_libs, None));
+    script.extend(importcfg_script);
     // Variant ldflags inserted verbatim before `-o`.
     let ldflags = if factors.ldflags.is_empty() {
         String::new()
     } else {
         format!(" {}", factors.ldflags.join(" "))
     };
-    // Same coupling as the binary link (see `target_bin::generate_link_script`):
+    // Same coupling as the binary link (see `target_bin::link_command`):
     // the mode here must match what the archives were compiled under. A race
     // build on linux already had it forced to `exe` at variant resolution
     // (`BuildMode::for_race`), so nothing race-specific is decided here.
@@ -226,8 +230,6 @@ pub fn build_test_spec(
         "\"$GO\" tool link -importcfg \"$importcfg\" -buildmode={mode}{race}{ldflags} -X testing.testBinary=1 -o test_binary \"$SRC_TESTMAIN\""
     ));
 
-    // `lib_*` groups never collide with `testmain`.
-    let mut deps = lib_dep_groups(all_libs, go_version);
     deps.insert(
         "testmain".to_string(),
         Value::List(vec![Value::String(testmain_lib_addr.format())]),
@@ -767,6 +769,45 @@ mod tests {
             deps.contains_key("testmain"),
             "deps must have testmain group: {:?}",
             deps.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// The test binary's link, like the binary's, keeps a fixed set of dep
+    /// groups whatever its number of archives: each group is env the exec
+    /// driver exports. Every archive is paired with its import path.
+    #[test]
+    fn test_build_test_spec_dep_groups_do_not_grow_with_the_libs() {
+        let testmain_lib = mk_addr("pkg", "build_testmain_lib");
+        let link = |n: usize| {
+            let libs: Vec<(String, Addr)> = (0..n)
+                .map(|i| {
+                    (
+                        format!("example.com/pkg{i}"),
+                        mk_addr(&format!("pkg{i}"), "build_lib"),
+                    )
+                })
+                .collect();
+            build_test_spec(
+                mk_addr("pkg", "build_test"),
+                &test_factors(),
+                &testmain_lib,
+                &libs,
+                V,
+            )
+        };
+        let groups = |spec: &TargetSpec| match spec.config.get("deps") {
+            Some(Value::Map(m)) => m.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+            other => panic!("expected a deps map: {other:?}"),
+        };
+        let big = link(5000);
+        assert_eq!(groups(&link(1)), groups(&big));
+        assert!(groups(&big).contains("testmain"));
+
+        let libs = crate::plugingo::addr_util::link_importcfg_addrs(&big);
+        assert_eq!(libs.len(), 5000);
+        assert_eq!(
+            libs.get("example.com/pkg4321"),
+            Some(&mk_addr("pkg4321", "build_lib").format())
         );
     }
 

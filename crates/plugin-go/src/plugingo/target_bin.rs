@@ -1,6 +1,6 @@
 use crate::plugingo::addr_util::{
-    go_run_prelude, import_path_to_dep_group, insert_go_link_config, insert_toolchain_config,
-    lib_dep_groups, to_run_value, write_importcfg_script,
+    LinkLibs, go_run_prelude, insert_go_link_config, insert_toolchain_config, link_libs,
+    to_run_value,
 };
 use crate::plugingo::factors::{BuildMode, Factors};
 use hcore::htvalue::Value;
@@ -21,9 +21,9 @@ use std::collections::{BTreeMap, HashMap};
 /// (`""`), while a map lets the BUILD author name groups explicitly. The default
 /// (empty) group is a plugin-controlled bucket emitted under the namespaced
 /// `link_deps`/`link_runtime_deps` key; user-named groups are emitted verbatim,
-/// keeping the userland dep-group namespace flat. The plugin's own groups all
-/// carry namespaced prefixes (`lib_*`, `gosdk`, `link_deps*`), so a verbatim
-/// user group only collides if it deliberately reuses one of those.
+/// keeping the userland dep-group namespace flat. The plugin's own groups are
+/// `golibs`, `gomain`, `gosdk` and `link_deps*`, so a verbatim user group only
+/// collides if it deliberately reuses one of those.
 #[derive(Debug, Default, Clone)]
 pub struct LinkConfig {
     pub flags: Vec<String>,
@@ -41,6 +41,50 @@ fn link_group_key(prefix: &str, group: &str) -> String {
     } else {
         group.to_string()
     }
+}
+
+/// The plugin's own dep groups on a link target, which a user-named `link`
+/// group may not reuse.
+const RESERVED_LINK_GROUPS: &[&str] = &[
+    crate::plugingo::addr_util::LINK_LIBS_DEP_GROUP,
+    MAIN_DEP_GROUP,
+    crate::plugingo::addr_util::GO_SDK_DEP_GROUP,
+    "link_deps",
+    "link_runtime_deps",
+];
+
+/// Refuse a user `link` group that would land on one of the plugin's groups.
+///
+/// Compared as the exec driver names their variables (ASCII uppercase, any
+/// other byte `_`), so `GoLibs` and `go-libs` are refused too: they would
+/// share `$SRC_GOLIBS`/`$LIST_SRC_GOLIBS` with the plugin's group. Reusing
+/// `golibs` replaced the archives the importcfg pairs with its import paths,
+/// and with as many entries as there were archives the link was skewed
+/// without a word.
+pub(crate) fn check_link_groups(link: &LinkConfig) -> anyhow::Result<()> {
+    let env_key = |group: &str| -> String {
+        group
+            .chars()
+            .map(|c| {
+                let u = c.to_ascii_uppercase();
+                if u.is_ascii_alphanumeric() { u } else { '_' }
+            })
+            .collect()
+    };
+    for (field, groups) in [("deps", &link.deps), ("runtime_deps", &link.runtime_deps)] {
+        for group in groups.keys().filter(|g| !g.is_empty()) {
+            if let Some(reserved) = RESERVED_LINK_GROUPS
+                .iter()
+                .find(|r| env_key(r) == env_key(group))
+            {
+                anyhow::bail!(
+                    "go provider_state `link.{field}` group `{group}` is reserved: the go plugin \
+                     uses `{reserved}` on every link. Rename the group"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn build_spec(
@@ -63,16 +107,23 @@ pub fn build_spec(
     let mut link_flags = factors.ldflags.clone();
     link_flags.extend(link.flags.iter().cloned());
 
-    let mut run = go_run_prelude(go_version);
-    run.extend(generate_link_script(
-        import_path,
-        &binary_name,
-        transitive_libs,
-        &link_flags,
-        factors.buildmode,
-    ));
+    // The main package is passed as a positional arg to the linker, not via
+    // importcfg, so it gets a group of its own and stays out of `golibs`.
+    let LinkLibs {
+        mut deps,
+        importcfg_script,
+    } = link_libs(transitive_libs, Some(import_path), go_version);
+    if let Some((_, main_addr)) = transitive_libs.iter().find(|(ip, _)| ip == import_path) {
+        deps.insert(
+            MAIN_DEP_GROUP.to_string(),
+            Value::List(vec![Value::String(main_addr.format())]),
+        );
+    }
 
-    let mut deps = lib_dep_groups(transitive_libs, go_version);
+    let mut run = go_run_prelude(go_version);
+    run.extend(importcfg_script);
+    run.push(link_command(&binary_name, &link_flags, factors.buildmode));
+
     // Link deps from provider_state. The default (empty) group is the
     // plugin-controlled `link_deps` bucket, namespaced away from userland;
     // user-named groups land verbatim.
@@ -126,17 +177,10 @@ pub fn build_spec(
     }
 }
 
-fn generate_link_script(
-    self_import_path: &str,
-    binary_name: &str,
-    transitive_libs: &[(String, Addr)],
-    link_flags: &[String],
-    buildmode: BuildMode,
-) -> Vec<String> {
-    // The main package is passed as a positional arg to the linker, not via importcfg.
-    let mut lines = write_importcfg_script(transitive_libs, Some(self_import_path));
-    let self_group = import_path_to_dep_group(self_import_path);
-    let self_env_var = format!("SRC_{}", self_group.to_uppercase());
+/// Dep group of the binary's main package archive, read as `$SRC_GOMAIN`.
+const MAIN_DEP_GROUP: &str = "gomain";
+
+fn link_command(binary_name: &str, link_flags: &[String], buildmode: BuildMode) -> String {
     // User link flags from provider_state, inserted verbatim before `-o`.
     let flags = if link_flags.is_empty() {
         String::new()
@@ -149,11 +193,11 @@ fn generate_link_script(
     // (`BuildMode::needs_shared`): a `-shared` archive cannot be linked into a
     // non-PIE executable, its asm relocations fail to resolve.
     let mode = buildmode.as_str();
-    lines.push(format!(
-        "\"$GO\" tool link -importcfg \"$importcfg\" -buildmode={mode}{flags} -o {} \"${}\"",
-        binary_name, self_env_var
-    ));
-    lines
+    format!(
+        "\"$GO\" tool link -importcfg \"$importcfg\" -buildmode={mode}{flags} -o {binary_name} \
+         \"$SRC_{}\"",
+        MAIN_DEP_GROUP.to_uppercase()
+    )
 }
 
 #[cfg(test)]
@@ -569,16 +613,46 @@ mod tests {
             &LinkConfig::default(),
             V,
         );
-        let run = run_str(&spec);
-        assert!(
-            !run.contains("packagefile example.com/cmd="),
-            "link script must not add main package to importcfg: {}",
-            run
+        let libs = crate::plugingo::addr_util::link_importcfg_addrs(&spec);
+        assert_eq!(
+            libs.keys().collect::<Vec<_>>(),
+            ["fmt"],
+            "the importcfg names every lib but the main package"
         );
-        assert!(
-            run.contains("packagefile fmt="),
-            "link script must include non-main deps in importcfg: {}",
-            run
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("expected a deps map");
+        };
+        assert_eq!(
+            deps.get(MAIN_DEP_GROUP),
+            Some(&Value::List(vec![Value::String(lib_addr("cmd").format())])),
         );
+        assert!(run_str(&spec).contains("\"$SRC_GOMAIN\""));
+    }
+
+    /// The exec driver exports `$SRC_<G>` and `$LIST_SRC_<G>` per dep group,
+    /// so the number of groups is what the link's environment grows with. A
+    /// link of thousands of packages once reached ~1 MB of environment and
+    /// failed to spawn with `E2BIG`.
+    #[test]
+    fn dep_groups_do_not_grow_with_the_libs() {
+        let groups = |n: usize| {
+            let mut libs = vec![("example.com/cmd".to_string(), lib_addr("cmd"))];
+            libs.extend(
+                (0..n).map(|i| (format!("example.com/pkg{i}"), lib_addr(&format!("pkg{i}")))),
+            );
+            let spec = build_spec(
+                test_addr(),
+                "example.com/cmd",
+                &test_factors(),
+                &libs,
+                &LinkConfig::default(),
+                V,
+            );
+            match spec.config.get("deps") {
+                Some(Value::Map(m)) => m.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+                other => panic!("expected a deps map: {other:?}"),
+            }
+        };
+        assert_eq!(groups(1), groups(5000));
     }
 }
