@@ -1168,6 +1168,22 @@ impl Engine {
         names
     }
 
+    /// The error for a target naming `driver`, which no plugin registered:
+    /// the nearest registered names as suggestions (D4), and, when `driver`
+    /// names a plugin, the drivers that plugin registered. Error path only.
+    pub(crate) fn driver_not_found(&self, driver: &str) -> anyhow::Error {
+        let of_plugin = self
+            .plugins
+            .get(driver)
+            .map_or(&[][..], |p| p.drivers.as_slice());
+        hplugin::error::DriverNotFound::new(
+            driver,
+            self.drivers_by_name.keys().map(String::as_str),
+            of_plugin.iter().map(String::as_str),
+        )
+        .into_error()
+    }
+
     /// The state schema a registered provider exposes, if any. Used by a
     /// plugin's language server to complete and document a provider's state
     /// args (e.g. `provider_state(provider="<name>", …)` in a BUILD file).
@@ -1614,7 +1630,11 @@ impl Engine {
             if self.plugins.contains_key(name) {
                 anyhow::bail!("builtin plugin '{name}' is already registered");
             }
-            anyhow::bail!("unknown builtin plugin '{name}'");
+            // The names a `builtin:` entry can still apply.
+            return Err(hconfig::unknown_builtin(
+                name,
+                self.plugin_factories.keys().map(String::as_str),
+            ));
         };
         let parts = factory(&self.plugin_init_payload(name), options)
             .with_context(|| format!("constructing builtin plugin {name:?}"))?;
@@ -1925,6 +1945,35 @@ mod tests {
                 Ok(PluginParts::default().with_driver(Box::new(NamedDriver(""))))
             })
             .expect("name is still free");
+        }
+
+        /// A driver name that is a plugin's lists the drivers the registry
+        /// holds for that plugin, and no other plugin's: not `archived`'s,
+        /// whose name starts like it, and none for a name no plugin has.
+        #[tokio::test]
+        async fn unknown_driver_lists_the_named_plugins_drivers() {
+            let (_root, mut e) = engine();
+            e.register_plugin("archive", |_| {
+                Ok(PluginParts::default()
+                    .with_driver(Box::new(NamedDriver("extract")))
+                    .with_driver(Box::new(NamedDriver("create"))))
+            })
+            .expect("register");
+            e.register_plugin("archived", |_| {
+                Ok(PluginParts::default().with_driver(Box::new(NamedDriver("x"))))
+            })
+            .expect("register");
+            let of = |name: &str| {
+                let err = e.driver_not_found(name);
+                hcore::hmemoizer::downcast_chain_ref::<hplugin::error::DriverNotFound>(&err)
+                    .expect("typed")
+                    .of_plugin
+                    .clone()
+            };
+            assert_eq!(of("archive"), ["archive.create", "archive.extract"]);
+            assert!(of("arch").is_empty());
+            assert_eq!(of("archived"), ["archived.x"]);
+            assert!(of("nosuch").is_empty());
         }
 
         #[tokio::test]
