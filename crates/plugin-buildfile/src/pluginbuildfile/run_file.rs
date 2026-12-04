@@ -543,11 +543,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                     meta::check_deferrable_refs(&dt.name, &dt.driver, &dt.config, extra.kwargs)?;
                 }
                 validate_target_decl(&dt.name, &dt.labels)?;
-                if let Some(k) = dt
-                    .config
-                    .keys()
-                    .find(|k| TARGET_RESERVED_KEYS.contains(&k.as_str()))
-                {
+                if let Some(k) = dt.config.keys().find(|k| is_target_reserved_key(k)) {
                     anyhow::bail!(
                         "target {:?}: `{k}` is a field of the declaration, not a driver option",
                         dt.name
@@ -638,19 +634,18 @@ fn rust_to_starlark<'v>(heap: starlark::values::Heap<'v>, v: &htvalue::Value) ->
 }
 
 /// The `target()` arguments it consumes itself rather than passing to the
-/// driver as config. `doc`, `params`, `attach` and `debug` are the target's
-/// metadata, carried beside the spec so no driver ever receives them (I1).
-const TARGET_RESERVED_KEYS: &[&str] = &[
-    "name",
-    "driver",
-    "labels",
-    "transitive",
-    "approval",
-    "doc",
-    "params",
-    "attach",
-    "debug",
-];
+/// driver as config, besides the target's metadata.
+const TARGET_DECL_KEYS: &[&str] = &["name", "driver", "labels", "transitive", "approval"];
+
+/// Whether `key` is a `target()` argument, not a driver option: one of
+/// [`TARGET_DECL_KEYS`], or the target's metadata (`doc`, `params`, `attach`,
+/// `debug`: [`META_KEYS`], carried beside the spec so no driver ever receives
+/// them, I1; the engine refuses a driver that declares one).
+///
+/// [`META_KEYS`]: hplugin::provider::META_KEYS
+fn is_target_reserved_key(key: &str) -> bool {
+    TARGET_DECL_KEYS.contains(&key) || hplugin::provider::META_KEYS.contains(&key)
+}
 
 /// The check a provider_state must pass, whether a BUILD file wrote
 /// `provider_state()` or a plugin function declared it.

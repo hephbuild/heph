@@ -42,6 +42,12 @@ use hmodel::htaddr::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+/// The declaration keywords that are a target's metadata: carried beside
+/// its spec and never handed to a driver (I1). No driver may declare an
+/// option by one of these names, since it would never receive it; the engine
+/// refuses such a driver when its plugin registers.
+pub const META_KEYS: [&str; 4] = ["doc", "params", "attach", "debug"];
+
 /// The most `attach` entries one target may declare.
 pub const MAX_ATTACH_ENTRIES: usize = 32;
 

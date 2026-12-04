@@ -243,6 +243,34 @@ impl fmt::Display for FamilyUnbound {
 
 impl std::error::Error for FamilyUnbound {}
 
+/// A driver's schema declares an option named like a target's metadata
+/// ([`META_KEYS`](crate::provider::META_KEYS): `doc`, `params`, `attach`,
+/// `debug`). A provider carries those beside the spec and never hands them to
+/// a driver (I1), so the option could never be set: the engine refuses the
+/// driver when its plugin registers, rather than drop the value silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservedDriverOption {
+    /// The driver's full name (`<plugin>` or `<plugin>.<local>`).
+    pub driver: String,
+    /// The option its schema declares.
+    pub option: String,
+}
+
+impl fmt::Display for ReservedDriverOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "driver {:?} declares an option `{}`, which every target reserves for its own \
+             metadata ({}) and never passes to a driver; rename the option",
+            self.driver,
+            self.option,
+            crate::provider::META_KEYS.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ReservedDriverOption {}
+
 /// How many group members the `--shell` diagnostic lists before eliding.
 const SHELL_MEMBERS_SHOWN: usize = 5;
 
