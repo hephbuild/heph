@@ -16,6 +16,7 @@ hcore = { package = "core", path = "../core" }
 hfetch = { package = "fetch", path = "../fetch" }
 hconfig = { package = "config", path = "../config" }
 hmodel = { package = "model", path = "../model" }
+hattach = { package = "attach", path = "../attach" }
 hwalk = { package = "walk", path = "../walk" }
 hsqlite = { package = "sqlite", path = "../sqlite" }
 hproc = { package = "proc", path = "../proc" }

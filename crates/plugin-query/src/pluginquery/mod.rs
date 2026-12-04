@@ -165,6 +165,7 @@ impl EProvider for Provider {
             let config = HashMap::from([("deps".to_string(), Value::List(deps))]);
 
             Ok(GetResponse {
+                meta: None,
                 target_spec: TargetSpec {
                     addr: req.addr,
                     driver: hbuiltins::plugingroup::DRIVER_NAME.to_string(),

@@ -26,6 +26,13 @@ pub struct ListRequest {
     /// pass [`NoopExecutor`].
     pub executor: Arc<dyn ProviderExecutor>,
 }
+/// A target's `doc`, `params`, `attach` and `debug`, carried beside its spec
+/// in [`GetResponse::meta`] and never in a [`ParseRequest`](crate::driver::ParseRequest) (I1).
+/// [`TargetMeta::check`] is the one check every provider's meta goes through (I11).
+pub use hattach::{
+    AttachDecl, AttachEntry, Checked as CheckedMeta, DebugSpec, DocWarning, EntryKind, MetaDecl,
+    MetaError, ParamDecl, TargetMeta,
+};
 pub use hmodel::htmatcher::ListedFacts;
 
 /// Built with [`ListResponse::addr_only`] or [`ListResponse::with_facts`];
@@ -443,6 +450,25 @@ pub struct GetRequest {
 }
 pub struct GetResponse {
     pub target_spec: TargetSpec,
+    /// The target's `doc`/`params`/`attach`/`debug`, beside the spec so no
+    /// driver ever receives it (I1). `None` for a target that declares none
+    /// of them, which costs no allocation.
+    pub meta: Option<Arc<TargetMeta>>,
+}
+
+impl GetResponse {
+    /// A response with no metadata.
+    pub fn new(target_spec: TargetSpec) -> Self {
+        Self {
+            target_spec,
+            meta: None,
+        }
+    }
+
+    /// A response carrying `meta` beside the spec.
+    pub fn with_meta(target_spec: TargetSpec, meta: Option<Arc<TargetMeta>>) -> Self {
+        Self { target_spec, meta }
+    }
 }
 
 pub struct ProbeRequest {

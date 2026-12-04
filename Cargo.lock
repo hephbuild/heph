@@ -1881,6 +1881,7 @@ dependencies = [
  "async-recursion",
  "async-stream",
  "async-trait",
+ "attach",
  "borsh",
  "builtins",
  "chrono",
@@ -5233,6 +5234,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "attach",
  "config",
  "core",
  "erased-serde 0.4.11",

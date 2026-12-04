@@ -173,6 +173,7 @@ impl EProvider for Provider {
             for t in &self.targets {
                 if t.addr == req.addr {
                     return Ok(GetResponse {
+                        meta: None,
                         target_spec: t.clone(),
                     });
                 }

@@ -7991,7 +7991,7 @@ impl Engine {
                 Arc::clone(provider),
             ));
 
-            let spec = match provider
+            let (spec, meta) = match provider
                 .provider
                 .get(
                     GetRequest {
@@ -8008,7 +8008,7 @@ impl Engine {
                 )
                 .await
             {
-                Ok(GetResponse { target_spec }) => target_spec,
+                Ok(GetResponse { target_spec, meta }) => (target_spec, meta),
                 Err(GetError::NotFound) => continue,
                 // Return e directly (not bail!(e)) to preserve typed-error downcast
                 // through the anyhow::Error chain — required for CycleError handling.
@@ -8044,6 +8044,7 @@ impl Engine {
 
             return anyhow::Ok(Arc::new(EngineTargetSpec {
                 spec: Arc::new(spec),
+                meta,
                 provider: provider.name.clone(),
             }));
         }
@@ -12417,6 +12418,7 @@ mod tests {
                     .await
                     .map_err(|e| GetError::Other(anyhow::Error::new(e)))?;
                 Ok(GetResponse {
+                    meta: None,
                     target_spec: TargetSpec {
                         addr,
                         driver: "exec".to_string(),
@@ -14963,7 +14965,7 @@ mod tests {
             let spec = self.spec.clone();
             Box::pin(async move {
                 if req.addr == spec.addr {
-                    Ok(GetResponse { target_spec: spec })
+                    Ok(GetResponse::new(spec))
                 } else {
                     Err(GetError::NotFound)
                 }
@@ -14976,6 +14978,102 @@ mod tests {
         ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
             Box::pin(async { Ok(ProbeResponse { states: vec![] }) })
         }
+    }
+
+    /// [`OneTargetProvider`] whose `get` also answers `meta`.
+    struct MetaTargetProvider {
+        inner: OneTargetProvider,
+        meta: Option<SArc<hplugin::provider::TargetMeta>>,
+    }
+
+    impl crate::engine::provider::Provider for MetaTargetProvider {
+        fn config(&self, req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+            self.inner.config(req)
+        }
+        fn list<'a>(
+            &'a self,
+            req: ListRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>,
+        > {
+            self.inner.list(req, ctoken)
+        }
+        fn list_packages<'a>(
+            &'a self,
+            req: ListPackagesRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListPackageResponse>> + Send>>,
+        > {
+            self.inner.list_packages(req, ctoken)
+        }
+        fn get<'a>(
+            &'a self,
+            req: GetRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
+            let meta = self.meta.clone();
+            let inner = self.inner.get(req, ctoken);
+            Box::pin(async move {
+                let mut res = inner.await?;
+                res.meta = meta;
+                Ok(res)
+            })
+        }
+        fn probe<'a>(
+            &'a self,
+            req: ProbeRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
+            self.inner.probe(req, ctoken)
+        }
+    }
+
+    async fn spec_meta_of(
+        meta: Option<SArc<hplugin::provider::TargetMeta>>,
+    ) -> anyhow::Result<Option<SArc<hplugin::provider::TargetMeta>>> {
+        let dir = tempdir()?;
+        let mut engine = Engine::new(Config::for_tests(dir.path()))?;
+        let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+        let spec = TargetSpec {
+            addr: addr.clone(),
+            driver: "blocking".to_string(),
+            ..Default::default()
+        };
+        engine.register_provider(move |_| {
+            Box::new(MetaTargetProvider {
+                inner: OneTargetProvider { spec },
+                meta,
+            })
+        })?;
+        let engine = Arc::new(engine);
+        let spec = engine.clone().get_spec(engine.new_state(), &addr).await?;
+        Ok(spec.meta.clone())
+    }
+
+    /// The engine memoizes the provider's own `Arc` beside the spec, and a
+    /// target with no meta stays a bare `None`: nothing is allocated for it.
+    #[tokio::test]
+    async fn get_without_meta_allocates_nothing() -> anyhow::Result<()> {
+        assert!(spec_meta_of(None).await?.is_none());
+
+        let decl = hplugin::provider::MetaDecl {
+            doc: Some("Run it".to_string()),
+            ..Default::default()
+        };
+        let meta = SArc::new(
+            hplugin::provider::TargetMeta::check(&decl)?
+                .meta
+                .context("a doc is meta")?,
+        );
+        let got = spec_meta_of(Some(SArc::clone(&meta)))
+            .await?
+            .context("meta dropped on the way to the engine spec")?;
+        assert!(SArc::ptr_eq(&got, &meta), "the provider's Arc, not a copy");
+        Ok(())
     }
 
     /// Engine with the `blocking` driver + a single cacheable target `//pkg:a`.
@@ -18802,7 +18900,7 @@ mod tests {
             let found = self.targets.iter().find(|t| t.addr == req.addr).cloned();
             Box::pin(async move {
                 match found {
-                    Some(target_spec) => Ok(GetResponse { target_spec }),
+                    Some(target_spec) => Ok(GetResponse::new(target_spec)),
                     None => Err(GetError::NotFound),
                 }
             })

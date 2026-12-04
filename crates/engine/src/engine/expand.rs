@@ -954,7 +954,7 @@ mod tests {
                 specs
                     .into_iter()
                     .find(|s| s.addr == req.addr)
-                    .map(|s| GetResponse { target_spec: s })
+                    .map(GetResponse::new)
                     .ok_or(GetError::NotFound)
             })
         }

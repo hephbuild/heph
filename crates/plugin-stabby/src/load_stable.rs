@@ -805,6 +805,7 @@ impl Provider for StableRemoteProvider {
             let body = decode_unary(&bytes).map_err(GetError::Other)?;
             match body {
                 Body::GetResp(gr) => Ok(GetResponse {
+                    meta: None,
                     target_spec: required_msg(gr.target_spec, "GetResponse.target_spec")
                         .and_then(convert::target_spec_from_pb)
                         .map_err(GetError::Other)?,
