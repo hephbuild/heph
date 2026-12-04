@@ -62,8 +62,9 @@ async fn test_fixed_build_file_is_seen_by_the_next_request() -> anyhow::Result<(
         .await
         .err()
         .expect("a broken BUILD file fails the request");
+    // The engine's probe frame names it: ``probing package `//a` ``.
     assert!(
-        format!("{err:#}").contains("`a`"),
+        format!("{err:#}").contains("`//a`"),
         "names the package: {err:#}"
     );
 
