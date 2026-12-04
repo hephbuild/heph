@@ -397,6 +397,18 @@ pub struct Engine {
     /// dead-process ones swept) on first use. Lazy, so an ordinary build never
     /// creates it.
     pub(crate) scratch_audit_ready: tokio::sync::OnceCell<PathBuf>,
+
+    /// The one attach scanner (`Engine::file_targets`, I5): its compiled
+    /// patterns, pattern sets and scans, bounded and in memory. Its counters
+    /// are the witness that nothing else scans.
+    pub(crate) scanner: hattach::Scanner,
+    /// Each owner package's listing, metas and entrypoint flags for
+    /// [`Engine::file_targets`], until [`Engine::invalidate_package`].
+    pub(crate) file_targets_cache: crate::engine::file_targets::FileTargetsCache,
+    /// The heph executable a row's `argv[0]` names, resolved once when the
+    /// engine is built (D24): after a self-update on Linux, `current_exe()`
+    /// reads `… (deleted)`.
+    pub(crate) heph_exe: PathBuf,
 }
 
 /// Per-process FUSE sandbox state. Owns the `<home>/sandboxfuse<pid>/`
@@ -1023,6 +1035,9 @@ impl Engine {
             driver_schema_slot: hplugin::driver::DriverSchemaSlot::new(),
             remote_tmp_ready: tokio::sync::OnceCell::new(),
             scratch_audit_ready: tokio::sync::OnceCell::new(),
+            scanner: hattach::Scanner::default(),
+            file_targets_cache: crate::engine::file_targets::FileTargetsCache::default(),
+            heph_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("heph")),
         };
         // Ended hephs' run logs, off the hot path: never awaited by a build.
         engine.run_logs.start_sweep(&engine.runtime);
