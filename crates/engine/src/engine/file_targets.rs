@@ -19,6 +19,7 @@
 
 use crate::engine::Engine;
 use crate::engine::discovery::{is_cancellation, provider_of};
+use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::error::CancelledError;
 use crate::engine::query::{merge_listings, skip_unresolvable};
 use crate::engine::request_state::RequestState;
@@ -404,7 +405,7 @@ impl Engine {
         }
 
         // The entrypoint flag: of the target, or of a family's first row.
-        let probes: Vec<Option<anyhow::Result<Option<bool>>>> =
+        let probes: Vec<Option<anyhow::Result<Option<RunFlags>>>> =
             futures::stream::iter(targets.iter().zip(&placed).map(|(target, rows)| {
                 let probe = rows.first().map(|(_, first)| {
                     probe_addr(
@@ -428,7 +429,7 @@ impl Engine {
 
         for ((target, rows), probe) in targets.iter().zip(placed).zip(probes) {
             let addr = &target.cand.listed.addr;
-            let entrypoint = match probe {
+            let flags = match probe {
                 None => {
                     let reason = if target.applied == 0 {
                         ExplainReason::GlobNoMatch
@@ -464,14 +465,14 @@ impl Engine {
                 .map_or_else(|| Arc::from(""), |d| Arc::clone(d.body()));
             for (at, row_addr) in rows {
                 out.rows.push(Row {
-                    argv: self.argv(entrypoint, &row_addr),
+                    argv: self.argv(flags.cached, &row_addr),
                     addr: row_addr,
                     title: Arc::clone(&title),
                     doc: Arc::clone(&doc),
                     at,
                     cwd: self.cfg.root.clone(),
-                    entrypoint,
-                    cached: !entrypoint,
+                    entrypoint: flags.entrypoint,
+                    cached: flags.cached,
                     debug: meta.debug.clone(),
                 });
             }
@@ -502,11 +503,11 @@ impl Engine {
 
     /// A row's command: `heph run <addr>`, with `--force` for a cacheable
     /// target so a click re-runs instead of replaying a hit.
-    fn argv(&self, entrypoint: bool, addr: &Addr) -> Vec<String> {
+    fn argv(&self, cached: bool, addr: &Addr) -> Vec<String> {
         let mut argv = Vec::with_capacity(4);
         argv.push(self.heph_exe.to_string_lossy().into_owned());
         argv.push("run".to_owned());
-        if !entrypoint {
+        if cached {
             argv.push("--force".to_owned());
         }
         argv.push(addr.format());
@@ -591,15 +592,15 @@ impl Engine {
         Ok(Some(resolved))
     }
 
-    /// Whether the target listed as `listed` is an entrypoint, from the def
-    /// of `probe` (a parse, never a run). `None` when it does not resolve.
+    /// The target listed as `listed`'s [`RunFlags`], from the def of `probe`
+    /// (a parse, never a run). `None` when it does not resolve.
     async fn entrypoint(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         entry: Option<Arc<PackageEntry>>,
         listed: Addr,
         probe: Addr,
-    ) -> anyhow::Result<Option<bool>> {
+    ) -> anyhow::Result<Option<RunFlags>> {
         if let Some(hit) = entry
             .as_ref()
             .and_then(|e| e.entrypoints.lock().get(&listed).copied())
@@ -609,7 +610,7 @@ impl Engine {
         let Some(def) = skip_unresolvable(&probe, self.get_def(rs, &probe).await)? else {
             return Ok(None);
         };
-        let flag = def.target_def.entrypoint.is_some();
+        let flag = RunFlags::of(&def.target_def);
         if let Some(entry) = entry {
             entry.entrypoints.lock().insert(listed, flag);
         }
@@ -872,7 +873,27 @@ pub(crate) struct PackageEntry {
     listed: Box<[Listed]>,
     resolved: parking_lot::Mutex<FxHashMap<Addr, Arc<Resolved>>>,
     /// By listed address.
-    entrypoints: parking_lot::Mutex<FxHashMap<Addr, bool>>,
+    entrypoints: parking_lot::Mutex<FxHashMap<Addr, RunFlags>>,
+}
+
+/// What a row's def says about how it runs: the `entrypoint` and `cached`
+/// row fields, and so whether its `argv` carries `--force`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunFlags {
+    entrypoint: bool,
+    /// The target's result is cached: it is not an entrypoint (always
+    /// uncached) and its def does not turn caching off (`cache = False`).
+    cached: bool,
+}
+
+impl RunFlags {
+    fn of(def: &TargetDef) -> Self {
+        let entrypoint = def.entrypoint.is_some();
+        Self {
+            entrypoint,
+            cached: !entrypoint && def.cache.enabled,
+        }
+    }
 }
 
 impl PackageEntry {
@@ -1082,6 +1103,48 @@ mod tests {
         assert_eq!(
             client_components("./a//b/./c.go").ok(),
             Some(vec!["a".to_owned(), "b".to_owned(), "c.go".to_owned()])
+        );
+    }
+
+    #[test]
+    fn run_flags_follow_the_defs_cache() {
+        use crate::engine::driver::targetdef::{CacheConfig, Entrypoint, Workdir};
+        let cacheable = TargetDef {
+            cache: CacheConfig::on(true),
+            ..TargetDef::default()
+        };
+        assert_eq!(
+            RunFlags::of(&cacheable),
+            RunFlags {
+                entrypoint: false,
+                cached: true
+            }
+        );
+        // `cache = False` on a target that is not an entrypoint: no
+        // `cached`, so no `--force` either.
+        let uncached = TargetDef {
+            cache: CacheConfig::off(),
+            ..TargetDef::default()
+        };
+        assert_eq!(
+            RunFlags::of(&uncached),
+            RunFlags {
+                entrypoint: false,
+                cached: false
+            }
+        );
+        // An entrypoint is never cached, whatever its def's cache says.
+        let entrypoint = TargetDef {
+            cache: CacheConfig::on(true),
+            entrypoint: Some(Entrypoint::new(false, Workdir::Caller)),
+            ..TargetDef::default()
+        };
+        assert_eq!(
+            RunFlags::of(&entrypoint),
+            RunFlags {
+                entrypoint: true,
+                cached: false
+            }
         );
     }
 
