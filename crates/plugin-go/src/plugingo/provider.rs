@@ -3,6 +3,7 @@ use crate::plugingo::addr_util::{
     encode_thirdparty_download,
 };
 use crate::plugingo::cc_toolchain;
+use crate::plugingo::driver_link;
 use crate::plugingo::errors::NoGoFilesError;
 use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, current_goos};
 use crate::plugingo::gocache;
@@ -759,13 +760,16 @@ impl Provider {
                     "link",
                     link_state_ty(),
                     "Link settings for a `main` package's `build` (binary) target. \
-                     `flags` are passed verbatim to `go tool link`; `deps` are target \
-                     addresses staged into the link sandbox (hashed inputs) that the \
-                     flags can reference; `runtime_deps` travel with the binary at run \
-                     time only (not hashed). `deps`/`runtime_deps` accept a list of \
-                     addresses or a `{group: [addr, …]}` map to name dep groups. By \
-                     default applies only to this package; set `recursive = True` to \
-                     apply to descendant packages too.",
+                     `flags` are passed to `go tool link` after the variant's `ldflags`, \
+                     one entry per argument, as written: nothing splits or expands them, \
+                     so write `[\"-X\", \"main.v=1\"]`, and stamp another target's output \
+                     with `${read://pkg:name}` (hashed) or `${runtime_read://pkg:name}` \
+                     (not hashed). `deps` are target addresses staged into the link \
+                     sandbox (hashed inputs), as a list of addresses or a \
+                     `{group: [addr, …]}` map to name dep groups. `runtime_deps` is \
+                     refused: use `${runtime_read://…}` in a flag. By default applies \
+                     only to this package; set `recursive = True` to apply to descendant \
+                     packages too.",
                 ),
                 field(
                     "recursive",
@@ -944,6 +948,7 @@ const RUNNER_AWARE_DRIVERS: &[&str] = &[
     "exec",
     "go.golist",
     "go.compile",
+    "go.link",
     "go.download",
     "go.lint",
     "go.format",
@@ -1688,10 +1693,12 @@ fn check_test_resources(test_env: &target_test::TestEnv, addr: &Addr) -> anyhow:
 }
 
 /// Keys accepted inside a `link = {...}` go provider_state map. Rejects typos /
-/// unsupported knobs instead of silently dropping them.
+/// unsupported knobs instead of silently dropping them. `runtime_deps` is
+/// listed so that it reaches [`pick_link`], which refuses it with the rewrite
+/// rather than as an unknown key.
 const LINK_STATE_KEYS: &[&str] = &["flags", "deps", "runtime_deps"];
 
-/// Schema for `link` `deps`/`runtime_deps`: a list of addresses, or a
+/// Schema for `link` `deps` (and the refused `runtime_deps`): a list of addresses, or a
 /// `{group: addr | [addr, …]}` map naming dep groups. Mirrors the exec plugin's
 /// `deps` union so BUILD authors get the same shape everywhere.
 fn link_deps_param_type() -> ParamType {
@@ -1758,10 +1765,15 @@ fn extend_link_deps(out: &mut BTreeMap<String, Vec<String>>, v: &Value) -> anyho
     Ok(())
 }
 
-/// Collect the link knobs (`flags`, `deps`, `runtime_deps`) from `link = {...}`
-/// provider_states applying to the binary's package — its own package plus any
-/// `recursive` ancestor. Applicable states accumulate (shallow->deep), so a
-/// recursive ancestor's flags/deps combine with the package's own.
+/// Collect the link knobs (`flags`, `deps`) from `link = {...}` provider_states
+/// applying to the binary's package — its own package plus any `recursive`
+/// ancestor. Applicable states accumulate (shallow->deep), so a recursive
+/// ancestor's flags/deps combine with the package's own.
+///
+/// Refused here, each with its rewrite: a flag using command substitution
+/// ([`driver_link::check_link_flag`]), a `deps` group named like one of the
+/// plugin's own ([`driver_link::check_link_group`]), and `runtime_deps`, which
+/// never reached the binary at run time.
 fn pick_link(states: &[State], addr_pkg: &str) -> anyhow::Result<target_bin::LinkConfig> {
     let mut out = target_bin::LinkConfig::default();
     for state in applicable_states(states, addr_pkg, "link") {
@@ -1779,18 +1791,28 @@ fn pick_link(states: &[State], addr_pkg: &str) -> anyhow::Result<target_bin::Lin
                 );
             }
         }
+        if link_map.contains_key("runtime_deps") {
+            anyhow::bail!(
+                "go provider_state `link.runtime_deps` is not supported: it never put anything \
+                 beside the binary at run time. To stamp a value another target produces \
+                 without keying the link on it, read it in a flag: \
+                 `flags = [\"-X\", \"main.version=${{runtime_read://pkg:version}}\"]`"
+            );
+        }
         if let Some(v) = link_map.get("flags") {
-            out.flags
-                .extend(parse_strings(v).context("parsing link flags from go provider_state")?);
+            let flags = parse_strings(v).context("parsing link flags from go provider_state")?;
+            for flag in &flags {
+                driver_link::check_link_flag(flag).context("go provider_state `link.flags`")?;
+            }
+            out.flags.extend(flags);
         }
         if let Some(v) = link_map.get("deps") {
             extend_link_deps(&mut out.deps, v)
                 .context("parsing link deps from go provider_state")?;
         }
-        if let Some(v) = link_map.get("runtime_deps") {
-            extend_link_deps(&mut out.runtime_deps, v)
-                .context("parsing link runtime_deps from go provider_state")?;
-        }
+    }
+    for group in out.deps.keys().filter(|g| !g.is_empty()) {
+        driver_link::check_link_group(group)?;
     }
     Ok(out)
 }
@@ -6077,7 +6099,18 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let sandbox = copy_fixture("with_dep");
         let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
         let resp = provider_get(&p, make_addr("cmd", "build")).await.unwrap();
-        assert_eq!(resp.target_spec.driver, "bash");
+        assert_eq!(resp.target_spec.driver, "go.link");
+        // The main package is the positional argument, not an importcfg entry.
+        let ips = link_import_paths(&resp.target_spec).await;
+        assert!(
+            !ips.contains(&"example.com/with_dep/cmd".to_string()),
+            "{ips:?}"
+        );
+        assert!(
+            matches!(resp.target_spec.config.get("main_import_path"), Some(Value::String(s)) if s == "example.com/with_dep/cmd"),
+            "{:?}",
+            resp.target_spec.config.get("main_import_path")
+        );
         let out = match resp.target_spec.config.get("out").unwrap() {
             Value::Map(m) => m,
             _ => panic!(),
@@ -6121,7 +6154,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let resp = provider_get(&p, make_addr("pkg", "build_test"))
             .await
             .unwrap();
-        assert_eq!(resp.target_spec.driver, "bash");
+        assert_eq!(resp.target_spec.driver, "go.link");
         let out = match resp.target_spec.config.get("out").unwrap() {
             Value::Map(m) => m,
             _ => panic!(),
@@ -6408,6 +6441,27 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(!bin.contains("race"), "{bin}");
     }
 
+    /// A link spec's importcfg entries (`import_paths`), after checking that
+    /// the `go.link` driver parses the spec: every entry has exactly one
+    /// archive in its lib group, so a group the importcfg does not name is
+    /// never what a test reads as "in the link".
+    async fn link_import_paths(spec: &hplugin::provider::TargetSpec) -> Vec<String> {
+        assert_eq!(spec.driver, listed::DRIVER_LINK);
+        driver_link::parse_for_test(spec.clone())
+            .await
+            .unwrap_or_else(|e| panic!("go.link parses {}: {e:#}", spec.addr.format()));
+        match spec.config.get("import_paths") {
+            Some(Value::List(v)) => v
+                .iter()
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    other => panic!("import path not a string: {other:?}"),
+                })
+                .collect(),
+            other => panic!("import_paths: {other:?}"),
+        }
+    }
+
     /// The race link must include `runtime/race`, which carries the TSan runtime.
     /// Nothing imports it — `go build -race` injects it — so if the provider
     /// stops seeding it the link fails on undefined `__tsan_*` symbols.
@@ -6431,6 +6485,16 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             deps.contains_key(&group),
             "race link must carry runtime/race: {:?}",
             deps.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            link_import_paths(&resp.target_spec)
+                .await
+                .contains(&"runtime/race".to_string()),
+            "runtime/race must be an importcfg entry"
+        );
+        assert!(
+            matches!(resp.target_spec.config.get("race"), Some(Value::Bool(true))),
+            "a race test link passes -race"
         );
         // And every staged archive must be a race one, stdlib included —
         // mixing instrumented and uninstrumented archives is a link error.
@@ -6463,6 +6527,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         };
         let group = crate::plugingo::addr_util::import_path_to_dep_group("runtime/race");
         assert!(!deps.contains_key(&group));
+        let ips = link_import_paths(&resp.target_spec).await;
+        assert!(ips.contains(&"testing".to_string()), "{ips:?}");
+        assert!(!ips.contains(&"runtime/race".to_string()), "{ips:?}");
+        assert!(!resp.target_spec.config.contains_key("race"));
     }
 
     /// A `race` value other than `1` is rejected rather than ignored. Silently
@@ -6539,6 +6607,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             pkgb_addr.contains("build_test_lib"),
             "pkgb in internal build_test must reference build_test_lib: got {}",
             pkgb_addr
+        );
+        assert!(
+            link_import_paths(&resp.target_spec)
+                .await
+                .contains(&"example.com/with_test_cycle/pkgb".to_string()),
+            "P is an importcfg entry of the internal test bin"
         );
     }
 
@@ -6617,6 +6691,13 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "pkga must use normal build_lib: got {}",
             pkga_addr
         );
+        let ips = link_import_paths(&resp.target_spec).await;
+        for ip in [
+            "example.com/with_test_cycle/pkgb",
+            "example.com/with_test_cycle/pkgb_test",
+        ] {
+            assert!(ips.contains(&ip.to_string()), "{ip} in {ips:?}");
+        }
     }
 
     // ---- with_embed ----
@@ -7141,7 +7222,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let resp = provider_get(&p, make_addr("pkg", "build_xtest"))
             .await
             .unwrap();
-        assert_eq!(resp.target_spec.driver, "bash");
+        assert_eq!(resp.target_spec.driver, "go.link");
         let out = match resp.target_spec.config.get("out").unwrap() {
             Value::Map(m) => m,
             _ => panic!(),
@@ -7187,6 +7268,15 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             !deps.contains_key(&p_group),
             "xtest-only bin must not reference build_lib for P: {:?}",
             deps.keys().collect::<Vec<_>>()
+        );
+        let ips = link_import_paths(&resp.target_spec).await;
+        assert!(
+            !ips.contains(&"example.com/testonly/pkg".to_string()),
+            "no importcfg entry for P: {ips:?}"
+        );
+        assert!(
+            ips.contains(&"example.com/testonly/pkg_test".to_string()),
+            "P_test is: {ips:?}"
         );
     }
 
@@ -7332,6 +7422,12 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert!(
             !s.contains(":build_lib"),
             "P must NOT reference normal build_lib: {s}"
+        );
+        assert!(
+            link_import_paths(&resp.target_spec)
+                .await
+                .contains(&"example.com/testxtestonly/pkg".to_string()),
+            "P is an importcfg entry of the xtest bin"
         );
     }
 
@@ -7913,7 +8009,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     /// D7/U7: heph sets neither `GOMAXPROCS` nor `GOMEMLIMIT` on anything the
     /// Go provider generates — a Go process sizes itself from the host, and no
     /// Go def hash moves. Covers every spec a test package resolves to and the
-    /// in-process Go drivers' env, which comes from `go_build_env_for`.
+    /// in-process Go drivers' env, which comes from `go_tool_env`.
     #[tokio::test]
     async fn go_targets_set_no_gomaxprocs_or_gomemlimit() {
         require_go!();
@@ -7953,13 +8049,16 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
         assert!(seen >= 4, "most of the package's targets resolved ({seen})");
         for race in [false, true] {
-            let factors = Factors {
-                race,
-                ..Default::default()
-            };
             let env = format!(
                 "{:?}",
-                crate::plugingo::addr_util::go_build_env_for(&factors)
+                crate::plugingo::toolchain::go_tool_env(
+                    "linux",
+                    "amd64",
+                    race,
+                    &[],
+                    std::path::Path::new("goroot"),
+                    std::path::Path::new("gocache"),
+                )
             );
             for knob in ["GOMAXPROCS", "GOMEMLIMIT"] {
                 assert!(
@@ -8052,7 +8151,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     #[test]
     fn pick_link_empty_when_no_states() {
         let link = pick_link(&[], "foo").unwrap();
-        assert!(link.flags.is_empty() && link.deps.is_empty() && link.runtime_deps.is_empty());
+        assert!(link.flags.is_empty() && link.deps.is_empty());
     }
 
     #[test]
@@ -8065,10 +8164,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                     "deps",
                     Value::List(vec![Value::String("//a:b".to_string())]),
                 ),
-                (
-                    "runtime_deps",
-                    Value::List(vec![Value::String("//c:d".to_string())]),
-                ),
             ],
         )];
         let link = pick_link(&states, "foo").unwrap();
@@ -8078,43 +8173,135 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             link.deps,
             BTreeMap::from([(String::new(), vec!["//a:b".to_string()])])
         );
-        assert_eq!(
-            link.runtime_deps,
-            BTreeMap::from([(String::new(), vec!["//c:d".to_string()])])
-        );
     }
 
     #[test]
     fn pick_link_deps_accept_named_group_map() {
         let states = vec![state_with_link_map(
             "foo",
-            vec![
-                (
-                    "deps",
-                    Value::Map(HashMap::from([(
+            vec![(
+                "deps",
+                Value::Map(HashMap::from([
+                    (
                         "assets".to_string(),
                         Value::List(vec![Value::String("//a:b".to_string())]),
-                    )])),
-                ),
-                (
-                    "runtime_deps",
-                    Value::Map(HashMap::from([(
-                        "data".to_string(),
-                        Value::String("//c:d".to_string()),
-                    )])),
-                ),
-            ],
+                    ),
+                    ("data".to_string(), Value::String("//c:d".to_string())),
+                ])),
+            )],
         )];
         let link = pick_link(&states, "foo").unwrap();
-        assert_eq!(
-            link.deps,
-            BTreeMap::from([("assets".to_string(), vec!["//a:b".to_string()])])
-        );
         // A bare string value in a map entry is coerced to a single-element list.
         assert_eq!(
-            link.runtime_deps,
-            BTreeMap::from([("data".to_string(), vec!["//c:d".to_string()])])
+            link.deps,
+            BTreeMap::from([
+                ("assets".to_string(), vec!["//a:b".to_string()]),
+                ("data".to_string(), vec!["//c:d".to_string()]),
+            ])
         );
+    }
+
+    /// D4: `runtime_deps` never put anything beside the binary; it is refused
+    /// with the rewrite to `${runtime_read://…}` in a flag, in either shape and
+    /// even when empty, rather than as an unknown key.
+    #[test]
+    fn link_runtime_deps_is_refused_with_the_rewrite() {
+        for value in [
+            Value::List(vec![Value::String("//c:d".to_string())]),
+            Value::Map(HashMap::from([(
+                "data".to_string(),
+                Value::String("//c:d".to_string()),
+            )])),
+            Value::List(vec![]),
+        ] {
+            let states = vec![state_with_link_map("foo", vec![("runtime_deps", value)])];
+            let err = format!("{:#}", pick_link(&states, "foo").unwrap_err());
+            assert!(err.contains("link.runtime_deps"), "names the key: {err}");
+            assert!(
+                err.contains(r#"flags = ["-X", "main.version=${runtime_read://pkg:version}"]"#),
+                "gives the rewrite: {err}"
+            );
+            assert!(!err.contains("unknown key"), "{err}");
+        }
+    }
+
+    /// L3: command substitution in a link flag is refused with the rewrite;
+    /// variables, deferred references and embedded spaces pass as written.
+    #[test]
+    fn link_flags_with_command_substitution_are_refused() {
+        let flags = |fs: &[&str]| {
+            vec![state_with_link_map(
+                "foo",
+                vec![(
+                    "flags",
+                    Value::List(fs.iter().map(|f| Value::String((*f).to_string())).collect()),
+                )],
+            )]
+        };
+        for bad in ["main.version=$(cat $SRC_X)", "main.version=`cat VERSION`"] {
+            let err = format!("{:#}", pick_link(&flags(&["-X", bad]), "foo").unwrap_err());
+            assert!(err.contains("command substitution"), "{bad}: {err}");
+            assert!(err.contains(&format!("{bad:?}")), "names the entry: {err}");
+            assert!(
+                err.contains("${read://pkg:name}") && err.contains("${runtime_read://pkg:name}"),
+                "gives the rewrite: {err}"
+            );
+        }
+        let ok = [
+            "main.v=$VERSION",
+            "main.v=${VAR}",
+            "main.v=${read://pkg:version}",
+            "main.v=${runtime_read://pkg:version}",
+            "-extldflags=-static -pie",
+        ];
+        let link = pick_link(&flags(&ok), "foo").expect("accepted");
+        assert_eq!(link.flags, ok);
+    }
+
+    /// D5: a user `link.deps` group may not land on one of the plugin's own
+    /// groups, spelled exactly or as a name the exec driver would give the
+    /// same variables; any other name, a near miss included, is the user's.
+    #[test]
+    fn pick_link_refuses_the_plugins_group_names() {
+        let group = |name: &str| {
+            state_with_link_map(
+                "foo",
+                vec![(
+                    "deps",
+                    Value::Map(HashMap::from([(
+                        name.to_string(),
+                        Value::List(vec![Value::String("//x:a".to_string())]),
+                    )])),
+                )],
+            )
+        };
+        for (name, reserved) in [
+            ("lib_example_com_foo", "lib_*"),
+            ("Lib-fmt", "lib_*"),
+            ("gosdk", "gosdk"),
+            ("GoSdk", "gosdk"),
+            ("testmain", "testmain"),
+            ("link_deps", "link_deps"),
+            ("link-deps", "link_deps"),
+        ] {
+            let err = format!("{:#}", pick_link(&[group(name)], "foo").unwrap_err());
+            assert!(
+                err.contains(&format!("`link.deps` group `{name}` is reserved"))
+                    && err.contains(&format!("uses `{reserved}`")),
+                "{name}: {err}"
+            );
+        }
+        for name in [
+            "library",
+            "lib",
+            "gosdk2",
+            "my_testmain",
+            "link_deps2",
+            "main",
+        ] {
+            pick_link(&[group(name)], "foo")
+                .unwrap_or_else(|e| panic!("{name} is the user's: {e:#}"));
+        }
     }
 
     #[test]

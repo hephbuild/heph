@@ -13,17 +13,19 @@
 
 use crate::plugingo::addr_util::import_path_to_dep_group;
 use crate::plugingo::deps::{DepShape, dep_inputs, dep_origin};
-use crate::plugingo::factors::BuildMode;
+use crate::plugingo::factors::{BuildMode, Factors};
 use crate::plugingo::listed;
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
 use crate::plugingo::tool_log::{ProcessGroup, ToolLog, echo_failure, run_captured};
 use anyhow::Context;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
+use hcore::htvalue::Value;
 use hdriver_support::driver_managed::{
     ManagedDriver, ManagedRunInput, ManagedRunRequest, ManagedRunResponse,
 };
 use hdriver_support::run_log::Streams;
+use hmodel::htaddr::Addr;
 use hplugin::driver::targetdef::path::CodegenMode;
 use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{
@@ -31,7 +33,8 @@ use hplugin::driver::{
     ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::Spec;
-use std::collections::HashMap;
+use hplugin::provider::TargetSpec;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::io::BufRead;
@@ -615,6 +618,220 @@ impl GoLinkDriver {
     }
 }
 
+/// Dep group a package's unnamed `link.deps` land in. A user-named group is
+/// used verbatim, so [`check_link_group`] keeps it off this and the plugin's
+/// other groups.
+pub(crate) const LINK_DEPS_GROUP: &str = "link_deps";
+
+/// A user `link.deps` group name, refused when it lands on one of the
+/// plugin's own groups on a link: a `lib_*` archive group, `gosdk`,
+/// `testmain`, or [`LINK_DEPS_GROUP`]. Names are compared as the exec driver
+/// names a group's variables (upper case, anything outside `[A-Z0-9_]` as
+/// `_`), so `Lib-x` is refused as `lib_x` would be.
+pub(crate) fn check_link_group(group: &str) -> anyhow::Result<()> {
+    let key = |g: &str| -> String {
+        g.chars()
+            .map(|c| {
+                let u = c.to_ascii_uppercase();
+                if u.is_ascii_alphanumeric() || u == '_' {
+                    u
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let k = key(group);
+    let reserved = if k.starts_with("LIB_") {
+        Some("lib_*")
+    } else {
+        [
+            crate::plugingo::addr_util::GO_SDK_DEP_GROUP,
+            TESTMAIN_DEP_GROUP,
+            LINK_DEPS_GROUP,
+        ]
+        .into_iter()
+        .find(|r| key(r) == k)
+    };
+    if let Some(reserved) = reserved {
+        anyhow::bail!(
+            "go provider_state `link.deps` group `{group}` is reserved: the go plugin uses \
+             `{reserved}` on every link. Rename the group"
+        );
+    }
+    Ok(())
+}
+
+/// What a link links: a binary's main package, or a test binary's generated
+/// testmain.
+pub enum LinkMain<'a> {
+    /// A `main` package: its archive is the `libs` entry for `import_path`,
+    /// in that import path's lib group; the binary is named `binary_name`.
+    Binary {
+        import_path: &'a str,
+        binary_name: String,
+    },
+    /// A test binary: the testmain archive, in [`TESTMAIN_DEP_GROUP`]. Output
+    /// `bin` = `test_binary`, and `-X testing.testBinary=1` is set.
+    Test { testmain_lib: &'a Addr },
+}
+
+/// Parameters for [`build_link_spec`].
+pub struct LinkParams<'a> {
+    pub addr: Addr,
+    pub factors: &'a Factors,
+    pub go_version: &'a str,
+    pub main: LinkMain<'a>,
+    /// `(import_path, lib archive addr)` for every archive in the link. A
+    /// binary's own main package is among them; it stays in its lib group but
+    /// out of `import_paths`.
+    pub libs: &'a [(String, Addr)],
+    /// The flags after the variant's `ldflags`: the package's `link.flags`.
+    pub link_flags: &'a [String],
+    /// `link.deps`, by group: `""` lands in [`LINK_DEPS_GROUP`], any other
+    /// name verbatim (checked by [`check_link_group`]).
+    pub link_deps: &'a BTreeMap<String, Vec<String>>,
+}
+
+/// Build a `go.link` target spec.
+pub fn build_link_spec(p: LinkParams) -> TargetSpec {
+    let str_list = |v: &[String]| Value::List(v.iter().cloned().map(Value::String).collect());
+
+    let mut deps: BTreeMap<String, Value> = p
+        .libs
+        .iter()
+        .map(|(ip, a)| {
+            (
+                import_path_to_dep_group(ip),
+                Value::List(vec![Value::String(a.format())]),
+            )
+        })
+        .collect();
+    if let Some((sdk_group, sdk_val)) = crate::plugingo::addr_util::go_sdk_dep(p.go_version) {
+        deps.insert(sdk_group, sdk_val);
+    }
+    for (group, addrs) in p.link_deps {
+        if addrs.is_empty() {
+            continue;
+        }
+        let key = if group.is_empty() {
+            LINK_DEPS_GROUP.to_string()
+        } else {
+            group.clone()
+        };
+        deps.insert(key, str_list(addrs));
+    }
+
+    let (main_import_path, test_binary, out) = match p.main {
+        LinkMain::Binary {
+            import_path,
+            binary_name,
+        } => (import_path, false, (String::new(), binary_name)),
+        LinkMain::Test { testmain_lib } => {
+            deps.insert(
+                TESTMAIN_DEP_GROUP.to_string(),
+                Value::List(vec![Value::String(testmain_lib.format())]),
+            );
+            ("", true, ("bin".to_string(), "test_binary".to_string()))
+        }
+    };
+
+    // Sorted and deduplicated, so the spec does not depend on the order the
+    // closure walk produced the libs in.
+    let mut import_paths: Vec<&str> = p
+        .libs
+        .iter()
+        .map(|(ip, _)| ip.as_str())
+        .filter(|ip| *ip != main_import_path)
+        .collect();
+    import_paths.sort_unstable();
+    import_paths.dedup();
+
+    // The variant's ldflags first, then the package's link flags, so a package
+    // can append or override.
+    let flags: Vec<Value> = p
+        .factors
+        .ldflags
+        .iter()
+        .chain(p.link_flags)
+        .cloned()
+        .map(Value::String)
+        .collect();
+
+    let mut config: HashMap<String, Value> = HashMap::from([
+        ("goos".to_string(), Value::String(p.factors.goos.clone())),
+        (
+            "goarch".to_string(),
+            Value::String(p.factors.goarch.clone()),
+        ),
+        (
+            "go_version".to_string(),
+            Value::String(p.go_version.to_string()),
+        ),
+        (
+            "goexperiment".to_string(),
+            str_list(&p.factors.goexperiment),
+        ),
+        (
+            "buildmode".to_string(),
+            Value::String(p.factors.buildmode.as_str().to_string()),
+        ),
+        (
+            "main_import_path".to_string(),
+            Value::String(main_import_path.to_string()),
+        ),
+        (
+            "import_paths".to_string(),
+            Value::List(
+                import_paths
+                    .into_iter()
+                    .map(|ip| Value::String(ip.to_string()))
+                    .collect(),
+            ),
+        ),
+        ("flags".to_string(), Value::List(flags)),
+        ("deps".to_string(), Value::Map(deps.into_iter().collect())),
+        (
+            "out".to_string(),
+            Value::Map(HashMap::from([(
+                out.0,
+                Value::List(vec![Value::String(out.1)]),
+            )])),
+        ),
+    ]);
+    // `-race` on the test link only, as the bash link did: the TSan runtime
+    // comes out of `runtime/race.a`, which the provider put in `libs`.
+    if test_binary {
+        config.insert("test_binary".to_string(), Value::Bool(true));
+        if p.factors.race {
+            config.insert("race".to_string(), Value::Bool(true));
+        }
+    }
+
+    TargetSpec {
+        addr: p.addr,
+        driver: listed::DRIVER_LINK.to_string(),
+        config,
+        ..Default::default()
+    }
+}
+
+/// Parse `spec` with a default [`GoLinkDriver`], for the spec builders' tests.
+#[cfg(test)]
+pub(crate) async fn parse_for_test(spec: TargetSpec) -> anyhow::Result<TargetDef> {
+    let ct = hcore::hasync::StdCancellationToken::new();
+    Ok(GoLinkDriver::new()
+        .parse(
+            ParseRequest {
+                request_id: "t".to_string(),
+                target_spec: Arc::new(spec),
+            },
+            &ct,
+        )
+        .await?
+        .target_def)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,17 +903,7 @@ mod tests {
     }
 
     async fn try_parse(spec: TargetSpec) -> anyhow::Result<TargetDef> {
-        let ct = hcore::hasync::StdCancellationToken::new();
-        Ok(GoLinkDriver::new()
-            .parse(
-                ParseRequest {
-                    request_id: "t".to_string(),
-                    target_spec: Arc::new(spec),
-                },
-                &ct,
-            )
-            .await?
-            .target_def)
+        parse_for_test(spec).await
     }
 
     async fn parse(spec: TargetSpec) -> TargetDef {

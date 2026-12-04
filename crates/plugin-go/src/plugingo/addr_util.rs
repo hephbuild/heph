@@ -306,12 +306,6 @@ pub fn import_path_to_dep_group(import_path: &str) -> String {
     format!("lib_{}", sanitized)
 }
 
-/// Convert a dep group name to its SRC env var name.
-/// e.g. "lib_fmt" → "SRC_LIB_FMT"
-pub fn dep_group_env_var(group: &str) -> String {
-    format!("SRC_{}", group.to_uppercase())
-}
-
 /// Dep group carrying the hermetic Go SDK tree into a build/test sandbox.
 /// Unused as an `$SRC_*` reference — the SDK is reached via the deterministic
 /// [`toolchain::staged_goroot`] path — but the dep edge is what makes the engine
@@ -399,24 +393,6 @@ pub fn go_host_pass_env_config(go_version: &str) -> Option<(String, Value)> {
     ))
 }
 
-/// Dep groups for a link: each lib in `libs` under its
-/// [`import_path_to_dep_group`] group, plus the Go SDK ([`go_sdk_dep`]).
-pub fn lib_dep_groups(libs: &[(String, Addr)], go_version: &str) -> BTreeMap<String, Value> {
-    let mut deps: BTreeMap<String, Value> = libs
-        .iter()
-        .map(|(import_path, lib_addr)| {
-            (
-                import_path_to_dep_group(import_path),
-                Value::List(vec![Value::String(lib_addr.format())]),
-            )
-        })
-        .collect();
-    if let Some((sdk_group, sdk_val)) = go_sdk_dep(go_version) {
-        deps.insert(sdk_group, sdk_val);
-    }
-    deps
-}
-
 /// Put the toolchain's sandbox config on a `sh`/exec target that runs `go`:
 /// the SDK staged read-only ([`go_sdk_read_only_config`]) and the host env a
 /// non-hermetic toolchain needs ([`go_host_pass_env_config`]).
@@ -427,26 +403,6 @@ pub fn insert_toolchain_config(config: &mut HashMap<String, Value>, go_version: 
     if let Some((pe_k, pe_v)) = go_host_pass_env_config(go_version) {
         config.insert(pe_k, pe_v);
     }
-}
-
-/// Put a link's environment on its target: `GOOS`/`GOARCH`/`GOEXPERIMENT` in
-/// `runtime_env`, and the CGO/toolchain pins in `env`.
-///
-/// The pins live in `env` (hashed) so stale archives don't survive cache
-/// lookups: pluginexec excludes `runtime_env` from the def hash.
-pub fn insert_go_link_config(
-    config: &mut HashMap<String, Value>,
-    factors: &crate::plugingo::factors::Factors,
-) {
-    let mut runtime_env = HashMap::from([
-        ("GOOS".to_string(), Value::String(factors.goos.clone())),
-        ("GOARCH".to_string(), Value::String(factors.goarch.clone())),
-    ]);
-    if let Some(exp) = factors.goexperiment_env() {
-        runtime_env.insert("GOEXPERIMENT".to_string(), Value::String(exp));
-    }
-    config.insert("runtime_env".to_string(), Value::Map(runtime_env));
-    config.insert("env".to_string(), go_build_env_for(factors));
 }
 
 /// Prelude pointing `GOROOT` at the Go toolchain for `go_version` and exposing
@@ -502,66 +458,11 @@ pub fn go_run_prelude(go_version: &str) -> Vec<String> {
     p
 }
 
-/// Hashed `env` map shared by Go compile/link targets: pin the toolchain to the
-/// (hermetic) local SDK and ignore any workspace `go.work`. GOOS/GOARCH stay in
-/// `runtime_env` (the target addr's factor args already key the cache per
-/// platform). `CGO_ENABLED` follows the factors — `1` for a race build off
-/// darwin, which needs cgo to pull in `runtime/race` (see
-/// [`crate::plugingo::factors::cgo_required`]), `0` for everything else.
-pub fn go_build_env_for(factors: &crate::plugingo::factors::Factors) -> Value {
-    build_env(factors.cgo_enabled_value())
-}
-
-fn build_env(cgo_enabled: &str) -> Value {
-    Value::Map(HashMap::from([
-        (
-            "CGO_ENABLED".to_string(),
-            Value::String(cgo_enabled.to_string()),
-        ),
-        (
-            "GOTOOLCHAIN".to_string(),
-            Value::String("local".to_string()),
-        ),
-        ("GOWORK".to_string(), Value::String("off".to_string())),
-    ]))
-}
-
 /// Wrap a list of shell commands into the `run` config value. The exec driver
 /// joins list entries with newlines, so one command per element reads back as a
 /// single script.
 pub fn to_run_value(lines: Vec<String>) -> Value {
     Value::List(lines.into_iter().map(Value::String).collect())
-}
-
-/// Build the importcfg shell fragment for a set of transitive libs.
-///
-/// Emits `importcfg="$PWD/importcfg"`, clears the file, then appends one
-/// `packagefile` line per library, sorted by import path for determinism.
-/// An optional `skip` import path is excluded (used by the linker to omit
-/// the main package from importcfg). Returns one shell command per element.
-pub fn write_importcfg_script(
-    transitive_libs: &[(String, Addr)],
-    skip: Option<&str>,
-) -> Vec<String> {
-    let mut sorted: Vec<&(String, Addr)> = transitive_libs.iter().collect();
-    sorted.sort_by_key(|(ip, _)| ip.as_str());
-
-    let mut lines = vec![
-        "importcfg=\"$PWD/importcfg\"".to_string(),
-        "> \"$importcfg\"".to_string(),
-    ];
-    for (import_path, _) in &sorted {
-        if skip.is_some_and(|s| *import_path == s) {
-            continue;
-        }
-        let group = import_path_to_dep_group(import_path);
-        let env_var = dep_group_env_var(&group);
-        lines.push(format!(
-            "printf \"packagefile {}=%s\\n\" \"${}\" >> \"$importcfg\"",
-            import_path, env_var
-        ));
-    }
-    lines
 }
 
 #[cfg(test)]
@@ -802,15 +703,6 @@ mod tests {
         assert_eq!(
             import_path_to_dep_group("github.com/foo-bar/baz"),
             "lib_github_com_foo_bar_baz"
-        );
-    }
-
-    #[test]
-    fn test_dep_group_env_var() {
-        assert_eq!(dep_group_env_var("lib_fmt"), "SRC_LIB_FMT");
-        assert_eq!(
-            dep_group_env_var("lib_github_com_foo_bar"),
-            "SRC_LIB_GITHUB_COM_FOO_BAR"
         );
     }
 

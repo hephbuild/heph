@@ -32,8 +32,7 @@ pub(crate) const DRIVER_GOLIST: &str = "go.golist";
 pub(crate) const DRIVER_COMPILE: &str = "go.compile";
 /// A binary link or a test-binary link, in-process.
 pub(crate) const DRIVER_LINK: &str = "go.link";
-/// The stdlib build, a binary link, a test-binary link, and a test run with a
-/// `pre_run`.
+/// The stdlib build, and a test run with a `pre_run`.
 pub(crate) const DRIVER_BASH: &str = "bash";
 /// A test run without a `pre_run`: the test binary as a literal argv.
 pub(crate) const DRIVER_EXEC: &str = "exec";
@@ -74,7 +73,7 @@ pub(crate) fn test_driver(has_pre_run: bool) -> &'static str {
 
 /// The facts a target `list` emits under `name` will carry, if it resolves.
 /// `bare` is whether the addr has no args: the bare `build` is a `group`
-/// forwarding to a host variant, every `build@<variant>` a `bash` link.
+/// forwarding to a host variant, every `build@<variant>` a `go.link` link.
 ///
 /// Only `race` changes a target's labels, and `list` never emits a `race=1`
 /// addr: race mode is entered through the `test_race`/`xtest_race` names. A
@@ -88,7 +87,7 @@ pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
         "build_lib" if cx.stdlib => (BUILD, Some(DRIVER_BASH), Some(false)),
         "build_lib" => (BUILD, Some(DRIVER_COMPILE), Some(false)),
         "build" if bare => (&[], Some(hbuiltins::plugingroup::DRIVER_NAME), Some(false)),
-        "build" | "build_test" | "build_xtest" => (&[], Some(DRIVER_BASH), Some(false)),
+        "build" | "build_test" | "build_xtest" => (&[], Some(DRIVER_LINK), Some(false)),
         "test" | "xtest" => (TEST, cx.test_driver, Some(false)),
         "test_race" | "xtest_race" => (TEST_RACE, cx.test_driver, Some(false)),
         // `format` and `lint` write the package's Go files in place, and only
@@ -135,9 +134,9 @@ mod tests {
             ("build_lib", true, false, None, Some(BUILD), Some("go.compile"), Some(false)),
             ("build_lib", true, true, None, Some(BUILD), Some("bash"), Some(false)),
             ("build", true, false, None, Some(none), Some("group"), Some(false)),
-            ("build", false, false, None, Some(none), Some("bash"), Some(false)),
-            ("build_test", true, false, None, Some(none), Some("bash"), Some(false)),
-            ("build_xtest", false, false, None, Some(none), Some("bash"), Some(false)),
+            ("build", false, false, None, Some(none), Some("go.link"), Some(false)),
+            ("build_test", true, false, None, Some(none), Some("go.link"), Some(false)),
+            ("build_xtest", false, false, None, Some(none), Some("go.link"), Some(false)),
             ("test", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false)),
             ("test", false, false, Some("bash"), Some(TEST), Some("bash"), Some(false)),
             ("test", true, false, None, Some(TEST), None, Some(false)),

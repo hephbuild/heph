@@ -555,6 +555,9 @@ fn workspace_builder(
                 plugingo::GoCompileDriver::new().with_default_runner(r.clone()),
             ))
             .with_managed_driver(Box::new(
+                plugingo::GoLinkDriver::new().with_default_runner(r.clone()),
+            ))
+            .with_managed_driver(Box::new(
                 plugingo::GoDownloadDriver::new().with_default_runner(r.clone()),
             ))
             .with_managed_driver(Box::new(plugingo::GoTestmainDriver))
