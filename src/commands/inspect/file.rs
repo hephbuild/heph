@@ -14,7 +14,7 @@ use hattach::{Row, ScanSkip};
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::progress_app::run_engine_command_out;
-use crate::engine::file_view::failure_text;
+use crate::engine::file_view::{failure_names_target, failure_text};
 use crate::engine::request_state::RequestState;
 use crate::engine::{
     Engine, Explain, ExplainReason, FileTargets, FileTargetsRefused, FileView, Skipped, get_cwp,
@@ -50,6 +50,7 @@ fn skip_message(s: &Skipped) -> String {
             pkg_label(package.as_str()),
             failure_text(error)
         ),
+        Skipped::GetFailed { error, .. } if failure_names_target(error) => failure_text(error),
         Skipped::GetFailed { addr, error } => {
             format!("{}: {}", addr.format(), failure_text(error))
         }
