@@ -88,7 +88,10 @@ impl Default for RunOptions {
 struct Document {
     /// The URI as the client sent it: what its diagnostics are published to.
     uri: Uri,
-    text: String,
+    /// Shared, not copied, with every resolution of this text: a lens and
+    /// `heph/fileTargets` hand the resolver this allocation, and a lens
+    /// answer for it is recognised by pointer before its bytes.
+    text: Arc<str>,
     version: i32,
     tokens: Arc<Tokens>,
     /// The version of the last text that parsed, if any did.
@@ -813,7 +816,7 @@ impl Server<'_> {
                 key,
                 Document {
                     uri: client_uri,
-                    text,
+                    text: Arc::from(text),
                     version,
                     tokens: Arc::new(lex::lex("")),
                     ast_version: None,
@@ -839,7 +842,7 @@ impl Server<'_> {
             key,
             Document {
                 uri: client_uri,
-                text,
+                text: Arc::from(text),
                 version,
                 tokens,
                 ast_version,
@@ -980,7 +983,7 @@ impl Server<'_> {
         let Some(rel) = self.root.relative(path).filter(|_| !doc.outside_root) else {
             return serde_json::json!([]);
         };
-        let rows = lenses.rows(&rel, Arc::from(doc.text.as_bytes()));
+        let rows = lenses.rows(&rel, Arc::<[u8]>::from(Arc::clone(&doc.text)));
         let out: Vec<lsp_types::CodeLens> = rows.iter().filter_map(lens::code_lens).collect();
         tracing::debug!(
             method = "codeLens",
@@ -1024,7 +1027,7 @@ impl Server<'_> {
         }
         let text = uri_key(&params.uri)
             .and_then(|k| self.documents.get(&k))
-            .map(|d| Arc::<[u8]>::from(d.text.as_bytes()));
+            .map(|d| Arc::<[u8]>::from(Arc::clone(&d.text)));
         let query = FileTargetsQuery {
             file,
             text,
@@ -1182,7 +1185,7 @@ impl Server<'_> {
     /// The text of `uri`: the open document's, else the file on disk.
     fn text_of(&self, uri: &LspUri) -> Option<Cow<'_, str>> {
         match self.documents.get(uri) {
-            Some(doc) => Some(Cow::Borrowed(doc.text.as_str())),
+            Some(doc) => Some(Cow::Borrowed(&*doc.text)),
             None => match uri {
                 LspUri::File(path) => std::fs::read_to_string(path).ok().map(Cow::Owned),
                 _ => None,
