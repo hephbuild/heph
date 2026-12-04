@@ -896,20 +896,18 @@ fn every_platform_lints_in_its_own_job() {
     );
 }
 
-/// Every platform tests the workspace minus exactly `bin-e2e` and
-/// `plugingo-e2e`, and the `go_e2e` jobs run `plugingo-e2e`. A subset for
-/// darwin and linux/arm64 — the crates with platform-conditional code — was
-/// tried, and darwin still ran nearly the whole suite while every other crate
-/// went untested there.
-#[test]
-fn test_plus_go_e2e_covers_the_workspace() {
-    let wf = parsed();
-    let test = job(&wf, "test").expect("a `test` job");
-    let mut legs = coords(test);
-    legs.sort();
-    assert_eq!(legs, PLATFORMS, "`test` has one leg per supported platform");
-    let step = step_running_exactly(test, "tst").expect("`test` runs `tst`");
-    let scope = env_of(step, "TST_SCOPE").expect("`test` sets TST_SCOPE");
+/// The `strategy.matrix.include` entry of `job` for `os/arch`.
+fn leg<'a>(job: &'a Value, coord: &str) -> Option<&'a Value> {
+    job.get("strategy")?
+        .get("matrix")?
+        .get("include")?
+        .as_sequence()?
+        .iter()
+        .find(|e| format!("{}/{}", field(e, "os"), field(e, "arch")) == coord)
+}
+
+/// The crates a `TST_SCOPE` excludes, after checking it is the workspace.
+fn excluded_by(scope: &str) -> BTreeSet<&str> {
     let words: Vec<&str> = scope.split_whitespace().collect();
     assert!(
         words.contains(&"--workspace"),
@@ -919,16 +917,49 @@ fn test_plus_go_e2e_covers_the_workspace() {
         !words.contains(&"-p"),
         "`test` selects no single crate: {scope}"
     );
-    let excluded: BTreeSet<&str> = words
+    words
         .windows(2)
         .filter(|w| w.first() == Some(&"--exclude"))
         .filter_map(|w| w.get(1).copied())
-        .collect();
+        .collect()
+}
+
+/// Every platform tests the workspace minus exactly `bin-e2e` and
+/// `plugingo-e2e`, and the `go_e2e` jobs run `plugingo-e2e`. A subset for
+/// darwin and linux/arm64 — the crates with platform-conditional code — was
+/// tried, and darwin still ran nearly the whole suite while every other crate
+/// went untested there. darwin and linux/arm64 keep `plugingo-e2e` in scope
+/// only for its two Go smoke tests, which `go_smoke_runs_inside_tst` pins.
+#[test]
+fn test_plus_go_e2e_covers_the_workspace() {
+    let wf = parsed();
+    let test = job(&wf, "test").expect("a `test` job");
+    let mut legs = coords(test);
+    legs.sort();
+    assert_eq!(legs, PLATFORMS, "`test` has one leg per supported platform");
+    let step = step_running_exactly(test, "tst").expect("`test` runs `tst`");
     assert_eq!(
-        excluded,
-        BTreeSet::from(["bin-e2e", "plugingo-e2e"]),
-        "`test` must exclude only bin-e2e (its own job) and plugingo-e2e (go_e2e)"
+        env_of(step, "TST_SCOPE"),
+        Some("${{ matrix.tst-scope }}"),
+        "each leg's scope is its matrix entry's"
     );
+    for coord in PLATFORMS {
+        let entry = leg(test, coord).expect("a matrix entry per leg");
+        let mut excluded = excluded_by(field(entry, "tst-scope"));
+        if coord != "linux/amd64" {
+            assert!(
+                !excluded.contains("plugingo-e2e"),
+                "{coord} keeps plugingo-e2e for its Go smoke tests"
+            );
+            excluded.insert("plugingo-e2e");
+        }
+        assert_eq!(
+            excluded,
+            BTreeSet::from(["bin-e2e", "plugingo-e2e"]),
+            "{coord}: `test` must exclude only bin-e2e (its own job) and \
+             plugingo-e2e (go_e2e)"
+        );
+    }
 
     let build = job(&wf, "go_e2e_build").expect("a `go_e2e_build` job");
     let archive = step_running(build, "nextest archive").expect("go_e2e_build archives");
@@ -947,36 +978,58 @@ fn test_plus_go_e2e_covers_the_workspace() {
     }
 }
 
-/// The two Go smoke tests run as their own invocation with HEPH_E2E_DEVENV,
-/// which `devenv_host_toolchain` needs or it returns early and passes
-/// vacuously. They are skipped on linux/amd64 only, which runs all of
-/// `plugingo-e2e` in `go_e2e`.
+/// The two Go smoke tests run inside the `tst` pass on every leg but
+/// linux/amd64 (which runs all of `plugingo-e2e` in `go_e2e`): the
+/// `ci-go-smoke` nextest profile keeps them and drops the rest of the crate,
+/// and `HEPH_E2E_DEVENV_GO_SMOKE=1` opts `devenv_host_toolchain` in, which
+/// otherwise returns early and passes vacuously. Not `HEPH_E2E_DEVENV`, which
+/// would start `crates/e2e`'s devenv suite in the same pass.
 #[test]
-fn smoke_step_sets_heph_e2e_devenv() {
+fn go_smoke_runs_inside_tst() {
     let wf = parsed();
     let test = job(&wf, "test").expect("a `test` job");
-    let smoke =
-        step_running(test, "--test devenv_host_toolchain").expect("`test` runs the Go smoke tests");
-    assert!(
-        field(smoke, "if").contains("!(matrix.os == 'linux' && matrix.arch == 'amd64')"),
-        "the smoke tests skip linux/amd64 and nothing else: {}",
-        field(smoke, "if")
-    );
-    let run = field(smoke, "run");
-    assert!(
-        run.contains("-p plugingo-e2e") && run.contains("--test testmain"),
-        "{run}"
+    let step = step_running_exactly(test, "tst").expect("`test` runs `tst`");
+    assert_eq!(
+        env_of(step, "NEXTEST_PROFILE"),
+        Some("${{ matrix.nextest-profile }}")
     );
     assert_eq!(
-        env_of(smoke, "HEPH_E2E_DEVENV"),
-        Some("1"),
-        "devenv_host_toolchain skips itself without HEPH_E2E_DEVENV=1"
+        env_of(step, "HEPH_E2E_DEVENV_GO_SMOKE"),
+        Some("${{ matrix.go-smoke }}")
     );
-    assert_ne!(
-        run.trim(),
-        "tst",
-        "the smoke tests are not part of the `tst` call"
+    assert_eq!(
+        env_of(step, "HEPH_E2E_DEVENV"),
+        None,
+        "HEPH_E2E_DEVENV would run crates/e2e's devenv suite too"
     );
+    for coord in PLATFORMS {
+        let entry = leg(test, coord).expect("a matrix entry per leg");
+        let (profile, smoke) = if coord == "linux/amd64" {
+            ("ci", "")
+        } else {
+            ("ci-go-smoke", "1")
+        };
+        assert_eq!(field(entry, "nextest-profile"), profile, "{coord}");
+        assert_eq!(field(entry, "go-smoke"), smoke, "{coord}");
+    }
+
+    let config =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(".config/nextest.toml"))
+            .expect("read .config/nextest.toml");
+    let (_, smoke) = config
+        .split_once("\n[profile.ci-go-smoke]\n")
+        .expect("nextest.toml has a [profile.ci-go-smoke]");
+    let smoke = smoke.split("\n[").next().unwrap_or(smoke);
+    assert!(
+        smoke.contains("inherits = \"ci\""),
+        "ci-go-smoke keeps the ci profile's timeout and no-retry rules: {smoke}"
+    );
+    for binary in ["testmain", "devenv_host_toolchain"] {
+        assert!(
+            smoke.contains(&format!("binary_id(plugingo-e2e::{binary})")),
+            "ci-go-smoke keeps plugingo-e2e's {binary}: {smoke}"
+        );
+    }
 }
 
 /// The shard list, the partition's denominator and the count check agree.

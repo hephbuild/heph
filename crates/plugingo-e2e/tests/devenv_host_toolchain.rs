@@ -81,9 +81,17 @@ const BUILD: &str = r#"target(
 )
 "#;
 
+/// `HEPH_E2E_DEVENV` opts in every devenv suite, `crates/e2e`'s included;
+/// `HEPH_E2E_DEVENV_GO_SMOKE=1` only this one, which is what CI's `Test` job
+/// sets on the legs that run it as a Go smoke test.
+fn opted_in() -> bool {
+    std::env::var_os("HEPH_E2E_DEVENV").is_some()
+        || std::env::var_os("HEPH_E2E_DEVENV_GO_SMOKE").is_some_and(|v| v == "1")
+}
+
 macro_rules! skip_unless_opted_in {
     () => {
-        if std::env::var_os("HEPH_E2E_DEVENV").is_none() {
+        if !opted_in() {
             eprintln!(
                 "skipping: set HEPH_E2E_DEVENV=1 to run the devenv suite. It evaluates a real \
                  devenv environment and realises a Go toolchain, which costs minutes the first \

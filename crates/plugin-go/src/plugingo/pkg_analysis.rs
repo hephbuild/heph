@@ -486,6 +486,122 @@ pub(crate) async fn run_go_list(
     factors: &crate::plugingo::factors::Factors,
     module_root: &std::path::Path,
 ) -> anyhow::Result<HashMap<String, GoPackage>> {
+    let stdout = go_list_stdout(import_path, factors, module_root).await?;
+    parse_go_list_reader(stdout.as_slice())
+}
+
+/// [`run_go_list`] for a stdlib package, cached on disk across test processes.
+///
+/// nextest runs every test in its own process, and a provider test that
+/// resolves a package's closure lists ~130 stdlib packages, one `go list`
+/// each: 20–80s a test on a 3-core CI runner, nearly all of it these calls. A
+/// stdlib package's listing depends on the toolchain, the platform and the
+/// build tags, never on the module it is listed from, so it is cached under
+/// `target/` keyed on exactly those. Best-effort: when the cache cannot be read
+/// or written, `go list` runs as before.
+#[cfg(test)]
+pub(crate) async fn run_go_list_stdlib_cached(
+    import_path: &str,
+    factors: &crate::plugingo::factors::Factors,
+    module_root: &std::path::Path,
+) -> anyhow::Result<HashMap<String, GoPackage>> {
+    let Some(path) = stdlib_cache::entry(import_path, factors) else {
+        return run_go_list(import_path, factors, module_root).await;
+    };
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(pkgs) = parse_go_list_reader(bytes.as_slice())
+    {
+        return Ok(pkgs);
+    }
+    let stdout = go_list_stdout(import_path, factors, module_root).await?;
+    let pkgs = parse_go_list_reader(stdout.as_slice())?;
+    stdlib_cache::store(&path, &stdout);
+    Ok(pkgs)
+}
+
+#[cfg(test)]
+pub(crate) mod stdlib_cache {
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    /// Bump when what is stored changes shape.
+    const SCHEMA: &str = "1";
+
+    /// The toolchain's identity, from `go env`: `GOVERSION`, `GOROOT` and
+    /// `GOEXPERIMENT`. `None` when `go` cannot be asked, which turns the cache
+    /// off rather than keying entries on a toolchain nobody identified.
+    fn toolchain() -> Option<&'static str> {
+        static TOOLCHAIN: OnceLock<Option<String>> = OnceLock::new();
+        TOOLCHAIN
+            .get_or_init(|| {
+                let out = std::process::Command::new("go")
+                    .args(["env", "GOVERSION", "GOROOT", "GOEXPERIMENT"])
+                    .env_remove("GOFLAGS")
+                    .output()
+                    .ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8(out.stdout).ok())
+                    .flatten()
+            })
+            .as_deref()
+    }
+
+    /// `plugin-go-golist-stdlib` beside the directory holding the test binary,
+    /// so inside `target/`: shared by every process of that binary (nextest
+    /// runs one per test), never by another checkout, removed by `cargo clean`.
+    fn dir() -> Option<&'static Path> {
+        static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let dir = exe.parent()?.parent()?.join("plugin-go-golist-stdlib");
+            std::fs::create_dir_all(&dir).ok()?;
+            Some(dir)
+        })
+        .as_deref()
+    }
+
+    /// The file holding `import_path`'s listing for this toolchain and
+    /// `factors`, or `None` when the cache is unavailable.
+    pub(crate) fn entry(
+        import_path: &str,
+        factors: &crate::plugingo::factors::Factors,
+    ) -> Option<PathBuf> {
+        let key = [
+            SCHEMA,
+            toolchain()?,
+            &factors.goos,
+            &factors.goarch,
+            &factors.build_tags.join(","),
+            import_path,
+        ]
+        .join("\0");
+        let hash = xxhash_rust::xxh3::xxh3_128(key.as_bytes());
+        Some(dir()?.join(format!("{hash:032x}.json")))
+    }
+
+    /// Writes `stdout` to `path` through a rename, so a concurrent reader sees
+    /// the whole listing or none. A failure only means the next test lists the
+    /// package again.
+    pub(super) fn store(path: &Path, stdout: &[u8]) {
+        let Some(dir) = path.parent() else { return };
+        let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) else {
+            return;
+        };
+        if tmp.write_all(stdout).is_ok() {
+            drop(tmp.persist(path));
+        }
+    }
+}
+
+/// The raw stdout of `go list -json -e -test <import_path>`.
+#[cfg(test)]
+pub(crate) async fn go_list_stdout(
+    import_path: &str,
+    factors: &crate::plugingo::factors::Factors,
+    module_root: &std::path::Path,
+) -> anyhow::Result<Vec<u8>> {
     let mut cmd = tokio::process::Command::new("go");
     cmd.arg("list").arg("-json").arg("-e").arg("-test");
     if !factors.build_tags.is_empty() {
@@ -515,7 +631,7 @@ pub(crate) async fn run_go_list(
         .into());
     }
 
-    parse_go_list_reader(output.stdout.as_slice())
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
