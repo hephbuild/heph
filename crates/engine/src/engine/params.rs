@@ -1,0 +1,689 @@
+//! A target's declared `params`, applied to its spec after `get`.
+//!
+//! The host carries this for every provider (I4): a BUILD file, a cdylib and
+//! an in-process provider all hand back `${param:<name>}` in their config and
+//! never substitute it themselves. Two steps, both only for a target whose
+//! meta declares params:
+//!
+//! - **The address's args** must each be a declared param or an arg the
+//!   provider lists the target with (`TargetMeta::listed_args`, plugin-go's
+//!   `v`), and a param's value must be a [`ParamValue`] (I3). A target with no
+//!   params takes any args, exactly as before.
+//! - **`${param:<name>}`** in the config is replaced by the bound value, or
+//!   the default. Only in a field whose [`DriverField::deferred`] says it is
+//!   data; anywhere else it could choose an edge, an output or a runner, so it
+//!   is refused (I4). A value is inserted verbatim and never re-tokenized as a
+//!   template: [`ParamValue`] holds no `${`, and the string is checked again
+//!   after the substitution in case two pieces join into one.
+//!
+//! A target with no params is never walked, so its config is moved, not
+//! copied, and bash's `${param:offset}` survives in it.
+//!
+//! [`DriverField::deferred`]: hplugin::driver::DriverField::deferred
+
+use hcore::htvalue::Value;
+use hcore::template::{self, Piece, Ref};
+use hmodel::htaddr::{Addr, InvalidParamValue, ParamName, ParamValue};
+use hplugin::driver::DriverSchema;
+use hplugin::provider::{TargetMeta, TargetSpec};
+use std::fmt;
+
+/// The kind `${param:<name>}` is written with.
+pub const PARAM_KIND: &str = "param";
+
+/// What every claimed reference starts with: the cheap pre-scan.
+const PARAM_OPEN: &str = "${param:";
+
+/// Why a target's params refused its address or its config. Matched by type,
+/// never by text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParamError {
+    /// The address binds an arg that is neither a declared param nor an arg
+    /// the provider lists the target with.
+    #[error(
+        "{addr}: `{arg}` is not a param of this target; it declares {}",
+        Names(declared)
+    )]
+    UndeclaredArg {
+        addr: Addr,
+        arg: String,
+        declared: Vec<ParamName>,
+    },
+    /// The address binds a declared param to a value that is not a
+    /// [`ParamValue`].
+    #[error("{addr}: param `{param}`: {source}")]
+    InvalidValue {
+        addr: Addr,
+        param: ParamName,
+        #[source]
+        source: InvalidParamValue,
+    },
+    /// `${param:…}` in a field that does not take one: it would let a value
+    /// choose an edge, an output or a runner (I4). Also a reference inside a
+    /// map key, or nested inside another `${…}`.
+    #[error(
+        "{addr}: `{field}` holds `{reference}`, and a param can only be substituted into a \
+         field that takes deferred values; `{field}` shapes the target"
+    )]
+    NotDeferrable {
+        addr: Addr,
+        field: String,
+        reference: String,
+    },
+    /// `${param:<name>}` names no declared param.
+    #[error(
+        "{addr}: `{field}` references `${{param:{name}}}`, which is not a param of this target; \
+         it declares {}",
+        Names(declared)
+    )]
+    UndeclaredRef {
+        addr: Addr,
+        field: String,
+        name: String,
+        declared: Vec<ParamName>,
+    },
+    /// Substituting joined a value with the text around it into a new `${…}`
+    /// (a value ending in `$` before a literal `{`). A value never re-enters
+    /// templating (I4).
+    #[error(
+        "{addr}: `{field}`: substituting {} would form a new `${{…}}` reference; a param's \
+         value is never templated",
+        Names(params)
+    )]
+    Retemplated {
+        addr: Addr,
+        field: String,
+        params: Vec<ParamName>,
+    },
+}
+
+/// `` `a`, `b` `` for a list of names, or "no params".
+struct Names<'a>(&'a [ParamName]);
+
+impl fmt::Display for Names<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("no params");
+        }
+        for (i, n) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "`{n}`")?;
+        }
+        Ok(())
+    }
+}
+
+/// Check `spec.addr`'s args against `meta`'s params, and substitute
+/// `${param:…}` into the config. `schema` is asked for the driver's schema
+/// only once a reference has been found.
+///
+/// Returns `spec` itself, untouched and uncopied, when `meta` declares no
+/// params.
+pub(crate) fn apply(
+    mut spec: TargetSpec,
+    meta: Option<&TargetMeta>,
+    schema: impl FnOnce(&str) -> Option<DriverSchema>,
+) -> Result<TargetSpec, ParamError> {
+    let Some(meta) = meta.filter(|m| !m.params.is_empty()) else {
+        return Ok(spec);
+    };
+    check_args(&spec.addr, meta)?;
+    if !spec
+        .config
+        .iter()
+        .any(|(k, v)| k.contains(PARAM_OPEN) || mentions(v))
+    {
+        return Ok(spec);
+    }
+
+    let schema = schema(&spec.driver);
+    let ctx = Ctx {
+        addr: &spec.addr,
+        meta,
+    };
+    // Sorted, so which of two bad fields is reported never depends on hash
+    // order.
+    let mut keys: Vec<&String> = spec
+        .config
+        .iter()
+        .filter(|(k, v)| k.contains(PARAM_OPEN) || mentions(v))
+        .map(|(k, _)| k)
+        .collect();
+    keys.sort_unstable();
+    let mut edits: Vec<(String, Value)> = Vec::new();
+    for key in keys {
+        if let Some(r) = claimed_in(key) {
+            return Err(ctx.not_deferrable(key, r));
+        }
+        let deferrable = schema
+            .as_ref()
+            .and_then(|s| s.fields.iter().find(|f| f.name == *key))
+            .is_some_and(|f| f.deferred);
+        if let Some(v) = spec.config.get(key)
+            && let Some(new) = ctx.value(v, key, deferrable)?
+        {
+            edits.push((key.clone(), new));
+        }
+    }
+    for (k, v) in edits {
+        spec.config.insert(k, v);
+    }
+    Ok(spec)
+}
+
+/// Every arg is a declared param with a valid value, or a listed arg.
+fn check_args(addr: &Addr, meta: &TargetMeta) -> Result<(), ParamError> {
+    for (k, v) in &addr.args {
+        if let Some((name, _)) = meta.params.get_key_value(k.as_str()) {
+            ParamValue::check(v).map_err(|rule| ParamError::InvalidValue {
+                addr: addr.clone(),
+                param: name.clone(),
+                source: InvalidParamValue {
+                    value: v.clone(),
+                    rule,
+                },
+            })?;
+        } else if !meta.listed_args.contains(k.as_str()) {
+            return Err(ParamError::UndeclaredArg {
+                addr: addr.clone(),
+                arg: k.clone(),
+                declared: meta.params.keys().cloned().collect(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether any string under `v`, map keys included, holds `${param:`.
+fn mentions(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains(PARAM_OPEN),
+        Value::List(items) => items.iter().any(mentions),
+        Value::Map(m) => m.iter().any(|(k, v)| k.contains(PARAM_OPEN) || mentions(v)),
+        _ => false,
+    }
+}
+
+/// Whether `r` is heph's: `${param:<name>}` with a well-formed name. Any other
+/// spelling (`${param:0:3}`, `${param:-x}`) is somebody else's text.
+fn claims(r: &Ref<'_>) -> bool {
+    r.kind == Some(PARAM_KIND) && ParamName::is_valid(r.arg)
+}
+
+/// The first `${param:<name>}` anywhere in `s`, nested inside another `${…}`
+/// or not, by its text: for the places nothing is substituted (a map key, the
+/// inside of another reference).
+fn claimed_in(s: &str) -> Option<&str> {
+    let mut rest = s;
+    while let Some(at) = rest.find(PARAM_OPEN) {
+        let from = rest.get(at..).unwrap_or_default();
+        let body = from.get(PARAM_OPEN.len()..).unwrap_or_default();
+        if let Some(end) = body.find('}')
+            && ParamName::is_valid(body.get(..end).unwrap_or_default())
+        {
+            return from.get(..PARAM_OPEN.len() + end + 1);
+        }
+        rest = body;
+    }
+    None
+}
+
+struct Ctx<'a> {
+    addr: &'a Addr,
+    meta: &'a TargetMeta,
+}
+
+impl Ctx<'_> {
+    fn not_deferrable(&self, field: &str, reference: &str) -> ParamError {
+        ParamError::NotDeferrable {
+            addr: self.addr.clone(),
+            field: field.to_owned(),
+            reference: reference.to_owned(),
+        }
+    }
+
+    /// `v` with its references substituted, or `None` when nothing changed.
+    fn value(&self, v: &Value, path: &str, deferrable: bool) -> Result<Option<Value>, ParamError> {
+        match v {
+            Value::String(s) if s.contains(PARAM_OPEN) => {
+                Ok(self.string(s, path, deferrable)?.map(Value::String))
+            }
+            Value::List(items) => {
+                let mut out: Option<Vec<Value>> = None;
+                for (i, item) in items.iter().enumerate() {
+                    if !mentions(item) {
+                        continue;
+                    }
+                    if let Some(new) = self.value(item, &format!("{path}[{i}]"), deferrable)? {
+                        let out = out.get_or_insert_with(|| items.clone());
+                        if let Some(slot) = out.get_mut(i) {
+                            *slot = new;
+                        }
+                    }
+                }
+                Ok(out.map(Value::List))
+            }
+            Value::Map(m) => {
+                let mut keys: Vec<&String> = m
+                    .iter()
+                    .filter(|(k, v)| k.contains(PARAM_OPEN) || mentions(v))
+                    .map(|(k, _)| k)
+                    .collect();
+                keys.sort_unstable();
+                let mut out: Option<std::collections::HashMap<String, Value>> = None;
+                for k in keys {
+                    let at = format!("{path}.{k}");
+                    // A key is never substituted: an env var's name, a dep's
+                    // label, is shape.
+                    if let Some(r) = claimed_in(k) {
+                        return Err(self.not_deferrable(&at, r));
+                    }
+                    if let Some(item) = m.get(k)
+                        && let Some(new) = self.value(item, &at, deferrable)?
+                    {
+                        out.get_or_insert_with(|| m.clone()).insert(k.clone(), new);
+                    }
+                }
+                Ok(out.map(Value::Map))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `s` with its `${param:…}` substituted, or `None` when it claims none.
+    fn string(&self, s: &str, field: &str, deferrable: bool) -> Result<Option<String>, ParamError> {
+        // An unterminated `${` is not a template: a shell program's business,
+        // reproduced as it is, as the deferred walk does.
+        let Ok(pieces) = template::parse(s) else {
+            return Ok(None);
+        };
+        // A reference inside one heph does not claim — `${src://p:t@x=${param:v}}`
+        // would let a value choose an edge, and `${A:-${param:v}}` would reach
+        // the driver unsubstituted.
+        for p in &pieces {
+            if let Piece::Ref(r) = p
+                && !claims(r)
+                && let Some(inner) = r.raw.get(2..).and_then(claimed_in)
+            {
+                return Err(self.not_deferrable(field, inner));
+            }
+        }
+        let Some(first) = pieces.iter().find_map(|p| match p {
+            Piece::Ref(r) if claims(r) => Some(r),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        if !deferrable {
+            return Err(self.not_deferrable(field, first.raw));
+        }
+
+        let mut out = String::with_capacity(s.len());
+        // The references left in place, in order: what the result must
+        // tokenize back to.
+        let mut kept: Vec<&str> = Vec::new();
+        let mut substituted: Vec<ParamName> = Vec::new();
+        for p in &pieces {
+            match p {
+                Piece::Text(t) => out.push_str(t),
+                // A driver option is somebody else's text: `$$` byte for byte.
+                Piece::Escape => out.push_str("$$"),
+                Piece::Ref(r) if claims(r) => {
+                    let Some((name, decl)) = self.meta.params.get_key_value(r.arg) else {
+                        return Err(ParamError::UndeclaredRef {
+                            addr: self.addr.clone(),
+                            field: field.to_owned(),
+                            name: r.arg.to_owned(),
+                            declared: self.meta.params.keys().cloned().collect(),
+                        });
+                    };
+                    let bound = self.addr.args.get(r.arg).map(String::as_str);
+                    match bound.or(decl.default.as_ref().map(ParamValue::as_str)) {
+                        Some(v) => {
+                            out.push_str(v);
+                            substituted.push(name.clone());
+                        }
+                        // A required param the address leaves unbound: a
+                        // family, refused when its def is resolved. `get`
+                        // returns it with the reference in place.
+                        None => {
+                            out.push_str(r.raw);
+                            kept.push(r.raw);
+                        }
+                    }
+                }
+                Piece::Ref(r) => {
+                    out.push_str(r.raw);
+                    kept.push(r.raw);
+                }
+            }
+        }
+
+        let same = template::parse(&out).is_ok_and(|after| {
+            after
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Ref(r) => Some(r.raw),
+                    _ => None,
+                })
+                .eq(kept.iter().copied())
+        });
+        if !same {
+            return Err(ParamError::Retemplated {
+                addr: self.addr.clone(),
+                field: field.to_owned(),
+                params: substituted,
+            });
+        }
+        Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hcore::htvalue::signature::ParamType;
+    use hplugin::driver::DriverField;
+    use hplugin::provider::MetaDecl;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn s(v: &str) -> Value {
+        Value::String(v.to_owned())
+    }
+
+    fn spec(addr: &str, config: &[(&str, Value)]) -> TargetSpec {
+        TargetSpec {
+            addr: hmodel::htaddr::parse_addr(addr).expect("addr"),
+            driver: "d".to_owned(),
+            config: config
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+            labels: Vec::new(),
+            transitive: Default::default(),
+            approval: Default::default(),
+            source: None,
+        }
+    }
+
+    fn meta(params: &[(&str, Option<&str>)]) -> TargetMeta {
+        TargetMeta::check(&MetaDecl {
+            params: params
+                .iter()
+                .map(|(n, d)| ((*n).to_owned(), d.map(str::to_owned)))
+                .collect(),
+            ..MetaDecl::default()
+        })
+        .expect("valid meta")
+        .meta
+        .expect("declares params")
+    }
+
+    /// `run` and `env` take a param; `deps` and `out` do not.
+    fn schema(_driver: &str) -> Option<DriverSchema> {
+        let f = |name: &str, deferred| DriverField {
+            deferred,
+            ..DriverField::new(name, ParamType::String, "", false)
+        };
+        Some(DriverSchema {
+            fields: vec![
+                f("run", true),
+                f("env", true),
+                f("deps", false),
+                f("out", false),
+            ],
+            accepts_deferred: false,
+        })
+    }
+
+    fn run_of(spec: &TargetSpec) -> &Value {
+        spec.config.get("run").expect("run")
+    }
+
+    /// No params: no walk, no schema, and the config is the provider's own
+    /// allocation, moved rather than cloned; args pass through (I3).
+    #[test]
+    fn get_without_params_returns_shared_config() {
+        let sp = spec(
+            "//p:t@goos=linux",
+            &[
+                ("run", s("echo ${param:offset}")),
+                ("deps", s("${param:x}")),
+            ],
+        );
+        let before = std::ptr::from_ref(run_of(&sp));
+        let asked = AtomicUsize::new(0);
+        let schema = |_: &str| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            None
+        };
+        let out = apply(sp, None, schema).expect("no params, no check");
+        assert!(std::ptr::eq(before, run_of(&out)), "config was copied");
+        assert_eq!(run_of(&out), &s("echo ${param:offset}"));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        // A meta without params (a doc only) is the same.
+        let doc_only = TargetMeta::check(&MetaDecl {
+            doc: Some("Title".to_owned()),
+            ..MetaDecl::default()
+        })
+        .expect("valid")
+        .meta
+        .expect("a doc");
+        let sp = spec("//p:t@goos=linux", &[("run", s("${param:offset}"))]);
+        let before = std::ptr::from_ref(run_of(&sp));
+        let out = apply(sp, Some(&doc_only), |_| None).expect("no params");
+        assert!(std::ptr::eq(before, run_of(&out)));
+    }
+
+    /// Params with no reference in the config: checked, not walked, and the
+    /// schema is never built.
+    #[test]
+    fn params_without_references_never_ask_the_schema() {
+        let m = meta(&[("port", Some("1"))]);
+        let sp = spec("//p:t@port=2", &[("run", s("echo ${OUT}"))]);
+        let before = std::ptr::from_ref(run_of(&sp));
+        let out = apply(sp, Some(&m), |_| panic!("schema built for nothing")).expect("ok");
+        assert!(std::ptr::eq(before, run_of(&out)));
+    }
+
+    #[test]
+    fn substitutes_bound_then_default_and_leaves_other_text() {
+        let m = meta(&[("port", Some("2345")), ("name", Some("x"))]);
+        let cfg = [
+            (
+                "run",
+                Value::List(vec![
+                    s("serve --port=${param:port} ${param:0:3} $$ ${OUT}"),
+                    s("${param:name}"),
+                ]),
+            ),
+            (
+                "env",
+                Value::Map([("PORT".to_owned(), s("${param:port}"))].into()),
+            ),
+        ];
+        let out = apply(spec(r#"//p:t@name="a|b c""#, &cfg), Some(&m), schema).expect("ok");
+        assert_eq!(
+            run_of(&out),
+            &Value::List(vec![
+                s("serve --port=2345 ${param:0:3} $$ ${OUT}"),
+                s("a|b c"),
+            ])
+        );
+        assert_eq!(
+            out.config.get("env"),
+            Some(&Value::Map([("PORT".to_owned(), s("2345"))].into()))
+        );
+    }
+
+    /// A required param left unbound keeps its reference: `get` returns a
+    /// family as it is, and its def is refused later.
+    #[test]
+    fn an_unbound_required_param_keeps_its_reference() {
+        let m = meta(&[("test", None)]);
+        let out = apply(
+            spec("//p:t", &[("run", s("go test -run ${param:test}"))]),
+            Some(&m),
+            schema,
+        )
+        .expect("ok");
+        assert_eq!(run_of(&out), &s("go test -run ${param:test}"));
+    }
+
+    #[test]
+    fn params_declared_only() {
+        let m = meta(&[("port", Some("1"))]);
+        let err = apply(spec("//p:t@goos=linux", &[]), Some(&m), schema)
+            .err()
+            .expect("undeclared");
+        assert!(
+            matches!(&err, ParamError::UndeclaredArg { arg, declared, .. }
+                if arg == "goos" && declared.iter().map(ParamName::as_str).eq(["port"])),
+            "{err:?}"
+        );
+
+        // A listed arg is the provider's own.
+        let listed = TargetMeta::check(&MetaDecl {
+            params: vec![("port".to_owned(), Some("1".to_owned()))],
+            listed_args: vec!["v".to_owned()],
+            ..MetaDecl::default()
+        })
+        .expect("valid")
+        .meta
+        .expect("params");
+        apply(spec("//p:t@v=x", &[]), Some(&listed), schema).expect("a listed arg");
+    }
+
+    /// The spec's adversarial table, through an address arg.
+    #[test]
+    fn param_value_rules_refused_at_get() {
+        use hmodel::htaddr::ParamValueRule as R;
+        let m = meta(&[("v", Some("1"))]);
+        let long = "a".repeat(65_537);
+        for (value, rule) in [
+            ("\u{7}", R::ControlOrFormat),
+            ("\u{202e}", R::ControlOrFormat),
+            (long.as_str(), R::TooLong),
+            ("${src://x:y}", R::TemplateOpen),
+            ("${param:z}", R::TemplateOpen),
+            ("${resource:cpu}", R::TemplateOpen),
+            ("-k foo", R::LeadingDash),
+            ("--rootdir=/", R::LeadingDash),
+            ("", R::Empty),
+        ] {
+            let mut sp = spec("//p:t", &[("run", s("${param:v}"))]);
+            sp.addr = Addr::new(
+                sp.addr.package.clone(),
+                sp.addr.name.clone(),
+                [("v".to_owned(), value.to_owned())].into(),
+            );
+            let err = apply(sp, Some(&m), schema).err().expect(value);
+            assert!(
+                matches!(&err, ParamError::InvalidValue { source, .. } if source.rule == rule),
+                "{value:?}: {err:?}"
+            );
+        }
+        for value in ["a\\b", "a,b", "a b", "a|b", "a@b", "a=b"] {
+            let mut sp = spec("//p:t", &[("run", s("${param:v}"))]);
+            sp.addr = Addr::new(
+                sp.addr.package.clone(),
+                sp.addr.name.clone(),
+                [("v".to_owned(), value.to_owned())].into(),
+            );
+            let out = apply(sp, Some(&m), schema).expect(value);
+            assert_eq!(run_of(&out), &s(value));
+        }
+    }
+
+    #[test]
+    fn param_ref_only_in_deferrable_fields() {
+        let m = meta(&[("x", Some("1"))]);
+        for (field, v) in [
+            ("deps", s("//a:${param:x}")),
+            ("out", Value::List(vec![s("${param:x}.txt")])),
+            ("runner", s("//r:${param:x}")),
+            ("unknown", s("${param:x}")),
+        ] {
+            let err = apply(spec("//p:t", &[(field, v)]), Some(&m), schema)
+                .err()
+                .expect(field);
+            assert!(
+                matches!(&err, ParamError::NotDeferrable { field: f, reference, .. }
+                    if f.starts_with(field) && reference == "${param:x}"),
+                "{field}: {err:?}"
+            );
+        }
+        // An unknown driver has no deferrable field.
+        let err = apply(spec("//p:t", &[("run", s("${param:x}"))]), Some(&m), |_| {
+            None
+        })
+        .err()
+        .expect("no schema");
+        assert!(matches!(err, ParamError::NotDeferrable { .. }));
+        // A map key, and a reference nested inside another, are refused in a
+        // deferrable field too.
+        for v in [
+            Value::Map([("${param:x}".to_owned(), s("v"))].into()),
+            s("${src://a:b@v=${param:x}}"),
+            s("${FOO:-${param:x}}"),
+        ] {
+            let err = apply(spec("//p:t", &[("env", v.clone())]), Some(&m), schema)
+                .err()
+                .expect("not substituted");
+            assert!(
+                matches!(err, ParamError::NotDeferrable { .. }),
+                "{v:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn param_undeclared_reference() {
+        let m = meta(&[("x", Some("1"))]);
+        let err = apply(
+            spec("//p:t", &[("run", s("${param:nope}"))]),
+            Some(&m),
+            schema,
+        )
+        .err()
+        .expect("undeclared");
+        assert!(
+            matches!(&err, ParamError::UndeclaredRef { name, .. } if name == "nope"),
+            "{err:?}"
+        );
+    }
+
+    /// Two values that each hold no `${` can still join one: `a$` before a
+    /// literal `{…}`, or before a value starting with `{`.
+    #[test]
+    fn param_value_never_retemplated() {
+        let m = meta(&[("a", Some("x$")), ("b", Some("{read://p:q}"))]);
+        for run in ["${param:a}{read://p:q}", "${param:a}${param:b}"] {
+            let err = apply(spec("//p:t", &[("run", s(run))]), Some(&m), schema)
+                .err()
+                .expect(run);
+            assert!(
+                matches!(err, ParamError::Retemplated { .. }),
+                "{run}: {err:?}"
+            );
+        }
+        // Apart, the same values are inserted verbatim.
+        let out = apply(
+            spec("//p:t", &[("run", s("${param:a} ${param:b}"))]),
+            Some(&m),
+            schema,
+        )
+        .expect("ok");
+        assert_eq!(run_of(&out), &s("x$ {read://p:q}"));
+    }
+
+    #[test]
+    fn claimed_in_finds_only_well_formed_names() {
+        assert_eq!(claimed_in("a ${param:0:3} ${param:x}"), Some("${param:x}"));
+        assert_eq!(claimed_in("${param:-x} ${param:X}"), None);
+        assert_eq!(claimed_in("${param:"), None);
+    }
+}
