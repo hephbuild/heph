@@ -236,7 +236,7 @@ impl Engine {
         let owners: Vec<PkgBuf> = PkgBuf::from(dir).parent_packages().collect();
         live(&rs)?;
 
-        let mut out = Out::default();
+        let mut out = Out::new(explain);
 
         // 1. Owners.
         let listings = futures::future::join_all(
@@ -915,16 +915,31 @@ struct Target<'a> {
     applied: usize,
 }
 
-#[derive(Default)]
 struct Out {
     rows: Vec<Row>,
     skipped: Vec<Skipped>,
     with_entries: usize,
+    /// Whether the call explains: without it, [`Out::explain`] collects
+    /// nothing (a codeLens request per keystroke pays for no reasons).
+    explaining: bool,
     explained: Vec<ExplainTarget>,
 }
 
 impl Out {
+    fn new(explaining: bool) -> Self {
+        Self {
+            rows: Vec::new(),
+            skipped: Vec::new(),
+            with_entries: 0,
+            explaining,
+            explained: Vec::new(),
+        }
+    }
+
     fn explain(&mut self, addr: &Addr, reason: ExplainReason) {
+        if !self.explaining {
+            return;
+        }
         self.explained.push(ExplainTarget {
             addr: addr.clone(),
             reason,
@@ -1255,6 +1270,23 @@ mod tests {
         assert_eq!(names, [r"\xff\xfe", r"b\x80c"]);
         // Not explained: nothing collected.
         assert_eq!(pick(fold, "caf\u{FFFD}_test.go", false), (None, Vec::new()));
+    }
+
+    /// A call that does not explain collects no reasons: no address is
+    /// cloned for a target that did not attach (codeLens asks per edit).
+    #[test]
+    fn explain_collects_only_when_asked() -> anyhow::Result<()> {
+        let addr = hmodel::htaddr::parse_addr("//p:t")?;
+        let mut quiet = Out::new(false);
+        quiet.explain(&addr, ExplainReason::GlobNoMatch);
+        quiet.explain(&addr, ExplainReason::GetFailed);
+        assert!(quiet.explained.is_empty());
+        assert_eq!(quiet.explained.capacity(), 0, "nothing allocated");
+
+        let mut asked = Out::new(true);
+        asked.explain(&addr, ExplainReason::GlobNoMatch);
+        assert_eq!(asked.explained.len(), 1);
+        Ok(())
     }
 
     #[test]
