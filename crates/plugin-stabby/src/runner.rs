@@ -82,9 +82,15 @@ impl ExecRunner for PluginRunner {
             .await;
         match RunnerReply::decode(&reply)? {
             RunnerReply::Ok(rewrite) => Ok(rewrite),
-            // The plugin's own message, raised here unchanged so a failure reads
-            // the same whether the runner is builtin or exported.
-            RunnerReply::Err(msg) => Err(anyhow::anyhow!(msg)),
+            // The plugin's wire error, decoded as any is: its typed error as
+            // itself and its own chain rebuilt frame for frame, so a failure
+            // reads the same whether the runner is builtin or exported.
+            RunnerReply::Err(error) => Err(plugin_abi::convert::error_from_bytes(
+                &error,
+                hplugin::diagnostic::Stage::Run,
+                None,
+                None,
+            )),
         }
     }
 
@@ -102,5 +108,97 @@ impl ExecRunner for PluginRunner {
                 "plugin exec runner panicked during shutdown"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PluginRunner;
+    use crate::abi::StableRunner;
+    use crate::vtable::dynify;
+    use hexecrunner::SpecRewrite;
+    use hexecrunner::registry::{ExecRunner, RunnerCtx};
+    use hexecrunner::wire::RunnerReply;
+    use stabby::future::DynFutureUnsync as DynFuture;
+    use stabby::vec::Vec as SVec;
+
+    /// A plugin runner that answers every `prepare` with `reply`.
+    struct Replies(RunnerReply);
+
+    impl StableRunner for Replies {
+        extern "C" fn prepare<'a>(&'a self, _req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            let bytes = SVec::from(self.0.encode().as_slice());
+            dynify(stabby::boxed::Box::new(async move { bytes }))
+        }
+        extern "C" fn supplies_environment(&self) -> bool {
+            false
+        }
+        extern "C" fn shutdown(&self) {}
+    }
+
+    fn rewrite() -> SpecRewrite {
+        SpecRewrite {
+            program: "/bin/true".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: "/".into(),
+        }
+    }
+
+    fn prepare(reply: RunnerReply) -> anyhow::Result<SpecRewrite> {
+        let runner = PluginRunner::new("r".into(), dynify(stabby::boxed::Box::new(Replies(reply))));
+        let config = serde_json::Value::Null;
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx {
+            addr: "//tools:runner",
+            fingerprint: "f",
+            config: &config,
+            ctoken: &ctoken,
+            tty: false,
+        };
+        futures::executor::block_on(runner.prepare(&ctx, rewrite()))
+    }
+
+    /// A plugin runner's error comes back as its wire error's frames, one
+    /// context each (the empty one included), not one joined text; a cancel
+    /// as a cancel; its rewrite, whole.
+    #[test]
+    fn a_plugin_runners_reply_crosses_frame_for_frame() {
+        let sent = anyhow::anyhow!("io: refused")
+            .context("")
+            .context("a: b")
+            .context("outer");
+        let texts = |e: &anyhow::Error| -> Vec<String> {
+            hcore::hmemoizer::frames(e)
+                .iter()
+                .map(|f| f.error().to_string())
+                .collect()
+        };
+        let err = prepare(RunnerReply::Err(plugin_abi::convert::error_bytes(&sent)))
+            .expect_err("the runner failed");
+        assert_eq!(texts(&err), ["outer", "a: b", "", "io: refused"]);
+
+        let cancelled = anyhow::Error::new(hplugin::error::CancelledError).context("pulling x");
+        let err = prepare(RunnerReply::Err(plugin_abi::convert::error_bytes(
+            &cancelled,
+        )))
+        .expect_err("the runner was cancelled");
+        assert!(hplugin::error::is_cancelled(&err), "{err:#}");
+
+        assert_eq!(
+            prepare(RunnerReply::Ok(rewrite())).expect("the runner answered"),
+            rewrite()
+        );
+    }
+
+    /// An error reply with no bytes decodes as an empty wire error: still a
+    /// failure, never a success, and it says that nothing was said. Bytes
+    /// that do not decode are a failure too.
+    #[test]
+    fn an_error_reply_with_no_frame_is_an_unspecified_error() {
+        let err = prepare(RunnerReply::Err(vec![])).expect_err("an Err is a failure");
+        assert_eq!(err.to_string(), plugin_abi::convert::UNSPECIFIED_ERROR);
+
+        prepare(RunnerReply::Err(vec![0xff])).expect_err("garbage is a failure");
     }
 }

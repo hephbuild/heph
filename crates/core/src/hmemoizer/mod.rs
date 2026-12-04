@@ -486,15 +486,13 @@ impl fmt::Display for SharedAnyhow {
 }
 
 /// Write `e`'s cause chain as anyhow's alternate `{:#}` does — each frame's
-/// `Display`, joined with `": "` — but writing each cause's text once.
+/// `Display`, joined with `": "` — but without the empty frames.
 ///
-/// - A frame with an empty `Display` is data riding the chain (a context
-///   carrying a failure's artifacts), not a cause; `{:#}` would render it as a
-///   stray `: :`.
-/// - A frame whose `Display` already ends with its source's (most of
-///   object_store's errors: `"Error performing token request: {source}"`) is
-///   cut back to its own part, so a cause four layers down is not printed four
-///   times. See [`chain_frames`].
+/// A frame with an empty `Display` is data riding the chain (a context carrying
+/// a failure's artifacts), not a cause; `{:#}` would render it as a stray `: :`.
+/// Every other frame is written whole: a frame whose `Display` already embeds
+/// its source's text (most of object_store's errors) repeats it, as `{:#}`
+/// does. See [`chain_frames`].
 pub fn write_chain(f: &mut dyn fmt::Write, e: &anyhow::Error) -> fmt::Result {
     for (i, frame) in chain_frames(e).iter().enumerate() {
         if i > 0 {
@@ -505,49 +503,14 @@ pub fn write_chain(f: &mut dyn fmt::Write, e: &anyhow::Error) -> fmt::Result {
     Ok(())
 }
 
-/// `e`'s cause chain as [`write_chain`] writes it, one entry per cause: empty
-/// frames dropped, and each frame cut back to its own part when it ends with
-/// its source's text. The cut is taken only at a `": "` or `" - "` separator,
-/// so a frame that merely ends in the same letters (`non-ASCII` over `ASCII`)
-/// keeps its text. For a renderer that filters causes before joining them.
+/// `e`'s cause chain as [`write_chain`] writes it, one entry per cause, each
+/// frame whole: only the empty frames are dropped. For a renderer that filters
+/// causes before joining them.
 pub fn chain_frames(e: &anyhow::Error) -> Vec<String> {
-    let frames: Vec<String> = e
-        .chain()
+    e.chain()
         .map(|c| c.to_string())
         .filter(|s| !s.is_empty())
-        .collect();
-    frames
-        .iter()
-        .enumerate()
-        .filter_map(|(i, frame)| {
-            let own = match frames.get(i + 1) {
-                Some(next) => own_part(frame, next),
-                None => frame,
-            };
-            (!own.is_empty()).then(|| own.to_owned())
-        })
         .collect()
-}
-
-/// `frame` without a trailing copy of its source's text `next`, and without the
-/// separator before that copy. `frame` itself when it does not end that way.
-fn own_part<'a>(frame: &'a str, next: &str) -> &'a str {
-    let Some(head) = frame.strip_suffix(next) else {
-        return frame;
-    };
-    if head.trim_end().is_empty() {
-        return "";
-    }
-    // The separator is followed by whitespace in every embedding error seen
-    // (`"{own}: {source}"`, object_store's `"{own} - {source}"`); without it,
-    // `-`/`:` is more likely part of a word or a number.
-    if !head.ends_with(char::is_whitespace) {
-        return frame;
-    }
-    match head.trim_end().strip_suffix([':', '-']) {
-        Some(own) => own.trim_end(),
-        None => frame,
-    }
 }
 
 /// [`write_chain`] into a `String`.
@@ -595,6 +558,154 @@ pub fn downcast_chain_ref<T: std::error::Error + Send + Sync + 'static>(
         }
         cur = &cur.downcast_ref::<SharedAnyhow>()?.0;
     }
+}
+
+// ---- The error walker ----
+//
+// One walk over an error, which every classifier and renderer uses, so none of
+// them sees a memoizer-shared error as one flattened frame: the anyhow chain,
+// then into a `SharedAnyhow`'s inner error (it has no `source()`, see above),
+// then a `MultiError`'s members in input order.
+
+/// Errors from a concurrent fanout, kept apart when `RequestState::fail_fast`
+/// is disabled. Each inner error is rendered with anyhow's alternate `{:#}` so
+/// the full context chain shows up. The walker visits the members, in order.
+#[derive(Debug)]
+pub struct MultiError(pub Vec<anyhow::Error>);
+
+impl fmt::Display for MultiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{} errors:", self.0.len())?;
+        for (i, e) in self.0.iter().enumerate() {
+            writeln!(f, "  [{}] {:#}", i, e)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for MultiError {}
+
+/// `e` one level down, behind the same transparent adapter a shared memoizer
+/// error rides. A typed context added over the result is then the only context
+/// of its type on its level, which is what lets [`ErrorFrame::downcast_ref`] tell
+/// two of them apart (anyhow's own downcast finds only the outermost one of a
+/// type on a level). `Display` and `{:#}` read as before; typed lookups go
+/// through [`downcast_chain_ref`] or the walker, which both descend into it.
+pub fn nest(e: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(SharedAnyhow(Arc::new(e)))
+}
+
+/// One error the walker visits: a frame of an anyhow chain (a context, the
+/// error it wraps, or one of that error's `source()`s).
+#[derive(Clone, Copy)]
+pub struct ErrorFrame<'a> {
+    /// The anyhow error whose chain holds `item`.
+    level: &'a anyhow::Error,
+    item: &'a (dyn std::error::Error + 'static),
+}
+
+impl<'a> ErrorFrame<'a> {
+    /// The frame as an error: its `Display` is the frame's own text.
+    pub fn error(&self) -> &'a (dyn std::error::Error + 'static) {
+        self.item
+    }
+
+    /// The frame as a `T`, whether `T` is the error itself, one of its
+    /// sources, or a context added with `.context(T)`.
+    ///
+    /// A context frame is a private anyhow type that std's downcast cannot see
+    /// through; anyhow's downcast on the frame's level can, but answers for
+    /// the outermost `T` on the level. So the answer counts only when it lies
+    /// inside this frame's own object, which is where anyhow stores a context.
+    /// A level holds at most one `T` the walker must tell apart when the code
+    /// that adds it goes through [`nest`] first (the engine's stage frames do).
+    pub fn downcast_ref<T: std::error::Error + Send + Sync + 'static>(&self) -> Option<&'a T> {
+        if let Some(t) = self.item.downcast_ref::<T>() {
+            return Some(t);
+        }
+        let t = self.level.downcast_ref::<T>()?;
+        let start = std::ptr::from_ref(self.item).cast::<u8>().addr();
+        let end = start + std::mem::size_of_val(self.item);
+        let at = std::ptr::from_ref(t).addr();
+        (at >= start && at + std::mem::size_of::<T>() <= end).then_some(t)
+    }
+}
+
+impl fmt::Debug for ErrorFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ErrorFrame")
+            .field(&self.item.to_string())
+            .finish()
+    }
+}
+
+/// `e`'s frames, outermost first, with each shared memoizer error replaced by
+/// its inner error's frames. A [`MultiError`] is one frame here (its members
+/// are not visited): the text a renderer joins.
+pub fn frames(e: &anyhow::Error) -> Vec<ErrorFrame<'_>> {
+    let mut out = Vec::new();
+    push_frames(e, &mut out);
+    out
+}
+
+fn push_frames<'a>(level: &'a anyhow::Error, out: &mut Vec<ErrorFrame<'a>>) {
+    for item in level.chain() {
+        match item.downcast_ref::<SharedAnyhow>() {
+            Some(shared) => push_frames(&shared.0, out),
+            None => out.push(ErrorFrame { level, item }),
+        }
+    }
+}
+
+/// Visit every frame of `e` in walk order: [`frames`]' order, and after a
+/// [`MultiError`] frame, each member's frames in the members' order. Stops at
+/// the first `Break`.
+///
+/// It descends into an anyhow error only where one is held by a
+/// [`SharedAnyhow`] or a [`MultiError`]. An anyhow error that rides as another
+/// error's std `source()` (a `TargetFailure`'s cause, starlark's wrapper) is
+/// walked as plain std frames: its root object is found, but a typed
+/// *context* in it is not. Look in such an error directly (a
+/// `TargetFailure`'s `source`).
+pub fn walk<'a, B>(
+    e: &'a anyhow::Error,
+    visit: &mut dyn FnMut(ErrorFrame<'a>) -> std::ops::ControlFlow<B>,
+) -> std::ops::ControlFlow<B> {
+    for item in e.chain() {
+        if let Some(shared) = item.downcast_ref::<SharedAnyhow>() {
+            walk(&shared.0, visit)?;
+            continue;
+        }
+        visit(ErrorFrame { level: e, item })?;
+        if let Some(multi) = item.downcast_ref::<MultiError>() {
+            for member in &multi.0 {
+                walk(member, visit)?;
+            }
+        }
+    }
+    std::ops::ControlFlow::Continue(())
+}
+
+/// The first `T` in walk order: the outermost one.
+pub fn find<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> Option<&T> {
+    walk(e, &mut |f| match f.downcast_ref::<T>() {
+        Some(t) => std::ops::ControlFlow::Break(t),
+        None => std::ops::ControlFlow::Continue(()),
+    })
+    .break_value()
+}
+
+/// The last `T` in walk order: the innermost one (within the last member of a
+/// [`MultiError`] that holds any).
+pub fn innermost<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> Option<&T> {
+    let mut found = None;
+    let std::ops::ControlFlow::Continue(()) = walk::<std::convert::Infallible>(e, &mut |f| {
+        if let Some(t) = f.downcast_ref::<T>() {
+            found = Some(t);
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    found
 }
 
 // ---- Stuck-cell inventory ----
@@ -2515,45 +2626,29 @@ mod tests {
         }
     }
 
-    /// The remote cache's expired-gcloud-login warning printed the token
-    /// endpoint's response three times: each object_store layer writes its
-    /// source into its own text, and the chain then writes the source again.
+    /// Every frame is written whole, as `{:#}` writes it: a frame that embeds
+    /// its source's text (each object_store layer does) repeats it, since
+    /// nothing may cut a frame against another's text. Only an empty frame,
+    /// data riding the chain, is left out.
     #[test]
-    fn chain_message_writes_an_embedded_source_once() {
-        let body = "Server returned non-2xx status code: 400 Bad Request: {\n  \"error\": \"invalid_grant\"\n}";
-        let retry = embeds("Error performing POST https://t in 105ms", " - ", body);
+    fn chain_message_writes_every_frame_whole() {
+        let retry = embeds("Error performing POST https://t", " - ", "400 Bad Request");
         let token = embeds("Error performing token request", ": ", retry);
         let e = anyhow::Error::new(token).context("open remote object k");
         assert_eq!(
             chain_message(&e),
-            format!(
-                "open remote object k: Error performing token request: \
-                 Error performing POST https://t in 105ms: {body}"
-            ),
+            "open remote object k: \
+             Error performing token request: Error performing POST https://t - 400 Bad Request: \
+             Error performing POST https://t - 400 Bad Request: \
+             400 Bad Request",
         );
 
-        // A frame identical to its source adds nothing and is dropped.
         let e = anyhow::Error::new(embeds("", "", "boom")).context("ctx");
-        assert_eq!(chain_message(&e), "ctx: boom");
-    }
+        assert_eq!(chain_message(&e), "ctx: boom: boom");
 
-    /// Near misses: a frame that ends with its source's text but not after a
-    /// separator, or that names it mid-sentence, keeps all of its text.
-    #[test]
-    fn chain_message_keeps_a_frame_that_only_resembles_its_source() {
-        let e = anyhow::Error::new(embeds("fo", "", "o"));
-        assert_eq!(chain_message(&e), "foo: o");
-        let e = anyhow::Error::new(embeds("non", "-", "ASCII"));
-        assert_eq!(chain_message(&e), "non-ASCII: ASCII");
-        let e = anyhow::Error::new(embeds("127.0.0.1", ":", "8080"));
-        assert_eq!(chain_message(&e), "127.0.0.1:8080: 8080");
-        let e = anyhow::Error::new(embeds("read config", " (", "missing)"));
-        assert_eq!(chain_message(&e), "read config (missing): missing)");
-        let e = anyhow::anyhow!("not found").context("lookup: not found here");
-        assert_eq!(chain_message(&e), "lookup: not found here: not found");
-        // Multi-byte text around the cut.
-        let e = anyhow::Error::new(embeds("échec —", " : ", "ünïcode"));
-        assert_eq!(chain_message(&e), "échec —: ünïcode");
+        let e = anyhow::anyhow!("denied").context("").context("reading x");
+        assert_eq!(chain_message(&e), "reading x: denied");
+        assert_eq!(chain_frames(&e), ["reading x", "denied"]);
     }
 
     #[test]
@@ -2589,6 +2684,120 @@ mod tests {
         assert!(err.downcast_ref::<Marker>().is_none());
         assert!(err.downcast_ref::<SharedAnyhow>().is_some());
         assert!(downcast_chain_ref::<Marker>(&err).is_some());
+    }
+
+    /// A context the walker has to find: a `Display` that is not an error.
+    #[derive(Debug)]
+    struct Tag(&'static str);
+
+    impl std::fmt::Display for Tag {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Tag {}
+
+    /// `e` as a memoizer hands it to a second waiter.
+    fn shared(e: anyhow::Error) -> anyhow::Error {
+        let arc = Arc::new(e);
+        let keep = Arc::clone(&arc);
+        let out = unwrap_arc_err(arc);
+        drop(keep);
+        out
+    }
+
+    #[test]
+    fn walker_visits_multierror_members_in_order() {
+        let multi = anyhow::Error::new(MultiError(vec![
+            anyhow::Error::new(Marker("first")).context(Tag("a")),
+            shared(anyhow::Error::new(Marker("second"))),
+            anyhow::anyhow!("third"),
+        ]))
+        .context("fanout");
+        let mut seen = Vec::new();
+        let std::ops::ControlFlow::Continue(()) =
+            walk::<std::convert::Infallible>(&multi, &mut |f| {
+                if f.downcast_ref::<MultiError>().is_none() {
+                    seen.push(f.error().to_string());
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+        assert_eq!(
+            seen,
+            ["fanout", "a", "marker(first)", "marker(second)", "third"]
+        );
+        assert_eq!(find::<Marker>(&multi).map(|m| m.0), Some("first"));
+        assert_eq!(innermost::<Marker>(&multi).map(|m| m.0), Some("second"));
+        // `frames` keeps the members inside the one `MultiError` frame.
+        assert_eq!(frames(&multi).len(), 2);
+    }
+
+    #[test]
+    fn walker_tells_nested_contexts_of_one_type_apart() {
+        let e = nest(
+            nest(anyhow::Error::new(Marker("root")).context(Tag("inner"))).context(Tag("mid")),
+        )
+        .context(Tag("outer"));
+        let e = shared(e);
+        let tags: Vec<&str> = frames(&e)
+            .iter()
+            .filter_map(|f| f.downcast_ref::<Tag>().map(|t| t.0))
+            .collect();
+        assert_eq!(tags, ["outer", "mid", "inner"]);
+        assert_eq!(innermost::<Tag>(&e).map(|t| t.0), Some("inner"));
+        assert_eq!(find::<Tag>(&e).map(|t| t.0), Some("outer"));
+        // A string context is no `Tag`, though anyhow's downcast on its level
+        // finds the `Tag` under it.
+        let plain = anyhow::Error::new(Marker("r"))
+            .context(Tag("t"))
+            .context("text");
+        let first = frames(&plain).into_iter().next().expect("a frame");
+        assert!(first.downcast_ref::<Tag>().is_none());
+        // `{:#}` reads as it did without the nesting.
+        assert_eq!(format!("{e:#}"), "outer: mid: inner: marker(root)");
+    }
+
+    /// A second typed context, of another type than [`Tag`].
+    #[derive(Debug)]
+    struct Note(&'static str);
+
+    impl std::fmt::Display for Note {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Note {}
+
+    /// U34: `ErrorFrame::downcast_ref`'s range check. On one anyhow level,
+    /// anyhow's own downcast finds the `.context(T)` from every frame of the
+    /// level; the walker answers only on the context's own frame, never on
+    /// the context above it or on the error it wraps, whether that error sits
+    /// behind its own pointer (an anyhow error) or inline (a std error).
+    #[test]
+    fn walker_finds_a_context_frame_and_not_its_siblings() {
+        let tagged = |e: &anyhow::Error| -> Vec<Option<&'static str>> {
+            frames(e)
+                .iter()
+                .map(|f| f.downcast_ref::<Tag>().map(|t| t.0))
+                .collect()
+        };
+
+        let boxed = anyhow::Error::new(Marker("root"))
+            .context(Tag("ctx"))
+            .context(Note("above"));
+        assert!(boxed.downcast_ref::<Tag>().is_some(), "anyhow sees it");
+        assert_eq!(tagged(&boxed), [None, Some("ctx"), None]);
+
+        use anyhow::Context as _;
+        let inline = Err::<(), _>(Marker("inline"))
+            .context(Tag("ctx"))
+            .expect_err("an error");
+        assert_eq!(tagged(&inline), [Some("ctx"), None]);
+        let below = frames(&inline);
+        assert_eq!(below[1].error().to_string(), "marker(inline)");
+        assert!(below[1].downcast_ref::<Marker>().is_some());
     }
 
     #[test]

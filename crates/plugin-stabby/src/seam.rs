@@ -148,7 +148,8 @@ mod tests {
             id: Some(0),
             body: Some(Body::from(pb::Error {
                 kind: Some(pb::error::Kind::Other.into()),
-                message: Some("é — a non-ASCII message".to_owned()),
+                frames: vec!["é — a non-ASCII message".to_owned(), String::new()],
+                causes: vec!["a cause".to_owned()],
                 ..Default::default()
             })),
             ..Default::default()

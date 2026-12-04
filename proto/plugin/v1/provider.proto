@@ -87,18 +87,22 @@ message GetRequest {
 message GetResponse {
   TargetSpec target_spec = 1;
 }
-// Mirrors provider::GetError { NotFound, Other(_) }. `kind` is required; an
-// absent or unknown one is an error carrying `message`, never NOT_FOUND.
+// Mirrors provider::GetError { NotFound, Other(_) } (a oneof since 0.22.0,
+// which replaced `kind`, `message`, `diagnostic`, `path` and `context` with
+// it). `outcome` is required: an absent one is an error, never a not-found,
+// which would read as "no such target".
 message GetError {
-  enum Kind {
-    KIND_UNSPECIFIED = 0;
-    KIND_NOT_FOUND = 1;
-    KIND_OTHER = 2;
-    KIND_CYCLE = 3;
-    KIND_CANCELLED = 4;
+  // The plugin has no such target. It carries nothing.
+  message NotFound {}
+
+  reserved 1 to 5;
+  reserved kind, message, diagnostic, path, context;
+  oneof outcome {
+    NotFound not_found = 6;
+    // The get failed, as any error crosses. A cycle that names no path is
+    // read as one known only to pass through the requested address.
+    Error error = 7;
   }
-  Kind kind = 1;
-  string message = 2;
 }
 
 message ProbeRequest {

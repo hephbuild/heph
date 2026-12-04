@@ -83,9 +83,17 @@ impl RunnerHost for HostForwarder {
                 rewrite,
                 supplies_environment,
             }),
-            // The host's error text, re-raised here so the driver's diagnostic
-            // reads the same whether it ran in the binary or in a plugin.
-            PrepareReply::Err(msg) => Err(anyhow::anyhow!(msg)),
+            // The host's wire error, decoded as any is: a cancel or a cycle
+            // as itself and its chain rebuilt frame for frame. The host sends
+            // no diagnostic of its own typed
+            // (`convert::callback_error_bytes`): the run fails with this, and
+            // the host must not read its diagnostic back as the plugin's.
+            PrepareReply::Err(error) => Err(plugin_abi::convert::error_from_bytes(
+                &error,
+                hplugin::diagnostic::Stage::Run,
+                None,
+                None,
+            )),
         }
     }
 }
@@ -123,7 +131,7 @@ impl hplugin_stabby::abi::StableRunner for GuestRunner {
         let fut = async move {
             let reply = match run_guest_prepare(runner.as_ref(), &req).await {
                 Ok(rewrite) => RunnerReply::Ok(rewrite),
-                Err(e) => RunnerReply::Err(format!("{e:#}")),
+                Err(e) => RunnerReply::Err(plugin_abi::convert::error_bytes(&e)),
             };
             SVec::from(reply.encode().as_slice())
         };

@@ -204,3 +204,103 @@ message Sandbox {
   repeated Dep deps = 2;
   map<string, Env> env = 3;
 }
+
+// A user-facing diagnostic riding a plugin's error (since 0.22.0): what is
+// wrong, at which stage, where in the user's source, and what to do. Mirrors
+// hcore::diagnostic::Diagnostic, less the target it is about, which the host
+// takes from its own boundary. Optional: an error without one crosses as its
+// frames alone (`Error.typed`).
+//
+// The host caps and escapes every text field on decode
+// (`Diagnostic::bounded`), and drops a `location` whose file is empty,
+// absolute, climbs out of the workspace (`..`) or is over 1024 bytes, keeping
+// the rest. Nothing in it reaches a hash.
+message Diagnostic {
+  // Where in the user's source: a workspace-relative file, and a 1-based line
+  // and column, the column counted in chars. Both line and column absent: a
+  // location naming the file alone. Only one of them present, or either of
+  // them 0: no location (the host drops it, keeping the rest).
+  message Location {
+    string file = 1;
+    uint32 line = 2;
+    uint32 col = 3;
+  }
+  message Hint {
+    // As hcore::diagnostic::HintKind::as_str spells it (`did_you_mean`, …);
+    // absent or unknown is `other`.
+    string kind = 1;
+    string text = 2;
+  }
+  // As hcore::diagnostic::Stage::as_str spells it (`eval`, `spec`, `parse`,
+  // `link`, `run`, …). The host sets the stage of the call that failed, over
+  // whatever the plugin sent; a plugin may leave it absent.
+  string stage = 1;
+  // One sentence, in the user's words. Required: a diagnostic without one is
+  // dropped.
+  string message = 2;
+  Location location = 3;
+  // Source lines around `location`, as the plugin framed them.
+  string snippet = 4;
+  repeated Hint hints = 5;
+  // Which plugin raised it. The host sets it to the name it loaded the plugin
+  // under, over whatever the plugin sent; a plugin may leave it absent.
+  string plugin = 6;
+  // The plugin cut something to fit.
+  bool truncated = 7;
+  // The diagnostic says, in its own words, all of the error under it: the
+  // frames under it are not its causes, and the host does not show them as
+  // such (since 0.22.0).
+  bool restates_source = 8;
+}
+
+// An error crossing the seam, as its chain's frames rather than as text
+// (since 0.22.0, which replaced `string message = 2` and `string context = 5`
+// with `frames` and `causes`, and `KIND_CANCELLED`/`KIND_CYCLE` with `typed`).
+// Nothing in it is joined, split or trimmed: each frame is one error's own
+// text, and the receiver rebuilds the chain from them.
+message Error {
+  // How the receiver routes the error. The kinds that carry a payload are
+  // `typed`'s arms, not kinds.
+  enum Kind {
+    reserved 2, 4;
+    reserved KIND_CANCELLED, KIND_CYCLE;
+    KIND_UNSPECIFIED = 0;
+    KIND_OTHER = 1;
+    KIND_NOT_FOUND = 3;
+    // The plugin does not implement the dispatched method id. Returned by a
+    // plugin built against an older ABI minor when a newer host calls a method
+    // it predates — the host treats it as "capability absent" and falls back,
+    // never a hard failure. This is what makes added dispatch methods additive.
+    KIND_UNIMPLEMENTED = 5;
+  }
+  // A dependency cycle, in order: one address for a cycle known only to pass
+  // through it, empty when it names none. The receiver builds its typed cycle
+  // from this, never from a frame's text.
+  message Cycle {
+    repeated Addr path = 1;
+  }
+  // A cancellation. It carries nothing: being one is the whole of it.
+  message Cancelled {}
+
+  reserved 2, 4, 5;
+  reserved message, path, context;
+  Kind kind = 1;
+  // The typed error the chain holds, which crosses as itself and never also
+  // as a frame. One error is at most one of these: a cycle or a cancel is what
+  // the error is, whatever diagnostic it carries. Absent, `frames` is the
+  // whole chain.
+  oneof typed {
+    // The error's user-facing diagnostic, when the sender raised one.
+    Diagnostic diagnostic = 3;
+    Cycle cycle = 8;
+    Cancelled cancelled = 9;
+  }
+  // The frames above the typed error, each one error's own text, outermost
+  // first; the whole chain when `typed` is absent. Every frame crosses, an
+  // empty one included.
+  repeated string frames = 6;
+  // The frames below the typed error, as `frames` is: what the typed error
+  // was caused by. Empty when `typed` is absent.
+  repeated string causes = 7;
+}
+

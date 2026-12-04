@@ -13,10 +13,12 @@
 use hplugin_stabby::abi::{DynSupervisor, StableSupervisorDyn};
 use hproc::process_supervisor::SupervisorSink;
 use stabby::string::String as SString;
+use stabby::vec::Vec as SVec;
 
 /// Forwards tracker calls to the host across the stable ABI. The host encodes an
-/// error as a non-empty string (empty = success); it is re-inflated here so the
-/// plugin-side warning carries the host's real context.
+/// error as a wire `Error` (no bytes = success); it is decoded here as any wire
+/// error is, its chain rebuilt one context per frame, so the plugin-side
+/// warning carries the host's real context.
 struct HostSink {
     sup: DynSupervisor,
 }
@@ -27,13 +29,19 @@ impl std::fmt::Debug for HostSink {
     }
 }
 
-/// Turn an ABI reply into a `Result`: empty string is success.
-fn decode(reply: SString) -> anyhow::Result<()> {
-    let msg = reply.to_string();
-    if msg.is_empty() {
+/// Turn an ABI reply into a `Result`: no bytes is success, and any others are
+/// the host's encoded wire `Error`
+/// ([`error_from_bytes`](plugin_abi::convert::error_from_bytes)).
+fn decode(reply: SVec<u8>) -> anyhow::Result<()> {
+    if reply.is_empty() {
         return Ok(());
     }
-    Err(anyhow::anyhow!(msg))
+    Err(plugin_abi::convert::error_from_bytes(
+        &reply,
+        hplugin::diagnostic::Stage::Run,
+        None,
+        None,
+    ))
 }
 
 impl SupervisorSink for HostSink {
@@ -74,23 +82,26 @@ mod tests {
     use std::sync::Mutex;
 
     /// Stands in for the host: records the calls that crossed the seam, and can be
-    /// told to answer with an error (the host's tracker failing).
+    /// told to answer with an error (the host's tracker failing), as an
+    /// encoded wire `Error`.
     struct RecordingSupervisor {
         calls: &'static Mutex<Vec<String>>,
-        error: Option<&'static str>,
+        error: Option<fn() -> anyhow::Error>,
     }
 
     impl RecordingSupervisor {
-        fn reply(&self) -> SString {
+        fn reply(&self) -> SVec<u8> {
             match self.error {
-                None => SString::new(),
-                Some(e) => SString::from(e),
+                None => SVec::new(),
+                Some(error) => {
+                    SVec::from(plugin_abi::convert::callback_error_bytes(&error()).as_slice())
+                }
             }
         }
     }
 
     impl StableSupervisor for RecordingSupervisor {
-        extern "C" fn track(&self, pgid: i32) -> SString {
+        extern "C" fn track(&self, pgid: i32) -> SVec<u8> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -98,7 +109,7 @@ mod tests {
             self.reply()
         }
 
-        extern "C" fn untrack(&self, pgid: i32) -> SString {
+        extern "C" fn untrack(&self, pgid: i32) -> SVec<u8> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -106,7 +117,7 @@ mod tests {
             self.reply()
         }
 
-        extern "C" fn register_fuse_root(&self, root: SString) -> SString {
+        extern "C" fn register_fuse_root(&self, root: SString) -> SVec<u8> {
             self.calls
                 .lock()
                 .expect("lock")
@@ -147,10 +158,20 @@ mod tests {
         static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let sink = supervisor_sink(wrap(RecordingSupervisor {
             calls: &CALLS,
-            error: Some("process supervisor unavailable"),
+            error: Some(|| {
+                anyhow::anyhow!("process supervisor unavailable")
+                    .context("")
+                    .context("tracking pgid 7")
+            }),
         }));
 
+        // The host's chain comes back frame for frame, an empty frame
+        // included: one context each, nothing joined.
         let err = sink.track(7).expect_err("host error must surface");
-        assert_eq!(err.to_string(), "process supervisor unavailable");
+        let chain: Vec<String> = err.chain().map(|e| e.to_string()).collect();
+        assert_eq!(
+            chain,
+            ["tracking pgid 7", "", "process supervisor unavailable"]
+        );
     }
 }

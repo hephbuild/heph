@@ -32,6 +32,34 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.22.0 (a break): errors cross typed. Every error crosses as its chain's
+/// frames, never as joined text. `Error` moves to common.proto and loses
+/// `message` (2) and `KIND_CANCELLED` / `KIND_CYCLE`: its `typed` oneof
+/// carries the error's user-facing diagnostic (3), a `Cycle` with its path (8)
+/// or a `Cancelled` (9), `frames` (6) the frames above it (the whole chain
+/// without one) and `causes` (7) those below it. `GetError` is a oneof of
+/// `NotFound` (6) and `Error` (7); `RunFailure` carries its error as
+/// `Error error` (10) in place of `message` (1). A `Diagnostic` (common.proto:
+/// stage, message, location, snippet, hints, plugin, truncated,
+/// `restates_source`) is decoded leniently: capped and escaped
+/// (`Diagnostic::bounded`), a location whose file is empty, absolute or climbs
+/// out with `..` dropped with a `debug!`, an unknown hint kind read as
+/// `other`, and its stage and plugin set by the host to the failed call's and
+/// the name it loaded the plugin under; nothing in it fails the decode or
+/// reaches a hash. `restates_source` says the diagnostic says all of the error
+/// under it, so the frames under it are not shown as its causes. A host
+/// callback's cancel or cycle stays typed (E10): each executor callback
+/// outcome, the supervisor's replies and a runner `prepare` reply carry the
+/// error as an encoded `Error`, the one shape every seam error crosses in
+/// (a layout change). Each comes back to the host as the plugin's error, so
+/// none carries a host diagnostic typed: it crosses as its frame. A 0.21
+/// plugin's error would decode as an empty chain, so `MIN_PLUGIN_ABI` rises to
+/// 0.22.0 and every plugin is rebuilt. Every plugin the host now loads reads
+/// `cancel_key` (0.19.1) and `log_capture` (0.21.1), so the host sends both
+/// unconditionally and no longer checks the plugin's ABI for them;
+/// `LOG_CAPTURE_SINCE` and `CANCEL_KEY_SINCE` are removed from this crate's
+/// public API (an in-source break for a crate that named them).
+///
 /// 0.21.3 (additive, a patch): host paths.
 /// `RunResponse.host_paths` / `ManagedRunResponse.host_paths` (2, `repeated
 /// string`) list the host paths a run's outputs name; the host stores them with
@@ -54,7 +82,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the host appends every `stdout_chunk` / `stderr_chunk` frame to the run's
 /// live log, scrubs it and keeps it as the target's log, so the plugin writes
 /// its log streams there and neither writes a log file nor returns one. Sent
-/// only to a plugin at [`LOG_CAPTURE_SINCE`] or later, and only for a captured
+/// only to a plugin at 0.21.1 or later, and only for a captured
 /// run. The skew, both ways: a 0.21.0 plugin is never sent it and returns its
 /// own log path as before, which the host imports (the returned file wins); a
 /// 0.21.1 plugin on a 0.21.0 host sees it absent and writes its own log. No
@@ -346,11 +374,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.21.3";
+pub const ABI_SEMVER: &str = "0.22.0";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
-/// minor (`^0.21.0` = `>=0.21.0, <0.22.0`). A patch is additive, so host and
+/// minor (`^0.22.0` = `>=0.22.0, <0.23.0`). A patch is additive, so host and
 /// plugin may differ in patch either way; a plugin from a later minor is a
 /// break the host cannot know and is refused.
 ///
@@ -359,22 +387,11 @@ pub const ABI_SEMVER: &str = "0.21.3";
 /// structural check passes it and nothing but this check refuses the old
 /// plugin. A test holds `ABI_SEMVER` inside `^MIN_PLUGIN_ABI`, so bumping one
 /// without the other fails.
-pub const MIN_PLUGIN_ABI: &str = "0.21.0";
+pub const MIN_PLUGIN_ABI: &str = "0.22.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.21.3";
-
-/// The first plugin ABI that reads `ManagedRunRequest.log_capture`. The host
-/// sends it only to a plugin at this version or later; an older one returns
-/// its log as an artifact at the end of the run, a mode any driver may use,
-/// which the host imports.
-pub const LOG_CAPTURE_SINCE: &str = "0.21.1";
-
-/// The first plugin ABI that reads `ManagedRunRequest.cancel_key`. The host
-/// sends a key, and cancels a run by it, only to a plugin at this version or
-/// later; an older one is cancelled by `request_id`.
-pub const CANCEL_KEY_SINCE: &str = "0.19.1";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.22.0";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with
@@ -407,11 +424,13 @@ pub fn frame(body: pb::frame::Body) -> pb::Frame {
     }
 }
 
-/// A wire `pb::Error` of `kind` carrying `message`.
+/// A wire `pb::Error` of `kind` whose chain is one frame, `message`: a
+/// panic's payload, or a text the sender wrote itself. An `anyhow::Error`
+/// crosses as its frames instead (`convert::error_to_pb`).
 pub fn wire_error(kind: pb::error::Kind, message: String) -> pb::Error {
     pb::Error {
         kind: Some(kind.into()),
-        message: Some(message),
+        frames: vec![message],
         ..Default::default()
     }
 }

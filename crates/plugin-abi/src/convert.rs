@@ -1376,7 +1376,7 @@ pub fn deferred_to_pb<C: FromIterator<(String, String)>>(
             hplugin::driver::DeferredValue::NeedsSandbox { .. } => anyhow::bail!(
                 "deferred field {k:?} still needs a sandbox path at the plugin ABI — the \
                  managed-driver layer fills those in before a request is serialized, so this is \
-                 a bug in heph rather than in the BUILD file"
+                 a bug in heph rather than in the target's definition"
             ),
         })
         .collect()
@@ -1812,15 +1812,705 @@ pub fn is_cycle(e: &anyhow::Error) -> bool {
     hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(e).is_some()
 }
 
-/// A run's failure as the wire carries it: `message` (the plugin's whole
-/// rendered chain), plus the process exit and the
+// ---- Diagnostic (on the error payloads, since 0.22.0) ----
+
+use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc, Stage};
+
+type PbDiagnostic = buffa::MessageField<pb::Diagnostic, buffa::Inline<pb::Diagnostic>>;
+
+/// `d` as an error's `typed` arm carries it. Its `addr` stays behind: the
+/// host takes the target from its own boundary.
+fn diagnostic_pb(d: &Diagnostic) -> pb::Diagnostic {
+    pb::Diagnostic {
+        stage: Some(d.stage.as_str().to_owned()),
+        message: Some(d.message.clone()),
+        location: d
+            .location
+            .as_ref()
+            .map(|l| pb::diagnostic::Location {
+                file: Some(l.file.clone()),
+                line: l.at.map(|at| at.line),
+                col: l.at.map(|at| at.col),
+                ..Default::default()
+            })
+            .into(),
+        snippet: d.snippet.clone(),
+        hints: d
+            .hints
+            .iter()
+            .map(|h| pb::diagnostic::Hint {
+                kind: Some(h.kind.as_str().to_owned()),
+                text: Some(h.text.clone()),
+                ..Default::default()
+            })
+            .collect(),
+        plugin: d.plugin.clone(),
+        truncated: d.truncated.then_some(true),
+        restates_source: d.restates_source.then_some(true),
+        ..Default::default()
+    }
+}
+
+/// A plugin's diagnostic as the host keeps it, or `None` when there is none
+/// (or its message is absent or blank: printed alone, it would hide the
+/// plugin's text).
+///
+/// Lenient, as the failure path is everywhere on the wire: nothing in it fails
+/// the decode, since the error it rides says what failed either way. An unknown
+/// hint kind is [`HintKind::Other`]; a location with neither line nor column
+/// names its file alone ([`SourceLoc::file_only`]). A location with only one
+/// of them, or one that is 0 (both are 1-based), or whose file is not
+/// workspace-relative
+/// ([`SourceLoc::checked`]: empty, absolute, `..`, over the cap, a control
+/// character) is dropped with a `debug!` and the rest kept. Then every text is
+/// capped and escaped ([`Diagnostic::bounded`]).
+///
+/// **The host says who and when, never the plugin.** The stage is always
+/// `stage`, the stage of the call that failed, and the plugin is always
+/// `plugin`, the name the host loaded it under: whatever the plugin wrote in
+/// either is dropped, so a plugin cannot pass its failure off as another
+/// stage's or another plugin's. `None` (a caller that does not know the
+/// name) leaves the plugin unnamed.
+pub fn diagnostic_from_pb_of(
+    d: PbDiagnostic,
+    stage: Stage,
+    plugin: Option<&str>,
+) -> Option<Diagnostic> {
+    diagnostic_from_pb_unbounded(d, stage, plugin).map(Diagnostic::bounded)
+}
+
+/// [`diagnostic_from_pb_of`] for a caller that does not know the plugin's
+/// name.
+pub fn diagnostic_from_pb(d: PbDiagnostic, stage: Stage) -> Option<Diagnostic> {
+    diagnostic_from_pb_of(d, stage, None)
+}
+
+/// [`diagnostic_from_pb_of`] before [`Diagnostic::bounded`].
+fn diagnostic_from_pb_unbounded(
+    d: PbDiagnostic,
+    stage: Stage,
+    plugin: Option<&str>,
+) -> Option<Diagnostic> {
+    let d = d.into_option()?;
+    let message = d.message.filter(|m| !m.trim().is_empty())?;
+    let location = d.location.into_option().and_then(|l| {
+        let file = l.file.unwrap_or_default();
+        let loc = match (l.line, l.col) {
+            (None, None) => SourceLoc::file_only(file),
+            (Some(line @ 1..), Some(col @ 1..)) => SourceLoc::checked(file, line, col),
+            (line, col) => {
+                tracing::debug!(
+                    ?line,
+                    ?col,
+                    "plugin diagnostic's location dropped: not a 1-based line and column"
+                );
+                return None;
+            }
+        };
+        loc.inspect_err(|why| tracing::debug!(%why, "plugin diagnostic's location dropped"))
+            .ok()
+    });
+    let hints = d
+        .hints
+        .into_iter()
+        .filter_map(|h| {
+            let kind = HintKind::from_name(h.kind.as_deref().unwrap_or_default());
+            Some(Hint::new(kind, h.text?))
+        })
+        .collect();
+    if let Some(claimed) = d.stage.as_deref()
+        && claimed != stage.as_str()
+    {
+        tracing::debug!(claimed, host = %stage, "plugin diagnostic's stage replaced by the host's");
+    }
+    let diagnostic = Diagnostic {
+        stage,
+        addr: None,
+        message,
+        location,
+        snippet: d.snippet,
+        hints,
+        plugin: plugin.map(str::to_owned),
+        truncated: d.truncated.unwrap_or_default(),
+        restates_source: d.restates_source.unwrap_or_default(),
+    };
+    Some(diagnostic)
+}
+
+/// The typed error a wire error carries as itself (`Error.typed`), and which
+/// [`chain_frames`] splits a chain around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typed {
+    /// The [`Diagnostic`] ([`find_diagnostic`](hplugin::diagnostic::find_diagnostic)'s).
+    Diagnostic,
+    /// The [`CycleError`](hplugin::error::CycleError).
+    Cycle,
+    /// The [`CancelledError`](hplugin::error::CancelledError).
+    Cancelled,
+}
+
+impl Typed {
+    fn is(self, f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
+        match self {
+            Typed::Diagnostic => f.downcast_ref::<Diagnostic>().is_some(),
+            Typed::Cycle => f.downcast_ref::<hplugin::error::CycleError>().is_some(),
+            Typed::Cancelled => f.downcast_ref::<hplugin::error::CancelledError>().is_some(),
+        }
+    }
+
+    /// The typed error `err` crosses as: a dependency cycle or a cancellation
+    /// anywhere on its chain (what the error *is*, whatever diagnostic it also
+    /// carries), else its [`Diagnostic`]; `None` for none of these.
+    pub fn of(err: &anyhow::Error) -> Option<Self> {
+        if is_cycle(err) {
+            Some(Typed::Cycle)
+        } else if hplugin::error::is_cancelled(err) {
+            Some(Typed::Cancelled)
+        } else {
+            Self::diagnostic_of(err)
+        }
+    }
+
+    /// [`Typed::Diagnostic`] when `err` carries a [`Diagnostic`]: the only
+    /// typed error a run failure and a create error send.
+    pub fn diagnostic_of(err: &anyhow::Error) -> Option<Self> {
+        hplugin::diagnostic::find_diagnostic(err).map(|_| Typed::Diagnostic)
+    }
+}
+
+/// An error's chain as it crosses the seam: the frames above its typed error
+/// and the frames below it, each one frame's own text
+/// ([`ErrorFrame::error`](hcore::hmemoizer::ErrorFrame::error)'s `Display`),
+/// outermost first. The typed error itself is in neither: it crosses as
+/// itself (`Error.typed`).
+///
+/// Nothing in it is joined, split, trimmed, compared or dropped, not even an
+/// empty frame: the receiver gets exactly the sender's frames, and
+/// [`rebuild_chain`] puts them back around the typed error. A frame whose own
+/// text embeds its source's therefore says it again, and the host's chain
+/// printer, not the seam, decides how to show that.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChainFrames {
+    /// The frames above the typed error; the whole chain without one.
+    pub frames: Vec<String>,
+    /// The frames below the typed error: what it was caused by. Empty
+    /// without one.
+    pub causes: Vec<String>,
+}
+
+impl ChainFrames {
+    /// A chain of one frame, `text`: a panic's payload, or a message the
+    /// sender wrote itself.
+    pub fn one(text: String) -> Self {
+        Self::untyped(vec![text])
+    }
+
+    /// A chain with no typed error in it: `frames` alone, outermost first.
+    pub(crate) fn untyped(frames: Vec<String>) -> Self {
+        Self {
+            frames,
+            causes: Vec::new(),
+        }
+    }
+
+    /// This chain rebuilt with no typed error, its texts kept as sent
+    /// ([`rebuild_chain`] with [`Rebuild::default`]).
+    pub fn rebuild(self) -> anyhow::Error {
+        rebuild_chain(None, self, Rebuild::default())
+    }
+}
+
+/// `err`'s chain split around its first frame that is `typed`
+/// ([`ChainFrames`]): the frames above it and the frames below it. Without
+/// `typed`, or when no frame on the walk is it (an aggregate holding it),
+/// `frames` is the whole chain and `causes` is empty.
+///
+/// Which frame is the typed one is a typed downcast, never a text match.
+pub fn chain_frames(err: &anyhow::Error, typed: Option<Typed>) -> ChainFrames {
+    chain_frames_with(err, typed, |_| ()).0
+}
+
+/// [`chain_frames`], and `payload` of the frame the chain is split at: the
+/// typed error's payload (a cycle's path) is read from the very frame the
+/// split is around, so the two agree by construction. `None` when the chain
+/// is not split.
+pub fn chain_frames_with<R>(
+    err: &anyhow::Error,
+    typed: Option<Typed>,
+    payload: impl FnOnce(&hcore::hmemoizer::ErrorFrame<'_>) -> R,
+) -> (ChainFrames, Option<R>) {
+    let frames = hcore::hmemoizer::frames(err);
+    let at = typed.and_then(|t| frames.iter().position(|f| t.is(f)));
+    let typed_payload = at.and_then(|i| frames.get(i)).map(payload);
+    let mut chain = ChainFrames::default();
+    for (i, f) in frames.iter().enumerate() {
+        if Some(i) == at {
+            continue;
+        }
+        let list = match at {
+            Some(at) if i > at => &mut chain.causes,
+            _ => &mut chain.frames,
+        };
+        list.push(f.error().to_string());
+    }
+    (chain, typed_payload)
+}
+
+/// The wire form of `err`'s `typed` error, `None` when it has no such error
+/// to send (a diagnostic `find_diagnostic` does not find).
+fn typed_to_pb(typed: Typed, err: &anyhow::Error) -> Option<pb::error::Typed> {
+    Some(match typed {
+        Typed::Diagnostic => pb::error::Typed::Diagnostic(Box::new(diagnostic_pb(
+            hplugin::diagnostic::find_diagnostic(err)?,
+        ))),
+        Typed::Cycle => pb::error::Typed::Cycle(Box::new(pb::error::Cycle {
+            path: cycle_path_to_pb(err),
+            ..Default::default()
+        })),
+        Typed::Cancelled => pb::error::Typed::Cancelled(Box::default()),
+    })
+}
+
+/// A wire `Error` for `err` with `typed` as its typed error: that error as
+/// itself, and the chain around it as frames.
+fn error_to_pb_as(err: &anyhow::Error, typed: Option<Typed>) -> pb::Error {
+    let typed_pb = typed.and_then(|t| typed_to_pb(t, err));
+    let ChainFrames { frames, causes } = chain_frames(err, typed_pb.as_ref().and(typed));
+    pb::Error {
+        kind: Some(pb::error::Kind::Other.into()),
+        typed: typed_pb,
+        frames,
+        causes,
+        ..Default::default()
+    }
+}
+
+/// The wire `Error` for `err`: a cycle, a cancel or a [`Diagnostic`] on its
+/// chain crosses as itself ([`Typed::of`]), so the other side gets the typed
+/// error back rather than text, and the rest of the chain as frames.
+pub fn error_to_pb(err: &anyhow::Error) -> pb::Error {
+    error_to_pb_as(err, Typed::of(err))
+}
+
+/// [`error_to_pb`] with only a [`Diagnostic`] sent typed: a run failure's
+/// error, which is never a cycle or a cancel on the wire.
+pub fn diagnostic_error_to_pb(err: &anyhow::Error) -> pb::Error {
+    error_to_pb_as(err, Typed::diagnostic_of(err))
+}
+
+/// The path of the [`CycleError`](hplugin::error::CycleError) on `err`'s
+/// chain, as wire addresses (`Error.cycle`): its two ends, or the one address
+/// when they are the same; empty when there is none.
+pub fn cycle_path_to_pb(err: &anyhow::Error) -> Vec<pb::Addr> {
+    hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(err)
+        .map(|c| {
+            let mut path = vec![addr_to_pb(&c.from)];
+            if c.to != c.from {
+                path.push(addr_to_pb(&c.to));
+            }
+            path
+        })
+        .unwrap_or_default()
+}
+
+/// A typed error the other side sent, decoded: what [`rebuild_chain`] puts
+/// between a chain's causes and its frames.
+#[derive(Debug)]
+pub enum TypedError {
+    Diagnostic(Diagnostic),
+    Cycle(hplugin::error::CycleError),
+    Cancelled,
+}
+
+impl TypedError {
+    /// The typed error over `causes`, or alone without any.
+    fn over(self, causes: Option<anyhow::Error>) -> anyhow::Error {
+        match (self, causes) {
+            (TypedError::Diagnostic(d), None) => anyhow::Error::new(d),
+            (TypedError::Diagnostic(d), Some(c)) => c.context(d),
+            (TypedError::Cycle(c), None) => anyhow::Error::new(c),
+            (TypedError::Cycle(c), Some(e)) => e.context(c),
+            (TypedError::Cancelled, None) => anyhow::Error::new(hplugin::error::CancelledError),
+            (TypedError::Cancelled, Some(e)) => e.context(hplugin::error::CancelledError),
+        }
+    }
+}
+
+/// How [`rebuild_chain`] treats the texts it puts back.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rebuild {
+    /// Escape and cap each text ([`bound_text`](hcore::diagnostic::bound_text)
+    /// at [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP)), as any text the
+    /// other side puts around a typed error is. An untyped chain is kept as
+    /// sent: a plugin's own multi-line output (a test's failure lines) must
+    /// keep its newlines.
+    pub bound: bool,
+    /// The process exit the chain's innermost text frame carries, as a
+    /// [`RemoteProcessFailed`](hplugin::error::RemoteProcessFailed) of its
+    /// text: a run failure's.
+    pub exit: Option<Exit>,
+}
+
+/// The chain the other side sent, rebuilt: `typed` (or, without one, the
+/// innermost frame as a plain message), with `chain.causes` beneath it and
+/// each of `chain.frames` added over it as a context, innermost first. The
+/// host's chain printer then renders it as it renders a builtin's chain.
+///
+/// With `how.exit`, the innermost text frame is a
+/// [`RemoteProcessFailed`](hplugin::error::RemoteProcessFailed) of its text
+/// (the innermost cause, else the innermost frame, else an empty one over the
+/// typed error). An empty chain with no typed error is an error that says so
+/// ([`UNSPECIFIED_ERROR`]), never a success and never one with no text.
+///
+/// Every decode of an error from the other side (a wire `Error`, in a frame
+/// or encoded alone: a host callback's, a supervisor's or a runner's reply,
+/// [`error_from_bytes`]) ends here, so this is
+/// where the chain is held to its caps: each of `frames` and `causes` keeps
+/// at most [`CHAIN_FRAMES_CAP`] frames (the outermost half and the innermost
+/// half, a typed [`FramesElided`](hplugin::error::FramesElided) between
+/// them), and their texts come to at most [`CHAIN_BYTES_CAP`] bytes in all.
+pub fn rebuild_chain(typed: Option<TypedError>, chain: ChainFrames, how: Rebuild) -> anyhow::Error {
+    let Rebuild { bound, mut exit } = how;
+    let ChainFrames { frames, causes } = chain;
+    let text = |s: String| {
+        if bound {
+            let mut cut = false;
+            hcore::diagnostic::bound_text(&s, hcore::diagnostic::MESSAGE_CAP, &mut cut)
+        } else {
+            s
+        }
+    };
+    let (mut frames, mut causes) = (capped_links(frames, text), capped_links(causes, text));
+    cap_link_bytes(&mut frames, &mut causes);
+    let mut push = |below: Option<anyhow::Error>, link: Link| -> anyhow::Error {
+        let t = match link {
+            Link::Text(t) => t,
+            // The marker never takes the exit: an elided list has innermost
+            // frames under it. It goes over a nested level, so each list's
+            // marker is the only one on its level and is found as itself
+            // ([`ErrorFrame::downcast_ref`](hcore::hmemoizer::ErrorFrame::downcast_ref)).
+            Link::Elided(count) => {
+                let m = hplugin::error::FramesElided { count };
+                return match below {
+                    None => anyhow::Error::new(m),
+                    Some(e) => hcore::hmemoizer::nest(e).context(m),
+                };
+            }
+        };
+        match (below, exit.take()) {
+            (None, None) => anyhow::Error::msg(t),
+            (None, Some(x)) => anyhow::Error::new(hplugin::error::RemoteProcessFailed::new(t, x)),
+            (Some(e), None) => e.context(t),
+            (Some(e), Some(x)) => e.context(hplugin::error::RemoteProcessFailed::new(t, x)),
+        }
+    };
+    let mut err = causes
+        .into_iter()
+        .rev()
+        .fold(None, |below, c| Some(push(below, c)));
+    if let Some(t) = typed {
+        err = Some(t.over(err));
+    }
+    let err = frames
+        .into_iter()
+        .rev()
+        .fold(err, |below, f| Some(push(below, f)));
+    match (err, exit) {
+        (Some(e), None) => e,
+        (Some(e), Some(x)) => e.context(hplugin::error::RemoteProcessFailed::new(String::new(), x)),
+        (None, None) => anyhow::Error::msg(UNSPECIFIED_ERROR),
+        (None, Some(x)) => {
+            anyhow::Error::new(hplugin::error::RemoteProcessFailed::new(String::new(), x))
+        }
+    }
+}
+
+/// The text of an error the other side sent with no frame and no typed
+/// error: a failure that said nothing is still a failure.
+pub const UNSPECIFIED_ERROR: &str = "unspecified error: the plugin seam carried no text";
+
+/// The most frames [`rebuild_chain`] keeps of each of a chain's lists (its
+/// frames, its causes): the outermost half and the innermost half. The fold
+/// nests one context per frame, and dropping a nested context recurses, so
+/// the count is what bounds the stack. 64 is far over any chain heph or a
+/// plugin builds (a deep one is tens of frames).
+pub const CHAIN_FRAMES_CAP: usize = 64;
+
+/// The most bytes [`rebuild_chain`] keeps of a chain's texts in all: 256 KiB,
+/// so an untyped chain (a plugin's own multi-line output, kept as sent) keeps
+/// as much as a log tail does. A bounded chain is under it already:
+/// [`CHAIN_FRAMES_CAP`] × 2 lists × [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP).
+pub const CHAIN_BYTES_CAP: usize = 256 * 1024;
+
+/// One link of a chain [`rebuild_chain`] puts back.
+enum Link {
+    Text(String),
+    /// [`FramesElided`](hplugin::error::FramesElided) of this many frames.
+    Elided(usize),
+}
+
+/// `list`'s texts through `text`, held to [`CHAIN_FRAMES_CAP`]: over it, the
+/// outermost and innermost halves with the count left out between them.
+/// Only the kept texts are passed to `text`.
+fn capped_links(list: Vec<String>, text: impl Fn(String) -> String) -> Vec<Link> {
+    let n = list.len();
+    if n <= CHAIN_FRAMES_CAP {
+        return list.into_iter().map(|s| Link::Text(text(s))).collect();
+    }
+    let keep = CHAIN_FRAMES_CAP / 2;
+    let elided = n - 2 * keep;
+    let mut it = list.into_iter();
+    let mut out = Vec::with_capacity(CHAIN_FRAMES_CAP + 1);
+    out.extend(it.by_ref().take(keep).map(|s| Link::Text(text(s))));
+    out.push(Link::Elided(elided));
+    out.extend(it.skip(elided).map(|s| Link::Text(text(s))));
+    out
+}
+
+/// Holds the texts of `frames` and `causes` to [`CHAIN_BYTES_CAP`] in all:
+/// over it, each text is cut to an equal share at a character boundary, an
+/// ellipsis marking the cut. Every frame stays, so the chain's shape does.
+fn cap_link_bytes(frames: &mut [Link], causes: &mut [Link]) {
+    let texts = || frames.iter().chain(causes.iter());
+    let (total, n) = texts().fold((0usize, 0usize), |(b, n), l| match l {
+        Link::Text(t) => (b.saturating_add(t.len()), n + 1),
+        Link::Elided(_) => (b, n),
+    });
+    if total <= CHAIN_BYTES_CAP || n == 0 {
+        return;
+    }
+    let share = (CHAIN_BYTES_CAP / n).saturating_sub('…'.len_utf8());
+    for l in frames.iter_mut().chain(causes.iter_mut()) {
+        if let Link::Text(t) = l
+            && t.len() > share
+        {
+            let mut at = share;
+            while !t.is_char_boundary(at) {
+                at -= 1;
+            }
+            t.truncate(at);
+            t.push('…');
+        }
+    }
+}
+
+/// The typed error a wire `typed` arm carries, decoded for `plugin`'s call at
+/// `stage` ([`diagnostic_from_pb_of`]). A cycle whose path is not kept, or
+/// names none, is one through `through` (a `get`'s address), else none: the
+/// frames say what failed. A diagnostic whose message is blank is none too.
+fn typed_from_pb(
+    typed: Option<pb::error::Typed>,
+    stage: Stage,
+    plugin: Option<&str>,
+    through: Option<&Addr>,
+) -> Option<TypedError> {
+    match typed? {
+        pb::error::Typed::Diagnostic(d) => {
+            diagnostic_from_pb_of(Some(*d).into(), stage, plugin).map(TypedError::Diagnostic)
+        }
+        pb::error::Typed::Cycle(c) => {
+            kept_cycle(cycle_path_from_pb(c.path), through).map(TypedError::Cycle)
+        }
+        pb::error::Typed::Cancelled(_) => Some(TypedError::Cancelled),
+    }
+}
+
+/// The host's error for a wire `Error` from `plugin`'s call at `stage`, its
+/// cycle (if it is one) through `through` ([`typed_from_pb`]): its typed
+/// error with its frames rebuilt around it ([`rebuild_chain`]). The frames
+/// around a typed error are bounded; an untyped chain is bounded only with
+/// `always_bound`.
+fn error_from_pb_with(
+    e: pb::Error,
+    stage: Stage,
+    plugin: Option<&str>,
+    through: Option<&Addr>,
+    how: Rebuild,
+) -> anyhow::Error {
+    let typed = typed_from_pb(e.typed, stage, plugin, through);
+    let how = Rebuild {
+        bound: how.bound || typed.is_some(),
+        ..how
+    };
+    let chain = ChainFrames {
+        frames: e.frames,
+        causes: e.causes,
+    };
+    rebuild_chain(typed, chain, how)
+}
+
+/// The error for a wire `Error` from `plugin`'s call at `stage` (the stage
+/// its diagnostic is given): its typed error, a cancel, a cycle of its path
+/// or the plugin's [`Diagnostic`], with the sender's frames rebuilt around
+/// it ([`rebuild_chain`]), so a cancel stays a cancel, a cycle a cycle, and
+/// `{:#}` reads as the sender's chain did. Without a typed error, it is the
+/// frames alone; none at all is [`UNSPECIFIED_ERROR`].
+pub fn error_from_pb_of(e: pb::Error, stage: Stage, plugin: Option<&str>) -> anyhow::Error {
+    error_from_pb_with(e, stage, plugin, None, Rebuild::default())
+}
+
+/// The most addresses a cycle's path keeps from the other side of the seam.
+/// A longer one is not kept ([`kept_cycle`]), its text kept bounded.
+pub const CYCLE_PATH_CAP: usize = 1024;
+
+/// A wire cycle's path, decoded: the path, or `None` when it is not kept,
+/// rather than a path with a gap in it or one whose text is unbounded. It is
+/// not kept when an address does not decode, it is over [`CYCLE_PATH_CAP`]
+/// addresses, an address in it holds a control character (`\n` included) in
+/// any field, or its addresses' fields are over
+/// [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP) bytes in all. Only the
+/// fields are checked; nothing is parsed out of text.
+fn cycle_path_from_pb(path: Vec<pb::Addr>) -> Option<Vec<Addr>> {
+    let sent = path
+        .into_iter()
+        .map(addr_from_pb)
+        .collect::<anyhow::Result<Vec<_>>>()
+        .ok()?;
+    (sent.len() <= CYCLE_PATH_CAP && addrs_within_text_bounds(&sent)).then_some(sent)
+}
+
+/// Whether `addrs` hold no control character and their fields come to at most
+/// [`MESSAGE_CAP`](hcore::diagnostic::MESSAGE_CAP) bytes in all.
+fn addrs_within_text_bounds(addrs: &[Addr]) -> bool {
+    let unsafe_char = |c: char| c.is_control() || hcore::diagnostic::is_terminal_control(c);
+    let mut total = 0usize;
+    for f in addrs.iter().flat_map(addr_fields) {
+        total = total.saturating_add(f.len());
+        if total > hcore::diagnostic::MESSAGE_CAP || f.chars().any(unsafe_char) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Every text field of `a`: its package, its name, each argument's key and
+/// value.
+fn addr_fields(a: &Addr) -> impl Iterator<Item = &str> {
+    [a.package.as_str(), a.name.as_str()]
+        .into_iter()
+        .chain(a.args.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]))
+}
+
+/// The cycle a path the other side sent stands for: from its first address to
+/// its last when it is kept and names one, and otherwise one through only
+/// `through` (a `get`'s or a callback's address). `None` when there is
+/// neither: the error is then its frames alone. Nothing is read out of any
+/// text.
+fn kept_cycle(
+    kept: Option<Vec<Addr>>,
+    through: Option<&Addr>,
+) -> Option<hplugin::error::CycleError> {
+    let (from, to) = match kept.as_deref() {
+        Some([first, .., last]) => (first, last),
+        Some([only]) => (only, only),
+        _ => (through?, through?),
+    };
+    let (from, to) = (from.clone(), to.clone());
+    Some(hplugin::error::CycleError { from, to })
+}
+
+/// `err` as a host callback sends it back to the plugin: the encoded wire
+/// `Error` ([`callback_error_to_pb`]), the shape every seam error crosses in.
+/// Never empty: the error always carries its kind.
+pub fn callback_error_bytes(err: &anyhow::Error) -> Vec<u8> {
+    buffa::Message::encode_to_vec(&callback_error_to_pb(err))
+}
+
+/// The wire `Error` the host sends back for `err` from a call the plugin
+/// made and whose failure comes back to the host as the plugin's: an
+/// executor callback's outcome, a supervisor's reply, the runner host's
+/// `prepare` reply. A cycle (with its path) or a cancellation crosses as
+/// itself, so the plugin returns it as itself; a [`Diagnostic`] is not sent
+/// typed, so the host never reads its own diagnostic back as the plugin's
+/// (an executor callback's guest names the callback in a diagnostic of its
+/// own and puts the host's chain under it).
+pub fn callback_error_to_pb(err: &anyhow::Error) -> pb::Error {
+    error_to_pb_as(err, Typed::of(err).filter(|t| *t != Typed::Diagnostic))
+}
+
+/// `err` as an encoded wire `Error` ([`error_to_pb`]): a plugin-exported
+/// runner's reply, the plugin's own error. Never empty: the error always
+/// carries its kind. What the host sends back to a plugin goes through
+/// [`callback_error_bytes`] instead.
+pub fn error_bytes(err: &anyhow::Error) -> Vec<u8> {
+    buffa::Message::encode_to_vec(&error_to_pb(err))
+}
+
+/// The error for an encoded wire `Error` the other side sent outside a
+/// `Frame` (a host callback's outcome, a supervisor's or a runner's reply):
+/// decoded as any wire error is ([`error_from_pb_of`] at `stage`, for
+/// `plugin`, with the same caps), a cycle whose path is not kept being one
+/// through `through` (the address a callback asked about). Bytes that do not
+/// decode are an error that says so, never a success.
+pub fn error_from_bytes(
+    bytes: &[u8],
+    stage: Stage,
+    plugin: Option<&str>,
+    through: Option<&Addr>,
+) -> anyhow::Error {
+    match crate::decode::<pb::Error>(bytes) {
+        Ok(e) => error_from_pb_with(e, stage, plugin, through, Rebuild::default()),
+        Err(e) => anyhow::Error::new(e).context("decoding an error sent across the plugin seam"),
+    }
+}
+
+/// The wire `GetError` of a plugin's `get` that failed with `err` (not a
+/// not-found, which is [`get_not_found_pb`]): `err` as any error crosses
+/// ([`error_to_pb`]).
+pub fn get_error_to_pb(err: &anyhow::Error) -> pb::GetError {
+    pb::GetError {
+        outcome: Some(pb::get_error::Outcome::Error(Box::new(error_to_pb(err)))),
+        ..Default::default()
+    }
+}
+
+/// The wire `GetError` of a `get` that found no such target.
+pub fn get_not_found_pb() -> pb::GetError {
+    pb::GetError {
+        outcome: Some(pb::get_error::Outcome::NotFound(Box::default())),
+        ..Default::default()
+    }
+}
+
+/// The host's error for a plugin's `GetError` reply to a `get` of `addr`: a
+/// not-found, or the plugin's error ([`error_from_pb_of`] at the spec stage,
+/// for `plugin`), where a cycle whose path is not kept is one known only to
+/// pass through `addr`. A missing outcome is an error, never a not-found, which
+/// would read as "no such target".
+pub fn get_error_from_pb(
+    ge: pb::GetError,
+    addr: &Addr,
+    plugin: Option<&str>,
+) -> hplugin::provider::GetError {
+    use hplugin::provider::GetError;
+    match required(ge.outcome, "GetError.outcome") {
+        Ok(pb::get_error::Outcome::NotFound(_)) => GetError::NotFound,
+        Ok(pb::get_error::Outcome::Error(e)) => GetError::Other(error_from_pb_with(
+            *e,
+            Stage::Spec,
+            plugin,
+            Some(addr),
+            Rebuild::default(),
+        )),
+        Err(missing) => GetError::Other(missing),
+    }
+}
+
+/// [`error_from_pb_of`] for a caller that does not know the plugin's name.
+pub fn error_from_pb(e: pb::Error, stage: Stage) -> anyhow::Error {
+    error_from_pb_of(e, stage, None)
+}
+
+/// A run's failure as the wire carries it: its error, with its
+/// [`Diagnostic`] sent typed when it carries one
+/// ([`diagnostic_error_to_pb`]), plus the process exit and the
 /// [`FailureArtifacts`](hplugin::error::FailureArtifacts) and
 /// [`FailureWriteBack`](hplugin::error::FailureWriteBack) riding `err`. Any
 /// error may carry artifacts, with or without an exit. One that cannot cross
-/// (a host-only view) is left out: the message still says what failed.
-pub fn run_failure_to_pb(err: &anyhow::Error, message: String) -> pb::RunFailure {
+/// (a host-only view) is left out: the error still says what failed.
+pub fn run_failure_to_pb(err: &anyhow::Error) -> pb::RunFailure {
     let mut failure = pb::RunFailure {
-        message: Some(message),
+        error: diagnostic_error_to_pb(err).into(),
         ..Default::default()
     };
     if let Some(exit) = hplugin::error::process_exit(err) {
@@ -1870,27 +2560,44 @@ fn failure_artifacts_from_pb(artifacts: Vec<pb::OutputArtifactRef>) -> Vec<Outpu
 /// an exit, a plain message otherwise, with its artifacts rebuilt as the same
 /// [`FailureArtifacts`](hplugin::error::FailureArtifacts) context and its
 /// `write_back` as the same
-/// [`FailureWriteBack`](hplugin::error::FailureWriteBack) one.
+/// [`FailureWriteBack`](hplugin::error::FailureWriteBack) one, over the
+/// plugin's error rebuilt from its frames ([`error_from_pb_of`] at the run
+/// stage, for `plugin`). With an exit, the chain's innermost text frame is the
+/// `RemoteProcessFailed` ([`Rebuild::exit`]).
 ///
 /// Lenient on both artifact lists, as nowhere else on the wire: this is the failure
-/// path, and an artifact that does not decode must not cost the message that
-/// says what failed. It is dropped with a `debug!`; message and exit are kept.
-pub fn run_failure_from_pb(failure: pb::RunFailure) -> anyhow::Error {
+/// path, and an artifact that does not decode must not cost the error that
+/// says what failed. It is dropped with a `debug!`; error and exit are kept.
+/// The diagnostic is as lenient ([`diagnostic_from_pb_of`]). An absent error
+/// is [`UNSPECIFIED_ERROR`], or with an exit the process's failure.
+pub fn run_failure_from_pb_of(failure: pb::RunFailure, plugin: Option<&str>) -> anyhow::Error {
     let pb::RunFailure {
-        message,
+        error,
         exit,
         artifacts,
         write_back,
         ..
     } = failure;
-    let message = message.unwrap_or_default();
-    let err = match exit_from_pb(exit) {
-        Some(exit) => anyhow::Error::new(hplugin::error::RemoteProcessFailed::new(message, exit)),
-        None => anyhow::Error::msg(message),
+    let how = Rebuild {
+        bound: false,
+        exit: exit_from_pb(exit),
     };
+    let err = error_from_pb_with(
+        error.into_option().unwrap_or_default(),
+        Stage::Run,
+        plugin,
+        None,
+        how,
+    );
     let err = hplugin::error::with_failure_artifacts(err, failure_artifacts_from_pb(artifacts));
     // Absent — what every plugin before 0.21.0 sends — is no write-back.
     hplugin::error::with_failure_write_back(err, failure_artifacts_from_pb(write_back))
+}
+
+/// [`run_failure_from_pb_of`] for a caller that does not know the plugin's
+/// name.
+pub fn run_failure_from_pb(failure: pb::RunFailure) -> anyhow::Error {
+    run_failure_from_pb_of(failure, None)
 }
 
 /// `addr`, `raw_def`, `cache` and `hash` are required; `pty` and `transparent`
@@ -3056,14 +3763,14 @@ mod tests {
             Exit::Signal(9),
         ] {
             let failure = pb::RunFailure {
-                message: Some("boom".to_string()),
+                error: crate::wire_error(pb::error::Kind::Other, "boom".to_string()).into(),
                 exit: exit_to_pb(e).into(),
                 ..Default::default()
             };
             assert_eq!(exit_from_pb(via_bytes(&failure).exit), Some(e));
         }
         let no_exit = pb::RunFailure {
-            message: Some("boom".to_string()),
+            error: crate::wire_error(pb::error::Kind::Other, "boom".to_string()).into(),
             ..Default::default()
         };
         assert_eq!(exit_from_pb(via_bytes(&no_exit).exit), None);
@@ -3092,7 +3799,8 @@ mod tests {
         let bad = pb::OutputArtifactRef::default();
         for exit in [Some(Exit::Code(2)), None] {
             let mut failure = pb::RunFailure {
-                message: Some("running //p:t: boom".to_string()),
+                error: crate::wire_error(pb::error::Kind::Other, "running //p:t: boom".to_string())
+                    .into(),
                 artifacts: vec![bad.clone(), good.clone()],
                 ..Default::default()
             };
@@ -3727,7 +4435,7 @@ nested: { a: 1, b: [x, y] }
         let err = hplugin::error::with_failure_artifacts(err, vec![log]);
         let err = hplugin::error::with_failure_write_back(err, vec![file("a.go"), file("b.go")]);
 
-        let mut wire = run_failure_to_pb(&err, hcore::hmemoizer::chain_message(&err));
+        let mut wire = run_failure_to_pb(&err);
         assert_eq!(wire.artifacts.len(), 1);
         assert_eq!(wire.write_back.len(), 2);
         // One a newer or broken peer may send: dropped, the rest kept.
@@ -3814,7 +4522,7 @@ nested: { a: 1, b: [x, y] }
         ));
         let err = hplugin::error::with_failure_artifacts(err, vec![file("log.txt", OaType::Log)]);
         let err = hplugin::error::with_failure_write_back(err, vec![file("a.go", OaType::Output)]);
-        let new = run_failure_to_pb(&err, hcore::hmemoizer::chain_message(&err)).encode_to_vec();
+        let new = run_failure_to_pb(&err).encode_to_vec();
         assert!(
             field_numbers(&new).contains(&5),
             "the fixture sends field 5"
@@ -4614,5 +5322,1291 @@ nested: { a: 1, b: [x, y] }
         .expect("spec");
         assert!(spec.transitive.deps.is_empty() && spec.transitive.tools.is_empty());
         assert_eq!(spec.approval, Approval::default());
+    }
+
+    // ---- Diagnostic on the error payloads (0.22.0) ----
+
+    use hcore::diagnostic::{FILE_CAP, HINT_CAP, HINTS_CAP, MESSAGE_CAP, SNIPPET_LINES_CAP};
+
+    /// Every field set, so a round trip checks each crosses (`restates_source`
+    /// since 0.22.0).
+    fn full_diagnostic() -> Diagnostic {
+        Diagnostic {
+            restates_source: true,
+            ..Diagnostic::new(Stage::Eval, "unknown option `dep`")
+                .with_location(SourceLoc::checked("p/BUILD".into(), 4, 5).expect("relative"))
+                .with_snippet("4 | target(dep = [])\n  |        ^^^")
+                .with_hint(Hint::new(HintKind::DidYouMean, "deps"))
+                .with_hint(Hint::new(
+                    HintKind::ValidValues,
+                    "valid options: deps, tools",
+                ))
+                .with_plugin("myplugin")
+        }
+    }
+
+    /// A plugin's error as it chains: contexts over the diagnostic it raised.
+    fn plugin_err() -> anyhow::Error {
+        anyhow::Error::new(full_diagnostic()).context("evaluating p/BUILD")
+    }
+
+    fn pb_diagnostic(f: impl FnOnce(&mut pb::Diagnostic)) -> PbDiagnostic {
+        let mut d = pb::Diagnostic {
+            stage: Some("eval".into()),
+            message: Some("bad".into()),
+            ..Default::default()
+        };
+        f(&mut d);
+        d.into()
+    }
+
+    fn pb_location(file: &str) -> pb::diagnostic::Location {
+        pb::diagnostic::Location {
+            file: Some(file.into()),
+            line: Some(1),
+            col: Some(2),
+            ..Default::default()
+        }
+    }
+
+    /// D2: a diagnostic crosses each error payload and comes back as the one
+    /// the plugin raised (less its `addr`, which never crosses), found by
+    /// `find_diagnostic`, with the error's text exactly what the plugin's
+    /// chain rendered.
+    #[test]
+    fn diagnostic_round_trips_every_error_payload() {
+        let err = plugin_err();
+        let text = hcore::hmemoizer::chain_message(&err);
+        let expected = full_diagnostic();
+        let check = |back: &anyhow::Error| {
+            // The stage and the plugin are the host's, not the plugin's
+            // (`host_overwrites_plugin_and_stage`); every other field crosses.
+            let got = hplugin::diagnostic::find_diagnostic(back)
+                .cloned()
+                .map(|d| Diagnostic {
+                    stage: expected.stage,
+                    plugin: expected.plugin.clone(),
+                    ..d
+                });
+            assert_eq!(got.as_ref(), Some(&expected), "{back:#}");
+            assert_eq!(format!("{back:#}"), text, "the plugin's chain, said once");
+            assert_eq!(hcore::hmemoizer::chain_message(back), text);
+            assert_eq!(
+                back.to_string(),
+                "evaluating p/BUILD",
+                "the plugin's own part"
+            );
+        };
+
+        // Error (every call but get and run).
+        let wire = error_to_pb(&err);
+        assert_eq!(
+            wire.frames,
+            ["evaluating p/BUILD"],
+            "the frames above the diagnostic, which crosses as itself"
+        );
+        assert!(wire.causes.is_empty());
+        check(&error_from_pb(via_bytes(&wire), Stage::Parse));
+
+        // GetError, as the SDK encodes it and the host's `get` decodes it.
+        let asked = hmodel::htaddr::parse_addr("//p:t").expect("addr");
+        match get_error_from_pb(via_bytes(&get_error_to_pb(&err)), &asked, None) {
+            hplugin::provider::GetError::Other(back) => check(&back),
+            hplugin::provider::GetError::NotFound => panic!("not found"),
+        }
+
+        // RunFailure: with an exit, the exit rides above the diagnostic.
+        let run_err = anyhow::Error::new(full_diagnostic()).context(
+            hplugin::error::ProcessFailed::new("exit status: 2", Some(Exit::Code(2))),
+        );
+        let run_text = hcore::hmemoizer::chain_message(&run_err);
+        let back =
+            run_failure_from_pb_of(via_bytes(&run_failure_to_pb(&run_err)), Some("myplugin"));
+        let ran = Diagnostic {
+            stage: Stage::Run,
+            ..expected.clone()
+        };
+        assert_eq!(hplugin::diagnostic::find_diagnostic(&back), Some(&ran));
+        assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(2)));
+        assert_eq!(hcore::hmemoizer::chain_message(&back), run_text);
+        assert_eq!(format!("{back:#}"), run_text);
+        // Without one.
+        let back = run_failure_from_pb(via_bytes(&run_failure_to_pb(&err)));
+        check(&back);
+
+        // The target never crosses: the host takes it from its own boundary.
+        let with_addr = anyhow::Error::new(full_diagnostic().with_addr("//p:t"));
+        let back = error_from_pb(via_bytes(&error_to_pb(&with_addr)), Stage::Parse);
+        let d = hplugin::diagnostic::find_diagnostic(&back).expect("diagnostic");
+        assert_eq!(d.addr, None);
+    }
+
+    /// An error that carries no diagnostic sends no typed arm, and one with
+    /// no typed arm decodes as its frames alone, one context per frame, with
+    /// no diagnostic; a run failure's exit is still a remote process's.
+    #[test]
+    fn error_without_diagnostic_decodes() {
+        let err = plugin_err();
+        let plain = |back: &anyhow::Error, frames: &[&str]| {
+            assert!(hplugin::diagnostic::find_diagnostic(back).is_none());
+            let got: Vec<String> = back.chain().map(ToString::to_string).collect();
+            assert_eq!(got, frames, "the frames as sent, one each");
+        };
+
+        // Error: the diagnostic arm (field 3) stripped from the bytes.
+        let new = error_to_pb(&err).encode_to_vec();
+        assert!(field_numbers(&new).contains(&3), "the fixture sends it");
+        let old: pb::Error = crate::decode(&without_fields(&new, &[3])).expect("bytes");
+        plain(&error_from_pb(old, Stage::Parse), &["evaluating p/BUILD"]);
+
+        // GetError: an error with no diagnostic is its frames.
+        let bare = anyhow::anyhow!("plain failure").context("getting //p:t");
+        let asked = hmodel::htaddr::parse_addr("//p:t").expect("addr");
+        match get_error_from_pb(via_bytes(&get_error_to_pb(&bare)), &asked, None) {
+            hplugin::provider::GetError::Other(back) => {
+                plain(&back, &["getting //p:t", "plain failure"]);
+            }
+            hplugin::provider::GetError::NotFound => panic!("not found"),
+        }
+
+        // RunFailure: the exit is still a remote process's.
+        let run_err = anyhow::Error::new(hplugin::error::ProcessFailed::new(
+            "exit status: 1",
+            Some(Exit::Code(1)),
+        ));
+        let run_text = hcore::hmemoizer::chain_message(&run_err);
+        let back = run_failure_from_pb(via_bytes(&run_failure_to_pb(&run_err)));
+        assert!(hplugin::diagnostic::find_diagnostic(&back).is_none());
+        assert!(
+            back.downcast_ref::<hplugin::error::RemoteProcessFailed>()
+                .is_some()
+        );
+        assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(1)));
+        assert_eq!(back.to_string(), run_text);
+
+        // An error that carries none sends no typed arm at all.
+        let bare = anyhow::anyhow!("plain failure");
+        let wire = error_to_pb(&bare);
+        assert_eq!(wire.typed, None);
+        assert_eq!(wire.frames, ["plain failure"]);
+        let wire = run_failure_to_pb(&bare);
+        assert_eq!(wire.error.typed, None);
+
+        // A diagnostic with no message, or a blank one, is no diagnostic: the
+        // plugin's frames are what the failure shows.
+        for message in [None, Some(String::new()), Some(" \n\t".to_owned())] {
+            let msg = message.clone();
+            assert!(
+                diagnostic_from_pb(pb_diagnostic(|d| d.message = msg), Stage::Run).is_none(),
+                "{message:?}"
+            );
+            let wire = pb::Error {
+                typed: Some(pb::error::Typed::Diagnostic(Box::new(pb::Diagnostic {
+                    stage: Some("eval".into()),
+                    message: message.clone(),
+                    ..Default::default()
+                }))),
+                frames: vec!["the plugin's text".into()],
+                ..Default::default()
+            };
+            let back = error_from_pb(via_bytes(&wire), Stage::Run);
+            assert_eq!(
+                hplugin::diagnostic::cause_frames(&back),
+                ["the plugin's text"],
+                "{message:?}"
+            );
+        }
+    }
+
+    /// A diagnostic the decode escapes or caps no longer reads as the tail of
+    /// the plugin's message; the plugin's context crosses apart from it
+    /// (`Error.context`), so a long or control-laden diagnostic is still said
+    /// once.
+    #[test]
+    fn bounded_diagnostic_text_said_once() {
+        let long = format!("{}\x1b[2J", "m".repeat(3 * MESSAGE_CAP));
+        let err = anyhow::Error::new(Diagnostic::new(Stage::Eval, long.clone()))
+            .context("evaluating p/BUILD");
+        let text = hcore::hmemoizer::chain_message(&err);
+        let back = error_from_pb(via_bytes(&error_to_pb(&err)), Stage::Parse);
+        let shown = format!("{back:#}");
+        assert!(shown.starts_with("evaluating p/BUILD: "), "{shown}");
+        assert_eq!(
+            shown.len(),
+            "evaluating p/BUILD: ".len()
+                + hplugin::diagnostic::find_diagnostic(&back)
+                    .expect("diagnostic")
+                    .to_string()
+                    .len(),
+            "the diagnostic's text once, not the plugin's message too"
+        );
+        assert!(!shown.contains('\x1b'), "the raw message is not kept");
+        assert!(text.contains('\x1b'), "the fixture sends a control byte");
+        // And a run failure whose message is the diagnostic alone has no
+        // second copy under its exit.
+        let run_err = anyhow::Error::new(Diagnostic::new(Stage::Run, long));
+        let failure = pb::RunFailure {
+            exit: exit_to_pb(Exit::Code(4)).into(),
+            ..run_failure_to_pb(&run_err)
+        };
+        let back = run_failure_from_pb(via_bytes(&failure));
+        assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(4)));
+        assert_eq!(
+            hcore::hmemoizer::chain_message(&back),
+            hplugin::diagnostic::find_diagnostic(&back)
+                .expect("diagnostic")
+                .to_string()
+        );
+    }
+
+    /// D2, D7b: the host caps and escapes a plugin's diagnostic on decode, as it
+    /// does its own, and reads an unknown stage or hint kind as a safe default
+    /// rather than failing the decode.
+    #[test]
+    fn plugin_diagnostic_capped_on_decode() {
+        let d = diagnostic_from_pb(
+            pb_diagnostic(|d| {
+                d.stage = Some("teleport".into());
+                d.message = Some(format!("\x1b[2J{}", "m".repeat(10 * MESSAGE_CAP)));
+                d.snippet = Some(
+                    (0..10 * SNIPPET_LINES_CAP)
+                        .map(|i| format!("{i} | \x1b]0;title\x07x"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                d.plugin = Some("p".repeat(10 * HINT_CAP));
+                d.hints = (0..10 * HINTS_CAP)
+                    .map(|i| pb::diagnostic::Hint {
+                        kind: Some(if i == 0 {
+                            "telepathy".into()
+                        } else {
+                            "did_you_mean".into()
+                        }),
+                        text: Some(format!("h{i}\x1b{}", "x".repeat(10 * HINT_CAP))),
+                        ..Default::default()
+                    })
+                    .collect();
+                // A hint with no text says nothing and is dropped; an absent
+                // kind is `other`.
+                d.hints.insert(
+                    0,
+                    pb::diagnostic::Hint {
+                        kind: Some("see_log".into()),
+                        ..Default::default()
+                    },
+                );
+            }),
+            Stage::Run,
+        )
+        .expect("decodes");
+
+        assert_eq!(d.stage, Stage::Run, "an unknown stage is the failed call's");
+        assert!(d.truncated);
+        assert!(d.message.len() <= MESSAGE_CAP, "{}", d.message.len());
+        assert!(
+            d.message.starts_with("\\x1b[2J"),
+            "{}",
+            d.message.get(..16).unwrap_or_default()
+        );
+        assert_eq!(d.plugin, None, "the plugin's own claim is dropped");
+        assert_eq!(d.hints.len(), HINTS_CAP);
+        assert_eq!(
+            d.hints[0].kind,
+            HintKind::Other,
+            "an unknown kind is `other`"
+        );
+        assert!(
+            d.hints[0].text.starts_with("h0"),
+            "the text-less hint is gone"
+        );
+        assert_eq!(d.hints[1].kind, HintKind::DidYouMean);
+        assert!(d.hints.iter().all(|h| h.text.len() <= HINT_CAP));
+        let snippet = d.snippet.as_deref().expect("snippet");
+        assert!(
+            snippet.lines().count() <= SNIPPET_LINES_CAP + 1,
+            "{snippet}"
+        );
+        for text in std::iter::once(d.message.as_str())
+            .chain(std::iter::once(snippet))
+            .chain(d.hints.iter().map(|h| h.text.as_str()))
+        {
+            assert!(
+                !text.chars().any(|c| c.is_control() && c != '\n'),
+                "a control byte survived: {text:?}"
+            );
+        }
+
+        // An absent stage is the failed call's too.
+        let absent = diagnostic_from_pb(pb_diagnostic(|d| d.stage = None), Stage::Spec);
+        assert_eq!(absent.map(|d| d.stage), Some(Stage::Spec));
+    }
+
+    /// The host says which stage failed and which plugin raised it: a
+    /// plugin's own claim of either is replaced, never kept.
+    #[test]
+    fn host_overwrites_plugin_and_stage() {
+        let d = diagnostic_from_pb_of(
+            pb_diagnostic(|d| d.plugin = Some("someone_else".into())),
+            Stage::Spec,
+            Some("loaded"),
+        )
+        .expect("decodes");
+        assert_eq!(
+            (d.stage, d.plugin.as_deref()),
+            (Stage::Spec, Some("loaded"))
+        );
+        let unnamed =
+            diagnostic_from_pb(pb_diagnostic(|d| d.plugin = Some("x".into())), Stage::Link)
+                .expect("decodes");
+        assert_eq!((unnamed.stage, unnamed.plugin), (Stage::Link, None));
+    }
+
+    /// D2, P17: a location the plugin sends that is not workspace-relative is
+    /// dropped on decode, and the rest of the diagnostic kept; a near miss is
+    /// a relative path and is kept.
+    #[test]
+    fn absolute_or_dotdot_source_file_rejected_on_decode() {
+        let over = format!("p/{}", "f".repeat(FILE_CAP));
+        let rejected = [
+            "/etc/passwd",
+            "/ws/p/BUILD",
+            "\\abs\\BUILD",
+            "..",
+            "../BUILD",
+            "p/../../etc/passwd",
+            "p\\..\\..\\x",
+            "p/..",
+            "",
+            "p/\x1b[2JBUILD",
+            over.as_str(),
+        ];
+        for file in rejected {
+            let d = diagnostic_from_pb(
+                pb_diagnostic(|d| {
+                    d.location = pb_location(file).into();
+                    d.hints.push(pb::diagnostic::Hint {
+                        kind: Some("did_you_mean".into()),
+                        text: Some("deps".into()),
+                        ..Default::default()
+                    });
+                }),
+                Stage::Eval,
+            )
+            .unwrap_or_else(|| panic!("{file:?}: the diagnostic is kept"));
+            assert_eq!(d.location, None, "{file:?} is dropped");
+            assert_eq!(d.message, "bad", "{file:?}: the message is kept");
+            assert_eq!(d.hints.len(), 1, "{file:?}: the hints are kept");
+        }
+        // A location with no file is no file.
+        let d = diagnostic_from_pb(
+            pb_diagnostic(|d| {
+                d.location = pb::diagnostic::Location {
+                    line: Some(1),
+                    ..Default::default()
+                }
+                .into();
+            }),
+            Stage::Eval,
+        )
+        .expect("kept");
+        assert_eq!(d.location, None);
+        // Line and column are 1-based and come together: a 0, or one without
+        // the other, is no location.
+        for (line, col) in [
+            (Some(0), Some(2)),
+            (Some(1), Some(0)),
+            (Some(1), None),
+            (None, Some(2)),
+        ] {
+            let d = diagnostic_from_pb(
+                pb_diagnostic(|d| {
+                    d.location = pb::diagnostic::Location {
+                        line,
+                        col,
+                        ..pb_location("p/BUILD")
+                    }
+                    .into();
+                }),
+                Stage::Eval,
+            )
+            .expect("kept");
+            assert_eq!(d.location, None, "{line:?}:{col:?}");
+        }
+        // Neither line nor column: the file alone, and it round-trips.
+        let d = diagnostic_from_pb(
+            pb_diagnostic(|d| {
+                d.location = pb::diagnostic::Location {
+                    line: None,
+                    col: None,
+                    ..pb_location("p/BUILD")
+                }
+                .into();
+            }),
+            Stage::Eval,
+        )
+        .expect("kept");
+        let file_only = SourceLoc::file_only("p/BUILD".into()).expect("relative");
+        assert_eq!(d.location, Some(file_only.clone()));
+        let pb = diagnostic_pb(&d);
+        let loc = pb.location.as_option().expect("a location");
+        assert_eq!((loc.line, loc.col), (None, None));
+        let back = diagnostic_from_pb(Some(pb).into(), Stage::Eval).expect("kept");
+        assert_eq!(back.location, Some(file_only));
+        // A file-only location is refused on the same file rules.
+        let d = diagnostic_from_pb(
+            pb_diagnostic(|d| {
+                d.location = pb::diagnostic::Location {
+                    line: None,
+                    col: None,
+                    ..pb_location("/ws/p/BUILD")
+                }
+                .into();
+            }),
+            Stage::Eval,
+        )
+        .expect("kept");
+        assert_eq!(d.location, None);
+
+        for file in [
+            "p/BUILD",
+            "p/..foo/BUILD",
+            "p/foo../BUILD",
+            "BUILD",
+            "p/é/BUILD.bzl",
+        ] {
+            let d = diagnostic_from_pb(
+                pb_diagnostic(|d| d.location = pb_location(file).into()),
+                Stage::Eval,
+            )
+            .expect("kept");
+            assert_eq!(
+                d.location,
+                Some(SourceLoc {
+                    file: file.into(),
+                    at: Some(hplugin::diagnostic::LineCol { line: 1, col: 2 }),
+                }),
+                "{file:?} is workspace-relative"
+            );
+        }
+    }
+
+    /// The `call_registered` codec: a cancel or a cycle anywhere on the
+    /// sender's chain crosses as its typed arm and decodes typed, under the
+    /// sender's own frames; anything else stays a plain plugin error.
+    #[test]
+    fn classified_errors_round_trip_typed() {
+        let wire = |err: &anyhow::Error| -> pb::Error {
+            crate::decode(&error_to_pb(err).encode_to_vec()).expect("bytes")
+        };
+
+        let cancel = anyhow::Error::new(hplugin::error::CancelledError).context("calling p.f");
+        assert_eq!(Typed::of(&cancel), Some(Typed::Cancelled));
+        assert!(matches!(
+            wire(&cancel).typed,
+            Some(pb::error::Typed::Cancelled(_))
+        ));
+        let back = error_from_pb_of(wire(&cancel), Stage::Eval, Some("p"));
+        assert!(hplugin::error::is_cancelled(&back), "{back:#}");
+        assert!(!is_cycle(&back));
+        assert_eq!(format!("{back:#}"), "calling p.f: cancelled");
+
+        let a = hmodel::htaddr::parse_addr("//p:a").expect("addr");
+        let cycle = anyhow::Error::new(hplugin::error::CycleError {
+            from: a.clone(),
+            to: a,
+        })
+        .context("calling p.f");
+        assert_eq!(Typed::of(&cycle), Some(Typed::Cycle));
+        assert!(matches!(
+            wire(&cycle).typed,
+            Some(pb::error::Typed::Cycle(_))
+        ));
+        let back = error_from_pb_of(wire(&cycle), Stage::Eval, Some("p"));
+        assert!(is_cycle(&back), "{back:#}");
+        assert!(!hplugin::error::is_cancelled(&back));
+        assert_eq!(
+            format!("{back:#}"),
+            "calling p.f: cyclic dependency detected: //p:a → //p:a"
+        );
+
+        // A bare typed error has no text of its own: no context frame.
+        let back = error_from_pb_of(
+            wire(&anyhow::Error::new(hplugin::error::CancelledError)),
+            Stage::Eval,
+            None,
+        );
+        assert_eq!(back.chain().count(), 1, "{back:#}");
+
+        let other = anyhow::anyhow!("boom");
+        assert_eq!(Typed::of(&other), None);
+        assert_eq!(wire(&other).typed, None);
+        let back = error_from_pb_of(wire(&other), Stage::Eval, Some("p"));
+        assert!(!hplugin::error::is_cancelled(&back) && !is_cycle(&back));
+        assert!(format!("{back:#}").contains("boom"), "{back:#}");
+    }
+
+    /// A cycle that crosses the seam says "cyclic dependency detected" once,
+    /// with its two ends, under the sender's own frames. The ends cross
+    /// typed, as the `Error.cycle` arm's path: nothing is read back out of
+    /// any text (U44).
+    #[test]
+    fn a_wire_cycle_says_it_once_and_keeps_its_ends() {
+        use hplugin::error::CycleError;
+        let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
+        let wire = |err: &anyhow::Error| -> pb::Error {
+            crate::decode(&error_to_pb(err).encode_to_vec()).expect("bytes")
+        };
+        let wire_path = |e: &pb::Error| match &e.typed {
+            Some(pb::error::Typed::Cycle(c)) => c.path.clone(),
+            other => panic!("not a cycle arm: {other:?}"),
+        };
+        let ends = |e: &anyhow::Error| {
+            let c = hcore::hmemoizer::downcast_chain_ref::<CycleError>(e).expect("a cycle");
+            (c.from.clone(), c.to.clone())
+        };
+        let to_self = CycleError {
+            from: addr("//p:b"),
+            to: addr("//p:b"),
+        };
+        let edge = CycleError {
+            from: addr("//p:a"),
+            to: addr("//p:b"),
+        };
+        for (sent, path, want) in [
+            (
+                anyhow::Error::new(to_self.clone()).context("listing via note_dep"),
+                vec![addr("//p:b")],
+                "listing via note_dep: cyclic dependency detected: //p:b → //p:b",
+            ),
+            (
+                anyhow::Error::new(edge.clone())
+                    .context("resolving //p:a")
+                    .context("listing via query"),
+                vec![addr("//p:a"), addr("//p:b")],
+                "listing via query: resolving //p:a: cyclic dependency detected: //p:a → //p:b",
+            ),
+            (
+                anyhow::Error::new(edge.clone()),
+                vec![addr("//p:a"), addr("//p:b")],
+                "cyclic dependency detected: //p:a → //p:b",
+            ),
+        ] {
+            let pb = wire(&sent);
+            assert_eq!(
+                wire_path(&pb),
+                path.iter().map(addr_to_pb).collect::<Vec<_>>(),
+                "the ends are on the wire, typed: {want}"
+            );
+            let back = error_from_pb_of(pb, Stage::Eval, Some("p"));
+            assert_eq!(format!("{back:#}"), want);
+            assert_eq!(ends(&back), ends(&sent), "{want}");
+            assert_eq!(
+                format!("{back:#}")
+                    .matches("cyclic dependency detected")
+                    .count(),
+                1,
+                "{back:#}"
+            );
+        }
+        // A bare cycle has no context frame of its own.
+        assert_eq!(
+            error_from_pb_of(wire(&anyhow::Error::new(edge.clone())), Stage::Eval, None)
+                .chain()
+                .count(),
+            1,
+            "a bare cycle"
+        );
+
+        // A cycle arm with `path`, under the sender's `frames`.
+        let cycle_pb = |frames: &[&str], path: Vec<pb::Addr>| pb::Error {
+            typed: Some(pb::error::Typed::Cycle(Box::new(pb::error::Cycle {
+                path,
+                ..Default::default()
+            }))),
+            frames: frames.iter().map(|f| (*f).to_owned()).collect(),
+            ..Default::default()
+        };
+        // A longer path keeps its first and last addresses.
+        let ring = [addr("//p:a"), addr("//p:b"), addr("//p:c")];
+        let back = error_from_pb_of(
+            cycle_pb(&["x"], ring.iter().map(addr_to_pb).collect()),
+            Stage::Eval,
+            None,
+        );
+        assert_eq!(ends(&back), (addr("//p:a"), addr("//p:c")));
+        // A frame that reads as a cycle is not one when the arm carries no
+        // path and the call has no address: no frame is read, let alone
+        // parsed, and the error is the sender's frames alone.
+        let text = "listing: cyclic dependency detected: //p:a → //p:b";
+        let back = error_from_pb_of(cycle_pb(&[text], Vec::new()), Stage::Eval, None);
+        assert!(!is_cycle(&back), "{back:#}");
+        assert_eq!(format!("{back:#}"), text);
+        // A path under a frame that says otherwise keeps the path, and the
+        // frame as the sender's.
+        let back = error_from_pb_of(
+            cycle_pb(
+                &["a loop, said differently"],
+                vec![addr_to_pb(&addr("//p:b"))],
+            ),
+            Stage::Eval,
+            None,
+        );
+        assert_eq!(ends(&back), (addr("//p:b"), addr("//p:b")));
+        assert_eq!(
+            format!("{back:#}"),
+            "a loop, said differently: cyclic dependency detected: //p:b → //p:b"
+        );
+
+        // A path over the cap, or with an address that does not decode, is
+        // not kept: with no address to fall back on, the sender's frames
+        // alone, kept and bounded.
+        let long = vec![addr_to_pb(&addr("//p:a")); CYCLE_PATH_CAP + 1];
+        let back = error_from_pb_of(cycle_pb(&["x"], long), Stage::Eval, None);
+        assert!(!is_cycle(&back), "over the cap: {back:#}");
+        assert_eq!(format!("{back:#}"), "x");
+        // A path of exactly the cap is kept: `//p:a`'s fields are two bytes,
+        // so it is at the byte bound too.
+        let at_cap = vec![addr_to_pb(&addr("//p:a")); CYCLE_PATH_CAP];
+        let back = error_from_pb_of(cycle_pb(&["x"], at_cap), Stage::Eval, None);
+        assert_eq!(ends(&back), (addr("//p:a"), addr("//p:a")), "at the cap");
+        let broken = vec![addr_to_pb(&addr("//p:a")), pb::Addr::default()];
+        let back = error_from_pb_of(cycle_pb(&["x"], broken), Stage::Eval, None);
+        assert!(!is_cycle(&back), "{back:#}");
+        assert_eq!(format!("{back:#}"), "x");
+
+        // A run failure sends no cycle arm: the cycle is a frame like any
+        // other there.
+        let other = anyhow::Error::new(edge).context("boom");
+        let sent = diagnostic_error_to_pb(&other);
+        assert_eq!(sent.typed, None);
+        assert_eq!(
+            sent.frames,
+            ["boom", "cyclic dependency detected: //p:a → //p:b"]
+        );
+    }
+
+    /// The `FramesElided` counts on `err`'s chain, outermost first.
+    fn elided(err: &anyhow::Error) -> Vec<usize> {
+        hcore::hmemoizer::frames(err)
+            .iter()
+            .filter_map(|f| f.downcast_ref::<hplugin::error::FramesElided>())
+            .map(|m| m.count)
+            .collect()
+    }
+
+    /// A chain over the frame cap keeps its outermost and innermost halves of
+    /// each list, a typed marker counting the rest between them; one far
+    /// over it (empty frames, the cheapest to send) rebuilds as shallow and
+    /// drops without recursing through every frame.
+    #[test]
+    fn a_chain_over_the_frame_cap_keeps_its_ends() {
+        let half = CHAIN_FRAMES_CAP / 2;
+        let texts = |n: usize, tag: &str| (0..n).map(|i| format!("{tag}{i}")).collect();
+        let over = CHAIN_FRAMES_CAP + 1;
+        let back = error_from_pb_of(
+            pb::Error {
+                typed: Some(pb::error::Typed::Diagnostic(Box::new(diagnostic_pb(
+                    &Diagnostic::new(Stage::Eval, "typed"),
+                )))),
+                frames: texts(over, "f"),
+                causes: texts(over, "c"),
+                ..Default::default()
+            },
+            Stage::Eval,
+            None,
+        );
+        let shown: Vec<String> = hcore::hmemoizer::frames(&back)
+            .iter()
+            .map(|f| f.error().to_string())
+            .collect();
+        assert_eq!(shown.len(), 2 * (CHAIN_FRAMES_CAP + 1) + 1, "{shown:?}");
+        assert_eq!(shown.first().map(String::as_str), Some("f0"));
+        assert_eq!(shown.get(half - 1), Some(&format!("f{}", half - 1)));
+        assert_eq!(shown.get(half), Some(&"… 1 frames elided".to_owned()));
+        assert_eq!(shown.get(half + 1), Some(&format!("f{}", over - half)));
+        assert_eq!(shown.last(), Some(&format!("c{}", over - 1)));
+        assert_eq!(elided(&back), [1, 1]);
+        assert_eq!(
+            hplugin::diagnostic::find_diagnostic(&back).map(|d| d.message.as_str()),
+            Some("typed"),
+            "the typed error stays between the lists"
+        );
+
+        // Far over the cap, every frame empty: an untyped wire error, a
+        // supervisor's or runner's reply.
+        let n = 200_000;
+        let wide = pb::Error {
+            frames: vec![String::new(); n],
+            causes: vec![String::new(); n],
+            ..Default::default()
+        };
+        let back = error_from_pb_of(wide, Stage::Eval, None);
+        assert_eq!(
+            hcore::hmemoizer::frames(&back).len(),
+            2 * (CHAIN_FRAMES_CAP + 1)
+        );
+        assert_eq!(elided(&back), [n - CHAIN_FRAMES_CAP; 2]);
+        drop(back);
+        let back = ChainFrames::untyped(vec![String::new(); n]).rebuild();
+        assert_eq!(hcore::hmemoizer::frames(&back).len(), CHAIN_FRAMES_CAP + 1);
+        drop(back);
+    }
+
+    /// A chain's texts come to at most [`CHAIN_BYTES_CAP`] in all: a 64 KB
+    /// frame of a plugin's own output is kept whole, as sent; frames over the
+    /// cap in all are each cut to a share; around a typed error each is
+    /// bounded and escaped (an ESC never reaches the terminal).
+    #[test]
+    fn a_chains_texts_are_held_to_the_byte_cap() {
+        let big = format!("{}\n{}", "a".repeat(32 * 1024), "b".repeat(32 * 1024 - 1));
+        assert_eq!(big.len(), 64 * 1024);
+        let back = ChainFrames::untyped(vec![big.clone()]).rebuild();
+        assert_eq!(back.to_string(), big, "kept whole, its newline too");
+
+        let many = vec![big.clone(); 8];
+        let back = ChainFrames::untyped(many).rebuild();
+        let lens: Vec<usize> = back.chain().map(|e| e.to_string().len()).collect();
+        assert_eq!(lens.len(), 8);
+        assert!(lens.iter().sum::<usize>() <= CHAIN_BYTES_CAP, "{lens:?}");
+        assert!(
+            back.chain().all(|e| e.to_string().ends_with('…')),
+            "each frame is cut, and says so"
+        );
+
+        // Around a typed diagnostic: each frame bounded to a message's cap,
+        // control characters escaped.
+        let back = error_from_pb_of(
+            pb::Error {
+                typed: Some(pb::error::Typed::Diagnostic(Box::new(diagnostic_pb(
+                    &Diagnostic::new(Stage::Eval, "typed"),
+                )))),
+                frames: vec![big, "\x1b[31mred\x1b[0m".into()],
+                causes: vec!["\x1b]0;title\x07".into()],
+                ..Default::default()
+            },
+            Stage::Eval,
+            None,
+        );
+        let shown: Vec<String> = back.chain().map(ToString::to_string).collect();
+        assert!(
+            shown
+                .first()
+                .is_some_and(|f| f.len() <= hcore::diagnostic::MESSAGE_CAP)
+        );
+        assert_eq!(
+            shown.get(1).map(String::as_str),
+            Some("\\x1b[31mred\\x1b[0m")
+        );
+        assert_eq!(shown.get(3).map(String::as_str), Some("\\x1b]0;title\\x07"));
+        assert!(!format!("{back:#}").contains('\x1b'), "{back:#}");
+    }
+
+    /// An error with no frame and no typed error is still an error, and
+    /// says so: never a success, never an empty text.
+    #[test]
+    fn an_empty_chain_is_an_unspecified_error() {
+        assert_eq!(
+            ChainFrames::untyped(vec![]).rebuild().to_string(),
+            UNSPECIFIED_ERROR
+        );
+        assert_eq!(
+            error_from_pb_of(pb::Error::default(), Stage::Eval, None).to_string(),
+            UNSPECIFIED_ERROR
+        );
+    }
+
+    /// The host's error for a plugin's `get` of `asked` that failed with a
+    /// cycle arm of `path` under the one frame `frame`.
+    fn get_cycle_error(path: Vec<pb::Addr>, frame: &str, asked: &Addr) -> anyhow::Error {
+        let ge = pb::GetError {
+            outcome: Some(pb::get_error::Outcome::Error(Box::new(pb::Error {
+                typed: Some(pb::error::Typed::Cycle(Box::new(pb::error::Cycle {
+                    path,
+                    ..Default::default()
+                }))),
+                frames: vec![frame.to_owned()],
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        match get_error_from_pb(via_bytes(&ge), asked, None) {
+            hplugin::provider::GetError::Other(e) => e,
+            hplugin::provider::GetError::NotFound => panic!("not found"),
+        }
+    }
+
+    /// A `get`'s cycle arm decodes as any `Error`'s does, under the plugin's
+    /// frames; one whose path is not kept (none sent, over the cap, or with
+    /// an address that does not decode) is a cycle through the address the
+    /// host asked for.
+    #[test]
+    fn a_get_cycle_keeps_its_ends_else_runs_through_its_addr() {
+        use hplugin::error::CycleError;
+        let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
+        let ends = |e: &anyhow::Error| {
+            let c = hcore::hmemoizer::downcast_chain_ref::<CycleError>(e).expect("a cycle");
+            (c.from.clone(), c.to.clone())
+        };
+        let asked = addr("//p:t");
+        let sent = [addr("//p:a"), addr("//p:b")];
+        let back = get_cycle_error(sent.iter().map(addr_to_pb).collect(), "in get", &asked);
+        assert_eq!(ends(&back), (addr("//p:a"), addr("//p:b")));
+        assert_eq!(
+            format!("{back:#}"),
+            "in get: cyclic dependency detected: //p:a → //p:b"
+        );
+
+        let over = vec![addr_to_pb(&addr("//p:a")); CYCLE_PATH_CAP + 1];
+        let broken = vec![addr_to_pb(&addr("//p:a")), pb::Addr::default()];
+        for (what, sent) in [
+            ("none", Vec::new()),
+            ("over the cap", over),
+            ("broken", broken),
+        ] {
+            let back = get_cycle_error(sent, "in get", &asked);
+            assert_eq!(ends(&back), (asked.clone(), asked.clone()), "{what}");
+            assert_eq!(
+                format!("{back:#}"),
+                "in get: cyclic dependency detected: //p:t → //p:t",
+                "{what}"
+            );
+        }
+    }
+
+    /// A path one address of which holds a control character, or whose
+    /// addresses are over `MESSAGE_CAP` bytes in all, is not kept: the
+    /// sender's frames alone, or a `get`'s cycle through the address asked
+    /// for, its text said once. The fields are checked; the text is never
+    /// parsed.
+    #[test]
+    fn a_cycle_path_of_unbounded_addresses_is_not_kept() {
+        use hplugin::error::CycleError;
+        let raw = |package: &str, name: &str| pb::Addr {
+            package: Some(package.to_owned()),
+            name: Some(name.to_owned()),
+            ..Default::default()
+        };
+        let ends = |e: &anyhow::Error| {
+            let c = hcore::hmemoizer::downcast_chain_ref::<CycleError>(e).expect("a cycle");
+            (c.from.clone(), c.to.clone())
+        };
+        let asked = hmodel::htaddr::parse_addr("//p:t").expect("addr");
+        let long = "n".repeat(64 * 1024);
+        let mut arg = raw("p", "a");
+        arg.args.insert("k".to_owned(), "\x1b[2J".to_owned());
+        for (what, bad) in [
+            ("a 64 KB name", raw("p", &long)),
+            ("a terminal title", raw("p", "a\x1b]0;pwned\x07")),
+            ("a newline", raw("p\nq", "a")),
+            ("an argument's escape", arg),
+        ] {
+            let sent = vec![raw("p", "a"), bad];
+            let decoded = |a: &pb::Addr| addr_from_pb(a.clone()).expect("decodes");
+            let typed = CycleError {
+                from: decoded(&sent[0]),
+                to: decoded(&sent[1]),
+            };
+            let typed_pb = pb::error::Typed::Cycle(Box::new(pb::error::Cycle {
+                path: sent.clone(),
+                ..Default::default()
+            }));
+            assert_eq!(
+                error_to_pb(&anyhow::Error::new(typed).context("in x")).typed,
+                Some(typed_pb.clone()),
+                "{what}: the sender's ends, as sent"
+            );
+            let e = pb::Error {
+                typed: Some(typed_pb),
+                frames: vec!["in x".to_owned()],
+                ..Default::default()
+            };
+            let back = error_from_pb_of(via_bytes(&e), Stage::Eval, None);
+            assert!(!is_cycle(&back), "{what}");
+            assert_eq!(format!("{back:#}"), "in x", "{what}");
+
+            let back = get_cycle_error(sent, "in x", &asked);
+            assert_eq!(ends(&back), (asked.clone(), asked.clone()), "{what}");
+            assert_eq!(
+                format!("{back:#}"),
+                "in x: cyclic dependency detected: //p:t → //p:t",
+                "{what}"
+            );
+        }
+    }
+
+    /// The sender's frames above its typed error and its causes below it
+    /// cross as their own lists, so the receiver never cuts either out of a
+    /// whole chain by matching the typed error's text (U44), and rebuilds
+    /// the chain in the sender's order: the frames, the typed error once,
+    /// then its cause. Every carrier is crossed: a wire `Error` with a
+    /// diagnostic, a cancel, a cycle whose path is kept and one whose path
+    /// is not; a `GetError` with a diagnostic and with a cycle (kept and
+    /// not); a `RunFailure` with a diagnostic, with and without an exit.
+    #[test]
+    fn the_senders_context_crosses_as_its_own_field() {
+        use hplugin::error::{CancelledError, CycleError};
+        let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
+        let ring = CycleError {
+            from: addr("//p:a"),
+            to: addr("//p:b"),
+        };
+        // An address the path's text bounds refuse: the path is not kept.
+        let unbounded = addr_from_pb(pb::Addr {
+            package: Some("p".to_owned()),
+            name: Some("a\x1b]0;pwned\x07".to_owned()),
+            ..Default::default()
+        })
+        .expect("decodes");
+        let over = CycleError {
+            from: unbounded.clone(),
+            to: unbounded,
+        };
+        // `outer: <typed>: io: refused`: the typed error over its own cause,
+        // under the sender's context.
+        fn cause() -> anyhow::Error {
+            anyhow::anyhow!("io: refused")
+        }
+        let under = |typed: anyhow::Error| typed.context("outer");
+        let with_diag =
+            || under(cause().context(Diagnostic::new(Stage::Eval, "unknown option `dep`")));
+        let wire = |err: &anyhow::Error| -> pb::Error {
+            crate::decode(&error_to_pb(err).encode_to_vec()).expect("bytes")
+        };
+
+        // Error: diagnostic.
+        let sent = wire(&with_diag());
+        assert_eq!(sent.frames, ["outer"]);
+        assert_eq!(sent.causes, ["io: refused"]);
+        let back = error_from_pb_of(sent, Stage::Eval, Some("p"));
+        assert_eq!(
+            format!("{back:#}"),
+            "outer: unknown option `dep`: io: refused",
+            "Error diagnostic"
+        );
+        assert!(hplugin::diagnostic::find_diagnostic(&back).is_some());
+
+        // Error: cancel.
+        let sent = under(cause().context(CancelledError));
+        let back = error_from_pb_of(wire(&sent), Stage::Eval, None);
+        assert!(hplugin::error::is_cancelled(&back), "{back:#}");
+        assert_eq!(
+            format!("{back:#}"),
+            "outer: cancelled: io: refused",
+            "Error cancel"
+        );
+
+        // Error: cycle, path kept and not.
+        let sent = under(cause().context(ring.clone()));
+        let back = error_from_pb_of(wire(&sent), Stage::Eval, None);
+        assert_eq!(
+            format!("{back:#}"),
+            "outer: cyclic dependency detected: //p:a → //p:b: io: refused",
+            "Error cycle"
+        );
+        let sent = under(cause().context(over.clone()));
+        let back = error_from_pb_of(wire(&sent), Stage::Eval, None);
+        assert_eq!(
+            format!("{back:#}"),
+            "outer: io: refused",
+            "Error cycle not kept"
+        );
+
+        // GetError: the plugin's get reply, as the SDK encodes it.
+        let asked = addr("//p:t");
+        let get = |err: anyhow::Error| -> anyhow::Error {
+            let ge: pb::GetError =
+                crate::decode(&get_error_to_pb(&err).encode_to_vec()).expect("bytes");
+            match get_error_from_pb(ge, &asked, Some("p")) {
+                hplugin::provider::GetError::Other(e) => e,
+                hplugin::provider::GetError::NotFound => panic!("not found"),
+            }
+        };
+        let back = get(with_diag());
+        assert_eq!(
+            format!("{back:#}"),
+            "outer: unknown option `dep`: io: refused",
+            "GetError diagnostic"
+        );
+        let back = get(under(cause().context(ring.clone())));
+        assert_eq!(
+            format!("{back:#}"),
+            "outer: cyclic dependency detected: //p:a → //p:b: io: refused",
+            "GetError cycle"
+        );
+        let back = get(under(cause().context(over)));
+        assert_eq!(
+            format!("{back:#}"),
+            "outer: cyclic dependency detected: //p:t → //p:t: io: refused",
+            "GetError cycle not kept"
+        );
+
+        // RunFailure: no exit, and an exit.
+        let run = |err: &anyhow::Error| {
+            run_failure_from_pb_of(via_bytes(&run_failure_to_pb(err)), Some("p"))
+        };
+        let back = run(&with_diag());
+        assert_eq!(
+            format!("{back:#}"),
+            "outer: unknown option `dep`: io: refused",
+            "RunFailure"
+        );
+        let exited = with_diag().context(hplugin::error::ProcessFailed::new(
+            "exit status: 3",
+            Some(Exit::Code(3)),
+        ));
+        let back = run(&exited);
+        assert_eq!(hplugin::error::process_exit(&back), Some(Exit::Code(3)));
+        assert_eq!(
+            format!("{back:#}"),
+            "process exited with status: exit status: 3: outer: unknown option `dep`: io: refused",
+            "RunFailure exit"
+        );
+    }
+
+    /// Each of `e`'s frames' own text, outermost first: what `{:#}` joins.
+    fn chain_texts(e: &anyhow::Error) -> Vec<String> {
+        e.chain().map(ToString::to_string).collect()
+    }
+
+    fn texts(t: &[&str]) -> Vec<String> {
+        t.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// `chain_frames` splits a chain at its typed frame, found by a typed
+    /// downcast, into the frames above it and the causes below it, each one
+    /// frame's own text: through a memoizer-shared error, a frame that holds
+    /// `": "` or embeds the typed error's text kept whole (it says it twice,
+    /// U44), an empty frame kept, and no frames when the typed error is
+    /// outermost. Without a typed frame on the walk (an aggregate holding
+    /// it), or without a typed error asked for, it is the whole chain.
+    #[test]
+    fn chain_frames_splits_at_the_typed_frame() {
+        use hplugin::error::{CancelledError, CycleError};
+        let diag = || Diagnostic::new(Stage::Eval, "bad option");
+        let split = |frames: &[&str], causes: &[&str]| ChainFrames {
+            frames: texts(frames),
+            causes: texts(causes),
+        };
+        let nested = hcore::hmemoizer::nest(
+            anyhow::anyhow!("io: refused")
+                .context(diag())
+                .context("inner"),
+        )
+        .context("outer");
+        assert_eq!(
+            chain_frames(&nested, Some(Typed::Diagnostic)),
+            split(&["outer", "inner"], &["io: refused"])
+        );
+        let colon = anyhow::anyhow!("io: refused")
+            .context("")
+            .context(diag())
+            .context("a: b")
+            .context("");
+        assert_eq!(
+            chain_frames(&colon, Some(Typed::Diagnostic)),
+            split(&["", "a: b"], &["", "io: refused"])
+        );
+        let embedding = anyhow::Error::new(diag()).context(format!("wrapping: {}", diag()));
+        assert_eq!(
+            chain_frames(&embedding, Some(Typed::Diagnostic)),
+            split(&["wrapping: bad option"], &[])
+        );
+        assert_eq!(
+            chain_frames(&anyhow::Error::new(diag()), Some(Typed::Diagnostic)),
+            split(&[], &[])
+        );
+        let cancel = anyhow::Error::new(CancelledError).context("waiting");
+        assert_eq!(
+            chain_frames(&cancel, Some(Typed::Cancelled)),
+            split(&["waiting"], &[])
+        );
+        assert_eq!(
+            chain_frames(&cancel, None),
+            split(&["waiting", "cancelled"], &[]),
+            "no typed error asked for: the whole chain"
+        );
+        let a = hmodel::htaddr::parse_addr("//p:a").expect("addr");
+        let ring = CycleError {
+            from: a.clone(),
+            to: a,
+        };
+        let multi =
+            anyhow::Error::new(hcore::hmemoizer::MultiError(vec![anyhow::Error::new(ring)]))
+                .context("fanout");
+        assert_eq!(
+            chain_frames(&multi, Some(Typed::Cycle)),
+            ChainFrames {
+                frames: chain_texts(&multi),
+                causes: Vec::new(),
+            },
+            "an aggregate holding it: the whole chain"
+        );
+    }
+
+    /// A frame whose text holds `": "`, or embeds its source's text, crosses
+    /// as exactly that one frame, and the receiver's chain is the sender's,
+    /// frame for frame: nothing is joined into one text, split back apart or
+    /// dropped as a repeat (U44).
+    #[test]
+    fn a_frame_crosses_as_exactly_itself() {
+        let diag = || Diagnostic::new(Stage::Eval, "bad option");
+        for sent in [
+            anyhow::anyhow!("io: refused")
+                .context(diag())
+                .context("a: b")
+                .context("outer"),
+            anyhow::Error::new(diag()).context(format!("wrapping: {}", diag())),
+            anyhow::anyhow!("io: refused")
+                .context("a: b")
+                .context("outer"),
+            anyhow::anyhow!("bad option").context("wrapping: bad option"),
+        ] {
+            let back = error_from_pb_of(via_bytes(&error_to_pb(&sent)), Stage::Eval, None);
+            assert_eq!(chain_texts(&back), chain_texts(&sent), "{sent:#}");
+        }
+    }
+
+    /// `outer` / `a: b` / `` over `typed`, over `` / `io: refused`: frames
+    /// and causes either side of a typed error, an empty one among each.
+    fn around(typed: impl std::fmt::Display + Send + Sync + 'static) -> anyhow::Error {
+        anyhow::anyhow!("io: refused")
+            .context("")
+            .context(typed)
+            .context("")
+            .context("a: b")
+            .context("outer")
+    }
+
+    const FRAMES: [&str; 3] = ["outer", "a: b", ""];
+    const CAUSES: [&str; 2] = ["", "io: refused"];
+
+    /// The wire `Error`, each `typed` arm and none: the frames and the
+    /// causes cross one for one, in order, an empty one kept; the typed
+    /// error comes back as itself between them.
+    #[test]
+    fn wire_error_round_trips_every_arm() {
+        use hplugin::error::{CancelledError, CycleError};
+        let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
+        let ring = CycleError {
+            from: addr("//p:a"),
+            to: addr("//p:b"),
+        };
+        let cross = |sent: &anyhow::Error| -> (pb::Error, anyhow::Error) {
+            let wire = via_bytes(&error_to_pb(sent));
+            let back = error_from_pb_of(wire.clone(), Stage::Eval, Some("p"));
+            assert_eq!(chain_texts(&back), chain_texts(sent), "{sent:#}");
+            (wire, back)
+        };
+
+        // Diagnostic.
+        let d = Diagnostic::new(Stage::Eval, "bad option").with_plugin("p");
+        let (wire, back) = cross(&around(d.clone()));
+        assert!(matches!(wire.typed, Some(pb::error::Typed::Diagnostic(_))));
+        assert_eq!((wire.frames, wire.causes), (texts(&FRAMES), texts(&CAUSES)));
+        assert_eq!(hplugin::diagnostic::find_diagnostic(&back), Some(&d));
+
+        // Cycle.
+        let (wire, back) = cross(&around(ring.clone()));
+        assert!(matches!(wire.typed, Some(pb::error::Typed::Cycle(_))));
+        assert_eq!((wire.frames, wire.causes), (texts(&FRAMES), texts(&CAUSES)));
+        assert_eq!(
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(&back).map(|c| (&c.from, &c.to)),
+            Some((&ring.from, &ring.to))
+        );
+
+        // Cancelled.
+        let (wire, back) = cross(&around(CancelledError));
+        assert!(matches!(wire.typed, Some(pb::error::Typed::Cancelled(_))));
+        assert_eq!((wire.frames, wire.causes), (texts(&FRAMES), texts(&CAUSES)));
+        assert!(hplugin::error::is_cancelled(&back));
+
+        // None: the whole chain is frames.
+        let sent = anyhow::anyhow!("io: refused")
+            .context("")
+            .context("a: b")
+            .context("outer");
+        let (wire, back) = cross(&sent);
+        assert_eq!(wire.typed, None);
+        assert_eq!(wire.frames, texts(&["outer", "a: b", "", "io: refused"]));
+        assert!(wire.causes.is_empty());
+        assert!(hplugin::diagnostic::find_diagnostic(&back).is_none());
+        assert!(!is_cycle(&back) && !hplugin::error::is_cancelled(&back));
+    }
+
+    /// The wire `GetError`, both arms: a not-found is one, and an error
+    /// crosses as the wire `Error` does, frames, causes and typed error.
+    #[test]
+    fn get_error_round_trips_both_arms() {
+        use hplugin::error::CycleError;
+        let asked = hmodel::htaddr::parse_addr("//p:t").expect("addr");
+        assert!(matches!(
+            get_error_from_pb(via_bytes(&get_not_found_pb()), &asked, Some("p")),
+            hplugin::provider::GetError::NotFound
+        ));
+        let get = |sent: &anyhow::Error| -> anyhow::Error {
+            let wire = via_bytes(&get_error_to_pb(sent));
+            let Some(pb::get_error::Outcome::Error(e)) = &wire.outcome else {
+                panic!("an error arm: {:?}", wire.outcome);
+            };
+            assert_eq!((&e.frames, &e.causes), (&texts(&FRAMES), &texts(&CAUSES)));
+            match get_error_from_pb(wire, &asked, Some("p")) {
+                hplugin::provider::GetError::Other(back) => {
+                    assert_eq!(chain_texts(&back), chain_texts(sent), "{sent:#}");
+                    back
+                }
+                hplugin::provider::GetError::NotFound => panic!("not found"),
+            }
+        };
+        let d = Diagnostic::new(Stage::Spec, "bad option").with_plugin("p");
+        let back = get(&around(d.clone()));
+        assert_eq!(hplugin::diagnostic::find_diagnostic(&back), Some(&d));
+        let through = CycleError {
+            from: asked.clone(),
+            to: asked.clone(),
+        };
+        let back = get(&around(through.clone()));
+        assert_eq!(
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(&back).map(|c| (&c.from, &c.to)),
+            Some((&through.from, &through.to))
+        );
+        // No outcome is an error, never a not-found.
+        assert!(matches!(
+            get_error_from_pb(pb::GetError::default(), &asked, Some("p")),
+            hplugin::provider::GetError::Other(_)
+        ));
+    }
+
+    /// The wire `RunFailure`: its error's frames and causes cross one for
+    /// one, an empty one kept, around the diagnostic, with and without an
+    /// exit; a cycle or a cancel is never typed there, so it crosses as a
+    /// frame like any other.
+    #[test]
+    fn run_failure_round_trips_its_error() {
+        use hplugin::error::CancelledError;
+        let d = Diagnostic::new(Stage::Run, "bad option").with_plugin("p");
+        for exit in [None, Some(Exit::Code(3))] {
+            let sent = match exit {
+                Some(x) => around(d.clone()).context(hplugin::error::ProcessFailed::new(
+                    "exit status: 3",
+                    Some(x),
+                )),
+                None => around(d.clone()),
+            };
+            let wire = via_bytes(&run_failure_to_pb(&sent));
+            let e = wire.error.as_option().expect("an error");
+            assert!(matches!(e.typed, Some(pb::error::Typed::Diagnostic(_))));
+            assert_eq!(e.causes, texts(&CAUSES), "{exit:?}");
+            let back = run_failure_from_pb_of(wire, Some("p"));
+            assert_eq!(chain_texts(&back), chain_texts(&sent), "{exit:?}");
+            assert_eq!(hplugin::diagnostic::find_diagnostic(&back), Some(&d));
+            assert_eq!(hplugin::error::process_exit(&back), exit);
+        }
+        let sent = around(CancelledError);
+        let wire = via_bytes(&run_failure_to_pb(&sent));
+        let e = wire.error.as_option().expect("an error");
+        assert_eq!(e.typed, None, "a cancel is not typed on a run failure");
+        assert_eq!(e.frames, chain_texts(&sent));
+        let back = run_failure_from_pb(wire);
+        assert_eq!(chain_texts(&back), chain_texts(&sent));
     }
 }

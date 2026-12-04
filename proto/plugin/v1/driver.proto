@@ -218,17 +218,15 @@ message ManagedRunRequest {
   // (`StableCancel::cancel(cancel_key)`, or `cancel_timed_out(cancel_key)`
   // when its `timeout` stopped it, since 0.21.0), never by `request_id`. It always
   // starts with `plugin_abi::CANCEL_KEY_PREFIX`, so a plugin tells a cancel for
-  // a call that already ended from a request cancel, and drops it. Absent —
-  // what every older host sends — the run is cancelled by `request_id`, as
-  // before. Sent only to a plugin at 0.19.1 or later.
+  // a call that already ended from a request cancel, and drops it. The host
+  // sends one with every run.
   string cancel_key = 16;
   // The run's stdout / stderr chunks are its log (since 0.21.1). When true, the
   // host writes every `stdout_chunk` / `stderr_chunk` frame to the run's live
   // log, scrubs it, and keeps it as the target's log; the plugin writes its log
   // streams to the run's writers and does not write a log file of its own or
-  // return one. Absent — what every older host sends — the plugin writes its own
-  // log as before. Sent only to a plugin at 0.21.1 or later, and only for a
-  // captured run.
+  // return one. Set only for a captured run; otherwise the plugin writes its
+  // own log.
   bool log_capture = 17;
 }
 
@@ -352,8 +350,14 @@ message RunInFrame {
 // out-of-oneof `ExitStatus exit = 5`).
 message RunFailure {
   reserved 3; // `string log_path`, never released
-  // The plugin's whole rendered error chain.
-  string message = 1;
+  // `string message`, `Diagnostic diagnostic` and `string context` before
+  // 0.22.0, which carries the error in `error`.
+  reserved 1, 6, 7;
+  reserved message, diagnostic, context;
+  // The run's error, as any error crosses: its frames, and its diagnostic
+  // when the plugin raised one (the only typed arm a run failure sends).
+  // Required: an absent one reads as an error with no text.
+  Error error = 10;
   // The structured status of the process whose exit is the failure. Absent
   // when the failure is not a process's exit.
   ExitStatus exit = 2;

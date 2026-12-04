@@ -1,7 +1,8 @@
 //! The stable wire-ABI surface: stabby-stable types + traits that cross the
-//! cdylib boundary. Pure stabby — no domain deps — so both host and guest depend
-//! on the exact same layout. Conversions to/from the engine's native types live
-//! in [`crate::host`] / [`crate::guest`].
+//! cdylib boundary. Pure stabby — no domain deps but the model's `Addr` — so
+//! both host and guest depend on the exact same layout. The one conversion
+//! both ends share, `Addr` ↔ [`StableAddr`], is here, so the two ends of the
+//! codec cannot drift apart; the others live with the side that needs them.
 //!
 //! Every `Dyn…` handle below must be built with [`crate::vtable::dynify`], never a
 //! bare `.into()`: stabby's process-global vtable registry corrupts if one thread
@@ -30,13 +31,51 @@ pub struct StableAddr {
     pub args: SVec<StableArg>,
 }
 
+/// The seam's parts of `a`, as they are: no `//pkg:name` format.
+impl From<&hmodel::htaddr::Addr> for StableAddr {
+    fn from(a: &hmodel::htaddr::Addr) -> Self {
+        Self {
+            package: a.package.as_str().into(),
+            name: a.name.as_str().into(),
+            args: a
+                .args
+                .iter()
+                .map(|(k, v)| StableArg {
+                    key: k.as_str().into(),
+                    val: v.as_str().into(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The `Addr` of the seam's parts, as they are: no `//pkg:name` parse.
+impl From<&StableAddr> for hmodel::htaddr::Addr {
+    fn from(a: &StableAddr) -> Self {
+        let args = a
+            .args
+            .iter()
+            .map(|arg| (arg.key.to_string(), arg.val.to_string()))
+            .collect();
+        Self::new(
+            hmodel::htpkg::PkgBuf::from(a.package.to_string()),
+            a.name.to_string(),
+            args,
+        )
+    }
+}
+
 /// Outcome of a `note_dep` dep-edge registration.
+///
+/// Like every executor callback's outcome: `ok`, or the host's error in
+/// `error` as a protobuf-encoded `plugin.v1.Error` (since 0.22.0), the one
+/// shape every error crosses the seam in. The guest decodes it as it decodes
+/// any wire error, so a cycle stays a cycle and a cancel a cancel. `error`
+/// is empty when `ok`.
 #[stabby::stabby]
 pub struct NoteDepOutcome {
     pub ok: bool,
-    /// The edge closed a dependency cycle (typed, not message-matched).
-    pub cycle: bool,
-    pub message: SString,
+    pub error: SVec<u8>,
 }
 
 /// A streaming reader over an artifact's bytes. `read_chunk` returns up to an
@@ -75,32 +114,34 @@ pub trait StableArtifactContent {
 /// An owned, ABI-stable artifact handle.
 pub type DynArtifact = stabby::dynptr!(stabby::boxed::Box<dyn StableArtifactContent + Send + Sync>);
 
-/// Outcome of a `result` resolution.
+/// Outcome of a `result` resolution: when `ok`, the `artifacts`; else the
+/// host's `error`, an encoded `plugin.v1.Error` ([`NoteDepOutcome`]'s).
 #[stabby::stabby]
 pub struct ResultOutcome {
     pub ok: bool,
-    pub cycle: bool,
-    pub cancelled: bool,
-    pub message: SString,
+    pub error: SVec<u8>,
     pub artifacts: SVec<DynArtifact>,
 }
 
-/// Outcome of a `query`.
+/// Outcome of a `query`: when `ok`, the matching `addrs`; else the host's
+/// `error`, an encoded `plugin.v1.Error` ([`NoteDepOutcome`]'s).
 #[stabby::stabby]
 pub struct QueryOutcome {
     pub ok: bool,
-    pub message: SString,
+    pub error: SVec<u8>,
     /// Canonical `//pkg:name` addr strings.
     pub addrs: SVec<SString>,
 }
 
-/// Outcome of a `states_under` call. `State` has no canonical string form, so
-/// each state crosses as protobuf-encoded `pb::State` bytes — mirroring how
-/// `query`'s matcher crosses as `SVec<u8>`.
+/// Outcome of a `states_under` call: when `ok`, the `states`; else the
+/// host's `error`, an encoded `plugin.v1.Error` ([`NoteDepOutcome`]'s).
+/// `State` has no canonical string form, so each state crosses as
+/// protobuf-encoded `pb::State` bytes — mirroring how `query`'s matcher
+/// crosses as `SVec<u8>`.
 #[stabby::stabby]
 pub struct StatesOutcome {
     pub ok: bool,
-    pub message: SString,
+    pub error: SVec<u8>,
     /// Each entry is a protobuf-encoded `pb::State`.
     pub states: SVec<SVec<u8>>,
 }
@@ -377,7 +418,7 @@ pub struct NamedHook {
 pub trait StableRunner {
     /// Rewrite the spec. `req` is an encoded `hexecrunner::wire::RunnerRequest`;
     /// the reply is an encoded `hexecrunner::wire::RunnerReply`, which carries
-    /// an error as a message rather than failing the call.
+    /// an error as its frames rather than failing the call.
     extern "C" fn prepare<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>>;
 
     /// Whether this runner puts the target into an environment of its own —
@@ -458,13 +499,16 @@ pub type DynLogSink = stabby::dynptr!(stabby::boxed::Box<dyn StableLogSink + Sen
 /// handle (via [`SET_SUPERVISOR_SYMBOL`]) and the plugin routes its own
 /// `register_child` through it, into the host's socket to the sidecar.
 ///
-/// Each method returns an error message, empty on success — small and rare (once
-/// per spawned process), so the allocation is noise next to the fork+exec.
+/// Each method returns its error as a protobuf-encoded `plugin.v1.Error`
+/// (since 0.22.0, the shape every seam error crosses in), empty on success;
+/// an encoded error is never empty (it carries its kind). Small and rare
+/// (once per spawned process), so the allocation is noise next to the
+/// fork+exec.
 #[stabby::stabby]
 pub trait StableSupervisor {
-    extern "C" fn track(&self, pgid: i32) -> SString;
-    extern "C" fn untrack(&self, pgid: i32) -> SString;
-    extern "C" fn register_fuse_root(&self, root: SString) -> SString;
+    extern "C" fn track(&self, pgid: i32) -> SVec<u8>;
+    extern "C" fn untrack(&self, pgid: i32) -> SVec<u8>;
+    extern "C" fn register_fuse_root(&self, root: SString) -> SVec<u8>;
 }
 
 /// An owned, ABI-stable handle to the host's process supervisor.
@@ -484,8 +528,8 @@ pub type DynSupervisor = stabby::dynptr!(stabby::boxed::Box<dyn StableSupervisor
 /// (a program, argv, environment values, none of which need be UTF-8), and
 /// `hexecrunner::wire` owns the shape so there is no struct to freeze here.
 /// `req` is an encoded `wire::PrepareRequest`; the reply is an encoded
-/// `wire::PrepareReply`, which carries the error as a message rather than
-/// failing the call.
+/// `wire::PrepareReply`, which carries the error as an encoded
+/// `plugin.v1.Error` rather than failing the call.
 ///
 /// Async, because resolving a runner *builds its target* — and, for a session
 /// runner, may launch the environment.

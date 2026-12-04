@@ -21,6 +21,7 @@ use hdriver_support::driver_managed::{
     ManagedDriver, ManagedRunInput, ManagedRunRequest, ManagedRunResponse,
 };
 use hmodel::htpkg::PkgBuf;
+use hplugin::diagnostic::Stage;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest as DriverConfigRequest,
     ConfigResponse as DriverConfigResponse, DriverSchema, ParseRequest, ParseResponse, RunStdio,
@@ -33,7 +34,7 @@ use hplugin::provider::{
     ListPackagesRequest, ListRequest, ListResponse, ProbeRequest, ProbeResponse, Provider,
     StateSchema,
 };
-use plugin_abi::convert::{required, required_enum, required_msg};
+use plugin_abi::convert::{required, required_msg};
 use plugin_abi::pb::frame::Body;
 use plugin_abi::{convert, pb};
 use stabby::vec::Vec as SVec;
@@ -109,7 +110,7 @@ fn plugin_abi_version(lib: &libloading::Library) -> Option<String> {
 }
 
 /// The plugin ABI versions this host loads: `^MIN_PLUGIN_ABI`. Pre-1.0 that is
-/// one minor's lane (`^0.21.0` = `>=0.21.0, <0.22.0`): a patch is additive, so
+/// one minor's lane (`^0.22.0` = `>=0.22.0, <0.23.0`): a patch is additive, so
 /// a plugin a few patches newer or older than the host loads; a minor is a
 /// break, which raises `MIN_PLUGIN_ABI` to the new `x.y.0`.
 pub fn accepted_plugin_abi() -> anyhow::Result<semver::VersionReq> {
@@ -264,6 +265,7 @@ pub fn decode_functions(
                 func: Arc::new(StableRemoteFn {
                     handle: Arc::clone(&handle),
                     name: name.clone(),
+                    plugin: plugin.to_owned(),
                 }),
                 name,
             })
@@ -402,7 +404,7 @@ pub fn load(
     let host_drivers = decode_drivers(drivers)
         .with_context(|| format!("loading plugin {name:?}"))?
         .into_iter()
-        .map(|(local, d)| (local, d.with_plugin_abi(reported_abi.as_deref())))
+        .map(|(local, d)| (local, d.with_plugin(name)))
         .collect();
 
     let mut host_hooks = Vec::new();
@@ -433,12 +435,6 @@ fn decode_unary(bytes: &[u8]) -> anyhow::Result<Body> {
     required(frame.body, "Frame.body")
 }
 
-/// The text of a wire `Error`. A missing message is an error with no text — an
-/// honest default, unlike a missing kind.
-fn error_text(e: pb::Error) -> String {
-    e.message.unwrap_or_default()
-}
-
 /// Host-side lazy adapter over a plugin response stream: each `next` pulls one
 /// frame across the seam (`StableItemStream::next`) and decodes it, so items flow
 /// incrementally and the full set is never buffered. `Send` (the stream handle is
@@ -448,6 +444,9 @@ struct ItemStreamIter<D> {
     stream: DynItemStream,
     decode: D,
     done: bool,
+    /// The plugin the stream comes from: the host, not the plugin, names it
+    /// on a diagnostic the stream ends with.
+    plugin: String,
 }
 
 impl<T, D: FnMut(&[u8]) -> anyhow::Result<T>> Iterator for ItemStreamIter<D> {
@@ -478,15 +477,25 @@ impl<T, D: FnMut(&[u8]) -> anyhow::Result<T>> Iterator for ItemStreamIter<D> {
                     Some(Err(anyhow::anyhow!("missing field StreamItem.item")))
                 }
             },
+            // Only a provider's listings stream: a diagnostic that names no
+            // stage is a spec's.
             Some(Body::StreamEnd(se)) => {
                 self.done = true;
-                se.error
-                    .into_option()
-                    .map(|e| Err(anyhow::anyhow!("{}", error_text(e))))
+                se.error.into_option().map(|e| {
+                    Err(convert::error_from_pb_of(
+                        e,
+                        Stage::Spec,
+                        Some(self.plugin.as_str()),
+                    ))
+                })
             }
             Some(Body::Error(e)) => {
                 self.done = true;
-                Some(Err(anyhow::anyhow!("{}", error_text(*e))))
+                Some(Err(convert::error_from_pb_of(
+                    *e,
+                    Stage::Spec,
+                    Some(self.plugin.as_str()),
+                )))
             }
             _ => {
                 self.done = true;
@@ -566,6 +575,7 @@ enum Chunk {
 fn drain_run(
     stream: DynItemStream,
     chunks: &tokio::sync::mpsc::Sender<Chunk>,
+    plugin: Option<&str>,
 ) -> anyhow::Result<ManagedRunResponse> {
     loop {
         let bytes = stream.next();
@@ -601,7 +611,7 @@ fn drain_run(
             // plugin attached. The plugin shares this process, so their paths
             // are ours.
             Some(pb::run_out_frame::Msg::Failure(f)) => {
-                return Err(convert::run_failure_from_pb(*f));
+                return Err(convert::run_failure_from_pb_of(*f, plugin));
             }
             // A dropped receiver means the caller stopped reading; keep draining
             // so the run still reaches its result. A plain thread, never a
@@ -715,6 +725,7 @@ impl Provider for StableRemoteProvider {
                 stream,
                 decode: list_item_decoder(),
                 done: false,
+                plugin: self.name.clone(),
             })
                 as Box<
                     dyn Iterator<Item = anyhow::Result<ListResponse>> + Send,
@@ -746,6 +757,7 @@ impl Provider for StableRemoteProvider {
                 stream,
                 decode: decode_list_package_item,
                 done: false,
+                plugin: self.name.clone(),
             })
                 as Box<
                     dyn Iterator<Item = anyhow::Result<ListPackageResponse>> + Send,
@@ -778,27 +790,11 @@ impl Provider for StableRemoteProvider {
                         .and_then(convert::target_spec_from_pb)
                         .map_err(GetError::Other)?,
                 }),
-                // A missing or unknown kind is an error with the plugin's message:
-                // never `NotFound`, which would read as "no such target".
-                Body::GetErr(ge) => match required_enum(ge.kind, "GetError.kind") {
-                    Ok(pb::get_error::Kind::NotFound) => Err(GetError::NotFound),
-                    Ok(pb::get_error::Kind::Cycle) => Err(GetError::Other(anyhow::Error::new(
-                        hplugin::error::CycleError {
-                            from: req.addr.clone(),
-                            to: req.addr.clone(),
-                        },
-                    ))),
-                    Ok(pb::get_error::Kind::Cancelled) => Err(GetError::Other(anyhow::Error::new(
-                        hplugin::error::CancelledError,
-                    ))),
-                    Ok(_) => Err(GetError::Other(anyhow::anyhow!(
-                        "{}",
-                        ge.message.unwrap_or_default()
-                    ))),
-                    Err(kind) => Err(GetError::Other(
-                        kind.context(ge.message.unwrap_or_default()),
-                    )),
-                },
+                Body::GetErr(ge) => Err(convert::get_error_from_pb(
+                    *ge,
+                    &req.addr,
+                    Some(self.name.as_str()),
+                )),
                 other => Err(GetError::Other(anyhow::anyhow!(
                     "unexpected get response: {other:?}"
                 ))),
@@ -827,7 +823,11 @@ impl Provider for StableRemoteProvider {
                 Body::ProbeResp(pr) => Ok(ProbeResponse {
                     states: convert::states_from_pb(pr.states)?,
                 }),
-                Body::Error(e) => anyhow::bail!("{}", error_text(*e)),
+                Body::Error(e) => Err(convert::error_from_pb_of(
+                    *e,
+                    Stage::Spec,
+                    Some(self.name.as_str()),
+                )),
                 other => anyhow::bail!("unexpected probe response: {other:?}"),
             }
         })
@@ -847,6 +847,8 @@ impl Provider for StableRemoteProvider {
 struct StableRemoteFn {
     handle: Arc<DynPluginFunctions>,
     name: String,
+    /// The plugin exporting the function, named on its diagnostics.
+    plugin: String,
 }
 
 #[async_trait]
@@ -873,7 +875,11 @@ impl PluginFn for StableRemoteFn {
             .await;
         match decode_unary(&bytes)? {
             Body::CallFunctionResp(r) => convert::fn_outcome_from_pb(*r),
-            Body::Error(e) => anyhow::bail!("{}", error_text(*e)),
+            Body::Error(e) => Err(convert::error_from_pb_of(
+                *e,
+                Stage::Eval,
+                Some(self.plugin.as_str()),
+            )),
             other => anyhow::bail!("unexpected call_function response: {other:?}"),
         }
     }
@@ -885,18 +891,12 @@ impl PluginFn for StableRemoteFn {
 pub struct StableRemoteManagedDriver {
     inner: Arc<DynManagedDriver>,
     name: String,
+    /// The plugin exporting the driver (`name` is the driver's own), named on
+    /// its diagnostics. `None` until [`with_plugin`](Self::with_plugin).
+    plugin: Option<String>,
     /// Decoded once, at load: `schema` has no error channel, and the plugin's
     /// answer never changes.
     schema: Arc<DriverSchema>,
-    /// The plugin reads `ManagedRunRequest.cancel_key` (ABI 0.19.1 and later):
-    /// each run gets a key of its own and is cancelled by it alone. Otherwise a
-    /// run is cancelled by its `request_id`, which trips every call of this
-    /// driver in flight under the request.
-    cancel_keys: bool,
-    /// The plugin reads `ManagedRunRequest.log_capture` (ABI 0.21.1 and
-    /// later). An older one is never sent it: it keeps writing and returning
-    /// its own log, which the host imports.
-    log_capture: bool,
 }
 
 impl StableRemoteManagedDriver {
@@ -904,9 +904,6 @@ impl StableRemoteManagedDriver {
     /// decode fails here — at load, naming the driver — rather than reading as
     /// the empty schema on every call, which would flag each of the driver's
     /// keys as unknown.
-    ///
-    /// The driver is taken to be at this host's ABI; [`with_plugin_abi`]
-    /// (Self::with_plugin_abi) says otherwise.
     pub fn new(inner: DynManagedDriver, name: impl Into<String>) -> anyhow::Result<Self> {
         use anyhow::Context as _;
         let name = name.into();
@@ -915,45 +912,17 @@ impl StableRemoteManagedDriver {
         Ok(Self {
             inner: Arc::new(inner),
             name,
+            plugin: None,
             schema: Arc::new(schema),
-            cancel_keys: true,
-            log_capture: true,
         })
     }
 
-    /// The ABI version the plugin reported at load (`None`: it reported none).
-    /// Decides how a run is cancelled across the seam: by its own
-    /// `cancel_key` from [`plugin_abi::CANCEL_KEY_SINCE`] on, by `request_id`
-    /// before it; and whether a run is sent `log_capture`, from
-    /// [`plugin_abi::LOG_CAPTURE_SINCE`] on.
+    /// The plugin exporting this driver: the host names it on a diagnostic
+    /// the driver returns, whatever the plugin wrote there.
     #[must_use]
-    pub fn with_plugin_abi(mut self, reported: Option<&str>) -> Self {
-        self.cancel_keys = reported.is_some_and(reads_cancel_key);
-        self.log_capture = reported.is_some_and(reads_log_capture);
+    pub fn with_plugin(mut self, plugin: impl Into<String>) -> Self {
+        self.plugin = Some(plugin.into());
         self
-    }
-}
-
-/// Whether a plugin reporting ABI `reported` reads `ManagedRunRequest.cancel_key`.
-/// A version that does not parse is taken not to.
-fn reads_cancel_key(reported: &str) -> bool {
-    abi_at_least(reported, plugin_abi::CANCEL_KEY_SINCE)
-}
-
-/// Whether a plugin reporting ABI `reported` reads `ManagedRunRequest.log_capture`.
-/// A version that does not parse is taken not to.
-fn reads_log_capture(reported: &str) -> bool {
-    abi_at_least(reported, plugin_abi::LOG_CAPTURE_SINCE)
-}
-
-/// `reported >= since`, as semver; `false` when either does not parse.
-fn abi_at_least(reported: &str, since: &str) -> bool {
-    match (
-        semver::Version::parse(reported),
-        semver::Version::parse(since),
-    ) {
-        (Ok(plugin), Ok(since)) => plugin >= since,
-        _ => false,
     }
 }
 
@@ -1021,7 +990,11 @@ impl ManagedDriver for StableRemoteManagedDriver {
                     "ParseResponse.target_def",
                 )?)?,
             }),
-            Body::Error(e) => anyhow::bail!("{}", error_text(*e)),
+            Body::Error(e) => Err(convert::error_from_pb_of(
+                *e,
+                Stage::Parse,
+                self.plugin.as_deref(),
+            )),
             other => anyhow::bail!("unexpected parse response: {other:?}"),
         }
     }
@@ -1052,13 +1025,18 @@ impl ManagedDriver for StableRemoteManagedDriver {
                     "ApplyTransitiveResponse.target_def",
                 )?)?,
             }),
-            Body::Error(e) => anyhow::bail!("{}", error_text(*e)),
+            Body::Error(e) => Err(convert::error_from_pb_of(
+                *e,
+                Stage::Link,
+                self.plugin.as_deref(),
+            )),
             other => anyhow::bail!("unexpected apply_transitive response: {other:?}"),
         }
     }
 
     fn streams_log(&self) -> bool {
-        self.log_capture
+        // Every plugin this host loads reads `ManagedRunRequest.log_capture`.
+        true
     }
 
     fn supports_shell(&self) -> bool {
@@ -1098,9 +1076,9 @@ impl StableRemoteManagedDriver {
         ct: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
         let request_id = req.request.request_id.clone();
-        // This run's own cancel key, for a plugin that reads one. `request_id`
-        // still rides the request: the runner callback keys on it.
-        let cancel_key = self.cancel_keys.then(mint_cancel_key);
+        // This run's own cancel key. `request_id` still rides the request:
+        // the runner callback keys on it.
+        let cancel_key = mint_cancel_key();
         let deferred = convert::deferred_to_pb(&req.request.deferred)?;
         // N9 is enforced here, at the seam: options for a def that declared no
         // entrypoint are refused rather than sent (the engine is the sender and
@@ -1155,10 +1133,9 @@ impl StableRemoteManagedDriver {
                 .as_ref()
                 .map(convert::allotment_to_pb)
                 .unwrap_or_default(),
-            cancel_key: cancel_key.clone(),
-            // Only to a plugin that reads it, and only when set: absent reads
-            // as `false` on the plugin's side either way.
-            log_capture: (self.log_capture && req.request.log_capture).then_some(true),
+            cancel_key: Some(cancel_key.clone()),
+            // Only when set: absent reads as `false` on the plugin's side.
+            log_capture: req.request.log_capture.then_some(true),
             ..Default::default()
         };
         // `run` is bidi: the request stream carries the run request (RunInFrame),
@@ -1198,9 +1175,10 @@ impl StableRemoteManagedDriver {
         // cancel trips the plugin's run token (which stops the subprocess).
         let (tx, rx) = futures::channel::oneshot::channel();
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Chunk>(RELAY_QUEUE);
+        let plugin = self.plugin.clone();
         std::thread::spawn(move || {
             // Receiver dropped only if the caller gave up; ignore send failure.
-            drop(tx.send(drain_run(resp_stream, &chunk_tx)));
+            drop(tx.send(drain_run(resp_stream, &chunk_tx, plugin.as_deref())));
             // `chunk_tx` drops here, after the result is sent: that close is
             // what tells the pump every chunk before the terminal frame is in.
         });
@@ -1301,12 +1279,13 @@ impl StableRemoteManagedDriver {
             // is the first point a cancel can be sent, so it is never early.
             // It runs once `ct` has fired, so `ct`'s reason is settled: a run
             // the engine stopped at its `timeout` is cancelled as timed out, so
-            // the plugin's token reads what `ct` does. A run with no key (a
-            // plugin before 0.19.1) is cancelled by `request_id`.
-            let cancel = || match cancel_key.as_deref() {
-                Some(key) if ct.timed_out() => self.inner.cancel_timed_out(key.into()),
-                Some(key) => self.inner.cancel(key.into()),
-                None => self.inner.cancel(request_id.as_str().into()),
+            // the plugin's token reads what `ct` does.
+            let cancel = || {
+                if ct.timed_out() {
+                    self.inner.cancel_timed_out(cancel_key.as_str().into())
+                } else {
+                    self.inner.cancel(cancel_key.as_str().into())
+                }
             };
             let run = await_with_cancel(ct, cancel, rx);
             // The run's result and the pump's end, together: the pump ends
@@ -1540,6 +1519,25 @@ mod tests {
         }
     }
 
+    /// **A plugin from before typed errors is refused.** A 0.21 plugin sends
+    /// an error as joined text in `Error.message`, which this host no longer
+    /// reads, so its every error would decode as an empty chain. The 0.22
+    /// minimum refuses every 0.21 patch at load, naming both versions.
+    #[test]
+    fn a_plugin_from_before_typed_errors_is_refused() {
+        for old in ["0.21.0", "0.21.3", "0.21.99"] {
+            let msg = refusal(Some(old));
+            assert!(
+                msg.contains(&format!(
+                    "(plugin {old}; host {}, which loads ^{})",
+                    plugin_abi::ABI_SEMVER,
+                    plugin_abi::MIN_PLUGIN_ABI,
+                )),
+                "{msg}"
+            );
+        }
+    }
+
     /// A later minor is a break: refused, as newer than this heph.
     #[test]
     fn a_plugin_from_the_next_minor_is_refused() {
@@ -1596,39 +1594,6 @@ mod tests {
         assert!(refusal(Some("0.9.0")).contains("(plugin 0.9.0; host "));
         let pre = format!("{}-rc.1", plugin_abi::MIN_PLUGIN_ABI);
         assert!(refusal(Some(&pre)).contains(&format!("(plugin {pre}; host ")));
-    }
-
-    /// A run is sent its own cancel key, and cancelled by it, only from 0.19.1
-    /// on; an older plugin, or one whose version does not parse, is cancelled
-    /// by request id. Compared as semver ("0.19.10" is later than "0.19.1").
-    #[test]
-    fn only_a_plugin_from_0_19_1_reads_cancel_keys() {
-        for (v, reads) in [
-            ("0.19.0", false),
-            ("0.19.1-rc.1", false),
-            ("0.19.1", true),
-            ("0.19.10", true),
-            (plugin_abi::ABI_SEMVER, true),
-            ("not a version", false),
-        ] {
-            assert_eq!(reads_cancel_key(v), reads, "{v}");
-        }
-    }
-
-    /// `log_capture` is sent only to a plugin from 0.21.1 on; an older one, or
-    /// one whose version does not parse, keeps writing its own log.
-    #[test]
-    fn only_a_plugin_from_0_21_1_reads_log_capture() {
-        for (v, reads) in [
-            ("0.21.0", false),
-            ("0.21.1-rc.1", false),
-            ("0.21.1", true),
-            ("0.21.10", true),
-            (plugin_abi::ABI_SEMVER, true),
-            ("not a version", false),
-        ] {
-            assert_eq!(reads_log_capture(v), reads, "{v}");
-        }
     }
 
     /// Keys are unique and carry the prefix a plugin tells them apart by.
@@ -1988,7 +1953,7 @@ mod tests {
                 ..Default::default()
             };
             let (tx, _rx) = tokio::sync::mpsc::channel(RELAY_QUEUE);
-            drain_run(item_stream(std::iter::once(encode_svec(&frame))), &tx)
+            drain_run(item_stream(std::iter::once(encode_svec(&frame))), &tx, None)
         }
 
         let many = |k: usize| (0..k).map(|i| format!("/nix/store/p{i}")).collect();

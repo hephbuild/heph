@@ -1894,9 +1894,10 @@ impl Provider {
                         let _slot = slot;
                         let loader =
                             BuildFileLoader::new(root, patterns, file_cache, dir_cache, registry, kwargs, globals, walker, packages, loads);
-                        loader
-                            .load_pkg(&key)
-                            .with_context(|| format!("pkg: `{}`", key))
+                        // No `pkg:` context: the engine's frames name the
+                        // package, and an evaluation failure is a diagnostic
+                        // naming its file.
+                        loader.load_pkg(&key)
                     })
                     .await
                 }),
@@ -2039,10 +2040,9 @@ impl BuildFileLoader {
 
         let mut parts = Vec::with_capacity(files.len());
         for file in files {
-            parts.push(
-                self.load_file(file, pkg)
-                    .with_context(|| format!("file: {}", file.display()))?,
-            );
+            // No context: a failed evaluation is a diagnostic that already
+            // names the file, workspace-relative.
+            parts.push(self.load_file(file, pkg)?);
         }
 
         let merged = Arc::new(merge_pkg_results(&self.root, pkg, &parts)?);
@@ -2111,7 +2111,7 @@ impl BuildFileLoader {
 
             let result = Arc::new(
                 eval_file(file_path, pkg, self)
-                    .with_context(|| format!("evaluating {}", file_path.display()))?,
+                    .map_err(|e| eval_diagnostic(&self.root, file_path, e))?,
             );
             self.file_cache
                 .lock()
@@ -2424,7 +2424,154 @@ pub(crate) fn rel_display(root: &Path, path: &Path) -> String {
 /// ([`hxstarlark_fmt::DIALECT`]). The one parse both evaluation and the load
 /// walk go through.
 pub(crate) fn parse_build_file(path: &Path) -> anyhow::Result<AstModule> {
-    AstModule::parse_file(path, &hxstarlark_fmt::DIALECT).map_err(starlark::Error::into_anyhow)
+    AstModule::parse_file(path, &hxstarlark_fmt::DIALECT).map_err(StarlarkError::into_anyhow)
+}
+
+/// A starlark parse or evaluation error, kept typed inside `anyhow` so the
+/// loader can read its span when it reports the failure ([`eval_diagnostic`]).
+/// It displays and chains exactly as `starlark::Error::into_anyhow` does.
+struct StarlarkError(starlark::Error);
+
+impl StarlarkError {
+    fn into_anyhow(e: starlark::Error) -> anyhow::Error {
+        anyhow::Error::new(Self(e))
+    }
+}
+
+impl std::fmt::Display for StarlarkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::fmt::Debug for StarlarkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for StarlarkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.kind().source()
+    }
+}
+
+/// `file`'s failed evaluation as the user's [`Diagnostic`] (`Stage::Eval`):
+/// starlark's own message, at a workspace-relative `file:line:col` taken from
+/// its span, with the spanned source lines as the snippet. Starlark's own
+/// `-->`/`|` layout is not kept: the renderer frames the snippet itself.
+///
+/// - A `load()` whose file failed carries that file's diagnostic, which is the
+///   culprit: it is returned with a `load() at <site>` line appended to its
+///   message (each load in a chain adds one, innermost first).
+/// - An error with no span is located at `file` alone
+///   ([`SourceLoc::file_only`]).
+/// - An error that is not starlark's (the function-reference check, a freeze)
+///   is not rewritten: a diagnostic located at `file` alone goes over it,
+///   saying only that the file did not evaluate, and the error's own frames
+///   stay under it as its causes. Any path in them is the renderer's to show
+///   workspace-relative.
+///
+/// A file outside the workspace has no location (a location is
+/// workspace-relative by contract): its path is the diagnostic's text.
+///
+/// Starlark's own error is replaced by its diagnostic: nothing below it is
+/// kept, as starlark's wrapper already hid it from a typed lookup.
+fn eval_diagnostic(root: &Path, file: &Path, e: anyhow::Error) -> anyhow::Error {
+    use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage, find_diagnostic};
+    use starlark::ErrorKind;
+
+    let rel = rel_display(root, file);
+    // `message` at `file` alone: a typed location when `file` is in the
+    // workspace, else its path in the text.
+    let at_file = |message: String| match SourceLoc::file_only(rel.clone()) {
+        Ok(loc) => Diagnostic::new(Stage::Eval, message).with_location(loc),
+        Err(_) => Diagnostic::new(Stage::Eval, format!("{rel}: {message}")),
+    };
+    let se = match e.downcast::<StarlarkError>() {
+        Ok(StarlarkError(se)) => se,
+        Err(e) => {
+            if find_diagnostic(&e).is_some() {
+                return e;
+            }
+            return e.context(at_file("evaluation failed".to_owned()).bounded());
+        }
+    };
+
+    let at = se.span().map(|span| {
+        let resolved = span.resolve_span();
+        let line = |l: usize| u32::try_from(l + 1).unwrap_or(u32::MAX);
+        let span_file = rel_display(root, Path::new(span.filename()));
+        let loc = SourceLoc::checked(
+            span_file.clone(),
+            line(resolved.begin.line),
+            line(resolved.begin.column),
+        );
+        let snippet = (resolved.begin.line..=resolved.end.line)
+            .map_while(|l| span.file.line_span_opt(l))
+            .map(|s| span.file.source_span(s).trim_end_matches(['\n', '\r']))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (loc, span_file, resolved.begin, snippet)
+    });
+
+    let mut message = match se.kind() {
+        ErrorKind::Other(inner) | ErrorKind::Native(inner) => {
+            hcore::hmemoizer::chain_message(inner)
+        }
+        kind => format!("{kind:#}"),
+    };
+    // Starlark's traceback, as it writes it, with each file workspace-relative:
+    // the calls (a macro's, a matrix cell's) that led to the error.
+    let frames = &se.call_stack().frames;
+    if !frames.is_empty() {
+        message.push_str("\nTraceback (most recent call last):");
+        let mut caller = "<module>";
+        for frame in frames {
+            let entry = match &frame.location {
+                Some(loc) => {
+                    let at = loc.resolve().begin_file_line();
+                    let file = rel_display(root, Path::new(&at.file));
+                    let line = loc.file.source_line_at_pos(loc.span.begin()).trim();
+                    format!("\n  * {file}:{}, in {caller}\n      {line}", at.line + 1)
+                }
+                None => format!("\n  File <builtin>, in {caller}"),
+            };
+            message.push_str(&entry);
+            caller = &frame.name;
+        }
+    }
+    let site = match &at {
+        Some((Ok(loc), ..)) => loc.to_string(),
+        Some((Err(_), span_file, begin, _)) => format!("{span_file}:{begin}"),
+        None => rel.clone(),
+    };
+    let loaded = match se.kind() {
+        ErrorKind::Other(inner) | ErrorKind::Native(inner) => find_diagnostic(inner).cloned(),
+        _ => None,
+    };
+    if let Some(mut d) = loaded
+        && let ErrorKind::Other(inner) | ErrorKind::Native(inner) = se.into_kind()
+    {
+        // The load site rides in the loaded file's message, as a traceback
+        // does: a renderer prints the diagnostic alone, so a context naming
+        // the site beside it would never be shown. It goes over the loaded
+        // file's error, whose typed frames (the file that failed) stay.
+        d.message.push_str(&format!("\nload() at {site}"));
+        return inner.context(d.bounded());
+    }
+
+    let d = match at {
+        Some((Ok(loc), _, _, snippet)) => Diagnostic::new(Stage::Eval, message)
+            .with_location(loc)
+            .with_snippet(snippet),
+        // No span at all: the file alone.
+        None => at_file(message),
+        // Outside the workspace: the position goes in the text, since a
+        // location is workspace-relative by contract.
+        Some((Err(_), ..)) => Diagnostic::new(Stage::Eval, format!("{site}: {message}")),
+    };
+    anyhow::Error::new(d.bounded())
 }
 
 /// [`parse_build_file`] over source already read, named `name` in spans and
@@ -2721,7 +2868,7 @@ fn eval_ast(
         eval.set_loader(&scoped);
 
         eval.eval_module(ast, globals)
-            .map_err(starlark::Error::into_anyhow)?;
+            .map_err(StarlarkError::into_anyhow)?;
         // Drop the evaluator (and its borrow of `module`) before freezing.
         drop(eval);
         module
@@ -3534,6 +3681,251 @@ target(
             chain.contains("undefined_symbol"),
             "eval error must name the offending symbol: {chain}"
         );
+    }
+
+    /// D2 / F2: a BUILD file that does not evaluate fails with one `Eval`
+    /// diagnostic at a workspace-relative `file:line:col`, carrying starlark's
+    /// message once, the spanned line as its snippet, and none of the old
+    /// `pkg:` / `file:` / `evaluating` frames or the absolute path.
+    #[test]
+    fn eval_error_is_a_diagnostic_at_a_workspace_relative_location() {
+        use hplugin::diagnostic::{Stage, find_diagnostic};
+        let tmp_dir = tempdir().unwrap();
+        let pkg = tmp_dir.path().join("p");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("BUILD"), "A = 1\nX = undefined_symbol\n").unwrap();
+        let provider = make_provider(&tmp_dir);
+        let err = run_pkg_blocking(&provider, "p").unwrap_err();
+
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
+        assert_eq!(d.stage, Stage::Eval);
+        assert_eq!(d.addr, None, "a file culprit has no target");
+        let loc = d.location.as_ref().expect("a location");
+        assert_eq!(
+            *loc,
+            hplugin::diagnostic::SourceLoc::checked("p/BUILD".into(), 2, 5).expect("relative")
+        );
+        assert_eq!(d.snippet.as_deref(), Some("X = undefined_symbol"));
+        assert_eq!(
+            d.message.matches("undefined_symbol").count(),
+            1,
+            "{}",
+            d.message
+        );
+
+        let chain = format!("{err:#}");
+        let abs = tmp_dir.path().display().to_string();
+        for leak in ["pkg: `", "file: ", "evaluating", "-->", abs.as_str()] {
+            assert!(!chain.contains(leak), "{leak:?} in {chain}");
+        }
+        assert!(chain.starts_with("p/BUILD:2:5: "), "{chain}");
+    }
+
+    /// A `load()` of a file that does not evaluate is blamed on that file: the
+    /// loaded file's diagnostic is the one found, not the load statement's.
+    #[test]
+    fn failed_load_is_a_diagnostic_in_the_loaded_file() {
+        use hplugin::diagnostic::find_diagnostic;
+        let tmp_dir = tempdir().unwrap();
+        let root = tmp_dir.path();
+        fs::write(root.join("defs.BUILD"), "\nN = nope\n").unwrap();
+        let pkg = root.join("p");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("BUILD"), "load(\"//defs.BUILD\", \"N\")\n").unwrap();
+        let provider = make_provider(&tmp_dir);
+        let err = run_pkg_blocking(&provider, "p").unwrap_err();
+
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
+        let loc = d.location.as_ref().expect("a location");
+        assert_eq!(
+            *loc,
+            hplugin::diagnostic::SourceLoc::checked("defs.BUILD".into(), 2, 5).expect("relative")
+        );
+        assert!(d.message.contains("nope"), "{}", d.message);
+        // The load site rides in the diagnostic, which a renderer prints
+        // alone: a context beside it would be lost.
+        let last = d.message.lines().last().unwrap_or_default();
+        assert!(last.starts_with("load() at p/BUILD:1:"), "{}", d.message);
+        assert_eq!(
+            hplugin::diagnostic::cause_frames(&err),
+            [d.to_string()],
+            "the diagnostic is the whole cause"
+        );
+    }
+
+    /// A load chain names every load site, innermost first.
+    #[test]
+    fn a_nested_failed_load_names_each_load_site() {
+        use hplugin::diagnostic::find_diagnostic;
+        let tmp_dir = tempdir().unwrap();
+        let root = tmp_dir.path();
+        fs::write(root.join("inner.BUILD"), "N = nope\n").unwrap();
+        fs::write(
+            root.join("outer.BUILD"),
+            "load(\"//inner.BUILD\", \"N\")\nM = N\n",
+        )
+        .unwrap();
+        let pkg = root.join("p");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("BUILD"), "load(\"//outer.BUILD\", \"M\")\n").unwrap();
+        let provider = make_provider(&tmp_dir);
+        let err = run_pkg_blocking(&provider, "p").unwrap_err();
+
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
+        let loc = d.location.as_ref().expect("a location");
+        assert_eq!(loc.file, "inner.BUILD");
+        let sites: Vec<&str> = d
+            .message
+            .lines()
+            .filter(|l| l.starts_with("load() at "))
+            .collect();
+        assert_eq!(sites.len(), 2, "{}", d.message);
+        assert!(
+            sites[0].starts_with("load() at outer.BUILD:1:"),
+            "{sites:?}"
+        );
+        assert!(sites[1].starts_with("load() at p/BUILD:1:"), "{sites:?}");
+    }
+
+    /// The four other branches of `eval_diagnostic`, each to one `Eval`
+    /// diagnostic with no absolute path.
+    fn assert_no_abs(err: &anyhow::Error, root: &Path) {
+        let chain = format!("{err:#}");
+        let abs = root.display().to_string();
+        assert!(!chain.contains(abs.as_str()), "{chain}");
+    }
+
+    /// A `def` called from BUILD fails: the message carries starlark's
+    /// traceback, each frame's file workspace-relative.
+    #[test]
+    fn eval_error_in_a_called_def_carries_a_relative_traceback() {
+        use hplugin::diagnostic::{Stage, find_diagnostic};
+        let tmp_dir = tempdir().unwrap();
+        let pkg = tmp_dir.path().join("p");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("BUILD"), "def f():\n    fail(\"boom\")\n\nf()\n").unwrap();
+        let provider = make_provider(&tmp_dir);
+        let err = run_pkg_blocking(&provider, "p").unwrap_err();
+
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
+        assert_eq!(d.stage, Stage::Eval);
+        let loc = d.location.as_ref().expect("a location");
+        assert_eq!(
+            (loc.file.as_str(), loc.at.map(|at| at.line)),
+            ("p/BUILD", Some(2))
+        );
+        assert!(
+            d.message.contains("Traceback (most recent call last):"),
+            "{}",
+            d.message
+        );
+        assert!(
+            d.message.contains("* p/BUILD:4, in <module>"),
+            "{}",
+            d.message
+        );
+        assert_no_abs(&err, tmp_dir.path());
+    }
+
+    /// An error with no span (a BUILD file that is not UTF-8 fails to read)
+    /// is located at the file alone, starlark's message its own.
+    #[test]
+    fn eval_error_without_a_span_is_located_at_the_file() {
+        use hplugin::diagnostic::{SourceLoc, Stage, find_diagnostic};
+        let tmp_dir = tempdir().unwrap();
+        let pkg = tmp_dir.path().join("p");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("BUILD"), b"X = \"\xff\xfe\"\n").unwrap();
+        let provider = make_provider(&tmp_dir);
+        let err = run_pkg_blocking(&provider, "p").unwrap_err();
+
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
+        assert_eq!(d.stage, Stage::Eval);
+        assert_eq!(
+            d.location,
+            Some(SourceLoc::file_only("p/BUILD".into()).expect("relative")),
+            "{d:?}"
+        );
+        assert!(!d.message.starts_with("p/BUILD"), "{}", d.message);
+        assert_no_abs(&err, tmp_dir.path());
+    }
+
+    /// An error that is not starlark's (the function-reference check): a
+    /// diagnostic located at the file alone, with a message of its own, over
+    /// the error, whose frames stay under it whole. Nothing in them is cut or
+    /// rewritten: an absolute path is the renderer's to show relative.
+    #[test]
+    fn eval_error_from_outside_starlark_keeps_its_frames_under_the_file() {
+        use hplugin::diagnostic::{Diagnostic, SourceLoc, Stage, find_diagnostic};
+        let tmp_dir = tempdir().unwrap();
+        let pkg = tmp_dir.path().join("p");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("BUILD"), "heph.nope.x()\n").unwrap();
+        let provider = make_provider(&tmp_dir);
+        let err = run_pkg_blocking(&provider, "p").unwrap_err();
+
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
+        assert_eq!(d.stage, Stage::Eval);
+        assert_eq!(
+            d.location,
+            Some(SourceLoc::file_only("p/BUILD".into()).expect("relative")),
+            "{d:?}"
+        );
+        assert_eq!(d.message, "evaluation failed");
+        let causes: Vec<String> = hcore::hmemoizer::frames(&err)
+            .into_iter()
+            .skip_while(|f| f.downcast_ref::<Diagnostic>().is_none())
+            .skip(1)
+            .map(|f| f.error().to_string())
+            .collect();
+        let abs = pkg.join("BUILD").display().to_string();
+        assert_eq!(causes.len(), 1, "{causes:?}");
+        assert!(causes[0].starts_with(&format!("{abs}:1:")), "{causes:?}");
+        assert!(
+            causes[0].contains("heph.nope.x: no plugin named \"nope\""),
+            "{causes:?}"
+        );
+    }
+
+    /// A span in a file outside the workspace: no location (a location is
+    /// workspace-relative by contract), the position in the text.
+    #[test]
+    fn eval_error_outside_the_workspace_has_its_site_in_the_text() {
+        use hplugin::diagnostic::{Stage, find_diagnostic};
+        let ws = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        let file = elsewhere.path().join("BUILD");
+        fs::write(&file, "target(name = \n").unwrap();
+        let name = file.display().to_string();
+        let e = parse_build_file(&file).expect_err("does not parse");
+        let err = eval_diagnostic(ws.path(), &file, e);
+
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
+        assert_eq!(d.stage, Stage::Eval);
+        assert_eq!(d.location, None, "{d:?}");
+        assert!(
+            d.message.starts_with(&format!("{name}:2:1: ")),
+            "{}",
+            d.message
+        );
+        assert!(d.message.contains("Parse error"), "{}", d.message);
+    }
+
+    /// A parse error is a diagnostic too, at the offending token.
+    #[test]
+    fn parse_error_is_a_diagnostic_with_a_location() {
+        use hplugin::diagnostic::find_diagnostic;
+        let tmp_dir = tempdir().unwrap();
+        let pkg = tmp_dir.path().join("p");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("BUILD"), "target(name = \n").unwrap();
+        let provider = make_provider(&tmp_dir);
+        let err = run_pkg_blocking(&provider, "p").unwrap_err();
+
+        let d = find_diagnostic(&err).unwrap_or_else(|| panic!("a diagnostic: {err:#}"));
+        let loc = d.location.as_ref().expect("a location");
+        assert_eq!(loc.file, "p/BUILD");
+        assert!(!d.message.contains("-->"), "{}", d.message);
     }
 
     /// `transitive_ty` lists exactly `SANDBOX_KEYS`, and every listed key reaches

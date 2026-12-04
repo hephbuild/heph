@@ -14,7 +14,8 @@ libloading = "0.9"
 anyhow = "1.0.104"
 futures = "0.3.34"
 hplugin = { package = "plugin", path = "../plugin", optional = true }
-hmodel = { package = "model", path = "../model", optional = true }
+# Not optional: `abi`'s one `Addr` ↔ `StableAddr` pair serves host and guest.
+hmodel = { package = "model", path = "../model" }
 hcore = { package = "core", path = "../core", optional = true }
 hdriver-support = { package = "driver-support", path = "../driver-support", optional = true }
 # Host side exposes its process-supervisor tracker to loaded plugins (a cdylib's
@@ -44,8 +45,9 @@ tracing-core = { version = "0.1", optional = true }
 [features]
 # host: adapters from the engine's ProviderExecutor onto the stable ABI, plus
 # the libloading-based cdylib loader. The shared ABI contract (`abi`) is always
-# compiled (needs only stabby) so the guest SDK can depend on it feature-free.
-host = ["dep:hplugin", "dep:hmodel", "dep:hcore", "dep:hdriver-support", "dep:hproc", "dep:hexecrunner", "dep:plugin-abi", "dep:semver", "dep:async-trait", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:tracing-core"]
+# compiled (needs only stabby and the model's `Addr`) so the guest SDK can
+# depend on it feature-free.
+host = ["dep:hplugin", "dep:hcore", "dep:hdriver-support", "dep:hproc", "dep:hexecrunner", "dep:plugin-abi", "dep:semver", "dep:async-trait", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:tracing-core"]
 
 [dev-dependencies]
 futures = "0.3.34"

@@ -37,15 +37,17 @@ pub struct PrepareRequest {
     pub tty: bool,
 }
 
-/// The reply. An error crosses as a message rather than a type: the plugin
-/// re-raises it as an `anyhow` error, and nothing on either side matches on it.
+/// The reply. An error crosses as a protobuf-encoded `plugin.v1.Error`, the
+/// shape every error crosses the plugin seam in; to this crate it is opaque
+/// bytes, which the receiver decodes as it decodes any wire error (its
+/// typed error as itself, its frames one for one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareReply {
     Ok {
         rewrite: SpecRewrite,
         supplies_environment: bool,
     },
-    Err(String),
+    Err(Vec<u8>),
 }
 
 /// One `prepare` on a **plugin-exported runner**, crossing the seam the other
@@ -73,11 +75,12 @@ pub struct RunnerRequest {
 }
 
 /// The reply. `supplies_environment` is not here: it is a separate sync ABI
-/// method, constant per runner rather than per exec.
+/// method, constant per runner rather than per exec. An error crosses as an
+/// encoded `plugin.v1.Error`, as [`PrepareReply::Err`]'s does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerReply {
     Ok(SpecRewrite),
-    Err(String),
+    Err(Vec<u8>),
 }
 
 impl RunnerRequest {
@@ -113,9 +116,9 @@ impl RunnerReply {
                 out.push(1);
                 put_rewrite(&mut out, rewrite);
             }
-            Self::Err(msg) => {
+            Self::Err(error) => {
                 out.push(0);
-                put(&mut out, msg.as_bytes());
+                put(&mut out, error);
             }
         }
         out
@@ -126,7 +129,7 @@ impl RunnerReply {
         if r.bool()? {
             Ok(Self::Ok(read_rewrite(&mut r)?))
         } else {
-            Ok(Self::Err(r.string()?))
+            Ok(Self::Err(r.bytes()?.to_vec()))
         }
     }
 }
@@ -281,9 +284,9 @@ impl PrepareReply {
                 put_rewrite(&mut out, rewrite);
                 out.push(u8::from(*supplies_environment));
             }
-            Self::Err(msg) => {
+            Self::Err(error) => {
                 out.push(0);
-                put(&mut out, msg.as_bytes());
+                put(&mut out, error);
             }
         }
         out
@@ -299,7 +302,7 @@ impl PrepareReply {
                 supplies_environment,
             })
         } else {
-            Ok(Self::Err(r.string()?))
+            Ok(Self::Err(r.bytes()?.to_vec()))
         }
     }
 }
@@ -406,8 +409,11 @@ mod tests {
             supplies_environment: true,
         };
         assert_eq!(PrepareReply::decode(&ok.encode()).expect("decode"), ok);
-        let err = PrepareReply::Err("boom".to_string());
-        assert_eq!(PrepareReply::decode(&err.encode()).expect("decode"), err);
+        // The error is opaque bytes here, any of them, a NUL included.
+        for error in [vec![], vec![8, 1], vec![0, 0xff, b'a', 0]] {
+            let err = PrepareReply::Err(error);
+            assert_eq!(PrepareReply::decode(&err.encode()).expect("decode"), err);
+        }
     }
 
     #[test]
@@ -426,8 +432,10 @@ mod tests {
     fn a_runner_reply_round_trips_both_ways() {
         let ok = RunnerReply::Ok(rewrite());
         assert_eq!(RunnerReply::decode(&ok.encode()).expect("decode"), ok);
-        let err = RunnerReply::Err("no such image".to_string());
-        assert_eq!(RunnerReply::decode(&err.encode()).expect("decode"), err);
+        for error in [vec![], vec![8, 1], vec![0, 0xff, b'a', 0]] {
+            let err = RunnerReply::Err(error);
+            assert_eq!(RunnerReply::decode(&err.encode()).expect("decode"), err);
+        }
     }
 
     /// A truncated frame is an error, not a panic or a silently short value:
@@ -447,5 +455,31 @@ mod tests {
                 "a {cut}-byte prefix must be refused"
             );
         }
+    }
+
+    /// An error reply cut short, or announcing more bytes than it holds, is
+    /// refused, both ways, before anything is allocated.
+    #[test]
+    fn a_truncated_error_reply_is_refused() {
+        let error = b"an encoded error".to_vec();
+        let replies = [
+            PrepareReply::Err(error.clone()).encode(),
+            RunnerReply::Err(error).encode(),
+        ];
+        for full in &replies {
+            for cut in [1, 4, full.len() / 2, full.len() - 1] {
+                assert!(
+                    PrepareReply::decode(&full[..cut]).is_err()
+                        && RunnerReply::decode(&full[..cut]).is_err(),
+                    "a {cut}-byte prefix must be refused"
+                );
+            }
+        }
+        // A length far over the bytes: an `Err` tag, then u32::MAX bytes
+        // announced with nothing after.
+        let mut lying = vec![0u8];
+        lying.extend_from_slice(&u32::MAX.to_le_bytes());
+        PrepareReply::decode(&lying).expect_err("refused");
+        RunnerReply::decode(&lying).expect_err("refused");
     }
 }

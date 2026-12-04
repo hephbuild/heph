@@ -2355,9 +2355,8 @@ pub struct RunRequest<'a, 'io> {
     /// driver that keeps a log returns it as an artifact at the end of the
     /// run instead of streaming it, which the host imports and scrubs.
     /// Only ever set on a captured run. Never hashed. Crosses the plugin seam
-    /// as `ManagedRunRequest.log_capture` (since 0.21.1); a plugin older than
-    /// that is never sent it and keeps writing its own log, which the host
-    /// imports.
+    /// as `ManagedRunRequest.log_capture` (since 0.21.1, so every plugin the
+    /// host loads reads it).
     pub log_capture: bool,
 }
 
@@ -3422,14 +3421,14 @@ pub trait Driver: Send + Sync {
     }
     /// Whether this driver reads [`RunRequest::log_capture`], so its log
     /// streams to the run's writers as it is produced. False for a driver
-    /// that returns its log at the end of the run instead (a plugin built
-    /// against an ABI before `LOG_CAPTURE_SINCE`): it may still write there,
-    /// or may write nothing until it returns its log. Diagnostics only (what a
-    /// reader says while no byte has arrived); it never reaches a hash.
+    /// that returns its log at the end of the run instead: it may still write
+    /// there, or may write nothing until it returns its log. Diagnostics only
+    /// (what a reader says while no byte has arrived); it never reaches a hash.
     ///
-    /// The answer is declared (for a cdylib, derived from the ABI version it
-    /// reports), never observed: a driver that answers true and then ignores
-    /// `log_capture` is not detected, and reads as a silent streaming run
+    /// The answer is declared (every cdylib the host loads reads
+    /// `log_capture`, so a cdylib answers true), never observed: a driver
+    /// that answers true and then ignores `log_capture` is not detected, and
+    /// reads as a silent streaming run
     /// until it returns.
     fn streams_log(&self) -> bool {
         true

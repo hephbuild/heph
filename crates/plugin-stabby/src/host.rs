@@ -143,25 +143,30 @@ impl HostSupervisor {
     }
 }
 
-/// Encode a supervisor call's outcome for the seam: empty on success, else the
-/// full error chain.
-fn sup_result(r: anyhow::Result<()>) -> SString {
+/// Encode a supervisor call's outcome for the seam: empty on success, else
+/// the error as an encoded wire `Error`, which is never empty, so never read
+/// as success. It is a host callback's error, sent as the executor
+/// callbacks' are ([`callback_error_bytes`](convert::callback_error_bytes)):
+/// the plugin's spawn fails with it, so it comes back to the host as the
+/// plugin's error, and a host diagnostic in it must not come back as the
+/// plugin's own.
+fn sup_result(r: anyhow::Result<()>) -> SVec<u8> {
     match r {
-        Ok(()) => SString::new(),
-        Err(e) => SString::from(format!("{e:#}").as_str()),
+        Ok(()) => SVec::new(),
+        Err(e) => SVec::from(convert::callback_error_bytes(&e).as_slice()),
     }
 }
 
 impl StableSupervisor for HostSupervisor {
-    extern "C" fn track(&self, pgid: i32) -> SString {
+    extern "C" fn track(&self, pgid: i32) -> SVec<u8> {
         sup_result(hproc::process_supervisor::tracker().track(pgid))
     }
 
-    extern "C" fn untrack(&self, pgid: i32) -> SString {
+    extern "C" fn untrack(&self, pgid: i32) -> SVec<u8> {
         sup_result(hproc::process_supervisor::tracker().untrack(pgid))
     }
 
-    extern "C" fn register_fuse_root(&self, root: SString) -> SString {
+    extern "C" fn register_fuse_root(&self, root: SString) -> SVec<u8> {
         sup_result(
             hproc::process_supervisor::tracker()
                 .register_fuse_root(std::path::PathBuf::from(root.to_string())),
@@ -369,29 +374,26 @@ impl StableFunctionRegistry for HostFunctionRegistry {
         let req = match RegisteredCall::decode(&req[..]) {
             Ok(r) => r,
             Err(e) => {
-                let body = frame_bytes(error_body(format!("call_registered decode: {e:#}")));
+                let body = frame_bytes(Body::from(convert::error_to_pb(
+                    &e.context("call_registered decode"),
+                )));
                 return dynify(stabby::boxed::Box::new(async move { body }));
             }
         };
         let key = format!("{}.{}", req.plugin, req.name);
         let slot = Arc::clone(&self.slot);
         let fut = async move {
+            let calling = || format!("calling `heph.{}.{}` from a plugin", req.plugin, req.name);
             let registry = match slot.get() {
                 Ok(r) => r,
                 Err(e) => {
-                    return frame_bytes(error_body(format!(
-                        "calling `heph.{}.{}` from a plugin: {e:#}",
-                        req.plugin, req.name
-                    )));
+                    return frame_bytes(Body::from(convert::error_to_pb(&e.context(calling()))));
                 }
             };
             let rf = match registry.resolve(&req.plugin, &req.name) {
                 Ok(rf) => rf.clone(),
                 Err(e) => {
-                    return frame_bytes(error_body(format!(
-                        "calling `heph.{}.{}` from a plugin: {e:#}",
-                        req.plugin, req.name
-                    )));
+                    return frame_bytes(Body::from(convert::error_to_pb(&e.context(calling()))));
                 }
             };
             // Released before the call: a function holding the registry across
@@ -434,7 +436,9 @@ impl StableFunctionRegistry for HostFunctionRegistry {
             };
             match res {
                 Ok(resp) => frame_bytes(Body::from(resp)),
-                Err(e) => frame_bytes(error_body(format!("{e:#}"))),
+                // The wire `Error`, typed when it is a cancel, a cycle or a
+                // diagnostic.
+                Err(e) => frame_bytes(Body::from(convert::error_to_pb(&e))),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
@@ -480,18 +484,37 @@ impl StableRunnerHost for HostRunnerHost {
     extern "C" fn prepare<'a>(&'a self, req: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
         let bytes = req.to_vec();
         let fut = async move {
-            let reply = match run_prepare(bytes).await {
-                Ok(outcome) => hexecrunner::wire::PrepareReply::ok(outcome),
-                Err(e) => hexecrunner::wire::PrepareReply::Err(format!("{e:#}")),
-            };
+            let reply = prepare_reply(run_prepare(bytes).await);
             SVec::from(reply.encode().as_slice())
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
             "prepare_runner",
             "",
             fut,
-            |m| SVec::from(hexecrunner::wire::PrepareReply::Err(m).encode().as_slice()),
+            |m| {
+                SVec::from(
+                    hexecrunner::wire::PrepareReply::Err(text_error_bytes(m))
+                        .encode()
+                        .as_slice(),
+                )
+            },
         )))
+    }
+}
+
+/// The reply to a plugin's `prepare`: the outcome, or the host's error sent
+/// as an executor callback's is
+/// ([`callback_error_bytes`](convert::callback_error_bytes)). The plugin's
+/// run fails with it, so it comes back to the host as the plugin's error: a
+/// cancel or a cycle crosses typed, but a host diagnostic crosses as its
+/// frame, so the host does not read it back as the plugin's own diagnostic
+/// and restamp it with the plugin's name and the run's stage.
+fn prepare_reply(
+    r: anyhow::Result<hexecrunner::PrepareOutcome>,
+) -> hexecrunner::wire::PrepareReply {
+    match r {
+        Ok(outcome) => hexecrunner::wire::PrepareReply::ok(outcome),
+        Err(e) => hexecrunner::wire::PrepareReply::Err(convert::callback_error_bytes(&e)),
     }
 }
 
@@ -538,41 +561,63 @@ impl HostExecutor {
     }
 }
 
-/// Reconstruct an `Addr` from the seam's parts — no `//pkg:name` parse.
-fn addr_from_stable(a: &StableAddr) -> Addr {
-    let args = a
-        .args
-        .iter()
-        .map(|arg| (arg.key.to_string(), arg.val.to_string()))
-        .collect();
-    Addr::new(
-        PkgBuf::from(a.package.to_string()),
-        a.name.to_string(),
-        args,
-    )
+/// An encoded wire `Error` of one frame, `text`: a callback's panic payload.
+fn text_error_bytes(text: String) -> Vec<u8> {
+    buffa::Message::encode_to_vec(&plugin_abi::wire_error(pb::error::Kind::Other, text))
+}
+
+/// An executor callback's error as its outcome carries it: the encoded wire
+/// `Error` ([`callback_error_bytes`](convert::callback_error_bytes)).
+fn callback_error(e: &anyhow::Error) -> SVec<u8> {
+    SVec::from(convert::callback_error_bytes(e).as_slice())
+}
+
+/// A failed `result` outcome carrying `error`.
+fn result_failed(error: SVec<u8>) -> ResultOutcome {
+    ResultOutcome {
+        ok: false,
+        error,
+        artifacts: SVec::new(),
+    }
+}
+
+/// A failed `query` outcome carrying `error`.
+fn query_failed(error: SVec<u8>) -> QueryOutcome {
+    QueryOutcome {
+        ok: false,
+        error,
+        addrs: SVec::new(),
+    }
+}
+
+/// A failed `states_under` outcome carrying `error`.
+fn states_failed(error: SVec<u8>) -> StatesOutcome {
+    StatesOutcome {
+        ok: false,
+        error,
+        states: SVec::new(),
+    }
 }
 
 impl StableExecutor for HostExecutor {
     extern "C" fn note_dep(&self, addr: StableAddr) -> NoteDepOutcome {
-        let parsed = addr_from_stable(&addr);
+        let parsed = Addr::from(&addr);
         // The engine's note_dep is a synchronous DepDag insert wrapped in a
         // ready future; drive it to completion without boxing a stabby future.
         match futures::executor::block_on(self.inner.note_dep(&parsed)) {
             Ok(()) => NoteDepOutcome {
                 ok: true,
-                cycle: false,
-                message: SString::new(),
+                error: SVec::new(),
             },
             Err(e) => NoteDepOutcome {
                 ok: false,
-                cycle: convert::is_cycle(&e),
-                message: e.to_string().into(),
+                error: callback_error(&e),
             },
         }
     }
 
     extern "C" fn result<'a>(&'a self, addr: StableAddr) -> DynFuture<'a, ResultOutcome> {
-        let parsed = addr_from_stable(&addr);
+        let parsed = Addr::from(&addr);
         // An `Addr` clone is a refcount bump; its text is needed only if the
         // callback panics.
         let key = parsed.clone();
@@ -594,32 +639,18 @@ impl StableExecutor for HostExecutor {
                     }
                     ResultOutcome {
                         ok: true,
-                        cycle: false,
-                        cancelled: false,
-                        message: SString::new(),
+                        error: SVec::new(),
                         artifacts,
                     }
                 }
-                Err(e) => ResultOutcome {
-                    ok: false,
-                    cycle: convert::is_cycle(&e),
-                    cancelled: hplugin::error::is_cancelled(&e),
-                    message: e.to_string().into(),
-                    artifacts: SVec::new(),
-                },
+                Err(e) => result_failed(callback_error(&e)),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
             "result",
             key,
             fut,
-            |m| ResultOutcome {
-                ok: false,
-                cycle: false,
-                cancelled: false,
-                message: m.into(),
-                artifacts: SVec::new(),
-            },
+            |m| result_failed(SVec::from(text_error_bytes(m).as_slice())),
         )))
     }
 
@@ -635,37 +666,23 @@ impl StableExecutor for HostExecutor {
                 .and_then(plugin_abi::convert::matcher_from_pb)
             {
                 Ok(m) => m,
-                Err(e) => {
-                    return QueryOutcome {
-                        ok: false,
-                        message: format!("matcher decode: {e:#}").into(),
-                        addrs: SVec::new(),
-                    };
-                }
+                Err(e) => return query_failed(callback_error(&e.context("matcher decode"))),
             };
             let skip: Vec<String> = extra_skip.iter().map(|s| s.to_string()).collect();
             match inner.query(&matcher, &skip).await {
                 Ok(addrs) => QueryOutcome {
                     ok: true,
-                    message: SString::new(),
+                    error: SVec::new(),
                     addrs: addrs.iter().map(|a| a.to_string().into()).collect(),
                 },
-                Err(e) => QueryOutcome {
-                    ok: false,
-                    message: e.to_string().into(),
-                    addrs: SVec::new(),
-                },
+                Err(e) => query_failed(callback_error(&e)),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
             "query",
             "",
             fut,
-            |m| QueryOutcome {
-                ok: false,
-                message: m.into(),
-                addrs: SVec::new(),
-            },
+            |m| query_failed(SVec::from(text_error_bytes(m).as_slice())),
         )))
     }
 
@@ -676,28 +693,20 @@ impl StableExecutor for HostExecutor {
             match inner.states_under(&pkg).await {
                 Ok(states) => StatesOutcome {
                     ok: true,
-                    message: SString::new(),
+                    error: SVec::new(),
                     states: states
                         .iter()
                         .map(|s| encode_svec(&convert::state_to_pb(s)))
                         .collect(),
                 },
-                Err(e) => StatesOutcome {
-                    ok: false,
-                    message: e.to_string().into(),
-                    states: SVec::new(),
-                },
+                Err(e) => states_failed(callback_error(&e)),
             }
         };
         dynify(stabby::boxed::Box::new(self.seam.run(
             "states_under",
             prefix,
             fut,
-            |m| StatesOutcome {
-                ok: false,
-                message: m.into(),
-                states: SVec::new(),
-            },
+            |m| states_failed(SVec::from(text_error_bytes(m).as_slice())),
         )))
     }
 }
@@ -798,12 +807,18 @@ mod tests {
         let bytes = futures::executor::block_on(host.call_registered(request(false)));
         match body(bytes) {
             Some(plugin_abi::pb::frame::Body::Error(e)) => {
-                let msg = e.message.unwrap_or_default();
-                assert!(msg.contains("codegen.rule"), "{msg}");
+                // The refusal is the outermost frame, its own text.
+                let frames = &e.frames;
+                let msg = frames.first().map(String::as_str).unwrap_or_default();
+                assert!(msg.contains("codegen.rule"), "{frames:?}");
                 // The old side here is the plugin that called in, and the
                 // remedy is the plugin author's, not the user's.
-                assert!(msg.contains("the calling plugin does not carry"), "{msg}");
-                assert!(msg.contains("rebuild the plugin"), "{msg}");
+                assert!(
+                    msg.contains("the calling plugin does not carry"),
+                    "{frames:?}"
+                );
+                assert!(msg.contains("rebuild the plugin"), "{frames:?}");
+                assert!(e.typed.is_none(), "{e:?}");
             }
             other => panic!("expected an error, got {other:?}"),
         }
@@ -833,10 +848,15 @@ mod tests {
                 .expect("decode frame")
                 .body
             {
-                Some(plugin_abi::pb::frame::Body::Error(e)) => e.message.unwrap_or_default(),
+                Some(plugin_abi::pb::frame::Body::Error(e)) => {
+                    assert!(e.typed.is_none(), "{e:?}");
+                    e.frames
+                }
                 other => panic!("expected an error, got {other:?}"),
             }
         };
+        // Whether any one frame says `needle`: each crosses as its own text.
+        let says = |frames: &[String], needle: &str| frames.iter().any(|f| f.contains(needle));
 
         // A request that does not say which root to call against is refused
         // at decode, naming the field — not run against the host's cwd.
@@ -854,10 +874,14 @@ mod tests {
             .body
         {
             Some(plugin_abi::pb::frame::Body::Error(e)) => {
-                let msg = e.message.unwrap_or_default();
+                assert_eq!(
+                    e.frames.first().map(String::as_str),
+                    Some("call_registered decode")
+                );
                 assert!(
-                    msg.contains("missing field CallRegisteredRequest.root"),
-                    "{msg}"
+                    says(&e.frames, "missing field CallRegisteredRequest.root"),
+                    "{:?}",
+                    e.frames
                 );
             }
             other => panic!("expected an error, got {other:?}"),
@@ -866,16 +890,25 @@ mod tests {
         // Before the seal: an error, not an empty namespace.
         let slot = FunctionSlot::new();
         let host = super::HostFunctionRegistry::wrap_inline(Arc::clone(&slot));
-        let msg = call(&host, "fs", "glob");
-        assert!(msg.contains("heph.fs.glob"), "{msg}");
-        assert!(msg.contains("before every plugin was registered"), "{msg}");
+        let frames = call(&host, "fs", "glob");
+        assert_eq!(
+            frames.first().map(String::as_str),
+            Some("calling `heph.fs.glob` from a plugin")
+        );
+        assert!(
+            says(&frames, "before every plugin was registered"),
+            "{frames:?}"
+        );
 
         // After: an unknown plugin and an unknown function each say so.
         let reg = Arc::new(FunctionRegistry::default());
         slot.seal(&reg);
-        let msg = call(&host, "nope", "x");
-        assert!(msg.contains("heph.nope.x"), "{msg}");
-        assert!(msg.contains("no plugin named \"nope\""), "{msg}");
+        let frames = call(&host, "nope", "x");
+        assert_eq!(
+            frames.first().map(String::as_str),
+            Some("calling `heph.nope.x` from a plugin")
+        );
+        assert!(says(&frames, "no plugin named \"nope\""), "{frames:?}");
     }
 
     /// `Content` naming a path the seam has to render as a `SString`.
@@ -1052,6 +1085,71 @@ mod tests {
         }
     }
 
+    /// A host cycle in `note_dep` or `result` answers with its ends, typed in
+    /// the outcome's wire error as a `Cycle { path }` (as `query`'s and
+    /// `states_under`'s do), the host's own frames above the cycle in
+    /// `frames` and the cycle's cause below it in `causes`. Without the path
+    /// the guest knew only the address it asked about.
+    #[test]
+    fn note_dep_and_result_outcomes_carry_the_cycles_ends() {
+        use crate::abi::{NoteDepOutcome, ResultOutcome, StableAddr, StableExecutorDyn};
+        use futures::future::BoxFuture;
+        use hmodel::htaddr::Addr;
+        use hmodel::htpkg::PkgBuf;
+        use hplugin::error::CycleError;
+        use hplugin::provider::ProviderExecutor;
+        use std::sync::Arc;
+
+        fn addr(name: &str) -> Addr {
+            Addr::new(PkgBuf::from("dep"), name.into(), Default::default())
+        }
+        fn ends() -> Vec<Addr> {
+            vec![addr("x"), addr("y")]
+        }
+        fn cycle() -> anyhow::Error {
+            anyhow::anyhow!("io: refused")
+                .context(CycleError {
+                    from: addr("x"),
+                    to: addr("y"),
+                })
+                .context("host resolving //dep:x")
+        }
+        struct Cyclic;
+        impl ProviderExecutor for Cyclic {
+            fn note_dep<'a>(&'a self, _addr: &'a Addr) -> BoxFuture<'a, anyhow::Result<()>> {
+                Box::pin(async { Err(cycle()) })
+            }
+            fn result<'a>(
+                &'a self,
+                _addr: &'a Addr,
+            ) -> BoxFuture<'a, anyhow::Result<Arc<hplugin::eresult::EResult>>> {
+                Box::pin(async { Err(cycle()) })
+            }
+            fn query<'a>(
+                &'a self,
+                _m: &'a hmodel::htmatcher::Matcher,
+                _s: &'a [String],
+            ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+        }
+
+        let exec = super::HostExecutor::wrap_inline(Arc::new(Cyclic));
+        let asked = || StableAddr::from(&addr("x"));
+        let check = |ok: bool, error: &SVec<u8>, what: &str| {
+            assert!(!ok, "{what}: expected the cycle");
+            let e = wire(error);
+            assert_eq!(cycle_path(&e, what), ends(), "{what}");
+            assert_eq!(e.frames, ["host resolving //dep:x"], "{what}");
+            assert_eq!(e.causes, ["io: refused"], "{what}");
+        };
+
+        let NoteDepOutcome { ok, error } = exec.note_dep(asked());
+        check(ok, &error, "note_dep");
+        let ResultOutcome { ok, error, .. } = futures::executor::block_on(exec.result(asked()));
+        check(ok, &error, "result");
+    }
+
     /// The host's `wrap` constructors run on the plugin-load path, which is driven
     /// under `rayon::into_par_iter` — so they race sibling first-use vtable inserts
     /// coming from other plugins loading concurrently. Built with a bare `.into()`
@@ -1108,5 +1206,350 @@ mod tests {
 
         let got = rt.block_on(seam.run("result", addr, async { boom() }, |m| m));
         assert_eq!(got, expected);
+    }
+
+    /// Each stable string, in order.
+    fn strings(v: &SVec<stabby::string::String>) -> Vec<String> {
+        v.iter().map(ToString::to_string).collect()
+    }
+
+    /// Each frame's own text, outermost first.
+    fn chain_texts(e: &anyhow::Error) -> Vec<String> {
+        hcore::hmemoizer::frames(e)
+            .iter()
+            .map(|f| f.error().to_string())
+            .collect()
+    }
+
+    /// What a host callback fails with.
+    #[derive(Debug, Clone, Copy)]
+    enum Fail {
+        Untyped,
+        Cycle,
+        Cancelled,
+    }
+
+    fn dep(name: &str) -> hmodel::htaddr::Addr {
+        hmodel::htaddr::Addr::new(
+            hmodel::htpkg::PkgBuf::from("dep"),
+            name.into(),
+            Default::default(),
+        )
+    }
+
+    /// The cycle's ends, as the wire path carries them.
+    fn ends() -> Vec<hmodel::htaddr::Addr> {
+        vec![dep("x"), dep("y")]
+    }
+
+    /// `outer / a: b / "" / T / "" / io: refused`, with `T` the typed error
+    /// (a plain `boom` frame when untyped): frames on both sides of it, an
+    /// empty one on each, and one whose text has a `": "` in it.
+    fn around(fail: Fail) -> anyhow::Error {
+        let below = anyhow::anyhow!("io: refused").context("");
+        let typed = match fail {
+            Fail::Untyped => below.context("boom"),
+            Fail::Cycle => below.context(hplugin::error::CycleError {
+                from: dep("x"),
+                to: dep("y"),
+            }),
+            Fail::Cancelled => below.context(hplugin::error::CancelledError),
+        };
+        typed.context("").context("a: b").context("outer")
+    }
+
+    /// The wire `Error` an outcome's or a reply's `error` bytes encode.
+    fn wire(error: &[u8]) -> plugin_abi::pb::Error {
+        plugin_abi::decode(error).expect("the error decodes as a wire Error")
+    }
+
+    /// The path of the cycle `e` is typed as.
+    fn cycle_path(e: &plugin_abi::pb::Error, what: &str) -> Vec<hmodel::htaddr::Addr> {
+        match &e.typed {
+            Some(plugin_abi::pb::error::Typed::Cycle(c)) => c
+                .path
+                .iter()
+                .cloned()
+                .map(|a| plugin_abi::convert::addr_from_pb(a).expect("a cycle's addr decodes"))
+                .collect(),
+            other => panic!("{what}: expected a cycle, got {other:?}"),
+        }
+    }
+
+    /// The guest's side of an outcome's `error`: the typed error rebuilt as
+    /// itself and the host's frames around it, one context each.
+    fn rebuilt(error: &[u8]) -> anyhow::Error {
+        plugin_abi::convert::error_from_bytes(error, hplugin::diagnostic::Stage::Spec, None, None)
+    }
+
+    /// A callback's error crosses as `fail` typed, the frames above it and
+    /// the causes below it each one for one (the empty ones included), and
+    /// comes back as the same chain.
+    fn check_failure(fail: Fail, what: &str, ok: bool, error: &[u8]) {
+        use plugin_abi::pb::error::Typed;
+        assert!(!ok, "{what}: expected {fail:?}");
+        let sent = around(fail);
+        let e = wire(error);
+        match (fail, &e.typed) {
+            (Fail::Untyped, None) => {
+                assert_eq!(
+                    e.frames,
+                    ["outer", "a: b", "", "boom", "", "io: refused"],
+                    "{what}"
+                );
+                assert!(e.causes.is_empty(), "{what}");
+            }
+            (Fail::Cycle, Some(Typed::Cycle(_))) => {
+                assert_eq!(cycle_path(&e, what), ends(), "{what}");
+            }
+            (Fail::Cancelled, Some(Typed::Cancelled(_))) => {}
+            (fail, _) => panic!("{what}: expected {fail:?}"),
+        }
+        if !matches!(fail, Fail::Untyped) {
+            assert_eq!(e.frames, ["outer", "a: b", ""], "{what} {fail:?}");
+            assert_eq!(e.causes, ["", "io: refused"], "{what} {fail:?}");
+        }
+
+        let back = rebuilt(error);
+        assert_eq!(chain_texts(&back), chain_texts(&sent), "{what} {fail:?}");
+        match fail {
+            Fail::Untyped => {
+                assert!(!plugin_abi::convert::is_cycle(&back), "{what}");
+                assert!(!hplugin::error::is_cancelled(&back), "{what}");
+            }
+            Fail::Cycle => {
+                let c = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(&back)
+                    .unwrap_or_else(|| panic!("{what}: the cycle is typed"));
+                assert_eq!([&c.from, &c.to], [&dep("x"), &dep("y")], "{what}");
+            }
+            Fail::Cancelled => assert!(hplugin::error::is_cancelled(&back), "{what}"),
+        }
+    }
+
+    /// Every executor callback's outcome crosses the seam whole: each `Ok`
+    /// arm with its payload, and each `Err` arm as an untyped chain, a cycle
+    /// with its path or a cancel, its frames and causes one for one.
+    #[test]
+    fn every_callback_outcome_round_trips_ok_and_each_typed_err() {
+        use crate::abi::{
+            NoteDepOutcome, QueryOutcome, ResultOutcome, StableAddr, StableArtifactContentDyn,
+            StableExecutorDyn, StatesOutcome,
+        };
+        use futures::executor::block_on;
+        use futures::future::BoxFuture;
+        use hmodel::htaddr::Addr;
+        use hmodel::htmatcher::Matcher;
+        use hmodel::htpkg::PkgBuf;
+        use hplugin::eresult::EResult;
+        use hplugin::provider::{ProviderExecutor, State};
+        use std::sync::Arc;
+
+        fn state() -> State {
+            State {
+                package: PkgBuf::from("dep"),
+                provider: "fs".into(),
+                state: [("k".to_string(), hcore::htvalue::Value::String("v".into()))].into(),
+            }
+        }
+
+        /// Answers every callback, or fails every one with `around(fail)`.
+        struct Exec(Option<Fail>);
+        impl Exec {
+            fn answer<T>(&self, ok: T) -> anyhow::Result<T> {
+                match self.0 {
+                    None => Ok(ok),
+                    Some(fail) => Err(around(fail)),
+                }
+            }
+        }
+        impl ProviderExecutor for Exec {
+            fn note_dep<'a>(&'a self, _addr: &'a Addr) -> BoxFuture<'a, anyhow::Result<()>> {
+                Box::pin(async { self.answer(()) })
+            }
+            fn result<'a>(
+                &'a self,
+                _addr: &'a Addr,
+            ) -> BoxFuture<'a, anyhow::Result<Arc<EResult>>> {
+                Box::pin(async {
+                    self.answer(Arc::new(EResult {
+                        artifacts: vec![Arc::new(PathContent("/cache/out".into()))],
+                        support_artifacts: Vec::new(),
+                        artifacts_meta: Vec::new(),
+                    }))
+                })
+            }
+            fn query<'a>(
+                &'a self,
+                _m: &'a Matcher,
+                _s: &'a [String],
+            ) -> BoxFuture<'a, anyhow::Result<Vec<Addr>>> {
+                Box::pin(async { self.answer(vec![dep("x"), dep("y")]) })
+            }
+            fn states_under<'a>(
+                &'a self,
+                _prefix: &'a PkgBuf,
+            ) -> BoxFuture<'a, anyhow::Result<Vec<State>>> {
+                Box::pin(async { self.answer(vec![state()]) })
+            }
+        }
+
+        let asked = || StableAddr::from(&dep("x"));
+        let matcher = || {
+            use buffa::Message;
+            SVec::from(
+                plugin_abi::convert::matcher_to_pb(&Matcher::Package(PkgBuf::from("dep")))
+                    .encode_to_vec()
+                    .as_slice(),
+            )
+        };
+
+        // Ok: each outcome carries its payload, and no error.
+        let exec = super::HostExecutor::wrap_inline(Arc::new(Exec(None)));
+        let NoteDepOutcome { ok, error } = exec.note_dep(asked());
+        assert!(ok && error.is_empty(), "note_dep: {:?}", rebuilt(&error));
+        let ResultOutcome {
+            ok,
+            error,
+            artifacts,
+        } = block_on(exec.result(asked()));
+        assert!(ok && error.is_empty(), "result: {:?}", rebuilt(&error));
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].hashout().to_string(), "h");
+        assert_eq!(artifacts[0].path().to_string(), "/cache/out");
+        let QueryOutcome { ok, error, addrs } = block_on(exec.query(matcher(), SVec::new()));
+        assert!(ok && error.is_empty(), "query: {:?}", rebuilt(&error));
+        assert_eq!(strings(&addrs), ["//dep:x", "//dep:y"]);
+        let StatesOutcome { ok, error, states } = block_on(exec.states_under("dep".into()));
+        assert!(
+            ok && error.is_empty(),
+            "states_under: {:?}",
+            rebuilt(&error)
+        );
+        let back: Vec<plugin_abi::pb::State> = states
+            .iter()
+            .map(|b| plugin_abi::decode(&b[..]).expect("a state decodes"))
+            .collect();
+        assert_eq!(back, [plugin_abi::convert::state_to_pb(&state())]);
+
+        // Err: each outcome, each typed error.
+        for fail in [Fail::Untyped, Fail::Cycle, Fail::Cancelled] {
+            let exec = super::HostExecutor::wrap_inline(Arc::new(Exec(Some(fail))));
+            let NoteDepOutcome { ok, error } = exec.note_dep(asked());
+            check_failure(fail, "note_dep", ok, &error);
+            let ResultOutcome { ok, error, .. } = block_on(exec.result(asked()));
+            check_failure(fail, "result", ok, &error);
+            let QueryOutcome { ok, error, .. } = block_on(exec.query(matcher(), SVec::new()));
+            check_failure(fail, "query", ok, &error);
+            let StatesOutcome { ok, error, .. } = block_on(exec.states_under("dep".into()));
+            check_failure(fail, "states_under", ok, &error);
+        }
+    }
+
+    /// A supervisor call answers nothing on success, and on failure its
+    /// error as an encoded wire `Error`: its frames one for one (the empty
+    /// ones included), from which the guest rebuilds the same chain.
+    #[test]
+    fn a_supervisor_failure_crosses_as_its_frames() {
+        assert!(super::sup_result(Ok(())).is_empty());
+
+        let sent = around(Fail::Untyped);
+        let reply = super::sup_result(Err(around(Fail::Untyped)));
+        assert_eq!(
+            wire(&reply).frames,
+            ["outer", "a: b", "", "boom", "", "io: refused"]
+        );
+        assert_eq!(chain_texts(&rebuilt(&reply)), chain_texts(&sent));
+
+        // An error with no text still answers bytes: an empty answer is
+        // success, so an error must never be one.
+        let reply = super::sup_result(Err(anyhow::anyhow!("")));
+        assert!(!reply.is_empty(), "an Err is never read as success");
+        assert_eq!(wire(&reply).frames, [""]);
+    }
+
+    /// A host `prepare` that fails answers a `PrepareReply::Err` of its
+    /// error as an encoded wire `Error`, frame for frame, not one joined
+    /// text.
+    #[test]
+    fn a_failed_runner_prepare_replies_its_frames() {
+        use crate::abi::StableRunnerHostDyn;
+        use hexecrunner::wire::{PrepareReply, PrepareRequest};
+
+        let rewrite = || hexecrunner::SpecRewrite {
+            program: "/bin/true".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: "/".into(),
+        };
+        let addr = dep("runner");
+        // No runner host owns this request: what the host's own prepare
+        // fails with, computed here to compare the reply against.
+        let expected = futures::executor::block_on(hexecrunner::prepare_for_plugin(
+            "no-such-request",
+            &addr,
+            rewrite(),
+            false,
+            &hcore::hasync::StdCancellationToken::new(),
+        ))
+        .expect_err("no host owns the request");
+
+        let req = PrepareRequest {
+            request_id: "no-such-request".into(),
+            addr: addr.to_string(),
+            rewrite: rewrite(),
+            tty: false,
+        };
+        let host = super::HostRunnerHost::wrap_inline();
+        let reply = futures::executor::block_on(host.prepare(SVec::from(req.encode().as_slice())));
+        match PrepareReply::decode(&reply).expect("the reply decodes") {
+            PrepareReply::Err(error) => {
+                assert_eq!(wire(&error).frames, chain_texts(&expected));
+                assert_eq!(chain_texts(&rebuilt(&error)), chain_texts(&expected));
+            }
+            PrepareReply::Ok { .. } => panic!("expected the host's error"),
+        }
+    }
+
+    /// A failed runner `prepare` and a failed supervisor call come back to
+    /// the host as the plugin's error, so each is sent as an executor
+    /// callback's is: a host diagnostic crosses as its frame, never typed,
+    /// so the host cannot read it back as the plugin's own; a cancel and a
+    /// cycle cross typed.
+    #[test]
+    fn a_runner_or_supervisor_failure_sends_no_host_diagnostic() {
+        use hexecrunner::wire::PrepareReply;
+        use hplugin::diagnostic::{Diagnostic, Stage, find_diagnostic};
+
+        fn prepared(e: anyhow::Error) -> Vec<u8> {
+            match super::prepare_reply(Err(e)) {
+                PrepareReply::Err(error) => error,
+                PrepareReply::Ok { .. } => panic!("expected the host's error"),
+            }
+        }
+        fn supervised(e: anyhow::Error) -> Vec<u8> {
+            super::sup_result(Err(e)).to_vec()
+        }
+        let diagnosed = || {
+            anyhow::anyhow!("io: refused")
+                .context(Diagnostic::new(Stage::Eval, "the runner's shell failed"))
+                .context("preparing //tools:runner")
+        };
+        for (what, reply) in [
+            ("prepare", prepared as fn(anyhow::Error) -> Vec<u8>),
+            ("supervisor", supervised),
+        ] {
+            let error = reply(diagnosed());
+            let e = wire(&error);
+            assert!(e.typed.is_none(), "{what}: {:?}", e.typed);
+            assert_eq!(e.frames, chain_texts(&diagnosed()), "{what}");
+            assert!(e.causes.is_empty(), "{what}");
+            let back = rebuilt(&error);
+            assert!(find_diagnostic(&back).is_none(), "{what}: {back:#}");
+            assert_eq!(chain_texts(&back), chain_texts(&diagnosed()), "{what}");
+
+            for fail in [Fail::Cycle, Fail::Cancelled] {
+                check_failure(fail, what, false, &reply(around(fail)));
+            }
+        }
     }
 }
