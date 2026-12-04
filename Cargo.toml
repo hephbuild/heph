@@ -133,6 +133,7 @@ hwalk = { package = "walk", path = "crates/walk" }
 hproc = { package = "proc", path = "crates/proc" }
 hexecrunner = { package = "execrunner", path = "crates/execrunner" }
 hmodel = { package = "model", path = "crates/model" }
+hattach = { package = "attach", path = "crates/attach" }
 hsandboxfuse = { package = "sandboxfuse", path = "crates/sandboxfuse", default-features = false }
 hplugin = { package = "plugin", path = "crates/plugin" }
 hbuiltins = { package = "builtins", path = "crates/builtins" }

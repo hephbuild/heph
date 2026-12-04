@@ -7,6 +7,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
+use crate::commands::meta_json::{self, AttachView, DebugView, DocView, ParamView};
 use crate::commands::progress_app::run_engine_command_out;
 use crate::commands::run::QUERY_LANG_HELP;
 use crate::commands::utils::{require_named_targets, resolve_matcher};
@@ -16,6 +17,7 @@ use crate::engine::{Discovery, Engine, Gaps, get_cwp};
 use crate::htaddr::Addr;
 use crate::htmatcher::Matcher;
 use crate::tui::{BufferedStdout, LogSink};
+use std::collections::BTreeMap;
 
 #[derive(clap::Args, Clone)]
 #[command(
@@ -78,6 +80,21 @@ pub struct QueryRow {
     /// and for a family the address leaves unbound.
     #[record(built)]
     hashin: Option<String>,
+    /// Its doc (`{title, body}`); null when it has none, and under
+    /// --candidates.
+    #[record(opt_in)]
+    doc: Option<DocView>,
+    /// The params it declares, by name (`{"default": value-or-null}`; no
+    /// default makes the target a family); null under --candidates.
+    #[record(opt_in)]
+    params: Option<BTreeMap<String, ParamView>>,
+    /// Its attach entries, as declared; null under --candidates.
+    #[record(opt_in)]
+    attach: Option<Vec<AttachView>>,
+    /// What a debugger attaches with (`{protocol, port_param}`); null when it
+    /// declares none, and under --candidates.
+    #[record(opt_in)]
+    debug: Option<DebugView>,
 }
 
 /// The fields of a [`QueryRow`] that cost something to fill in, decided once
@@ -92,6 +109,10 @@ struct Wants {
     driver: bool,
     deps: bool,
     hashin: bool,
+    doc: bool,
+    params: bool,
+    attach: bool,
+    debug: bool,
 }
 
 impl Wants {
@@ -102,12 +123,20 @@ impl Wants {
         let driver = wants(QueryRow::DRIVER);
         let deps = wants(QueryRow::DEPS);
         let hashin = wants(QueryRow::HASHIN);
+        let doc = wants(QueryRow::DOC);
+        let params = wants(QueryRow::PARAMS);
+        let attach = wants(QueryRow::ATTACH);
+        let debug = wants(QueryRow::DEBUG);
         Self {
-            spec: labels || driver || deps || hashin,
+            spec: labels || driver || deps || hashin || doc || params || attach || debug,
             labels,
             driver,
             deps,
             hashin,
+            doc,
+            params,
+            attach,
+            debug,
         }
     }
 }
@@ -149,7 +178,14 @@ async fn query_row(
     } else {
         None
     };
+    // The meta sits beside the spec (D14): read, never resolved again.
+    let meta = spec.as_ref().map(|s| s.meta.as_deref());
+    let meta_field = |wanted: bool| meta.filter(|_| wanted);
     Ok(QueryRow {
+        doc: meta_field(wants.doc).and_then(meta_json::doc),
+        params: meta_field(wants.params).map(meta_json::params),
+        attach: meta_field(wants.attach).map(meta_json::attach),
+        debug: meta_field(wants.debug).and_then(meta_json::debug),
         package: addr.package.as_str().to_owned(),
         name: addr.name.clone(),
         labels: spec
@@ -325,6 +361,24 @@ mod tests {
             driver: Some("exec".into()),
             deps: Some(vec![dep]),
             hashin: Some("h".into()),
+            doc: Some(DocView {
+                title: "t".into(),
+                body: String::new(),
+            }),
+            params: Some(BTreeMap::from([(
+                "test".into(),
+                ParamView { default: None },
+            )])),
+            attach: Some(vec![AttachView {
+                files: vec!["a_test.go".into()],
+                line: None,
+                pattern: None,
+                bind: BTreeMap::new(),
+            }]),
+            debug: Some(DebugView {
+                protocol: "delve".into(),
+                port_param: "port".into(),
+            }),
             addr,
         })
         .unwrap();
@@ -338,6 +392,12 @@ mod tests {
         let w = Wants::new(&defaults, false);
         assert!(w.spec && w.labels);
         assert!(!w.driver && !w.deps && !w.hashin);
+        assert!(!w.doc && !w.params && !w.attach && !w.debug);
+
+        let meta =
+            output::JsonArgs::<QueryRow>::try_parse_from(["--fields", "addr,doc,params"]).unwrap();
+        let w = Wants::new(&meta, false);
+        assert!(w.spec && w.doc && w.params && !w.attach && !w.debug);
 
         let all = output::JsonArgs::<QueryRow>::try_parse_from(["--fields", "all"]).unwrap();
         let w = Wants::new(&all, false);

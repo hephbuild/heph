@@ -90,6 +90,66 @@ inspect failure	stage	"run"	free	default
 inspect failure	stage	"spec"	free	default
 inspect failure	stage	string	free	default
 inspect failure	truncated	bool	free	default
+inspect file	explain	object?	free	default
+inspect file	explain.owners	[string]	free	default
+inspect file	explain.patterns	[object]	free	default
+inspect file	explain.patterns[].matches	number	free	default
+inspect file	explain.patterns[].pattern	string	free	default
+inspect file	explain.targets	[object]	free	default
+inspect file	explain.targets[].addr	string	free	default
+inspect file	explain.targets[].reason	"attached"	free	default
+inspect file	explain.targets[].reason	"facts_unknown_cap"	free	default
+inspect file	explain.targets[].reason	"get_failed"	free	default
+inspect file	explain.targets[].reason	"glob_no_match"	free	default
+inspect file	explain.targets[].reason	"no_attach_entries"	free	default
+inspect file	explain.targets[].reason	"pattern_zero_matches"	free	default
+inspect file	explain.targets[].reason	string	free	default
+inspect file	explain.targets[].rows	number?	free	default
+inspect file	file	string	free	default
+inspect file	line	number?	free	default
+inspect file	rows	[object]	free	default
+inspect file	rows[].addr	string	free	default
+inspect file	rows[].argv	[string]	free	default
+inspect file	rows[].at	object	free	default
+inspect file	rows[].at.end_line	number?	free	default
+inspect file	rows[].at.kind	"file"	free	default
+inspect file	rows[].at.kind	"line"	free	default
+inspect file	rows[].at.kind	"symbol"	free	default
+inspect file	rows[].at.kind	string	free	default
+inspect file	rows[].at.line	number?	free	default
+inspect file	rows[].at.symbol	string?	free	default
+inspect file	rows[].cached	bool	free	default
+inspect file	rows[].cwd	string	free	default
+inspect file	rows[].debug	object?	free	default
+inspect file	rows[].debug.port_param	string	free	default
+inspect file	rows[].debug.protocol	string	free	default
+inspect file	rows[].doc	string	free	default
+inspect file	rows[].entrypoint	bool	free	default
+inspect file	rows[].target	object	free	default
+inspect file	rows[].target.args	{string}	free	default
+inspect file	rows[].target.name	string	free	default
+inspect file	rows[].target.package	string	free	default
+inspect file	rows[].title	string	free	default
+inspect file	skipped	[object]	free	default
+inspect file	skipped[].addr	string?	free	default
+inspect file	skipped[].error	string?	free	default
+inspect file	skipped[].line	number?	free	default
+inspect file	skipped[].package	string?	free	default
+inspect file	skipped[].param	string?	free	default
+inspect file	skipped[].pattern	string?	free	default
+inspect file	skipped[].provider	string?	free	default
+inspect file	skipped[].reason	"binary"	free	default
+inspect file	skipped[].reason	"facts_unknown_cap"	free	default
+inspect file	skipped[].reason	"file_too_large"	free	default
+inspect file	skipped[].reason	"get_failed"	free	default
+inspect file	skipped[].reason	"line_too_long"	free	default
+inspect file	skipped[].reason	"list_failed"	free	default
+inspect file	skipped[].reason	"matches_truncated"	free	default
+inspect file	skipped[].reason	"pattern_invalid"	free	default
+inspect file	skipped[].reason	"pattern_too_large"	free	default
+inspect file	skipped[].reason	"value_unaddressable"	free	default
+inspect file	skipped[].reason	string	free	default
+inspect file	with_entries	number	free	default
 inspect functions	name	string	free	default
 inspect functions	plugin	string	free	default
 inspect functions	signature	string	free	default
@@ -109,12 +169,25 @@ inspect states	states[].declared_in	string	free	default
 inspect states	states[].provider	string	free	default
 inspect states	states[].state	any	free	default
 query	addr	string	free	default
+query	attach	[object]?	free	opt-in
+query	attach[].bind	{string}	free	opt-in
+query	attach[].files	[string]	free	opt-in
+query	attach[].line	number?	free	opt-in
+query	attach[].pattern	string?	free	opt-in
+query	debug	object?	free	opt-in
+query	debug.port_param	string	free	opt-in
+query	debug.protocol	string	free	opt-in
 query	deps	[string]?	resolved	opt-in
+query	doc	object?	free	opt-in
+query	doc.body	string	free	opt-in
+query	doc.title	string	free	opt-in
 query	driver	string?	free	opt-in
 query	hashin	string?	built	opt-in
 query	labels	[string]?	free	default
 query	name	string	free	default
 query	package	string	free	default
+query	params	{object}?	free	opt-in
+query	params.*.default	string?	free	opt-in
 run	addr	string?	free	default
 run	boundary	string?	free	default
 run	cache	"local"	free	default

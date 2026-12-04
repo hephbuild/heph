@@ -515,6 +515,20 @@ mod tests {
             }
             "Check" => Derived(crate::commands::validate::Check::__OUTPUT_SHAPE),
             "FixesNotWritten" => Derived(inspect::failure::FixesNotWritten::__OUTPUT_SHAPE),
+            "DocView" => Derived(crate::commands::meta_json::DocView::__OUTPUT_SHAPE),
+            "ParamView" => Derived(crate::commands::meta_json::ParamView::__OUTPUT_SHAPE),
+            "AttachView" => Derived(crate::commands::meta_json::AttachView::__OUTPUT_SHAPE),
+            "DebugView" => Derived(crate::commands::meta_json::DebugView::__OUTPUT_SHAPE),
+            "FileRow" => Derived(inspect::file::FileRow::__OUTPUT_SHAPE),
+            "RowTarget" => Derived(inspect::file::RowTarget::__OUTPUT_SHAPE),
+            "RowAt" => Derived(inspect::file::RowAt::__OUTPUT_SHAPE),
+            "AtKind" => Derived(inspect::file::AtKind::__OUTPUT_SHAPE),
+            "SkippedRow" => Derived(inspect::file::SkippedRow::__OUTPUT_SHAPE),
+            "SkipReason" => Derived(inspect::file::SkipReason::__OUTPUT_SHAPE),
+            "FileExplain" => Derived(inspect::file::FileExplain::__OUTPUT_SHAPE),
+            "ExplainRow" => Derived(inspect::file::ExplainRow::__OUTPUT_SHAPE),
+            "ExplainCode" => Derived(inspect::file::ExplainCode::__OUTPUT_SHAPE),
+            "PatternRow" => Derived(inspect::file::PatternRow::__OUTPUT_SHAPE),
             // `hcore::events`', which cannot derive `output::Shape` either:
             // its `serde` names.
             "NotWrittenCause" => Hand(&[

@@ -2,6 +2,7 @@ mod def;
 pub(crate) mod deps;
 mod deps_explorer;
 pub mod failure;
+pub mod file;
 mod functions;
 mod hashin;
 mod hashout;
@@ -186,6 +187,36 @@ pub enum InspectCommands {
     ///
     /// `heph inspect failure //web:e2e --json`
     Failure(failure::Args),
+    /// List the targets attached to a file, and the command each one runs
+    ///
+    /// A target's `attach` entries place it on files, lines or pattern
+    /// matches (a test function, `main`); this prints each row for one file:
+    /// where it sits, its doc's title, and the command a click on the
+    /// editor's lens runs, quoted so it pastes into a shell. The editor's
+    /// lenses come from the same resolver, so the two always agree.
+    ///
+    /// `PATH:LINE` keeps only the rows that line is in: every file row, and
+    /// the symbol rows whose range holds it. Ranges are approximate: a range
+    /// ends where the same entry matches next.
+    ///
+    /// A row for a cacheable target carries `--force`, so it re-runs instead
+    /// of replaying a hit. A row for an entrypoint runs in your environment,
+    /// uncached: its pass is not what CI runs (--explain names the target
+    /// that is).
+    ///
+    /// --json prints `{file, line, rows, skipped, explain}`: each row's
+    /// `argv` is ready to exec and `cwd` is the workspace root. Nothing
+    /// attached exits 0; a path outside the workspace, a directory or a
+    /// missing file exits 1.
+    ///
+    /// Examples:
+    ///
+    /// `heph inspect file go/payments/charge_test.go`
+    ///
+    /// `heph inspect file go/payments/charge_test.go:14 --json`
+    ///
+    /// `heph inspect file cmd/server/main.go --explain`
+    File(file::Args),
     /// Show the `provider_state(...)` declared across the package tree
     ///
     /// A `provider_state(provider="X", …)` call in a BUILD file configures
@@ -254,6 +285,7 @@ impl InspectCommands {
             InspectCommands::Revdeps(args) => revdeps::execute(args, sink, session, global),
             InspectCommands::Path(args) => path::execute(args, sink, session, global),
             InspectCommands::Failure(args) => failure::execute(args, sink, session, global),
+            InspectCommands::File(args) => file::execute(args, sink, session, global),
             InspectCommands::States(args) => states::execute(args, sink, session, global),
             InspectCommands::Functions(args) => functions::execute(args, sink, session, global),
         }
