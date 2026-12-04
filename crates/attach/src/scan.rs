@@ -308,6 +308,12 @@ impl Scanner {
         self.inner.scans.weight()
     }
 
+    /// Compiled patterns kept, and compiled sets kept.
+    #[cfg(test)]
+    pub(crate) fn cached_compiled(&self) -> (usize, usize) {
+        (self.inner.patterns.len(), self.inner.sets.len())
+    }
+
     /// A scan of raw sources, on the calling thread: lets a test reach a
     /// pattern validation would have refused.
     #[cfg(test)]

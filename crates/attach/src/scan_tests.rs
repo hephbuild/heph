@@ -624,6 +624,35 @@ async fn regexset_over_limit_falls_back() {
     assert!(rows.skipped.is_empty());
 }
 
+/// The compiled-pattern and compiled-set caches stay within their entry
+/// bounds however many distinct patterns go through: the default's 64, and
+/// a small configured bound.
+#[test]
+fn compiled_caches_are_bounded() {
+    for (bound, config) in [
+        (64, ScannerConfig::default()),
+        (
+            4,
+            ScannerConfig {
+                pattern_entries: 4,
+                set_entries: 4,
+                ..ScannerConfig::default()
+            },
+        ),
+    ] {
+        let scanner = Scanner::new(config, Arc::default());
+        for i in 0..200 {
+            let pattern: Arc<str> = Arc::from(format!("^p{i}$"));
+            scanner.scan_sources(format!("p{i}\n").as_bytes(), &[pattern]);
+            let (patterns, sets) = scanner.cached_compiled();
+            assert!(patterns <= bound, "{patterns} patterns over {bound}");
+            assert!(sets <= bound, "{sets} sets over {bound}");
+        }
+        let (patterns, sets) = scanner.cached_compiled();
+        assert!(patterns > 0 && sets > 0, "nothing cached");
+    }
+}
+
 /// `pattern_invalid`, the scan half: a pattern that fails to compile anyway is
 /// skipped as `pattern_invalid`, and its entry's other rows are unaffected.
 #[test]
