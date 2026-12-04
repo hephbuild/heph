@@ -111,7 +111,7 @@ async fn params_declared_only() -> anyhow::Result<()> {
             .await
             .expect_err(value);
         match param_error(&err) {
-            ParamError::InvalidValue { source, .. } => assert_eq!(source.rule, rule, "{value:?}"),
+            ParamError::InvalidValue { error, .. } => assert_eq!(error.rule, rule, "{value:?}"),
             other => panic!("{value:?}: {other:?}"),
         }
     }
@@ -343,8 +343,8 @@ target(name = "j", driver = "bash", run = "echo ${param:a}${param:b} > $OUT", ou
         let addr = with_args("//p:t", &[("f", value)]);
         let err = def_hash(e, &addr).await.expect_err(value);
         assert!(
-            matches!(param_error(&err), ParamError::InvalidValue { source, .. }
-                if source.rule == ParamValueRule::TemplateOpen),
+            matches!(param_error(&err), ParamError::InvalidValue { error, .. }
+                if error.rule == ParamValueRule::TemplateOpen),
             "{value}: {err:#}"
         );
         // A run is refused too, and `//q:x` (which exits 3) is never built:

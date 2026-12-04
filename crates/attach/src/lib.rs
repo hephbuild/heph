@@ -99,10 +99,14 @@ pub struct TargetMeta {
 }
 
 /// Why a declaration is refused.
+///
+/// A variant that says an inner error in its own text (`params: {0}`,
+/// `attach: {0}`) does not also make it its `source`: a reader walking the
+/// chain would say it twice.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MetaError {
     #[error("params: {0}")]
-    ParamName(#[from] InvalidParamName),
+    ParamName(InvalidParamName),
     #[error("param `{name}` default: {error}")]
     ParamDefault {
         name: String,
@@ -117,7 +121,7 @@ pub enum MetaError {
     #[error("{0} attach entries declared; at most {MAX_ATTACH_ENTRIES} are allowed")]
     TooManyEntries(usize),
     #[error("attach: {0}")]
-    Attach(#[from] InvalidAttachEntry),
+    Attach(InvalidAttachEntry),
     #[error(
         "attach: bind `{key}` is not a declared param; declare it in `params`, e.g. \
          `params = {{\"{key}\": heph.core.param()}}`"
@@ -137,6 +141,19 @@ pub enum MetaError {
          CLI user gets"
     )]
     DebugPortRequired(String),
+}
+
+// By hand, not `#[from]`: that would also make the inner error the source.
+impl From<InvalidParamName> for MetaError {
+    fn from(e: InvalidParamName) -> Self {
+        Self::ParamName(e)
+    }
+}
+
+impl From<InvalidAttachEntry> for MetaError {
+    fn from(e: InvalidAttachEntry) -> Self {
+        Self::Attach(e)
+    }
 }
 
 /// A checked declaration and what normalizing its doc changed.

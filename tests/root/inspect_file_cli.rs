@@ -578,6 +578,25 @@ t("huge", "huge.txt", r"^(\w{20000})")
     assert_eq!(doc["skipped"][0]["provider"], "buildfile", "{doc}");
     assert!(doc["skipped"][0]["addr"].is_null(), "{doc}");
 
+    // A package refused for an invalid attach pattern: its error says the
+    // pattern's refusal once, on the text line and in the JSON alike.
+    write(
+        root,
+        "l/BUILD",
+        "target(name = \"t\", driver = \"bash\", run = \"echo > $OUT\", out = \"o\",\n    \
+         attach = [heph.core.attach(\"f.txt\", pattern = \"(\")])\n",
+    );
+    let out = run(root, &args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{what}");
+    let refusal = "attach pattern `(` is not a valid regex";
+    assert_eq!(stderr(&out).matches(refusal).count(), 1, "{what}");
+    assert_eq!(stderr(&out).matches("unclosed group").count(), 1, "{what}");
+    let doc = json(root, &[], &["inspect", "file", "l/f.txt", "--json"]);
+    assert_eq!(doc["skipped"][0]["reason"], "list_failed", "{doc}");
+    let error = doc["skipped"][0]["error"].as_str().expect("error");
+    assert_eq!(error.matches(refusal).count(), 1, "{doc}");
+
     // `get_failed`: a listed target whose spec is refused (a param in an
     // option of a driver that does not exist, so not deferrable).
     // `facts_unknown_cap`: without listed facts, past the cap of targets
