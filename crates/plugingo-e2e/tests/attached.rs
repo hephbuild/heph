@@ -21,10 +21,12 @@ use common::{fixture, make_workspace, require_go};
 use futures::TryStreamExt as _;
 use hcore::htvalue::Value;
 use hcore::process::Exit;
+use heph::engine::event::{BuildEvent, BuildEventKind};
 use heph::engine::listed::ListedFactMismatch;
+use heph::engine::request_state::RequestState;
 use heph::engine::spec::EngineTargetSpec;
-use heph::engine::{Discovery, InvokeOutcome, InvokeRequest};
-use heph::htaddr::Addr;
+use heph::engine::{Discovery, InvokeOutcome, InvokeRequest, OutputMatcher, ResultOptions};
+use heph::htaddr::{Addr, parse_addr};
 use heph::htmatcher::Matcher;
 use heph::htpkg::PkgBuf;
 use hplugin::provider::{EntryKind, TargetMeta};
@@ -156,6 +158,16 @@ async fn invoke(
     addr: Addr,
     env: &[(&str, &Path)],
 ) -> anyhow::Result<Exit> {
+    invoke_in(ws, ws.engine.new_state(), addr, env).await
+}
+
+/// [`invoke`] in the request `rs`, so its build events reach `rs`'s sender.
+async fn invoke_in(
+    ws: &htestkit::Workspace,
+    rs: Arc<RequestState>,
+    addr: Addr,
+    env: &[(&str, &Path)],
+) -> anyhow::Result<Exit> {
     let mut caller: Vec<(OsString, OsString)> = vec![("PATH".into(), "/usr/bin:/bin".into())];
     caller.extend(
         env.iter()
@@ -164,7 +176,7 @@ async fn invoke(
     let shown = addr.format();
     let req = InvokeRequest::new(addr, ws.dir.path(), caller);
     match Arc::clone(&ws.engine)
-        .invoke(ws.engine.new_state(), req)
+        .invoke(rs, req)
         .await
         .with_context(|| format!("invoking {shown}"))?
     {
@@ -727,6 +739,292 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         out.stderr.contains("invalid regexp"),
         "testing reports the pattern: {}",
         out.stderr
+    );
+    Ok(())
+}
+
+// ---- test_debug and delve ----
+
+/// The package of plugin-go's pinned delve: `@heph/go/dlv/<version>`.
+const DLV_PKG_PREFIX: &str = "@heph/go/dlv/";
+
+/// Whether `addr`, as an event names it, is plugin-go's delve.
+fn is_dlv(addr: &str) -> bool {
+    parse_addr(addr)
+        .is_ok_and(|a| a.name == "dlv" && a.package.as_str().starts_with(DLV_PKG_PREFIX))
+}
+
+/// A `run` option as one string: an exec argv joined by spaces, or a bash line.
+fn run_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::List(items)) => items
+            .iter()
+            .map(|i| match i {
+                Value::String(s) => s.as_str(),
+                other => panic!("run: not a string: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => panic!("run: {other:?}"),
+    }
+}
+
+/// The addrs whose result the events in `rx` started, and the cache outcomes
+/// they reported.
+fn drain_events(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<BuildEvent>,
+) -> (Vec<String>, Vec<(String, hcore::events::CacheOutcomeKind)>) {
+    let (mut started, mut outcomes) = (Vec::new(), Vec::new());
+    while let Ok(ev) = rx.try_recv() {
+        match ev.kind {
+            BuildEventKind::ResultStart { addr } => started.push(addr),
+            BuildEventKind::CacheOutcome { addr, outcome, .. } => outcomes.push((addr, outcome)),
+            _ => {}
+        }
+    }
+    (started, outcomes)
+}
+
+/// A free loopback port for delve to listen on.
+fn free_port() -> anyhow::Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind a loopback port")?;
+    Ok(listener.local_addr().context("the bound port")?.port())
+}
+
+/// One call to delve's JSON-RPC API (`--api-version=2`, Go's
+/// `net/rpc/jsonrpc`): the request on one line, the reply on the next. A
+/// reply's `id` must be the request's.
+async fn dlv_call(
+    conn: &mut tokio::io::BufStream<tokio::net::TcpStream>,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let req = serde_json::json!({"method": method, "params": [params], "id": id});
+    conn.write_all(format!("{req}\n").as_bytes())
+        .await
+        .with_context(|| format!("{method}: send"))?;
+    conn.flush()
+        .await
+        .with_context(|| format!("{method}: send"))?;
+    let mut line = String::new();
+    let n = conn
+        .read_line(&mut line)
+        .await
+        .with_context(|| format!("{method}: read the reply"))?;
+    anyhow::ensure!(n > 0, "{method}: delve closed the connection");
+    let mut reply: serde_json::Value = serde_json::from_str(&line)
+        .with_context(|| format!("{method}: reply {line:?} is not JSON"))?;
+    anyhow::ensure!(
+        reply.get("id") == Some(&serde_json::Value::from(id)),
+        "{method}: reply to another request: {line:?}"
+    );
+    if let Some(err) = reply.get("error").filter(|e| !e.is_null()) {
+        anyhow::bail!("{method}: {err}");
+    }
+    reply
+        .get_mut("result")
+        .map(serde_json::Value::take)
+        .with_context(|| format!("{method}: no result in {line:?}"))
+}
+
+/// Attach to the headless delve on `port` as an editor would, once it
+/// listens: continue the test process (no breakpoint is set) until it exits,
+/// then detach, which ends delve. Returns the process's exit status.
+async fn dlv_session(port: u16) -> anyhow::Result<i64> {
+    // delve is built first, so retry the connect until it listens; the
+    // caller's timeout bounds the wait.
+    let stream = loop {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(stream) => break stream,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+        }
+    };
+    let mut conn = tokio::io::BufStream::new(stream);
+    // Not vacuous: delve answers, and holds the process at its entry.
+    let state = dlv_call(&mut conn, 1, "RPCServer.State", serde_json::json!({})).await?;
+    anyhow::ensure!(
+        state.pointer("/State/exited") != Some(&serde_json::Value::Bool(true)),
+        "the test process exited before anyone continued it: {state}"
+    );
+    // Run it to its exit, so the tests the filter selected run and record.
+    // delve answers a `continue` that ends in the exit with the exited state.
+    let state = dlv_call(
+        &mut conn,
+        2,
+        "RPCServer.Command",
+        serde_json::json!({"name": "continue"}),
+    )
+    .await?;
+    anyhow::ensure!(
+        state.pointer("/State/exited") == Some(&serde_json::Value::Bool(true)),
+        "continue did not run the test process to its exit: {state}"
+    );
+    let status = state
+        .pointer("/State/exitStatus")
+        .and_then(serde_json::Value::as_i64)
+        .with_context(|| format!("no exit status in {state}"))?;
+    // The server stops on detach and may close the connection before it
+    // replies; what matters is that delve exits, which the invoke reports.
+    let _detached = dlv_call(
+        &mut conn,
+        3,
+        "RPCServer.Detach",
+        serde_json::json!({"Kill": true}),
+    )
+    .await;
+    Ok(status)
+}
+
+/// Why delve cannot debug on this Mac, if it cannot: it attaches through
+/// Xcode's `debugserver`, which waits for an authorization prompt when
+/// developer mode is off, and is absent without the Command Line Tools or
+/// Xcode. A failure to ask `DevToolsSecurity` counts as authorized.
+#[cfg(target_os = "macos")]
+fn debugserver_unusable() -> Option<String> {
+    let disabled = std::process::Command::new("DevToolsSecurity")
+        .arg("-status")
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout).contains("disabled")
+                || String::from_utf8_lossy(&out.stderr).contains("disabled")
+        });
+    if disabled {
+        return Some(
+            "debugging is not authorized on this Mac (`DevToolsSecurity -status` says \
+             disabled), so delve's debugserver would wait for a prompt; run \
+             `sudo DevToolsSecurity -enable` to run it"
+                .to_string(),
+        );
+    }
+    // Where delve looks (pkg/proc/gdbserial): the Command Line Tools, then the
+    // selected developer directory.
+    let mut candidates = vec![PathBuf::from(
+        "/Library/Developer/CommandLineTools/Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver",
+    )];
+    if let Ok(out) = std::process::Command::new("xcode-select")
+        .arg("-p")
+        .output()
+    {
+        let dev = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        candidates
+            .push(dev.join("../SharedFrameworks/LLDB.framework/Versions/A/Resources/debugserver"));
+        candidates.push(
+            dev.join("Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver"),
+        );
+    }
+    if candidates.iter().any(|p| p.is_file()) {
+        None
+    } else {
+        Some(format!(
+            "no debugserver on this Mac (looked at {candidates:?})"
+        ))
+    }
+}
+
+// delve is built when `:test_debug` runs, and not before: listing the
+// workspace, resolving the family, running `:test` and invoking `:test_run`
+// never ask for it. Then `:test_debug`, bound to `TestA` on a free port,
+// builds it from the pinned module and runs the test binary under it: an
+// editor attaching and continuing runs `TestA` alone, and detaching ends the
+// run with exit 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("attached")?)?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Nothing lists delve, and the debug run names it.
+    let addrs = listed(&ws).await?;
+    assert!(
+        families_in(&addrs, "two").contains("test_debug"),
+        "not vacuous: the package has a test_debug: {addrs:?}"
+    );
+    assert!(!addrs.iter().any(|a| is_dlv(&a.format())), "{addrs:?}");
+    let debug = must_resolve(&ws, &host("two", "test_debug")).await?;
+    let run = run_text(debug.config.get("run"));
+    assert!(run.contains(&format!("${{src://{DLV_PKG_PREFIX}")), "{run}");
+
+    // `:test`, then `:test_run`: the test binary builds, delve does not.
+    let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
+    let batch = ws
+        .engine
+        .clone()
+        .result(
+            rs.clone(),
+            &Matcher::Addr(host("two", "test")),
+            OutputMatcher::All,
+            &ResultOptions::default(),
+        )
+        .await?;
+    drop(rs);
+    assert!(batch.errors.is_empty(), "{:#?}", batch.errors);
+    let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
+    let out = out_dir(tmp.path(), "run")?;
+    let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
+    let exit = invoke_in(
+        &ws,
+        rs,
+        addr("two", "test_run", &[("test", "TestA"), ("v", "host")]),
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(0));
+    assert_eq!(ran(&out), ["TestA"]);
+    let (started, _) = drain_events(&mut rx);
+    assert!(
+        started.iter().any(|a| a.contains(":build_test")),
+        "not vacuous: the test binary was built: {started:?}"
+    );
+    assert!(!started.iter().any(|a| is_dlv(a)), "{started:?}");
+
+    // Test-only, and the user's decision (D18): on a Mac whose debugserver
+    // cannot run, the debug session hangs on a prompt rather than failing, so
+    // the attach is skipped there; linux CI runs it.
+    #[cfg(target_os = "macos")]
+    if let Some(why) = debugserver_unusable() {
+        eprintln!("skipping the delve session: {why}");
+        return Ok(());
+    }
+
+    let port = free_port()?.to_string();
+    let out = out_dir(tmp.path(), "debug")?;
+    let rs = ws.engine.new_state_with_events(true, Some(tx));
+    let target = addr(
+        "two",
+        "test_debug",
+        &[("test", "TestA"), ("port", &port), ("v", "host")],
+    );
+    let port: u16 = port.parse().context("the port")?;
+    let env = [(TEST_OUT, out.as_path())];
+    let attach = async {
+        let session = invoke_in(&ws, rs, target, &env);
+        tokio::pin!(session);
+        let status = tokio::select! {
+            exit = &mut session => anyhow::bail!("test_debug ended before delve listened: {exit:?}"),
+            status = dlv_session(port) => status?,
+        };
+        anyhow::Ok((status, session.await?))
+    };
+    // Under nextest's 10-minute kill: building delve fetches its modules.
+    let (status, exit) = tokio::time::timeout(std::time::Duration::from_secs(480), attach)
+        .await
+        .context("the delve session hung")??;
+    assert_eq!(status, 0, "the test process under delve");
+    assert_eq!(exit, Exit::Code(0), "delve's own exit");
+    // The filter reached the test binary through delve: `TestA` ran, `TestAB`
+    // did not.
+    assert_eq!(ran(&out), ["TestA"]);
+
+    let (started, outcomes) = drain_events(&mut rx);
+    assert!(started.iter().any(|a| is_dlv(a)), "{started:?}");
+    assert!(
+        outcomes
+            .iter()
+            .any(|(a, o)| is_dlv(a) && *o == hcore::events::CacheOutcomeKind::Miss),
+        "delve was built by this run: {outcomes:?}"
     );
     Ok(())
 }

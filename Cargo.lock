@@ -5662,6 +5662,7 @@ dependencies = [
  "plugin",
  "plugin-devenv",
  "plugin-go",
+ "serde_json",
  "tempfile",
  "testkit",
  "tokio",
