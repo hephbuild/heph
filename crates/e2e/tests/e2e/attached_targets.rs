@@ -1207,3 +1207,66 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt")
     assert_eq!(e.listing_merges(), 1, "the family's package is reconciled");
     Ok(())
 }
+
+/// The deps a group's single BUILD `query(...)` dep resolved to.
+async fn query_deps(e: &Arc<Engine>, group: &str) -> anyhow::Result<Vec<String>> {
+    use hcore::htvalue::Value;
+    let Some(Value::List(deps)) = config_of(e, &parse_addr(group)?, "deps").await? else {
+        panic!("{group}: no deps list");
+    };
+    let [Value::String(query)] = deps.as_slice() else {
+        panic!("{group}: expected one query dep, got {deps:?}");
+    };
+    let Some(Value::List(found)) = config_of(e, &parse_addr(query)?, "deps").await? else {
+        panic!("{query}: no deps list");
+    };
+    Ok(found
+        .iter()
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => panic!("{query}: dep {other:?}"),
+        })
+        .collect())
+}
+
+/// A query target (a BUILD `query(...)` dep) skips a family as every
+/// multi-target selection does (I2): a group over a package holding one,
+/// by package or by label, builds without it. Named outright it is kept, and
+/// its build refuses with `FamilyUnbound` (board r1 code-quality M1).
+#[tokio::test]
+async fn query_target_skips_families() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", &families_without_user());
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "pkg", driver = "group", deps = [query("//p/...")])
+target(name = "lbl", driver = "group", deps = [query("label(ide)")])
+target(name = "named", driver = "group", deps = [query("//p:fam")])
+"#,
+    );
+    let e = &ws.engine;
+    for group in ["//app:pkg", "//app:lbl"] {
+        let mut deps = query_deps(e, group).await?;
+        deps.sort();
+        assert_eq!(deps, ["//p:dflt", "//p:plain"], "{group}");
+        let addr = parse_addr(group)?;
+        Arc::clone(e)
+            .result_addr(
+                e.new_state(),
+                &addr,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("{group}: {err:#}"))?;
+    }
+
+    assert_eq!(query_deps(e, "//app:named").await?, ["//p:fam"]);
+    let err = result_err(e, "//app:named").await;
+    assert!(
+        heph::engine::refusal::<FamilyUnbound>(&err).is_some(),
+        "not FamilyUnbound: {err:#}"
+    );
+    Ok(())
+}

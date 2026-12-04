@@ -1135,7 +1135,7 @@ pub(crate) enum Confirmed {
 }
 
 /// Whether `m` names `addr` outright: an address, or an `or` of them.
-fn names_outright(m: &htmatcher::Matcher, addr: &Addr) -> bool {
+pub(crate) fn names_outright(m: &htmatcher::Matcher, addr: &Addr) -> bool {
     match m {
         htmatcher::Matcher::Addr(a) => a == addr,
         htmatcher::Matcher::Or(ms) => ms.iter().any(|m| names_outright(m, addr)),
