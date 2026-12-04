@@ -54,7 +54,10 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// or a `Cancelled` (9), `frames` (6) the frames above it (the whole chain
 /// without one) and `causes` (7) those below it. `GetError` is a oneof of
 /// `NotFound` (6) and `Error` (7); `RunFailure` carries its error as
-/// `Error error` (10) in place of `message` (1). A `Diagnostic` (common.proto:
+/// `Error error` (10) in place of `message` (1), and what failed after the
+/// exit typed, never as a frame: `failure_out_not_kept` (8) and
+/// `fixes_not_written` (9), which a failure may both carry, each why a
+/// `repeated string` of its error's chain held to `frames`' caps. A `Diagnostic` (common.proto:
 /// stage, message, location, snippet, hints, plugin, truncated,
 /// `restates_source`) is decoded leniently: capped and escaped
 /// (`Diagnostic::bounded`), a location whose file is empty, absolute or climbs
@@ -90,7 +93,16 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// `Foreground::on_exit` on reading it, so a cdylib entrypoint closes the
 /// window in which a signal after the tool's exit still read as cancelling it
 /// (R27), as the builtin exec driver does. A run that sends none is marked
-/// exited when it returns, as before.
+/// exited when it returns, as before. A cdylib's create entry can fail. A
+/// create that returns an error, or panics (the SDK's `create_entry` catches
+/// it), reports it in `PluginComponents.meta` as an encoded
+/// `CreateMeta { error }` (envelope.proto), and the host fails the plugin's
+/// load with it, exit 1, keeping none of the components. Before, a create
+/// error was logged and an empty bundle returned (the workspace then failed
+/// on "unknown driver"), and a panic was a non-unwinding abort. The struct's
+/// layout is unchanged; the meaning of `meta` is new. With the minimum
+/// raised, every plugin a host loads reports this way, so no host capability
+/// gates it.
 ///
 /// Also in 0.22.0: `Input.origin` (7, `InputOrigin`) says where the target
 /// declared an input, for a failure of it to name. Display only, it reaches

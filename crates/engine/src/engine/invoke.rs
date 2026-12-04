@@ -635,7 +635,7 @@ impl Engine {
         let out_error = slot.out_error.clone();
         let err = err.context(slot);
         match out_error {
-            Some(e) => err.context(format!("failure_out not kept: {e}")),
+            Some(e) => err.context(hplugin::error::FailureOutNotKept(e)),
             None => err,
         }
     }

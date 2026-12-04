@@ -30,11 +30,12 @@ pub enum LogRow<'a> {
 }
 
 /// The rows, each indented two spaces and ending in a newline, in the box's
-/// order: `full log:`, an out-of-the-ordinary `sandbox:`, `outputs:`, the
-/// write-back, then `log:` last — the command that reads the log without its
-/// path, which an agent can run as-is (two-mode TUI I8), whenever the engine
-/// can open one; "none kept" when it cannot. A failure nobody asked the
-/// engine about points at `heph log` only beside `full log:`.
+/// order: `full log:`, an out-of-the-ordinary `sandbox:`, `outputs:`, a
+/// `failure_out not kept:`, the write-back, then `log:` last — the command
+/// that reads the log without its path, which an agent can run as-is
+/// (two-mode TUI I8), whenever the engine can open one; "none kept" when it
+/// cannot. A failure nobody asked the engine about points at `heph log` only
+/// beside `full log:`.
 ///
 /// For a screen that may not show the paths into heph's home (the report
 /// after the TUI, I9) `paths` is false: no `full log:` row (the `log:` row
@@ -42,12 +43,28 @@ pub enum LogRow<'a> {
 /// instead of the slot's `out/`. A kept sandbox is named in both: the user
 /// asked for it. `log_row` says whether a `log:` row ends them, and why none
 /// was kept when that is known.
+///
+/// What failed after the exit is read from `left` itself, so no caller can
+/// leave it out (U43): a row for why the `failure_out` was not kept, before
+/// the write-back's, and the write's error with it. A record's message never
+/// says them. `word` words each of those texts as the caller words error
+/// text (redacted, relative, escaped).
 pub fn left_behind_rows_in(
     addr: &str,
     left: &LeftBehindData,
     paths: bool,
     log_row: LogRow<'_>,
+    word: impl Fn(&str) -> String,
 ) -> String {
+    // Each fact's frames are joined here, to print, and only here.
+    let joined = |frames: &[String]| {
+        (!frames.is_empty()).then(|| word(&hcore::events::JoinedFrames(frames).to_string()))
+    };
+    let not_kept = joined(&left.outputs_not_kept);
+    let fixes_detail = match &left.fixes {
+        Some(FixesData::NotWritten { detail, .. }) => joined(detail),
+        _ => None,
+    };
     let mut out = String::new();
     if paths && let Some(path) = &left.log_path {
         out.push_str(&format!("  full log: {path}\n"));
@@ -55,23 +72,36 @@ pub fn left_behind_rows_in(
     if let Some(sandbox) = &left.sandbox {
         out.push_str(&format!("  sandbox: {sandbox}\n"));
     }
-    if let Some(outputs) = &left.outputs {
-        // What was kept, then where: the path, or the command that names it.
-        let what = kept_groups(left);
-        if paths && what.is_empty() {
-            out.push_str(&format!("  outputs: {outputs}\n"));
-        } else if paths {
-            out.push_str(&format!("  outputs: {what} · {outputs}\n"));
-        } else {
-            let what = if what.is_empty() { "kept" } else { &what };
-            out.push_str(&format!(
-                "  outputs: {what} · heph inspect failure {}\n",
-                shell_quote(addr)
-            ));
-        }
+    if let Some(kept) = kept_outputs(addr, left, paths) {
+        out.push_str(&format!("  outputs: {kept}\n"));
     }
-    if let Some(fixes) = &left.fixes {
-        fixes_rows(&mut out, fixes, (!paths).then_some(addr));
+    if let Some(why) = &not_kept {
+        rows_of(&mut out, "  failure_out not kept: ", why);
+    }
+    match (&left.fixes, fixes_detail.as_deref()) {
+        (None, _) => {}
+        // The write's error says why on the row itself, as the streamed
+        // line words it. Matched on the typed cause, never the reason's
+        // words (U44).
+        (
+            Some(FixesData::NotWritten {
+                cause: Some(hcore::events::NotWrittenCause::WriteFailed),
+                ..
+            }),
+            Some(detail),
+        ) => rows_of(&mut out, "  fixes not written: the write failed: ", detail),
+        (Some(fixes), detail) => {
+            fixes_rows(&mut out, "  ", fixes, (!paths).then_some(addr));
+            if matches!(fixes, FixesData::NotWritten { .. })
+                && let Some(detail) = detail
+            {
+                for l in detail.lines() {
+                    out.push_str("    ");
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
     }
     let LogRow::Show(why) = log_row else {
         return out;
@@ -85,6 +115,38 @@ pub fn left_behind_rows_in(
         }
     }
     out
+}
+
+/// The kept `failure_out` matches, as the box's `outputs:` row and a
+/// streamed failure's `kept:` line name them: what was kept, then where —
+/// the slot's `out/` when `paths`, else the command that lists them
+/// (`report/ (1 file) · heph inspect failure //t`). `None` when the run kept
+/// none ([`LeftBehindData::outputs`]).
+pub fn kept_outputs(addr: &str, left: &LeftBehindData, paths: bool) -> Option<String> {
+    let outputs = left.outputs.as_ref()?;
+    let what = kept_groups(left);
+    Some(if paths && what.is_empty() {
+        outputs.clone()
+    } else if paths {
+        format!("{what} · {outputs}")
+    } else {
+        let what = if what.is_empty() { "kept" } else { &what };
+        format!("{what} · heph inspect failure {}", shell_quote(addr))
+    })
+}
+
+/// `head` and `text`'s first line as one row, its further lines four spaces
+/// in, under the row: each ending in a newline.
+fn rows_of(out: &mut String, head: &str, text: &str) {
+    let mut lines = text.lines();
+    out.push_str(head);
+    out.push_str(lines.next().unwrap_or_default());
+    out.push('\n');
+    for l in lines {
+        out.push_str("    ");
+        out.push_str(l);
+        out.push('\n');
+    }
 }
 
 /// The kept `failure_out` groups, as a row names them: `report/ (3 files),
@@ -324,8 +386,11 @@ fn push_full_list(out: &mut String, more: usize, where_: &str) {
 ///
 /// The write-back's rows. `inspect` is the failure's address on a screen
 /// that names no path into heph's home (I9): the slot's fixes list is then
-/// named by the command that prints it, never by its path.
-fn fixes_rows(out: &mut String, fixes: &FixesData, inspect: Option<&str>) {
+/// named by the command that prints it, never by its path. `head_indent`
+/// starts the first row: the box's two spaces, or nothing when the rows
+/// follow a streamed failure's `✗ <addr> · ` (U43). The rows under it keep
+/// their indent.
+pub fn fixes_rows(out: &mut String, head_indent: &str, fixes: &FixesData, inspect: Option<&str>) {
     const RESTORE: &str =
         "  restore with (takes the index version; uncommitted edits to these files are lost):\n";
     match fixes {
@@ -337,8 +402,9 @@ fn fixes_rows(out: &mut String, fixes: &FixesData, inspect: Option<&str>) {
             paths_more,
         } => {
             let git = format!("git -C {} --literal-pathspecs checkout", shell_quote(root));
+            out.push_str(head_indent);
             out.push_str(
-                "  fixes written, target still failed (re-run to verify; \
+                "fixes written, target still failed (re-run to verify; \
                  codegen = \"in_place_on_success\" opts out):\n",
             );
             for p in paths.iter().take(FIXES_SHOWN) {
@@ -382,8 +448,8 @@ fn fixes_rows(out: &mut String, fixes: &FixesData, inspect: Option<&str>) {
                 }
             }
         }
-        FixesData::NotWritten { reason } => {
-            out.push_str(&format!("  fixes not written: {reason}\n"));
+        FixesData::NotWritten { reason, .. } => {
+            out.push_str(&format!("{head_indent}fixes not written: {reason}\n"));
         }
     }
 }
@@ -392,9 +458,32 @@ fn fixes_rows(out: &mut String, fixes: &FixesData, inspect: Option<&str>) {
 mod tests {
     use super::*;
 
-    /// The rows with the paths shown and a `log:` row.
+    /// The rows with the paths shown, a `log:` row, and each text as is.
     fn left_behind_rows(addr: &str, left: &LeftBehindData) -> String {
-        left_behind_rows_in(addr, left, true, LogRow::Show(None))
+        left_behind_rows_in(addr, left, true, LogRow::Show(None), str::to_owned)
+    }
+
+    /// What failed after the exit is read from what the run left behind, so
+    /// a caller cannot leave it out, and each text is worded by the caller.
+    /// A fact of several frames is joined only here, to print, as `{e:#}`
+    /// prints a chain.
+    #[test]
+    fn the_after_exit_facts_come_from_what_was_left_behind() {
+        let left = LeftBehindData {
+            outputs_not_kept: vec!["create output tar".into(), "disk full\nretry".into()],
+            fixes: Some(FixesData::NotWritten {
+                reason: "the write failed".into(),
+                detail: vec!["write p/a".into(), "permission denied".into()],
+                cause: Some(hcore::events::NotWrittenCause::WriteFailed),
+            }),
+            ..LeftBehindData::default()
+        };
+        assert_eq!(
+            left_behind_rows_in("//p:x", &left, true, LogRow::Omit, |s| s.to_uppercase()),
+            "  failure_out not kept: CREATE OUTPUT TAR: DISK FULL\n\
+             \x20   RETRY\n\
+             \x20 fixes not written: the write failed: WRITE P/A: PERMISSION DENIED\n"
+        );
     }
 
     /// The `reached by:` rows of a target culprit whose path has `n`
@@ -484,6 +573,8 @@ mod tests {
             outputs: Some("/h/failures/p/out".into()),
             fixes: Some(FixesData::NotWritten {
                 reason: "--frozen checks the tree, it never writes it".into(),
+                detail: Vec::new(),
+                cause: Some(hcore::events::NotWrittenCause::Frozen),
             }),
             log_readable: Some(true),
             ..LeftBehindData::default()
@@ -588,13 +679,9 @@ mod tests {
             log_readable: Some(false),
             ..LeftBehindData::default()
         };
-        assert_eq!(
-            left_behind_rows_in("//p:a", &unreadable, true, LogRow::Show(Some("why"))),
-            "  log: none kept (why)\n"
-        );
-        assert_eq!(
-            left_behind_rows_in("//p:a", &unreadable, true, LogRow::Omit),
-            ""
-        );
+        let rows =
+            |log_row| left_behind_rows_in("//p:a", &unreadable, true, log_row, str::to_owned);
+        assert_eq!(rows(LogRow::Show(Some("why"))), "  log: none kept (why)\n");
+        assert_eq!(rows(LogRow::Omit), "");
     }
 }

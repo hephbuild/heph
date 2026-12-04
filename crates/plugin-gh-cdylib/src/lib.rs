@@ -21,7 +21,7 @@ use hplugin::hook::Hook;
 use hplugin_gh::{ConfigErrorHook, GhOptions, GhaHook, asset_url, release};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedHook, PluginComponents};
 use plugin_sdk::stabby::{
-    create_config_from_bytes, make_dyn_hook, make_plugin_functions, named_managed_driver,
+    CreateConfig, create_entry, make_dyn_hook, make_plugin_functions, named_managed_driver,
 };
 
 plugin_sdk::export_host_entries!();
@@ -35,19 +35,12 @@ pub extern "C" fn heph_plugin_create(
     cfg: stabby::vec::Vec<u8>,
     _functions: DynFunctionRegistry,
 ) -> PluginComponents {
-    match build(&cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            // Only an undecodable create config or an ABI wrapping failure gets
-            // here — a host/plugin mismatch, not a user's option.
-            tracing::error!("heph-gh-plugin: plugin construction failed: {e:#}");
-            std::process::abort();
-        }
-    }
+    // Only an undecodable create config or an ABI wrapping failure fails the
+    // load — a host/plugin mismatch, not a user's option.
+    create_entry(&cfg, build)
 }
 
-fn build(cfg: &[u8]) -> anyhow::Result<PluginComponents> {
-    let cfg = create_config_from_bytes(cfg)?;
+fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     let hook: Option<Arc<dyn Hook>> = match GhOptions::decode(&cfg.options) {
         Ok(opts) => opts
             .hook

@@ -1,6 +1,6 @@
 use super::*;
 use hcore::diagnostic::Diagnostic;
-use hcore::events::{ExitData, LeftBehindData, TimedOutData};
+use hcore::events::{ExitData, LeftBehindData, NotWrittenCause, TimedOutData};
 
 /// A frozen diff of `lines`, each with its op.
 fn frozen(lines: &[(DiffOp, &str)]) -> FrozenDiff {
@@ -1748,6 +1748,8 @@ fn line_box_rows_tail_full_log_fixes_then_log_last() {
             log_readable: Some(true),
             fixes: Some(hcore::events::FixesData::NotWritten {
                 reason: "killed by signal 9".to_owned(),
+                detail: Vec::new(),
+                cause: Some(NotWrittenCause::Signal),
             }),
             ..LeftBehindData::default()
         }),
@@ -1988,6 +1990,8 @@ fn report_box_fixes_rows() {
     let killed = render_box(
         &with(hcore::events::FixesData::NotWritten {
             reason: "killed by signal 9".to_owned(),
+            detail: Vec::new(),
+            cause: Some(NotWrittenCause::Signal),
         }),
         &c,
     );
@@ -1995,6 +1999,689 @@ fn report_box_fixes_rows() {
         killed,
         "✗ //web:lint\n  boom\n  fixes not written: killed by signal 9\n"
     );
+}
+
+/// A streamed exec failure of `//p:t` that exited 1, leaving `left` behind.
+fn streamed_with(left: LeftBehindData) -> FailureRecord {
+    FailureRecord {
+        exit: Some(ExitData {
+            code: Some(1),
+            signal: None,
+            status: "exit status: 1".into(),
+        }),
+        failed_in: FailedIn::Exec,
+        streamed: true,
+        left_behind: Some(left),
+        ..target("//p:t", Diagnostic::new(Stage::Run, "exit status 1"))
+    }
+}
+
+/// U43: what failed after a streamed failure's exit is told in lines of
+/// its own, `✗ //p:t · <what>: <why>`, worded as the box words it (home
+/// redacted, workspace paths relative); the exec failure, its box and its
+/// log are not told again. A failure whose streamed line said it all
+/// renders nothing.
+#[test]
+fn streamed_failure_tells_only_what_failed_after_the_exit() {
+    use hcore::events::FixesData;
+    let home = tempfile::tempdir().expect("home");
+    let ws = tempfile::tempdir().expect("ws");
+    let (h, w) = (home.path().display(), ws.path().display());
+    let ctx_in = |mode| RenderCtx {
+        redact: Redact::heph_home(home.path()),
+        rel: WorkspaceRel::workspace(ws.path()),
+        mode,
+        ..RenderCtx::default()
+    };
+    let not_kept = streamed_with(LeftBehindData {
+        log_readable: Some(true),
+        outputs_not_kept: vec![
+            format!("create output tar in {h}/sandbox/p/heph-collect-artifacts"),
+            "Not a directory".into(),
+        ],
+        ..LeftBehindData::default()
+    });
+    let refused = streamed_with(LeftBehindData {
+        fixes: Some(FixesData::NotWritten {
+            reason: "an in_place source changed while the target ran".into(),
+            detail: vec![format!("{w}/p/src.txt changed while //p:t ran")],
+            cause: Some(NotWrittenCause::MovedSource),
+        }),
+        ..LeftBehindData::default()
+    });
+    let written = |paths: Vec<String>| {
+        streamed_with(LeftBehindData {
+            fixes: Some(FixesData::Written {
+                root: w.to_string(),
+                paths,
+                list: Some(format!("{h}/failures/p/fixes.txt")),
+                paths_more: 0,
+            }),
+            ..LeftBehindData::default()
+        })
+    };
+    for mode in MODES {
+        let ctx = ctx_in(mode);
+        assert_eq!(
+            render_failure(&not_kept, &ctx),
+            "✗ //p:t · failure_out not kept: create output tar in \
+             <heph home>/sandbox/p/heph-collect-artifacts: Not a directory\n\
+             \x20 this run's failure_out is lost; its log: heph log //p:t\n",
+            "{mode:?}"
+        );
+        assert_eq!(
+            render_failure(&refused, &ctx),
+            "✗ //p:t · fixes not written: an in_place source changed while the target ran\n\
+             \x20 p/src.txt changed while //p:t ran\n",
+            "{mode:?}"
+        );
+        let fixed = render_failure(&written(vec!["p/a.go".into()]), &ctx);
+        assert!(
+            fixed.starts_with("✗ //p:t · fixes written, target still failed"),
+            "{mode:?}: {fixed}"
+        );
+        assert!(fixed.contains("\n    p/a.go\n"), "{mode:?}: {fixed}");
+        assert!(fixed.contains("restore with"), "{mode:?}: {fixed}");
+        // Past the box's paths: the list by its path in a CI log, by the
+        // command that prints it on the report (I9).
+        let many: Vec<String> = (0..40).map(|i| format!("p/f{i}.go")).collect();
+        let fixed = render_failure(&written(many), &ctx);
+        match mode {
+            RenderMode::Line => assert!(fixed.contains("fixes.txt"), "{fixed}"),
+            RenderMode::Report => {
+                assert!(fixed.contains("heph inspect failure //p:t"), "{fixed}");
+                assert!(!fixed.contains(&h.to_string()), "{fixed}");
+            }
+        }
+        for drawn in [
+            render_failure(&not_kept, &ctx),
+            render_failure(&refused, &ctx),
+            fixed,
+        ] {
+            assert!(!drawn.contains('│'), "no box: {drawn}");
+            assert!(!drawn.contains("exit status"), "not told again: {drawn}");
+        }
+    }
+    // Nothing failed after the exit: the streamed line said it all.
+    let told = streamed_with(LeftBehindData {
+        fixes: Some(FixesData::Written {
+            root: w.to_string(),
+            paths: Vec::new(),
+            list: None,
+            paths_more: 0,
+        }),
+        ..LeftBehindData::default()
+    });
+    assert!(told.told_in_full());
+    assert_eq!(render_failure(&told, &RenderCtx::default()), "");
+    // Not streamed: the box, which says it as its message and rows.
+    let boxed = FailureRecord {
+        streamed: false,
+        ..not_kept.clone()
+    };
+    assert_eq!(
+        render_failure(&boxed, &ctx_in(RenderMode::Line)),
+        render_box(&boxed, &ctx_in(RenderMode::Line))
+    );
+    // Painted: the header in the streamed line's red bold.
+    let painted = render_failure(
+        &not_kept,
+        &RenderCtx {
+            color: true,
+            ..ctx_in(RenderMode::Line)
+        },
+    );
+    assert!(
+        painted.starts_with(&paint("✗ //p:t", Tone::RedBold, true)),
+        "{painted:?}"
+    );
+}
+
+/// U43: a box says what failed after the exit in rows of its own, beside
+/// the write-back's, each once, whether its message is a driver's own
+/// diagnostic or the status heph made (a record's message never says
+/// them): why its failure_out was not kept, and what its write-back's error
+/// said, worded as the box words text (home redacted, workspace paths
+/// relative). Past the cap, its one line names each from the typed fields.
+#[test]
+fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
+    use hcore::events::FixesData;
+    let home = tempfile::tempdir().expect("home");
+    let ws = tempfile::tempdir().expect("ws");
+    let (h, w) = (home.path().display(), ws.path().display());
+    let boxed = |message: &str, is_end: bool, fixes| FailureRecord {
+        exit: Some(ExitData {
+            code: Some(1),
+            signal: None,
+            status: "exit status: 1".into(),
+        }),
+        message_is_end: is_end,
+        failed_in: FailedIn::Exec,
+        left_behind: Some(LeftBehindData {
+            log_readable: Some(true),
+            outputs_not_kept: vec![
+                format!("create output tar in {h}/sandbox/p"),
+                "Not a directory".into(),
+            ],
+            fixes: Some(fixes),
+            ..LeftBehindData::default()
+        }),
+        ..target("//p:t", Diagnostic::new(Stage::Run, message))
+    };
+    let failed = FixesData::NotWritten {
+        reason: hcore::events::WRITE_FAILED_REASON.into(),
+        detail: vec!["permission denied".into()],
+        cause: Some(NotWrittenCause::WriteFailed),
+    };
+    let refused = FixesData::NotWritten {
+        reason: "an in_place source changed while the target ran".into(),
+        detail: vec![format!("{w}/p/src.txt changed while //p:t ran")],
+        cause: Some(NotWrittenCause::MovedSource),
+    };
+    let not_kept_row = "  failure_out not kept: create output tar in <heph home>/sandbox/p: \
+                        Not a directory";
+    for mode in MODES {
+        let ctx = RenderCtx {
+            redact: Redact::heph_home(home.path()),
+            rel: WorkspaceRel::workspace(ws.path()),
+            mode,
+            ..RenderCtx::default()
+        };
+        let once = |drawn: &str, what: &str| {
+            assert_eq!(drawn.matches(what).count(), 1, "{mode:?} {what}: {drawn}");
+        };
+
+        // A driver's own diagnostic, and the status heph made the message
+        // of when there is none: the rows are the same.
+        for (message, is_end) in [("go vet found 2 issues", false), ("exit status 1", true)] {
+            let drawn = render_failure(&boxed(message, is_end, failed.clone()), &ctx);
+            assert!(
+                drawn.lines().any(|l| l == not_kept_row),
+                "{mode:?}: {drawn}"
+            );
+            once(&drawn, "failure_out not kept");
+            once(&drawn, message);
+            // A failed write says its error on the row, as the streamed line
+            // does: "the error says why" is no row's word when no error shows.
+            assert!(
+                drawn
+                    .lines()
+                    .any(|l| l == "  fixes not written: the write failed: permission denied"),
+                "{mode:?}: {drawn}"
+            );
+            once(&drawn, "fixes not written");
+            once(&drawn, "permission denied");
+            assert!(!drawn.contains("the error says why"), "{mode:?}: {drawn}");
+            // The failure_out's row first, then the write-back's.
+            let (not_kept, fixes) = (
+                drawn.find("failure_out not kept").expect("not kept"),
+                drawn.find("fixes not written").expect("fixes"),
+            );
+            assert!(not_kept < fixes, "{mode:?}: {drawn}");
+
+            let drawn = render_failure(&boxed(message, is_end, refused.clone()), &ctx);
+            once(&drawn, "failure_out not kept");
+            assert!(
+                drawn.contains(
+                    "  fixes not written: an in_place source changed while the target ran\n\
+                     \x20   p/src.txt changed while //p:t ran\n"
+                ),
+                "{mode:?}: {drawn}"
+            );
+            once(&drawn, "fixes not written");
+            once(&drawn, "src.txt changed");
+
+            // Past the cap: the one line names each fact, typed, once.
+            let line = one_line(&boxed(message, is_end, failed.clone()), &ctx);
+            assert_eq!(
+                line,
+                if is_end {
+                    "✗ //p:t · exit status 1 · failure_out not kept · fixes not written".to_owned()
+                } else {
+                    format!(
+                        "✗ //p:t · exit status 1 · {message} · failure_out not kept · fixes not \
+                         written"
+                    )
+                },
+                "{mode:?}"
+            );
+        }
+    }
+    // Neither fact: the one line adds nothing.
+    let plain = target(
+        "//p:t",
+        Diagnostic::new(Stage::Run, "go vet found 2 issues"),
+    );
+    assert_eq!(
+        one_line(&plain, &RenderCtx::default()),
+        "✗ //p:t · go vet found 2 issues"
+    );
+}
+
+/// U43: past the report's box cap, a streamed failure's overflow line is
+/// its first after-exit line, never the exec failure told again.
+#[test]
+fn report_overflow_line_of_a_streamed_failure() {
+    let not_kept = streamed_with(LeftBehindData {
+        outputs_not_kept: vec!["create output tar".into(), "Not a directory".into()],
+        ..LeftBehindData::default()
+    });
+    let mut recs = vec![target("//p:t", Diagnostic::new(Stage::Run, "boom")); BOX_CAP];
+    recs.push(not_kept);
+    let report = render_report(&recs, &RenderCtx::default());
+    let last = report.lines().rev().nth(1).expect("the overflow line");
+    assert_eq!(
+        last,
+        "✗ //p:t · failure_out not kept: create output tar: Not a directory"
+    );
+    // Cut to the width before it is painted, as `one_line` is.
+    let narrow = render_report(
+        &recs,
+        &RenderCtx {
+            width: Some(40),
+            color: true,
+            ..RenderCtx::default()
+        },
+    );
+    let last = narrow.lines().rev().nth(1).expect("the overflow line");
+    let want = cut_right(
+        "✗ //p:t · failure_out not kept: create output tar: Not a directory",
+        40,
+    );
+    assert_eq!(last, paint(&want, Tone::RedBold, true), "{narrow:?}");
+    assert!(want.ends_with(ELLIPSIS), "{want}");
+
+    // PV NIT 1: both facts, the failure_out's line and the fixes' after it;
+    // fixes alone are their own first line.
+    use hcore::events::FixesData;
+    let overflow = |left: LeftBehindData| {
+        let mut recs = vec![target("//p:t", Diagnostic::new(Stage::Run, "boom")); BOX_CAP];
+        recs.push(streamed_with(left));
+        let report = render_report(&recs, &RenderCtx::default());
+        report
+            .lines()
+            .rev()
+            .nth(1)
+            .expect("the overflow line")
+            .to_owned()
+    };
+    let written = FixesData::Written {
+        root: "/w".into(),
+        paths: vec!["a.rs".into()],
+        list: None,
+        paths_more: 0,
+    };
+    let not_written = FixesData::NotWritten {
+        reason: "the source moved".into(),
+        detail: Vec::new(),
+        cause: None,
+    };
+    for (fixes, said) in [
+        (written.clone(), "fixes written"),
+        (not_written, "fixes not written"),
+    ] {
+        assert_eq!(
+            overflow(LeftBehindData {
+                outputs_not_kept: vec!["create output tar".into(), "Not a directory".into()],
+                fixes: Some(fixes),
+                ..LeftBehindData::default()
+            }),
+            format!("✗ //p:t · failure_out not kept: create output tar: Not a directory · {said}")
+        );
+    }
+    let alone = overflow(LeftBehindData {
+        fixes: Some(written),
+        ..LeftBehindData::default()
+    });
+    assert!(
+        alone.starts_with("✗ //p:t · fixes written, target still failed"),
+        "{alone}"
+    );
+    assert!(!alone.ends_with(" · fixes written"), "{alone}");
+}
+
+/// CQ N4: a failure its streamed line told in full takes no place in the
+/// report, wherever it sits: no stray blank line among the boxes, and it is
+/// not counted past the cap.
+#[test]
+fn report_leaves_out_a_failure_told_in_full() {
+    let told = streamed_with(LeftBehindData::default());
+    assert!(told.told_in_full());
+    let boxed = |a: &str| target(a, Diagnostic::new(Stage::Run, "boom"));
+    let without = render_report(&[boxed("//p:a"), boxed("//p:b")], &RenderCtx::default());
+    let with = render_report(
+        &[told.clone(), boxed("//p:a"), told.clone(), boxed("//p:b")],
+        &RenderCtx::default(),
+    );
+    assert_eq!(with, without);
+    assert!(!with.starts_with('\n'), "{with:?}");
+
+    let mut recs = vec![boxed("//p:a"); BOX_CAP];
+    recs.push(told.clone());
+    let report = render_report(&recs, &RenderCtx::default());
+    assert!(!report.contains("more: heph inspect"), "{report}");
+    recs.push(boxed("//p:z"));
+    let report = render_report(&recs, &RenderCtx::default());
+    assert!(
+        report.ends_with("\n1 more: heph inspect failure --json <addr>\n"),
+        "{report}"
+    );
+}
+
+/// FQ: what a streamed failure's after-exit lines show is text off the run's
+/// error. Control bytes in it are escaped, never obeyed; a multi-line text
+/// keeps its first line on the header and the rest two spaces in, a
+/// trailing newline adding no empty line.
+#[test]
+fn after_exit_lines_escape_control_bytes_and_indent_lines() {
+    use hcore::events::FixesData;
+    let ctx = RenderCtx::default();
+    let hostile = streamed_with(LeftBehindData {
+        outputs_not_kept: vec!["tar \x1b[2J cleared".into()],
+        fixes: Some(FixesData::NotWritten {
+            reason: "an in_place source changed while the target ran".into(),
+            detail: vec!["src \x1b[2J moved".into()],
+            cause: Some(NotWrittenCause::MovedSource),
+        }),
+        ..LeftBehindData::default()
+    });
+    let drawn = render_failure(&hostile, &ctx);
+    assert!(!drawn.contains('\x1b'), "{drawn:?}");
+    assert_eq!(drawn.matches("[2J").count(), 2, "{drawn:?}");
+
+    let multi = streamed_with(LeftBehindData {
+        outputs_not_kept: vec!["a\nb\nc\n".into()],
+        fixes: Some(FixesData::NotWritten {
+            reason: "an in_place source changed while the target ran".into(),
+            detail: vec!["d\ne\nf\n".into()],
+            cause: Some(NotWrittenCause::MovedSource),
+        }),
+        ..LeftBehindData::default()
+    });
+    assert_eq!(
+        render_failure(&multi, &ctx),
+        "✗ //p:t · failure_out not kept: a\n\
+         \x20 b\n\
+         \x20 c\n\
+         \x20 this run's failure_out is lost; its log: heph log //p:t\n\
+         ✗ //p:t · fixes not written: an in_place source changed while the target ran\n\
+         \x20 d\n\
+         \x20 e\n\
+         \x20 f\n"
+    );
+    let failed = streamed_with(LeftBehindData {
+        fixes: Some(FixesData::NotWritten {
+            reason: hcore::events::WRITE_FAILED_REASON.into(),
+            detail: vec!["g\nh\n".into()],
+            cause: Some(NotWrittenCause::WriteFailed),
+        }),
+        ..LeftBehindData::default()
+    });
+    assert_eq!(
+        render_failure(&failed, &ctx),
+        "✗ //p:t · fixes not written: the write failed: g\n\x20 h\n"
+    );
+}
+
+/// FQ: both facts on one record, in both modes: the failure_out line
+/// first, then the write-back's, each under a header of its own, and no
+/// header twice for one fact.
+#[test]
+fn after_exit_lines_tell_both_facts_in_order() {
+    use hcore::events::FixesData;
+    let not_kept = vec!["create output tar".to_owned(), "Not a directory".to_owned()];
+    let refused = streamed_with(LeftBehindData {
+        outputs_not_kept: not_kept.clone(),
+        fixes: Some(FixesData::NotWritten {
+            reason: hcore::events::WRITE_FAILED_REASON.into(),
+            detail: vec!["write p/a.go".into(), "permission denied".into()],
+            cause: Some(NotWrittenCause::WriteFailed),
+        }),
+        ..LeftBehindData::default()
+    });
+    let written = streamed_with(LeftBehindData {
+        outputs_not_kept: not_kept,
+        fixes: Some(FixesData::Written {
+            root: "/w".into(),
+            paths: vec!["p/a.go".into()],
+            list: None,
+            paths_more: 0,
+        }),
+        ..LeftBehindData::default()
+    });
+    for mode in MODES {
+        let ctx = RenderCtx {
+            mode,
+            ..RenderCtx::default()
+        };
+        for (rec, second, fixes_heads) in [
+            (
+                &refused,
+                "✗ //p:t · fixes not written: the write failed: write p/a.go: permission denied",
+                1,
+            ),
+            (&written, "✗ //p:t · fixes written, target still failed", 0),
+        ] {
+            let drawn = render_failure(rec, &ctx);
+            let heads: Vec<&str> = drawn.lines().filter(|l| l.starts_with("✗ ")).collect();
+            assert_eq!(heads.len(), 2, "{mode:?}: {drawn}");
+            assert_eq!(
+                heads.first().copied(),
+                Some("✗ //p:t · failure_out not kept: create output tar: Not a directory"),
+                "{mode:?}: {drawn}"
+            );
+            assert!(
+                heads.get(1).is_some_and(|l| l.starts_with(second)),
+                "{mode:?}: {drawn}"
+            );
+            assert_eq!(
+                drawn.matches("fixes not written").count(),
+                fixes_heads,
+                "{mode:?}: {drawn}"
+            );
+        }
+    }
+}
+
+/// RUN-20, RUN-25: a streamed failure that kept its `failure_out` matches
+/// or its sandbox says so in lines of its own, as its box would: the kept
+/// groups and where they are (the slot's `out/` in a CI log, the command
+/// that lists them on the report) under the old TUI's `kept:`, and the
+/// sandbox as the box's `sandbox:` row names it. Each is told from its
+/// typed field; what failed after the exit comes first.
+#[test]
+fn streamed_failure_tells_what_it_kept() {
+    use hcore::events::{FixesData, KeptGroup};
+    let kept = LeftBehindData {
+        outputs: Some("/h/failures/p_t/out".into()),
+        kept: vec![KeptGroup {
+            name: "report".into(),
+            dir: true,
+            files: 1,
+        }],
+        ..LeftBehindData::default()
+    };
+    let sandbox = LeftBehindData {
+        sandbox: Some("/w/.heph/sandbox/p/__target_t (kept)".into()),
+        ..LeftBehindData::default()
+    };
+    let kept_row = |mode| match mode {
+        RenderMode::Line => "report/ (1 file) · /h/failures/p_t/out",
+        RenderMode::Report => "report/ (1 file) · heph inspect failure //p:t",
+    };
+    for mode in MODES {
+        let ctx = RenderCtx {
+            mode,
+            ..RenderCtx::default()
+        };
+        let rec = streamed_with(kept.clone());
+        assert!(rec.told_after_exit(), "{mode:?}");
+        assert_eq!(
+            render_failure(&rec, &ctx),
+            format!("✗ //p:t · kept: {}\n", kept_row(mode)),
+            "{mode:?}"
+        );
+        // The box's own row, so the two cannot word it differently.
+        let boxed = FailureRecord {
+            streamed: false,
+            ..rec
+        };
+        assert!(
+            render_box(&boxed, &ctx).contains(&format!("\n  outputs: {}\n", kept_row(mode))),
+            "{mode:?}"
+        );
+
+        let rec = streamed_with(sandbox.clone());
+        assert!(rec.told_after_exit(), "{mode:?}");
+        assert_eq!(
+            render_failure(&rec, &ctx),
+            "✗ //p:t · sandbox: /w/.heph/sandbox/p/__target_t (kept)\n",
+            "{mode:?}"
+        );
+
+        let rec = streamed_with(LeftBehindData {
+            fixes: Some(FixesData::Written {
+                root: "/w".into(),
+                paths: vec!["p/a.go".into()],
+                list: None,
+                paths_more: 0,
+            }),
+            ..LeftBehindData {
+                sandbox: sandbox.sandbox.clone(),
+                ..kept.clone()
+            }
+        });
+        let drawn = render_failure(&rec, &ctx);
+        let heads: Vec<&str> = drawn.lines().filter(|l| l.starts_with("✗ ")).collect();
+        assert_eq!(heads.len(), 3, "{mode:?}: {drawn}");
+        assert!(
+            heads
+                .first()
+                .is_some_and(|l| l.starts_with("✗ //p:t · fixes written")),
+            "{mode:?}: {drawn}"
+        );
+        assert_eq!(
+            heads.get(1..),
+            Some(
+                [
+                    "✗ //p:t · sandbox: /w/.heph/sandbox/p/__target_t (kept)",
+                    format!("✗ //p:t · kept: {}", kept_row(mode)).as_str(),
+                ]
+                .as_slice()
+            ),
+            "{mode:?}: {drawn}"
+        );
+    }
+    // Neither kept: the streamed line said it all.
+    assert!(streamed_with(LeftBehindData::default()).told_in_full());
+}
+
+/// FQ: `--frozen` and a signal wrote nothing and attempted nothing: a
+/// streamed failure's line says the reason alone, no detail under it.
+#[test]
+fn after_exit_lines_of_frozen_and_signal() {
+    use hcore::events::FixesData;
+    for (reason, cause) in [
+        (
+            "--frozen checks the tree, it never writes it",
+            NotWrittenCause::Frozen,
+        ),
+        (
+            "killed by signal 9; nothing was written, re-run",
+            NotWrittenCause::Signal,
+        ),
+    ] {
+        let rec = streamed_with(LeftBehindData {
+            fixes: Some(FixesData::NotWritten {
+                reason: reason.into(),
+                detail: Vec::new(),
+                cause: Some(cause),
+            }),
+            ..LeftBehindData::default()
+        });
+        for mode in MODES {
+            let ctx = RenderCtx {
+                mode,
+                ..RenderCtx::default()
+            };
+            assert_eq!(
+                render_failure(&rec, &ctx),
+                format!("✗ //p:t · fixes not written: {reason}\n"),
+                "{mode:?}"
+            );
+        }
+    }
+}
+
+/// U44: a failed write's line comes from the record's typed cause, never
+/// from its reason's words: a reason worded otherwise still gets `the write
+/// failed: <its error>`, and the box's reason text alone, under another
+/// cause, does not.
+#[test]
+fn after_exit_write_failed_line_follows_the_cause_not_the_reason() {
+    use hcore::events::FixesData;
+    let with = |reason: &str, cause| {
+        streamed_with(LeftBehindData {
+            fixes: Some(FixesData::NotWritten {
+                reason: reason.into(),
+                detail: vec!["permission denied".into()],
+                cause: Some(cause),
+            }),
+            ..LeftBehindData::default()
+        })
+    };
+    for mode in MODES {
+        let ctx = RenderCtx {
+            mode,
+            ..RenderCtx::default()
+        };
+        assert_eq!(
+            render_failure(
+                &with("worded otherwise", NotWrittenCause::WriteFailed),
+                &ctx
+            ),
+            "✗ //p:t · fixes not written: the write failed: permission denied\n",
+            "{mode:?}"
+        );
+        assert_eq!(
+            render_failure(
+                &with(
+                    hcore::events::WRITE_FAILED_REASON,
+                    NotWrittenCause::MovedSource
+                ),
+                &ctx
+            ),
+            format!(
+                "✗ //p:t · fixes not written: {}\n  permission denied\n",
+                hcore::events::WRITE_FAILED_REASON
+            ),
+            "{mode:?}"
+        );
+    }
+}
+
+/// A record from before the typed cause (or with one from a newer host):
+/// the generic row, its reason as written and its detail under it, even
+/// when the reason is the write-failed one.
+#[test]
+fn after_exit_line_of_a_record_without_a_cause_is_the_generic_row() {
+    let old = r#"{"kind":"not_written","reason":"the write failed: the error says why","detail":["permission denied"]}"#;
+    for json in [
+        old.to_owned(),
+        old.replace('}', r#","cause":"from_the_future"}"#),
+    ] {
+        let fixes = serde_json::from_str(&json).expect("an old record decodes");
+        let rec = streamed_with(LeftBehindData {
+            fixes: Some(fixes),
+            ..LeftBehindData::default()
+        });
+        assert_eq!(
+            render_failure(&rec, &RenderCtx::default()),
+            "✗ //p:t · fixes not written: the write failed: the error says why\n\
+             \x20 permission denied\n",
+            "{json}"
+        );
+    }
 }
 
 /// Finding 1a: a credential none of whose sources applies draws one row

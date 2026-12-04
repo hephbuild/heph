@@ -482,14 +482,25 @@ struct DiagnosticHead {
 
 /// `record` as [`DIAGNOSTIC`]'s bytes, for the slot filled as `fill_id`:
 /// without its log reference and what it left behind, which are the slot's
-/// own files.
+/// own files, except what failed after the exit, which no file says: why
+/// its `failure_out` was not kept and why its write-back wrote nothing
+/// (what `heph inspect failure --json` reports).
 pub fn encode_diagnostic(
     record: &FailureRecord,
     fill_id: Option<&str>,
 ) -> serde_json::Result<Vec<u8>> {
     let mut record = record.clone();
     record.log = None;
-    record.left_behind = None;
+    record.left_behind = record.left_behind.take().and_then(|l| {
+        let fixes = l
+            .fixes
+            .filter(|f| matches!(f, crate::events::FixesData::NotWritten { .. }));
+        (!l.outputs_not_kept.is_empty() || fixes.is_some()).then(|| crate::events::LeftBehindData {
+            outputs_not_kept: l.outputs_not_kept,
+            fixes,
+            ..crate::events::LeftBehindData::default()
+        })
+    });
     serde_json::to_vec(&DiagnosticOut {
         version: DIAGNOSTIC_VERSION,
         fill_id,
@@ -843,8 +854,9 @@ mod tests {
         assert_eq!(read_tail(&mine, 2, 100), None, "cleared");
     }
 
-    /// `diagnostic.json` round-trips without the slot's own files, and reads
-    /// as none under an unknown version or for another fill.
+    /// `diagnostic.json` round-trips without the slot's own files, keeping
+    /// what failed after the exit, and reads as none under an unknown
+    /// version or for another fill.
     #[test]
     fn diagnostic_reads_only_its_own_fill_and_version() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -862,6 +874,49 @@ mod tests {
         assert_eq!(back.log, None);
         assert_eq!(back.left_behind, None);
         assert_eq!(back.diagnostic, rec.diagnostic);
+
+        // What failed after the exit is kept, frame by frame; the slot's
+        // own files are not.
+        let not_kept: Vec<String> = vec!["create output tar".into(), "Not a directory".into()];
+        let not_written = crate::events::FixesData::NotWritten {
+            reason: "an in_place source changed while the target ran".into(),
+            detail: vec!["p/src.txt changed".into()],
+            cause: Some(crate::events::NotWrittenCause::MovedSource),
+        };
+        for (fixes, kept) in [
+            (Some(not_written.clone()), Some(not_written)),
+            (
+                Some(crate::events::FixesData::Written {
+                    root: "/w".into(),
+                    paths: vec!["p/a".into()],
+                    list: None,
+                    paths_more: 0,
+                }),
+                None,
+            ),
+        ] {
+            rec.left_behind = Some(crate::events::LeftBehindData {
+                log_path: Some("/h/log.txt".into()),
+                outputs: Some("/h/out".into()),
+                outputs_not_kept: not_kept.clone(),
+                fixes,
+                ..crate::events::LeftBehindData::default()
+            });
+            std::fs::write(
+                dir.join(DIAGNOSTIC),
+                encode_diagnostic(&rec, Some("a")).expect("encode"),
+            )
+            .expect("write");
+            let back = read_diagnostic(dir).expect("reads");
+            assert_eq!(
+                back.left_behind,
+                Some(crate::events::LeftBehindData {
+                    outputs_not_kept: not_kept.clone(),
+                    fixes: kept,
+                    ..crate::events::LeftBehindData::default()
+                })
+            );
+        }
 
         slot(dir, Some("b"), "");
         assert_eq!(read_diagnostic(dir), None, "another fill's");

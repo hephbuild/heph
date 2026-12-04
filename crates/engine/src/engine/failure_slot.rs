@@ -338,8 +338,10 @@ pub struct FailureSlot {
     /// How many groups past `kept` were left out.
     pub kept_more: u32,
     /// Why the run's `failure_out` matches were not kept, when keeping them
-    /// failed: the target's error carries it as one context line.
-    pub out_error: Option<String>,
+    /// failed: the unpack's error chain, a frame per error
+    /// ([`error_frames`](hplugin::error::error_frames)), which the target's
+    /// error carries as one context line.
+    pub out_error: Option<Vec<String>>,
     /// What the run's `in_place` write-back on failure did, with the slot's
     /// `fixes.txt` filled in when it was kept.
     pub fixes: Option<hplugin::error::FailureFixes>,
@@ -1063,7 +1065,10 @@ impl FailureSlots {
                             .map(|out| kept_groups(out, addr.package.as_ref()))
                             .unwrap_or_default(),
                         out: built.out,
-                        out_error: built.out_error.map(|e| format!("{e:#}")),
+                        out_error: built
+                            .out_error
+                            .as_ref()
+                            .map(hplugin::error::error_frames),
                         fixes: built.fixes,
                         wrote_nothing,
                     }
@@ -1073,7 +1078,7 @@ impl FailureSlots {
                     Filled {
                         // The slot is lost, the tail need not be.
                         log: memory.or_else(|| slot_log.as_ref().and_then(tail_of)),
-                        out_error: out.is_some().then(|| format!("{e:#}")),
+                        out_error: out.is_some().then(|| hplugin::error::error_frames(&e)),
                         wrote_nothing,
                         ..Filled::default()
                     }
@@ -1439,7 +1444,7 @@ struct Filled {
     log: Option<FailureLog>,
     out: Option<PathBuf>,
     kept: (Vec<hcore::events::KeptGroup>, u32),
-    out_error: Option<String>,
+    out_error: Option<Vec<String>>,
     /// The slot's `fixes.txt`, when one was written.
     fixes: Option<PathBuf>,
     /// The run wrote nothing ([`FailureSlot::wrote_nothing`]).

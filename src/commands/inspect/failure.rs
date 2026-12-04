@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap_complete::engine::ArgValueCompleter;
 use hcore::diagnostic::{Hint, SourceLoc, Stage};
+use hcore::events::{FixesData, JoinedFrames, NotWrittenCause};
 use hcore::failure::{FailureRecord, LogRef};
 use serde::Serialize;
 
@@ -99,9 +100,31 @@ pub struct FailureView {
     /// none matched.
     #[serde(serialize_with = "output::ser::opt_path")]
     pub out: Option<PathBuf>,
+    /// Why its `failure_out` matches were not kept: the keep's error chain,
+    /// one line per error, outermost first; null when they were kept or
+    /// there were none to keep. Its wording is not contract.
+    pub not_kept: Option<Vec<String>>,
     /// The list of files an `in_place` write-back changed; null when none.
     #[serde(serialize_with = "output::ser::opt_path")]
     pub fixes: Option<PathBuf>,
+    /// Why its `in_place` write-back wrote nothing; null when it wrote, or
+    /// had nothing to write.
+    pub fixes_not_written: Option<FixesNotWritten>,
+}
+
+/// Why a failed `in_place` run wrote nothing back, as its record holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct FixesNotWritten {
+    /// Why, typed: `signal` (a signal ended the run), `high_exit` (it
+    /// exited 128 or above, read as a signal), `moved_source` (an
+    /// `in_place` source changed while it ran), `frozen` (`--frozen`),
+    /// `write_failed` (the write itself failed), or `unknown` (a cause this
+    /// heph does not know, or a record that kept none).
+    pub cause: NotWrittenCause,
+    /// What the refusal or the failed write said: its error chain, one line
+    /// per error, outermost first; null when it said nothing (nothing was
+    /// attempted). Its wording is not contract.
+    pub detail: Option<Vec<String>>,
 }
 
 impl FailureView {
@@ -133,7 +156,7 @@ impl ViewText {
 /// The failure recorded in `addr`'s own slot in `slots`, read from the slot
 /// alone: nothing is built or resolved. `None` when there is no complete
 /// slot for it — the target never failed, or passed or resolved from cache
-/// since. The message is not scrubbed: [`inspect_view`] is what the command
+/// since. Its text is not scrubbed: [`inspect_view`] is what the command
 /// prints.
 pub fn failure_view(slots: &FailureSlots, addr: &Addr) -> anyhow::Result<Option<FailureView>> {
     slots
@@ -231,6 +254,10 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         .as_ref()
         .and_then(|r| r.credential_walk.as_ref())
         .map(|w| CredentialWalk::of(w, |s| line(s, text)));
+    let (not_kept, fixes_not_written) = record
+        .as_ref()
+        .map(|rec| after_exit(rec, |s| line(s, text)))
+        .unwrap_or_default();
     Ok(FailureView {
         addr,
         file,
@@ -250,9 +277,39 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         log_lines,
         log_replaced,
         out: part(OUT, Path::is_dir),
+        not_kept,
         fixes: part(FIXES, Path::is_file),
+        fixes_not_written,
         slot,
     })
+}
+
+/// What failed after `rec`'s process exited, from its typed fields alone
+/// (U44), each frame put through `scrub`, as the caller's `causes` are; the
+/// record already capped them. `run --json` reads the event's record,
+/// `inspect failure` the slot's. The `failure_out` keep's error chain, then
+/// why the write-back wrote nothing: a cause the record does not name (one
+/// from before causes were typed) reads as `unknown`. A chain with no frame
+/// is no fact, `None`.
+pub(crate) fn after_exit(
+    rec: &FailureRecord,
+    scrub: impl Fn(&str) -> String,
+) -> (Option<Vec<String>>, Option<FixesNotWritten>) {
+    let Some(left) = &rec.left_behind else {
+        return (None, None);
+    };
+    let frames = |chain: &[String]| {
+        (!chain.is_empty()).then(|| chain.iter().map(|f| scrub(f)).collect::<Vec<_>>())
+    };
+    let not_kept = frames(&left.outputs_not_kept);
+    let not_written = match &left.fixes {
+        Some(FixesData::NotWritten { cause, detail, .. }) => Some(FixesNotWritten {
+            cause: cause.unwrap_or(NotWrittenCause::Unknown),
+            detail: frames(detail),
+        }),
+        Some(FixesData::Written { .. }) | None => None,
+    };
+    (not_kept, not_written)
 }
 
 /// The record's message, else its first cause.
@@ -270,7 +327,7 @@ fn line(s: &str, text: &ViewText) -> String {
 }
 
 /// The text form: what failed and where, then the slot and each part
-/// present, one labelled line each.
+/// present, then what failed after the exit, one labelled line each.
 fn render_text(view: &FailureView) -> String {
     let mut out = String::new();
     let name = view.addr.as_deref().or(view.file.as_deref()).unwrap_or("");
@@ -297,6 +354,19 @@ fn render_text(view: &FailureView) -> String {
         if let Some(p) = part {
             out.push_str(&format!("{label}: {}\n", p.display()));
         }
+    }
+    // What failed after the exit, from the record's typed facts (U43); a
+    // chain's frames are joined only here, to print.
+    if let Some(why) = &view.not_kept {
+        out.push_str(&format!("failure_out not kept: {}\n", JoinedFrames(why)));
+    }
+    if let Some(fixes) = &view.fixes_not_written {
+        out.push_str("fixes not written: ");
+        out.push_str(fixes.cause.as_str());
+        if let Some(detail) = &fixes.detail {
+            out.push_str(&format!(": {}", JoinedFrames(detail)));
+        }
+        out.push('\n');
     }
     out
 }
@@ -617,7 +687,9 @@ mod tests {
             log_lines: None,
             log_replaced: false,
             out: None,
+            not_kept: None,
             fixes: None,
+            fixes_not_written: None,
         };
         let (got, printed) = print(&args(&["--json"]), &addr, Some(&view));
         let err = format!("{:#}", got.expect_err("a lossy path is refused"));
@@ -657,8 +729,145 @@ mod tests {
                 "log_lines": 1,
                 "log_replaced": false,
                 "out": null,
+                "not_kept": null,
                 "fixes": dir.join(FIXES),
+                "fixes_not_written": null,
             })
         );
+    }
+
+    /// What failed after the exit comes from the record's typed fields,
+    /// each frame scrubbed and on one line as its causes are: the
+    /// `failure_out` keep's error chain, the write-back's cause by its
+    /// snake_case name and its detail's chain.
+    /// A record that kept no cause reads `unknown`; a write-back that wrote,
+    /// and a record with neither fact, give `null`.
+    #[test]
+    fn after_exit_facts_come_from_the_record() {
+        let addr = htaddr::parse_addr("//b:x").expect("addr");
+        let (home, slots) = slot(&addr, false);
+        let dir = slots.slot_dir(&addr);
+        let at_home = home.path().join("sandbox/b");
+        let text = ViewText {
+            redact: Redact::heph_home(home.path()),
+            rel: WorkspaceRel::default(),
+        };
+        let view_of = |left: serde_json::Value| {
+            let rec = serde_json::json!({
+                "version": 1,
+                "diagnostic": {"stage": "run", "message": "exit status 1"},
+                "addr": "//b:x",
+                "left_behind": left,
+            });
+            std::fs::write(dir.join("diagnostic.json"), rec.to_string()).expect("write diagnostic");
+            let manifest = slots.read(&addr).expect("a slot");
+            let view = slot_view(&dir, manifest, &text).expect("read");
+            assert_eq!(view.message, "exit status 1", "the record was read");
+            let json = serde_json::to_value(&view).expect("serialize");
+            let shown = render_text(&view);
+            // Text mode says the same facts, one line each, after the
+            // slot's parts: a chain's frames joined as `{e:#}` joins them.
+            let after: Vec<&str> = shown
+                .lines()
+                .skip_while(|l| !l.starts_with("slot: "))
+                .filter(|l| {
+                    l.starts_with("failure_out not kept: ") || l.starts_with("fixes not written: ")
+                })
+                .collect();
+            let joined = |v: &serde_json::Value| {
+                v.as_array().map(|frames| {
+                    frames
+                        .iter()
+                        .map(|f| f.as_str().expect("a frame is a string"))
+                        .collect::<Vec<_>>()
+                        .join(": ")
+                })
+            };
+            let want: Vec<String> = [
+                joined(&json["not_kept"]).map(|w| format!("failure_out not kept: {w}")),
+                json["fixes_not_written"]["cause"].as_str().map(|c| {
+                    match joined(&json["fixes_not_written"]["detail"]) {
+                        Some(d) => format!("fixes not written: {c}: {d}"),
+                        None => format!("fixes not written: {c}"),
+                    }
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            assert_eq!(after, want, "{shown}");
+            (
+                json["not_kept"].clone(),
+                json["fixes_not_written"].clone(),
+                shown,
+            )
+        };
+
+        // Each fact a chain of several frames: JSON keeps them apart, each
+        // scrubbed and on one line; text joins them on the fact's line.
+        let (not_kept, not_written, shown) = view_of(serde_json::json!({
+            "outputs_not_kept": [
+                format!("create output tar in {}", at_home.display()),
+                "Not a directory",
+            ],
+            "fixes": {
+                "kind": "not_written",
+                "reason": "an in_place source changed while the target ran",
+                "detail": ["guarding b/src.txt", "it changed\nwhile //b:x ran"],
+                "cause": "moved_source",
+            },
+        }));
+        assert_eq!(
+            not_kept,
+            serde_json::json!([
+                "create output tar in <heph home>/sandbox/b",
+                "Not a directory"
+            ])
+        );
+        assert_eq!(
+            not_written,
+            serde_json::json!({
+                "cause": "moved_source",
+                "detail": ["guarding b/src.txt", "it changed while //b:x ran"],
+            })
+        );
+        assert!(
+            shown.ends_with(
+                "failure_out not kept: create output tar in <heph home>/sandbox/b: Not a directory\n\
+                 fixes not written: moved_source: guarding b/src.txt: it changed while //b:x ran\n"
+            ),
+            "{shown}"
+        );
+
+        // Nothing attempted: a cause and no detail.
+        let (not_kept, not_written, shown) = view_of(serde_json::json!({
+            "fixes": {"kind": "not_written", "reason": "--frozen", "cause": "frozen"},
+        }));
+        assert!(not_kept.is_null(), "{not_kept}");
+        assert_eq!(
+            not_written,
+            serde_json::json!({"cause": "frozen", "detail": null})
+        );
+        assert!(shown.ends_with("\nfixes not written: frozen\n"), "{shown}");
+
+        // A record from before causes were typed: told as unknown.
+        let (_, not_written, _) = view_of(serde_json::json!({
+            "fixes": {"kind": "not_written", "reason": "the write failed", "detail": ["quota"]},
+        }));
+        assert_eq!(
+            not_written,
+            serde_json::json!({"cause": "unknown", "detail": ["quota"]})
+        );
+
+        // Fixes written, a chain with no frame, and nothing after the exit
+        // at all.
+        for left in [
+            serde_json::json!({"fixes": {"kind": "written", "root": "/w", "paths": ["b/a"]}}),
+            serde_json::json!({"outputs_not_kept": []}),
+            serde_json::json!({}),
+        ] {
+            let (not_kept, not_written, _) = view_of(left.clone());
+            assert!(not_kept.is_null() && not_written.is_null(), "{left}");
+        }
     }
 }

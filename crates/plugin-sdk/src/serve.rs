@@ -1701,6 +1701,7 @@ fn read_signal_frames(
 /// plus the process's exit status when the failure is a process's exit
 /// ([`hplugin::error::ProcessFailed`]) and the
 /// [`hplugin::error::FailureArtifacts`] riding the error, whatever it is.
+/// What failed after the exit crosses typed, in fields of its own.
 fn run_out_failure(e: &anyhow::Error) -> pb::RunOutFrame {
     run_out_failure_frame(convert::run_failure_to_pb(e))
 }

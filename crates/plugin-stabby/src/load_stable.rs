@@ -386,9 +386,16 @@ pub fn load(
         function_handle,
         hooks,
         runners,
-        // Reserved return-side metadata; nothing consumes it yet.
-        meta: _,
+        meta,
     } = comps;
+    // A create that failed (an error, or a panic the SDK caught) says so in
+    // `meta` (since 0.22.0, which every plugin loaded here is): the load
+    // fails with it, and the components it handed back are dropped.
+    if let Some(err) = convert::create_error_from_meta(&meta, name)
+        .with_context(|| format!("loading plugin {name:?}"))?
+    {
+        return Err(err.context(format!("plugin {name:?} failed to create")));
+    }
     let functions = decode_functions(
         name,
         functions.into_iter().collect(),
@@ -1550,13 +1557,15 @@ mod tests {
         }
     }
 
-    /// **A plugin from before typed errors is refused.** A 0.21 plugin sends
-    /// an error as joined text in `Error.message`, which this host no longer
-    /// reads, so its every error would decode as an empty chain. The 0.22
-    /// minimum refuses every 0.21 patch at load, naming both versions.
+    /// **P14 / U40: a plugin from before create errors is refused.** A 0.21
+    /// create reports a failure by logging and returning an empty bundle, or
+    /// aborts on a panic, and leaves `PluginComponents.meta` empty, which this
+    /// host reads as success. So the 0.22 minimum refuses every 0.21 patch at
+    /// load, naming both versions, rather than loading a plugin whose failed
+    /// create would read as a working one.
     #[test]
-    fn a_plugin_from_before_typed_errors_is_refused() {
-        for old in ["0.21.0", "0.21.3", "0.21.99"] {
+    fn a_plugin_from_before_create_errors_is_refused() {
+        for old in ["0.21.0", "0.21.1", "0.21.2", "0.21.3"] {
             let msg = refusal(Some(old));
             assert!(
                 msg.contains(&format!(

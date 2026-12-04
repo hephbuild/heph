@@ -456,11 +456,12 @@ impl Engine {
                         let err = err.context(slot);
                         // I7: the keep failed, the failure did not.
                         let err = match out_error {
-                            Some(e) => err.context(format!("failure_out not kept: {e}")),
+                            Some(e) => err.context(hplugin::error::FailureOutNotKept(e)),
                             None => err,
                         };
                         // I5: a refused write-back is reported beside the
-                        // tool's own error, never in its place.
+                        // tool's own error, never in its place. Typed, so a
+                        // streamed run tells it after its line (U43).
                         let err = match write_back_error {
                             Some(e) => err.context(e),
                             None => err,

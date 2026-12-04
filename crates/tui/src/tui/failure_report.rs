@@ -46,8 +46,8 @@ use serde::Serialize;
 use unicode_width::UnicodeWidthChar;
 
 use crate::tui::failure_rows::{
-    LogRow, TailRows, left_behind_rows_in, log_line_count, log_readable, reached_by_rows,
-    shell_quote, tail_rows, took_down_row,
+    LogRow, TailRows, fixes_rows, kept_outputs, left_behind_rows_in, log_line_count, log_readable,
+    reached_by_rows, shell_quote, tail_rows, took_down_row,
 };
 use crate::tui::text::{
     ELLIPSIS, Redact, TAB_STOP, WorkspaceRel, clean_inline, cut_right, escape_control,
@@ -331,7 +331,8 @@ pub fn gap_rows(rec: &FailureRecord, own: bool, ctx: &RenderCtx) -> Vec<String> 
 /// 4. the other hints, then a `--frozen` diff;
 /// 5. `reached by:`;
 /// 6. the log, as [`tail_rows`] decides, or why it is not this failure's;
-/// 7. what the run left behind.
+/// 7. what the run left behind, with what failed after the exit in rows of
+///    its own, which the message never says (U43).
 pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let mut b = BoxWriter::new(ctx);
     let d = &rec.diagnostic;
@@ -404,39 +405,188 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
         } else {
             LogRow::Omit
         };
+        // What failed after the exit, said once (U43): never in the
+        // message, always in rows of their own.
         b.out.push_str(&left_behind_rows_in(
             log_addr(rec),
             left,
             ctx.mode == RenderMode::Line,
             log_row,
+            |s| message(s, &ctx.redact, &ctx.rel).into_owned(),
         ));
     }
     b.out
+}
+
+/// What every renderer prints for one failure, ending in a newline: its box
+/// ([`render_box`]), or, for a failure its streamed line already told
+/// ([`FailureRecord::told_streamed`]), only the lines naming what failed
+/// after the exit ([`after_exit_lines`], U43). Empty when the streamed line
+/// said it all ([`FailureRecord::told_in_full`]).
+pub fn render_failure(rec: &FailureRecord, ctx: &RenderCtx) -> String {
+    if rec.told_streamed() {
+        after_exit_lines(rec, ctx)
+    } else {
+        render_box(rec, ctx)
+    }
+}
+
+/// What failed after a streamed failure's exit, which its streamed line was
+/// told before (U43): one line each, `✗ //t · <what>: <why>`, the header in
+/// the streamed line's red bold, each ending in a newline. The exec failure
+/// is not told again, nor its log.
+/// - `failure_out not kept: <why>`, when keeping the matches failed (I7),
+///   then that this run's matches are lost and where its log is;
+/// - the `in_place` write-back on failure: `fixes written, …:` with the
+///   paths and the restore under it, as the box words them; or `fixes not
+///   written: <reason>`, with the refusal under it; or, when the write
+///   failed, `fixes not written: the write failed: <its error>`;
+/// - then what it kept (RUN-20, RUN-25): `sandbox: <what became of it>`,
+///   the box's `sandbox:` row; `kept: <groups> · <where>`, the box's
+///   `outputs:` row ([`kept_outputs`]): the slot's `out/` in
+///   [`RenderMode::Line`], the command that lists them otherwise.
+///
+/// A text's further lines follow its first, two spaces in. Every text is
+/// worded as the box words it (home redacted, workspace paths relative,
+/// control bytes escaped). Empty for any failure that is not
+/// [`FailureRecord::told_after_exit`].
+pub fn after_exit_lines(rec: &FailureRecord, ctx: &RenderCtx) -> String {
+    let mut out = String::new();
+    let Some(left) = rec.left_behind.as_ref().filter(|_| rec.told_after_exit()) else {
+        return out;
+    };
+    let head = paint(
+        &format!("✗ {}", culprit_name(rec, ctx)),
+        Tone::RedBold,
+        ctx.color,
+    );
+    // `<head> · <what><text's first line>`, then its other lines indented.
+    // Two spaces, where the box indents by four: these lines have no box
+    // rule to clear. They hang off a `✗ //t` header, and two columns is the
+    // width of its `✗ `, so a further line starts under the culprit's name.
+    // A fact's frames are joined here, to print, and only here.
+    let told = |out: &mut String, what: &str, frames: &[String]| {
+        let text = hcore::events::JoinedFrames(frames).to_string();
+        let text = message(&text, &ctx.redact, &ctx.rel);
+        let mut lines = text.lines();
+        out.push_str(&head);
+        out.push_str(" · ");
+        out.push_str(what);
+        out.push_str(lines.next().unwrap_or_default());
+        out.push('\n');
+        for l in lines {
+            out.push_str("  ");
+            out.push_str(l);
+            out.push('\n');
+        }
+    };
+    if !left.outputs_not_kept.is_empty() {
+        told(&mut out, "failure_out not kept: ", &left.outputs_not_kept);
+        out.push_str("  this run's failure_out is lost; its log: heph log ");
+        out.push_str(&shell_quote(log_addr(rec)));
+        out.push('\n');
+    }
+    match &left.fixes {
+        None => {}
+        // The write's error says why on the line itself (PV). Matched on
+        // the typed cause, never the reason's words (U44): a record from
+        // before the cause gets the generic row below.
+        Some(hcore::events::FixesData::NotWritten {
+            detail,
+            cause: Some(hcore::events::NotWrittenCause::WriteFailed),
+            ..
+        }) if !detail.is_empty() => {
+            told(&mut out, "fixes not written: the write failed: ", detail);
+        }
+        Some(fixes) => {
+            let mut rows = String::new();
+            let inspect = (ctx.mode != RenderMode::Line).then(|| log_addr(rec));
+            fixes_rows(&mut rows, "", fixes, inspect);
+            if !rows.is_empty() {
+                out.push_str(&head);
+                out.push_str(" · ");
+                out.push_str(&rows);
+            }
+            if let hcore::events::FixesData::NotWritten { detail, .. } = fixes
+                && !detail.is_empty()
+            {
+                let detail = hcore::events::JoinedFrames(detail).to_string();
+                for l in message(&detail, &ctx.redact, &ctx.rel).lines() {
+                    out.push_str("  ");
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    // What it kept (RUN-20, RUN-25), after what failed, so an overflow line
+    // (its first) names a failure when there is one; in the box's order and
+    // in the box's text, from the typed fields: the sandbox as its
+    // `sandbox:` row names it, the matches as its `outputs:` row does.
+    if let Some(sandbox) = &left.sandbox {
+        out.push_str(&head);
+        out.push_str(" · sandbox: ");
+        out.push_str(sandbox);
+        out.push('\n');
+    }
+    if let Some(kept) = kept_outputs(log_addr(rec), left, ctx.mode == RenderMode::Line) {
+        out.push_str(&head);
+        out.push_str(" · kept: ");
+        out.push_str(&kept);
+        out.push('\n');
+    }
+    out
 }
 
 /// The report's boxes: the first [`BOX_CAP`] failures in full, a blank line
 /// between two, then one line for each further failure and
 /// `N more: heph inspect failure --json <addr>` (the command takes the
 /// address each line names). Failures only: a stop is not one, and the
-/// caller leaves it out.
+/// caller leaves it out. A failure its streamed line told in full
+/// ([`FailureRecord::told_in_full`]) has nothing here, and takes no place.
 pub fn render_report<'a>(
     recs: impl IntoIterator<Item = &'a FailureRecord>,
     ctx: &RenderCtx,
 ) -> String {
     let mut out = String::new();
     let mut more = 0usize;
-    for (i, rec) in recs.into_iter().enumerate() {
+    // The overflow line of a streamed failure is cut before it is painted:
+    // made once, when the first one needs it.
+    let mut plain: Option<RenderCtx> = None;
+    let recs = recs.into_iter().filter(|r| !r.told_in_full());
+    for (i, rec) in recs.enumerate() {
         if i < BOX_CAP {
             if i > 0 {
                 out.push('\n');
             }
-            out.push_str(&render_box(rec, ctx));
+            out.push_str(&render_failure(rec, ctx));
             continue;
         }
         if i == BOX_CAP {
             out.push('\n');
         }
-        out.push_str(&one_line(rec, ctx));
+        if rec.told_streamed() {
+            // Its first after-exit line, and the fixes' fact when that line
+            // is the failure_out's, cut to the width before it is painted,
+            // as `one_line` is: the exec failure was told (U43).
+            let plain = plain.get_or_insert_with(|| RenderCtx {
+                color: false,
+                ..ctx.clone()
+            });
+            let lines = after_exit_lines(rec, plain);
+            let mut first = lines.lines().next().unwrap_or_default().to_owned();
+            if let Some(also) = fixes_after_not_kept(rec) {
+                first.push_str(" · ");
+                first.push_str(also);
+            }
+            let first = match ctx.width {
+                Some(w) => cut_right(&first, w),
+                None => Cow::Borrowed(first.as_str()),
+            };
+            out.push_str(&paint(&first, Tone::RedBold, ctx.color));
+        } else {
+            out.push_str(&one_line(rec, ctx));
+        }
         out.push('\n');
         more += 1;
     }
@@ -447,8 +597,35 @@ pub fn render_report<'a>(
     out
 }
 
-/// A failure past the report's cap: its header, and its message's first
-/// line unless the header's status says it, cut to the width.
+/// The fixes' fact of a streamed failure whose failure_out was not kept
+/// too, as its overflow line names it after the failure_out's: its first
+/// after-exit line is the failure_out's, so the fixes' would be lost past
+/// the cap. `None` when the failure_out was kept or no fixes are told
+/// ([`after_exit_lines`]' cases, from the typed fields).
+fn fixes_after_not_kept(rec: &FailureRecord) -> Option<&'static str> {
+    if rec.left_behind.as_ref()?.outputs_not_kept.is_empty() {
+        return None;
+    }
+    fixes_fact(rec)
+}
+
+/// The write-back on failure, named in a word for a line that summarizes
+/// (`fixes written` / `fixes not written`), from the typed fields: `None`
+/// when no fixes are told ([`after_exit_lines`]' cases).
+fn fixes_fact(rec: &FailureRecord) -> Option<&'static str> {
+    use hcore::events::FixesData;
+    match rec.left_behind.as_ref()?.fixes.as_ref()? {
+        FixesData::Written { paths, .. } if paths.is_empty() => None,
+        FixesData::Written { .. } => Some("fixes written"),
+        FixesData::NotWritten { .. } => Some("fixes not written"),
+    }
+}
+
+/// A failure past the report's cap: its header, its message's first line
+/// unless the header's status says it, then what failed after the exit,
+/// named from the typed fields (`· failure_out not kept`, `· fixes
+/// written` / `· fixes not written`), since the message never says it
+/// (U43); cut to the width.
 pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let mut line = format!("✗ {}", culprit_name(rec, ctx));
     if let Some(status) = status(rec) {
@@ -461,6 +638,15 @@ pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
             line.push_str(" · ");
             line.push_str(first);
         }
+    }
+    let not_kept = rec
+        .left_behind
+        .as_ref()
+        .filter(|l| !l.outputs_not_kept.is_empty())
+        .map(|_| "failure_out not kept");
+    for fact in not_kept.into_iter().chain(fixes_fact(rec)) {
+        line.push_str(" · ");
+        line.push_str(fact);
     }
     let line = match ctx.width {
         Some(w) => cut_right(&line, w).into_owned(),

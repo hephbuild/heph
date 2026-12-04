@@ -28,7 +28,7 @@ use hplugin::diagnostic::{
 };
 use hplugin::error::{
     Culprit, FailureLog, FrozenCheckError, MissingDep, ProcessFailed, RemoteProcessFailed,
-    RevisionChangedError, TargetFailure,
+    RevisionChangedError, TargetFailure, is_after_exit_frame,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -146,6 +146,12 @@ pub(crate) fn scrub_line(text: &str, scrub: &Scrub) -> String {
 /// [`TargetFailure`] (surfaced at that request's top) is that failure's own
 /// record, marked `surface_top`, scrubbed and bounded again here: the facts
 /// it carries are the inner run's, which this chain no longer holds.
+///
+/// What failed after the exit ([`is_after_exit_frame`]) is never in the
+/// record's message, with a diagnostic or without: it is in its typed
+/// fields alone (`left_behind.outputs_not_kept`, the write-back's `cause`
+/// and `detail`), which every renderer says in a row or a line of its own,
+/// once (U43).
 ///
 /// `path` is left empty: the request fills it.
 pub(crate) fn compact(
@@ -351,7 +357,38 @@ pub(crate) fn compact_as(
             rec.diagnostic.truncated = true;
         }
     }
-
+    // What failed after the exit, typed on the chain: what a streamed run
+    // tells in lines of its own (U43). Scrubbed and capped below.
+    if let Some(why) = hplugin::error::failure_out_not_kept(e) {
+        rec.left_behind.get_or_insert_default().outputs_not_kept = why.to_vec();
+    }
+    // Only under a reason the line explains: a refusal under the moved
+    // source, an error under the failed write. Under `--frozen` (or a
+    // signal) nothing was attempted, so a collect's error is not put under
+    // it (CQ M1), and the record does not say it.
+    if let Some(why) = downcast_chain_ref::<hplugin::error::FixesNotWrittenWhy>(e)
+        && downcast_chain_ref::<FailureSlot>(e).is_some_and(|s| {
+            matches!(
+                s.fixes,
+                Some(hplugin::error::FailureFixes::NotWritten(
+                    hplugin::error::FixesNotWritten::WriteFailed
+                        | hplugin::error::FixesNotWritten::MovedSource
+                ))
+            )
+        })
+        && let Some(hcore::events::FixesData::NotWritten { detail, cause, .. }) =
+            rec.left_behind.as_mut().and_then(|l| l.fixes.as_mut())
+    {
+        *detail = why.detail().to_vec();
+        // A newer plugin's kind this build does not know: the slot's
+        // `WriteFailed` was inferred from the line's presence alone, so the
+        // record says the cause is unknown and gets the generic row.
+        if matches!(why, hplugin::error::FixesNotWrittenWhy::Unknown(_))
+            && *cause == Some(hcore::events::NotWrittenCause::WriteFailed)
+        {
+            *cause = Some(hcore::events::NotWrittenCause::Unknown);
+        }
+    }
     bound(scrubbed(rec, &clean))
 }
 
@@ -416,8 +453,11 @@ fn exec_facts(e: &anyhow::Error) -> (Option<ExitData>, Option<hcore::events::Tim
 /// diagnostic as [`compact`] will record them (it is compact's, scrubbed of
 /// `scrub`), [`FailedIn::Exec`]. Enough for the line a streamed run gets
 /// (`tui::failure_report::streamed_exec_line`), which shows a driver's own
-/// diagnostic and hints, since no box will. `None` when the run failed some
-/// other way, or was stopped: a stop is no failure.
+/// diagnostic and hints, since no box will. Its message, like every
+/// record's, leaves out what failed after the exit
+/// ([`is_after_exit_frame`]): the record's lines of its own tell that, once
+/// (U43, CQ B1). `None` when the run failed some other way, or was stopped:
+/// a stop is no failure.
 pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Option<FailureRecord> {
     if hplugin::error::is_cancelled(e) {
         return None;
@@ -455,8 +495,9 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
 /// A frame that names `culprit` as its own subject, typed ([`RevisionChangedError`]),
 /// is said without it: the record names the culprit already.
 ///
-/// A not-found a [`MissingDep`] on `e` already says ([`MissingDep::says`])
-/// is left out.
+/// A frame naming what failed after the exit ([`is_after_exit_frame`]) is
+/// left out: the record carries it typed (U43). So is a not-found a
+/// [`MissingDep`] on `e` already says ([`MissingDep::says`]).
 fn own_message(
     e: &anyhow::Error,
     culprit: Option<&Culprit>,
@@ -466,7 +507,11 @@ fn own_message(
 ) -> OwnMessage {
     let frames: Vec<(String, bool)> = hcore::hmemoizer::frames(e)
         .into_iter()
-        .filter(|f| !hplugin::diagnostic::is_internal_frame(f) && !MissingDep::says(e, f))
+        .filter(|f| {
+            !hplugin::diagnostic::is_internal_frame(f)
+                && !is_after_exit_frame(f)
+                && !MissingDep::says(e, f)
+        })
         .map(|f| {
             let is_end = end.is_some()
                 && (f.downcast_ref::<ProcessFailed>().is_some()
@@ -578,9 +623,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         cancelled: _,
         surface_top: _,
         streamed: _,
-        // Engine-made paths (the slot's log, `out/`, the sandbox) and the
-        // write-back's workspace paths.
-        left_behind: _,
+        left_behind,
         diagnostic,
         causes,
         message_without_end,
@@ -670,7 +713,76 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
     {
         opt(memory_tail);
     }
+    if let Some(hcore::events::LeftBehindData {
+        // Engine-made paths (the slot's log, `out/`, the sandbox), the
+        // write-back's workspace paths, and counts.
+        log_path: _,
+        sandbox: _,
+        outputs: _,
+        log_readable: _,
+        kept: _,
+        kept_more: _,
+        log_fill_id: _,
+        // Error text: why the keep or the write-back failed (U43).
+        outputs_not_kept,
+        fixes,
+    }) = left_behind
+    {
+        for frame in outputs_not_kept {
+            *frame = clean(frame);
+        }
+        match fixes {
+            Some(hcore::events::FixesData::Written {
+                // Workspace paths the write-back wrote, the slot's list
+                // (an engine-made path), and a count.
+                root: _,
+                paths: _,
+                list: _,
+                paths_more: _,
+            })
+            | None => {}
+            Some(hcore::events::FixesData::NotWritten {
+                // The engine's own words (`FixesNotWritten`'s).
+                reason: _,
+                // Error text: the refusal, or the write's error (U43).
+                detail,
+                // Typed, no text.
+                cause: _,
+            }) => {
+                for frame in detail {
+                    *frame = clean(frame);
+                }
+            }
+        }
+    }
     rec
+}
+
+/// An after-exit fact's frames (U43) held to what its one line held: at
+/// most [`CAUSES_CAP`] frames (the outermost half and the innermost half,
+/// the frames left out between them said as a chain says them,
+/// [`FramesElided`](hplugin::error::FramesElided)), each control-escaped
+/// within [`CAUSE_CAP`], and, when their bytes come to more than it, each
+/// cut to an equal share of it. Every kept frame stays a frame of its own.
+fn bound_frames(frames: &mut Vec<String>, cut: &mut bool) {
+    if frames.len() > CAUSES_CAP {
+        let keep = CAUSES_CAP / 2;
+        let count = frames.len() - 2 * keep;
+        frames.splice(
+            keep..keep + count,
+            [hplugin::error::FramesElided { count }.to_string()],
+        );
+        *cut = true;
+    }
+    let total: usize = frames.iter().map(String::len).sum();
+    let share = if total <= CAUSE_CAP {
+        CAUSE_CAP
+    } else {
+        CAUSE_CAP / frames.len().max(1)
+    };
+    for frame in frames.iter_mut() {
+        *frame = bound_text(frame, share, cut);
+    }
 }
 
 /// `rec`, as [`compact`] bounded it, located at `at`, the declaration a
@@ -769,6 +881,14 @@ fn bound(mut rec: FailureRecord) -> FailureRecord {
     }
     if let Some(tail) = rec.log.as_mut().and_then(|l| l.memory_tail.as_mut()) {
         cut |= keep_end(tail, RECORD_CAP);
+    }
+    // The after-exit lines' error text (U43), each fact's frames within a
+    // cause's cap in all.
+    if let Some(left) = &mut rec.left_behind {
+        bound_frames(&mut left.outputs_not_kept, &mut cut);
+        if let Some(hcore::events::FixesData::NotWritten { detail, .. }) = &mut left.fixes {
+            bound_frames(detail, &mut cut);
+        }
     }
 
     while rec.text_len() > RECORD_CAP && rec.causes.pop().is_some() {
@@ -1483,6 +1603,110 @@ mod tests {
         assert!(told.message_is_status(), "{told:?}");
     }
 
+    /// CQ B1, U43: what the driver recorded inside its run about what failed
+    /// after the exit (a `failure_out` it could not keep, fixes it could not
+    /// write) is never in a record's message, the streamed line's or the
+    /// box's, with a diagnostic or without: it is in the record's typed
+    /// fields alone, which the lines and rows of their own say once. A plain
+    /// exit's message stays the status.
+    #[test]
+    fn exec_failure_leaves_out_what_failed_after_the_exit() {
+        use hplugin::error::{
+            FailureFixes, FailureOutNotKept, FixesNotWritten, FixesNotWrittenWhy,
+        };
+        let not_kept = || vec!["create output tar".to_owned(), "Not a directory".to_owned()];
+        let slot = |why| FailureSlot {
+            fixes: Some(FailureFixes::NotWritten(why)),
+            ..FailureSlot::default()
+        };
+        let exited =
+            || anyhow::Error::new(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))));
+        let raised = || {
+            anyhow::Error::new(Diagnostic::new(Stage::Run, "go vet found 2 issues"))
+                .context(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))))
+        };
+        // (case, error, its message, the fixes detail the record carries)
+        let cases = [
+            (
+                "write failed, no diagnostic",
+                exited()
+                    .context(slot(FixesNotWritten::WriteFailed))
+                    .context(FixesNotWrittenWhy::WriteFailed(vec![
+                        "permission denied".into(),
+                    ]))
+                    .context(FailureOutNotKept(not_kept()))
+                    .context(hplugin::diagnostic::DriverCall("driver run")),
+                "exit status 1",
+                "permission denied",
+            ),
+            (
+                "refused, no diagnostic",
+                exited()
+                    .context(slot(FixesNotWritten::MovedSource))
+                    .context(FixesNotWrittenWhy::Refused(vec![
+                        "p/src.txt changed".into(),
+                    ]))
+                    .context(FailureOutNotKept(not_kept())),
+                "exit status 1",
+                "p/src.txt changed",
+            ),
+            (
+                "write failed, diagnostic",
+                raised()
+                    .context(slot(FixesNotWritten::WriteFailed))
+                    .context(FixesNotWrittenWhy::WriteFailed(vec![
+                        "permission denied".into(),
+                    ]))
+                    .context(FailureOutNotKept(not_kept())),
+                "go vet found 2 issues",
+                "permission denied",
+            ),
+            (
+                "refused, diagnostic",
+                raised()
+                    .context(slot(FixesNotWritten::MovedSource))
+                    .context(FixesNotWrittenWhy::Refused(vec![
+                        "p/src.txt changed".into(),
+                    ]))
+                    .context(FailureOutNotKept(not_kept())),
+                "go vet found 2 issues",
+                "p/src.txt changed",
+            ),
+        ];
+        for (case, e, message, detail) in cases {
+            let told =
+                exec_failure(&addr("//p:t"), &e, &Scrub::default()).expect("a process failure");
+            let full = of(&e);
+            for rec in [&told, &full] {
+                assert_eq!(rec.diagnostic.message, message, "{case}: {rec:?}");
+                assert!(
+                    rec.causes.iter().all(|c| !c.contains("not kept")
+                        && !c.contains("not written")
+                        && !c.contains(detail)),
+                    "{case}: {rec:?}"
+                );
+            }
+            // The facts are in the full record's fields.
+            let left = full.left_behind.as_ref().expect("left behind");
+            assert_eq!(left.outputs_not_kept, not_kept(), "{case}");
+            assert!(
+                matches!(
+                    &left.fixes,
+                    Some(hcore::events::FixesData::NotWritten { detail: d, .. })
+                        if *d == [detail]
+                ),
+                "{case}: {left:?}"
+            );
+        }
+        let told = exec_failure(
+            &addr("//p:t"),
+            &exited().context(FailureOutNotKept(not_kept())),
+            &Scrub::default(),
+        )
+        .expect("a process failure");
+        assert!(told.message_is_status(), "{told:?}");
+    }
+
     /// RUN-07: a spawn `ENOENT`'s hint rides the error as `RunHints`. The
     /// record appends the hint, and the program word in it, as in the
     /// message, is the scrubbed one (I7).
@@ -1563,6 +1787,162 @@ mod tests {
             })
         );
         assert_eq!(rec.exit.and_then(|x| x.code), Some(1));
+    }
+
+    /// U43: what failed after the exit, typed on the chain, reaches the
+    /// record scrubbed and within a cause's cap: why `failure_out` was not
+    /// kept, and the line under "fixes not written". A chain without them
+    /// records neither; a detail with no fixes not written is not invented.
+    #[test]
+    fn after_exit_facts_survive_compaction_scrubbed() {
+        use hplugin::error::{FailureOutNotKept, FixesNotWritten, FixesNotWrittenWhy};
+        let secret = "PLANTED-SECRET-0123456789";
+        let exited =
+            || anyhow::Error::new(ProcessFailed::new("exit status: 1", Some(Exit::Code(1))));
+        let slot = |fixes| FailureSlot {
+            fixes,
+            ..FailureSlot::default()
+        };
+        let e = exited()
+            .context(slot(Some(FailureFixes::NotWritten(
+                FixesNotWritten::MovedSource,
+            ))))
+            .context(FailureOutNotKept(vec![
+                format!("create output tar {secret}"),
+                "x".repeat(2 * CAUSE_CAP),
+            ]))
+            .context(FixesNotWrittenWhy::Refused(vec![format!(
+                "src.txt changed {secret}"
+            )]));
+        let rec = compact(
+            &e,
+            &target("//p:t"),
+            &addr("//p:t"),
+            &Scrub::new([secret.to_owned()]),
+        );
+        let left = rec.left_behind.as_ref().expect("left behind");
+        let why = &left.outputs_not_kept;
+        assert_eq!(why.len(), 2, "every frame stays a frame: {why:?}");
+        assert_eq!(
+            why.first().map(String::as_str),
+            Some("create output tar [redacted]")
+        );
+        assert!(why.get(1).is_some_and(|f| f.starts_with('x')), "{why:?}");
+        assert!(
+            why.iter().map(String::len).sum::<usize>() <= CAUSE_CAP,
+            "{why:?}"
+        );
+        assert!(rec.diagnostic.truncated, "the cut is said");
+        assert_eq!(
+            left.fixes,
+            Some(hcore::events::FixesData::NotWritten {
+                reason: FixesNotWritten::MovedSource.to_string(),
+                detail: vec!["src.txt changed [redacted]".into()],
+                cause: Some(hcore::events::NotWrittenCause::MovedSource),
+            })
+        );
+        assert!(!format!("{rec:?}").contains(secret));
+
+        // A failed write's detail is its error, without the box's
+        // `in_place fixes not written: ` (PV), and within a cause's cap
+        // (`bound`'s detail branch).
+        let failed = exited()
+            .context(slot(Some(FailureFixes::NotWritten(
+                FixesNotWritten::WriteFailed,
+            ))))
+            .context(FixesNotWrittenWhy::WriteFailed(vec![
+                "create output tar".into(),
+                "y".repeat(2 * CAUSE_CAP),
+            ]));
+        let rec = of(&failed);
+        assert_eq!(
+            rec.diagnostic.message, "exit status 1",
+            "the fact is in its field, not the message"
+        );
+        let Some(hcore::events::FixesData::NotWritten { detail, .. }) =
+            rec.left_behind.as_ref().and_then(|l| l.fixes.as_ref())
+        else {
+            panic!("a detail: {rec:?}");
+        };
+        assert_eq!(
+            detail.first().map(String::as_str),
+            Some("create output tar")
+        );
+        assert!(
+            detail.get(1).is_some_and(|f| f.starts_with('y')),
+            "{detail:?}"
+        );
+        assert!(
+            detail.iter().map(String::len).sum::<usize>() <= CAUSE_CAP,
+            "{detail:?}"
+        );
+        assert!(rec.diagnostic.truncated, "the cut is said");
+
+        // Over [`CAUSES_CAP`] frames: the outermost and innermost halves,
+        // the rest said elided between them, each still a frame.
+        let deep: Vec<String> = (0..CAUSES_CAP + 4).map(|i| format!("f{i}")).collect();
+        let rec = of(&exited()
+            .context(slot(None))
+            .context(FailureOutNotKept(deep.clone())));
+        let half = CAUSES_CAP / 2;
+        let mut want: Vec<String> = deep.get(..half).expect("head").to_vec();
+        want.push(hplugin::error::FramesElided { count: 4 }.to_string());
+        want.extend_from_slice(deep.get(deep.len() - half..).expect("tail"));
+        assert_eq!(rec.left_behind.expect("left behind").outputs_not_kept, want);
+        assert!(rec.diagnostic.truncated, "the cut is said");
+
+        // A line of a kind this build does not know (a newer plugin's,
+        // across the ABI) keeps its detail, and its cause is unknown: the
+        // generic row, not the write-failed one.
+        let unknown = of(&exited()
+            .context(slot(Some(FailureFixes::NotWritten(
+                FixesNotWritten::WriteFailed,
+            ))))
+            .context(FixesNotWrittenWhy::Unknown(vec!["quota exceeded".into()])));
+        assert_eq!(
+            unknown.left_behind.and_then(|l| l.fixes),
+            Some(hcore::events::FixesData::NotWritten {
+                reason: FixesNotWritten::WriteFailed.to_string(),
+                detail: vec!["quota exceeded".into()],
+                cause: Some(hcore::events::NotWrittenCause::Unknown),
+            })
+        );
+
+        // CQ M1: under `--frozen` (or a signal) nothing was attempted, so a
+        // collect's error is no detail under that reason.
+        for why in [FixesNotWritten::Frozen, FixesNotWritten::Signal(9)] {
+            let rec = of(&exited()
+                .context(slot(Some(FailureFixes::NotWritten(why))))
+                .context(FixesNotWrittenWhy::WriteFailed(vec![
+                    "create output tar".into(),
+                ])));
+            assert_eq!(
+                rec.left_behind.and_then(|l| l.fixes),
+                Some(hcore::events::FixesData::NotWritten {
+                    reason: why.to_string(),
+                    detail: Vec::new(),
+                    cause: Some(why.cause()),
+                }),
+                "{why:?}"
+            );
+        }
+
+        let plain = of(&exited().context(slot(None)));
+        let left = plain.left_behind.expect("left behind");
+        assert_eq!((left.outputs_not_kept, left.fixes), (Vec::new(), None));
+        // Written fixes take no detail: there is no "not written" to put
+        // it under.
+        let written = of(&exited()
+            .context(slot(Some(FailureFixes::Written {
+                root: "/ws".into(),
+                paths: vec!["a.go".into()],
+                list: None,
+            })))
+            .context(FixesNotWrittenWhy::WriteFailed(vec!["x".into()])));
+        assert!(matches!(
+            written.left_behind.and_then(|l| l.fixes),
+            Some(hcore::events::FixesData::Written { .. })
+        ));
     }
 
     /// CQ-5: with `fixes.txt` kept, the record names the first

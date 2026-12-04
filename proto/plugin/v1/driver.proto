@@ -378,6 +378,45 @@ message RunFailure {
   // diagnostics in `artifacts`, and never cached. Decoded leniently like
   // `artifacts`.
   repeated OutputArtifactRef write_back = 5;
+  // What failed after the process's exit, typed (since 0.22.0), so the host
+  // tells it in a line of its own as it does a builtin driver's (U43). A
+  // failure may carry both. Neither is also a frame of `error`: the sender
+  // leaves them out of its `frames` and `causes`, and the host puts them
+  // back over the rebuilt error as the same typed contexts a builtin
+  // driver's chain has, so each is said once. Error text about the failure,
+  // never hashed.
+  //
+  // Why keeping the run's `failure_out` matches failed: the
+  // `failure_out not kept: <why>` context's <why>, as the keep's error
+  // chain, one error's own text per frame, outermost first, as `Error.frames`
+  // carries a chain (the receiver joins them only to print). The host holds
+  // them to `Error.frames`' caps. Empty is no such fact.
+  repeated string failure_out_not_kept = 8;
+  // Why the in_place write-back on failure wrote nothing, when it joined
+  // a line to the run's error. Absent, or with an empty `why`, is no such
+  // fact.
+  FixesNotWritten fixes_not_written = 9;
+}
+
+// An in_place write-back on failure that wrote nothing, as the run's error
+// says it (hplugin's FixesNotWrittenWhy). An enum and one `why`, not a
+// oneof: every kind carries the same chain, and an unknown kind (a newer
+// plugin's) keeps its frames, which a oneof's unknown arm would drop.
+message FixesNotWritten {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // The moved-source guard's refusal, its own sentence.
+    KIND_REFUSED = 1;
+    // The write, or the collect of the fixes, failed.
+    KIND_WRITE_FAILED = 2;
+    // The host reads an unspecified or unknown kind as a fact of no known
+    // kind: the record's generic row, its cause `unknown`.
+  }
+  Kind kind = 1;
+  // The refusal, or the write's error: its chain, one error's own text per
+  // frame, outermost first, as `Error.frames` carries a chain (the receiver
+  // joins them only to print). The host holds them to `Error.frames`' caps.
+  repeated string why = 2;
 }
 
 message RunOutFrame {

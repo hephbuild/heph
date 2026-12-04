@@ -189,6 +189,107 @@ the log's tail is not repeated, since the user just saw it. `--json` and
 after such a run (storing its outputs, say) is not the process's own, and
 gets its box, with the pointer in place of the log.
 
+What fails after the process's exit is told in lines of its own, naming it,
+and never brings the box back: the streamed line was printed before it.
+These lines come at the end of the run, where a box would have been:
+
+```
+✗ //t · failure_out not kept: <why>
+  this run's failure_out is lost; its log: heph log //t
+✗ //t · fixes written, target still failed (re-run to verify; codegen = "in_place_on_success" opts out):
+    web/a.ts
+  restore with (…):
+    git -C /ws --literal-pathspecs checkout -- web/a.ts
+✗ //t · fixes not written: an in_place source changed while the target ran; nothing was written, re-run
+  web/a.ts changed while //t ran
+✗ //t · fixes not written: the write failed: <the write's error>
+✗ //t · sandbox: /ws/.heph/sandbox/p/__target_t (kept)
+✗ //t · kept: report/ (1 file) · heph inspect failure //t
+```
+
+- `sandbox:` and `kept:` say what the run kept, after what failed: the
+  sandbox under `--keep-failed-sandboxes`, as the box's `sandbox:` row names
+  it, and the kept `failure_out` matches, as the box's `outputs:` row names
+  them (the slot's `out/` instead of the command in a CI log). Each comes
+  from its typed field on the record.
+- `failure_out not kept` is a `failure_out` keep that failed (I7): this run's
+  matches are gone, and its log is the record of what happened.
+- `fixes written` or `fixes not written` is an `in_place` run's write-back on
+  failure. A refusal (the moved-source guard) is told under its reason. A
+  write that failed is told on the line itself, as `the write failed: <its
+  error>`. The error's first line goes on the line, and any further lines
+  go under it.
+
+Where the line stops and the box starts:
+
+- **Lines only** (`told_after_exit` on the record): the process failed while
+  its output streamed, and then its `failure_out` was not kept, or its
+  write-back wrote fixes, or it says why it wrote none, or it kept
+  `failure_out` matches or its sandbox.
+- **Nothing more** (`told_in_full`): the process failed while its output
+  streamed, and nothing failed or was kept after its exit. The streamed
+  line said it all.
+- **A box**, as before: everything else. That covers a failure that did
+  not stream, and a failure of heph's own after a streamed run, such as
+  storing its outputs in the cache.
+
+A box says the same facts in rows of its own, after `outputs:` and before
+`log:`, whether its message is the driver's diagnostic or the exit status:
+
+```
+✗ //t · exit status 1
+  go vet found 2 issues
+  failure_out not kept: <why>
+  fixes not written: the write failed: <the write's error>
+  log: heph log //t
+```
+
+A refusal is told under its reason, four spaces in, as in the lines above.
+The failure's message never holds either fact, with a diagnostic or
+without: they are on the record in fields of their own, and each renderer
+says each one once. A failure past the report's cap gets one line, and it
+names them from those fields after its message: `✗ //t · exit status 1 ·
+failure_out not kept · fixes not written`.
+
+The reason and the error are heph's text about the failure. Each error is
+kept as its chain: a list of frames, one per error, outermost first, as
+every other error crossing the plugin seam is. A renderer joins the frames
+with `: `, as `{e:#}` prints a chain, only to print them. They are scrubbed
+of the request's secrets first, frame by frame. Then each fact is held to
+its outermost and innermost 8 frames, with one frame between them saying
+how many were left out, and to 512 bytes in all, as a box's cause is:
+when its frames come to more, each is cut to an equal share. Their control
+bytes are shown escaped when printed. They live on the failure's record, in the session's
+events and records, and in `--json`. `heph run --json`'s `failure` and
+`heph inspect failure --json` carry them, from the record's fields:
+`not_kept` is the `failure_out` error's frames, and `fixes_not_written` is
+`{"cause", "detail"}`, with `cause` named as below (`unknown` when the
+record has none) and `detail` the error's frames. Their `error` and
+`message` never say them. Nothing about them reaches a hash.
+
+In those events and records, the write-back's `fixes` object is
+`{"kind": "not_written", "reason", "detail", "cause"}` when nothing was
+written, `detail` a list of frames. `cause` is why, typed: `signal`, `high_exit`, `moved_source`,
+`frozen` or `write_failed`. The line `the write failed: <its error>` is
+chosen by `cause`, never by the reason's words. `detail` and `cause` are
+left out when absent. A record written before `cause` existed has none. A
+cause from a newer heph that this one does not know reads as `unknown`. Both
+get the reason as written, with the detail under it.
+
+A cdylib driver's after-exit failure crosses the plugin ABI typed (0.22.0):
+`RunFailure` carries why its `failure_out` was not kept and why its
+write-back wrote nothing in fields of their own, and never among its
+error's frames. The host puts them back over the rebuilt error as the
+contexts a builtin driver's run carries, so a cdylib driver's after-exit
+failure gets the same lines of its own, and is not said again under the
+streamed line. A write-back fact of a kind this heph does not know, from a
+newer plugin, gets the generic row with its `cause` `unknown`, as a newer
+heph's cause does.
+
+Neither fact is ever one of a diagnostic's causes, wherever it sits on the
+chain: a box's `- ` cause rows and `--json`'s `causes` leave it out, since
+its own line or row tells it.
+
 A script reading either shape can rely on the order of the rows and on their
 labels (`full log:`, `outputs:`, `took down:`, `fixes written:`, …): those
 are stable. The whitespace is not. A report's labels are padded to line up
@@ -372,7 +473,11 @@ out: /ws/.heph/failures/web_e2e-…/out
 ```
 
 A failure before the run adds `location:` and `hint:` lines when it has them,
-and `run: never (it failed before running)`.
+and `run: never (it failed before running)`. What failed after the exit gets
+a line each, last, from the record's fields: `failure_out not kept: <its
+error>`, and `fixes not written: <cause>` with `: <detail>` when there is
+one (`cause` named as in `--json`). Each error's frames are joined by `: `
+on its line.
 
 `--json` prints one object (pretty on a terminal, as here; one line when
 piped). Paths are absolute, and an absent part is `null`. `--fields` picks
@@ -440,6 +545,11 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   failed run filled the slot again while it was read, so `log` is that run's.
 - The message is scrubbed as `run --json`'s `error` is: heph's home redacted,
   workspace paths made relative.
+- `causes` are what the message rests on, one line each, at most 16 (the
+  rest counted, `+N more` in the box). An error that crossed the plugin
+  seam keeps at most 64 of its frames: past that, its outermost and
+  innermost frames, with `… N frames elided` between them, in the message
+  or as one of its causes (`crates/plugin-stabby/ABI_VERSIONING.md`, 0.22.0).
 
 **A target in a source file that did not evaluate** has no slot of its own:
 `heph inspect failure //d:t` answers with the file's slot instead. Then
@@ -542,16 +652,18 @@ the hint reads the full list:
 When nothing was written, the box says why:
 
 ```
-  fixes not written: killed by signal 9
-  fixes not written: exit 137 (128+, treated as a signal)
-  fixes not written: an in_place source changed while the target ran
+  fixes not written: killed by signal 9; nothing was written, re-run
+  fixes not written: exit 137 (128+, treated as a signal); nothing was written, re-run
+  fixes not written: an in_place source changed while the target ran; nothing was written, re-run
   fixes not written: --frozen checks the tree, it never writes it
   fixes not written: the write failed: the error says why
 ```
 
 The last one is a write-back that failed: a write error, or a moved-source
 guard that could not run. The failure's message carries why, as
-`in_place fixes not written: <error>`.
+`in_place fixes not written: <error>`. A failure whose output streamed has no
+box, and its line drops that prefix: `fixes not written: the write failed:
+<error>` (see "A failure whose output streamed to the terminal gets no box").
 
 ### A tool that truncates before it fails
 
@@ -595,9 +707,10 @@ This changes what existing targets do.
   gets a new def hash once and runs again on the first build after upgrading.
   plugin-go's def hashes do not move, `go_format` and the lint-fix driver
   included. Nothing else moves.
-- **Every plugin cdylib must be rebuilt.** The plugin ABI is now 0.21.0, and
-  the host refuses a plugin built against 0.20. See
-  `crates/plugin-stabby/ABI_VERSIONING.md`.
+- **Every plugin cdylib must be rebuilt.** Failure outputs moved the plugin
+  ABI to 0.21.0, and error reporting since to 0.22.0 (a failure's diagnostic
+  and after-exit facts cross it typed). The host refuses a plugin built
+  against an older ABI. See `crates/plugin-stabby/ABI_VERSIONING.md`.
 - **An older heph removes a newer slot.** A heph from before this change reads
   a slot with `out/` or `fixes.txt` but no `log.txt` as litter and deletes it.
   Going back to an older heph can lose a failure kept by a newer one.

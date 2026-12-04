@@ -1398,18 +1398,20 @@ pub(crate) struct WriteBackOnFailure {
     pub fixes: Option<hplugin::error::FailureFixes>,
     /// One line to join to the tool's error: the moved-source guard's refusal
     /// (I5), or why the write failed (I7).
-    pub error: Option<String>,
+    pub error: Option<hplugin::error::FixesNotWrittenWhy>,
 }
 
 impl WriteBackOnFailure {
     /// The write-back failed (I7): the error line, and `WriteFailed` in the
-    /// fixes, so the box says so too (U37).
+    /// fixes, so a streamed run's failure still says so (U43).
     fn write_failed(e: &anyhow::Error) -> Self {
         Self {
             fixes: Some(hplugin::error::FailureFixes::NotWritten(
                 hplugin::error::FixesNotWritten::WriteFailed,
             )),
-            error: Some(format!("in_place fixes not written: {e:#}")),
+            error: Some(hplugin::error::FixesNotWrittenWhy::WriteFailed(
+                hplugin::error::error_frames(e),
+            )),
         }
     }
 }
@@ -1478,7 +1480,9 @@ impl FailureWriteBackRan {
             }
             Self::Refused(e) => WriteBackOnFailure {
                 fixes: Some(FailureFixes::NotWritten(FixesNotWritten::MovedSource)),
-                error: Some(format!("{e:#}")),
+                error: Some(hplugin::error::FixesNotWrittenWhy::Refused(
+                    hplugin::error::error_frames(e),
+                )),
             },
             Self::Failed(e) => {
                 log_write_back_failed(addr, e, scrub);
@@ -1700,7 +1704,8 @@ pub type InteractiveInner = Box<
 /// failure's record will hold them, and nothing else. A wrapper whose run
 /// streamed prints its one line from it while it still holds the terminal
 /// (`✗ //t · exit status 1 · heph log //t`, D6.1c), and every renderer
-/// leaves that failure's box out ([`hcore::failure::FailureRecord::told_streamed`]).
+/// leaves that failure's box out ([`hcore::failure::FailureRecord::told_streamed`]),
+/// telling only what failed after the exit, in lines of its own (U43).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunEnd {
     pub exec_failure: Option<Box<hcore::failure::FailureRecord>>,
@@ -6195,8 +6200,22 @@ impl Engine {
             hplugin::error::Exit::Code(_) => {}
         }
         // Nothing collected (every declared path missing, or a driver that
-        // keeps no fixes): nothing to write, nothing to report.
+        // keeps no fixes): nothing to write, nothing to report. Unless the
+        // managed layer's collect failed (I7): its error already carries
+        // why, and the fixes say none were written (U43) — when no frame of
+        // this addr wrote the tree this request already, which the cell
+        // says, as it does below (HERM).
         let Some(write_back) = hplugin::error::failure_write_back(err) else {
+            if hcore::hmemoizer::downcast_chain_ref::<hplugin::error::FixesNotWrittenWhy>(err)
+                .is_some()
+                && rs
+                    .data
+                    .mem_codegen_tree
+                    .peek(&AddrKey(def.target.addr.clone()))
+                    .is_none()
+            {
+                return not_written(FixesNotWritten::WriteFailed);
+            }
             return WriteBackOnFailure::default();
         };
         let cached: Vec<ResultArtifact> = write_back
@@ -19524,8 +19543,15 @@ mod tests {
         );
         let line = got.error.expect("a context line");
         assert!(
-            line.starts_with("in_place fixes not written: listing the inputs of //pkg:fix"),
+            line.to_string()
+                .starts_with("in_place fixes not written: listing the inputs of //pkg:fix"),
             "{line}"
+        );
+        assert!(
+            line.detail()
+                .first()
+                .is_some_and(|f| f.starts_with("listing the inputs of //pkg:fix")),
+            "the detail drops the box's prefix: {line}"
         );
         assert!(!root.path().join("pkg/a.go").exists(), "nothing written");
 
@@ -19540,11 +19566,15 @@ mod tests {
                 hplugin::error::FixesNotWritten::MovedSource
             ))
         );
+        // The guard's chain, frame by frame, never joined into one text.
         assert!(
-            moved
-                .error
-                .is_some_and(|e| e.contains("changed while it ran")),
-            "the guard's own sentence"
+            matches!(
+                &moved.error,
+                Some(hplugin::error::FixesNotWrittenWhy::Refused(frames))
+                    if *frames == ["guarding", "it changed while it ran"]
+            ),
+            "{:?}",
+            moved.error
         );
         Ok(())
     }
@@ -20371,7 +20401,7 @@ mod tests {
             .materialize_codegen_on_failure(&engine.new_state(), &def, false, &err)
             .await;
         assert_eq!(got.fixes, None, "{got:?}");
-        assert_eq!(got.error, None, "{got:?}");
+        assert!(got.error.is_none(), "{got:?}");
         assert!(!root.path().join("pkg/a.go").exists(), "nothing written");
         Ok(())
     }

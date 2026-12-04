@@ -976,6 +976,12 @@ pub struct LeftBehindData {
     /// The slot's `out/`, when the run kept `failure_out` matches there.
     #[serde(default)]
     pub outputs: Option<String>,
+    /// Why the run's `failure_out` matches were not kept, when keeping them
+    /// failed (I7): what a streamed run's line of its own says (U43). The
+    /// keep's error chain, a frame per error, outermost first; a renderer
+    /// joins them only to print ([`JoinedFrames`]). Empty is no such fact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs_not_kept: Vec<String>,
     /// What a failed `in_place` run's write-back did.
     #[serde(default)]
     pub fixes: Option<FixesData>,
@@ -1003,6 +1009,24 @@ pub struct LeftBehindData {
 
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
+}
+
+/// An error chain's frames as one line, the way `{e:#}` prints a chain:
+/// each frame's text, outermost first, joined by `": "`. For printing
+/// only: the frames are the fact, and nothing reads the joined text back.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinedFrames<'a>(pub &'a [String]);
+
+impl std::fmt::Display for JoinedFrames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, frame) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(": ")?;
+            }
+            f.write_str(frame)?;
+        }
+        Ok(())
+    }
 }
 
 /// How many [`KeptGroup`]s a [`LeftBehindData`] names.
@@ -1045,8 +1069,67 @@ pub enum FixesData {
         paths_more: u32,
     },
     /// Nothing was written, and why, in words.
-    NotWritten { reason: String },
+    NotWritten {
+        reason: String,
+        /// The line the refusal or the failed write joined to the run's
+        /// error (I5, I7), when it joined one: the box shows it as part of
+        /// the message, a streamed run's line of its own under the reason
+        /// (U43). Its error chain, a frame per error, outermost first,
+        /// joined only to print ([`JoinedFrames`]); empty when it joined
+        /// none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        detail: Vec<String>,
+        /// Why, typed: what a renderer matches on, never `reason`'s words
+        /// (U44). Absent in a record from before it, which every renderer
+        /// tells by its `reason` alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<NotWrittenCause>,
+    },
 }
+
+/// Why a failed `in_place` run wrote nothing back, on
+/// [`FixesData::NotWritten`]: the host's `FixesNotWritten`, without its
+/// numbers (`reason` says them).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotWrittenCause {
+    /// The run was killed by a signal.
+    Signal,
+    /// The run exited 128 or above, read as a signal.
+    HighExit,
+    /// An `in_place` source moved while the run read it (I5).
+    MovedSource,
+    /// `--frozen`: the run never writes the tree.
+    Frozen,
+    /// The write-back itself failed (I7): `detail` is its error.
+    WriteFailed,
+    /// A cause this build does not know, from a newer host: told by
+    /// `reason` alone, like an absent one. Without it, one such value would
+    /// fail the whole frame (see the module docs).
+    #[serde(other)]
+    Unknown,
+}
+
+impl NotWrittenCause {
+    /// Its name, as its JSON says it (`write_failed`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::HighExit => "high_exit",
+            Self::MovedSource => "moved_source",
+            Self::Frozen => "frozen",
+            Self::WriteFailed => "write_failed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// [`FixesData::NotWritten`]'s reason when the write-back itself failed, as
+/// the box says it: the box's message says why. A streamed run's line of
+/// its own says `the write failed: <the error>` instead, the error being
+/// the `detail` (U43), when its `cause` is
+/// [`WriteFailed`](NotWrittenCause::WriteFailed).
+pub const WRITE_FAILED_REASON: &str = "the write failed: the error says why";
 
 /// A run stopped at its target's `timeout`, carried on `ResultEnd`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3035,5 +3118,126 @@ mod tests {
         })
         .expect("encode");
         assert!(!json.contains("cache"), "{json}");
+    }
+
+    /// U43's three fields are additive both ways: a frame from before them
+    /// decodes with all `None`; a `None` is left out of what this build
+    /// writes, so an older reader sees the frame it always did; and a frame
+    /// that sets them decodes into the older shape, which lacks them. A
+    /// cause from a newer host decodes as `Unknown`, not as a failed frame.
+    #[test]
+    fn after_exit_fields_are_additive() {
+        let old =
+            r#"{"outputs":"/h/out","fixes":{"kind":"not_written","reason":"killed by signal 9"}}"#;
+        let left: LeftBehindData = serde_json::from_str(old).expect("old frame must decode");
+        assert!(left.outputs_not_kept.is_empty());
+        assert_eq!(
+            left.fixes,
+            Some(FixesData::NotWritten {
+                reason: "killed by signal 9".into(),
+                detail: Vec::new(),
+                cause: None,
+            })
+        );
+        let json = serde_json::to_string(&left).expect("encode");
+        assert!(!json.contains("outputs_not_kept"), "{json}");
+        assert!(!json.contains("detail"), "{json}");
+        assert!(!json.contains("cause"), "{json}");
+
+        let newer = r#"{"fixes":{"kind":"not_written","reason":"r","cause":"from_the_future"}}"#;
+        let left: LeftBehindData = serde_json::from_str(newer).expect("newer frame must decode");
+        assert!(
+            matches!(
+                left.fixes,
+                Some(FixesData::NotWritten {
+                    cause: Some(NotWrittenCause::Unknown),
+                    ..
+                })
+            ),
+            "{left:?}"
+        );
+
+        /// [`LeftBehindData`] and [`FixesData`] as a reader before U43
+        /// declares them.
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct OldLeft {
+            #[serde(default)]
+            outputs: Option<String>,
+            #[serde(default)]
+            fixes: Option<OldFixes>,
+        }
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldFixes {
+            NotWritten { reason: String },
+        }
+        let new = LeftBehindData {
+            outputs: Some("/h/out".into()),
+            outputs_not_kept: vec!["create output tar".into(), "Not a directory".into()],
+            fixes: Some(FixesData::NotWritten {
+                reason: "the write failed".into(),
+                detail: vec!["permission denied".into()],
+                cause: Some(NotWrittenCause::WriteFailed),
+            }),
+            ..LeftBehindData::default()
+        };
+        let json = serde_json::to_string(&new).expect("encode");
+        assert!(
+            json.contains("outputs_not_kept")
+                && json.contains("detail")
+                && json.contains(r#""cause":"write_failed""#),
+            "{json}"
+        );
+        let old: OldLeft = serde_json::from_str(&json).expect("an older reader decodes it");
+        assert_eq!(
+            old,
+            OldLeft {
+                outputs: Some("/h/out".into()),
+                fixes: Some(OldFixes::NotWritten {
+                    reason: "the write failed".into()
+                }),
+            }
+        );
+    }
+
+    /// A fact's frames print as `{e:#}` prints a chain, and only print: the
+    /// record keeps each frame as itself.
+    #[test]
+    fn joined_frames_print_as_a_chain_does() {
+        let chain = anyhow::anyhow!("Not a directory").context("create output tar");
+        let frames: Vec<String> = chain.chain().map(ToString::to_string).collect();
+        assert_eq!(JoinedFrames(&frames).to_string(), format!("{chain:#}"));
+        assert_eq!(JoinedFrames(&[]).to_string(), "");
+        assert_eq!(JoinedFrames(&["".into(), "b".into()]).to_string(), ": b");
+    }
+
+    /// A cause's text name is its JSON name.
+    #[test]
+    fn not_written_cause_names_are_its_json() {
+        use NotWrittenCause::*;
+        for cause in [Signal, HighExit, MovedSource, Frozen, WriteFailed, Unknown] {
+            assert_eq!(
+                serde_json::to_value(cause).expect("encode"),
+                cause.as_str(),
+                "{cause:?}"
+            );
+        }
+    }
+
+    /// COMPAT NIT (U43): fixes that matched the tree, which a streamed run's
+    /// line tells in full, still write `paths` as an empty list, never leave
+    /// it out: `paths` has no serde default, so a reader requires it.
+    #[test]
+    fn fixes_written_with_no_paths_writes_an_empty_list() {
+        let matched = FixesData::Written {
+            root: "/w".into(),
+            paths: Vec::new(),
+            list: None,
+            paths_more: 0,
+        };
+        let value = serde_json::to_value(&matched).expect("encode");
+        assert_eq!(value.get("paths"), Some(&serde_json::json!([])), "{value}");
+        let back: FixesData = serde_json::from_value(value).expect("decode");
+        assert_eq!(back, matched);
     }
 }

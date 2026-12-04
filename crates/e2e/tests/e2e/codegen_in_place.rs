@@ -7,6 +7,7 @@
 
 use crate::codegen_index_write::{copy_target, must_row, run_on, status};
 use crate::common;
+use anyhow::Context as _;
 
 use common::Workspace;
 use heph::engine::error::{FailureFixes, FixesNotWritten, TargetFailure};
@@ -172,6 +173,23 @@ async fn resolve_failing(
         error: res.err().map(|e| format!("{e:#}")).unwrap_or_default(),
         failures: rs.take_failures(),
     })
+}
+
+/// The error chain the record carries under "fixes not written" (U43), a
+/// frame per error.
+fn not_written_detail(f: &TargetFailure) -> &[String] {
+    match f.record.left_behind.as_ref().and_then(|l| l.fixes.as_ref()) {
+        Some(hcore::events::FixesData::NotWritten { detail, .. }) if !detail.is_empty() => {
+            Some(detail.as_slice())
+        }
+        _ => None,
+    }
+    .expect("a fixes-not-written detail")
+}
+
+/// Whether one of `frames` says `needle`.
+fn says(frames: &[String], needle: &str) -> bool {
+    frames.iter().any(|f| f.contains(needle))
 }
 
 fn slot_dir(engine: &Engine, addr: &str) -> PathBuf {
@@ -407,15 +425,75 @@ async fn write_back_on_failure_respects_moved_source_guard() -> anyhow::Result<(
 
     let failed = resolve_failing(&ws.engine, ADDR, &ResultOptions::default()).await?;
     assert_eq!(std::fs::read_to_string(&src)?, "edited by someone else");
+    // The guard's error is the record's typed detail, never in its message
+    // (U43).
+    let detail = not_written_detail(failed.of(ADDR));
     assert!(
-        failed.error.contains("changed while it ran"),
-        "the guard's error joins the tool's: {}",
+        says(detail, "changed while it ran"),
+        "the guard's error is reported: {detail:?}"
+    );
+    assert!(
+        !failed.error.contains("changed while it ran"),
+        "{}",
         failed.error
     );
     assert_eq!(
         failed.of(ADDR).fixes,
         Some(FailureFixes::NotWritten(FixesNotWritten::MovedSource))
     );
+    Ok(())
+}
+
+/// `--json` says why a failed `in_place` run's write-back was refused, typed:
+/// `run --json`'s failure entry and `inspect failure --json` each carry
+/// `fixes_not_written` with the cause's name and the guard's detail, and
+/// `not_kept` null (its `failure_out` had nothing to fail on). The message
+/// says neither (U43), so these fields are where a consumer reads it.
+#[tokio::test]
+async fn write_back_refusal_is_typed_in_json() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let src = ws.dir.path().join("fix/src.txt");
+    ws.write_build_file(
+        "fix",
+        &failing_build_file(
+            "in_place",
+            &format!(
+                "printf 'edited by someone else' > {}; exit 1",
+                src.display()
+            ),
+        ),
+    );
+    ws.write_file("fix/src.txt", "hello");
+
+    let run = crate::run_json::run_json(
+        &ws.engine,
+        &heph::htmatcher::Matcher::Addr(parse_addr(ADDR)?),
+        &["--json"],
+        None,
+    )
+    .await;
+    assert!(run.res.is_err(), "{ADDR} must fail");
+    let entry = run.entry(ADDR);
+    let failure = &entry["failure"];
+    assert_eq!(
+        failure["fixes_not_written"]["cause"], "moved_source",
+        "{entry}"
+    );
+    // The guard's error chain, a string per frame.
+    let detail: Vec<String> =
+        serde_json::from_value(failure["fixes_not_written"]["detail"].clone())
+            .with_context(|| format!("detail is a string array: {entry}"))?;
+    assert!(says(&detail, "changed while it ran"), "{entry}");
+    assert!(failure["not_kept"].is_null(), "{entry}");
+
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &parse_addr(ADDR)?)?
+        .expect("a recorded failure");
+    let json = serde_json::to_value(&view)?;
+    assert_eq!(
+        json["fixes_not_written"], failure["fixes_not_written"],
+        "{json}"
+    );
+    assert!(json["not_kept"].is_null(), "{json}");
     Ok(())
 }
 
@@ -493,11 +571,13 @@ target(
     let e2 = ws.reopen()?;
     let failed = resolve_failing(&e2, "//p:t", &ResultOptions::default()).await?;
     assert_eq!(read(&ws, "p/src.txt"), "generated");
+    // The refusal is the record's typed detail, never in its message (U43).
+    let detail = not_written_detail(failed.of("//p:t"));
     assert!(
-        failed.error.contains("codegen keep") && failed.error.contains("p/src.txt"),
-        "the refusal names the path and the way out: {}",
-        failed.error
+        says(detail, "codegen keep") && says(detail, "p/src.txt"),
+        "the refusal names the path and the way out: {detail:?}"
     );
+    assert!(!failed.error.contains("codegen keep"), "{}", failed.error);
     // A failed write, which the box says (U37).
     assert_eq!(
         failed.of("//p:t").fixes,
