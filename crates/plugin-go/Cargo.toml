@@ -52,3 +52,6 @@ tempfile = "3"
 # `hplugin::config::Options` is a map of `serde_yaml::Value`, so building one to
 # exercise the provider's option parsing needs the same crate hconfig uses.
 serde_yaml = "0.9"
+# `plugin_go_pattern_agrees_with_testmain_scan` runs the attach pattern the way
+# an editor would, against the testmain generator's own scan.
+regex = "1"

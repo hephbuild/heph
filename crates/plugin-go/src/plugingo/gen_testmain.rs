@@ -376,6 +376,10 @@ pub fn generate_testmain(analysis: &Analysis) -> String {
 
     // main
     out.push_str("func main() {\n");
+    out.push_str(&format!(
+        "\thephCheckRun({:?})\n",
+        testmain_binary_name(analysis)
+    ));
     if analysis.is_go1_18 {
         out.push_str(
             "\tm := testing.MainStart(testdeps.TestDeps{}, tests, benchmarks, fuzzTargets, examples)\n",
@@ -392,9 +396,269 @@ pub fn generate_testmain(analysis: &Analysis) -> String {
         out.push_str("\tos.Exit(m.Run())\n");
     }
     out.push_str("}\n");
+    out.push('\n');
+
+    // The no-match guard (D16): which names `-test.run` is matched against.
+    // Benchmarks are left out: `-test.run` does not select them.
+    out.push_str("func hephMatchesAny(deps testdeps.TestDeps, pat string) bool {\n");
+    out.push_str("\tfor _, t := range tests {\n");
+    out.push_str("\t\tif ok, _ := deps.MatchString(pat, t.Name); ok {\n\t\t\treturn true\n\t\t}\n");
+    out.push_str("\t}\n");
+    if analysis.is_go1_18 {
+        out.push_str("\tfor _, f := range fuzzTargets {\n");
+        out.push_str(
+            "\t\tif ok, _ := deps.MatchString(pat, f.Name); ok {\n\t\t\treturn true\n\t\t}\n",
+        );
+        out.push_str("\t}\n");
+    }
+    out.push_str("\tfor _, e := range examples {\n");
+    out.push_str("\t\tif ok, _ := deps.MatchString(pat, e.Name); ok {\n\t\t\treturn true\n\t\t}\n");
+    out.push_str("\t}\n");
+    out.push_str("\treturn false\n");
+    out.push_str("}\n");
+    out.push_str(RUN_GUARD_GO);
 
     out
 }
+
+/// What the no-match message names the test binary by: the package's import
+/// path, with `_test` for a testmain that links only the external test package.
+///
+/// Not the heph address: the testmain is a cached output whose def hash covers
+/// the package (`golist_origin_id` + mode), not the address that asked for it,
+/// so an address baked into it would be served to every other address that
+/// shares the def.
+fn testmain_binary_name(analysis: &Analysis) -> String {
+    if analysis.import_xtest && !analysis.import_test {
+        format!("{}_test", analysis.import_path)
+    } else {
+        analysis.import_path.clone()
+    }
+}
+
+/// The part of D16's guard that does not depend on the analysis: reading
+/// `-test.run` out of `os.Args` and splitting it the way `testing` does.
+///
+/// It runs before `testing.MainStart`, so before the `flag` package has parsed
+/// anything, and uses only the testmain's existing imports (`os`, `testing`,
+/// `testdeps`: the importcfg is `TESTMAIN_IMPORTS`).
+///
+/// Every doubt resolves to *no check*: the guard must never fail a run `go`
+/// would have accepted, so where it cannot tell how `flag` will parse the
+/// arguments (a flag it does not know, given without `=`, followed by more
+/// arguments that could set the filter), it lets the run through unchecked.
+///
+/// - The flags end at `--` or at the first argument that is not a flag, as in
+///   `flag`. A known `test.*` value flag takes the next argument as its value;
+///   a known bool flag does not.
+/// - The last `-test.run` wins. An empty pattern matches everything.
+/// - `-test.bench`, `-test.list` or `-test.fuzz` set skips the check: the
+///   `-run ^$ -bench .` idiom selects no test on purpose, and the list and the
+///   fuzzer pick their targets themselves.
+/// - The pattern is split like `testing`'s `splitRegexp`: on `|` and `/` outside
+///   brackets and parentheses. Each element gets `testing`'s space-to-`_`
+///   rewrite (its quoting of non-printable runes is left out: no identifier
+///   holds one, so either form matches no top-level name).
+/// - Only the first element of each alternative is matched, against top-level
+///   names: `TestA/sub` passes when `TestA` exists, whatever its subtests.
+/// - An element `MatchString` refuses skips the check, so `testing` reports
+///   the invalid pattern itself.
+const RUN_GUARD_GO: &str = r#"
+// hephCheckRun exits 1 when -test.run is given and matches no test in this
+// binary, so a stale filter cannot read as a pass.
+func hephCheckRun(binary string) {
+	pattern, ok := hephRunPattern(os.Args[1:])
+	if !ok {
+		return
+	}
+	alts := hephSplitRun(pattern)
+	var deps testdeps.TestDeps
+	for _, alt := range alts {
+		for _, elem := range alt {
+			if _, err := deps.MatchString(elem, "non-empty"); err != nil {
+				return
+			}
+		}
+	}
+	for _, alt := range alts {
+		if hephMatchesAny(deps, alt[0]) {
+			return
+		}
+	}
+	os.Stderr.WriteString("heph: -test.run matched no test in " + binary + "\n")
+	os.Exit(1)
+}
+
+// hephRunPattern returns the -test.run pattern the flag package will parse
+// from args, and whether the no-match check applies to it.
+func hephRunPattern(args []string) (string, bool) {
+	var run, bench, list, fuzz string
+flags:
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if len(a) < 2 || a[0] != '-' {
+			break
+		}
+		name := a[1:]
+		if name[0] == '-' {
+			name = name[1:]
+			if name == "" {
+				break
+			}
+		}
+		value, hasValue := "", false
+		for j := 0; j < len(name); j++ {
+			if name[j] == '=' {
+				name, value, hasValue = name[:j], name[j+1:], true
+				break
+			}
+		}
+		if !hasValue {
+			switch hephFlagKind(name) {
+			case 'b':
+				continue
+			case 'v':
+				if i+1 < len(args) {
+					i++
+					value = args[i]
+				}
+			default:
+				for _, rest := range args[i+1:] {
+					if hephNamesFilterFlag(rest) {
+						return "", false
+					}
+				}
+				break flags
+			}
+		}
+		switch name {
+		case "test.run":
+			run = value
+		case "test.bench":
+			bench = value
+		case "test.list":
+			list = value
+		case "test.fuzz":
+			fuzz = value
+		}
+	}
+	return run, run != "" && bench == "" && list == "" && fuzz == ""
+}
+
+// hephFlagKind is 'b' for a testing bool flag, 'v' for a testing flag that
+// takes a value, and 0 for a flag it does not know.
+func hephFlagKind(name string) byte {
+	switch name {
+	case "test.v", "test.short", "test.failfast", "test.benchmem",
+		"test.paniconexit0", "test.fullpath", "test.fuzzworker":
+		return 'b'
+	case "test.run", "test.bench", "test.list", "test.skip", "test.count",
+		"test.cpu", "test.parallel", "test.timeout", "test.benchtime",
+		"test.shuffle", "test.fuzz", "test.fuzztime", "test.fuzzminimizetime",
+		"test.fuzzcachedir", "test.coverprofile", "test.gocoverdir",
+		"test.cpuprofile", "test.memprofile", "test.memprofilerate",
+		"test.blockprofile", "test.blockprofilerate", "test.mutexprofile",
+		"test.mutexprofilefraction", "test.trace", "test.outputdir",
+		"test.testlogfile":
+		return 'v'
+	}
+	return 0
+}
+
+// hephNamesFilterFlag reports whether arg sets a flag the check reads.
+func hephNamesFilterFlag(arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' {
+		return false
+	}
+	name := arg[1:]
+	if name[0] == '-' {
+		name = name[1:]
+	}
+	for j := 0; j < len(name); j++ {
+		if name[j] == '=' {
+			name = name[:j]
+			break
+		}
+	}
+	switch name {
+	case "test.run", "test.bench", "test.list", "test.fuzz":
+		return true
+	}
+	return false
+}
+
+// hephSplitRun splits a -test.run pattern into its alternatives, each a list
+// of per-level elements, as testing's splitRegexp does.
+func hephSplitRun(s string) [][]string {
+	var alts [][]string
+	var alt []string
+	cs, cp := 0, 0
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '[':
+			cs++
+		case ']':
+			if cs--; cs < 0 {
+				cs = 0
+			}
+		case '(':
+			if cs == 0 {
+				cp++
+			}
+		case ')':
+			if cs == 0 {
+				cp--
+			}
+		case '\\':
+			i++
+		case '/', '|':
+			if cs == 0 && cp == 0 {
+				alt = append(alt, hephRewrite(s[:i]))
+				if s[i] == '|' {
+					alts = append(alts, alt)
+					alt = nil
+				}
+				s = s[i+1:]
+				i = 0
+				continue
+			}
+		}
+		i++
+	}
+	return append(alts, append(alt, hephRewrite(s)))
+}
+
+// hephRewrite turns spaces into underscores, as testing does to a pattern.
+func hephRewrite(s string) string {
+	b := make([]rune, 0, len(s))
+	for _, r := range s {
+		if hephIsSpace(r) {
+			r = '_'
+		}
+		b = append(b, r)
+	}
+	return string(b)
+}
+
+// hephIsSpace is testing's isSpace.
+func hephIsSpace(r rune) bool {
+	if r < 0x2000 {
+		switch r {
+		case '\t', '\n', '\v', '\f', '\r', ' ', 0x85, 0xA0, 0x1680:
+			return true
+		}
+		return false
+	}
+	if r <= 0x200a {
+		return true
+	}
+	switch r {
+	case 0x2028, 0x2029, 0x202f, 0x205f, 0x3000:
+		return true
+	}
+	return false
+}
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -605,5 +869,302 @@ mod tests {
         assert!(
             out.contains("testing.MainStart(testdeps.TestDeps{}, tests, benchmarks, examples)")
         );
+    }
+
+    fn func(package: &str, name: &str) -> TestFunc {
+        TestFunc {
+            package: package.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    /// The analyses the golden test renders: one per shape of the output.
+    fn golden_analyses() -> Vec<Analysis> {
+        vec![
+            // Both test packages, every kind of entry.
+            Analysis {
+                tests: vec![func("_test", "TestA"), func("_xtest", "TestB")],
+                benchmarks: vec![func("_test", "BenchmarkA")],
+                fuzz_targets: vec![func("_xtest", "FuzzA")],
+                examples: vec![Example {
+                    package: "_xtest".to_string(),
+                    name: "ExampleA".to_string(),
+                    output: "a\n".to_string(),
+                    unordered: false,
+                }],
+                import_path: "example.com/pkg".to_string(),
+                import_test: true,
+                import_xtest: true,
+                need_test: true,
+                need_xtest: true,
+                is_go1_18: true,
+                ..Default::default()
+            },
+            // A TestMain.
+            Analysis {
+                tests: vec![func("_test", "TestA")],
+                test_main: Some(func("_test", "TestMain")),
+                import_path: "example.com/pkg".to_string(),
+                import_test: true,
+                need_test: true,
+                is_go1_18: true,
+                ..Default::default()
+            },
+            // The external test package alone.
+            Analysis {
+                tests: vec![func("_xtest", "TestB")],
+                import_path: "example.com/pkg".to_string(),
+                import_xtest: true,
+                need_xtest: true,
+                is_go1_18: true,
+                ..Default::default()
+            },
+            // Before Go 1.18, no fuzz targets.
+            Analysis {
+                tests: vec![func("_test", "TestA")],
+                import_path: "example.com/pkg".to_string(),
+                import_test: true,
+                need_test: true,
+                is_go1_18: false,
+                ..Default::default()
+            },
+        ]
+    }
+
+    /// `generate_testmain`'s output is pinned to `GO_TESTMAIN_FORMAT_VERSION`.
+    ///
+    /// The version is what keys the generated testmain (the def hash is
+    /// otherwise the golist input and the mode), so output that changes
+    /// without a bump is served stale from a cache, local or remote, that an
+    /// older heph filled. Asserting the pair means a change to the output
+    /// fails here until the version moves with it; then update both.
+    #[test]
+    fn go_testmain_format_golden() {
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        for analysis in golden_analyses() {
+            let out = generate_testmain(&analysis);
+            hasher.update(&(out.len() as u64).to_le_bytes());
+            hasher.update(out.as_bytes());
+        }
+        assert_eq!(
+            (
+                crate::plugingo::driver_testmain::GO_TESTMAIN_FORMAT_VERSION,
+                format!("{:016x}", hasher.digest())
+            ),
+            (2, "559328466f420d53".to_string()),
+            "the generated testmain changed: bump GO_TESTMAIN_FORMAT_VERSION and \
+             update this pair together"
+        );
+    }
+
+    /// D16's guard is in every testmain, called before `testing.MainStart`, and
+    /// names the binary by its import path (`_test` for the external package
+    /// alone), never a heph address.
+    #[test]
+    fn testmain_guards_a_run_filter_that_matches_nothing() {
+        let [both, with_main, xtest_only, pre_118]: [Analysis; 4] =
+            golden_analyses().try_into().expect("four golden analyses");
+
+        for (analysis, binary) in [
+            (&both, "example.com/pkg"),
+            (&with_main, "example.com/pkg"),
+            (&xtest_only, "example.com/pkg_test"),
+            (&pre_118, "example.com/pkg"),
+        ] {
+            let out = generate_testmain(analysis);
+            let call = format!("\thephCheckRun({binary:?})\n");
+            let call_at = out.find(&call).expect("the guard is called");
+            let start_at = out.find("testing.MainStart(").expect("MainStart");
+            assert!(call_at < start_at, "the guard runs before MainStart");
+            assert!(out.contains("heph: -test.run matched no test in \" + binary"));
+            assert!(out.contains("os.Exit(1)"));
+            assert!(out.contains("range tests"));
+            assert!(out.contains("range examples"));
+        }
+        // Fuzz targets are matched only where the slice exists.
+        assert!(generate_testmain(&both).contains("range fuzzTargets"));
+        assert!(!generate_testmain(&pre_118).contains("fuzzTargets"));
+        // Benchmarks are never matched: `-test.run` does not select them.
+        assert!(!generate_testmain(&both).contains("range benchmarks"));
+    }
+
+    /// The attach pattern plugin-go declares for its test entrypoints
+    /// ("What plugin-go declares"): an editor runs it per line, without
+    /// multi-line mode.
+    const ATTACH_PATTERN: &str =
+        r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
+
+    /// The names the attach pattern finds in `src`, line by line.
+    fn pattern_names(src: &str) -> Vec<String> {
+        let re = regex::Regex::new(ATTACH_PATTERN).expect("the attach pattern compiles");
+        src.lines()
+            .filter_map(|line| re.captures(line))
+            .filter_map(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+            .collect()
+    }
+
+    /// The names the testmain generator's scan registers as tests or fuzz
+    /// targets in `src` (what `-test.run` can select), in source order.
+    fn scan_names(src: &str) -> Vec<String> {
+        let partial = process_reader("_test", src.as_bytes()).expect("scan");
+        let mut found: Vec<(usize, String)> = partial
+            .tests
+            .into_iter()
+            .chain(partial.fuzz_targets)
+            .map(|f| {
+                let at = src
+                    .find(&format!("func {}(", f.name))
+                    .or_else(|| src.find(&format!("func {} (", f.name)))
+                    .expect("a scanned name is in the source");
+                (at, f.name)
+            })
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Where the two agree. Every documented divergence has its own test below.
+    #[test]
+    fn plugin_go_pattern_agrees_with_testmain_scan() {
+        let corpus = r#"package pkg
+
+import "testing"
+
+func TestA(t *testing.T) {}
+func Test(t *testing.T) {}
+func Test_underscore(t *testing.T) {}
+func Test1(t *testing.T) {}
+func TestTabs(	t	*testing.T) {}
+func TestSpaced( t *testing.T) {}
+func TestBlank(_ *testing.T) {}
+func TestTrailing(t *testing.T) { // a trailing comment
+}
+func TestMain(t *testing.T) {}
+func FuzzA(f *testing.F) {}
+func Fuzz(f *testing.F) {}
+
+// Neither: not a test by name, type, position or kind.
+func Testlower(t *testing.T) {}
+func TestMainM(m *testing.M) {}
+func helper(t *testing.T) {}
+func BenchmarkA(b *testing.B) {}
+func TestWithB(b *testing.B) {}
+func (s *suite) TestMethod(t *testing.T) {}
+	func TestIndented(t *testing.T) {}
+// func TestLineCommented(t *testing.T) {}
+/* func TestBlockOneLine(t *testing.T) {} */
+var _ = "func TestInString(t *testing.T) {}"
+"#;
+        let scanned = scan_names(corpus);
+        assert_eq!(
+            scanned,
+            [
+                "TestA",
+                "Test",
+                "Test_underscore",
+                "Test1",
+                "TestTabs",
+                "TestSpaced",
+                "TestBlank",
+                "TestTrailing",
+                "TestMain",
+                "FuzzA",
+                "Fuzz",
+            ],
+            "the corpus is what the scan finds"
+        );
+        assert_eq!(pattern_names(corpus), scanned);
+    }
+
+    #[test]
+    fn pattern_diverges_on_a_non_ascii_name() {
+        // Go's rule (and the scan's) is "the rune after the prefix is not
+        // lowercase"; the pattern only knows ASCII.
+        let src = "func TestÉté(t *testing.T) {}\n";
+        assert_eq!(scan_names(src), ["TestÉté"]);
+        assert!(pattern_names(src).is_empty());
+        // A lowercase non-ASCII rune is no test for either.
+        let src = "func Testé(t *testing.T) {}\n";
+        assert!(scan_names(src).is_empty());
+        assert!(pattern_names(src).is_empty());
+    }
+
+    #[test]
+    fn pattern_diverges_on_an_aliased_testing_import() {
+        // `*T` without `testing.` (a dot import): the scan accepts any `*T`,
+        // the pattern wants `*testing.T`.
+        let src = "func TestDot(t *T) {}\n";
+        assert_eq!(scan_names(src), ["TestDot"]);
+        assert!(pattern_names(src).is_empty());
+        // A named alias (`tt "testing"`) is missed by both: the scan never
+        // puts it in the testmain, so no filter can select it either.
+        let src = "func TestAlias(t *tt.T) {}\n";
+        assert!(scan_names(src).is_empty());
+        assert!(pattern_names(src).is_empty());
+    }
+
+    #[test]
+    fn pattern_diverges_on_a_prefix_with_the_wrong_type() {
+        // The pattern takes `T` or `F` for either prefix; the scan pairs
+        // `Test` with `*testing.T` and `Fuzz` with `*testing.F`.
+        for (src, name) in [
+            ("func TestX(f *testing.F) {}\n", "TestX"),
+            ("func FuzzX(t *testing.T) {}\n", "FuzzX"),
+        ] {
+            assert!(scan_names(src).is_empty(), "{src}");
+            assert_eq!(pattern_names(src), [name], "{src}");
+        }
+    }
+
+    #[test]
+    fn pattern_diverges_on_testing_tb() {
+        // `*testing.TB` is not a test signature for `go test` either; the scan
+        // takes it (`*testing.T` is a prefix of it), the pattern does not.
+        let src = "func TestTB(t *testing.TB) {}\n";
+        assert_eq!(scan_names(src), ["TestTB"]);
+        assert!(pattern_names(src).is_empty());
+    }
+
+    #[test]
+    fn pattern_diverges_on_a_multi_line_signature() {
+        // The parameter on its own line: missed by both (the scan sees no type
+        // on the `func` line, the pattern no `)` after it), so never in the
+        // testmain.
+        let src = "func TestWrapped(\n\tt *testing.T,\n) {}\n";
+        assert!(scan_names(src).is_empty());
+        assert!(pattern_names(src).is_empty());
+        // The opposite shape: the type on the `func` line, more after it.
+        let src = "func TestTwoParams(t *testing.T,\n\tx int) {}\n";
+        assert_eq!(scan_names(src), ["TestTwoParams"]);
+        assert!(pattern_names(src).is_empty());
+    }
+
+    #[test]
+    fn pattern_diverges_inside_a_multi_line_block_comment() {
+        let src = "/*\nfunc TestCommented(t *testing.T) {}\n*/\n";
+        assert!(scan_names(src).is_empty());
+        assert_eq!(pattern_names(src), ["TestCommented"]);
+    }
+
+    #[test]
+    fn pattern_diverges_inside_a_multi_line_raw_string() {
+        let src = "var src = `\nfunc TestInRaw(t *testing.T) {}\n`\n";
+        assert!(scan_names(src).is_empty());
+        assert_eq!(pattern_names(src), ["TestInRaw"]);
+    }
+
+    #[test]
+    fn pattern_diverges_on_an_unnamed_parameter_or_a_space_before_it() {
+        // Both valid Go `go test` accepts and gofmt keeps (the unnamed
+        // parameter) or rewrites (the space); the pattern wants `name *type`
+        // right after the name.
+        for (src, name) in [
+            ("func TestUnnamed(*testing.T) {}\n", "TestUnnamed"),
+            ("func TestSpace (t *testing.T) {}\n", "TestSpace"),
+        ] {
+            assert_eq!(scan_names(src), [name], "{src}");
+            assert!(pattern_names(src).is_empty(), "{src}");
+        }
     }
 }
