@@ -21,6 +21,7 @@ mod common;
 
 mod approval_gate;
 mod archive;
+mod attached_targets;
 mod blame;
 mod buildfile_checks;
 mod cache_load;
