@@ -888,6 +888,9 @@ mod tests {
             })
             .expect("register");
         let engine = Arc::new(engine);
+        // Registration reads the schema once to refuse a reserved option name;
+        // what is measured here is the per-spec walk after it.
+        let registered = calls.load(Ordering::SeqCst);
 
         let spec = |cfg: HashMap<String, Value>| crate::engine::provider::TargetSpec {
             addr: hmodel::htaddr::parse_addr("//auth:t").expect("addr"),
@@ -903,14 +906,18 @@ mod tests {
                 "counting",
             )
             .expect("no refs");
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "schema built for nothing");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            registered,
+            "schema built for nothing"
+        );
 
         // One that does carry a reference still consults it — the gate skips the
         // lookup, it does not remove it.
         engine
             .deferred_refs(&spec(cfg(&[("run", s("${read://infra:v}"))])), "counting")
             .expect("a reference");
-        assert!(calls.load(Ordering::SeqCst) >= 1);
+        assert!(calls.load(Ordering::SeqCst) > registered);
     }
 
     #[test]
