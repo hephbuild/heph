@@ -143,8 +143,13 @@ fn inspect_deps_marks_the_missing_dep() {
     assert_eq!(
         rows,
         [
-            serde_json::json!({"ref": "//p:abc", "missing": null}),
-            serde_json::json!({"ref": "//p:missing", "missing": "no target `missing` in package //p"}),
+            serde_json::json!({"ref": "//p:abc", "missing": null, "origin": "deps", "hashed": true}),
+            serde_json::json!({
+                "ref": "//p:missing",
+                "missing": "no target `missing` in package //p",
+                "origin": "deps",
+                "hashed": true,
+            }),
         ],
         "{}",
         describe(&out)

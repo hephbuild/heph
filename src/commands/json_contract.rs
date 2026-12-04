@@ -438,6 +438,7 @@ mod tests {
             "ExplainStep" => Derived(auth::ExplainStep::__OUTPUT_SHAPE),
             "State" => Derived(auth::State::__OUTPUT_SHAPE),
             "StateRow" => Derived(inspect::states::StateRow::__OUTPUT_SHAPE),
+            "DepOrigin" => Derived(inspect::deps::DepOrigin::__OUTPUT_SHAPE),
             "BlockedOn" => Derived(session::BlockedOn::__OUTPUT_SHAPE),
             "SessionState" => Derived(session::SessionState::__OUTPUT_SHAPE),
             "Progress" => Derived(session::list::Progress::__OUTPUT_SHAPE),

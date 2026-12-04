@@ -559,6 +559,11 @@ them.
 |---|---|
 | `ref` | the input's reference: the target, with its output group and filters when it names any (`//pkg:name\|out`) |
 | `missing` | why the ref resolves to no target (`no target `x` in package //p`); null when it resolves. Its wording is not contract: branch on null |
+| `origin` | where the target declared the input: the option it is listed in (`deps`, `runtime_deps`, `hash_deps`, `tools`, `scratch`, `credentials`, `runner`) or the reference it came from (`read` for `${read://…}`, `src` for `${src://…}`, `runtime_read` for `${runtime_read://…}`); null when the driver did not say. New values come without notice |
+| `hashed` | whether the input's content reaches the target's cache key: false for a `${runtime_read://…}` reference, whose value is read only when the target runs, and for a credential |
+
+The text output (one ref per line) is unchanged; `origin` and `hashed` are in
+the JSON only.
 
 A target with a declared dep that does not exist still lists its deps: the
 list holds every ref of the target's own def, with `missing` set on each that

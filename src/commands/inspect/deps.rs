@@ -11,6 +11,7 @@ use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
 use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::driver::TargetAddr;
+use crate::engine::driver::targetdef::{Input, InputOrigin};
 use crate::engine::error::TargetNotFoundError;
 use crate::hmemoizer::downcast_chain_ref;
 use crate::tui::{self, LogSink};
@@ -42,6 +43,61 @@ pub struct DepRow<'a> {
     /// null when it resolves. Set only when one of them is missing, and the
     /// command then exits 1.
     missing: Option<&'a str>,
+    /// Where the target declared the input: the option it is listed in
+    /// (`deps`, `tools`, …) or the reference it came from (`read` for
+    /// `${read://…}`, `runtime_read` for `${runtime_read://…}`); null when
+    /// the driver did not say.
+    origin: Option<DepOrigin>,
+    /// Whether the input's content reaches the target's cache key. False for
+    /// a `${runtime_read://…}` reference, whose value is read at run and
+    /// never hashed, and for a credential.
+    hashed: bool,
+}
+
+impl<'a> DepRow<'a> {
+    fn new(input: &'a Input, missing: Option<&'a str>) -> Self {
+        Self {
+            r#ref: &input.r#ref,
+            missing,
+            origin: DepOrigin::of(input.origin),
+            hashed: input.hashed,
+        }
+    }
+}
+
+/// [`InputOrigin`] as `inspect deps --json` spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum DepOrigin {
+    Deps,
+    RuntimeDeps,
+    HashDeps,
+    Tools,
+    Scratch,
+    Credentials,
+    Read,
+    Src,
+    Runner,
+    RuntimeRead,
+}
+
+impl DepOrigin {
+    /// Exhaustive, so a new [`InputOrigin`] cannot reach the JSON unnamed.
+    fn of(origin: InputOrigin) -> Option<Self> {
+        Some(match origin {
+            InputOrigin::Unspecified => return None,
+            InputOrigin::Deps => Self::Deps,
+            InputOrigin::RuntimeDeps => Self::RuntimeDeps,
+            InputOrigin::HashDeps => Self::HashDeps,
+            InputOrigin::Tools => Self::Tools,
+            InputOrigin::Scratch => Self::Scratch,
+            InputOrigin::Credentials => Self::Credentials,
+            InputOrigin::Read => Self::Read,
+            InputOrigin::Src => Self::Src,
+            InputOrigin::Runner => Self::Runner,
+            InputOrigin::RuntimeRead => Self::RuntimeRead,
+        })
+    }
 }
 
 pub fn execute(
@@ -101,10 +157,11 @@ async fn execute_async(
                 res => res,
             };
             crate::commands::errors::finalize(&ctx, &rs, res, None, |def| {
-                let rows = def.target_def.inputs.iter().map(|input| DepRow {
-                    r#ref: &input.r#ref,
-                    missing: None,
-                });
+                let rows = def
+                    .target_def
+                    .inputs
+                    .iter()
+                    .map(|input| DepRow::new(input, None));
                 if json.enabled() {
                     return json.list_iter(rows, &cancelled);
                 }
@@ -151,10 +208,7 @@ async fn marking_missing(
         .inputs
         .iter()
         .zip(&missing)
-        .map(|(input, m)| DepRow {
-            r#ref: &input.r#ref,
-            missing: m.as_ref().map(|m| m.message.as_str()),
-        });
+        .map(|(input, m)| DepRow::new(input, m.as_ref().map(|m| m.message.as_str())));
     let cancelled = || rs.ctoken().is_cancelled();
     crate::tui::paused!(ctx, {
         if json.enabled() {
@@ -192,6 +246,8 @@ mod tests {
         output::check_keys(&DepRow {
             r#ref: &r#ref,
             missing: Some("no target `b` in package //a"),
+            origin: Some(DepOrigin::RuntimeRead),
+            hashed: false,
         })
         .unwrap();
     }

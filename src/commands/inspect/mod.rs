@@ -1,5 +1,5 @@
 mod def;
-mod deps;
+pub(crate) mod deps;
 mod deps_explorer;
 pub mod failure;
 mod functions;
