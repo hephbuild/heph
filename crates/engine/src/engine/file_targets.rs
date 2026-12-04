@@ -190,14 +190,14 @@ impl Engine {
     }
 
     /// What a change to the root-relative file `rel` invalidates: every
-    /// package for a `.star` file or the config file (either can change any
-    /// package's targets), else the package of its directory.
+    /// package for the config file (it can change any package's targets),
+    /// else the package of its directory. A file only a provider knows can
+    /// change every package (a buildfile's loaded module) is that
+    /// provider's to name: its caller calls
+    /// [`Engine::invalidate_all_packages`] too.
     pub fn invalidate_changed(&self, rel: &str) {
         let name = rel.rsplit_once('/').map_or(rel, |(_, n)| n);
-        if name.ends_with(".star")
-            || name == hconfig::CONFIG_FILE_NAME
-            || name == hconfig::CONFIG_FILE_NAME_LEGACY
-        {
+        if name == hconfig::CONFIG_FILE_NAME || name == hconfig::CONFIG_FILE_NAME_LEGACY {
             self.invalidate_all_packages();
         } else {
             let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);

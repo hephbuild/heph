@@ -94,7 +94,9 @@ pub trait LspEngine: Send + Sync {
     }
     /// The root-relative file `rel` was created, deleted, or (for a BUILD,
     /// `.star` or config file) changed: drop what [`Self::file_targets`]
-    /// cached about the packages it can change.
+    /// cached about its package (every package for the config file). A
+    /// caller that knows the file can change every package (a loaded
+    /// module) calls [`Self::invalidate_all_packages`] too.
     fn invalidate_changed(&self, rel: &str) {
         let _unused = rel;
     }

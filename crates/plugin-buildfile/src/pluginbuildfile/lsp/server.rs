@@ -835,6 +835,8 @@ impl Server<'_> {
         let listing = self.backend.context.listing();
         let name = rel.rsplit_once('/').map_or(rel.as_str(), |(_, n)| n);
         if changes_every_listing(name) {
+            // The engine knows the config file, not this plugin's modules.
+            self.shared.engine.invalidate_all_packages();
             listing.clear();
         } else {
             listing.saved(&handlers::pkg_of(&self.shared.root, path));
