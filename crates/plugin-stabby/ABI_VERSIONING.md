@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.23.0` = `>=0.23.0, <0.24.0`), compared as semver. A plugin
+   pre-1.0, `^0.24.0` = `>=0.24.0, <0.25.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -241,6 +241,16 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.24.0** (break, wire) — attached targets. `GetResponse.meta` (2, a
+  `TargetMeta`: doc, params with optional defaults, attach entries as
+  declared, debug, listed args), `ListedFacts.attach_hint` (4) and `family`
+  (5), `DeclaredTarget`'s `doc`/`params`/`attach`/`debug` (7–10) and
+  `SchemaField.deferred` (5). The host rebuilds a plugin's meta as its
+  declaration and checks it at decode with the check BUILD evaluation runs;
+  an invalid one fails the `get` naming the target. A break rather than a
+  patch: an old host would skip `meta` and run a family as an ordinary
+  target. `MIN_PLUGIN_ABI` rises to 0.24.0 and every plugin is rebuilt —
+  BREAKING for third-party plugins.
 - **0.23.0** (break, wire semantics) — `${runtime_read://pkg:name}`. The
   wire gains `INPUT_ORIGIN_RUNTIME_READ` (10), display only (an older peer
   reads it as `UNSPECIFIED`). The break is the reference kind itself: each
