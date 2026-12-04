@@ -349,7 +349,13 @@ impl Engine {
                 });
                 continue;
             }
-            let def = if facts.has_codegen().is_some() {
+            // A family has no def (I2): `get_def` refuses it, so its listed
+            // `has_codegen` goes unchecked, like any other unresolved def.
+            let family = spec
+                .meta
+                .as_deref()
+                .is_some_and(hplugin::provider::TargetMeta::is_family);
+            let def = if facts.has_codegen().is_some() && !family {
                 match skip_unresolvable(addr, Arc::clone(&self).get_def(Arc::clone(rs), addr).await)
                 {
                     Ok(def) => def,
