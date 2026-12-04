@@ -109,6 +109,8 @@ struct Attached {
 
 #[derive(Clone, Copy)]
 enum Fail {
+    /// A bug in the resolver: the thread answering dies.
+    Panic,
     /// The request's fault: `InvalidParams`.
     Refused,
     /// The engine's: `RequestFailed`.
@@ -448,6 +450,10 @@ impl LspEngine for FakeEngine {
     /// The canned rows of the query's file, as the engine's resolver would
     /// answer them for `heph inspect file --json`: every row through
     /// [`row_json`], the one rendering the lens arguments share.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "`Fail::Panic` stands in for a resolver that panics"
+    )]
     fn file_targets(&self, query: FileTargetsQuery) -> Result<FileTargetsAnswer, FileTargetsError> {
         self.attached
             .queries
@@ -458,7 +464,9 @@ impl LspEngine for FakeEngine {
         if let Some(gate) = gate {
             gate.wait();
         }
-        match *self.attached.fail.lock().expect("attached lock") {
+        let fail = *self.attached.fail.lock().expect("attached lock");
+        match fail {
+            Some(Fail::Panic) => panic!("the resolver panicked (on purpose)"),
             Some(Fail::Refused) => {
                 return Err(FileTargetsError::Refused(format!(
                     "`{}` is a directory, not a file",
@@ -5372,6 +5380,15 @@ fn lsp_file_targets_contract() {
         .expect_err("failed");
     assert_eq!(err.code, REQUEST_FAILED, "{err:?}");
     assert!(err.message.contains("failed to list"), "{err:?}");
+
+    // A resolver that panics still answers: the client never waits forever.
+    lsp.attached.set_fail(Some(Fail::Panic));
+    let err = lsp
+        .request_raw("heph/fileTargets", json!({"uri": uri}))
+        .response_result
+        .expect_err("panicked");
+    assert_eq!(err.code, REQUEST_FAILED, "{err:?}");
+    assert!(err.message.contains("panicked"), "{err:?}");
 }
 
 /// `go/pay/BUILD` for the doc surfaces: a family with a doc, a param and an
