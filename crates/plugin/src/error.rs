@@ -219,9 +219,75 @@ pub struct FamilyUnbound {
     pub addr: Addr,
     /// The required params it binds no value for, in name order; never empty.
     pub missing: Vec<hmodel::htaddr::ParamName>,
-    /// The paths and globs its `attach` entries name, sorted: where its
+    /// The paths and globs its `attach` entries name, relative to the
+    /// workspace root (as `heph inspect file` takes them), sorted: where its
     /// values come from.
     pub attach: Vec<String>,
+    /// One of [`attach`](Self::attach) that names a single file rather than
+    /// a glob, for the `heph inspect file` hint; `None` when every entry is
+    /// a glob.
+    pub example: Option<String>,
+}
+
+/// How a [`FamilyUnbound`] hint tells its reader to bind a param.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindForm {
+    /// In the address, `//p:fam@test=<value>`: what any reader can use — a
+    /// dependent's `deps`, `heph inspect`, a `--json` consumer.
+    Address,
+    /// With `heph run --param test=<value> //p:fam`: for the address a
+    /// `heph run` itself requested, the one command with `--param`.
+    RunParam,
+}
+
+impl FamilyUnbound {
+    /// The hints a refusal of this family carries, in `form`: how to bind
+    /// its missing params, then where their values come from. A pure
+    /// function of the refusal, so a reader that knows more of its context
+    /// (`heph run`, for the address it requested) replaces the whole list
+    /// with [`BindForm::RunParam`]'s.
+    pub fn hints(&self, form: BindForm) -> Vec<crate::diagnostic::Hint> {
+        use crate::diagnostic::{Hint, HintKind};
+        let addr = self.addr.format();
+        let mut bind = String::from("give it one: ");
+        match form {
+            BindForm::Address => {
+                bind.push_str(&addr);
+                for (i, name) in self.missing.iter().enumerate() {
+                    let sep = if i == 0 && self.addr.args.is_empty() {
+                        '@'
+                    } else {
+                        ','
+                    };
+                    bind.push(sep);
+                    bind.push_str(name.as_str());
+                    bind.push_str("=<value>");
+                }
+            }
+            BindForm::RunParam => {
+                bind.push_str("heph run");
+                for name in &self.missing {
+                    bind.push_str(" --param ");
+                    bind.push_str(name.as_str());
+                    bind.push_str("=<value>");
+                }
+                bind.push(' ');
+                bind.push_str(&addr);
+            }
+        }
+        let mut hints = vec![Hint::new(HintKind::Other, bind)];
+        if !self.attach.is_empty() {
+            let file = self.example.as_deref().unwrap_or("<file>");
+            hints.push(Hint::new(
+                HintKind::Other,
+                format!(
+                    "its values come from {} (heph inspect file {file} lists them)",
+                    self.attach.join(", ")
+                ),
+            ));
+        }
+        hints
+    }
 }
 
 impl fmt::Display for FamilyUnbound {

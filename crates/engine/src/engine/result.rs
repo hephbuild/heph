@@ -2635,6 +2635,15 @@ fn culprit_record(
     if let Culprit::Target(c) = culprit {
         record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
     }
+    // A family `heph run` requested itself is told to bind with `--param`;
+    // a dependency on one keeps the address form its dependent can write.
+    if rs.run_param()
+        && culprit.target() == Some(entry)
+        && let Some(f) = crate::engine::params::refusal::<hplugin::error::FamilyUnbound>(e)
+        && f.addr == *entry
+    {
+        record.diagnostic.hints = f.hints(hplugin::error::BindForm::RunParam);
+    }
     record.path = path.iter().map(Addr::format).collect();
     if record.diagnostic.location.is_none()
         && let Culprit::Target(c) = culprit

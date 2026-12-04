@@ -977,6 +977,10 @@ pub struct RequestStateData {
     /// request sees it, and a [`hash_only`](Self::hash_only) request — which is
     /// a separate `RequestStateData` — never does.
     selection: std::sync::OnceLock<Selection>,
+    /// The front end binds params with `--param` (`heph run`): a family it
+    /// requested unbound is told to take one that way, rather than in its
+    /// address. See [`RequestState::offer_run_param`].
+    run_param: std::sync::atomic::AtomicBool,
     /// `--shell=ADDR`: the one target of this request that is entered instead of
     /// run, and the terminal handed to it. See [`ShellTarget`].
     ///
@@ -2215,6 +2219,26 @@ impl RequestState {
         self.data.shell.as_ref()
     }
 
+    /// The front end binds params with `--param` (`heph run`, before it
+    /// resolves anything): a family this request requested unbound gets a
+    /// `heph run --param` hint in its record, where every other reader gets
+    /// the address form ([`FamilyUnbound::hints`]). Only the hint's words
+    /// change; nothing resolves differently.
+    ///
+    /// [`FamilyUnbound::hints`]: hplugin::error::FamilyUnbound::hints
+    pub fn offer_run_param(&self) {
+        self.data
+            .run_param
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// See [`offer_run_param`](Self::offer_run_param).
+    pub(crate) fn run_param(&self) -> bool {
+        self.data
+            .run_param
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Hands a cloned sender to `emit_scope`'s drop-guard.
     pub(crate) fn events_sender(&self) -> Option<crate::engine::event::EventSender> {
         self.data.events.clone()
@@ -2740,6 +2764,7 @@ impl Engine {
             approval,
             hash_only,
             selection: std::sync::OnceLock::new(),
+            run_param: std::sync::atomic::AtomicBool::new(false),
             shell,
             deferred_trims: DeferredTrims {
                 engine: Arc::downgrade(self),
