@@ -103,7 +103,7 @@ fn split_filters(rest: &str) -> Vec<String> {
 /// escaped glob, reads differently.
 fn filter_list_start(v: &str) -> Option<usize> {
     let name_start = v.find(':')?;
-    let bracket = v.rfind('[')?;
+    let bracket = unquoted(v).filter(|&(_, b)| b == b'[').last()?.0;
     if bracket < name_start {
         return None;
     }
@@ -113,6 +113,31 @@ fn filter_list_start(v: &str) -> Option<usize> {
     )]
     let escaped = v[..bracket].ends_with('\\');
     (!escaped).then_some(bracket)
+}
+
+/// The `|` and `[` bytes of `v` outside a quoted arg value, with their byte
+/// offsets. A value is quoted exactly when a `"` follows its `=`
+/// (`@test="A|B"`, `@i="arr[0]"`); its separators are its own, never the
+/// address's output selector or filter list.
+fn unquoted(v: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let bytes = v.as_bytes();
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while let Some(&b) = bytes.get(i) {
+            let at = i;
+            i += 1;
+            match b {
+                b'"' if at > 0 && bytes.get(at - 1) == Some(&b'=') => {
+                    // An unclosed quote runs to the end: the address parser
+                    // reports it.
+                    i = htaddr::quoted_span_end(v, at).unwrap_or(bytes.len());
+                }
+                b'|' | b'[' => return Some((at, b)),
+                _ => {}
+            }
+        }
+        None
+    })
 }
 
 impl TargetAddr {
@@ -133,19 +158,23 @@ impl TargetAddr {
             (v, vec![])
         };
 
-        let parts: Vec<&str> = v.split('|').collect();
-        match parts[..] {
-            [v] => Ok(TargetAddr {
+        let mut pipes = unquoted(v).filter(|&(_, b)| b == b'|').map(|(at, _)| at);
+        match (pipes.next(), pipes.next()) {
+            (None, _) => Ok(TargetAddr {
                 r#ref: htaddr::parse_addr_with_base(v, base)?,
                 output: None,
                 filters,
             }),
-            [addr, out] => Ok(TargetAddr {
-                r#ref: htaddr::parse_addr_with_base(addr, base)?,
-                output: Some(out.parse()?),
-                filters,
-            }),
-            _ => anyhow::bail!("invalid address"),
+            (Some(pipe), None) => {
+                // `pipe` is the offset of an ASCII `|`: a char boundary.
+                let (addr, out) = v.split_at(pipe);
+                Ok(TargetAddr {
+                    r#ref: htaddr::parse_addr_with_base(addr, base)?,
+                    output: Some(out.get(1..).unwrap_or_default().to_owned()),
+                    filters,
+                })
+            }
+            (Some(_), Some(_)) => anyhow::bail!("invalid address"),
         }
     }
 }
@@ -245,6 +274,64 @@ mod tests {
     fn parse_nested_braces_are_balanced_correctly() {
         let t = TargetAddr::parse("//foo:bar[{a,{b,c}},d]", &base()).unwrap();
         assert_eq!(t.filters, vec!["{a,{b,c}}", "d"]);
+    }
+
+    /// `param_value_roundtrips_all_parsers`: the `TargetAddr::parse` (deps)
+    /// and `${src://…}` thirds. Each value prints quoted where it must, and
+    /// reads back whole, with and without an output selector and a filter
+    /// list.
+    #[test]
+    fn param_value_roundtrips_all_parsers() {
+        for v in [
+            "TestCharge",
+            "a\\b",
+            "a,b",
+            "a b",
+            "A|B",
+            "a@b",
+            "a=b",
+            "arr[0]",
+            "[",
+            "]",
+            "{",
+            "}",
+            "a}b{c",
+            "x\\",
+        ] {
+            hmodel::htaddr::ParamValue::new(v).expect("a valid value");
+            let a = Addr::new(
+                PkgBuf::from("p"),
+                "t".to_owned(),
+                std::collections::BTreeMap::from([("test".to_owned(), v.to_owned())]),
+            );
+            for (suffix, output, filters) in [
+                ("", None, vec![]),
+                ("|bin", Some("bin"), vec![]),
+                // A brace in a *filter* still closes a `${src://…}` (it always
+                // has); only a value's braces are quoted.
+                ("[a.go,b.go]", None, vec!["a.go", "b.go"]),
+                ("|bin[x]", Some("bin"), vec!["x"]),
+            ] {
+                let text = format!("{a}{suffix}");
+                let t = TargetAddr::parse(&text, &base()).expect(&text);
+                assert_eq!(t.r#ref, a, "{text}");
+                assert_eq!(t.output.as_deref(), output, "{text}");
+                assert_eq!(t.filters, filters, "{text}");
+                assert_eq!(t.to_string(), text);
+
+                let tmpl = format!("x ${{src:{text}}} y");
+                let pieces = hcore::template::parse(&tmpl).expect(&tmpl);
+                let arg = pieces
+                    .iter()
+                    .find_map(|p| match p {
+                        hcore::template::Piece::Ref(r) => Some(r.arg),
+                        _ => None,
+                    })
+                    .expect("one reference");
+                assert_eq!(arg, text, "{tmpl}");
+                assert_eq!(TargetAddr::parse(arg, &base()).expect(arg), t);
+            }
+        }
     }
 
     #[test]

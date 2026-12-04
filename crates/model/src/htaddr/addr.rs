@@ -165,8 +165,14 @@ impl Display for Addr {
                 }
                 // Quote a value a bare value cannot hold, and escape the quote
                 // and the backslash inside, so every value parses back to
-                // itself (`quoted_value` in parse.rs).
-                if v.is_empty() || v.contains([' ', ',', '|', '"']) {
+                // itself (`quoted_value` in parse.rs). `[`, `]`, `{` and `}`
+                // are quoted too: a bare one would read as a dep's filter list
+                // (`TargetAddr::parse`) or close a `${src://…}` early. So is a
+                // trailing `\`, which would escape a filter list's `[` after it.
+                if v.is_empty()
+                    || v.ends_with('\\')
+                    || v.contains([' ', ',', '|', '"', '[', ']', '{', '}'])
+                {
                     write!(f, "{k}=\"")?;
                     for c in v.chars() {
                         if matches!(c, '"' | '\\') {

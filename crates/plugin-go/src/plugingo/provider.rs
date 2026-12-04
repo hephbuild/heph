@@ -9000,7 +9000,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(
             compute_pkg_src_addrs("lib[x]", &[]).unwrap(),
             [
-                r#"//@heph/fs:glob@e="**/*.go,**/go.mod,**/go.sum",p=lib\[x\]/**/*"#,
+                r#"//@heph/fs:glob@e="**/*.go,**/go.mod,**/go.sum",p="lib\\[x\\]/**/*""#,
                 r#"//@heph/query:query@exclude_provider=go,expr="//lib[x]/... && label(go_src) && tree_output(lib[x])""#,
             ]
         );

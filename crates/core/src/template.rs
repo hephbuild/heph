@@ -256,8 +256,28 @@ fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
     // The first nested reference heph owns, reported once the outer form's
     // extent is known — an unterminated outer is reported as that instead.
     let mut claimed: Option<(usize, usize)> = None;
+    // A reference naming an address (`${src://p:t@test="a}b"}`) may carry a
+    // quoted arg value, whose `}` and `{` are the value's: skipped as the
+    // address parser reads them (`"` after `=`, `\"` and `\\` escaped).
+    let names_addr = [SRC_KIND, READ_KIND].iter().any(|k| {
+        s.get(open + 2..)
+            .and_then(|b| b.strip_prefix(k))
+            .is_some_and(|b| b.starts_with("://"))
+    });
     let mut j = open + 2;
     while let Some(&b) = bytes.get(j) {
+        if names_addr && stack.len() == 1 && b == b'"' && bytes.get(j - 1) == Some(&b'=') {
+            j += 1;
+            while let Some(&q) = bytes.get(j) {
+                match q {
+                    b'"' => break,
+                    b'\\' if matches!(bytes.get(j + 1), Some(b'"' | b'\\')) => j += 2,
+                    _ => j += 1,
+                }
+            }
+            j += 1;
+            continue;
+        }
         match (b, bytes.get(j + 1)) {
             (b'$', Some(&b'$')) => j += 2,
             (b'$', Some(&b'{')) => {
