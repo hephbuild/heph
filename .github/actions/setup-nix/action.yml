@@ -68,24 +68,46 @@ runs:
         gc-max-store-size-linux: 5368709120
         gc-max-store-size-macos: 5368709120
 
+    # From the upstream nixpkgs that devenv.lock already pins (the base of the
+    # devenv-nixpkgs fork the shell uses), not `nixpkgs#devenv`. That
+    # resolves through the registry to the nixpkgs-unstable channel, so every
+    # job downloaded and unpacked the whole channel tarball just to name one
+    # package: 44s on the macOS runner. The locked GitHub tarball is the one
+    # `devenv shell` fetches anyway (3s), and Hydra builds devenv for all
+    # three systems from it.
+    #
+    # Not the root `nixpkgs` input: devenv-nixpkgs patches its source at eval
+    # time (import-from-derivation, 23s). Falls back to the channel if a
+    # devenv-nixpkgs bump renames its `nixpkgs-src` input.
     - name: Install devenv.sh
       shell: bash
-      run: nix profile add nixpkgs#devenv
+      run: |
+        ref=$(jq -er '.nodes[.nodes[.nodes.root.inputs.nixpkgs].inputs["nixpkgs-src"]].locked
+          | "github:\(.owner)/\(.repo)/\(.rev)?narHash=\(.narHash | @uri)"' devenv.lock) || {
+          echo "::warning title=devenv install::devenv.lock has no nixpkgs-src pin; installing from the nixpkgs-unstable channel"
+          ref=nixpkgs
+        }
+        nix profile add "$ref#devenv"
 
     # A restored cache can be partial or corrupt — on macOS the gtar restore
     # itself sometimes aborts mid-extraction ("Failed to restore the cache"),
     # and the store GC can drop a fixed-output source — leaving registered-but-
     # invalid paths. `devenv shell` then hard-fails with "Failed to get drvPath
     # from shell derivation" / "path '/nix/store/…' is not valid" and the job
-    # needs a manual rerun. Repair (re-substitute) the store, then warm the
-    # devenv shell with retries: each failed attempt repairs again and drops the
-    # local devenv eval cache so a poisoned restore self-heals in place. On a
-    # healthy store this is a few seconds and a no-op.
+    # needs a manual rerun. Re-substitute any registered path that is missing,
+    # then warm the devenv shell with retries: each failed attempt repairs
+    # again, this time re-hashing every path's contents, and drops the local
+    # devenv eval cache so a poisoned restore self-heals in place.
+    #
+    # Only the existence check runs up front (under a second). The content
+    # check re-hashes the whole ~5 GB store: 5s on linux, but 82s on the
+    # macOS runner, paid by every healthy job. It runs only once `devenv
+    # shell` has failed, which is how a damaged restore shows itself.
     - name: Repair store + warm devenv shell
       shell: bash
       run: |
         repair() { nix-store --verify --check-contents --repair || true; }
-        repair
+        nix-store --verify --repair || true
         for attempt in 1 2 3; do
           if devenv shell true; then
             exit 0
