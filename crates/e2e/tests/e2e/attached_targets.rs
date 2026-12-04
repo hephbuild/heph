@@ -673,6 +673,84 @@ async fn family_skipped_by_selections() -> anyhow::Result<()> {
         ),
         "entrypoint not refused"
     );
+
+    // A family that is also an entrypoint: the family skip comes first, so a
+    // selection counts it rather than refusing it as an entrypoint.
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "r",
+        r#"
+target(name = "epfam", driver = "bash", run = "echo ${param:test}", labels = ["ide"],
+    entrypoint = True, params = {"test": heph.core.param()})
+target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", labels = ["ide"])
+"#,
+    );
+    let e = &ws.engine;
+    for m in [
+        Matcher::PackagePrefix("".into()),
+        Matcher::Label("ide".to_owned()),
+        Matcher::Package("r".into()),
+    ] {
+        let (res, events) = run_drain_events(e, &m).await;
+        let batch = res.map_err(|e| anyhow::anyhow!("{m:?}: {e:#}"))?;
+        assert!(batch.errors.is_empty(), "{m:?}: {:?}", batch.errors);
+        assert_eq!(batch.families_skipped, 1, "{m:?}");
+        assert_eq!(
+            batch.first_family.as_ref().map(Addr::format).as_deref(),
+            Some("//r:epfam"),
+            "{m:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev.kind, BuildEventKind::FamiliesSkipped { count: 1 })),
+            "{m:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A target whose every param has a default is not a family: a selection
+/// builds it with the defaults and skips nothing, and its bare address builds.
+#[tokio::test]
+async fn family_all_defaults_is_not_a_family() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "dflt", driver = "bash", run = "echo ${param:test} ${param:mode} > $OUT", out = "d.txt",
+    params = {"test": heph.core.param(default = "x"), "mode": heph.core.param(default = "fast")})
+"#,
+    );
+    let e = &ws.engine;
+    assert_eq!(
+        config_of(e, &parse_addr("//p:dflt")?, "run").await?,
+        Some(s("echo x fast > $OUT"))
+    );
+    // Bare, it resolves a def like any target: no `FamilyUnbound`.
+    def_hash_of(e, "//p:dflt").await?;
+    let (res, events) = run_drain_events(e, &Matcher::Package("p".into())).await;
+    let batch = res?;
+    assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+    assert_eq!(batch.families_skipped, 0);
+    assert!(batch.first_family.is_none());
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev.kind, BuildEventKind::FamiliesSkipped { .. }))
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            &ev.kind,
+            BuildEventKind::CacheOutcome { addr, .. } if addr == "//p:dflt"
+        )),
+        "not built"
+    );
+    // A binding overrides a default and stays a member of the same target.
+    assert_eq!(
+        config_of(e, &parse_addr("//p:dflt@mode=slow")?, "run").await?,
+        Some(s("echo x slow > $OUT"))
+    );
     Ok(())
 }
 
