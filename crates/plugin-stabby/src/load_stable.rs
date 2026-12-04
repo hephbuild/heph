@@ -805,7 +805,10 @@ impl Provider for StableRemoteProvider {
             let body = decode_unary(&bytes).map_err(GetError::Other)?;
             match body {
                 Body::GetResp(gr) => Ok(GetResponse {
-                    meta: None,
+                    // Checked here, with BUILD evaluation's own check (I11):
+                    // an invalid meta fails the `get`, naming the target.
+                    meta: convert::target_meta_from_pb(gr.meta.into_option(), &req.addr)
+                        .map_err(GetError::Other)?,
                     target_spec: required_msg(gr.target_spec, "GetResponse.target_spec")
                         .and_then(convert::target_spec_from_pb)
                         .map_err(GetError::Other)?,
@@ -1884,6 +1887,43 @@ mod tests {
             encode_svec(&at(9)).as_slice(),
             "a moved declaration sends the same bytes"
         );
+    }
+
+    /// `parse_request_never_carries_meta` (I1), the wire half: the parse
+    /// request a cdylib driver gets has the request id, the spec and the
+    /// driver's name, and no field for the metadata. Both destructurings are
+    /// exhaustive, so a field added to either `ParseRequest` stops this
+    /// compiling. The spec it carries has no metadata either: `TargetMeta`
+    /// travels on `GetResponse`, which only a provider answers.
+    #[test]
+    fn parse_request_never_carries_meta() {
+        let spec = Arc::new(hplugin::provider::TargetSpec {
+            addr: hmodel::htaddr::Addr::new(PkgBuf::from("p"), "t".into(), Default::default()),
+            driver: "exec".into(),
+            ..Default::default()
+        });
+        let req = ParseRequest {
+            request_id: "r".to_string(),
+            target_spec: Arc::clone(&spec),
+        };
+        let ParseRequest {
+            request_id: _,
+            target_spec: _,
+        } = &req;
+        let wire = parse_request_to_pb(req, "exec");
+        let pb::ParseRequest {
+            request_id: _,
+            target_spec,
+            driver: _,
+            __buffa_unknown_fields: _,
+        } = &wire;
+        assert!(target_spec.as_option().is_some(), "the spec crosses");
+        // Nothing else on the wire: no unknown field a newer host could have
+        // slipped the metadata into.
+        let back =
+            plugin_abi::decode::<pb::ParseRequest>(encode_svec(&wire).as_slice()).expect("decode");
+        assert!(back.__buffa_unknown_fields.is_empty());
+        drop(spec);
     }
 
     fn addr() -> pb::Addr {

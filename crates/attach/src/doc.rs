@@ -100,6 +100,38 @@ impl Doc {
     pub fn body(&self) -> &Arc<str> {
         &self.body
     }
+
+    /// A raw doc that [`Doc::normalize`] turns back into this one, never
+    /// longer than the doc it was normalized from: how a checked doc crosses
+    /// a seam that checks again (the plugin ABI, I11).
+    ///
+    /// The title goes on the first line and the body on the next, which
+    /// normalizes the same as a blank line between them. A title that
+    /// normalizing would strip as a heading marker (an empty one, or `## x`
+    /// left by stripping `# ## x`) gets one `#` marker back. The one doc that
+    /// does not round-trip is one cut at [`MAX_DOC_BYTES`] whose cut dropped
+    /// every unindented body line: normalizing it again dedents the body.
+    pub fn source(&self) -> String {
+        // The same test `normalize` strips a marker by.
+        let unmarked = self.title.trim_start_matches('#');
+        let marker = if self.title.is_empty() {
+            "#"
+        } else if unmarked.len() != self.title.len()
+            && (unmarked.is_empty() || unmarked.starts_with(' '))
+        {
+            "# "
+        } else {
+            ""
+        };
+        let mut out = String::with_capacity(marker.len() + self.title.len() + 1 + self.body.len());
+        out.push_str(marker);
+        out.push_str(&self.title);
+        if !self.body.is_empty() {
+            out.push('\n');
+            out.push_str(&self.body);
+        }
+        out
+    }
 }
 
 /// Python's `inspect.cleandoc`: tabs expanded, the first line's leading
@@ -227,6 +259,35 @@ mod tests {
             let (d, w) = norm(empty);
             assert_eq!(d, None, "{empty:?}");
             assert!(w.is_empty());
+        }
+    }
+
+    /// A normalized doc's `source` normalizes back to it, and is never
+    /// longer than the raw doc it came from: what lets the ABI re-check a
+    /// plugin's doc (I11) without changing it.
+    #[test]
+    fn source_round_trips() {
+        let big = format!("T\n\n{}", "é".repeat(MAX_DOC_BYTES));
+        let long = "é".repeat(200);
+        for raw in [
+            "Run test",
+            "Run test\n\n    One test.\n      Indented more.\n    Back.",
+            "Title\nmore\n\n\nafter blanks",
+            "## Run test\n\nbody",
+            "# ## Run test",
+            "### ##",
+            "#tag\nbody",
+            "#\n\nonly a body",
+            "  \tTabbed\n\t\tx\n\t  y",
+            long.as_str(),
+            big.as_str(),
+        ] {
+            let (d, _) = norm(raw);
+            let d = d.expect("a doc");
+            let src = d.source();
+            assert!(src.len() <= raw.len(), "{raw:?} grew to {src:?}");
+            let (again, _) = norm(&src);
+            assert_eq!(again.as_ref(), Some(&d), "{raw:?} via {src:?}");
         }
     }
 }

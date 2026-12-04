@@ -284,6 +284,31 @@ impl TargetMeta {
     pub fn attach_hint(&self) -> Vec<String> {
         attach_hint(&self.attach)
     }
+
+    /// The declaration [`TargetMeta::check`] turns back into this meta: how
+    /// a checked meta crosses a seam that checks it again (the plugin ABI,
+    /// I11). Params come in name order, and the doc as [`Doc::source`].
+    pub fn to_decl(&self) -> MetaDecl {
+        MetaDecl {
+            doc: self.doc.as_ref().map(Doc::source),
+            params: self
+                .params
+                .iter()
+                .map(|(n, d)| {
+                    (
+                        n.as_str().to_owned(),
+                        d.default.as_ref().map(|v| v.as_str().to_owned()),
+                    )
+                })
+                .collect(),
+            attach: self.attach.iter().map(AttachEntry::to_decl).collect(),
+            debug: self
+                .debug
+                .as_ref()
+                .map(|d| (d.protocol.to_string(), d.port.as_str().to_owned())),
+            listed_args: self.listed_args.iter().map(|a| a.to_string()).collect(),
+        }
+    }
 }
 
 /// [`TargetMeta::attach_hint`] for `entries`, for a provider that has them
@@ -510,5 +535,37 @@ mod tests {
         assert!(!hint_covers(&s(&["*_test.go"]), &m.attach));
         assert!(!hint_covers(&s(&["*.go", "*.sql"]), &m.attach));
         assert!(hint_covers(&[], &[]));
+    }
+
+    /// `to_decl` is what checks back into the same meta: every field, every
+    /// entry kind, a bind template and a param default.
+    #[test]
+    fn to_decl_round_trips() {
+        let m = meta(MetaDecl {
+            doc: Some("  Run one test\n\n    Under the race detector.".into()),
+            params: params(&[("test", None), ("port", Some("41234")), ("a", None)]),
+            attach: vec![
+                AttachDecl::file("main.go"),
+                AttachDecl {
+                    files: vec!["db/seed.sql".into()],
+                    line: Some(3),
+                    ..AttachDecl::default()
+                },
+                AttachDecl {
+                    files: vec!["*_test.go".into(), "sub/**/*_test.go".into()],
+                    pattern: Some(r"^func (Test\w*)\(".into()),
+                    bind: [
+                        ("test".to_owned(), "^{symbol}$".to_owned()),
+                        ("a".to_owned(), "{file}".to_owned()),
+                    ]
+                    .into(),
+                    ..AttachDecl::default()
+                },
+            ],
+            debug: Some(("dap".into(), "port".into())),
+            listed_args: vec!["v".into()],
+        })
+        .expect("ok");
+        assert_eq!(TargetMeta::check(&m.to_decl()).expect("ok").meta, Some(m));
     }
 }

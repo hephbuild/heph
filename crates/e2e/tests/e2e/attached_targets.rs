@@ -968,3 +968,116 @@ fn param_conflict() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// The bash driver, keeping every `ParseRequest` it receives.
+struct RecordsParse {
+    bash: heph::pluginexec::Driver,
+    seen: Arc<std::sync::Mutex<Vec<Arc<hplugin::provider::TargetSpec>>>>,
+}
+
+#[async_trait::async_trait]
+impl heph::engine::driver_managed::ManagedDriver for RecordsParse {
+    fn config(
+        &self,
+        _req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        Ok(hplugin::driver::ConfigResponse {
+            name: "recparse".to_owned(),
+        })
+    }
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        heph::engine::driver_managed::ManagedDriver::schema(&self.bash)
+    }
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        // Exhaustive: a field added to `ParseRequest` stops this compiling,
+        // so the metadata cannot start reaching drivers unnoticed.
+        let hplugin::driver::ParseRequest {
+            request_id: _,
+            target_spec,
+        } = &req;
+        self.seen
+            .lock()
+            .map_err(|_poisoned| anyhow::anyhow!("recording lock poisoned"))?
+            .push(Arc::clone(target_spec));
+        heph::engine::driver_managed::ManagedDriver::parse(&self.bash, req, ctoken).await
+    }
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        heph::engine::driver_managed::ManagedDriver::apply_transitive(&self.bash, req, ctoken).await
+    }
+    async fn run<'a, 'io>(
+        &self,
+        req: heph::engine::driver_managed::ManagedRunRequest<'a, 'io>,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<heph::engine::driver_managed::ManagedRunResponse> {
+        heph::engine::driver_managed::ManagedDriver::run(&self.bash, req, ctoken).await
+    }
+}
+
+/// `parse_request_never_carries_meta` (I1), the engine half: a driver
+/// receives the spec and nothing else. `ParseRequest` has no field for the
+/// metadata (`RecordsParse::parse`'s destructuring stops compiling if one is
+/// added), and
+/// the spec a recording driver sees carries none of it in its config either,
+/// although the provider answered every field of it. The wire half is
+/// `plugin-abi`'s `parse_request_never_carries_meta`.
+#[tokio::test]
+async fn parse_request_never_carries_meta() -> anyhow::Result<()> {
+    let target = heph::pluginstatictarget::Target {
+        addr: "//p:t".to_owned(),
+        driver: "recparse".to_owned(),
+        run: Some("echo ok > $OUT".to_owned()),
+        out: std::collections::HashMap::from([(String::new(), vec!["o.txt".to_owned()])]),
+        ..Default::default()
+    };
+    let meta = TargetMeta::check(&MetaDecl {
+        doc: Some("Run it\n\nWith a body.".to_owned()),
+        params: vec![("port".to_owned(), Some("2345".to_owned()))],
+        attach: vec![hplugin::provider::AttachDecl::file("x.txt")],
+        debug: Some(("dap".to_owned(), "port".to_owned())),
+        ..MetaDecl::default()
+    })?
+    .meta
+    .expect("declares something");
+    let provider = FaultProvider::new(
+        vec![target],
+        Faults {
+            meta: vec![(parse_addr("//p:t")?, Arc::new(meta))],
+            ..Faults::default()
+        },
+    )?;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(move |_| Box::new(provider))
+        .with_managed_driver(Box::new(RecordsParse {
+            bash: heph::pluginexec::Driver::new_bash(),
+            seen: Arc::clone(&seen),
+        }))
+        .build()?;
+    let addr = parse_addr("//p:t")?;
+    let spec = Arc::clone(&pws.engine)
+        .get_spec(pws.engine.new_state(), &addr)
+        .await?;
+    assert!(spec.meta.is_some(), "the provider's meta resolved");
+    def_hash(&pws.engine, &addr).await?;
+
+    let seen = seen
+        .lock()
+        .map_err(|_poisoned| anyhow::anyhow!("recording lock poisoned"))?;
+    assert_eq!(seen.len(), 1, "one parse");
+    let target_spec = &seen[0];
+    for key in ["doc", "params", "attach", "debug"] {
+        assert!(
+            !target_spec.config.contains_key(key),
+            "the driver saw `{key}` in its spec"
+        );
+    }
+    Ok(())
+}
