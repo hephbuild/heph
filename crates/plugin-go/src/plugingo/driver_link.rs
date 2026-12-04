@@ -239,24 +239,6 @@ impl Hash for GoLinkDef {
     }
 }
 
-/// Refuse a link flag that relies on command substitution (`$(…)` or a
-/// backtick): flags are argv, so nothing would run it, and the old `$(cat
-/// $SRC_…)` stamp would reach the linker as literal text. Variables (`$VAR`,
-/// `${VAR}`) are not refused: they pass through literally.
-pub(crate) fn check_link_flag(flag: &str) -> anyhow::Result<()> {
-    if flag.contains("$(") || flag.contains('`') {
-        anyhow::bail!(
-            "link flag {flag:?} uses command substitution, which `{}` never runs: each flag \
-             entry is passed to `go tool link` as one argument, as written. To stamp a value \
-             another target produces, name the target in the flag instead: \
-             `${{read://pkg:name}}` keys the link on its content, `${{runtime_read://pkg:name}}` \
-             does not, e.g. [\"-X\", \"main.version=${{read://pkg:name}}\"]",
-            listed::DRIVER_LINK
-        );
-    }
-    Ok(())
-}
-
 /// The single dep of `group`, parsed against `pkg`; an error when the group
 /// does not hold exactly one.
 fn single_dep(
@@ -296,10 +278,6 @@ impl ManagedDriver for GoLinkDriver {
     ) -> anyhow::Result<ParseResponse> {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLinkSpec::from(&req.target_spec.config).context("parse go.link config")?;
-
-        for (i, flag) in spec.flags.iter().enumerate() {
-            check_link_flag(flag.raw()).with_context(|| format!("`flags` entry {i}"))?;
-        }
 
         // The SDK is read-only, staged once and hardlinked in; archives and
         // `link.deps` files are staged as they are.
@@ -1316,35 +1294,6 @@ mod tests {
             .err()
             .expect("the link fails");
         assert!(!format!("{e:#}").contains("main.v=1"), "{e:#}");
-    }
-
-    /// L3: command substitution is refused with the rewrite; variables and
-    /// references pass.
-    #[tokio::test]
-    async fn check_link_flag_refuses_only_command_substitution() {
-        for bad in ["main.v=$(cat $SRC_X)", "main.v=`cat v`", "$(date)"] {
-            let e = check_link_flag(bad).expect_err(bad);
-            let said = e.to_string();
-            assert!(said.contains("${read://pkg:name}"), "{said}");
-            assert!(said.contains(bad), "{said}");
-        }
-        for ok in [
-            "-X",
-            "main.v=$VERSION",
-            "main.v=${VAR}",
-            "main.v=${read://a:b}",
-            "main.v=${runtime_read://a:b}",
-            "-extldflags=-static -pie",
-            "main.v=\"quoted\"",
-        ] {
-            check_link_flag(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
-        }
-        // At parse, naming the entry.
-        let e = try_parse(spec(1, &["-X", "main.v=$(cat $SRC_X)"]))
-            .await
-            .err()
-            .expect("refused at parse");
-        assert!(format!("{e:#}").contains("entry 1"), "{e:#}");
     }
 
     /// Each lib group and the main group name exactly one archive.

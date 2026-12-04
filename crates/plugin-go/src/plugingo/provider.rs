@@ -1770,10 +1770,10 @@ fn extend_link_deps(out: &mut BTreeMap<String, Vec<String>>, v: &Value) -> anyho
 /// ancestor. Applicable states accumulate (shallow->deep), so a recursive
 /// ancestor's flags/deps combine with the package's own.
 ///
-/// Refused here, each with its rewrite: a flag using command substitution
-/// ([`driver_link::check_link_flag`]), a `deps` group named like one of the
-/// plugin's own ([`driver_link::check_link_group`]), and `runtime_deps`, which
-/// never reached the binary at run time.
+/// Flags are kept as written: each entry is one linker argument. Refused here,
+/// each with its rewrite: a `deps` group named like one of the plugin's own
+/// ([`driver_link::check_link_group`]), and `runtime_deps`, which never reached
+/// the binary at run time.
 fn pick_link(states: &[State], addr_pkg: &str) -> anyhow::Result<target_bin::LinkConfig> {
     let mut out = target_bin::LinkConfig::default();
     for state in applicable_states(states, addr_pkg, "link") {
@@ -1801,9 +1801,6 @@ fn pick_link(states: &[State], addr_pkg: &str) -> anyhow::Result<target_bin::Lin
         }
         if let Some(v) = link_map.get("flags") {
             let flags = parse_strings(v).context("parsing link flags from go provider_state")?;
-            for flag in &flags {
-                driver_link::check_link_flag(flag).context("go provider_state `link.flags`")?;
-            }
             out.flags.extend(flags);
         }
         if let Some(v) = link_map.get("deps") {
@@ -8226,10 +8223,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// L3: command substitution in a link flag is refused with the rewrite;
-    /// variables, deferred references and embedded spaces pass as written.
+    /// Link flags are argv: shell syntax, deferred references and embedded
+    /// spaces are kept exactly as written, one entry per argument.
     #[test]
-    fn link_flags_with_command_substitution_are_refused() {
+    fn link_flags_pass_through_as_written() {
         let flags = |fs: &[&str]| {
             vec![state_with_link_map(
                 "foo",
@@ -8239,18 +8236,11 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 )],
             )]
         };
-        for bad in ["main.version=$(cat $SRC_X)", "main.version=`cat VERSION`"] {
-            let err = format!("{:#}", pick_link(&flags(&["-X", bad]), "foo").unwrap_err());
-            assert!(err.contains("command substitution"), "{bad}: {err}");
-            assert!(err.contains(&format!("{bad:?}")), "names the entry: {err}");
-            assert!(
-                err.contains("${read://pkg:name}") && err.contains("${runtime_read://pkg:name}"),
-                "gives the rewrite: {err}"
-            );
-        }
         let ok = [
             "main.v=$VERSION",
             "main.v=${VAR}",
+            "main.v=$(cat VERSION)",
+            "main.v=`cat VERSION`",
             "main.v=${read://pkg:version}",
             "main.v=${runtime_read://pkg:version}",
             "-extldflags=-static -pie",

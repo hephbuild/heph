@@ -114,10 +114,6 @@ fn parse_raw(name: &str, v: &Value) -> anyhow::Result<RawVariant> {
         None => None,
     };
     let ldflags = opt_list("ldflags")?;
-    for flag in ldflags.iter().flatten() {
-        crate::plugingo::driver_link::check_link_flag(flag)
-            .with_context(|| format!("go variant `{name}`: `ldflags`"))?;
-    }
     Ok(RawVariant {
         goos: opt_str("goos")?,
         goarch: opt_str("goarch")?,
@@ -531,26 +527,6 @@ mod tests {
         assert_eq!(f.goexperiment, vec!["arenas"]);
         assert_eq!(f.gcflags, vec!["-l", "-N"]); // order preserved
         assert_eq!(f.ldflags, vec!["-s", "-w"]);
-    }
-
-    /// L3: a variant's `ldflags` reach `go tool link` as argv too, so command
-    /// substitution there is refused at parse, naming the variant.
-    #[test]
-    fn ldflags_with_command_substitution_are_refused() {
-        let st = go_state(
-            "",
-            &[(
-                "release",
-                variant_val(&[
-                    ("goos", s("linux")),
-                    ("goarch", s("arm64")),
-                    ("ldflags", list(&["-X", "main.v=$(cat VERSION)"])),
-                ]),
-            )],
-        );
-        let err = format!("{:#}", variant_in_state(&st, "release").unwrap_err());
-        assert!(err.contains("go variant `release`: `ldflags`"), "{err}");
-        assert!(err.contains("command substitution"), "{err}");
     }
 
     #[test]
