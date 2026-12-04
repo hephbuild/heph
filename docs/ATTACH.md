@@ -184,6 +184,14 @@ go/payments/charge_test.go — 6 targets
   the root), each target with attach entries there and why it did or did not
   attach, each pattern's match count, and, when rows run entrypoints, the
   cached command that reproduces what CI runs.
+- A file whose name is not UTF-8 cannot be named by a client, so nothing
+  attaches to it. `--explain` lists those in the directory the file's name
+  was looked up in (`explain.non_utf8_names` in the JSON, root-relative,
+  each invalid byte written `\xNN`).
+- When two entries of one directory differ only in case, a path spelled
+  exactly as one of them resolves to it, and any other spelling is
+  ambiguous and resolves to no file (on a case-insensitive filesystem such
+  a pair cannot exist).
 
 | `--explain` reason | Meaning |
 | --- | --- |

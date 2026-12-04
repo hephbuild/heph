@@ -109,6 +109,10 @@ pub struct Explain {
     pub targets: Vec<ExplainTarget>,
     /// Every pattern scanned, with its matches in this file.
     pub patterns: Vec<PatternCount>,
+    /// The entries of the directory the file's name was looked up in whose
+    /// names are not UTF-8, root-relative, each invalid byte as `\xNN`,
+    /// sorted. No client can name such a file, so nothing attaches to it.
+    pub non_utf8_names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -218,8 +222,9 @@ impl Engine {
     ) -> anyhow::Result<FileTargets> {
         let comps = client_components(file)?;
         let root = self.cfg.root.clone();
-        let on_disk = hcore::blocking::run(move || resolve_on_disk(&root, &comps)).await;
+        let on_disk = hcore::blocking::run(move || resolve_on_disk(&root, &comps, explain)).await;
         let file = on_disk.rel;
+        let non_utf8_names = on_disk.non_utf8;
         match on_disk.kind {
             Kind::Dir => return Err(FileTargetsRefused::Directory { path: file }.into()),
             Kind::Missing if text.is_none() => {
@@ -500,6 +505,7 @@ impl Engine {
                 owners: owners.clone(),
                 targets,
                 patterns: scan.as_deref().map(pattern_counts).unwrap_or_default(),
+                non_utf8_names,
             }
         });
         Ok(FileTargets {
@@ -771,6 +777,8 @@ enum Kind {
 struct OnDisk {
     rel: String,
     kind: Kind,
+    /// With `explain`: [`Explain::non_utf8_names`].
+    non_utf8: Vec<String>,
 }
 
 /// Each component resolved to its directory entry (D17): the exact name when
@@ -778,13 +786,34 @@ struct OnDisk {
 /// directory listing on every OS, so a case-insensitive filesystem gives the
 /// entry's own spelling too. From the first component that resolves to
 /// nothing, the client's spelling is kept and the file is missing.
-fn resolve_on_disk(root: &Path, comps: &[String]) -> OnDisk {
+///
+/// With `explain`, the directory the last component was looked up in is read
+/// in full, and its entries that are not UTF-8 are kept, root-relative.
+fn resolve_on_disk(root: &Path, comps: &[String], explain: bool) -> OnDisk {
     let mut dir = root.to_path_buf();
     let mut out: Vec<String> = Vec::with_capacity(comps.len());
     let mut found = true;
+    let mut non_utf8 = Vec::new();
     for c in comps {
         if found {
-            match entry_name(&dir, c) {
+            let mut names = Vec::new();
+            let entry = entry_name(&dir, c, explain.then_some(&mut names));
+            if explain {
+                // Only the last directory read: the one the file's own name
+                // was (or failed to be) found in.
+                let prefix = out.join("/");
+                non_utf8 = names
+                    .iter()
+                    .map(|n| {
+                        if prefix.is_empty() {
+                            n.clone()
+                        } else {
+                            format!("{prefix}/{n}")
+                        }
+                    })
+                    .collect();
+            }
+            match entry {
                 Some(name) => {
                     dir.push(&name);
                     out.push(name);
@@ -795,6 +824,7 @@ fn resolve_on_disk(root: &Path, comps: &[String]) -> OnDisk {
         }
         out.push(c.clone());
     }
+    non_utf8.sort_unstable();
     let kind = if !found {
         Kind::Missing
     } else {
@@ -807,26 +837,66 @@ fn resolve_on_disk(root: &Path, comps: &[String]) -> OnDisk {
     OnDisk {
         rel: out.join("/"),
         kind,
+        non_utf8,
     }
 }
 
-fn entry_name(dir: &Path, name: &str) -> Option<String> {
+/// `dir`'s entry for `name`: the exact one, else the one entry equal to it
+/// ignoring case; `None` when two or more are (ambiguous) or none is. A name
+/// that is not UTF-8 is never one: no client can spell it. With `non_utf8`,
+/// the whole directory is read and each such name is pushed, escaped
+/// ([`escape_name`]).
+fn entry_name(dir: &Path, name: &str, non_utf8: Option<&mut Vec<String>>) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
+    pick_entry(entries.flatten().map(|e| e.file_name()), name, non_utf8)
+}
+
+/// [`entry_name`] over a directory's entry names, apart from the
+/// filesystem: what can exist differs between filesystems (APFS refuses a
+/// non-UTF-8 name and folds case by default), the choice does not.
+fn pick_entry(
+    entries: impl Iterator<Item = std::ffi::OsString>,
+    name: &str,
+    mut non_utf8: Option<&mut Vec<String>>,
+) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
     let lower = name.to_lowercase();
+    let mut exact: Option<String> = None;
     let mut folded: Option<String> = None;
     let mut ambiguous = false;
-    for entry in entries.flatten() {
-        let os = entry.file_name();
-        let Some(n) = os.to_str() else { continue };
+    for os in entries {
+        let Some(n) = os.to_str() else {
+            if let Some(names) = non_utf8.as_deref_mut() {
+                names.push(escape_name(os.as_bytes()));
+            }
+            continue;
+        };
         if n == name {
-            return Some(n.to_owned());
-        }
-        if n.to_lowercase() == lower {
+            if non_utf8.is_none() {
+                return Some(n.to_owned());
+            }
+            exact = Some(n.to_owned());
+        } else if n.to_lowercase() == lower {
             ambiguous |= folded.is_some();
             folded = Some(n.to_owned());
         }
     }
+    if exact.is_some() {
+        return exact;
+    }
     if ambiguous { None } else { folded }
+}
+
+/// A file name for display: its UTF-8 runs as they are, each other byte as
+/// `\xNN`.
+fn escape_name(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 8);
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        // An invalid byte is never ASCII, so this is always `\xNN`.
+        out.extend(chunk.invalid().escape_ascii().map(char::from));
+    }
+    out
 }
 
 /// A candidate: a listed target the file's hint check let through.
@@ -1127,6 +1197,64 @@ mod tests {
         cache.invalidate_package(&present);
         assert!(cache.get(&present).is_none());
         assert_eq!(cache.len(), before - 1);
+    }
+
+    /// The directory-entry choice on names no default macOS filesystem can
+    /// hold (a non-UTF-8 name, two names differing only in case), so it is
+    /// exercised on every OS; `crates/e2e`'s `attach_non_utf8_names` and
+    /// `attach_on_disk_names_case_fold_ambiguous` run it on disk where the
+    /// filesystem allows.
+    #[test]
+    fn pick_entry_names() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let dir = |names: &[&[u8]]| -> Vec<OsString> {
+            names
+                .iter()
+                .map(|n| OsString::from_vec(n.to_vec()))
+                .collect()
+        };
+        let pick = |names: &[&[u8]], name: &str, explain: bool| {
+            let mut non_utf8 = Vec::new();
+            let got = pick_entry(
+                dir(names).into_iter(),
+                name,
+                explain.then_some(&mut non_utf8),
+            );
+            (got, non_utf8)
+        };
+        let fold: &[&[u8]] = &[b"Foo_test.go", b"foo_test.go", b"caf\xe9_test.go"];
+
+        // Exact wins over a case-folded twin, explained or not.
+        for explain in [false, true] {
+            assert_eq!(
+                pick(fold, "foo_test.go", explain).0.as_deref(),
+                Some("foo_test.go")
+            );
+            assert_eq!(
+                pick(fold, "Foo_test.go", explain).0.as_deref(),
+                Some("Foo_test.go")
+            );
+            // Two fold to it: ambiguous, so none.
+            assert_eq!(pick(fold, "FOO_test.go", explain).0, None);
+        }
+        // One folds to it: that one.
+        assert_eq!(
+            pick(&[b"Foo_test.go"], "FOO_TEST.go", false).0.as_deref(),
+            Some("Foo_test.go")
+        );
+
+        // A non-UTF-8 name is never chosen, not even for a lossy spelling;
+        // explained, it is named escaped, whatever the exact match's position.
+        assert_eq!(
+            pick(fold, "caf\u{FFFD}_test.go", true),
+            (None, vec![r"caf\xe9_test.go".to_owned()])
+        );
+        let (got, names) = pick(&[b"a_test.go", b"\xff\xfe", b"b\x80c"], "a_test.go", true);
+        assert_eq!(got.as_deref(), Some("a_test.go"));
+        assert_eq!(names, [r"\xff\xfe", r"b\x80c"]);
+        // Not explained: nothing collected.
+        assert_eq!(pick(fold, "caf\u{FFFD}_test.go", false), (None, Vec::new()));
     }
 
     #[test]

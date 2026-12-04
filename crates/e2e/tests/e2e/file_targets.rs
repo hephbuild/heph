@@ -16,7 +16,7 @@ use hcore::hmemoizer::downcast_chain_ref;
 use heph::engine::discovery::Stage;
 use heph::engine::error::{CancelledError, is_cancelled};
 use heph::engine::fault_provider::{FactsFn, FaultProvider, Faults};
-use heph::engine::{Engine, ExplainReason, FileTargets, Skipped};
+use heph::engine::{Engine, ExplainReason, FileTargets, FileTargetsRefused, Skipped};
 use heph::htaddr::{Addr, parse_addr};
 use heph::htmatcher::{ListedFacts, Matcher};
 use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta};
@@ -380,6 +380,122 @@ target(name = "lit", driver = "bash", run = "echo l > $OUT", out = "l", attach =
     let exact = resolve(&ws.engine, "p/Foo_test.go", None, None).await?;
     assert_eq!(exact.file, ft.file);
     assert_eq!(addrs(&exact.rows), addrs(&ft.rows));
+    assert_eq!(non_utf8_names(&ft), Vec::<String>::new());
+    Ok(())
+}
+
+fn non_utf8_names(ft: &FileTargets) -> Vec<String> {
+    ft.explain
+        .as_ref()
+        .map(|e| e.non_utf8_names.clone())
+        .unwrap_or_default()
+}
+
+/// Two entries differing only in case (D17): a path spelled exactly as one
+/// resolves to it; any other spelling is ambiguous, so the file is missing
+/// and keeps the client's spelling. The behavior is the same on every OS;
+/// only whether such a pair can exist differs (not on a case-insensitive
+/// filesystem, macOS's default), and there the test has nothing to run.
+#[tokio::test]
+async fn attach_on_disk_names_case_fold_ambiguous() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "lower", driver = "bash", run = "echo l > $OUT", out = "l", attach = ["foo_test.go"])
+target(name = "upper", driver = "bash", run = "echo u > $OUT", out = "u", attach = ["Foo_test.go"])
+"#,
+    );
+    ws.write_file("p/Foo_test.go", "package p\n");
+    ws.write_file("p/foo_test.go", "package p\n");
+    let names: Vec<String> = std::fs::read_dir(ws.dir.path().join("p"))?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.eq_ignore_ascii_case("foo_test.go"))
+        .collect();
+    if names.len() < 2 {
+        eprintln!(
+            "skipping attach_on_disk_names_case_fold_ambiguous: the filesystem folds case, so the pair cannot exist"
+        );
+        return Ok(());
+    }
+
+    for (spelled, want) in [
+        ("p/foo_test.go", "//p:lower"),
+        ("p/Foo_test.go", "//p:upper"),
+    ] {
+        let ft = resolve(&ws.engine, spelled, None, None).await?;
+        assert_eq!(ft.file, spelled);
+        assert_eq!(addrs(&ft.rows), [want], "{spelled}");
+    }
+
+    let err = resolve(&ws.engine, "p/FOO_test.go", None, None)
+        .await
+        .expect_err("ambiguous: missing");
+    assert!(
+        matches!(
+            err.downcast_ref::<FileTargetsRefused>(),
+            Some(FileTargetsRefused::Missing { path }) if path == "p/FOO_test.go"
+        ),
+        "{err:#}"
+    );
+    // With a buffer, it is answered under the client's spelling, which no
+    // entry matches.
+    let ft = resolve(&ws.engine, "p/FOO_test.go", Some("package p\n"), None).await?;
+    assert_eq!(ft.file, "p/FOO_test.go");
+    assert!(ft.rows.is_empty(), "{:?}", addrs(&ft.rows));
+    assert_eq!(reason(&ft, "//p:lower"), Some(ExplainReason::GlobNoMatch));
+    assert_eq!(reason(&ft, "//p:upper"), Some(ExplainReason::GlobNoMatch));
+    Ok(())
+}
+
+/// A file name that is not UTF-8 is never matched (no client can name it),
+/// and `--explain` names it, escaped. The behavior is the same on every OS;
+/// only whether such a name can exist differs (APFS, macOS's default,
+/// refuses it), and there the test has nothing to run.
+#[tokio::test]
+async fn attach_non_utf8_names() -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"target(name = "t", driver = "bash", run = "echo t > $OUT", out = "t", attach = ["*_test.go"])"#,
+    );
+    ws.write_file("p/a_test.go", "package p\n");
+    let raw = std::ffi::OsStr::from_bytes(b"caf\xe9_test.go");
+    if let Err(err) = std::fs::write(ws.dir.path().join("p").join(raw), "package p\n") {
+        eprintln!(
+            "skipping attach_non_utf8_names: the filesystem refuses a non-UTF-8 name ({err})"
+        );
+        return Ok(());
+    }
+
+    // A sibling's explain names it; it does not take part in matching.
+    let ft = resolve(&ws.engine, "p/a_test.go", None, None).await?;
+    assert_eq!(addrs(&ft.rows), ["//p:t"]);
+    assert_eq!(non_utf8_names(&ft), [r"p/caf\xe9_test.go"]);
+
+    // A client's lossy spelling of it resolves to no file: with a buffer it
+    // is answered under that spelling, and explain names the real entry.
+    let lossy = "p/caf\u{FFFD}_test.go";
+    let err = resolve(&ws.engine, lossy, None, None)
+        .await
+        .expect_err("missing");
+    assert!(
+        matches!(
+            err.downcast_ref::<FileTargetsRefused>(),
+            Some(FileTargetsRefused::Missing { .. })
+        ),
+        "{err:#}"
+    );
+    let ft = resolve(&ws.engine, lossy, Some("package p\n"), None).await?;
+    assert_eq!(ft.file, lossy);
+    assert_eq!(non_utf8_names(&ft), [r"p/caf\xe9_test.go"]);
+
+    // Without --explain, nothing is collected.
+    let ft = Arc::clone(&ws.engine)
+        .file_targets(ws.engine.new_state(), "p/a_test.go", None, None, false)
+        .await?;
+    assert!(ft.explain.is_none());
     Ok(())
 }
 
