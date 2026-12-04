@@ -22,7 +22,6 @@ use crate::engine::Engine;
 use crate::engine::discovery::Discovery;
 use crate::engine::driver::targetdef::path::{CodegenMode, Content};
 use crate::engine::gitignore::content_to_pattern;
-use crate::engine::query::skip_unresolvable;
 use crate::engine::request_state::RequestState;
 use hbuiltins::pluginfs;
 use hmodel::htaddr::Addr;
@@ -107,8 +106,8 @@ impl Engine {
                 // per-platform variants resolved only as in-context deps)
                 // produces no tree output. The helper rather than a `query_*`
                 // stream: the fan-out below reports *every* failure, and a stream
-                // stops at the first.
-                let Some(def) = skip_unresolvable(&addr, engine.get_def(rs, &addr).await)? else {
+                // stops at the first. A family has no def, so no output either.
+                let Some(def) = engine.walk_def(rs, &addr).await? else {
                     return Ok((addr, Vec::new()));
                 };
                 let paths: Vec<(String, String)> = def

@@ -597,6 +597,15 @@ async fn resolved_match(
     match crate::engine::matcher_spec::match_spec(m, &spec) {
         MatchResult::MatchYes => Ok(true),
         MatchResult::MatchNo => Ok(false),
+        // A family has no def to decide on (I2), as in `Engine::query`.
+        MatchResult::MatchShrug
+            if spec
+                .meta
+                .as_deref()
+                .is_some_and(hplugin::provider::TargetMeta::is_family) =>
+        {
+            Ok(false)
+        }
         MatchResult::MatchShrug => {
             let def = match Arc::clone(engine).get_def(spec_rs, addr).await {
                 Ok(def) => def,

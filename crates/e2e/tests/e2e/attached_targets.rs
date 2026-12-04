@@ -496,6 +496,11 @@ async fn result_err(e: &Arc<Engine>, addr: &str) -> anyhow::Error {
 async fn family_unbound_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file("p", FAMILIES);
+    // The edge `${src://…}` declares inline is a dep like any other.
+    ws.write_build_file(
+        "q",
+        r#"target(name = "src", driver = "bash", run = "cat ${src://p:fam} > $OUT", out = "s.txt")"#,
+    );
     let e = &ws.engine;
     let check = |err: &anyhow::Error| {
         let f = heph::engine::refusal::<FamilyUnbound>(err)
@@ -510,6 +515,17 @@ async fn family_unbound_refused() -> anyhow::Result<()> {
     check(&def_hash_of(e, "//p:fam").await.expect_err("get_def"));
     check(&result_err(e, "//p:fam").await);
     check(&result_err(e, "//p:user").await);
+    check(&result_err(e, "//q:src").await);
+
+    // `heph run` of an entrypoint goes through `invoke`, which resolves the
+    // def before it asks whether there is an entrypoint to run.
+    let req = heph::engine::InvokeRequest::new(parse_addr("//p:fam")?, ws.dir.path(), Vec::new());
+    check(
+        &Arc::clone(e)
+            .invoke(e.new_state(), req)
+            .await
+            .expect_err("invoke refused"),
+    );
 
     // The record the CLI's `--json` reads carries it typed.
     let rs = e.new_state();
@@ -630,5 +646,139 @@ async fn family_skipped_by_selections() -> anyhow::Result<()> {
         ),
         "entrypoint not refused"
     );
+    Ok(())
+}
+
+/// The addrs a walk selects, formatted and sorted.
+async fn walked(e: &Arc<Engine>, m: &Matcher) -> anyhow::Result<Vec<String>> {
+    use futures::TryStreamExt as _;
+    let addrs: Vec<Addr> = Arc::clone(e)
+        .query(e.new_state(), m, heph::engine::Discovery::Complete)
+        .try_collect()
+        .await?;
+    let mut out: Vec<String> = addrs.iter().map(Addr::format).collect();
+    out.sort();
+    Ok(out)
+}
+
+/// A walk that resolves defs skips a family, which has none (I2): `heph
+/// validate` reports nothing about it, the codegen walks pass over it, a
+/// query on a def fact (`tree_output`) leaves it out, on the selection walk
+/// and on a query target's, and the listed-fact check does not resolve its
+/// def to check a listed `has_codegen`.
+#[tokio::test]
+async fn def_walks_skip_families() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    // Without the target that depends on the family: its dep is a real
+    // failure, and `family_unbound_refused` covers it.
+    let build: Vec<&str> = FAMILIES
+        .lines()
+        .filter(|l| !l.contains(r#"name = "user""#))
+        .collect();
+    ws.write_build_file("p", &build.join("\n"));
+
+    // `heph validate`: the link check, the codegen overlap and gitignore
+    // walks and the listed-fact check.
+    let validated = heph::commands::validate::validate_engine_at(
+        Arc::clone(&ws.engine),
+        ws.dir.path(),
+        heph::pluginbuildfile::ShadowedChecks::default(),
+    )
+    .await?;
+    assert!(
+        validated.view.problems.is_empty(),
+        "{:#?}",
+        validated.view.problems
+    );
+    assert_eq!(validated.text, None);
+
+    // A codegen target beside the family, which validate would want in the
+    // `.gitignore`: the walks below find it and nothing else.
+    ws.write_build_file(
+        "g",
+        r#"target(name = "gen", driver = "bash", run = "echo g > $OUT", out = "gen.txt", codegen = "copy")"#,
+    );
+    let e = &ws.reopen()?;
+
+    // The scoped codegen walks run the user's matcher, which names the family.
+    let all = Matcher::PackagePrefix("".into());
+    assert!(
+        Arc::clone(e)
+            .codegen_copy_overlaps(e.new_state(), &all, heph::engine::Discovery::Complete)
+            .await?
+            .is_empty()
+    );
+    let copy = Arc::clone(e)
+        .codegen_copy_targets(
+            e.new_state(),
+            &all,
+            heph::engine::Discovery::Complete,
+            false,
+        )
+        .await?;
+    assert!(copy.failed.is_empty());
+    assert_eq!(
+        copy.targets
+            .iter()
+            .map(|(a, _)| a.format())
+            .collect::<Vec<_>>(),
+        ["//g:gen"]
+    );
+
+    // A def-fact matcher: the selection walk and a query target's walk.
+    let tree = Matcher::TreeOutputTo("".into());
+    assert_eq!(walked(e, &tree).await?, ["//g:gen"]);
+    let q = parse_addr(&format!(
+        "//{}:q@expr=tree_output()",
+        heph::pluginquery::PACKAGE
+    ))?;
+    Arc::clone(e).get_def(e.new_state(), &q).await?;
+    // The family stays visible to a query that reads no def fact.
+    assert!(
+        walked(e, &Matcher::Label("ide".to_owned()))
+            .await?
+            .contains(&"//p:fam".to_owned())
+    );
+
+    // The listed-fact check over a provider that lists `has_codegen` for a
+    // family: nothing to compare it with, so nothing resolved or reported.
+    let target = heph::pluginstatictarget::Target {
+        addr: "//f:fam".to_owned(),
+        driver: "bash".to_owned(),
+        run: Some("echo ${param:test} > $OUT".to_owned()),
+        ..Default::default()
+    };
+    let meta = TargetMeta::check(&MetaDecl {
+        params: vec![("test".to_owned(), None)],
+        ..MetaDecl::default()
+    })?
+    .meta
+    .expect("declares params");
+    let provider = FaultProvider::new(
+        vec![target],
+        Faults {
+            meta: vec![(parse_addr("//f:fam")?, Arc::new(meta))],
+            listed_facts: Some(heph::engine::fault_provider::FactsFn::new(|_, _| {
+                Some(
+                    heph::htmatcher::ListedFacts::default()
+                        .with_has_codegen(false)
+                        .with_family(true),
+                )
+            })),
+            ..Faults::default()
+        },
+    )?;
+    let fws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(move |_| Box::new(provider))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .build()?;
+    let found = Arc::clone(&fws.engine)
+        .listed_fact_mismatches(
+            fws.engine.new_state(),
+            &all,
+            heph::engine::Discovery::Complete,
+        )
+        .await?;
+    assert!(found.is_empty(), "{found:?}");
     Ok(())
 }

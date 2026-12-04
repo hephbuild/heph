@@ -969,6 +969,28 @@ impl Engine {
         Ok(self.resolve_existing(rs, gaps, &addr).await?.map(|_| addr))
     }
 
+    /// A def walk's `get_def`: `None` for a candidate that does not resolve
+    /// standalone ([`skip_unresolvable`]) and for a family (I2), which has no
+    /// def to walk — `get_def` would refuse it with `FamilyUnbound`, and a
+    /// walk over a selection is no request to bind one. `heph validate`'s
+    /// link check and the codegen walks resolve defs through this.
+    ///
+    /// A spec that fails to resolve is left to `get_def`, so the error a
+    /// walk reports is the one it reported before families existed.
+    pub async fn walk_def(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<Option<Arc<crate::engine::result::ExtendedTargetDef>>> {
+        if let Ok(spec) = Arc::clone(&self).get_spec(Arc::clone(&rs), addr).await
+            && spec.meta.as_deref().is_some_and(TargetMeta::is_family)
+        {
+            tracing::debug!(addr = %addr.format(), "family skipped by a def walk");
+            return Ok(None);
+        }
+        skip_unresolvable(addr, self.get_def(rs, addr).await)
+    }
+
     /// [`Engine::confirm_exists`], with the spec it resolved.
     async fn resolve_existing(
         self: Arc<Self>,
