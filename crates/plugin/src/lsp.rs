@@ -53,9 +53,11 @@ pub trait LspEngine: Send + Sync {
     /// seconds. The caller runs it on a thread that has entered a tokio
     /// runtime and is not one of its workers: the walk spawns on it.
     fn list_packages(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
-    /// The names of the targets every provider lists in `package` (no leading
-    /// `//`), sorted and deduped: what `heph query //<package>:` would print
-    /// (for `//pkg:` completion and the document symbols). Reads the files on
-    /// disk. Same blocking contract as [`Self::list_packages`].
+    /// The names of the targets in `package` (no leading `//`) that resolve,
+    /// sorted and deduped: what `heph query //<package>:` would print, less
+    /// any candidate a provider lists but its `get` declines (for `//pkg:`
+    /// completion, the document symbols and `heph/packageTargets`). Costs a
+    /// spec resolution per listed target. Reads the files on disk. Same
+    /// blocking contract as [`Self::list_packages`].
     fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>>;
 }
