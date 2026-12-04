@@ -252,6 +252,105 @@ async fn explicit_addr_not_found_still_errors() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// #731: a package selection drops a listed phantom like a label selection
+/// does — not built, not an error, not announced — with fail-fast on and off,
+/// and for `//a/...` and `//a:*` alike. Go lists `build` for every variant of
+/// a library package and declines the ones it will not build.
+#[tokio::test]
+async fn package_selection_drops_phantoms() -> anyhow::Result<()> {
+    use heph::htpkg::PkgBuf;
+    for fail_fast in [true, false] {
+        for m in [
+            Matcher::PackagePrefix(PkgBuf::from("a")),
+            Matcher::Package(PkgBuf::from("a")),
+        ] {
+            let (ws, _) = workspace(
+                vec![bash("//a:real", &[])],
+                Faults {
+                    vanished: vec![(parse_addr("//a:ghost")?, strings(&[]))],
+                    ..Default::default()
+                },
+            )?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let rs = ws.engine.new_state_with_events(fail_fast, Some(tx));
+            let batch = Arc::clone(&ws.engine)
+                .result(
+                    rs.clone(),
+                    &m,
+                    OutputMatcher::All,
+                    &ResultOptions::default(),
+                )
+                .await?;
+            drop(rs);
+            let mut events = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+            assert!(
+                batch.errors.is_empty(),
+                "{m:?} fail_fast={fail_fast}: {:?}",
+                batch.errors
+            );
+            assert_eq!(built(&events), vec!["//a:real"], "{m:?}");
+            assert_eq!(matched(&events), vec!["//a:real"], "{m:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A phantom named outright inside a larger selection is still an error: the
+/// package branch sweeping it in too does not make it optional.
+#[tokio::test]
+async fn named_phantom_in_a_selection_still_errors() -> anyhow::Result<()> {
+    use heph::htpkg::PkgBuf;
+    let ghost = parse_addr("//a:ghost")?;
+    let (ws, _) = workspace(
+        vec![bash("//a:real", &[])],
+        Faults {
+            vanished: vec![(ghost.clone(), strings(&[]))],
+            ..Default::default()
+        },
+    )?;
+    let m = Matcher::Or(vec![
+        Matcher::PackagePrefix(PkgBuf::from("a")),
+        Matcher::Addr(ghost.clone()),
+    ]);
+    let (res, events) = run(&ws, &m, &ResultOptions::default()).await;
+    let batch = res?;
+    assert_eq!(built(&events), vec!["//a:real"]);
+    assert_eq!(batch.errors.len(), 1, "{:?}", batch.errors);
+    assert_eq!(batch.errors[0].0, ghost);
+    assert!(
+        format!("{:#}", batch.errors[0].1).contains("target not found"),
+        "{:#}",
+        batch.errors[0].1
+    );
+    Ok(())
+}
+
+/// A package-selected match whose spec fails for another reason is still that
+/// target's own failure, reported per target, not the walk's: under
+/// `--no-fail-fast` the healthy match builds and the batch carries the error.
+#[tokio::test]
+async fn package_selected_spec_failure_stays_the_targets() -> anyhow::Result<()> {
+    use heph::htpkg::PkgBuf;
+    let bad = parse_addr("//a:bad")?;
+    let (ws, _) = workspace(
+        vec![bash("//a:ok", &[]), bash("//a:bad", &[])],
+        Faults {
+            fail_get: vec![bad.clone()],
+            ..Default::default()
+        },
+    )?;
+    let m = Matcher::PackagePrefix(PkgBuf::from("a"));
+    let (res, events) = run(&ws, &m, &ResultOptions::default()).await;
+    let batch = res?;
+    assert_eq!(built(&events), vec!["//a:ok"]);
+    assert_eq!(batch.errors.len(), 1, "{:?}", batch.errors);
+    assert_eq!(batch.errors[0].0, bad);
+    Ok(())
+}
+
 /// `result` confirms label matches concurrently before admitting them, not one
 /// at a time.
 #[tokio::test]

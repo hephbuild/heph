@@ -4156,8 +4156,10 @@ impl Engine {
                     // may list a target it cannot resolve (go lists `test` in
                     // every package and only `go list` knows whether there are
                     // tests), and such a phantom must neither inflate the
-                    // matched denominator nor fail the run. `try_buffered`, so
-                    // the admission order is still the walk's order.
+                    // matched denominator nor fail the run — whether a label or
+                    // a package (`//pkg/...`) selected it. Only an addr named
+                    // outright skips the check. `try_buffered`, so the
+                    // admission order is still the walk's order.
                     let stream = Arc::clone(&engine)
                         .query(rs.clone(), &matcher, discovery)
                         .map_ok(|addr| {

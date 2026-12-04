@@ -162,6 +162,27 @@ impl Matcher {
         }
     }
 
+    /// Whether `self` names `addr` outright: some [`Matcher::Addr`] equal to it,
+    /// reached through `Or` and `And` but not through `Not`.
+    ///
+    /// This is what tells a target asked for by name from one a selection
+    /// swept in. A named target that does not exist is the caller's error; a
+    /// swept-in candidate that does not exist was never a target (a provider's
+    /// listing is a candidate set). Syntactic: `!!//a:x` selects `//a:x`
+    /// without naming it.
+    pub fn names_addr(&self, addr: &Addr) -> bool {
+        match self {
+            Matcher::Addr(a) => a == addr,
+            Matcher::Or(terms) | Matcher::And(terms) => terms.iter().any(|t| t.names_addr(addr)),
+            Matcher::Not(_)
+            | Matcher::Label(_)
+            | Matcher::Driver(_)
+            | Matcher::Package(_)
+            | Matcher::PackagePrefix(_)
+            | Matcher::TreeOutputTo(_) => false,
+        }
+    }
+
     /// Whether `self` can select every target of a package, whatever the
     /// targets are: some branch of it is bounded only by package paths. `heph
     /// run` asks for `--allow-all` before running such a selection.
@@ -603,6 +624,40 @@ mod tests {
         assert_eq!(Matcher::And(vec![]).matches_listed(&a, &lib), Yes);
         assert_eq!(Matcher::Or(vec![]).matches_listed(&a, &lib), No);
         assert_eq!(not(Matcher::And(vec![])).matches_listed(&a, &lib), No);
+    }
+
+    /// Only an `Addr` naming this very addr, outside any `Not`, names it: a
+    /// package selection, a near-miss name and a negation each select without
+    /// naming.
+    #[test]
+    fn names_addr_only_for_an_addr_named_outright() {
+        let a = addr("pkg", "x");
+        let named = [
+            Matcher::Addr(a.clone()),
+            Matcher::Or(vec![
+                Matcher::PackagePrefix(PkgBuf::from("")),
+                Matcher::Addr(a.clone()),
+            ]),
+            Matcher::And(vec![
+                Matcher::Package(PkgBuf::from("pkg")),
+                Matcher::Addr(a.clone()),
+            ]),
+        ];
+        for m in named {
+            assert!(m.names_addr(&a), "{m:?}");
+        }
+        let unnamed = [
+            Matcher::Package(PkgBuf::from("pkg")),
+            Matcher::PackagePrefix(PkgBuf::from("")),
+            Matcher::Addr(addr("pkg", "xx")),
+            Matcher::Addr(addr("pkg/sub", "x")),
+            label("x"),
+            not(not(Matcher::Addr(a.clone()))),
+            Matcher::Or(vec![]),
+        ];
+        for m in unnamed {
+            assert!(!m.names_addr(&a), "{m:?}");
+        }
     }
 
     /// C18: only a matcher with a fact-reading arm makes the walk merge.

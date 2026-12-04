@@ -856,18 +856,25 @@ impl Engine {
     /// Whether an addr `query` yielded for `m` exists, for a caller that must
     /// not act on one that does not: `Some(addr)` if it does, `None` to drop it.
     ///
-    /// Only a match the addr alone does not decide is resolved — one selected
-    /// on its labels. A provider may list a candidate `get` declines (go lists
-    /// `test` in every package; only `go list` knows whether there are tests),
-    /// and a label selection must not fail on it. A match the addr decides
-    /// (`//a:x`, `//pkg/...`) passes through untouched, so a missing target
-    /// named outright still errors where it always did.
+    /// Every match is resolved but one the selection names outright
+    /// ([`Matcher::names_addr`](htmatcher::Matcher::names_addr)). A provider
+    /// may list a candidate `get` declines (go lists `test` in every package,
+    /// and `build` for every variant of a library, and only `go list` knows
+    /// which of them exist), and neither a label selection nor a package
+    /// selection (`//pkg/...`) may fail on it. A named addr (`//a:x`) passes
+    /// through untouched, so a missing target asked for by name still errors
+    /// where it always did.
     ///
-    /// Drops what the walk's serial arm drops for the same candidate — a cycle
-    /// back through it, and under [`Discovery::KeepGoing`] a spec failure,
-    /// recorded as a skip — but only a not-found naming *this* addr (see
+    /// Resolving a package selection's matches here costs nothing extra:
+    /// each survivor is built by this request, and its spec is memoized.
+    ///
+    /// Only a not-found naming *this* addr drops it (see
     /// [`skip_unresolvable`]): one naming a dependency is a real missing
-    /// dependency and fails.
+    /// dependency and fails. A match the addr decides is selected whatever
+    /// else its spec does, so any other failure is left to its build. A match
+    /// selected on what its spec says drops what the walk's serial arm drops
+    /// for the same candidate — a cycle back through it, and under
+    /// [`Discovery::KeepGoing`] a spec failure, recorded as a skip.
     pub(crate) async fn confirm_match(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -875,10 +882,24 @@ impl Engine {
         m: &htmatcher::Matcher,
         addr: Addr,
     ) -> anyhow::Result<Option<Addr>> {
-        if m.matches_addr(&addr) == MatchResult::MatchYes {
+        if m.names_addr(&addr) {
             return Ok(Some(addr));
         }
-        self.confirm_exists(rs, gaps, addr).await
+        if m.matches_addr(&addr) != MatchResult::MatchYes {
+            return self.confirm_exists(rs, gaps, addr).await;
+        }
+        // Selected by its addr, so selected whatever its spec says: the only
+        // question is whether it exists. Any other failure is the target's own
+        // and its build reports it (per target, under `--no-fail-fast`), as it
+        // did before this check; the spec is memoized, so it is not resolved
+        // twice.
+        match skip_unresolvable(&addr, self.get_spec(rs, &addr).await) {
+            Ok(None) => {
+                dropped_unresolved(&addr);
+                Ok(None)
+            }
+            Ok(Some(_)) | Err(_) => Ok(Some(addr)),
+        }
     }
 
     /// [`Engine::confirm_match`] without the addr shortcut: every addr is
@@ -892,11 +913,7 @@ impl Engine {
         match skip_unresolvable(&addr, self.get_spec(rs.clone(), &addr).await) {
             Ok(Some(_)) => Ok(Some(addr)),
             Ok(None) => {
-                // Silent to the user by design; here for "why wasn't X selected?".
-                tracing::debug!(
-                    addr = %addr.format(),
-                    "selected candidate did not resolve; dropped from the selection"
-                );
+                dropped_unresolved(&addr);
                 Ok(None)
             }
             Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => Ok(None),
@@ -916,6 +933,14 @@ impl Engine {
             },
         }
     }
+}
+
+/// Silent to the user by design; here for "why wasn't X selected?".
+fn dropped_unresolved(addr: &Addr) {
+    tracing::debug!(
+        addr = %addr.format(),
+        "selected candidate did not resolve; dropped from the selection"
+    );
 }
 
 /// Drop a [`Engine::query`] candidate that cannot be resolved standalone.
