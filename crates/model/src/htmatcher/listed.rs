@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// The longest driver name a listing may carry. A longer one is stored as
 /// unknown: no real driver name is anywhere near it, and a value that large in
@@ -77,11 +77,19 @@ impl ListedFacts {
     /// (D22): a file no hint glob matches is never attached to this target,
     /// and that "no" is trusted. An empty set is "no attach entries", never
     /// unknown.
+    ///
+    /// The empty set, which most targets in a listing carry, is one shared
+    /// `Arc`: no allocation per entry.
     pub fn with_attach_hint(mut self, hint: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        static NO_ATTACH_HINT: LazyLock<Arc<[String]>> = LazyLock::new(|| Arc::from([]));
         let mut hint: Vec<String> = hint.into_iter().map(Into::into).collect();
-        hint.sort_unstable();
-        hint.dedup();
-        self.attach_hint = Some(hint.into());
+        self.attach_hint = Some(if hint.is_empty() {
+            Arc::clone(&NO_ATTACH_HINT)
+        } else {
+            hint.sort_unstable();
+            hint.dedup();
+            hint.into()
+        });
         self
     }
 
@@ -209,6 +217,18 @@ mod tests {
         assert_eq!(none.attach_hint(), Some(&[][..]));
         assert!(!none.is_unknown());
         assert!(!ListedFacts::default().with_family(false).is_unknown());
+    }
+
+    /// The empty hint, most targets' in a listing, is one shared `Arc`, so
+    /// carrying it allocates nothing per entry.
+    #[test]
+    fn empty_attach_hint_is_shared() {
+        let hint = |f: &ListedFacts| f.attach_hint.clone().expect("known");
+        let a = ListedFacts::default().with_attach_hint(Vec::<String>::new());
+        let b = ListedFacts::default().with_attach_hint(std::iter::empty::<&str>());
+        assert!(Arc::ptr_eq(&hint(&a), &hint(&b)));
+        let c = ListedFacts::default().with_attach_hint(["*.go"]);
+        assert!(!Arc::ptr_eq(&hint(&a), &hint(&c)));
     }
 
     #[test]
