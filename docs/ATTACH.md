@@ -183,7 +183,12 @@ go/payments/charge_test.go — 6 targets
 - `--explain` adds the packages consulted (the file's, then each parent to
   the root), each target with attach entries there and why it did or did not
   attach, each pattern's match count, and, when rows run entrypoints, the
-  cached command that reproduces what CI runs.
+  cached command that reproduces what CI runs. The text names a package as
+  an address does (`//p`, and `//` for the root); the JSON's
+  `explain.owners` holds package paths without the `//` (`"p"`, and `""`
+  for the root). The counts,
+  a pattern's matches and an `attached` target's rows, are over the whole
+  file: `PATH:N` filters the rows, never the counts.
 - A file whose name is not UTF-8 cannot be named by a client, so nothing
   attaches to it. `--explain` lists those in the directory the file's name
   was looked up in (`explain.non_utf8_names` in the JSON, root-relative,
