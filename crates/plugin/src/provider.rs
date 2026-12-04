@@ -30,8 +30,8 @@ pub struct ListRequest {
 /// in [`GetResponse::meta`] and never in a [`ParseRequest`](crate::driver::ParseRequest) (I1).
 /// [`TargetMeta::check`] is the one check every provider's meta goes through (I11).
 pub use hattach::{
-    AttachDecl, AttachEntry, Checked as CheckedMeta, DebugSpec, DocWarning, EntryKind, MetaDecl,
-    MetaError, ParamDecl, TargetMeta,
+    AttachDecl, AttachEntry, Checked as CheckedMeta, DebugSpec, DocWarning, EntryKind, META_KEYS,
+    MetaDecl, MetaError, ParamDecl, TargetMeta,
 };
 pub use hmodel::htmatcher::ListedFacts;
 

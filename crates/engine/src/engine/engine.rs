@@ -1398,6 +1398,20 @@ impl Engine {
                 .with_context(|| format!("reading a driver config of plugin {name:?}"))?
                 .name;
             let full = resolve_component_name(name, &local, "driver")?;
+            // Every driver registers here, a cdylib's included: an option
+            // named like a target's metadata could never be set (I1).
+            if let Some(field) = driver
+                .schema()
+                .fields
+                .into_iter()
+                .find(|f| hplugin::provider::META_KEYS.contains(&f.name.as_str()))
+            {
+                return Err(hplugin::error::ReservedDriverOption {
+                    driver: full,
+                    option: field.name,
+                }
+                .into());
+            }
             if resolved.iter().any(|d| d.name == full) {
                 anyhow::bail!(
                     "plugin {name:?} has two drivers named {full:?}; give each driver of one \
@@ -1908,6 +1922,84 @@ mod tests {
             let mut v: Vec<String> = names.collect();
             v.sort();
             v
+        }
+
+        /// A driver whose schema declares one option.
+        struct OptionDriver(&'static str);
+
+        #[async_trait::async_trait]
+        impl SDKDriver for OptionDriver {
+            fn config(&self, _req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+                Ok(ConfigResponse {
+                    name: String::new(),
+                })
+            }
+            fn schema(&self) -> DriverSchema {
+                DriverSchema {
+                    fields: vec![crate::engine::driver::DriverField::new(
+                        self.0,
+                        hcore::htvalue::signature::ParamType::String,
+                        "",
+                        false,
+                    )],
+                    ..DriverSchema::default()
+                }
+            }
+            async fn parse(
+                &self,
+                _req: ParseRequest,
+                _ctoken: &(dyn Cancellable + Send + Sync),
+            ) -> anyhow::Result<ParseResponse> {
+                anyhow::bail!("not under test")
+            }
+            async fn apply_transitive(
+                &self,
+                _req: ApplyTransitiveRequest,
+                _ctoken: &(dyn Cancellable + Send + Sync),
+            ) -> anyhow::Result<ApplyTransitiveResponse> {
+                anyhow::bail!("not under test")
+            }
+            async fn run<'a, 'io>(
+                &self,
+                _req: RunRequest<'a, 'io>,
+                _ctoken: &(dyn Cancellable + Send + Sync),
+            ) -> anyhow::Result<RunResponse> {
+                anyhow::bail!("not under test")
+            }
+            async fn run_shell<'a, 'io>(
+                &self,
+                _req: RunRequest<'a, 'io>,
+                _ctoken: &(dyn Cancellable + Send + Sync),
+            ) -> anyhow::Result<RunResponse> {
+                anyhow::bail!("not under test")
+            }
+        }
+
+        /// A driver option named like a target's metadata (`doc`, `params`,
+        /// `attach`, `debug`) would never reach the driver: the provider
+        /// carries those beside the spec (I1). Registering such a driver
+        /// fails, typed, naming the driver and the option, and registers
+        /// nothing (board r1 compatibility MAJOR).
+        #[tokio::test]
+        async fn a_driver_option_named_like_target_metadata_is_refused() {
+            for option in ["doc", "params", "attach", "debug"] {
+                let (_root, mut e) = engine();
+                let err = e
+                    .register_plugin("mine", |_| {
+                        Ok(PluginParts::default().with_driver(Box::new(OptionDriver(option))))
+                    })
+                    .expect_err(option);
+                let refused = hcore::hmemoizer::find::<hplugin::error::ReservedDriverOption>(&err)
+                    .unwrap_or_else(|| panic!("{option}: not typed: {err:#}"));
+                assert_eq!(refused.driver, "mine", "{option}");
+                assert_eq!(refused.option, option);
+                assert!(!e.drivers_by_name.contains_key("mine"), "{option}");
+            }
+            let (_root, mut e) = engine();
+            e.register_plugin("mine", |_| {
+                Ok(PluginParts::default().with_driver(Box::new(OptionDriver("docs"))))
+            })
+            .expect("a near name is the driver's own");
         }
 
         #[tokio::test]
