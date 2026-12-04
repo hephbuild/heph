@@ -4136,8 +4136,8 @@ impl Engine {
         // spec/def resolutions), and without the parent frame those calls get no
         // wait-for edge — a cycle running through them would hang instead of
         // reporting `MemoizerCycleError`.
-        let walk =
-            hcore::hmemoizer::spawn_with_cycle_ctx(enclose!((self => engine, rs, owns_matched) {
+        let walk = hcore::hmemoizer::spawn_with_cycle_ctx(
+            enclose!((self => engine, rs, owns_matched) {
                 let matcher = matcher.clone();
                 let discovery = opts.discovery.clone();
                 let confirm_limit = Self::top_level_spawn_limit(engine.fan_out);
@@ -4158,51 +4158,85 @@ impl Engine {
                     // tests), and such a phantom must neither inflate the
                     // matched denominator nor fail the run — whether a label or
                     // a package (`//pkg/...`) selected it. Only an addr named
-                    // outright skips the check. `try_buffered`, so the
-                    // admission order is still the walk's order.
-                    let stream = Arc::clone(&engine)
-                        .query(rs.clone(), &matcher, discovery)
-                        .map_ok(|addr| {
-                            Arc::clone(&engine).confirm_match(
-                                rs.clone(),
-                                gaps.clone(),
-                                &matcher,
-                                addr,
-                            )
-                        })
-                        .try_buffered(confirm_limit)
-                        .try_filter_map(futures::future::ok);
-                    tokio::pin!(stream);
+                    // outright skips the check. Confirmed in submission order
+                    // (`FuturesOrdered`), so the admission order is still the
+                    // walk's order.
+                    //
+                    // A confirmation is a provider `get`, which can build (go's
+                    // runs `go list`), so it is drained like a spawned target:
+                    // however the walk stops, the confirmations already in
+                    // flight finish under their own power — the request is
+                    // cancelled by then — before this task ends, and `result`
+                    // waits for this task. Dropped mid-poll, a `get` would
+                    // never be told to stop, and its child process would skip
+                    // `interrupt_child`'s SIGINT/grace.
+                    // Boxed so `drop(addrs)` below really drops the walk.
+                    let mut addrs =
+                        Box::pin(Arc::clone(&engine).query(rs.clone(), &matcher, discovery));
+                    let mut confirming = futures::stream::FuturesOrdered::new();
+                    let mut addrs_done = false;
                     loop {
-                        match stream.try_next().await {
-                            Ok(Some(addr)) => {
-                                // Announce each match as it resolves so the client can
-                                // render a provisional "done X / ~N" that grows while
-                                // the matcher streams.
-                                if owns_matched {
-                                    // Where a failure's path starts (D1.e).
-                                    rs.mark_requested(&addr);
-                                    rs.emit(crate::engine::event::BuildEventKind::Matched {
-                                        addrs: vec![addr.format()],
-                                        complete: false,
-                                    });
-                                }
-                                // A closed receiver means the consumer stopped
-                                // enqueuing (cancelled, or a fatal landed); stop
-                                // walking rather than keep evaluating packages.
-                                if matched_tx.send(Ok(addr)).await.is_err() {
-                                    return;
+                        if addrs_done && confirming.is_empty() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            // The consumer stopped enqueuing (cancelled, or a
+                            // fatal landed): stop walking rather than keep
+                            // evaluating packages.
+                            () = matched_tx.closed() => break,
+                            Some(confirmed) = confirming.next(), if !confirming.is_empty() => {
+                                let confirmed: anyhow::Result<Option<Addr>> = confirmed;
+                                match confirmed {
+                                    Ok(Some(addr)) => {
+                                        // Announce each match as it resolves so the
+                                        // client can render a provisional "done X /
+                                        // ~N" that grows while the matcher streams.
+                                        if owns_matched {
+                                            // Where a failure's path starts (D1.e).
+                                            rs.mark_requested(&addr);
+                                            rs.emit(crate::engine::event::BuildEventKind::Matched {
+                                                addrs: vec![addr.format()],
+                                                complete: false,
+                                            });
+                                        }
+                                        if matched_tx.send(Ok(addr)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        drop(matched_tx.send(Err(e)).await);
+                                        break;
+                                    }
                                 }
                             }
-                            Ok(None) => return,
-                            Err(e) => {
-                                drop(matched_tx.send(Err(e)).await);
-                                return;
+                            next = addrs.next(), if !addrs_done && confirming.len() < confirm_limit => {
+                                match next {
+                                    Some(Ok(addr)) => confirming.push_back(
+                                        Arc::clone(&engine).confirm_match(
+                                            rs.clone(),
+                                            gaps.clone(),
+                                            &matcher,
+                                            addr,
+                                        ),
+                                    ),
+                                    Some(Err(e)) => {
+                                        drop(matched_tx.send(Err(e)).await);
+                                        break;
+                                    }
+                                    None => addrs_done = true,
+                                }
                             }
                         }
                     }
+                    // The walk itself is dropped, not drained: see the note
+                    // where `result` waits for this task.
+                    drop(addrs);
+                    while confirming.next().await.is_some() {}
                 }
-            }));
+            }),
+        );
 
         // Built once, not per matched addr: `cancelled()` boxes a future and
         // registers a waker in a shared map, and it resolves at most once.
@@ -4303,28 +4337,24 @@ impl Engine {
                 }),
             );
         }
+        // Closing the channel is how the walk task learns, if it broke early
+        // (cancelled, or a fatal landed), that its answer is no longer wanted.
         drop(matched_rx);
-        if walk_finished {
-            // The walk is already over — this only collects a panic, so that one
-            // is not reported as a cleanly-complete empty set.
-            if let Err(join_err) = walk.await
-                && fatal.is_none()
-            {
-                fatal = Some(anyhow::Error::new(join_err).context("matcher walk task panicked"));
-                rs.ctoken().cancel();
-            }
-        } else {
-            // Broke early (cancelled, or a fatal landed): its answer is no longer
-            // wanted. Abort rather than wait it out, so the *enqueue* side of
-            // Ctrl-C stays immediate.
+        {
+            // Waited for either way, and it ends promptly. On an early break the
+            // request is already cancelled: the task drops its walk and only
+            // drains the match confirmations it has in flight, each a provider
+            // `get` that sees the cancellation — drained for the same reason as
+            // the `JoinSet` below, so the *enqueue* side of Ctrl-C stays
+            // immediate. On a finished walk this only collects a panic, so that
+            // one is not reported as a cleanly-complete empty set.
             //
-            // Read this precisely: aborting stops the walk **task**, which is the
-            // consumer of the discovery fan-out. It does not stop the fan-out.
-            // `Engine::query` runs each package as its own task and a dropped
-            // `JoinHandle` detaches rather than cancels, so up to K
-            // whole-package Starlark evaluations that were already in flight run
-            // to completion after this returns. Ctrl-C therefore stops
-            // *scheduling* new package work, not the work already started.
+            // Read this precisely: dropping the walk stops its consumer, not the
+            // discovery fan-out. `Engine::query` runs each package as its own
+            // task and a dropped `JoinHandle` detaches rather than cancels, so up
+            // to K whole-package Starlark evaluations that were already in
+            // flight run to completion after this returns. Ctrl-C therefore
+            // stops *scheduling* new package work, not the work already started.
             //
             // That is deliberate, and it is the cheaper side of the trade: a
             // detached package task drives its `mem_probe` cell to completion, so
@@ -4344,7 +4374,12 @@ impl Engine {
             // aborting the package tasks would be *safe* today; detaching is kept
             // because it is the better trade, not because the alternative leaks.
             // The `JoinSet` drain below stands on its own reasoning, not on this.
-            walk.abort();
+            if let Err(join_err) = walk.await
+                && fatal.is_none()
+            {
+                fatal = Some(anyhow::Error::new(join_err).context("matcher walk task panicked"));
+                rs.ctoken().cancel();
+            }
         }
 
         // Keep-going's counterpart of the failed walk's blame: a named package
@@ -12173,16 +12208,16 @@ mod tests {
         // no longer discriminates the drain regression** (see the doc comment —
         // with `result` restored to the early return it passes). What it still
         // freezes is that a request carrying real in-flight work — three spawned
-        // tasks, an aborted walk task, live memoizer cells — is released rather
-        // than leaked. Nothing else covers that; `test_request_state_tracking`
-        // drops a request that never ran anything.
+        // tasks, a walk task that stopped early, live memoizer cells — is
+        // released rather than leaked. Nothing else covers that;
+        // `test_request_state_tracking` drops a request that never ran anything.
         //
         // Bounded rather than instantaneous because deregistration is not
-        // synchronous with `result` returning: the matcher-walk task is `abort`ed
-        // and deliberately never awaited (its own comment says why — it may be
-        // deep inside a whole-package Starlark evaluation, and Ctrl-C must not
-        // wait it out), so the runtime releases the `Arc` that task captured at
-        // some later point of its choosing. Asserting otherwise is what made this
+        // synchronous with `result` returning: the walk's per-package tasks are
+        // detached, not awaited (the comment where `result` waits for the walk
+        // task says why — one may be deep inside a whole-package Starlark
+        // evaluation, and Ctrl-C must not wait it out), so the runtime releases
+        // the `Arc`s they captured at some later point of its choosing. Asserting otherwise is what made this
         // test fail on a loaded linux/arm64 runner while the machinery was working
         // correctly. A genuine leak is permanent, not slow, so the bound needs no
         // tuning.
