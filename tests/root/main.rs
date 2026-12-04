@@ -38,6 +38,7 @@ mod feature_unification;
 mod gc_cli;
 mod gen_script;
 mod incomplete_cli;
+mod inspect_file_cli;
 mod json_cli;
 mod json_print_gate;
 mod lint_gate;
