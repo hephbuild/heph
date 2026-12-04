@@ -272,8 +272,20 @@ What a target is attached to comes from listings, so whatever can change a
 listing reaches the engine (`LspEngine::invalidate_changed` with the
 root-relative path: a `.star` or config file drops every package's cached
 listing, any other file its directory's package). It also drops the
-server's own listing (see "Listing"), and makes every open file's lenses
-resolve again, followed by a refresh.
+server's own listing (see "Listing"), and makes the lenses of the open files
+it can move resolve again, followed by a refresh:
+
+- A `.star` or config file: every open file.
+- Any other file: the open files under its directory (a path prefix up to a
+  `/`, so `go/pa` holds `go/pa/x.go` and not `go/pay/x.go`; the root holds
+  every file). A file's owners are the packages of its directory and of its
+  ancestors, so these are the only files whose rows the dropped package can
+  change. Creating `go/pay/sub/y_test.go` leaves an open
+  `go/pay/charge_test.go` as it was; creating `go/x_test.go` resolves it
+  again. A file outside the scope keeps its answer and costs no resolution
+  and no refresh.
+
+What triggers it:
 
 - **`didSave`** of a BUILD file, a `.star` file or the config file. Saving a
   source file changes no listing: its lenses follow its text.
@@ -366,7 +378,11 @@ Test Explorer tree, a QuickPick) without parsing lenses. Not gated by
   else the file on disk.
 - **Result:** the object `heph inspect file --json` prints, built by the
   engine's one rendering (`file_targets_json`): `file`, `line`, `rows`,
-  `skipped`, `with_entries`, `explain`. Lines in it are 1-based.
+  `skipped`, `with_entries`, `explain`. Lines in it are 1-based. The object
+  is **add-only** like a row: a top-level field may be added, never renamed
+  or removed. `skipped[].reason` and `explain.targets[].reason` are open
+  sets: a new reason may appear, so a reader treats one as an opaque string
+  and shows it rather than matching on a closed list.
 - **A row** (also a lens's `heph.run` argument): `addr`, `target`
   (`package`, `name`, `args`), `title`, `doc`, `at` (`kind`: `file`, `line` or
   `symbol`; `line`, `end_line`, `symbol`), `argv` (`argv[0]` the heph
@@ -379,7 +395,9 @@ Test Explorer tree, a QuickPick) without parsing lenses. Not gated by
     for a URI that is not a local `file:` URI, a path outside the heph root,
     or `line: 0`; and from the resolver for a directory or a missing file with
     no open buffer. The message says which.
-  - `RequestFailed` (-32803) when the engine fails, with its error.
+  - `RequestFailed` (-32803) when the engine fails, with its error; when the
+    resolution panics ("resolving the file's targets panicked"); or when its
+    thread does not start. The request is always answered.
 - **Off the loop.** The resolution, which may list cold packages, runs on its
   own thread, which sends the response; the loop answers other requests
   meanwhile. It reports no `$/progress`.
