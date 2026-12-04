@@ -126,25 +126,42 @@ fn run_binds_the_requested_family_with_param_and_a_dependent_in_the_address() {
 /// An address its params refuse (`ParamError`: an undeclared arg, a value
 /// that is not a param value) prints the refusal's diagnostic and its hint,
 /// from a read and from `heph run` alike, and exits 1 with no chain frame.
+/// A hint that binds params binds them the way the command can: `inspect`
+/// in the address, `heph run` with `--param` (board r1 product-vision 2).
 #[test]
 fn a_refused_param_prints_its_diagnostic() {
     let ws = workspace();
-    // Each address, the headline it gets, and the hint under it.
-    let cases: [(&str, &str, &str); 2] = [
+    // Each address, the headline it gets, and the hint under it from
+    // `inspect` and from `heph run`.
+    let cases: [(&str, &str, &str, &str); 3] = [
         (
             "//p:dflt@goos=linux",
             "//p:dflt@goos=linux: `goos` is not a param of this target; it declares `test`",
-            // `test` has a default, so the command binds nothing.
+            // `test` has a default, so the hint binds nothing.
+            "address it as: //p:dflt\n",
             "run it with: heph run //p:dflt\n",
+        ),
+        (
+            "//p:fam@goos=linux",
+            "//p:fam@goos=linux: `goos` is not a param of this target; it declares `test`",
+            "address it as: //p:fam@test=<value>\n",
+            "run it with: heph run --param test=<value> //p:fam\n",
         ),
         (
             "//p:dflt@test=-x",
             "param `test`: `-x` is not a param value: it starts with `-`",
             "no `${`, and no leading `-`",
+            "no `${`, and no leading `-`",
         ),
     ];
-    for (addr, headline, hint) in cases {
+    for (addr, headline, inspect_hint, run_hint) in cases {
         for verb in [&["inspect", "spec"][..], &["inspect", "def"], &["run"]] {
+            let hint = if verb == ["run"] {
+                run_hint
+            } else {
+                assert!(!inspect_hint.contains("--param"));
+                inspect_hint
+            };
             let args: Vec<&str> = verb.iter().copied().chain([addr]).collect();
             let out = run(ws.path(), &args);
             let what = describe(&args, &out);

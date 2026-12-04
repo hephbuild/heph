@@ -2635,18 +2635,24 @@ fn culprit_record(
     if let Culprit::Target(c) = culprit {
         record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
     }
-    // A family `heph run` requested itself is told to bind with `--param`;
-    // a dependency on one keeps the address form its dependent can write.
-    // Requested itself: its path from a requested target is itself alone
-    // (`culprit_path`); `entry` is where the failure was met, which for a
-    // dependency on a family is the family too.
-    if rs.run_param()
-        && culprit.target() == Some(entry)
-        && path == std::slice::from_ref(entry)
-        && let Some(f) = crate::engine::params::refusal::<hplugin::error::FamilyUnbound>(e)
-        && f.addr == *entry
-    {
-        record.diagnostic.hints = f.hints(hplugin::error::BindForm::RunParam);
+    // An address `heph run` requested itself, refused for its params (a
+    // family left unbound, an undeclared arg), is told to bind with
+    // `--param`; a dependency keeps the address form its dependent can
+    // write. Requested itself: its path from a requested target is itself
+    // alone (`culprit_path`); `entry` is where the failure was met, which
+    // for a dependency on a family is the family too.
+    if rs.run_param() && culprit.target() == Some(entry) && path == std::slice::from_ref(entry) {
+        use crate::engine::params::{ParamError, refusal};
+        use hplugin::error::{BindForm, FamilyUnbound};
+        if let Some(f) = refusal::<FamilyUnbound>(e)
+            && f.addr == *entry
+        {
+            record.diagnostic.hints = f.hints(BindForm::RunParam);
+        } else if let Some(p) = refusal::<ParamError>(e)
+            && p.addr() == entry
+        {
+            record.diagnostic.hints = p.hints(BindForm::RunParam);
+        }
     }
     record.path = path.iter().map(Addr::format).collect();
     if record.diagnostic.location.is_none()
