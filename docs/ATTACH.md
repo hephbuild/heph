@@ -238,6 +238,16 @@ heph query --fields addr,doc,params -e 'label(ide)'
 heph query --fields addr,attach,debug //go/payments:test_debug@v=host
 ```
 
+**What a long-lived process keeps.** The LSP and every other caller share
+one engine's caches, each bounded:
+
+| Cache | Bound |
+| --- | --- |
+| owner packages' listings, metas and entrypoint flags | 256 packages, by count, not by size: one package's entry holds all of its targets', however many that is |
+| compiled patterns | 64 |
+| compiled pattern sets | 64 |
+| scans | 16 MiB, at most 4,096 scans |
+
 ## Go
 
 plugin-go declares all of it; a Go workspace writes nothing. For each package
