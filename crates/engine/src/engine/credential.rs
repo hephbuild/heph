@@ -132,16 +132,31 @@ impl HeldCredentials {
 ///
 /// Conflating them is how the guard came to compare a 16-hex resolution key
 /// against `"//auth:x"` and therefore never fire.
+///
+/// `consumer` is the target the whole chain is acquired for, when there is
+/// one: every material acquired along the chain, a source's own credentials
+/// included, is added to that target's failure scrub (U20). It is neither
+/// identity nor guard, so it reaches no cell and no key.
 #[derive(Debug, Clone, Default)]
 pub struct Chain {
     visited: Vec<Addr>,
     keys: Vec<String>,
+    consumer: Option<Addr>,
 }
 
 impl Chain {
-    /// The empty chain: a credential a consumer named directly.
+    /// The empty chain: a credential named directly, with no consumer whose
+    /// failure its material must be scrubbed from.
     pub fn root() -> Self {
         Self::default()
+    }
+
+    /// The empty chain of a credential `consumer` named.
+    pub fn for_consumer(consumer: &Addr) -> Self {
+        Self {
+            consumer: Some(consumer.clone()),
+            ..Self::default()
+        }
     }
 
     /// `Err` when `addr` is already being acquired further up, naming the loop.
@@ -166,6 +181,7 @@ impl Chain {
         Self {
             visited,
             keys: self.keys.clone(),
+            consumer: self.consumer.clone(),
         }
     }
 
@@ -175,11 +191,23 @@ impl Chain {
         Self {
             visited: self.visited.clone(),
             keys,
+            consumer: self.consumer.clone(),
         }
     }
 
     fn keys(&self) -> &[String] {
         &self.keys
+    }
+}
+
+/// Scrub `acquired`'s material out of the failure of the chain's consumer,
+/// if it has one, from the moment it is held: a failure presenting it, or
+/// acquiring anything after it, a later source's command quoting it
+/// included, is recorded scrubbed. Every field, as `present_material`'s
+/// `redact`, whose floor `add_scrub` applies.
+fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
+    if let Some(consumer) = &chain.consumer {
+        rs.add_scrub(consumer, acquired.material.secrets().map(str::to_owned));
     }
 }
 
@@ -219,9 +247,18 @@ pub struct NoApplicableSourceError {
     pub walk: Vec<WalkStep>,
 }
 
+impl NoApplicableSourceError {
+    /// What a failure record says of it: the sentence without the walk,
+    /// which the record carries typed (`FailureRecord::credential_walk`)
+    /// and every renderer draws from there.
+    pub fn headline(&self) -> String {
+        format!("credential {} — no source applies here", self.addr)
+    }
+}
+
 impl std::fmt::Display for NoApplicableSourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "credential {} — no source applies here", self.addr)?;
+        writeln!(f, "{}", self.headline())?;
         for step in &self.walk {
             let reason = step.skipped.as_deref().unwrap_or("skipped");
             writeln!(
@@ -450,13 +487,15 @@ impl Engine {
         if let Some(a) = held.as_ref()
             && a.material.usable_at(now, a.acquired_at)
         {
+            scrub_for_consumer(rs, chain, a);
             return Ok(a.clone());
         }
 
-        let acquired = self
-            .walk_and_acquire(rs, addr, def, chain)
-            .await
-            .with_context(|| format!("acquire credential {addr}"))?;
+        // No context naming `addr` here: every error `walk_and_acquire`
+        // returns names it already, and a consumer's failure names the
+        // credential once.
+        let acquired = self.walk_and_acquire(rs, addr, def, chain).await?;
+        scrub_for_consumer(rs, chain, &acquired);
         *held = Some(acquired.clone());
         Ok(acquired)
     }
@@ -509,10 +548,9 @@ impl Engine {
             .into());
         };
         let index = step.index;
-        let source = def
-            .sources
-            .get(index)
-            .ok_or_else(|| anyhow::anyhow!("chain walk named a source that is not in the chain"))?;
+        let source = def.sources.get(index).ok_or_else(|| {
+            anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
+        })?;
 
         // The parents this source itself needs, acquired first — their keys are
         // what makes this credential's key identity-specific. `descend` is what
@@ -529,7 +567,8 @@ impl Engine {
 
         let key = crate::engine::credential_store::resolution_key(
             &addr.format(),
-            &source_config_key(source, &self.cfg.root)?,
+            &source_config_key(source, &self.cfg.root)
+                .with_context(|| format!("credential {addr} via {}", step.label))?,
             inner.keys(),
         );
 
@@ -553,7 +592,10 @@ impl Engine {
 
         // Cross-process lock, so two concurrent `heph` invocations do not both
         // drive an interactive vendor CLI for the same credential.
-        let _guard = self.credential_lock_guard(&key).await?;
+        let _guard = self
+            .credential_lock_guard(&key)
+            .await
+            .with_context(|| format!("lock credential {addr}"))?;
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
         if let Some(hit) = store.get(&key, SystemTime::now()) {
@@ -1303,10 +1345,14 @@ impl Engine {
     ) -> anyhow::Result<HeldCredentials> {
         let mut held = Vec::with_capacity(resolved.len());
         for rc in resolved {
+            // The chain names the consumer, so `acquire_declared` scrubs the
+            // consumer's failure, and its run's log, of every material it
+            // holds, this one's and its sources' own credentials' (I7, H-M2,
+            // U20). No context naming either: the failure is the consumer's,
+            // which its record names, and the error names the credential.
             let acquired = self
-                .acquire_declared(rs, &rc.addr, &rc.def, &Chain::root())
-                .await
-                .with_context(|| format!("{consumer} needs credential {}", rc.addr))?;
+                .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
+                .await?;
             held.push((rc, acquired));
         }
         Ok(HeldCredentials { held })
@@ -2285,8 +2331,8 @@ fn render(
             ctx.deferred.get(&want.format()).cloned().ok_or_else(|| {
                 anyhow::anyhow!(
                     "the host did not resolve `{}` — a deferred value is read before the \
-                     presentation is rendered, so this is a bug in heph rather than in the BUILD \
-                     file",
+                     presentation is rendered, so this is a bug in heph rather than in the \
+                     target's definition",
                     r.raw
                 )
             })

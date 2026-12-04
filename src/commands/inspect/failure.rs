@@ -1,19 +1,24 @@
 use crate::tui::session::SessionSlot;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap_complete::engine::ArgValueCompleter;
+use hcore::diagnostic::{Hint, SourceLoc, Stage};
+use hcore::failure::{FailureRecord, LogRef};
 use serde::Serialize;
 
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
+use crate::commands::run_json::CredentialWalk;
 use crate::commands::utils::parse_addr_arg;
-use crate::engine::failure_slot::{FIXES, FailureSlots, LOG, OUT};
+use crate::engine::Engine;
+use crate::engine::failure_slot::{FIXES, FailureSlots, LOG, OUT, SlotFor, SlotManifest};
 use crate::htaddr::Addr;
 use crate::tui::LogSink;
+use crate::tui::text::{Redact, WorkspaceRel};
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
@@ -24,27 +29,72 @@ pub struct Args {
     pub out: output::JsonArgs<FailureView>,
 }
 
-/// Where a target's last recorded failure is kept: its slot, and each part
-/// of it that the failed run left. Paths are absolute; an absent part is
-/// `None` (`null` in `--json`).
+/// A culprit's last recorded failure: what went wrong, at which stage and
+/// where, and its slot with each part the failure left. Paths are absolute;
+/// an absent part is `None` (`null` in `--json`). Only a culprit has one: a
+/// target skipped because a dependency failed keeps no record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Record)]
 pub struct FailureView {
-    /// The target's address. Always set today; nullable since contract 2,
-    /// for a failure that is not a target's (a BUILD file's).
+    /// The target's address; null when the failure is a source file's
+    /// (`file`).
     pub addr: Option<String>,
+    /// The source file that did not evaluate, workspace-relative, as its
+    /// provider reported it (e.g. `d/BUILD`); null when the failure is a
+    /// target's.
+    pub file: Option<String>,
     /// The failure slot's directory.
     #[serde(serialize_with = "output::ser::path")]
     pub slot: PathBuf,
+    /// The stage of the build that raised it (eval, spec, parse, link, run,
+    /// cache, config or cli).
+    pub stage: Stage,
+    /// What went wrong, on one line. Its wording is not contract.
+    pub message: String,
+    /// Where in a source file it was raised, the file
+    /// workspace-relative; null when it names no place.
+    pub location: Option<SourceLoc>,
+    /// What the user can do about it, each with its kind. A hint's wording
+    /// is not contract.
+    pub hints: Vec<Hint>,
+    /// What `message` rests on, each on one line, in order: an aggregate's
+    /// members, or the frames under the failure's own diagnostic (a
+    /// plugin's host-callback failure: what the host said), outermost
+    /// first. A cause's wording is not contract.
+    pub causes: Vec<String>,
+    /// A cap cut something from the record (the message, its causes, a
+    /// source line).
+    pub truncated: bool,
+    /// `message` says how the process ended and nothing else, as `run
+    /// --json`'s `error_is_end`. Known from where the message was made,
+    /// never from its words.
+    pub message_is_end: bool,
+    /// When `message` says how the process ended beside other words (what a
+    /// wrapper said: a remedy, a refused write-back): those words without
+    /// the end, on one line, as `run --json`'s `error_without_end`. Null
+    /// otherwise. Its wording is not contract.
+    pub message_without_end: Option<String>,
+    /// The engine boundary the failure crossed innermost, as `run --json`'s
+    /// `boundary`; null when it crossed none, or no record was kept.
+    pub boundary: Option<String>,
+    /// A credential none of whose sources applies here: its walk, as `run
+    /// --json`'s `credential_walk`. Null otherwise.
+    pub credential_walk: Option<CredentialWalk>,
     /// The input hash of the run that failed. It may no longer be the
-    /// target's: nothing is resolved to compare. Always set today; nullable
-    /// since contract 2, for a failure that had no run to hash.
+    /// target's: nothing is resolved to compare. Null for a failure before
+    /// the run, which had no run to hash.
     pub hashin: Option<String>,
-    /// When it failed, in milliseconds since the Unix epoch. Always set
-    /// today; nullable since contract 2.
+    /// When it failed, in milliseconds since the Unix epoch. Null for a
+    /// failure before the run.
     pub failed_at: Option<u64>,
-    /// The failed run's full process log; null when it kept none.
+    /// The failed run's full process log; null when it kept none, or the run
+    /// wrote nothing (a failure before the run keeps none).
     #[serde(serialize_with = "output::ser::opt_path")]
     pub log: Option<PathBuf>,
+    /// How many lines `log` holds; null with no log.
+    pub log_lines: Option<u64>,
+    /// The slot was filled again by a newer failed run while it was read:
+    /// `log` is that run's.
+    pub log_replaced: bool,
     /// Its `failure_out` matches, laid out as in the workspace; null when
     /// none matched.
     #[serde(serialize_with = "output::ser::opt_path")]
@@ -54,34 +104,191 @@ pub struct FailureView {
     pub fixes: Option<PathBuf>,
 }
 
-/// The failure recorded for `addr` in `slots`, read from its slot alone:
-/// nothing is built or resolved. `None` when there is no complete slot for
-/// it — the target never failed, or passed or resolved from cache since.
+impl FailureView {
+    /// The failure happened before the target's process ran: no revision,
+    /// no log.
+    pub fn before_run(&self) -> bool {
+        self.failed_at.is_none()
+    }
+}
+
+/// What a view's message is scrubbed with, as `run --json`'s `error` is:
+/// heph's home redacted, the workspace's paths made relative.
+#[derive(Debug, Clone, Default)]
+pub struct ViewText {
+    redact: Redact,
+    rel: WorkspaceRel,
+}
+
+impl ViewText {
+    /// For `engine`'s home and workspace. Reads the filesystem once.
+    pub fn for_engine(engine: &Engine) -> Self {
+        Self {
+            redact: Redact::heph_home(&engine.home),
+            rel: WorkspaceRel::workspace(engine.root()),
+        }
+    }
+}
+
+/// The failure recorded in `addr`'s own slot in `slots`, read from the slot
+/// alone: nothing is built or resolved. `None` when there is no complete
+/// slot for it — the target never failed, or passed or resolved from cache
+/// since. The message is not scrubbed: [`inspect_view`] is what the command
+/// prints.
 pub fn failure_view(slots: &FailureSlots, addr: &Addr) -> anyhow::Result<Option<FailureView>> {
-    let Some(manifest) = slots.read(addr) else {
-        return Ok(None);
+    slots
+        .read(addr)
+        .map(|m| slot_view(&slots.slot_dir(addr), m, &ViewText::default()))
+        .transpose()
+}
+
+/// What `heph inspect failure <addr>` reports: `addr`'s own slot, else the
+/// slot of the source file its package did not evaluate in (D5, Q5). `None`
+/// for a target with neither: it never failed, passed since, or was skipped.
+pub fn inspect_view(engine: &Engine, addr: &Addr) -> anyhow::Result<Option<FailureView>> {
+    let slots = engine.failure_slots();
+    let found = match slots.read(addr) {
+        Some(m) => Some((slots.slot_dir(addr), m)),
+        None => slots.read_file_of_package(addr.package.as_str()),
     };
-    let slot = std::path::absolute(slots.slot_dir(addr))
-        .context("making the failure slot's path absolute")?;
-    let part = |name: &str, is: fn(&std::path::Path) -> bool| {
+    found
+        .map(|(dir, m)| slot_view(&dir, m, &ViewText::for_engine(engine)))
+        .transpose()
+}
+
+/// The view of the complete slot at `dir`, whose manifest is `manifest`.
+fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Result<FailureView> {
+    let slot = std::path::absolute(dir).context("making the failure slot's path absolute")?;
+    let part = |name: &str, is: fn(&Path) -> bool| {
         let p = slot.join(name);
         is(&p).then_some(p)
     };
-    Ok(Some(FailureView {
-        addr: Some(manifest.addr),
-        hashin: Some(manifest.hashin),
-        failed_at: Some(manifest.failed_at),
-        log: part(LOG, std::path::Path::is_file),
-        out: part(OUT, std::path::Path::is_dir),
-        fixes: part(FIXES, std::path::Path::is_file),
+    let log = part(LOG, Path::is_file);
+    let log_lines = log
+        .as_deref()
+        .map(|p| {
+            std::fs::File::open(p)
+                .and_then(|f| hcore::failure_log::count_lines(&f))
+                .with_context(|| format!("counting the lines of {}", p.display()))
+        })
+        .transpose()?;
+    let (addr, file) = match &manifest.slot_for {
+        SlotFor::Target { .. } => (manifest.slot_for.addr().map(|a| a.format()), None),
+        SlotFor::File { path } => (None, Some(path.clone())),
+    };
+    let record = hcore::failure_log::read_diagnostic(&slot).map(|mut rec| {
+        // The record's log is the slot's, at the fill the manifest names:
+        // `json_facts` tells, as `run --json` does, whether it was replaced.
+        rec.log = log.as_ref().map(|p| LogRef {
+            path: Some(p.to_string_lossy().into_owned()),
+            fill_id: manifest.fill_id.clone(),
+            ..LogRef::default()
+        });
+        rec
+    });
+    // The slot says whether the target ran, never the record (compat F2): a
+    // cdylib's failure after its run can be recorded `before_run`, and an
+    // older slot has no record. A run leaves a revision or a log; a failure
+    // before it leaves neither.
+    let before_run = file.is_some() || (manifest.hashin.is_none() && log.is_none());
+    let (stage, message, location, hints, causes, truncated, log_replaced) = match &record {
+        Some(rec) => {
+            let facts = crate::tui::failure_report::json_facts(rec);
+            let hints = facts
+                .hints
+                .into_iter()
+                .map(|h| Hint::new(h.kind, line(&h.text, text)))
+                .collect();
+            (
+                facts.stage,
+                line(&message_of(rec), text),
+                facts.location,
+                hints,
+                rec.causes.iter().map(|c| line(c, text)).collect(),
+                facts.truncated,
+                facts.log_replaced,
+            )
+        }
+        // A slot whose `diagnostic.json` is missing (its write never
+        // landed), or not one this heph reads (another version or fill).
+        None => (
+            if before_run { Stage::Eval } else { Stage::Run },
+            "no diagnostic kept (the slot's diagnostic.json is missing or unreadable)".to_owned(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+        ),
+    };
+    let message_is_end = record.as_ref().is_some_and(|r| r.message_is_end);
+    let message_without_end = record
+        .as_ref()
+        .and_then(|r| r.message_without_end.as_deref())
+        .map(|w| line(w, text));
+    let boundary = record.as_ref().and_then(|r| r.boundary.clone());
+    let credential_walk = record
+        .as_ref()
+        .and_then(|r| r.credential_walk.as_ref())
+        .map(|w| CredentialWalk::of(w, |s| line(s, text)));
+    Ok(FailureView {
+        addr,
+        file,
+        stage,
+        message,
+        location,
+        hints,
+        causes,
+        truncated,
+        message_is_end,
+        message_without_end,
+        boundary,
+        credential_walk,
+        hashin: manifest.hashin.filter(|_| !before_run),
+        failed_at: (!before_run).then_some(manifest.failed_at),
+        log,
+        log_lines,
+        log_replaced,
+        out: part(OUT, Path::is_dir),
+        fixes: part(FIXES, Path::is_file),
         slot,
-    }))
+    })
 }
 
-/// The text form: the slot, then each part present, one labelled path per
-/// line.
+/// The record's message, else its first cause.
+fn message_of(rec: &FailureRecord) -> String {
+    match rec.diagnostic.message.trim() {
+        "" => rec.causes.first().cloned().unwrap_or_default(),
+        m => m.to_owned(),
+    }
+}
+
+/// `s` on one line, scrubbed as `run --json`'s `error` is.
+fn line(s: &str, text: &ViewText) -> String {
+    let one = hcore::diagnostic::one_line(s);
+    crate::tui::text::message(&one, &text.redact, &text.rel).into_owned()
+}
+
+/// The text form: what failed and where, then the slot and each part
+/// present, one labelled line each.
 fn render_text(view: &FailureView) -> String {
-    let mut out = format!("slot: {}\n", view.slot.display());
+    let mut out = String::new();
+    let name = view.addr.as_deref().or(view.file.as_deref()).unwrap_or("");
+    out.push_str(&format!(
+        "failure: {name} ({} stage): {}\n",
+        view.stage.as_str(),
+        view.message
+    ));
+    if let Some(loc) = &view.location {
+        out.push_str(&format!("location: {loc}\n"));
+    }
+    for hint in &view.hints {
+        out.push_str(&format!("hint: {}\n", hint.text));
+    }
+    if view.before_run() {
+        out.push_str("run: never (it failed before running)\n");
+    }
+    out.push_str(&format!("slot: {}\n", view.slot.display()));
     for (label, part) in [
         ("log", &view.log),
         ("out", &view.out),
@@ -111,7 +318,7 @@ async fn execute_async(
 ) -> anyhow::Result<()> {
     let addr = parse_addr_arg(&args.addr)?;
     let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
-    let view = failure_view(engine.failure_slots(), &addr)?;
+    let view = inspect_view(&engine, &addr)?;
     let mut stdout = std::io::BufWriter::new(std::io::stdout());
     print_to(
         &args.out,
@@ -123,12 +330,21 @@ async fn execute_async(
     stdout.flush().context("printing the failure")
 }
 
+/// The text-mode error for a target with no recorded failure. It does not
+/// read as "never failed": a skipped target has no record either (U16).
+pub fn no_record_message(addr: &Addr) -> String {
+    format!(
+        "no failure recorded for {} (skipped targets keep no record; the run's --json carries root and path)",
+        addr.format()
+    )
+}
+
 /// Print what the command prints on stdout for `view` on `w`, or return the
 /// error it exits 1 with. With no recorded failure, text mode is an error
-/// (`no recorded failure for <addr>` on stderr, exit 1), while `--json`
-/// prints `null` and succeeds: a script tells "no failure" from "the command
-/// broke" by the exit code alone.
-fn print_to(
+/// ([`no_record_message`] on stderr, exit 1), while `--json` prints `null`
+/// and succeeds: a script tells "no failure" from "the command broke" by the
+/// exit code alone.
+pub fn print_to(
     out: &output::JsonArgs<FailureView>,
     addr: &Addr,
     view: Option<&FailureView>,
@@ -147,7 +363,7 @@ fn print_to(
         Some(view) => w
             .write_all(render_text(view).as_bytes())
             .context("printing the failure"),
-        None => anyhow::bail!("no recorded failure for {}", addr.format()),
+        None => anyhow::bail!("{}", no_record_message(addr)),
     }
 }
 
@@ -168,10 +384,84 @@ mod tests {
             std::fs::write(dir.join(FIXES), "web/a.ts\n").expect("write fixes");
         }
         let manifest = serde_json::json!({
-            "version": 1, "addr": addr.format(), "hashin": "h1", "failed_at": 42,
+            "version": 2, "slot_for": SlotFor::target(addr), "hashin": "h1", "failed_at": 42,
         });
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("write manifest");
         (home, slots)
+    }
+
+    /// The view names a target or a file by the manifest's typed field, never
+    /// by its text: the target `//file:d` is a target, and the file at
+    /// `//p:t` (a path that reads like an address) is a file.
+    #[test]
+    fn view_names_the_slot_by_its_manifest() {
+        let target = htaddr::parse_addr("//file:d").expect("addr");
+        let (_home, slots) = slot(&target, false);
+        let view = failure_view(&slots, &target)
+            .expect("read")
+            .expect("a slot");
+        assert_eq!(
+            (view.addr.as_deref(), view.file.as_deref()),
+            (Some("//file:d"), None)
+        );
+        assert!(!view.before_run(), "{view:?}");
+
+        let dir = slots.file_slot_dir("//p:t");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join(LOG), "boom\n").expect("write log");
+        let manifest = serde_json::json!({
+            "version": 2, "slot_for": SlotFor::file("//p:t"), "failed_at": 42,
+            "packages": ["p"],
+        });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("write manifest");
+        let (dir, m) = slots.read_file_of_package("p").expect("the file's slot");
+        let view = slot_view(&dir, m, &ViewText::default()).expect("view");
+        assert_eq!(
+            (view.addr.as_deref(), view.file.as_deref()),
+            (None, Some("//p:t"))
+        );
+        assert!(view.before_run(), "a file's failure is before any run");
+    }
+
+    /// "Before the run" is the slot's to say, not the record's (compat F2):
+    /// a slot with a revision and a log ran, though its record (a cdylib's
+    /// after-run failure) says `before_run`. Its revision and time are kept.
+    #[test]
+    fn before_run_comes_from_the_slot() {
+        let addr = htaddr::parse_addr("//web:lint").expect("addr");
+        let (_home, slots) = slot(&addr, false);
+        let dir = slots.slot_dir(&addr);
+        std::fs::write(
+            dir.join("diagnostic.json"),
+            r#"{"version":1,"diagnostic":{"stage":"run","message":"boom"},"addr":"//web:lint"}"#,
+        )
+        .expect("write diagnostic");
+        let view = failure_view(&slots, &addr).expect("read").expect("a slot");
+        assert_eq!(view.message, "boom", "the record was read");
+        assert!(!view.before_run(), "{view:?}");
+        assert_eq!(view.hashin.as_deref(), Some("h1"));
+        assert_eq!(view.failed_at, Some(42));
+    }
+
+    /// The record's causes (the frames under its diagnostic) are the
+    /// view's, in order, each on one line.
+    #[test]
+    fn causes_come_from_the_record() {
+        let addr = htaddr::parse_addr("//b:x").expect("addr");
+        let (_home, slots) = slot(&addr, false);
+        let rec = serde_json::json!({
+            "version": 1,
+            "diagnostic": {"stage": "spec", "message": "plugin `cb`: host callback `note_dep` failed"},
+            "addr": "//b:x",
+            "causes": ["host resolving //dep:x", "io:\nrefused"],
+        });
+        std::fs::write(
+            slots.slot_dir(&addr).join("diagnostic.json"),
+            rec.to_string(),
+        )
+        .expect("write diagnostic");
+        let view = failure_view(&slots, &addr).expect("read").expect("a slot");
+        assert_eq!(view.causes, ["host resolving //dep:x", "io: refused"]);
     }
 
     #[test]
@@ -183,7 +473,8 @@ mod tests {
         assert_eq!(
             render_text(&view),
             format!(
-                "slot: {}\nlog: {}\nout: {}\n",
+                "failure: //web:lint (run stage): no diagnostic kept (the slot's diagnostic.json is missing or unreadable)\n\
+                 slot: {}\nlog: {}\nout: {}\n",
                 dir.display(),
                 dir.join(LOG).display(),
                 dir.join(OUT).display()
@@ -196,8 +487,9 @@ mod tests {
         assert!(!slots.slot_dir(&other).exists());
     }
 
-    /// No recorded failure: text mode is an error naming the target (exit 1),
-    /// `--json` is `null` on stdout and a success.
+    /// No recorded failure: text mode is an error naming the target (exit 1)
+    /// that does not read as "never failed", `--json` is `null` on stdout
+    /// and a success.
     #[test]
     fn no_recorded_failure_text_errors_json_is_null() {
         use clap::Parser;
@@ -230,7 +522,8 @@ mod tests {
                 }
                 None => assert_eq!(
                     got.expect_err("text mode exits 1").to_string(),
-                    "no recorded failure for //web:lint"
+                    "no failure recorded for //web:lint (skipped targets keep no record; \
+                     the run's --json carries root and path)"
                 ),
             }
         }
@@ -292,10 +585,23 @@ mod tests {
         let addr = htaddr::parse_addr("//web:lint").expect("addr");
         let view = FailureView {
             addr: Some(addr.format()),
+            file: None,
             slot: PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff")),
+            stage: Stage::Run,
+            message: "boom".into(),
+            location: None,
+            hints: Vec::new(),
+            causes: Vec::new(),
+            truncated: false,
+            message_is_end: false,
+            message_without_end: None,
+            boundary: None,
+            credential_walk: None,
             hashin: Some("h".into()),
             failed_at: Some(1),
             log: None,
+            log_lines: None,
+            log_replaced: false,
             out: None,
             fixes: None,
         };
@@ -319,10 +625,23 @@ mod tests {
             json,
             serde_json::json!({
                 "addr": "//web:lint",
+                "file": null,
                 "slot": dir,
+                "stage": "run",
+                "message": "no diagnostic kept (the slot's diagnostic.json is missing or unreadable)",
+                "location": null,
+                "hints": [],
+                "causes": [],
+                "truncated": false,
+                "message_is_end": false,
+                "message_without_end": null,
+                "boundary": null,
+                "credential_walk": null,
                 "hashin": "h1",
                 "failed_at": 42,
                 "log": dir.join(LOG),
+                "log_lines": 1,
+                "log_replaced": false,
                 "out": null,
                 "fixes": dir.join(FIXES),
             })

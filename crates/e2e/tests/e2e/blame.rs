@@ -29,8 +29,8 @@ use heph::htmatcher::Matcher;
 use heph::htpkg::PkgBuf;
 use heph::pluginexec;
 use heph::pluginstatictarget::Target;
-use hplugin::diagnostic::{Boundary, Stage, innermost_stage_frame};
-use hplugin::error::{CancelledError, Culprit, CycleError, MissingDep, TargetFailure};
+use hplugin::diagnostic::{Boundary, Stage};
+use hplugin::error::{CancelledError, Culprit, TargetFailure};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -58,9 +58,20 @@ impl Run {
             .unwrap_or_else(|| panic!("no failure of {c}:\n{}", self.describe()))
     }
 
-    /// `c`'s recorded path, formatted.
+    /// `c`'s recorded path, formatted. Its compacted record names the same
+    /// culprit, entry and path: the record is the failure's, not a
+    /// placeholder, and the request-end path pass moves both.
     fn path(&self, c: &str) -> Vec<String> {
-        self.failure(c).path.iter().map(Addr::format).collect()
+        let f = self.failure(c);
+        let path: Vec<String> = f.path.iter().map(Addr::format).collect();
+        let rec = &f.record;
+        assert_eq!(rec.path, path, "{c}'s record path");
+        assert_eq!(rec.entry, f.addr.format(), "{c}'s record entry");
+        match &f.file {
+            Some(file) => assert_eq!(rec.file.as_deref(), Some(&**file), "{c}'s record file"),
+            None => assert_eq!(rec.addr.as_deref(), Some(c), "{c}'s record culprit"),
+        }
+        path
     }
 
     /// Skipped `a`'s `(root, path, more)` from the request-end pass.
@@ -112,7 +123,14 @@ impl Run {
     fn describe(&self) -> String {
         self.failures
             .iter()
-            .map(|f| format!("{} (addr {}): {:#}", f.culprit(), f.addr.format(), f.source))
+            .map(|f| {
+                format!(
+                    "{} (addr {}): {:#}",
+                    f.culprit(),
+                    f.addr.format(),
+                    crate::common::failure_text(f)
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -183,10 +201,42 @@ async fn run(engine: &Arc<Engine>, a: &str) -> Run {
     r
 }
 
-/// The [`MissingDep`] on a recorded failure, or a panic.
-fn missing_dep(f: &TargetFailure) -> &MissingDep {
-    downcast_chain_ref::<MissingDep>(&f.source)
-        .unwrap_or_else(|| panic!("a MissingDep on {:#}", f.source))
+/// What a recorded failure's record says of its missing dep: the typed
+/// `missing_dep` facts, and the message a reader gets.
+struct RecordedMissing<'a> {
+    dep: Addr,
+    declarer: Addr,
+    message: &'a str,
+}
+
+impl RecordedMissing<'_> {
+    /// Asserts the option the message names: "(`deps`, declared …" for
+    /// `Some`, "(declared …" for `None`. The record carries no option field
+    /// (an origin id is internal correlation, never a reader's: O1), so the
+    /// option is what the reader is told.
+    fn assert_says_option(&self, option: Option<&str>) {
+        let want = match option {
+            Some(o) => format!("which no provider defines (`{o}`, declared "),
+            None => "which no provider defines (declared ".to_owned(),
+        };
+        assert!(self.message.contains(&want), "{}", self.message);
+    }
+}
+
+/// The missing dep a recorded failure's record holds (its typed
+/// `missing_dep`), or a panic. The record holds no error chain (D7b), so the
+/// facts are its own fields, not read back from its message.
+fn missing_dep(f: &TargetFailure) -> RecordedMissing<'_> {
+    let m = f
+        .record
+        .missing_dep
+        .as_ref()
+        .unwrap_or_else(|| panic!("a missing_dep on {:?}", f.record));
+    RecordedMissing {
+        dep: addr(&m.dep),
+        declarer: addr(&m.declarer),
+        message: &f.record.diagnostic.message,
+    }
 }
 
 /// A BUILD-file workspace: `files` is `(package, content)`.
@@ -239,7 +289,21 @@ fn bash(a: &str, run: &str, deps: &[&str]) -> Target {
 #[derive(Default, Clone)]
 struct DriverFaults {
     parse: Vec<Addr>,
+    /// `parse` fails with the driver's own diagnostic over a two-frame
+    /// cause ([`parse_diagnostic_error`]).
+    parse_diagnostic: Vec<Addr>,
     apply_transitive: Vec<Addr>,
+}
+
+/// What a `parse_diagnostic` fault fails with: the driver's diagnostic over
+/// the chain it rests on, as a builtin driver raises one.
+fn parse_diagnostic_error() -> anyhow::Error {
+    anyhow::anyhow!("io: refused")
+        .context("reading toolchain.json")
+        .context(hplugin::diagnostic::Diagnostic::new(
+            Stage::Parse,
+            "the toolchain did not load",
+        ))
 }
 
 /// The managed bash driver, failing `parse` / `apply_transitive` of the
@@ -268,6 +332,9 @@ impl heph::engine::driver_managed::ManagedDriver for FaultyBash {
     ) -> anyhow::Result<hplugin::driver::ParseResponse> {
         if self.faults.parse.contains(&req.target_spec.addr) {
             anyhow::bail!("injected error at parse {}", req.target_spec.addr.format());
+        }
+        if self.faults.parse_diagnostic.contains(&req.target_spec.addr) {
+            return Err(parse_diagnostic_error());
         }
         heph::engine::driver_managed::ManagedDriver::parse(&self.inner, req, ctoken).await
     }
@@ -439,6 +506,11 @@ async fn deep_broken_build_blames_the_file() -> anyhow::Result<()> {
     assert_eq!(top["path"], file["path"], "{top}");
     assert_eq!(json.box_count(), 1, "{}", json.boxes);
     assert!(json.boxes.contains("d/BUILD"), "{}", json.boxes);
+    assert!(
+        json.boxes.contains("reached by: //a:t → //b:t → //c:t"),
+        "{}",
+        json.boxes
+    );
     Ok(())
 }
 
@@ -574,24 +646,25 @@ async fn deep_missing_dep_blames_declarer() -> anyhow::Result<()> {
     let m = missing_dep(f);
     assert_eq!(m.dep.format(), "//d:missing");
     assert_eq!(m.declarer.format(), "//c:y");
-    assert_eq!(m.option, Some("deps"));
+    m.assert_says_option(Some("deps"));
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
     assert_eq!(r.path("//c:y"), ["//a:root", "//b:x", "//c:y"]);
     Ok(())
 }
 
 /// PR 1's interim text: before targets carry a source location, the
-/// `MissingDep` names the declarer's BUILD file from its package.
+/// `MissingDep` names the declarer's package (U27: the engine names no
+/// provider's file kind).
 #[tokio::test]
-async fn missing_dep_interim_text_names_build_file() -> anyhow::Result<()> {
+async fn missing_dep_interim_text_names_the_package() -> anyhow::Result<()> {
     let ws = chain_to_c(r#"deps = ["//d:missing"]"#, &[("d", D_PRESENT)]);
     let r = run(&ws.engine, "//a:root").await;
-    let text = format!("{:#}", r.assert_blames("//c:y").source);
+    let text = crate::common::failure_text(r.assert_blames("//c:y"));
     assert!(
         text.contains("//c:y depends on //d:missing, which no provider defines"),
         "{text}"
     );
-    assert!(text.contains("the BUILD file in c/"), "{text}");
+    assert!(text.contains("(`deps`, declared in package //c)"), "{text}");
     Ok(())
 }
 
@@ -601,7 +674,7 @@ async fn missing_tool_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.option, Some("tools"));
+    m.assert_says_option(Some("tools"));
     Ok(())
 }
 
@@ -613,12 +686,7 @@ async fn missing_runner_blames_declarer() -> anyhow::Result<()> {
     assert_eq!(m.dep.format(), "//d:missing");
     // The runner input's builder says it came from the `runner` option
     // (`InputOrigin::Runner`), never by way of its origin id.
-    assert_eq!(m.option, Some("runner"));
-    let said = m.to_string();
-    assert!(
-        said.contains("which no provider defines (`runner`, declared "),
-        "{said}"
-    );
+    m.assert_says_option(Some("runner"));
     Ok(())
 }
 
@@ -653,7 +721,7 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
     assert_eq!(m.declarer.format(), "//c:y");
-    assert_eq!(m.option, Some("transitive.deps"));
+    m.assert_says_option(Some("transitive.deps"));
     assert_not_blamed(&r, &["//a:root", "//b:x"]);
     Ok(())
 }
@@ -692,7 +760,7 @@ async fn missing_scratch_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.option, Some("scratch"));
+    m.assert_says_option(Some("scratch"));
     Ok(())
 }
 
@@ -702,7 +770,7 @@ async fn missing_credential_blames_declarer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.option, Some("credentials"));
+    m.assert_says_option(Some("credentials"));
     Ok(())
 }
 
@@ -720,7 +788,7 @@ async fn missing_read_producer_blames_consumer() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//a:root").await;
     let m = missing_dep(r.assert_blames("//c:y"));
     assert_eq!(m.dep.format(), "//d:missing");
-    assert_eq!(m.option, Some("${read://}"));
+    m.assert_says_option(Some("${read://}"));
     Ok(())
 }
 
@@ -781,11 +849,8 @@ async fn deep_bad_option_blames_the_target() -> anyhow::Result<()> {
     ]);
     let r = run(&ws.engine, "//app:bin").await;
     let f = r.assert_blames("//lib:b");
-    assert!(
-        format!("{:#}", f.source).contains("enviroment"),
-        "{:#}",
-        f.source
-    );
+    let text = crate::common::failure_text(f);
+    assert!(text.contains("enviroment"), "{text}");
     Ok(())
 }
 
@@ -838,11 +903,8 @@ async fn deep_parse_error_blames_the_input() -> anyhow::Result<()> {
     )?;
     let r = run(&ws.engine, "//f:root").await;
     let f = r.assert_blames("//f:l3");
-    assert!(
-        format!("{:#}", f.source).contains("injected error at parse //f:l3"),
-        "{:#}",
-        f.source
-    );
+    let text = crate::common::failure_text(f);
+    assert!(text.contains("injected error at parse //f:l3"), "{text}");
     Ok(())
 }
 
@@ -859,10 +921,10 @@ async fn deep_apply_transitive_error_blames_the_input() -> anyhow::Result<()> {
     )?;
     let r = run(&ws.engine, "//f:root").await;
     let f = r.assert_blames("//f:l3");
+    let text = crate::common::failure_text(f);
     assert!(
-        format!("{:#}", f.source).contains("injected error at apply_transitive //f:l3"),
-        "{:#}",
-        f.source
+        text.contains("injected error at apply_transitive //f:l3"),
+        "{text}"
     );
     Ok(())
 }
@@ -889,7 +951,8 @@ async fn deep_unknown_driver_blames_the_input() -> anyhow::Result<()> {
     })?;
     let r = run(&ws.engine, "//f:root").await;
     let f = r.assert_blames("//f:l3");
-    assert!(format!("{:#}", f.source).contains("nope"), "{:#}", f.source);
+    let text = crate::common::failure_text(f);
+    assert!(text.contains("nope"), "{text}");
     Ok(())
 }
 
@@ -908,11 +971,16 @@ async fn transitive_dep_spec_error_blames_the_dep() -> anyhow::Result<()> {
     )?;
     let r = run(&ws.engine, "//f:l2").await;
     let f = r.assert_blames("//f:l3");
-    let frame = innermost_stage_frame(&f.source)
-        .unwrap_or_else(|| panic!("a StageFrame on {:#}", f.source));
-    assert_eq!(frame.boundary, Boundary::GetSpec);
-    assert_eq!(frame.stage(), Stage::Spec);
-    assert_eq!(frame.addr.format(), "//f:l3");
+    // The innermost stage frame (`get_spec //f:l3`) is the record's
+    // boundary, and its stage.
+    assert_eq!(
+        f.record.boundary.as_deref(),
+        Some(Boundary::GetSpec.as_str()),
+        "{:?}",
+        f.record
+    );
+    assert_eq!(f.record.diagnostic.stage, Stage::Spec, "{:?}", f.record);
+    assert_eq!(f.record.addr.as_deref(), Some("//f:l3"));
     Ok(())
 }
 
@@ -971,7 +1039,9 @@ async fn d1b_attribution_output_group() -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 
 /// D1.c: a `CycleError` under an `InputDefFailed` is still a cycle,
-/// propagated as itself, never recorded as a target's failure.
+/// propagated through the cycle's frames as itself: no target in it is
+/// blamed for an input's def. It is reported once (D8, GRAPH-07), as the
+/// requested target's own failure.
 #[tokio::test]
 async fn cycle_under_input_def_is_a_cycle_not_a_failure() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -980,38 +1050,84 @@ async fn cycle_under_input_def_is_a_cycle_not_a_failure() -> anyhow::Result<()> 
         ("c", &t("y", r#"deps = ["//b:x"]"#)),
     ]);
     let r = run(&ws.engine, "//a:root").await;
-    let err = r.err.as_ref().expect("failed");
-    assert!(
-        downcast_chain_ref::<CycleError>(err).is_some(),
-        "a cycle: {err:#}"
-    );
-    assert!(r.failures.is_empty(), "nothing recorded:\n{}", r.describe());
+    let [f] = r.failures.as_slice() else {
+        panic!("one record:\n{}", r.describe());
+    };
+    assert_eq!(f.culprit().to_string(), "//a:root", "{}", r.describe());
+    let text = crate::common::failure_text(f);
+    assert!(text.contains("cyclic dependency"), "a cycle: {text}");
     Ok(())
 }
 
 /// A cycle beside a second failing input, under keep-going: the two ride
 /// one aggregate, and the cycle is still found in it and propagated as a
-/// cycle, never regrouped into culprits that drop it. The other input's
-/// own failure is still recorded.
+/// cycle, never regrouped into culprits that drop it. The requested target
+/// records the cycle as its own failure (D8), and the other input's own
+/// failure is recorded beside it.
 #[tokio::test]
 async fn cycle_beside_a_failing_input_is_still_a_cycle() -> anyhow::Result<()> {
     let ws = build_ws(&[
         ("a", &t("root", r#"deps = ["//b:x", "//d:bad"]"#)),
         ("b", &t("x", r#"deps = ["//c:y"]"#)),
         ("c", &t("y", r#"deps = ["//b:x"]"#)),
-        (
-            "d",
-            r#"target(name = "bad", driver = "bash", run = "exit 3", out = "o.txt")"#,
-        ),
+        ("d", D_BAD),
     ]);
     let r = run(&ws.engine, "//a:root").await;
-    let err = r.err.as_ref().expect("failed");
-    assert!(
-        hcore::hmemoizer::find::<hplugin::error::CycleError>(err).is_some(),
-        "the cycle is found: {err:#}"
-    );
-    r.assert_blames("//d:bad");
+    assert_eq!(r.culprits(), ["//a:root", "//d:bad"], "{}", r.describe());
+    assert_cycle_recorded_once(&r);
     Ok(())
+}
+
+/// The cycle reached through two inputs of the requested target, beside a
+/// third that fails: the aggregate holds the cycle twice, and the request
+/// still records it once, as `//a:root`'s. Neither record repeats the
+/// other: the cycle's is not `//d:bad`'s failure too.
+#[tokio::test]
+async fn cycle_in_an_aggregate_is_recorded_once() -> anyhow::Result<()> {
+    let ws = build_ws(&[
+        ("a", &t("root", r#"deps = ["//b:x", "//c:y", "//d:bad"]"#)),
+        ("b", &t("x", r#"deps = ["//c:y"]"#)),
+        ("c", &t("y", r#"deps = ["//b:x"]"#)),
+        ("d", D_BAD),
+    ]);
+    let r = run(&ws.engine, "//a:root").await;
+    assert_eq!(r.culprits(), ["//a:root", "//d:bad"], "{}", r.describe());
+    assert_cycle_recorded_once(&r);
+    let ends: Vec<_> = r
+        .ends("//a:root")
+        .into_iter()
+        .filter(|k| matches!(k, BuildEventKind::ResultEnd { error: Some(_), .. }))
+        .collect();
+    assert_eq!(ends.len(), 1, "one failing end of //a:root: {ends:?}");
+    Ok(())
+}
+
+const D_BAD: &str = r#"target(name = "bad", driver = "bash", run = "exit 3", out = "o.txt")"#;
+
+/// Exactly one record says the cycle, and it is `//a:root`'s; `//d:bad`'s
+/// is its own exit, and the cycle's names neither it nor its marker.
+fn assert_cycle_recorded_once(r: &Run) {
+    let texts: Vec<(String, String)> = r
+        .failures
+        .iter()
+        .map(|f| {
+            (
+                f.culprit().to_string(),
+                format!("{:#}", crate::common::failure_text(f)),
+            )
+        })
+        .collect();
+    let cycles: Vec<&str> = texts
+        .iter()
+        .filter(|(_, t)| t.contains("cyclic dependency"))
+        .map(|(c, _)| c.as_str())
+        .collect();
+    assert_eq!(cycles, ["//a:root"], "{}", r.describe());
+    let root = &texts.iter().find(|(c, _)| c == "//a:root").expect("root").1;
+    assert!(
+        !root.contains("//d:bad") && !root.contains("exit status 3"),
+        "the cycle's record is the cycle alone: {root}"
+    );
 }
 
 /// RUN-22: Ctrl-C while `//a:slowtop`'s two deps run is a cancellation:
@@ -1194,6 +1310,37 @@ async fn three_faults_three_boxes() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A builtin driver's diagnostic keeps the frames under it: the record's
+/// causes are those frames, outermost first, and the box shows them under
+/// the message, one `- ` row each, as it shows a cdylib's.
+#[tokio::test]
+async fn a_builtin_drivers_diagnostic_shows_its_causes() -> anyhow::Result<()> {
+    let ws = stage_ws(
+        Faults::default(),
+        DriverFaults {
+            parse_diagnostic: vec![addr("//f:s3")],
+            ..Default::default()
+        },
+        |_| {},
+    )?;
+    let r = run(&ws.engine, "//f:s3").await;
+    assert_eq!(r.culprits(), ["//f:s3"], "{}", r.describe());
+    let f = r.failures.first().expect("one failure");
+    assert_eq!(f.record.diagnostic.message, "the toolchain did not load");
+    assert_eq!(f.record.causes, ["reading toolchain.json", "io: refused"]);
+    let rendered = heph::tui::failure_report::render_box(
+        &f.record,
+        &heph::tui::failure_report::RenderCtx::default(),
+    );
+    assert!(
+        rendered.contains(
+            "  the toolchain did not load\n  - reading toolchain.json\n  - io: refused\n"
+        ),
+        "{rendered}"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Every failure reported (D1.f, STAGE-16)
 // ---------------------------------------------------------------------------
@@ -1303,11 +1450,10 @@ async fn two_entries_into_one_broken_file_blame_the_file() -> anyhow::Result<()>
 /// first member only, so the box and `--json`'s `error` say the file's
 /// diagnostic once, not once per entry under the consumer's frame.
 fn assert_file_diagnostic_once(f: &TargetFailure) {
-    let text = format!("{:#}", f.source);
+    let text = crate::common::failure_text(f);
     assert_eq!(text.matches("fail: boom").count(), 1, "{text}");
-    assert!(!text.contains("errors:"), "{text}");
-    let frames = hplugin::diagnostic::cause_frames(&f.source).join(": ");
-    assert_eq!(frames.matches("fail: boom").count(), 1, "{frames}");
+    // Not an aggregate: no `N errors` frame, no causes.
+    assert!(f.record.causes.is_empty(), "{text}");
 }
 
 /// D1.f: `//top:t`'s two inputs live in one `d/BUILD` that fails at
@@ -1504,10 +1650,7 @@ async fn failure_report_cost_20k() -> anyhow::Result<()> {
         rs.mark_requested(r);
     }
     for c in &culprits {
-        rs.record_failure(
-            c.clone(),
-            Arc::new(TargetFailure::new(c.clone(), None, anyhow::anyhow!("boom"))),
-        );
+        rs.record_failure(c.clone(), Arc::new(TargetFailure::new(c.clone())));
     }
     let started = std::time::Instant::now();
     let failures = rs.take_failures();
@@ -1554,15 +1697,15 @@ async fn deep_chain_error_size_is_constant() -> anyhow::Result<()> {
         let r = run(&ws.engine, "//a:n000").await;
         let f = r.assert_blames("//a:leaf");
         (
-            format!("{:#}", f.source).len(),
-            f.source.chain().count(),
+            crate::common::failure_text(f).len(),
+            f.record.text_len(),
             r.path("//a:leaf"),
         )
     }
-    let (shallow_len, shallow_chain, shallow_path) = recorded(5).await;
-    let (deep_len, deep_chain, deep_path) = recorded(500).await;
-    assert_eq!(deep_len, shallow_len, "Display size");
-    assert_eq!(deep_chain, shallow_chain, "chain length");
+    let (shallow_len, shallow_record, shallow_path) = recorded(5).await;
+    let (deep_len, deep_record, deep_path) = recorded(500).await;
+    assert_eq!(deep_len, shallow_len, "message size");
+    assert_eq!(deep_record, shallow_record, "record size");
     assert_eq!(shallow_path.len(), 6);
     assert_eq!(deep_path.len(), 501, "the path is the full chain");
     Ok(())

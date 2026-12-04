@@ -8,11 +8,7 @@
 //! output cannot leave the alternate screen and an OSC 52 cannot write the
 //! clipboard. Only `heph log` writes a log as it is, to its own stdout.
 //!
-//! I13's one exception (user decision 2026-11-16): the failure report's tail,
-//! when the report is drawn in colour, keeps the target's own SGR colours
-//! through [`sanitize_log_keep_sgr`] — SGR only, each line reset at its end.
-//!
-//! The line backend's live block is the other (error-reporting spec D6.1b,
+//! A failure box's log tail is the exception (error-reporting spec D6.1b,
 //! which supersedes I13's strip there): [`escape_log_tail`] shows every
 //! control byte escaped (`\x1b`, `\r`) instead of removing it, so no byte
 //! the target printed is dropped and nothing acts on the terminal; and, in
@@ -27,6 +23,11 @@
 use std::borrow::Cow;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// heph's own text with every control but newline and tab escaped
+/// (`\x1b`): what [`message`] ends with, for text that has no paths to
+/// rewrite (a source line, a diff).
+pub use hcore::diagnostic::escape_control;
 
 /// Columns between tab stops when [`expand_tabs`] lays a line out.
 pub const TAB_STOP: usize = 8;
@@ -59,24 +60,17 @@ pub const SGR_RESET: &str = "\x1b[0m";
 /// sequence goes whole: CSI (`ESC [` or U+009B) up to its final byte, and a
 /// control string (OSC, DCS, SOS, PM, APC) up to BEL or ST. A sequence that
 /// breaks off early loses only its introducer, and its remaining text stays.
-///
-/// With `keep_sgr`, an `ESC [ <params> m` whose params are digits and `;`
-/// only, at most [`SGR_PARAMS_MAX`] of them, is written as it is. Returns
-/// whether one was.
-fn strip_controls(s: &str, out: &mut String, keep_sgr: bool) -> bool {
-    let mut kept = false;
+fn strip_controls(s: &str, out: &mut String) {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if !is_control(c) {
             out.push(c);
             continue;
         }
-        // Whether the CSI may be an SGR to keep: `ESC [` only, never U+009B.
-        let sgr_candidate = match c {
+        match c {
             '\x1b' => match chars.peek() {
                 Some('[') => {
                     chars.next();
-                    keep_sgr
                 }
                 Some(']' | 'P' | 'X' | '^' | '_') => {
                     chars.next();
@@ -92,50 +86,34 @@ fn strip_controls(s: &str, out: &mut String, keep_sgr: bool) -> bool {
                 }
                 _ => continue,
             },
-            '\u{9b}' => false,
+            '\u{9b}' => {}
             c if opens_string(c) => {
                 skip_string(&mut chars);
                 continue;
             }
             _ => continue,
-        };
-        // Parameters and intermediates, then one final byte. While it may
-        // still be an SGR, its parameters are kept aside: `params` holds
-        // only digits and `;`, so it is never more than SGR_PARAMS_MAX long.
-        let mut params = String::new();
-        let mut sgr = sgr_candidate;
+        }
+        // A CSI: parameters and intermediates, then one final byte.
         while let Some(&n) = chars.peek() {
             match n {
                 '\x20'..='\x3f' => {
                     chars.next();
-                    if sgr && (n.is_ascii_digit() || n == ';') && params.len() < SGR_PARAMS_MAX {
-                        params.push(n);
-                    } else {
-                        sgr = false;
-                    }
                 }
                 '\x40'..='\x7e' => {
                     chars.next();
-                    if sgr && n == 'm' {
-                        out.push_str("\x1b[");
-                        out.push_str(&params);
-                        out.push('m');
-                        kept = true;
-                    }
                     break;
                 }
                 _ => break,
             }
         }
     }
-    kept
 }
 
 /// The length in bytes of the SGR `s` starts with, `ESC [ <params> m` with
 /// params digits and `;` only, at most [`SGR_PARAMS_MAX`] of them; `None`
 /// when `s` does not start with one. An SGR is ASCII, so its length in bytes
 /// is its length in chars.
-fn sgr_len(s: &str) -> Option<usize> {
+pub(crate) fn sgr_len(s: &str) -> Option<usize> {
     let rest = s.strip_prefix("\x1b[")?;
     let params = rest
         .bytes()
@@ -236,31 +214,13 @@ fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 /// - Every other C0 and C1 control is removed, escape sequences whole. Tab
 ///   and newline stay; [`expand_tabs`] lays tabs out for a cell grid.
 pub fn sanitize_log(bytes: &[u8]) -> String {
-    sanitize(bytes, false)
-}
-
-/// Log bytes as [`sanitize_log`] makes them, except that the target's own
-/// colours stay: an SGR (`ESC [ <params> m`, params digits and `;` only, at
-/// most [`SGR_PARAMS_MAX`]) is kept, and a line that kept one ends with
-/// [`SGR_RESET`]. Every other escape goes, `CSI m` by U+009B included.
-///
-/// I13's one exception, for the failure report's tail when it is drawn in
-/// colour (user decision 2026-11-16). Cut such a line with [`fit_styled`],
-/// which never counts or splits an SGR.
-pub fn sanitize_log_keep_sgr(bytes: &[u8]) -> String {
-    sanitize(bytes, true)
-}
-
-fn sanitize(bytes: &[u8], keep_sgr: bool) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let shown = line.rsplit('\r').next().unwrap_or(line);
-        if strip_controls(shown, &mut out, keep_sgr) {
-            out.push_str(SGR_RESET);
-        }
+        strip_controls(shown, &mut out);
         if lines.peek().is_some() {
             out.push('\n');
         }
@@ -356,7 +316,7 @@ pub fn clean_inline(s: &str) -> Cow<'_, str> {
         return Cow::Borrowed(s);
     }
     let mut stripped = String::with_capacity(s.len());
-    strip_controls(s, &mut stripped, false);
+    strip_controls(s, &mut stripped);
     Cow::Owned(stripped.replace(['\t', '\n'], " "))
 }
 
@@ -513,6 +473,56 @@ impl Redact {
         }
         out
     }
+
+    /// [`Redact::apply`] for a log's raw text, which may hold terminal
+    /// escape sequences: each run of text between two is redacted on its
+    /// own, so a path a tool coloured (`ESC[1m/h/.heph/x`) starts where the
+    /// sequence ends, not after its final `m`. The sequences are kept as
+    /// they are, for [`escape_log_tail`] to keep or escape.
+    pub fn apply_log<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        if self.roots.is_empty() || !s.chars().any(is_control) {
+            return self.apply(s);
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find(is_control) {
+            let (text, from) = rest.split_at(i);
+            out.push_str(&self.apply(text));
+            let (seq, after) = from.split_at(escape_len(from));
+            out.push_str(seq);
+            rest = after;
+        }
+        out.push_str(&self.apply(rest));
+        Cow::Owned(out)
+    }
+}
+
+/// The length in bytes of the escape sequence `s` starts with, `s` starting
+/// with a control: a CSI (`ESC [` or U+009B) through its final byte, `ESC`
+/// and the one character after it, or the control alone.
+fn escape_len(s: &str) -> usize {
+    let Some(c) = s.chars().next() else {
+        return 0;
+    };
+    let body = match (c, s.get(1..2)) {
+        ('\u{9b}', _) => c.len_utf8(),
+        ('\x1b', Some("[")) => 2,
+        ('\x1b', Some(next)) if next.bytes().all(|b| (0x20..0x7f).contains(&b)) => {
+            return 2;
+        }
+        _ => return c.len_utf8(),
+    };
+    // Parameter and intermediate bytes, then one final byte.
+    let rest = s.get(body..).unwrap_or("");
+    let params = rest
+        .bytes()
+        .take_while(|b| (0x20..=0x3f).contains(b))
+        .count();
+    let fin = rest
+        .as_bytes()
+        .get(params)
+        .is_some_and(|b| (0x40..=0x7e).contains(b));
+    body + params + usize::from(fin)
 }
 
 /// The workspace root, as heph's own messages name paths under it: relative
@@ -855,63 +865,6 @@ mod tests {
         assert_eq!(sanitize_log(&big).len(), 1 << 20);
     }
 
-    /// I13's exception: the keep-SGR sanitizer keeps a target's colours and
-    /// nothing else a terminal would act on, and resets every line that kept
-    /// one. The adversarial rows: other CSIs, control strings, a sequence
-    /// split across lines, an over-long or non-numeric parameter run, and the
-    /// C1 introducer.
-    #[test]
-    fn keep_sgr_keeps_colours_and_strips_every_other_escape() {
-        let long = format!("\x1b[{}mx", "1;".repeat(SGR_PARAMS_MAX));
-        let at_max = format!("\x1b[{}mx", "1".repeat(SGR_PARAMS_MAX));
-        let cases: &[(&[u8], &str)] = &[
-            (b"plain", "plain"),
-            (b"\x1b[31mred\x1b[0m", "\x1b[31mred\x1b[0m\x1b[0m"),
-            (b"\x1b[mbare", "\x1b[mbare\x1b[0m"),
-            (b"\x1b[1;31mbold red", "\x1b[1;31mbold red\x1b[0m"),
-            (b"\x1b[38;5;196m256", "\x1b[38;5;196m256\x1b[0m"),
-            (
-                b"\x1b[38;2;255;0;0;48;2;0;0;255mtrue",
-                "\x1b[38;2;255;0;0;48;2;0;0;255mtrue\x1b[0m",
-            ),
-            // CSIs that are not SGR: cursor moves, clear, modes.
-            (b"a\x1b[2Jb\x1b[Hc\x1b[5Ad\x1b[?1049le", "abcde"),
-            // A private or colon-parameter `m` is not a plain SGR.
-            (b"\x1b[?31mx\x1b[38:2:255:0:0my\x1b[>4;2mz", "xyz"),
-            // An intermediate byte before `m`.
-            (b"\x1b[31 mx", "x"),
-            // OSC, DCS and friends.
-            (b"\x1b]8;;https://e.x\x1b\\link\x1b]8;;\x1b\\", "link"),
-            (b"\x1b]52;c;aGk=\x07after", "after"),
-            (b"\x1bPq#0;2\x1b\\dcs", "dcs"),
-            // Other escapes: reset, save cursor.
-            (b"\x1bcx\x1b7y", "xy"),
-            // C1 CSI, even one shaped as an SGR.
-            (b"\xc2\x9b31mc1", "c1"),
-            // An SGR split across lines is neither line's.
-            (b"a\x1b[3\n1mb", "a\n1mb"),
-            (b"trailing \x1b[31", "trailing "),
-            // CR keeps the last segment, colours of earlier segments gone.
-            (b"\x1b[31m10%\r\x1b[32m20%", "\x1b[32m20%\x1b[0m"),
-            (long.as_bytes(), "x"),
-            (
-                at_max.as_bytes(),
-                &format!("\x1b[{}mx\x1b[0m", "1".repeat(SGR_PARAMS_MAX)),
-            ),
-            // Lines that kept nothing get no reset.
-            (b"\x1b[31mr\nplain\n", "\x1b[31mr\x1b[0m\nplain\n"),
-        ];
-        for (input, want) in cases {
-            let got = sanitize_log_keep_sgr(input);
-            assert_eq!(got, *want, "input {input:?}");
-            // Stripping the kept SGRs leaves exactly what sanitize_log does,
-            // and no control at all.
-            let plain = sanitize_log(got.as_bytes());
-            assert_eq!(plain, sanitize_log(input), "input {input:?}");
-            assert!(!has_control(&plain), "{input:?}: {plain:?}");
-        }
-    }
-
     /// D6.1b, one row each: on a terminal in colour (`tty`) an SGR is kept
     /// and its line reset; everywhere else, and for every other control
     /// byte, the byte is shown escaped, never removed; tab and newline stay.
@@ -1040,6 +993,66 @@ mod tests {
         }
     }
 
+    /// U26: every Unicode format character a log tail can carry to reorder or
+    /// hide text is shown escaped like a control byte, on a terminal or not:
+    /// alone, between ASCII, doubled, at either end of a line, as the first
+    /// character of a tail cut by lines, and next to a kept SGR. The
+    /// sanitizer strips the same set.
+    #[test]
+    fn log_tail_escapes_unicode_format_characters() {
+        let format_chars = [
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202b}',
+            '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{feff}',
+        ];
+        for c in format_chars {
+            let e = format!("\\u{{{:x}}}", u32::from(c));
+            let cases: [(&str, String, String); 5] = [
+                ("alone", c.to_string(), e.clone()),
+                (
+                    "between ascii",
+                    format!("txt{c}exe.sh\n"),
+                    format!("txt{e}exe.sh\n"),
+                ),
+                ("doubled", format!("{c}{c}x"), format!("{e}{e}x")),
+                (
+                    "line ends",
+                    format!("{c}a\nb{c}\n"),
+                    format!("{e}a\nb{e}\n"),
+                ),
+                (
+                    "beside an sgr",
+                    format!("\x1b[31m{c}r"),
+                    format!("\x1b[31m{e}r{SGR_RESET}"),
+                ),
+            ];
+            for (name, input, want) in &cases {
+                for tty in [true, false] {
+                    let got = escape_log_tail(input, tty);
+                    if tty {
+                        assert_eq!(&got, want, "{c:?} {name}");
+                    }
+                    assert!(!got.contains(c), "{c:?} {name} tty {tty}: {got:?}");
+                    assert!(
+                        !has_control(&sanitize_log(got.as_bytes())),
+                        "{c:?} {name} tty {tty}"
+                    );
+                }
+            }
+            // A tail cut by lines, its first shown line opening with `c`.
+            let log = format!("earlier\n{c}first shown\nlast\n");
+            let rows = crate::tui::failure_rows::tail_rows("//p:t", &log, 1, false, true, 2);
+            assert_eq!(rows.first_line, 2, "{c:?}");
+            assert_eq!(
+                escape_log_tail(rows.shown, true),
+                format!("{e}first shown\nlast\n"),
+                "{c:?} at the tail's cut"
+            );
+            // The sanitizer drops it, as every other control.
+            assert_eq!(sanitize_log(format!("a{c}b").as_bytes()), "ab", "{c:?}");
+        }
+    }
+
     /// A styled line is laid out by its text alone: tabs and the cut ignore
     /// the SGRs, which all stay, and the reset still ends the line.
     #[test]
@@ -1152,5 +1165,31 @@ mod tests {
         }
         assert!(matches!(r.apply("no path"), Cow::Borrowed(_)));
         assert_eq!(Redact::default().apply("/h/.heph"), "/h/.heph");
+    }
+
+    /// I9 in a log: a path right after an escape sequence (a tool's colour,
+    /// a cursor move, a C1 CSI, a two-byte escape) is a whole path; the
+    /// sequences stay as they were; a near miss still stays.
+    #[test]
+    fn redact_log_reads_a_path_after_an_escape_as_whole() {
+        let r = Redact::of([std::path::PathBuf::from("/h/.heph")]);
+        let cases = [
+            (
+                "\x1b[1m/h/.heph\x1b[0m/sandbox/x",
+                "\x1b[1m<heph home>\x1b[0m/sandbox/x",
+            ),
+            ("\x1b[2J/h/.heph/x", "\x1b[2J<heph home>/x"),
+            ("\u{9b}31m/h/.heph/x", "\u{9b}31m<heph home>/x"),
+            ("\x1bM/h/.heph/x", "\x1bM<heph home>/x"),
+            ("\x1b]8;;/h/.heph/x\x07l", "\x1b]8;;<heph home>/x\x07l"),
+            ("\x1b[1m/x/h/.heph", "\x1b[1m/x/h/.heph"),
+            ("\x1b[1m/h/.heph2", "\x1b[1m/h/.heph2"),
+            ("\x1b", "\x1b"),
+            ("\x1b[", "\x1b["),
+            ("a /h/.heph b", "a <heph home> b"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(r.apply_log(input), want, "{input:?}");
+        }
     }
 }

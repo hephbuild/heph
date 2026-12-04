@@ -19,6 +19,15 @@
 //! struct Keyed(plugin::diagnostic::Diagnostic, plugin::diagnostic::SourceLoc);
 //! #[derive(Clone)]
 //! struct Framed(plugin::diagnostic::StageFrame);
+//! #[derive(Clone)]
+//! struct Recorded(plugin::error::FailureRecord);
+//! # fn main() {}
+//! ```
+//!
+//! `failure_record_has_no_hash` (the compacted failure, `hcore::failure`):
+//! ```compile_fail,E0277
+//! #[derive(Hash)]
+//! struct Recorded(plugin::error::FailureRecord);
 //! # fn main() {}
 //! ```
 //!
@@ -44,6 +53,7 @@
 //! ```
 
 use crate::error::MultiError;
+use hcore::failure::CAUSES_CAP;
 use hmodel::htaddr::Addr;
 use std::fmt;
 
@@ -85,6 +95,25 @@ pub enum Boundary {
 }
 
 impl Boundary {
+    /// Its name, as a [`FailureRecord::boundary`](hcore::failure::FailureRecord::boundary)
+    /// holds it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GetSpec => "get_spec",
+            Self::GetDef => "get_def",
+            Self::Link => "link",
+            Self::Meta => "meta",
+            Self::Execute => "execute",
+            Self::Run => "run",
+            Self::ResolveScratch => "resolve_scratch",
+            Self::AcquireScratch => "acquire_scratch",
+            Self::ResolveDeferred => "resolve_deferred",
+            Self::ResolveCredentials => "resolve_credentials",
+            Self::Credentials => "credentials",
+            Self::Admit => "admit",
+        }
+    }
+
     /// The stage a failure under this boundary belongs to.
     pub fn stage(self) -> Stage {
         match self {
@@ -144,6 +173,27 @@ impl fmt::Display for StageFrame {
 
 impl std::error::Error for StageFrame {}
 
+/// The frame a managed driver's call adds over its error (`driver run`,
+/// `driver run_shell`, `shell fallback`): plumbing that says where the
+/// error came back from, never what went wrong. A `{:#}` log line keeps it;
+/// no rendered message does (F2), so it is typed, not matched as text.
+#[derive(Debug, Clone, Copy)]
+pub struct DriverCall(pub &'static str);
+
+impl fmt::Display for DriverCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for DriverCall {}
+
+/// Whether `f` is an engine frame a rendered message leaves out: a
+/// [`StageFrame`] or a [`DriverCall`].
+pub fn is_internal_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
+    f.downcast_ref::<StageFrame>().is_some() || f.downcast_ref::<DriverCall>().is_some()
+}
+
 /// `e` under a [`StageFrame`] for `boundary` and `addr`.
 pub fn with_stage(e: anyhow::Error, boundary: Boundary, addr: &Addr) -> anyhow::Error {
     hcore::hmemoizer::nest(e).context(StageFrame {
@@ -180,12 +230,13 @@ pub fn find_diagnostic(e: &anyhow::Error) -> Option<&Diagnostic> {
 }
 
 /// `e`'s cause as text frames, outermost first: every frame but the
-/// [`StageFrame`]s and an empty frame (data riding the chain), each other frame
-/// whole (as `hcore::hmemoizer::chain_frames` writes it), so a frame that
-/// embeds its source's text repeats it. `e`'s own [`Diagnostic`]
+/// internal ones ([`is_internal_frame`]) and an empty frame (data riding the
+/// chain), each other frame whole (as `hcore::hmemoizer::chain_frames` writes
+/// it), so a frame that embeds its source's text repeats it. `e`'s own [`Diagnostic`]
 /// ([`find_diagnostic`]) is printed alone: when there is one, it is the only
 /// frame. A [`MultiError`] is one frame listing each member's cause, so every
-/// member is shown, each as this function shows it.
+/// member is shown, each as this function shows it. A surfaced
+/// [`TargetFailure`](crate::error::TargetFailure) is its record's diagnostic.
 ///
 /// A not-found a [`MissingDep`](crate::error::MissingDep) on `e` already
 /// says ([`MissingDep::says`](crate::error::MissingDep::says)) is left out.
@@ -195,23 +246,101 @@ pub fn cause_frames(e: &anyhow::Error) -> Vec<String> {
     }
     hcore::hmemoizer::frames(e)
         .into_iter()
-        .filter(|f| {
-            f.downcast_ref::<StageFrame>().is_none() && !crate::error::MissingDep::says(e, f)
-        })
-        .map(|f| match f.downcast_ref::<MultiError>() {
-            Some(multi) => members_cause(multi),
-            None => f.error().to_string(),
-        })
+        .filter(|f| !is_internal_frame(f) && !crate::error::MissingDep::says(e, f))
+        .map(|f| frame_text(&f))
         .filter(|s| !s.is_empty())
         .collect()
 }
 
-/// A [`MultiError`]'s text with each member's [`cause_frames`] in place of its
-/// `{:#}`, in the layout its `Display` has.
+/// The frames under `e`'s own [`Diagnostic`] ([`find_diagnostic`]),
+/// outermost first: what it rests on, which [`cause_frames`] leaves out.
+/// Each is that frame's own text, as [`cause_frames`] reads a frame; an
+/// internal or empty frame is dropped, and nothing is joined or cut. Empty
+/// when `e` has no diagnostic, or nothing under it.
+///
+/// A plugin's host-callback failure is the plugin's diagnostic over the
+/// host's chain (`plugin \`p\`: host callback \`c\` failed`, then what the
+/// host said): these frames are the host's words.
+///
+/// A diagnostic that says the frames under it itself
+/// ([`Diagnostic::restates_source`]) has none: they are not causes.
+///
+/// At most [`CAUSES_CAP`] are formatted; [`diagnostic_causes_bounded`] also
+/// counts the rest.
+pub fn diagnostic_causes(e: &anyhow::Error) -> Vec<String> {
+    diagnostic_causes_bounded(e, CAUSES_CAP).0
+}
+
+/// [`diagnostic_causes`], formatting at most `cap` of them: the causes kept,
+/// and how many more there are, counted without formatting an aggregate.
+///
+/// Each frame is shown whole, by design: a cause may repeat words its
+/// diagnostic or the frame above it already says, and nothing cuts them.
+pub fn diagnostic_causes_bounded(e: &anyhow::Error, cap: usize) -> (Vec<String>, usize) {
+    let mut frames = hcore::hmemoizer::frames(e)
+        .into_iter()
+        .skip_while(|f| f.downcast_ref::<Diagnostic>().is_none());
+    let mut kept = Vec::new();
+    let mut more = 0;
+    match frames.next().and_then(|f| f.downcast_ref::<Diagnostic>()) {
+        Some(d) if !d.restates_source => {
+            for f in
+                frames.filter(|f| !is_internal_frame(f) && !crate::error::MissingDep::says(e, f))
+            {
+                if kept.len() < cap {
+                    let text = frame_text(&f);
+                    if !text.is_empty() {
+                        kept.push(text);
+                    }
+                } else if f.downcast_ref::<MultiError>().is_some()
+                    || !f.error().to_string().is_empty()
+                {
+                    more += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    (kept, more)
+}
+
+/// One aggregate member's cause, on one line as its `[i]` shows it: its
+/// [`cause_frames`], then, under its own diagnostic, that diagnostic's
+/// causes ([`diagnostic_causes`]: none when it restates them), joined with
+/// `: `.
+pub fn member_cause(member: &anyhow::Error) -> String {
+    let mut parts = cause_frames(member);
+    parts.extend(diagnostic_causes(member));
+    parts.join(": ")
+}
+
+/// One frame's text: a [`MultiError`] as each member's cause, a surfaced
+/// [`TargetFailure`](crate::error::TargetFailure) as its record's diagnostic,
+/// any other frame as its own `Display`.
+fn frame_text(f: &hcore::hmemoizer::ErrorFrame<'_>) -> String {
+    if let Some(multi) = f.downcast_ref::<MultiError>() {
+        members_cause(multi)
+    } else if let Some(t) = f.downcast_ref::<crate::error::TargetFailure>() {
+        // A surfaced failure holds no chain (D7b): its cause is its
+        // record's diagnostic.
+        t.record.diagnostic.to_string()
+    } else {
+        f.error().to_string()
+    }
+}
+
+/// A [`MultiError`]'s text with each member's [`member_cause`] in place of
+/// its `{:#}`, in the layout its `Display` has. Only the first
+/// [`CAUSES_CAP`] members are formatted; the rest are counted, `+N more`.
 fn members_cause(multi: &MultiError) -> String {
-    let mut out = format!("{} errors:", multi.0.len());
-    for (i, member) in multi.0.iter().enumerate() {
-        out.push_str(&format!("\n  [{i}] {}", cause_frames(member).join(": ")));
+    use std::fmt::Write as _;
+    let n = multi.0.len();
+    let mut out = format!("{n} errors:");
+    for (i, member) in multi.0.iter().take(CAUSES_CAP).enumerate() {
+        write!(out, "\n  [{i}] {}", member_cause(member)).unwrap_or_default();
+    }
+    if n > CAUSES_CAP {
+        write!(out, "\n  +{} more", n - CAUSES_CAP).unwrap_or_default();
     }
     out
 }
@@ -347,16 +476,14 @@ mod tests {
     #[test]
     fn rendered_messages_have_no_internal_frames() {
         let a = addr("//a:x");
-        let e = anyhow::anyhow!("process exited with status: exit status: 5").context("driver run");
+        let e = anyhow::anyhow!("process exited with status: exit status: 5")
+            .context(DriverCall("driver run"));
         let e = with_stage(e, Boundary::Run, &a);
         let e = with_stage(shared(e), Boundary::Execute, &a);
         let e = with_stage(with_stage(e, Boundary::Meta, &a), Boundary::Link, &a);
         let e = with_stage(e, Boundary::GetDef, &a);
         let frames = cause_frames(&e);
-        assert_eq!(
-            frames,
-            ["driver run", "process exited with status: exit status: 5"]
-        );
+        assert_eq!(frames, ["process exited with status: exit status: 5"]);
         for f in &frames {
             for internal in ["get_def:", "link", "meta", "execute "] {
                 assert!(!f.starts_with(internal), "{f}");
@@ -450,5 +577,39 @@ mod tests {
         let frames = cause_frames(&e);
         assert_eq!(frames, ["2 errors:\n  [0] exit 1\n  [1] exit 2"]);
         assert!(!frames[0].contains("execute "), "{frames:?}");
+    }
+
+    /// An aggregate's text lists its first [`CAUSES_CAP`] members and counts
+    /// the rest; a member under its own diagnostic says that diagnostic's
+    /// causes after it, unless the diagnostic restates them.
+    #[test]
+    fn an_aggregates_text_is_bounded_and_keeps_member_causes() {
+        let e = anyhow::Error::new(MultiError(
+            (0..CAUSES_CAP + 4)
+                .map(|i| anyhow::anyhow!("m{i}"))
+                .collect(),
+        ));
+        let text = cause_frames(&e).join("\n");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"20 errors:"));
+        assert_eq!(lines.get(CAUSES_CAP), Some(&"  [15] m15"));
+        assert_eq!(lines.last(), Some(&"  +4 more"));
+        assert_eq!(lines.len(), CAUSES_CAP + 2);
+
+        let member = anyhow::anyhow!("io: refused")
+            .context("reading cfg.json")
+            .context(Diagnostic::new(Stage::Run, "host callback failed"));
+        let restating = anyhow::anyhow!("unknown option `x`").context(Diagnostic {
+            restates_source: true,
+            ..Diagnostic::new(Stage::Parse, "unknown option `x` for `bash`")
+        });
+        let e = anyhow::Error::new(MultiError(vec![member, restating]))
+            .context(Diagnostic::new(Stage::Link, "inputs broken"));
+        assert_eq!(
+            diagnostic_causes(&e),
+            [
+                "2 errors:\n  [0] host callback failed: reading cfg.json: io: refused\n  [1] unknown option `x` for `bash`"
+            ]
+        );
     }
 }

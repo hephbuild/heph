@@ -10,28 +10,45 @@
 //!   is not "dead";
 //! - a slot older than the max age, measured from its manifest's `failed_at`.
 //!   An age of zero removes every slot;
-//! - litter: a slot with no manifest, an unknown version, a manifest for
+//! - litter: a slot with no manifest, a version this heph does not read (an
+//!   older heph's version-1 manifest included), a manifest for
 //!   another key, an unreadable directory, and leftover `.tmp-` directories of
 //!   a fill or clear that never finished. Litter is removed only once it is
 //!   older than [`LITTER_MIN_AGE`] by mtime, so a fill in flight — whose
 //!   temporary directory is renamed into place whole — is never taken.
+//!
+//! Nothing gc removes is removed by its name alone. Some writers hold no lock
+//! gc can see (a claim that fails before its run, any source file's slot, in
+//! this process or another), and one may rename a fresh slot into the name
+//! after gc's last look. So gc moves the entry aside, checks that what it
+//! moved is what it decided on (the same `failed_at` for a slot, the same
+//! inode for litter), and removes it only then. A fresh slot is moved back,
+//! or dropped when a newer one took the name meanwhile.
 //!
 //! A slot with a manifest is removed under its target's execute lock, taken
 //! without waiting: a run holding it is about to clear or refill the slot, so
 //! the slot is skipped. Under the lock the manifest is read again, and a slot a
 //! run refilled since the scan is kept.
 //!
+//! A source file's slot (its manifest's [`SlotFor::File`], keyed by
+//! [`file_key`]) is live while that file exists under the workspace root, and
+//! aged out like any other. A run clears it when a target of a package its
+//! manifest lists resolves ([`FailureSlots::clear`]). It has no execute lock: it is removed after its manifest is read again, kept
+//! when a fill replaced it since the scan.
+//!
 //! Never fatal: every error is a `warn!` and a count in [`FailureGcStats`].
 //!
 //! [`failure_slot`]: crate::engine::failure_slot
+//! [`file_key`]: crate::engine::failure_slot::file_key
+//! [`FailureSlots::clear`]: crate::engine::failure_slot::FailureSlots::clear
 
 use crate::engine::Engine;
 use crate::engine::error::TargetNotFoundError;
-use crate::engine::failure_slot::{TEMP_PREFIX, addr_key, read_any_manifest};
+use crate::engine::failure_slot::{SlotFor, TEMP_PREFIX, read_any_manifest, temp_name};
 use crate::engine::gc::bounded_join;
 use crate::engine::request_state::RequestState;
 use hcore::hmemoizer::downcast_chain_ref;
-use hmodel::htaddr::{Addr, parse_addr};
+use hmodel::htaddr::Addr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,8 +80,16 @@ pub struct FailureGcStats {
 /// A slot with a readable manifest, found by the scan.
 struct Slot {
     dir: PathBuf,
-    addr: Addr,
+    of: SlotOf,
     failed_at: u64,
+}
+
+/// Whose failure a slot keeps.
+enum SlotOf {
+    Target(Addr),
+    /// A source file a provider reported as not evaluating, at this
+    /// workspace-relative path.
+    File(String),
 }
 
 /// What the scan found.
@@ -158,18 +183,37 @@ impl Engine {
                 let engine = Arc::clone(&self);
                 let rrs = Arc::clone(&resolve_rs);
                 async move {
-                    let verdict = match engine.get_spec(rrs, &slot.addr).await {
-                        Ok(_) => Verdict::Live,
-                        Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => {
-                            Verdict::Dead
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                addr = %slot.addr,
-                                error = %format!("{e:#}"),
-                                "gc: resolving a failure slot's target failed, keeping it",
-                            );
-                            Verdict::Unknown
+                    let verdict = match &slot.of {
+                        SlotOf::Target(addr) => match engine.get_spec(rrs, addr).await {
+                            Ok(_) => Verdict::Live,
+                            Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => {
+                                Verdict::Dead
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    addr = %addr,
+                                    error = %format!("{e:#}"),
+                                    "gc: resolving a failure slot's target failed, keeping it",
+                                );
+                                Verdict::Unknown
+                            }
+                        },
+                        // A file's slot lives while the file does: nothing
+                        // clears it when the file next evaluates.
+                        SlotOf::File(rel) => {
+                            let path = engine.root().join(rel);
+                            match hcore::blocking::run(move || path.try_exists()).await {
+                                Ok(true) => Verdict::Live,
+                                Ok(false) => Verdict::Dead,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        file = %rel,
+                                        error = %e,
+                                        "gc: checking a failure slot's file failed, keeping it",
+                                    );
+                                    Verdict::Unknown
+                                }
+                            }
                         }
                     };
                     (slot, verdict)
@@ -200,41 +244,46 @@ impl Engine {
         now: SystemTime,
     ) -> FailureGcStats {
         let mut stats = FailureGcStats::default();
-        let remove = |stats: &mut FailureGcStats, dir: &Path| match remove_dir(dir) {
-            Ok(Some(bytes)) => {
-                stats.removed += 1;
-                stats.bytes_removed = stats.bytes_removed.saturating_add(bytes);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "gc: removing a failure slot");
-                stats.errored += 1;
-            }
-        };
         for dir in &litter {
             // Re-checked: a fill may have renamed a fresh slot into this name
-            // since the scan.
-            if is_litter(dir, now) {
-                remove(&mut stats, dir);
-            }
+            // since the scan. Whatever a writer renames in later is another
+            // inode.
+            let Some(id) = litter_id(dir, now) else {
+                continue;
+            };
+            gc_step(GcStep::Read, dir);
+            remove_unless_replaced(&mut stats, dir, |moved| {
+                std::fs::symlink_metadata(moved).is_ok_and(|m| file_id(&m) == id)
+            });
         }
         for slot in doomed {
-            let _guard = match self.result_lock().try_lock_execute(&slot.addr) {
-                Ok(Some(g)) => g,
-                Ok(None) => {
-                    tracing::debug!(addr = %slot.addr, "gc: failure slot's target is running, kept");
-                    stats.locked += 1;
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!(addr = %slot.addr, error = %format!("{e:#}"), "gc: locking a failure slot's target");
-                    stats.errored += 1;
-                    continue;
-                }
+            // A file has no execute lock: its slot is filled by whichever
+            // request fails to evaluate it, and only the re-read below guards
+            // a refill since the scan.
+            let _guard = match &slot.of {
+                SlotOf::File(_) => None,
+                SlotOf::Target(addr) => match self.result_lock().try_lock_execute(addr) {
+                    Ok(Some(g)) => Some(g),
+                    Ok(None) => {
+                        tracing::debug!(addr = %addr, "gc: failure slot's target is running, kept");
+                        stats.locked += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(addr = %addr, error = %format!("{e:#}"), "gc: locking a failure slot's target");
+                        stats.errored += 1;
+                        continue;
+                    }
+                },
             };
             // A run between the scan and the lock cleared or refilled it.
             match read_any_manifest(&slot.dir) {
-                Some(m) if m.failed_at == slot.failed_at => remove(&mut stats, &slot.dir),
+                Some(m) if m.failed_at == slot.failed_at => {
+                    gc_step(GcStep::Read, &slot.dir);
+                    remove_unless_replaced(&mut stats, &slot.dir, |moved| {
+                        read_any_manifest(moved).is_some_and(|m| m.failed_at == slot.failed_at)
+                    });
+                }
                 Some(_) => stats.kept += 1,
                 None => {}
             }
@@ -242,6 +291,103 @@ impl Engine {
         stats
     }
 }
+
+/// Remove `dir`, which gc has just decided to remove, unless another slot
+/// has replaced it since. The execute lock does not order every writer: a
+/// claim that fails before its run builds its target's slot with none, and
+/// every source file's slot is written with none, in this process or
+/// another, by renaming a fresh slot into the name. So `dir` is moved aside
+/// first, and what was moved is removed only once `still` says it is what gc
+/// decided on. Anything else is a fresh slot, and is moved back; when a newer
+/// one has taken the name meanwhile, the moved one is older, and goes.
+/// Readers see no slot while it is aside, never a wrong one.
+fn remove_unless_replaced(
+    stats: &mut FailureGcStats,
+    dir: &Path,
+    still: impl FnOnce(&Path) -> bool,
+) {
+    // The scan keeps only names that are strings.
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let aside = dir.with_file_name(temp_name(name));
+    match std::fs::rename(dir, &aside) {
+        Ok(()) => {}
+        // Cleared since.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "gc: moving a failure slot aside");
+            stats.errored += 1;
+            return;
+        }
+    }
+    gc_step(GcStep::MovedAside, dir);
+    if still(&aside) {
+        remove_counted(stats, &aside);
+        return;
+    }
+    match std::fs::rename(&aside, dir) {
+        Ok(()) => stats.kept += 1,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            stats.kept += 1;
+            if let Err(e) = remove_dir(&aside) {
+                tracing::warn!(dir = %aside.display(), error = %e, "gc: removing a replaced failure slot");
+                stats.errored += 1;
+            }
+        }
+        // Another gc took it as litter meanwhile.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // Left aside, a `.tmp-` name: litter a later sweep removes.
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "gc: moving a failure slot back");
+            stats.errored += 1;
+        }
+    }
+}
+
+/// Where gc's removal of a slot or of litter is, for a test's hook
+/// ([`gc_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GcStep {
+    /// Checked again, and still to be removed.
+    Read,
+    /// Moved aside, and not checked there yet.
+    MovedAside,
+}
+
+/// A test's hook on each [`GcStep`], with the failures root it is set for.
+#[cfg(test)]
+type GcStepHook = Box<dyn FnMut(GcStep, &Path) + Send>;
+
+/// The hooks set by [`tests`], keyed by the failures root each is for: tests
+/// run as threads of one process, each under its own root.
+#[cfg(test)]
+static GC_STEPS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, GcStepHook>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Run the hook set for `dir`'s failures root, if any, at `step`.
+#[cfg(test)]
+fn gc_step(step: GcStep, dir: &Path) {
+    let Some(root) = dir.parent() else {
+        return;
+    };
+    if let Some(hook) = GC_STEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_mut(root)
+    {
+        hook(step, root);
+    }
+}
+
+#[cfg(not(test))]
+fn gc_step(_: GcStep, _: &Path) {}
 
 /// What resolving a slot's address said.
 enum Verdict {
@@ -287,11 +433,22 @@ fn scan(root: &Path, now: SystemTime) -> Scan {
             continue;
         }
         let slot = read_any_manifest(&path).and_then(|m| {
-            let addr = parse_addr(&m.addr).ok()?;
             // A manifest under another key reads as absent for its address.
-            (addr_key(&addr) == name).then_some(Slot {
+            let of = match &m.slot_for {
+                // Only a path heph writes: relative, nothing but names.
+                SlotFor::File { path: rel }
+                    if Path::new(rel)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))) =>
+                {
+                    SlotOf::File(rel.clone())
+                }
+                SlotFor::File { .. } => return None,
+                SlotFor::Target { .. } => SlotOf::Target(m.slot_for.addr()?),
+            };
+            (m.slot_for.key() == name).then_some(Slot {
                 dir: path.clone(),
-                addr,
+                of,
                 failed_at: m.failed_at,
             })
         });
@@ -307,9 +464,36 @@ fn scan(root: &Path, now: SystemTime) -> Scan {
 /// Whether `path` is old enough to be litter by its own mtime. An entry whose
 /// mtime cannot be read is not.
 fn is_litter(path: &Path, now: SystemTime) -> bool {
-    std::fs::symlink_metadata(path)
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| now.duration_since(t).unwrap_or_default() >= LITTER_MIN_AGE)
+    litter_id(path, now).is_some()
+}
+
+/// [`file_id`] of `path` when it [`is_litter`].
+fn litter_id(path: &Path, now: SystemTime) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let t = meta.modified().ok()?;
+    (now.duration_since(t).unwrap_or_default() >= LITTER_MIN_AGE).then(|| file_id(&meta))
+}
+
+/// The device and inode of an entry: which entry a name is, not what it
+/// holds. A slot a writer renames into the name is another inode.
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (meta.dev(), meta.ino())
+}
+
+/// [`remove_dir`] `dir`, counted in `stats`.
+fn remove_counted(stats: &mut FailureGcStats, dir: &Path) {
+    match remove_dir(dir) {
+        Ok(Some(bytes)) => {
+            stats.removed += 1;
+            stats.bytes_removed = stats.bytes_removed.saturating_add(bytes);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "gc: removing a failure slot");
+            stats.errored += 1;
+        }
+    }
 }
 
 /// Remove `path` and return the bytes it held; `None` when it was already
@@ -366,9 +550,10 @@ fn tree_size(dir: &Path) -> u64 {
 mod tests {
     use super::*;
     use crate::engine::Config;
-    use crate::engine::failure_slot::write_test_slot;
+    use crate::engine::failure_slot::{addr_key, write_test_file_slot, write_test_slot};
     use crate::engine::fault_provider::{FaultProvider, Faults};
     use hcore::hasync::StdCancellationToken;
+    use hmodel::htaddr::parse_addr;
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -527,6 +712,36 @@ mod tests {
         assert_eq!(stats.errored, 0, "{stats:?}");
     }
 
+    /// A released heph's version-1 slot is litter by its version: removed
+    /// once old enough by mtime, though its target still resolves and it
+    /// failed just now; a fresh one is left for a fill in flight's margin.
+    #[tokio::test]
+    async fn gc_removes_a_version_1_slot_as_litter() {
+        let (engine, _dir) = engine();
+        let root = root(&engine);
+        let now = SystemTime::now();
+        let v1 = |a: &str| {
+            let dir = root.join(addr_key(&addr(a)));
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join("log.txt"), b"x").expect("log");
+            let m = format!(
+                r#"{{"version":1,"addr":"{a}","hashin":"h","failed_at":{}}}"#,
+                ms(now)
+            );
+            std::fs::write(dir.join("manifest.json"), m).expect("manifest");
+            dir
+        };
+        let old = v1("//live:t");
+        set_mtime(&old, now - 2 * LITTER_MIN_AGE);
+        let fresh = v1("//live:u");
+
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert!(!old.exists(), "an old version-1 slot: removed");
+        assert!(fresh.exists(), "a fresh one is not litter yet");
+        assert_eq!((stats.removed, stats.kept), (1, 0), "{stats:?}");
+        assert_eq!(stats.errored, 0, "{stats:?}");
+    }
+
     #[tokio::test]
     async fn gc_keeps_slots_on_provider_error() {
         let (engine, _dir) = engine();
@@ -587,5 +802,213 @@ mod tests {
         }
         assert_eq!(stats.removed, 4, "{stats:?}");
         assert_eq!(stats.errored, 0, "zero age never resolves: {stats:?}");
+    }
+
+    /// A source file's slot is not litter: it stays while the file exists,
+    /// however long gc's litter age is passed.
+    #[tokio::test]
+    async fn gc_keeps_file_slot_while_file_exists() {
+        let (engine, dir) = engine();
+        let now = SystemTime::now();
+        std::fs::create_dir_all(dir.path().join("d")).expect("mkdir");
+        std::fs::write(dir.path().join("d/BUILD"), "broken(").expect("BUILD");
+        let slot = write_test_file_slot(&root(&engine), "d/BUILD", ms(now));
+        let stats = sweep(&engine, 7 * DAY, now + 2 * LITTER_MIN_AGE).await;
+        assert!(slot.exists(), "{stats:?}");
+        assert_eq!(
+            stats,
+            FailureGcStats {
+                kept: 1,
+                ..Default::default()
+            }
+        );
+        assert!(
+            engine.failure_slots().read_file("d/BUILD").is_some(),
+            "the slot reads by its file"
+        );
+    }
+
+    /// gc tells a target's slot from a file's by the manifest's typed field
+    /// alone: the target `//file:d` (its key reads `file_d-…`) is a target
+    /// that no longer resolves, and goes; the file at `file:d` (its manifest
+    /// spelled `file:file:d` once) still exists, and stays.
+    #[tokio::test]
+    async fn gc_classifies_a_slot_by_its_manifest() {
+        let (engine, dir) = engine();
+        let now = SystemTime::now();
+        let root = root(&engine);
+        std::fs::write(dir.path().join("file:d"), "broken(").expect("file");
+        let target = write_test_slot(&root, &addr("//file:d"), ms(now), b"x");
+        let file = write_test_file_slot(&root, "file:d", ms(now));
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert!(
+            !target.exists(),
+            "the target's slot is a target's: {stats:?}"
+        );
+        assert!(file.exists(), "the file's slot is a file's: {stats:?}");
+        assert_eq!((stats.removed, stats.kept), (1, 1), "{stats:?}");
+    }
+
+    /// Call `at` at each [`GcStep`] of a sweep of `engine`'s failure slots,
+    /// with their root, until the returned guard drops.
+    #[must_use]
+    fn on_gc_step(engine: &Engine, at: impl FnMut(GcStep, &Path) + Send + 'static) -> impl Drop {
+        struct Unset(PathBuf);
+        impl Drop for Unset {
+            fn drop(&mut self) {
+                GC_STEPS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.0);
+            }
+        }
+        let root = root(engine);
+        GC_STEPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(root.clone(), Box::new(at));
+        Unset(root)
+    }
+
+    /// The `.tmp-` entries left in `root`.
+    fn temp_entries(root: &Path) -> Vec<String> {
+        std::fs::read_dir(root)
+            .expect("list failures")
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with(TEMP_PREFIX))
+            .collect()
+    }
+
+    /// Put a complete slot of `addr` that failed at `failed_at` into `root`
+    /// as a fill does ([`failure_slot`]'s `fill_slot`): built beside it,
+    /// the old one moved aside, the new one renamed into place.
+    ///
+    /// [`failure_slot`]: crate::engine::failure_slot
+    fn rename_in_slot(root: &Path, addr: &Addr, failed_at: u64) {
+        let build = root.with_file_name(temp_name("build"));
+        let built = write_test_slot(&build, addr, failed_at, b"fresh");
+        let dest = root.join(addr_key(addr));
+        let old = root.join(temp_name("old"));
+        match std::fs::rename(&dest, &old) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => panic!("moving the old slot aside: {e}"),
+        }
+        std::fs::rename(&built, &dest).expect("renaming the slot into place");
+        drop(std::fs::remove_dir_all(&old));
+        drop(std::fs::remove_dir_all(&build));
+    }
+
+    /// CQ MINOR (review round 2): a slot written with no lock held (a claim
+    /// that fails before the run, in another process) between gc's re-read
+    /// of the doomed slot and its removal. gc removes what it read, never the
+    /// slot that replaced it: before the fix it removed the fresh slot.
+    #[tokio::test]
+    async fn gc_keeps_a_slot_written_between_its_read_and_its_removal() {
+        let (engine, _dir) = engine();
+        let now = SystemTime::now();
+        let t = addr("//live:t");
+        write_test_slot(&root(&engine), &t, ms(now - 8 * DAY), b"old");
+        let _hook = on_gc_step(&engine, move |step, root| {
+            if step == GcStep::Read {
+                rename_in_slot(root, &addr("//live:t"), ms(now));
+            }
+        });
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert_eq!(
+            engine.failure_slots().read(&t).map(|m| m.failed_at),
+            Some(ms(now)),
+            "gc removed the slot written after its read: {stats:?}"
+        );
+        assert_eq!(
+            stats,
+            FailureGcStats {
+                kept: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(temp_entries(&root(&engine)), Vec::<String>::new());
+    }
+
+    /// The slot gc moved aside was replaced since its read, and before gc
+    /// can move it back, a newer one takes the name. The newer one stays,
+    /// and the one gc moved aside goes: nothing is left under a `.tmp-` name.
+    #[tokio::test]
+    async fn gc_drops_a_moved_slot_whose_name_a_newer_one_took() {
+        let (engine, _dir) = engine();
+        let now = SystemTime::now();
+        let t = addr("//live:t");
+        write_test_slot(&root(&engine), &t, ms(now - 8 * DAY), b"old");
+        let _hook = on_gc_step(&engine, move |step, root| {
+            let at = match step {
+                GcStep::Read => ms(now) - 1,
+                GcStep::MovedAside => ms(now),
+            };
+            rename_in_slot(root, &addr("//live:t"), at);
+        });
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert_eq!(
+            engine.failure_slots().read(&t).map(|m| m.failed_at),
+            Some(ms(now)),
+            "{stats:?}"
+        );
+        assert_eq!(
+            stats,
+            FailureGcStats {
+                kept: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(temp_entries(&root(&engine)), Vec::<String>::new());
+    }
+
+    /// Litter under a slot's name (a slot with no manifest) that a fill
+    /// replaces with a complete slot between gc's re-check and its removal:
+    /// gc removes the litter it checked, never the slot renamed in after.
+    #[tokio::test]
+    async fn gc_keeps_a_slot_renamed_over_litter_after_its_recheck() {
+        let (engine, _dir) = engine();
+        let now = SystemTime::now();
+        let t = addr("//live:t");
+        let partial = root(&engine).join(addr_key(&t));
+        std::fs::create_dir_all(&partial).expect("mkdir");
+        std::fs::write(partial.join("log.txt"), b"x").expect("log");
+        set_mtime(&partial, now - 2 * LITTER_MIN_AGE);
+        let _hook = on_gc_step(&engine, move |step, root| {
+            if step == GcStep::Read {
+                rename_in_slot(root, &addr("//live:t"), ms(now));
+            }
+        });
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert_eq!(
+            engine.failure_slots().read(&t).map(|m| m.failed_at),
+            Some(ms(now)),
+            "gc removed the slot renamed over the litter: {stats:?}"
+        );
+        assert_eq!(
+            stats,
+            FailureGcStats {
+                kept: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(temp_entries(&root(&engine)), Vec::<String>::new());
+    }
+
+    /// Once its file is gone, a source file's slot is removed; an aged one
+    /// goes whether or not the file exists.
+    #[tokio::test]
+    async fn gc_removes_file_slot_once_file_is_gone() {
+        let (engine, dir) = engine();
+        let now = SystemTime::now();
+        std::fs::write(dir.path().join("BUILD"), "broken(").expect("BUILD");
+        let root = root(&engine);
+        let gone = write_test_file_slot(&root, "gone/BUILD", ms(now));
+        let aged = write_test_file_slot(&root, "BUILD", ms(now - 8 * DAY));
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert!(!gone.exists(), "{stats:?}");
+        assert!(!aged.exists(), "{stats:?}");
+        assert_eq!(stats.removed, 2, "{stats:?}");
+        assert_eq!(stats.errored, 0, "{stats:?}");
     }
 }

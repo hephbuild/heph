@@ -2738,11 +2738,6 @@ impl Boxed {
     }
 }
 
-/// The pointer row of a streamed target whose log has one line.
-fn pointer_one_line(addr: &str) -> String {
-    format!("(output not shown here: 1 line · heph log {addr})")
-}
-
 /// Some line of `text` is a box row showing `line` from a log tail.
 fn has_tail_row(text: &str, line: &str) -> bool {
     count_tail_rows(text, line) > 0
@@ -2807,13 +2802,20 @@ fn has_bare_row(rows: &[String], line: &str) -> bool {
     rows.iter().any(|r| r == line)
 }
 
-/// The box of a streamed target: the pointer, its raw line above the report
-/// as the target wrote it, and its tail nowhere in a box.
+/// A streamed target whose process failed (D6.1c): its raw line as the
+/// target wrote it, then its one line `✗ //t · exit status 1 · heph log //t`,
+/// and no box anywhere, neither its tail nor the pointer.
 fn assert_streamed(b: &Boxed, addr: &str, line: &str) {
     let rows = b.rows();
+    let told = format!("✗ {addr} · exit status 1 · heph log {addr}");
     assert!(
-        rows.iter().any(|r| r.contains(&pointer_one_line(addr))),
-        "{addr} streamed, so its box points at `heph log` instead of a tail\n{}",
+        rows.iter().any(|r| r.trim_end() == told),
+        "{addr} streamed and its process failed, so it gets one line\n{}",
+        b.report()
+    );
+    assert!(
+        !b.pty.seen().contains("output not shown here"),
+        "{addr} was told in its one line, yet it got a box\n{}",
         b.report()
     );
     assert!(
@@ -2852,6 +2854,17 @@ fn assert_no_pointer_ever(b: &Boxed) {
     );
 }
 
+/// RUN-STDERR, U6: a requested target writing to stderr under the TUI has the
+/// terminal lent to it, so what it printed is already on screen; its process
+/// failing gets one line pointing at `heph log`, and no box at the end.
+#[test]
+fn streamed_exec_failure_one_line_with_log_pointer() {
+    let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:s"#);
+    b.assert_failed();
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    assert_streamed(&b, "//pkg:s", "run-stderr-line");
+}
+
 /// RUN-STDERR: the same target with stderr redirected reaches no terminal,
 /// so the box, in the redirected file, carries its tail.
 #[test]
@@ -2864,6 +2877,15 @@ fn redirected_output_box_has_tail() {
         "nothing of the target's should have reached the terminal\n{}",
         b.report()
     );
+}
+
+/// TTY row "stdout and stderr a TTY, requested target, TUI": streamed.
+#[test]
+fn tty_tui_streamed() {
+    let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:t"#);
+    b.assert_failed();
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    assert_streamed(&b, "//pkg:t", "tty-target-line");
 }
 
 /// TTY row "the same in the line backend": not streamed.
@@ -3007,7 +3029,6 @@ fn tty_failing_dependency_not_streamed() {
 /// about a log, since it kept none (RUN-19): no `(no output)`, no
 /// `full log:`, no `log:`.
 #[test]
-#[ignore = "needs PR 4 RUN-19: an empty log fills no slot"]
 fn tty_printed_nothing() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:empty"#);
     b.assert_failed();
@@ -3031,6 +3052,363 @@ fn tty_printed_nothing() {
     );
 }
 
+/// U6, D6.1c "execution went fine, then a later step failed": a requested
+/// target streams its line, exits 0, and never writes the `out` it declared.
+/// Its process did not fail, so there is no one-liner; it gets its box, with
+/// the pointer in place of the tail it already printed. The in-process form
+/// is `crates/e2e` `failure_report::streamed_then_missing_output_box_without_log`.
+#[test]
+fn streamed_then_missing_output_box_without_log() {
+    let build = concat!(
+        "target(name = \"noout\", driver = \"bash\", cache = False,",
+        " out = \"never.txt\", run = [\"echo noout-line\"])\n",
+    );
+    let b = boxed(build, r#""$HEPH" run //pkg:noout"#);
+    b.assert_failed();
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    let rows = b.rows();
+    assert!(
+        has_bare_row(&rows, "noout-line"),
+        "the target's own line should be on the terminal\n{}",
+        b.report()
+    );
+    assert!(
+        !rows.iter().any(|r| r.starts_with("✗ //pkg:noout · exit")),
+        "the process went fine, yet it was told as a failed exit\n{}",
+        b.report()
+    );
+    let seen = b.pty.seen();
+    assert!(
+        rows.iter().any(|r| r.trim_end() == "✗ //pkg:noout"),
+        "a failure past the run gets its box\n{}",
+        b.report()
+    );
+    assert!(
+        seen.contains("never.txt"),
+        "the box names the missing output\n{}",
+        b.report()
+    );
+    assert!(
+        seen.contains("(output not shown here: 1 line · heph log //pkg:noout)"),
+        "the box points at the log it does not repeat\n{}",
+        b.report()
+    );
+    assert!(
+        !has_tail_row(&seen, "noout-line"),
+        "the streamed line is repeated in the box\n{}",
+        b.report()
+    );
+}
+
+/// U6, D6.1c "failed before it ran": a requested target whose option the
+/// driver refuses never runs, so nothing of it reached the terminal and it
+/// gets the full box: the refusal, no pointer, no one-liner and no `log:`
+/// row (it never had a log). In-process: `crates/e2e`
+/// `failure_report::streamed_target_bad_option_full_box`.
+#[test]
+fn streamed_target_bad_option_full_box() {
+    let build = concat!(
+        "target(name = \"badopt\", driver = \"bash\", cache = False,",
+        " timeout = \"banana\", run = [\"echo badopt-line\"])\n",
+    );
+    let b = boxed(build, r#""$HEPH" run //pkg:badopt"#);
+    b.assert_failed();
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    let rows = b.rows();
+    let seen = b.pty.seen();
+    let header = rows
+        .iter()
+        .position(|r| r.trim_end() == "✗ //pkg:badopt")
+        .unwrap_or_else(|| panic!("no box for //pkg:badopt\n{}", b.report()));
+    assert!(
+        rows.get(header + 1)
+            .is_some_and(|r| r.contains("\"banana\" is not a duration")),
+        "the box's next row is the refusal\n{}",
+        b.report()
+    );
+    assert!(
+        !seen.contains("badopt-line"),
+        "a target that never ran printed\n{}",
+        b.report()
+    );
+    assert_no_pointer_ever(&b);
+    assert!(
+        !rows.iter().any(|r| r.trim_start().starts_with("log:")),
+        "a failure before the run has no log row\n{}",
+        b.report()
+    );
+}
+
+/// GRAPH-07: a target that depends on itself fails, and the TUI never draws
+/// it green: no `✓` on any screen, the end line counts it failed, the box
+/// names the cycle, and heph exits 1. In-process: `crates/e2e`
+/// `run_json::self_cycle_counts_as_failed`.
+#[test]
+fn self_cycle_never_drawn_green() {
+    let build = concat!(
+        "target(name = \"cyc\", driver = \"bash\", cache = False,",
+        " run = [\"echo cyc\"], deps = {\"a\": [\"//pkg:cyc\"]})\n",
+    );
+    let b = boxed(build, r#""$HEPH" run //pkg:cyc"#);
+    assert_eq!(
+        b.ended,
+        common::pty::Ended::Code(1),
+        "a cycle exits 1\n{}",
+        b.report()
+    );
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    let seen = b.pty.seen();
+    assert!(
+        !seen.contains('✓'),
+        "a cycle was drawn green\n{}",
+        b.report()
+    );
+    let rows = b.rows();
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("✗ ") && r.contains("1 failed (1 root)")),
+        "the end line counts the cycle failed\n{}",
+        b.report()
+    );
+    assert!(
+        seen.contains("cyclic dependency detected: //pkg:cyc → //pkg:cyc"),
+        "the box names the cycle\n{}",
+        b.report()
+    );
+}
+
+/// U6/U21's build: `//pkg:bad` fails at once and leaves a marker beside the
+/// gate as it does; `//pkg:gate` holds the run open until the test opens it.
+fn mid_run_failure_build(gate: &std::path::Path) -> String {
+    format!(
+        concat!(
+            "target(name = \"bad\", driver = \"bash\", cache = False,",
+            " run = [\"touch {marker}\", \"exit 3\"])\n",
+            "target(name = \"gate\", driver = \"bash\", cache = False,",
+            " run = [\"while [ ! -e {gate} ]; do sleep 0.1; done\"])\n",
+        ),
+        gate = gate.display(),
+        marker = gate.with_file_name("bad-ran").display(),
+    )
+}
+
+/// U6, U21 (STAGE-19 as kept): while the run goes on past a failure, the TUI
+/// draws no failure rows (no box, no one-liner) for it; the status line,
+/// which carries the spotlight (U24), is the only row that may name it. Once
+/// the run ends, the failure is reported and the end line counts it. The count
+/// is checked at the end only: U21 keeps it moving when the requested target
+/// ends, which under keep-going is late but always right.
+#[test]
+fn tui_no_failure_rows_mid_run_count_right_at_end() {
+    // Two targets are selected by an expression: a second positional after
+    // an address is a package matcher, which `heph run` refuses (R18).
+    let mut g = Gated::start_build(
+        mid_run_failure_build,
+        "",
+        &[],
+        "-e '//pkg:bad || //pkg:gate'",
+    );
+    let marker = g.gate.with_file_name("bad-ran");
+    let started = Instant::now();
+    while !marker.exists() {
+        assert!(
+            started.elapsed() < DEADLINE,
+            "//pkg:bad never ran\n{}",
+            g.pty.seen()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    g.pty
+        .wait_screen("the status line is up", DEADLINE, on_line);
+    // Frames for the failure's end: a row drawn for it would be in one.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mid_run = g.pty.seen();
+    let stray: Vec<&str> = mid_run
+        .lines()
+        .filter(|r| r.contains("//pkg:bad") && !r.contains(" done"))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "failure rows were drawn while the run went on: {stray:?}\n{mid_run}"
+    );
+    std::fs::write(&g.gate, b"").expect("open the gate");
+    let ended = g.exit();
+    let rows = g.pty.rows();
+    assert_eq!(
+        ended,
+        common::pty::Ended::Code(1),
+        "a failed run exits 1\n{}",
+        g.pty.seen()
+    );
+    assert!(
+        rows.iter().any(|r| r.starts_with("✗ //pkg:bad")),
+        "the failure is reported once the run ends\n{}",
+        g.pty.seen()
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("✗ ") && r.contains("1 failed (1 root)")),
+        "the end line counts the failure\n{}",
+        g.pty.seen()
+    );
+}
+
+/// EVAL-02 / CLI-14 / STAGE-22: a message wider than the terminal wraps
+/// inside the box instead of being cut at its edge, so its end, where the
+/// cause sits, is on screen. heph wraps it, not the terminal: the row that
+/// holds the end carries the box's continuation indent. In-process:
+/// `report_wraps_instead_of_cutting` (`src/commands/errors/report.rs`).
+#[test]
+fn tui_error_row_wraps_cause_visible() {
+    let words: Vec<String> = (0..40).map(|i| format!("wordy{i:02}")).collect();
+    let build = format!(
+        "fail(\"{} the-cause-at-the-end\")\n\
+         target(name = \"t\", driver = \"bash\", run = [\"echo\"])\n",
+        words.join(" ")
+    );
+    assert!(
+        build.len() > 2 * usize::from(common::pty::COLS),
+        "the message must be wider than the terminal"
+    );
+    let b = boxed(&build, r#""$HEPH" run //pkg:t"#);
+    b.assert_failed();
+    assert!(b.tui_engaged(), "the TUI never engaged\n{}", b.report());
+    let rows = b.rows();
+    let first = rows
+        .iter()
+        .position(|r| r.starts_with("  fail: wordy00"))
+        .unwrap_or_else(|| panic!("no message row\n{}", b.report()));
+    let end = rows
+        .iter()
+        .skip(first)
+        .position(|r| r.contains("the-cause-at-the-end"))
+        .map(|i| i + first)
+        .unwrap_or_else(|| panic!("the cause was cut\n{}", b.report()));
+    assert!(end > first, "the message did not wrap\n{}", b.report());
+    for row in rows.iter().take(end + 1).skip(first + 1) {
+        assert!(
+            row.starts_with("    wordy"),
+            "a message row wrapped by the terminal, not by heph: {row:?}\n{}",
+            b.report()
+        );
+    }
+    assert!(
+        !rows
+            .iter()
+            .take(end + 1)
+            .skip(first)
+            .any(|r| r.ends_with('…')),
+        "a message row was cut\n{}",
+        b.report()
+    );
+}
+
+/// The status line's clock: the first `Ns` or `N.NNNs` before ` · `, in
+/// milliseconds, on the row that has the line's `done` count.
+fn status_clock_ms(rows: &[String]) -> Option<(u128, String)> {
+    rows.iter().find(|r| r.contains(" done ·")).and_then(|r| {
+        let (head, _) = r.split_once("s ·")?;
+        let secs: f64 = head.rsplit(' ').next()?.parse().ok()?;
+        let ms = Duration::try_from_secs_f64(secs).ok()?.as_millis();
+        Some((ms, r.clone()))
+    })
+}
+
+/// How long [`tui_clock_ticks_during_slow_get`]'s evaluation aims to take:
+/// three times the second its clock must show.
+const SLOW_EVAL: Duration = Duration::from_secs(3);
+
+/// A BUILD file that spins `n` times while it evaluates, then defines `t`.
+fn spin_build(n: u64) -> String {
+    format!(
+        "def slow():\n    x = 0\n    for i in range({n}):\n        x += i\n    return x\n\n\
+         slow()\ntarget(name = \"t\", driver = \"bash\", cache = False, run = [\"echo ran\"])\n"
+    )
+}
+
+/// How many spins of [`spin_build`] take [`SLOW_EVAL`] here: the wall time
+/// of a run evaluating `PROBE` spins less that of a run evaluating none,
+/// scaled. Bounded both ways, so a noisy probe neither makes the test
+/// vacuous nor runs it for minutes.
+fn calibrated_spins(dist: &Dist, ws: &common::Workspace) -> u64 {
+    const PROBE: u64 = 5_000_000;
+    // The floor is half the fixed loop this test had before (40M, seconds
+    // in a release build); the ceiling keeps a bad probe within DEADLINE.
+    const SPINS: std::ops::RangeInclusive<u128> = 20_000_000..=400_000_000;
+    let timed = |pkg: &str, n: u64| {
+        ws.write(format!("{pkg}/BUILD"), &spin_build(n))
+            .expect("write BUILD");
+        let started = Instant::now();
+        let out = ws
+            .run(dist, &["run", &format!("//{pkg}:t")])
+            .expect("calibration run");
+        assert!(out.status.success(), "calibration run: {out:?}");
+        started.elapsed()
+    };
+    let none = timed("cal0", 0);
+    let probe = timed("cal1", PROBE);
+    let spent = probe.saturating_sub(none).as_nanos();
+    let spins = (SLOW_EVAL.as_nanos() * u128::from(PROBE))
+        .checked_div(spent)
+        .unwrap_or(u128::MAX)
+        .clamp(*SPINS.start(), *SPINS.end());
+    let spins = u64::try_from(spins).expect("within SPINS");
+    eprintln!("calibration: none {none:?}, {PROBE} spins {probe:?} → {spins} spins");
+    spins
+}
+
+/// STAGE-18: the clock ticks while the requested target's BUILD file is
+/// still evaluating, before any target event. `run` of one address asks
+/// whether it is an entrypoint first; the request's `RequestConfig` now
+/// comes before that lookup, so the clock counts from the request's start,
+/// not from the first target event, and the end line's time covers the
+/// evaluation too. In-process: `tui` `elapsed_ticks_from_request_config`.
+///
+/// The BUILD file loops for about [`SLOW_EVAL`] on this machine: the loop's
+/// length is calibrated first ([`calibrated_spins`]), so the test does not
+/// depend on how fast the runner is (FQ-4). A BUILD file cannot wait on a
+/// gate: `heph.fs.glob` sees the tree as it was when the request started,
+/// and `load` refuses anything but a file or a directory.
+#[test]
+fn tui_clock_ticks_during_slow_get() {
+    let dist = Dist::locate();
+    let ws = common::Workspace::new().expect("workspace");
+    let spins = calibrated_spins(&dist, &ws);
+    ws.write("pkg/BUILD", &spin_build(spins))
+        .expect("write BUILD");
+    let home = ws.home().to_string_lossy().into_owned();
+    let started = Instant::now();
+    let mut pty = common::pty::Pty::script_at_cursor(
+        &dist,
+        ws.root(),
+        r#""$HEPH" run //pkg:t"#,
+        &[("HOME", &home)],
+    );
+    pty.wait_screen("the clock past 0s before anything ran", DEADLINE, |s| {
+        let rows: Vec<String> = common::pty::screen_rows(s).collect();
+        status_clock_ms(&rows).is_some_and(|(ms, row)| ms >= 1000 && row.contains(" 0 done"))
+    });
+    let ended = pty.wait_exit(DEADLINE);
+    let wall = started.elapsed();
+    assert_eq!(
+        ended,
+        common::pty::Ended::Code(0),
+        "--- screen ---\n{}",
+        pty.screen()
+    );
+    let rows = pty.rows();
+    let (ms, row) = status_clock_ms(&rows)
+        .unwrap_or_else(|| panic!("no end line\n--- screen ---\n{}", pty.screen()));
+    assert!(row.starts_with('✓'), "{row}");
+    // The run took at least the second the clock showed, so the end line
+    // must too: before, it counted from the first target event and said
+    // a few milliseconds.
+    assert!(
+        ms >= 1000 && ms <= wall.as_millis(),
+        "the end line's time ({ms}ms) does not cover the evaluation (wall {wall:?}): {row}"
+    );
+}
+
 /// D6.3: a requested target whose last byte on the terminal is not a line
 /// break leaves the line open. The CLI ends it, so heph's summary starts on
 /// its own line and the TUI coming back does not paint over the target's
@@ -3044,6 +3422,13 @@ fn missing_trailing_newline_summary_on_own_line() {
     assert!(
         has_bare_row(&rows, "nonl-tail"),
         "the target's unterminated line should stand alone on its row\n{}",
+        b.report()
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.contains("nonl-tail") && r != "nonl-tail"),
+        "something was written onto the target's unterminated line\n{}",
         b.report()
     );
     assert!(
@@ -3094,6 +3479,31 @@ fn teardown_tail(printf: &str, shown: &str) -> Boxed {
     b
 }
 
+/// `\x1b[?25l` in a tail is shown, not obeyed: the cursor is visible after.
+#[test]
+fn teardown_tail_cursor_hide() {
+    teardown_tail(r"td-cursor\\033[?25l-end\\n", r"td-cursor\x1b[?25l-end");
+}
+
+/// `\x1b[?1049h` in a tail does not leave the terminal on the alternate
+/// screen.
+#[test]
+fn teardown_tail_alt_screen() {
+    teardown_tail(r"td-alt\\033[?1049h-end\\n", r"td-alt\x1b[?1049h-end");
+}
+
+/// `\x1b[2J` in a tail does not clear the screen: what was printed before
+/// heph started is still there.
+#[test]
+fn teardown_tail_clear() {
+    let b = teardown_tail(r"td-clear\\033[2J-end\\n", r"td-clear\x1b[2J-end");
+    assert!(
+        has_bare_row(&b.rows(), PRE_RUN),
+        "the screen was cleared\n{}",
+        b.report()
+    );
+}
+
 /// SGR in a tail keeps its colour on a terminal (the target's own escape,
 /// not one heph adds) and is shown escaped when stderr is a file.
 #[test]
@@ -3132,6 +3542,13 @@ fn teardown_tail_sgr() {
         "an escape byte reached the redirected stderr\n{}",
         b.report()
     );
+}
+
+/// `\r` progress rewrites in a tail are shown escaped, so every frame of it
+/// stays readable.
+#[test]
+fn teardown_tail_cr() {
+    teardown_tail(r"td-10%%\\r20%%-end\\n", r"td-10%\r20%-end");
 }
 
 /// Invalid UTF-8 in a tail is shown as U+FFFD.

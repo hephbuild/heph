@@ -18,7 +18,17 @@
 //! doctests that hold this are in `hplugin::diagnostic`: this package is named
 //! `core`, so a doctest here cannot name it as `hcore` and would fail to
 //! compile whatever these types derive.
+//!
+//! **Serialized** (`serde`) for the failure record ([`crate::failure`]) that
+//! rides the event wire and the failure slot's `diagnostic.json`. Every field
+//! but `stage` and `message` may be absent, so a sparse record decodes. The
+//! decode is forward-compatible, since a slot outlives the heph that wrote
+//! it: an unknown stage reads as [`Stage::Run`], an unknown hint kind as
+//! [`HintKind::Other`]. A diagnostic's location goes through
+//! [`SourceLoc::checked`], and one that names an absolute or climbing path is
+//! dropped, never the diagnostic around it.
 
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Write as _;
@@ -37,8 +47,10 @@ pub const SNIPPET_LINE_CAP: usize = 200;
 /// The most bytes a location's file keeps.
 pub const FILE_CAP: usize = 1024;
 
-/// Which stage of a build raised a failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which stage of a build raised a failure. Serialized as its
+/// [`as_str`](Stage::as_str) name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stage {
     /// A provider evaluated one of its source files (e.g. the buildfile
     /// provider's BUILD file, or a file it loads).
@@ -104,7 +116,11 @@ impl fmt::Display for Stage {
 /// `file` is never absolute and never climbs out of the workspace (`..`);
 /// [`SourceLoc::checked`] and [`SourceLoc::file_only`] refuse one that would,
 /// and the plugin seam decodes through them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serialized flat, `{file, line, col}`, with `line` and `col` null for a
+/// location with no position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSourceLoc", into = "RawSourceLoc")]
 pub struct SourceLoc {
     pub file: String,
     pub at: Option<LineCol>,
@@ -116,6 +132,62 @@ pub struct SourceLoc {
 pub struct LineCol {
     pub line: u32,
     pub col: u32,
+}
+
+/// A [`SourceLoc`] as written, and as decoded before [`SourceLoc::checked`]:
+/// a line and a column both, or neither (the file alone).
+#[derive(Serialize, Deserialize)]
+struct RawSourceLoc {
+    file: String,
+    line: Option<u32>,
+    col: Option<u32>,
+}
+
+impl TryFrom<RawSourceLoc> for SourceLoc {
+    type Error = String;
+
+    fn try_from(raw: RawSourceLoc) -> Result<Self, String> {
+        match (raw.line, raw.col) {
+            (Some(line), Some(col)) => Self::checked(raw.file, line, col),
+            (None, None) => Self::file_only(raw.file),
+            _ => Err("the location has a line or a column, not both".to_owned()),
+        }
+    }
+}
+
+impl From<SourceLoc> for RawSourceLoc {
+    fn from(loc: SourceLoc) -> Self {
+        Self {
+            file: loc.file,
+            line: loc.at.map(|at| at.line),
+            col: loc.at.map(|at| at.col),
+        }
+    }
+}
+
+/// [`Diagnostic::stage`] decoded leniently: an unknown name is
+/// [`Stage::Run`]. Only a value that is not a string fails the decode.
+fn lenient_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Stage, D::Error> {
+    let name = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+    Ok(Stage::from_name(&name).unwrap_or_else(|| {
+        tracing::debug!(stage = %name, "unknown diagnostic stage read as `run`");
+        Stage::Run
+    }))
+}
+
+/// [`Diagnostic::location`] decoded leniently: a location of the wrong shape,
+/// or one [`SourceLoc::checked`] refuses, is `None`.
+fn lenient_location<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SourceLoc>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Loose {
+        Loc(RawSourceLoc),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Loose>::deserialize(d)? {
+        Some(Loose::Loc(raw)) => SourceLoc::try_from(raw).ok(),
+        Some(Loose::Other(_)) | None => None,
+    })
 }
 
 impl SourceLoc {
@@ -170,8 +242,11 @@ impl fmt::Display for SourceLoc {
     }
 }
 
-/// What a [`Hint`] offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a [`Hint`] offers. Serialized as its [`as_str`](HintKind::as_str)
+/// name; an unknown name (a newer peer's kind) decodes as
+/// [`HintKind::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HintKind {
     /// A near-miss name: "did you mean `deps`?".
     DidYouMean,
@@ -181,7 +256,13 @@ pub enum HintKind {
     DeclareTool,
     /// Where the full log is.
     SeeLog,
+    /// How one source of a credential would apply here: one per source of
+    /// a credential none of whose sources applies, in chain order, each its
+    /// step's hint in the record's
+    /// [`credential_walk`](crate::failure::FailureRecord::credential_walk).
+    CredentialSource,
     /// Anything else.
+    #[serde(other)]
     Other,
 }
 
@@ -193,6 +274,7 @@ impl HintKind {
             Self::ValidValues => "valid_values",
             Self::DeclareTool => "declare_tool",
             Self::SeeLog => "see_log",
+            Self::CredentialSource => "credential_source",
             Self::Other => "other",
         }
     }
@@ -205,13 +287,14 @@ impl HintKind {
             "valid_values" => Self::ValidValues,
             "declare_tool" => Self::DeclareTool,
             "see_log" => Self::SeeLog,
+            "credential_source" => Self::CredentialSource,
             _ => Self::Other,
         }
     }
 }
 
 /// One thing the user can do about a diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hint {
     pub kind: HintKind,
     pub text: String,
@@ -228,26 +311,42 @@ impl Hint {
 
 /// A failure in the user's words: one sentence of what is wrong, where, and
 /// what to do. See the module docs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
+    /// A stage this heph does not know (a newer peer's, or a slot's
+    /// `diagnostic.json` from a newer heph) decodes as [`Stage::Run`].
+    #[serde(deserialize_with = "lenient_stage")]
     pub stage: Stage,
     /// The target it is about (`//pkg:name`); `None` for a file culprit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
     /// One sentence, in the user's words.
     pub message: String,
+    /// A location [`SourceLoc::checked`] refuses, or one that is not a
+    /// location at all, decodes as `None`: the rest of the diagnostic is kept.
+    #[serde(
+        default,
+        deserialize_with = "lenient_location",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub location: Option<SourceLoc>,
     /// Source lines around `location`, as the producer framed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<Hint>,
     /// Which plugin or driver raised it. For a plugin's diagnostic, the host
     /// sets it (the plugin's own claim is not kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
     /// A cap cut something ([`Diagnostic::bounded`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// It says, in its own words, all of the error under it on the chain (a
     /// typed refusal heph restates: an unknown option, a driver not found).
     /// The frames under it are then not its causes: a reader showing them
     /// would say the refusal twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restates_source: bool,
 }
 
@@ -352,6 +451,20 @@ pub fn bound_text(s: &str, cap: usize, cut: &mut bool) -> String {
     out
 }
 
+/// `s` on one line: each of its lines trimmed, the blank ones dropped, the
+/// rest joined with one space. A record's causes are kept this way, and
+/// `run --json` and `inspect failure` say a message this way.
+pub fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// At most [`SNIPPET_LINES_CAP`] lines of `s`, each of at most
 /// [`SNIPPET_LINE_CAP`] chars, with control characters escaped; a cut line
 /// ends with `…` and cut lines are followed by a `…` line. `cut` set when
@@ -367,21 +480,34 @@ pub fn bound_snippet(s: &str, cut: &mut bool) -> String {
         if i > 0 {
             out.push('\n');
         }
-        let line = escape_control(line);
-        match line.char_indices().nth(SNIPPET_LINE_CAP) {
-            None => out.push_str(&line),
-            Some(_) => {
-                *cut = true;
-                let end = line
-                    .char_indices()
-                    .nth(SNIPPET_LINE_CAP - 1)
-                    .map_or(line.len(), |(at, _)| at);
-                out.push_str(line.get(..end).unwrap_or_default());
-                out.push('…');
-            }
-        }
+        push_bounded_line(&mut out, line, cut);
     }
     out
+}
+
+/// One snippet line, as [`bound_snippet`] keeps each: at most
+/// [`SNIPPET_LINE_CAP`] chars with control characters escaped, a cut line
+/// ending with `…`. `cut` set when it was cut.
+pub fn bound_line(line: &str, cut: &mut bool) -> String {
+    let mut out = String::new();
+    push_bounded_line(&mut out, line, cut);
+    out
+}
+
+fn push_bounded_line(out: &mut String, line: &str, cut: &mut bool) {
+    let line = escape_control(line);
+    match line.char_indices().nth(SNIPPET_LINE_CAP) {
+        None => out.push_str(&line),
+        Some(_) => {
+            *cut = true;
+            let end = line
+                .char_indices()
+                .nth(SNIPPET_LINE_CAP - 1)
+                .map_or(line.len(), |(at, _)| at);
+            out.push_str(line.get(..end).unwrap_or_default());
+            out.push('…');
+        }
+    }
 }
 
 /// Whether `c` is a character a terminal could act on, or one that changes
@@ -443,6 +569,16 @@ mod tests {
         assert_eq!(escape_control("a\u{85}b"), "a\\u{85}b");
         assert_eq!(escape_control("a\r\nb\tc\x7f"), "a\\x0d\nb\tc\\x7f");
         assert!(matches!(escape_control("plain é"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn one_line_joins_trimmed_lines() {
+        assert_eq!(
+            one_line("2 errors:\n  [0] a\r\n\n  [1] b  "),
+            "2 errors: [0] a [1] b"
+        );
+        assert_eq!(one_line("plain"), "plain");
+        assert_eq!(one_line(" \n\t\n"), "");
     }
 
     /// U36: the format characters that reorder or hide text are escaped in
@@ -586,11 +722,12 @@ mod tests {
     /// stages; a name no kind writes (a newer peer's) reads as `Other`.
     #[test]
     fn every_hint_kind_spelling() {
-        const ROWS: [(HintKind, &str); 5] = [
+        const ROWS: [(HintKind, &str); 6] = [
             (HintKind::DidYouMean, "did_you_mean"),
             (HintKind::ValidValues, "valid_values"),
             (HintKind::DeclareTool, "declare_tool"),
             (HintKind::SeeLog, "see_log"),
+            (HintKind::CredentialSource, "credential_source"),
             (HintKind::Other, "other"),
         ];
         for (kind, name) in ROWS {
@@ -599,6 +736,7 @@ mod tests {
                 | HintKind::ValidValues
                 | HintKind::DeclareTool
                 | HintKind::SeeLog
+                | HintKind::CredentialSource
                 | HintKind::Other => {}
             }
             assert_eq!(kind.as_str(), name);

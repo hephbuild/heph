@@ -264,11 +264,12 @@ skipped in silence.
     to `CHAIN_FRAMES_CAP` (64). A longer list keeps its 32 outermost and 32
     innermost frames, with a typed `hplugin::error::FramesElided { count }`
     frame between them (`… N frames elided`). The texts come to at most
-    `CHAIN_BYTES_CAP` (256 KiB) in all; over it, each text is cut to an
-    equal share, marked `…`. A `hexecrunner::wire` reply whose error length
-    is larger than its bytes could hold is refused before anything is
-    allocated, and encoded bytes that do not decode are an error that says
-    so, never a success. An error with no frame and no typed arm is never a success,
+    `CHAIN_BYTES_CAP` (256 KiB, a log tail's cap) in all; over it, each text
+    is cut to an equal share, marked `…`. A `hexecrunner::wire` reply whose
+    error length is larger than its bytes could hold is refused before
+    anything is allocated, and encoded bytes that do not decode are an error
+    that says so, never a success. An error with no frame and no typed arm is
+    never a success,
     nor an empty text: it rebuilds as `convert::UNSPECIFIED_ERROR`
     ("unspecified error: the plugin seam carried no text"). A sender needs
     nothing of this; it is how a host or an SDK of this version reads what

@@ -502,6 +502,38 @@ mod tests {
             "Outcome" => Derived(crate::commands::run_json::Outcome::__OUTPUT_SHAPE),
             "CacheTier" => Derived(crate::commands::run_json::CacheTier::__OUTPUT_SHAPE),
             "RunFailure" => Derived(crate::commands::run_json::RunFailure::__OUTPUT_SHAPE),
+            "CredentialWalk" => Derived(crate::commands::run_json::CredentialWalk::__OUTPUT_SHAPE),
+            "CredentialSource" => {
+                Derived(crate::commands::run_json::CredentialSource::__OUTPUT_SHAPE)
+            }
+            // `hcore::diagnostic`'s, which cannot derive `output::Shape`
+            // (`hcore` does not depend on `output`): each `serde` shape.
+            "Stage" => Hand(&[
+                ("", "\"eval\""),
+                ("", "\"spec\""),
+                ("", "\"parse\""),
+                ("", "\"link\""),
+                ("", "\"run\""),
+                ("", "\"cache\""),
+                ("", "\"config\""),
+                ("", "\"cli\""),
+            ]),
+            // `line` and `col` are both null on a location that names the
+            // file alone.
+            "SourceLoc" => Hand(&[
+                (".file", "string"),
+                (".line", "number?"),
+                (".col", "number?"),
+            ]),
+            "Hint" => Hand(&[(".kind", "@HintKind"), (".text", "string")]),
+            "HintKind" => Hand(&[
+                ("", "\"did_you_mean\""),
+                ("", "\"valid_values\""),
+                ("", "\"declare_tool\""),
+                ("", "\"see_log\""),
+                ("", "\"credential_source\""),
+                ("", "\"other\""),
+            ]),
             _ => return None,
         })
     }
@@ -714,7 +746,7 @@ mod tests {
 
     /// Contract 2 (error reporting, D5): `run` lost `blocked_by` and the
     /// `"blocked"` outcome, gained `"skipped"`, and the fields a culprit
-    /// carries are nullable where a record may lack them (a BUILD file that
+    /// carries are nullable where a record may lack them (a source file that
     /// did not evaluate has no `addr`; a target with no requested root above
     /// it has no `root`, `more` or `path`; `root` and `root_file` are each
     /// null when the culprit is the other kind). `inspect failure` describes a slot
@@ -774,14 +806,54 @@ mod tests {
                 ("run", "path"),
                 ("run", "exit_code"),
                 ("inspect failure", "addr"),
+                ("inspect failure", "file"),
                 ("inspect failure", "hashin"),
                 ("inspect failure", "failed_at"),
+                ("inspect failure", "log"),
+                ("inspect failure", "log_lines"),
+                ("inspect failure", "location"),
             ] {
                 let ks = kinds(lines, cmd, field);
                 assert!(!ks.is_empty(), "{source}: `{cmd} {field}` missing");
                 assert!(
                     ks.iter().all(|k| k.ends_with('?')),
                     "{source}: `{cmd} {field}` is not nullable: {ks:?}"
+                );
+            }
+            // A failure's facts (D5, PR 4), from the record its box is drawn
+            // from: null, empty or false on every other record.
+            for (field, kind) in [
+                ("stage", "string?"),
+                ("stage", "\"eval\""),
+                ("location", "object?"),
+                ("location.file", "string"),
+                // Both null on a location that names the file alone.
+                ("location.line", "number?"),
+                ("location.col", "number?"),
+                ("hints", "[object]"),
+                ("hints[].kind", "\"did_you_mean\""),
+                ("hints[].text", "string"),
+                ("causes", "[string]"),
+                ("truncated", "bool"),
+                ("log_replaced", "bool"),
+                ("streamed", "bool"),
+                ("error_is_end", "bool"),
+                ("error_without_end", "string?"),
+                ("hints[].kind", "\"credential_source\""),
+                ("boundary", "string?"),
+                ("credential_walk", "object?"),
+                ("credential_walk.addr", "string"),
+                ("credential_walk.more", "number"),
+                ("credential_walk.sources", "[object]"),
+                ("credential_walk.sources[].index", "number"),
+                ("credential_walk.sources[].source", "string"),
+                ("credential_walk.sources[].chosen", "bool"),
+                ("credential_walk.sources[].skipped", "string?"),
+                ("credential_walk.sources[].hint", "string"),
+            ] {
+                assert!(
+                    kinds(lines, "run", field).iter().any(|k| k == kind),
+                    "{source}: `run {field}` is not {kind}"
                 );
             }
         }

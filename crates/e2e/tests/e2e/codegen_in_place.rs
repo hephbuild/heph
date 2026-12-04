@@ -498,7 +498,11 @@ target(
         "the refusal names the path and the way out: {}",
         failed.error
     );
-    assert_eq!(failed.of("//p:t").fixes, None);
+    // A failed write, which the box says (U37).
+    assert_eq!(
+        failed.of("//p:t").fixes,
+        Some(FailureFixes::NotWritten(FixesNotWritten::WriteFailed))
+    );
     assert_eq!(must_row(&e2, "p/src.txt")?.addr, "//p:t");
     Ok(())
 }
@@ -702,7 +706,7 @@ async fn shell_exit_1_writes_nothing() -> anyhow::Result<()> {
             let (mut out, mut err) = (tokio::io::sink(), tokio::io::sink());
             inner(Some(&mut typed), Some(&mut out), Some(&mut err), None)
                 .await
-                .map(|()| heph::engine::TerminalUse::default())
+                .map(|_| heph::engine::TerminalUse::default())
         })
     });
     let opts = ResultOptions {

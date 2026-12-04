@@ -1323,12 +1323,15 @@ mod tests {
     }
 
     /// O1: a missing dep whose input's builder named no option says none.
-    /// Its origin id is internal correlation: the message never says it.
+    /// Its origin id is internal correlation: it reaches neither the message
+    /// nor the failure record a reader gets (`diagnostic.json`, `--json`,
+    /// session events).
     #[tokio::test]
     async fn a_missing_dep_never_says_its_origin_id() -> anyhow::Result<()> {
         const PLANTED: &str = "planted|o1-origin|0";
         let (engine, _root) = engine_with(vec![exec_spec("//pkg:ok")])?;
         let def = declaring(vec![input("//pkg:gone", PLANTED, &[])]);
+        let consumer = def.target_def.addr.clone();
         let rs = engine.new_state_with_fail_fast(true);
         let Err(err) = Arc::clone(&engine).expand_inputs(rs, &def).await else {
             panic!("a missing dep resolved");
@@ -1343,6 +1346,15 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("o1-origin"), "{said}");
+        let rec = crate::engine::failure_record::compact(
+            &err,
+            &hplugin::error::Culprit::Target(consumer.clone()),
+            &consumer,
+            &crate::engine::failure_record::Scrub::default(),
+        );
+        assert!(rec.missing_dep.is_some(), "{rec:?}");
+        let json = serde_json::to_string(&rec)?;
+        assert!(!json.contains("o1-origin"), "{json}");
         Ok(())
     }
 

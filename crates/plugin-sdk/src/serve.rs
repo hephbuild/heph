@@ -3110,18 +3110,13 @@ mod tests {
         let d = find_diagnostic(&err).unwrap_or_else(|| panic!("no diagnostic: {err:#}"));
         assert_eq!(d.message, "host callback `host.fail` failed");
         assert!(!d.restates_source);
-        // `restates_source` crossed: the frame under the host's diagnostic
-        // (`unclosed class`) is not a cause.
         assert_eq!(
-            convert::chain_frames(&err, Some(convert::Typed::Diagnostic)),
-            convert::ChainFrames {
-                frames: vec![],
-                causes: vec![
-                    "host function `host.fail` called from a plugin".into(),
-                    "globbing".into(),
-                    "bad pattern `[`: unclosed class".into(),
-                ],
-            }
+            hplugin::diagnostic::diagnostic_causes(&err),
+            vec![
+                "host function `host.fail` called from a plugin".to_string(),
+                "globbing".into(),
+                "bad pattern `[`: unclosed class".into(),
+            ]
         );
 
         let err = call_with("cycle");
