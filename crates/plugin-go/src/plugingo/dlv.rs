@@ -12,8 +12,9 @@
 //! toolchain target it is internal: no package listing returns it.
 //!
 //! The embedded `go.mod` says `go 1.25.0`, delve's own minimum (the highest
-//! `go` line in its module graph), not the workspace's Go version: under
-//! `GOTOOLCHAIN=local` an older workspace toolchain can still build it.
+//! `go` line in its module graph), not the workspace's Go version. The build
+//! runs under `GOTOOLCHAIN=local`, so it needs a workspace toolchain of Go
+//! 1.25.0 or newer: an older one fails rather than fetching a newer one.
 //!
 //! On darwin delve debugs through Xcode's `debugserver` at run time. It builds
 //! without cgo all the same.
