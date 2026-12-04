@@ -59,10 +59,10 @@ message ListedFacts {
   // Whether any path in def.outputs has codegen mode != NONE. Absent = unknown.
   bool has_codegen = 3;
   // A glob set covering every file the target's `attach` entries can match
-  // (since 0.23.0). Absent = unknown; present and empty = no attach entries.
+  // (since 0.24.0). Absent = unknown; present and empty = no attach entries.
   StringSet attach_hint = 4;
   // Whether the target declares a required param, so it is a family no
-  // multi-target selection runs (since 0.23.0). Absent = unknown.
+  // multi-target selection runs (since 0.24.0). Absent = unknown.
   bool family = 5;
 }
 
@@ -92,7 +92,7 @@ message GetRequest {
 }
 message GetResponse {
   TargetSpec target_spec = 1;
-  // The target's `doc`, `params`, `attach` and `debug` (since 0.23.0), beside
+  // The target's `doc`, `params`, `attach` and `debug` (since 0.24.0), beside
   // the spec and never in it: no driver receives it (`ParseRequest` carries the
   // spec only), so none of it reaches a hash. Absent = the target declares
   // none. The host checks it at decode with the check BUILD evaluation runs,
@@ -220,7 +220,7 @@ message SchemaField {
   ParamType ty = 2;
   string doc = 3;
   bool required = 4;
-  // Driver schemas only (since 0.23.0): whether the field's value is data, so
+  // Driver schemas only (since 0.24.0): whether the field's value is data, so
   // the host may substitute a `${param:…}` in it. Absent = false, which
   // refuses `${param:…}` in the field.
   bool deferred = 5;

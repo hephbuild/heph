@@ -3512,7 +3512,7 @@ pub struct DriverField {
     /// `run`, which is still a `Deferred` field, and a param is substituted
     /// before any driver parses, so `bash` takes `${param:…}` there. Derived by
     /// `#[derive(Spec)]` from the field's type; `false` for a hand-written
-    /// field. It crosses the plugin seam (`SchemaField.deferred`, ABI 0.23).
+    /// field. It crosses the plugin seam (`SchemaField.deferred`, ABI 0.24).
     pub deferred: bool,
 }
 

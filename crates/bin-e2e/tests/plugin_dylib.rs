@@ -1496,8 +1496,8 @@ fn cdylib_host_paths_reach_the_manifest() {
 /// With `HEPH_TEST_PLUGIN_ABI_0_21` the test cdylib reports 0.21.3, the last
 /// ABI before create errors: a create that failed there left `meta` empty,
 /// which this host would read as success, so the minimum (0.22 then, 0.23
-/// since `${runtime_read://}`) refuses it, naming both versions, before
-/// calling anything in it.
+/// since `${runtime_read://}`, 0.24 since attached targets) refuses it,
+/// naming both versions, before calling anything in it.
 #[test]
 fn an_old_cdylib_is_refused_by_the_minimum() {
     let dist = Dist::locate();
@@ -1516,7 +1516,7 @@ fn an_old_cdylib_is_refused_by_the_minimum() {
         &String::from_utf8_lossy(&out.stderr),
         &[
             "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.23.0)",
+            ", which loads ^0.24.0)",
         ],
     );
 }

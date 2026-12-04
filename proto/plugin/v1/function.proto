@@ -96,7 +96,7 @@ message DeclaredTarget {
   // `labels`, `transitive`, `approval`, `doc`, `params`, `attach`, `debug`)
   // are rejected host-side.
   map<string, Value> config = 6;
-  // The target's metadata, as `target()` takes it (since 0.23.0), checked
+  // The target's metadata, as `target()` takes it (since 0.24.0), checked
   // host-side by the same code. Absent or empty `doc` = none; absent `debug` =
   // none.
   string doc = 7;

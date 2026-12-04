@@ -2880,7 +2880,7 @@ mod tests {
         ))
     }
 
-    /// `abi_meta_roundtrip` (0.23.0): a cdylib provider's `get` meta and its
+    /// `abi_meta_roundtrip` (0.24.0): a cdylib provider's `get` meta and its
     /// listed `attach_hint`/`family` facts reach the host through the real
     /// seam, the meta checked into the same `TargetMeta` the plugin built. (A
     /// declaring function's metadata crosses in
@@ -4307,7 +4307,7 @@ mod tests {
         assert_eq!(t.config.get("run"), Some(&Value::String("gen".into())));
         assert!(t.approval.required);
         assert_eq!(t.approval.notice, ["sec"]);
-        // The metadata crosses raw (0.23.0), for the host to check with the
+        // The metadata crosses raw (0.24.0), for the host to check with the
         // BUILD file's own code.
         assert_eq!(t.doc.as_deref(), Some("Generate\n\nThe codegen step."));
         assert_eq!(t.params, [("port".to_owned(), Some("41234".to_owned()))]);

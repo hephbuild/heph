@@ -916,7 +916,7 @@ fn approval_from_pb(a: pb::Approval) -> anyhow::Result<Approval> {
 // builtin's argument, so a declaration cannot carry a sandbox a BUILD file
 // could not express. `Value::Null()` is "none", and crosses as an absent field.
 
-// ---- Target metadata (since 0.23.0) ----
+// ---- Target metadata (since 0.24.0) ----
 //
 // The metadata crosses as its declaration (`MetaDecl`), never as a checked
 // `TargetMeta`: the host rebuilds the declaration and runs the one check BUILD
@@ -4444,7 +4444,7 @@ mod tests {
         assert_eq!(roundtrip(&full), full);
         assert!(listed_facts_to_pb(&ListedFacts::default()).is_none());
 
-        // 0.23.0: attach_hint and family keep unknown apart from empty/false.
+        // 0.24.0: attach_hint and family keep unknown apart from empty/false.
         let none = ListedFacts::default()
             .with_attach_hint(Vec::<String>::new())
             .with_family(false);
