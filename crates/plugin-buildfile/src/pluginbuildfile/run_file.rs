@@ -1943,28 +1943,94 @@ fn pkg_eval_slots() -> usize {
         .unwrap_or(8)
 }
 
+/// One package evaluation, as `Provider::pkg_cache` keeps it.
+#[derive(Clone)]
+pub(crate) enum PkgEval {
+    /// Kept for the provider's life (see `pkg_cache`).
+    Evaluated(Arc<RunResult>),
+    /// Kept only for the request that saw it (#703): the BUILD file is broken
+    /// *now*, and the user is about to fix it. A long-lived engine (the
+    /// BUILD-file LSP, a watch loop) that kept the failure would answer every
+    /// later request with the old error. Within the request it stays, so a
+    /// broken package is evaluated once per request rather than once per
+    /// lookup.
+    ///
+    /// What holds is weaker than "one answer per request": a request that
+    /// joined another's in-flight evaluation, or raced one that re-evaluated,
+    /// can see the package fail and then succeed — never succeed and then
+    /// fail, because only `Failed` is ever evicted. That is safe only because
+    /// a failed package never reaches a key: the engine's `states_under` and
+    /// query are all-or-nothing. A path that tolerated a failed package could
+    /// hash two views of it in one request.
+    Failed {
+        request_id: Arc<str>,
+        err: Arc<anyhow::Error>,
+    },
+}
+
 impl Provider {
+    /// Tests drive the provider without an engine, so without a request.
+    #[cfg(test)]
     pub(crate) async fn run_pkg(&self, pkg: &str) -> anyhow::Result<Arc<RunResult>> {
-        // Answer a completed entry before building anything. Everything below
-        // this point exists only to construct the closure `once` runs on a
-        // *miss* — a `PathBuf` clone, a full clone of the function registry,
-        // five `Arc` bumps and a `String` — and it was all paid on every call,
-        // hit included.
-        //
-        // That is not a marginal saving here, because the call rate is not
-        // bounded by the number of packages. `probe` calls this for every
-        // package whose `provider_state` ancestry is consulted, and each
-        // top-level target with a `codegen = in_place` output re-runs its whole
-        // resolution under a *fresh* `RequestState` whose probe memo starts
-        // empty (`Engine::new_hash_only_state`). Measured on a fully cached
-        // `run lint //go/large/...` over 2000 Go packages: **12.27 million**
-        // calls, 11.4M of them from `probe` — against 13 BUILD files in the
-        // tree. The evaluation itself was already memoized; the preamble was
-        // not, and it was ~4% of the run's CPU.
+        self.run_pkg_for(pkg, "test").await
+    }
+
+    /// Evaluate `pkg` for the request `request_id`: the provider-lifetime
+    /// result if it evaluated, the failure if *this* request already saw one,
+    /// and otherwise a fresh evaluation (see [`PkgEval::Failed`]).
+    pub(crate) async fn run_pkg_for(
+        &self,
+        pkg: &str,
+        request_id: &str,
+    ) -> anyhow::Result<Arc<RunResult>> {
         if let Some(hit) = self.pkg_cache.peek(pkg) {
-            return hit.map_err(unwrap_arc_err);
+            match hit {
+                Ok(PkgEval::Evaluated(res)) => return Ok(res),
+                Ok(PkgEval::Failed {
+                    request_id: seen,
+                    err,
+                }) if *seen == *request_id => {
+                    return Err(unwrap_arc_err(err));
+                }
+                // Another request's failure: evict exactly that entry (a
+                // concurrent request may already have replaced it) and
+                // evaluate again below.
+                Ok(PkgEval::Failed { err: stale, .. }) => self.pkg_cache.evict_if(
+                    pkg,
+                    |v| matches!(v, Ok(PkgEval::Failed { err, .. }) if Arc::ptr_eq(err, &stale)),
+                ),
+                Err(err) => return Err(unwrap_arc_err(err)),
+            }
         }
+        match self.eval_pkg(pkg, request_id).await? {
+            PkgEval::Evaluated(res) => Ok(res),
+            // Possibly another request's, when this call joined its in-flight
+            // evaluation — which may have read the file before this request
+            // began. Shared all the same, as a success is: re-evaluating would
+            // cost a second evaluation to close a window that only an edit
+            // landing mid-evaluation opens, and the next request closes it.
+            PkgEval::Failed { err, .. } => Err(unwrap_arc_err(err)),
+        }
+    }
+
+    /// The miss path of [`Self::run_pkg_for`]: everything here exists only to
+    /// build the closure `once` runs — a `PathBuf` clone, a full clone of the
+    /// function registry, five `Arc` bumps and a `String` — so a completed
+    /// entry is answered by the caller's `peek` before any of it is paid.
+    ///
+    /// That is not a marginal saving, because the call rate is not bounded by
+    /// the number of packages. `probe` calls this for every package whose
+    /// `provider_state` ancestry is consulted, and each top-level target with a
+    /// `codegen = in_place` output re-runs its whole resolution under a *fresh*
+    /// `RequestState` whose probe memo starts empty
+    /// (`Engine::new_hash_only_state`). Measured on a fully cached `run lint
+    /// //go/large/...` over 2000 Go packages: **12.27 million** calls, 11.4M of
+    /// them from `probe` — against 13 BUILD files in the tree. The evaluation
+    /// itself was already memoized; the preamble was not, and it was ~4% of
+    /// the run's CPU.
+    async fn eval_pkg(&self, pkg: &str, request_id: &str) -> anyhow::Result<PkgEval> {
         let key = pkg.to_string();
+        let request_id: Arc<str> = Arc::from(request_id);
         let root = self.root.clone();
         let patterns = self.build_file_patterns.clone();
         let file_cache = self.file_cache.clone();
@@ -1986,6 +2052,9 @@ impl Provider {
                 key.clone(),
                 enclose!((key) move || async move {
                     // Bound the fan-out before queueing: see `PKG_EVAL_SLOTS`.
+                    // A closed semaphore, like a panic (which `once` turns into
+                    // an `Err`), is a bug rather than a fact about the BUILD
+                    // file, so both stay a sticky outer `Err`.
                     // Waited for here rather than inside the closure so the wait
                     // happens in async-land, not inside a blocking job — parking
                     // a run slot to wait for a run slot is the deadlock.
@@ -1997,7 +2066,7 @@ impl Provider {
                     // synchronous unit in a build, and one per package. On a runtime
                     // worker it stops that worker polling anything at all — see
                     // `hcore::blocking`.
-                    hcore::blocking::run(move || -> anyhow::Result<Arc<RunResult>> {
+                    let eval = hcore::blocking::run(move || -> anyhow::Result<Arc<RunResult>> {
                         // The permit rides *into* the job rather than being held
                         // across the await. `PKG_EVAL_SLOTS` is a static, so the
                         // guard is already `'static`, and this costs nothing.
@@ -2024,7 +2093,17 @@ impl Provider {
                         // naming its file.
                         loader.load_pkg(&key)
                     })
-                    .await
+                    .await;
+                    // A failed evaluation is a value of the cell, tagged with
+                    // its request, so the next request can tell it is not its
+                    // own and evaluate again (see `PkgEval::Failed`).
+                    Ok(match eval {
+                        Ok(res) => PkgEval::Evaluated(res),
+                        Err(err) => PkgEval::Failed {
+                            request_id,
+                            err: Arc::new(err),
+                        },
+                    })
                 }),
             )
             .await
@@ -2042,6 +2121,9 @@ pub(crate) struct BuildFileLoader {
     dir_cache: Arc<Mutex<HashMap<PathBuf, Arc<RunResult>>>>,
     /// Files/dirs currently being evaluated on this call chain — guards against `load()` cycles.
     in_flight: Mutex<HashSet<PathBuf>>,
+    /// Every file and dir this evaluation read, cached or not, so a failed
+    /// package can forget them (see [`Self::load_pkg`]).
+    read: Mutex<Vec<PathBuf>>,
     /// Plugin functions exposed as `heph.<plugin>.<fn>`. Used to build `globals`,
     /// and to check every `heph.<plugin>.<fn>` a BUILD file names.
     registry: Arc<FunctionRegistry>,
@@ -2091,6 +2173,7 @@ impl BuildFileLoader {
             file_cache,
             dir_cache,
             in_flight: Mutex::new(HashSet::new()),
+            read: Mutex::new(Vec::new()),
             registry,
             kwargs,
             globals,
@@ -2120,7 +2203,50 @@ impl BuildFileLoader {
     /// itself bound to the workspace (a package segment may contain `..`), so this
     /// is the chokepoint that keeps `root.join(pkg)` from walking outside the
     /// workspace for a crafted address like `//../../etc:x`.
+    ///
+    /// A failed package forgets every file and dir it read from `file_cache`
+    /// and `dir_cache` (#703). Each of them may have evaluated fine and still
+    /// be the cause: a target declared twice is refused only when the files
+    /// are merged, and a macro in a `load()`ed helper fails only when the
+    /// package calls it. Kept, they would hand the next evaluation the same
+    /// stale parse after the user fixed it. Packages that already evaluated
+    /// keep what they have; this only decides what the next evaluation reads.
     pub(crate) fn load_pkg(&self, pkg: &str) -> anyhow::Result<Arc<RunResult>> {
+        let res = self.load_pkg_inner(pkg);
+        if res.is_err() {
+            self.forget_read();
+        }
+        res
+    }
+
+    /// Note paths this evaluation read, for [`Self::forget_read`].
+    fn record_read<'p>(&self, paths: impl Iterator<Item = &'p Path>) -> anyhow::Result<()> {
+        self.read
+            .lock()
+            .map_err(|_e| anyhow::anyhow!("read-set lock poisoned"))?
+            .extend(paths.map(Path::to_path_buf));
+        Ok(())
+    }
+
+    /// Drop every path this evaluation read from the shared caches. Runs only
+    /// on the way out of a failure, so a poisoned lock is skipped rather than
+    /// raised: the package's own error is the one worth reporting, and a
+    /// poisoned cache fails the next evaluation anyway.
+    fn forget_read(&self) {
+        let Ok(read) = self.read.lock() else { return };
+        if let Ok(mut files) = self.file_cache.lock() {
+            for path in read.iter() {
+                files.remove(path);
+            }
+        }
+        if let Ok(mut dirs) = self.dir_cache.lock() {
+            for path in read.iter() {
+                dirs.remove(path);
+            }
+        }
+    }
+
+    fn load_pkg_inner(&self, pkg: &str) -> anyhow::Result<Arc<RunResult>> {
         if hmodel::htpkg::join_rel_checked("", pkg).is_err() {
             return Ok(Arc::new(empty_run_result()?));
         }
@@ -2138,6 +2264,9 @@ impl BuildFileLoader {
     /// Evaluate the package in `dir` from its BUILD `files`, as listed by
     /// [`find_build_files`] (non-empty, sorted).
     fn load_dir(&self, dir: &Path, pkg: &str, files: &[PathBuf]) -> anyhow::Result<Arc<RunResult>> {
+        // A cached dir answers without reaching `load_file`, so its files are
+        // recorded here as well as the dir.
+        self.record_read(std::iter::once(dir).chain(files.iter().map(PathBuf::as_path)))?;
         if let Some(cached) = self
             .dir_cache
             .lock()
@@ -2179,6 +2308,7 @@ impl BuildFileLoader {
     }
 
     fn load_file(&self, file_path: &Path, pkg: &str) -> anyhow::Result<Arc<RunResult>> {
+        self.record_read(std::iter::once(file_path))?;
         loop {
             if let Some(cached) = self
                 .file_cache
@@ -3487,6 +3617,89 @@ pub(crate) mod tests {
             provider.loads.clone(),
         );
         loader.load_pkg(pkg)
+    }
+
+    /// A provider over `root` whose packages are `BUILD` files.
+    fn build_provider(root: &Path) -> Provider {
+        Provider {
+            root: root.to_path_buf(),
+            build_file_patterns: vec![glob::Pattern::new("BUILD").unwrap()],
+            ..Provider::default()
+        }
+    }
+
+    /// #703, at the provider: the request that saw a package fail keeps that
+    /// failure (one evaluation per request, not per lookup), and another
+    /// request evaluates the package again. Each case breaks `p` a different
+    /// way, each one a stage where the cause could outlive the failure in a
+    /// provider-lifetime cache: an evaluation error (never cached), a merge
+    /// error after every file evaluated (each file cached), and a macro in a
+    /// `load()`ed helper that evaluated fine (the helper cached).
+    #[tokio::test]
+    async fn a_failed_package_is_kept_for_its_request_and_evaluated_again_by_the_next() {
+        let fixed = r#"target(name = "t", driver = "d")"#;
+        let cases: [(&str, &str, &str, &str); 3] = [
+            ("parse error", "this is not starlark @#$", "", ""),
+            (
+                "declared twice",
+                "target(name = \"t\", driver = \"d\", url = \"a\")\n\
+                 target(name = \"t\", driver = \"d\", url = \"b\")\n",
+                "",
+                "",
+            ),
+            (
+                "broken helper",
+                "load(\"//defs.BUILD\", \"mk\")\nmk()\n",
+                "def mk():\n    fail(\"broken macro\")\n",
+                "def mk():\n    target(name = \"t\", driver = \"d\")\n",
+            ),
+        ];
+        for (case, broken, helper, helper_fixed) in cases {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("p")).unwrap();
+            fs::write(root.join("p/BUILD"), broken).unwrap();
+            fs::write(root.join("defs.BUILD"), helper).unwrap();
+            let provider = build_provider(root);
+
+            assert!(
+                provider.run_pkg_for("p", "req-1").await.is_err(),
+                "{case}: fails"
+            );
+
+            fs::write(root.join("defs.BUILD"), helper_fixed).unwrap();
+            if helper_fixed.is_empty() {
+                fs::write(root.join("p/BUILD"), fixed).unwrap();
+            }
+
+            assert!(
+                provider.run_pkg_for("p", "req-1").await.is_err(),
+                "{case}: the request that saw the failure keeps it",
+            );
+            let res = provider
+                .run_pkg_for("p", "req-2")
+                .await
+                .unwrap_or_else(|e| panic!("{case}: the next request sees the fix: {e:#}"));
+            assert!(
+                res.target("t").is_some(),
+                "{case}: evaluated the fixed file"
+            );
+        }
+    }
+
+    /// A package that evaluated is kept for the provider's life, whatever the
+    /// request: only a failure is scoped to one.
+    #[tokio::test]
+    async fn an_evaluated_package_is_shared_across_requests() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("p")).unwrap();
+        fs::write(root.join("p/BUILD"), r#"target(name = "t", driver = "d")"#).unwrap();
+        let provider = build_provider(root);
+
+        let first = provider.run_pkg_for("p", "req-1").await.unwrap();
+        let second = provider.run_pkg_for("p", "req-2").await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "one evaluation serves both");
     }
 
     /// Registry exposing the real `fs` plugin functions, so `heph.fs.glob` works

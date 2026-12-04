@@ -434,7 +434,11 @@ where
     /// Remove `key` iff its cell is completed and its value satisfies `pred`.
     /// An in-flight cell is never touched — same contract as the poll path's
     /// cycle-error eviction.
-    pub(crate) fn evict_if(&self, key: &K, pred: impl FnOnce(&V) -> bool) {
+    pub(crate) fn evict_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         let mut cache = self.cache_lock(key);
         if cache
             .get(key)

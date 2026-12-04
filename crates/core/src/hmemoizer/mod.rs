@@ -1075,6 +1075,18 @@ where
         self.inner.peek(key)
     }
 
+    /// Remove `key` iff its computation has completed and its value satisfies
+    /// `pred`, so the next call computes it again. An in-flight computation is
+    /// never touched, and deciding on the stored value (not on the key alone)
+    /// spares a value a concurrent caller has already replaced it with.
+    pub fn evict_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.inner.evict_if(key, pred);
+    }
+
     pub async fn process<F, Fut>(&self, key: K, f: F) -> V
     where
         F: FnOnce() -> Fut,
