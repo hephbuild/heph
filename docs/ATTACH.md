@@ -14,7 +14,10 @@ test this file?" and get a command back:
 
 `heph inspect file` and the editor's lenses (`heph tool build-lsp`, see
 [`LSP.md`](LSP.md)) both answer from one resolver, `Engine::file_targets`, so
-the two cannot disagree on the same file.
+the two cannot disagree on the same file. A target's four fields are also
+`heph query --json=addr,doc,params,attach,debug`'s opt-in fields, and
+`heph inspect spec` prints them beside `spec` (as top-level `doc`, `params`,
+`attach`, `debug`), in the same shape.
 
 **None of these four reaches any hash.** They are carried beside the target's
 spec, never in it, so no driver receives them and no def hash, input hash or
