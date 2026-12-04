@@ -5178,6 +5178,13 @@ fn lens_cold_does_not_block_loop() {
 
     gate.release();
     lsp.next_server_request("workspace/codeLens/refresh");
+    // The refresh is sent once the worker has nothing left to resolve: the
+    // second codeLens, on the text already in flight, queued nothing.
+    assert_eq!(
+        lsp.attached.queries().len(),
+        1,
+        "the text in flight was resolved again"
+    );
     assert_eq!(
         lens_titles(&code_lens(&mut lsp, &doc.uri)),
         ["Test this file", "Run test"]

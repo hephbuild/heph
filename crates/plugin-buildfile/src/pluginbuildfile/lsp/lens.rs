@@ -85,9 +85,10 @@ struct Slot {
     answer: Option<Answer>,
     /// The text a worker should resolve next.
     wanted: Option<Arc<[u8]>>,
-    /// The text the worker is resolving now: an invalidation while it runs
-    /// makes its answer stale, so this text is resolved again.
-    in_flight: Option<Arc<[u8]>>,
+    /// The text the worker is resolving now, and the generation it started
+    /// in: an invalidation while it runs makes its answer stale, so this
+    /// text is resolved again.
+    in_flight: Option<(Arc<[u8]>, u64)>,
     /// A worker is resolving this file.
     running: bool,
     /// A request was answered with rows that are not the current text's:
@@ -107,6 +108,14 @@ impl Slot {
             .as_ref()
             .filter(|a| a.generation == generation && *a.text == *text)
             .map(|a| &a.rows)
+    }
+
+    /// A worker is resolving `text` in `generation`: its answer will be
+    /// [`Self::current`], so queueing the text again would resolve it twice.
+    fn resolving(&self, text: &[u8], generation: u64) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|(t, g)| *g == generation && **t == *text)
     }
 }
 
@@ -136,7 +145,11 @@ impl Lenses {
         if let Some(rows) = slot.current(&text, generation) {
             return Arc::clone(rows);
         }
-        if slot.wanted.as_deref() != Some(&*text) {
+        if slot.resolving(&text, generation) {
+            // Its answer will be current: anything still queued is an older
+            // text, which no request wants now.
+            slot.wanted = None;
+        } else if slot.wanted.as_deref() != Some(&*text) {
             slot.wanted = Some(Arc::clone(&text));
         }
         if !slot.running {
@@ -179,7 +192,8 @@ impl Lenses {
             if slot.wanted.is_none() {
                 slot.wanted = slot
                     .in_flight
-                    .clone()
+                    .as_ref()
+                    .map(|(t, _)| Arc::clone(t))
                     .or_else(|| slot.answer.as_ref().map(|a| Arc::clone(&a.text)));
             }
             if slot.wanted.is_some() {
@@ -231,9 +245,9 @@ impl Lenses {
                     let mut slots = lock(&state);
                     let generation = slots.generation;
                     let slot = slots.by_file.entry(file.clone()).or_default();
-                    slot.in_flight = slot.wanted.take();
+                    slot.in_flight = slot.wanted.take().map(|t| (t, generation));
                     match &slot.in_flight {
-                        Some(text) => (Arc::clone(text), generation),
+                        Some((text, _)) => (Arc::clone(text), generation),
                         None => {
                             slot.running = false;
                             let owed = std::mem::take(&mut slot.owed);
