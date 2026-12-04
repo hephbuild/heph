@@ -5468,6 +5468,7 @@ dependencies = [
  "plugin-exec",
  "plugin-query",
  "proc",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
