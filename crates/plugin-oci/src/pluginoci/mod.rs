@@ -101,6 +101,7 @@ pub(crate) fn check_reads(driver: &str, field: &str, raw: &str) -> anyhow::Resul
                     reads = true;
                     continue;
                 }
+                refuse_runtime_read(driver, field, &r)?;
                 r.raw
             }
         };
@@ -110,6 +111,28 @@ pub(crate) fn check_reads(driver: &str, field: &str, raw: &str) -> anyhow::Resul
         );
     }
     Ok(reads)
+}
+
+/// Refuse a `${runtime_read://…}` in `field`, naming it.
+///
+/// An image reference or a tag selects what is read or written in a registry,
+/// and a runtime read is kept out of the cache key: a hit would serve the
+/// result for one reference to a run naming another. A runtime read is a
+/// label, never a selector.
+pub(crate) fn refuse_runtime_read(
+    driver: &str,
+    field: &str,
+    r: &hcore::template::Ref<'_>,
+) -> anyhow::Result<()> {
+    if hcore::template::claims(r.kind, r.arg, &[hcore::template::RUNTIME_READ_KIND]) {
+        anyhow::bail!(
+            "`{field}` holds `{}`: {driver} refuses `${{runtime_read://…}}`, which is kept out \
+             of the cache key, because `{field}` selects what the registry reads or writes. A \
+             runtime read is a label, never a selector: use `${{read://pkg:name}}`",
+            r.raw
+        );
+    }
+    Ok(())
 }
 
 /// The output file holding the reference a registry driver resolved, in the

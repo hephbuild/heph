@@ -550,6 +550,16 @@ impl Presentation {
                     // credential has no sandbox — it is a declaration the host
                     // reads, not a target that runs. Refused at the declaration
                     // rather than left to resolve to nothing.
+                    // `${runtime_read:}` is kept out of the cache key, and what a
+                    // credential presents selects what its consumer may reach:
+                    // an identity is never a label.
+                    Some(hcore::template::RUNTIME_READ_KIND) => anyhow::bail!(
+                        "`{}` in `{name}`: a credential refuses `${{runtime_read://…}}`, which is \
+                         kept out of the cache key. What a credential presents selects what its \
+                         consumer reaches, and a runtime read is a label, never a selector: use \
+                         `${{read://…}}`",
+                        r.raw
+                    ),
                     Some(hcore::template::SRC_KIND) => anyhow::bail!(
                         "`{}` in `{name}`: a credential has no sandbox, so there is no path for \
                          `${{src://…}}` to name. Use `${{read://…}}` for a producer's contents, \
@@ -776,6 +786,30 @@ mod tests {
             p.env.get("CLOUDFLARE_API_TOKEN").map(|d| d.raw()),
             Some("${token}")
         );
+    }
+
+    /// I3 / D16: a presentation refuses `${runtime_read://…}` in every template
+    /// field, naming it, while `${read://…}` is accepted in the same place.
+    #[test]
+    fn runtime_read_allowed_or_refused_per_driver() {
+        Presentation::parse(&map(&[(
+            "env",
+            map(&[("AWS_ROLE_ARN", s("${read://infra:role-arn}"))]),
+        )]))
+        .expect("a read is accepted");
+        for field in ["env", "files"] {
+            let err = Presentation::parse(&map(&[(
+                field,
+                map(&[("X", s("arn:${runtime_read://infra:role-arn}"))]),
+            )]))
+            .expect_err(field);
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("refuses `${runtime_read://…}`")
+                    && msg.contains("a label, never a selector"),
+                "{field}: {msg}"
+            );
+        }
     }
 
     /// A deferred value belongs in a presentation template, where heph

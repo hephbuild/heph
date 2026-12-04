@@ -524,6 +524,36 @@ mod tests {
         );
     }
 
+    /// I3 / D16: the reference and the tags select what the registry reads and
+    /// writes, so a `${runtime_read://…}` in either is refused, named.
+    #[tokio::test]
+    async fn runtime_read_allowed_or_refused_per_driver() {
+        for (field, cfg) in [
+            (
+                "ref",
+                vec![
+                    ("ref", s("${runtime_read://app:push}")),
+                    ("tags", list(&["1"])),
+                ],
+            ),
+            (
+                "tags",
+                vec![
+                    ("ref", s("${read://app:push}")),
+                    ("tags", list(&["${runtime_read://app:v}"])),
+                ],
+            ),
+        ] {
+            let err = parse(&cfg).await.err().expect("refused");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!("`{field}` holds `${{runtime_read://"))
+                    && msg.contains("a label, never a selector"),
+                "{field}: {msg}"
+            );
+        }
+    }
+
     async fn run(
         reference: &str,
         tags: &[&str],
