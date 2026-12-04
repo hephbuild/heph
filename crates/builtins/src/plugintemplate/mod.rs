@@ -397,6 +397,21 @@ mod tests {
         assert!(Driver.schema().accepts_deferred);
     }
 
+    /// I3: a `${runtime_read://…}` is a label, and `vars` is where `template`
+    /// takes one. It parses, and the def hash covers the reference text: a
+    /// different reference is a different key.
+    #[tokio::test]
+    async fn runtime_read_allowed_or_refused_per_driver() {
+        let with = |v: &str| config(&[("src", s(":conf.j2")), ("vars", vars(&[("version", v)]))]);
+        let one = parse("//pkg:conf", with("${runtime_read://infra:version}"))
+            .await
+            .expect("a runtime read in vars parses");
+        let grp = parse("//pkg:conf", with("v${runtime_read://infra:version|txt}"))
+            .await
+            .expect("with a group, inside a literal");
+        assert_ne!(one.hash, grp.hash, "the reference text is in the key");
+    }
+
     #[tokio::test]
     async fn a_src_reference_in_vars_is_refused_at_parse() {
         // Nothing would ever complete it: `${src:}` is filled in by the

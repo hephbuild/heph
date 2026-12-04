@@ -3313,6 +3313,31 @@ fn check_presentation_collisions(
 mod tests {
     use super::*;
 
+    /// I6: a runtime read's edge has a credential's flags (`hashed: false,
+    /// runtime: false`) but not its annotation, so the predicate — and every
+    /// presentation path behind it — leaves it alone.
+    #[test]
+    fn a_runtime_read_edge_is_not_a_credential() {
+        let pkg = hmodel::htpkg::PkgBuf::from("p");
+        let config = std::collections::HashMap::from([(
+            "run".to_string(),
+            hcore::htvalue::Value::String("${runtime_read://infra:version}".to_string()),
+        )]);
+        let refs = crate::engine::deferred::collect(&config, &pkg).expect("collect");
+        let edges = crate::engine::deferred::inputs_for(&refs);
+        assert_eq!(edges.len(), 1);
+        assert!(
+            !edges[0].hashed && !edges[0].runtime,
+            "the shape a credential shares"
+        );
+        assert!(!is_credential_input(&edges[0]));
+
+        // The control: a real credential reference of the same producer is one.
+        let cred = hdriver_support::credential::inputs(&["//infra:version".to_string()], &pkg)
+            .expect("credential inputs");
+        assert!(is_credential_input(&cred[0]));
+    }
+
     #[test]
     fn a_source_stderr_keeps_its_last_lines_within_its_bytes() {
         // Short: all of it, nothing left out.

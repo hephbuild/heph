@@ -2227,6 +2227,42 @@ mod source_map_tests {
         assert!(err.contains("support inputs have no list file"), "{err}");
     }
 
+    /// D10, the completing pass: a field the host handed on because it names a
+    /// `${src:}` is finished in one pass over the author's text — the staged
+    /// path, the `read` and `runtime_read` values the host resolved, and the
+    /// allotment — with nothing left as literal text.
+    #[test]
+    fn one_field_mixing_runtime_read_with_read_src_resource() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = listed_input(dir.path(), "option|src|run", "//t:tool", "/ws/t/tool\n");
+        let target = hplugin::driver::targetdef::TargetDef::default();
+        let id = "t".to_string();
+        let mut req = RunRequest::new(&id, &target, dir.path());
+        req.allotment = Some(hplugin::driver::Allotment::new([(
+            "cpu".to_string(),
+            "4".to_string(),
+        )]));
+        let raw = "${src://t:tool} ${runtime_read://v:ver} ${read://c:cfg} -j${resource:cpu}";
+        req.deferred.insert(
+            raw.to_string(),
+            DeferredValue::NeedsSandbox {
+                reads: BTreeMap::from([
+                    ("//c:cfg".to_string(), "on".to_string()),
+                    // A producer's bytes that look like a reference stay text.
+                    ("//v:ver".to_string(), "${read://c:cfg}".to_string()),
+                ]),
+                srcs: BTreeMap::from([("//t:tool".to_string(), "option|src|run".to_string())]),
+            },
+        );
+        complete_deferred(&mut req, &[tool]).expect("complete");
+        match req.deferred.get(raw) {
+            Some(DeferredValue::Ready(v)) => {
+                assert_eq!(v, "/ws/t/tool ${read://c:cfg} on -j4");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// `single_dep_file` finds the Dep input of its origin only, and the one
     /// file is all it accepts: none or several are refused naming the
     /// producer and the count.

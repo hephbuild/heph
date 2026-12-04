@@ -204,8 +204,9 @@ pub trait FromSpecValue: Sized {
 /// in the buildfile provider's BUILD file) fails loudly instead of silently
 /// using the literal.
 ///
-/// Only the kinds heph actually **resolves** are reserved — today, just `read`.
-/// `${FOO:-default}`, `${OUT}`, `${src:0:3}` (bash substring expansion),
+/// Only the kinds heph actually **resolves** are reserved —
+/// [`DEFERRED_KINDS`](hcore::template::DEFERRED_KINDS): `read`, `runtime_read`,
+/// `src` and `resource`. `${FOO:-default}`, `${OUT}`, `${src:0:3}` (bash substring expansion),
 /// `${env:FOO}` (several tools' own template syntax) and `sed 's/${/X/'` all have
 /// to survive being written in an ordinary field: heph expands none of them, so
 /// none can be *misread* as something it does, and a reservation that swallowed

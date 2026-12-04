@@ -7548,12 +7548,56 @@ bash apply_transitive: fe449c83c9d9db5e
         Ok(())
     }
 
+    /// I3: a `${runtime_read://…}` is a label, and `run`, `env` and
+    /// `runtime_env` are where `exec` and `bash` take one. Accepted at parse
+    /// and kept unresolved, so the def — and its hash — holds the reference
+    /// text, never the value.
+    #[tokio::test]
+    async fn runtime_read_allowed_or_refused_per_driver() -> anyhow::Result<()> {
+        let s = |v: &str| hcore::htvalue::Value::String(v.to_string());
+        let env = |v: &str| hcore::htvalue::Value::Map(HashMap::from([("V".to_string(), s(v))]));
+        for driver in [Driver::new_exec(), Driver::new_bash()] {
+            assert!(driver.schema().accepts_deferred, "{}", driver.name);
+            let def = parse_with_driver(
+                &driver,
+                HashMap::from([
+                    ("run".to_string(), s("echo ${runtime_read://infra:version}")),
+                    ("env".to_string(), env("v=${runtime_read://infra:version}")),
+                    (
+                        "runtime_env".to_string(),
+                        env("${runtime_read://infra:version|txt}"),
+                    ),
+                ]),
+            )
+            .await
+            .with_context(|| driver.name.clone())?;
+            let def = def.def::<TargetDef>();
+            assert_eq!(
+                def.run.iter().map(|r| r.raw()).collect::<Vec<_>>(),
+                ["echo ${runtime_read://infra:version}"],
+                "{}",
+                driver.name
+            );
+            assert_eq!(def.env["V"].raw(), "v=${runtime_read://infra:version}");
+            assert_eq!(
+                def.runtime_env["V"].raw(),
+                "${runtime_read://infra:version|txt}"
+            );
+        }
+        Ok(())
+    }
+
     /// A dep's transitive `env` is never walked for references, so one there
     /// has no edge and no value. It is refused, hashed or not, rather than
     /// reaching the process as text or failing at `resolve` as a heph bug.
     #[tokio::test]
     async fn a_reference_in_a_transitive_env_is_refused() -> anyhow::Result<()> {
-        for reference in ["${read://infra:v}", "${src://infra:v}", "-j${resource:cpu}"] {
+        for reference in [
+            "${read://infra:v}",
+            "${runtime_read://infra:v}",
+            "${src://infra:v}",
+            "-j${resource:cpu}",
+        ] {
             for hash in [true, false] {
                 let sandbox =
                     tr_sandbox(&[("TR_VAR", EnvValue::Literal(reference.to_string()), hash)]);

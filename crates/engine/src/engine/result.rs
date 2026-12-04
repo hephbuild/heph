@@ -9951,6 +9951,56 @@ mod tests {
         }
     }
 
+    /// I1, I9: a consumer's def hash covers the `${runtime_read://…}` text and
+    /// the `runtime_read/1` marker, never the producer's value. The marker is
+    /// there iff the config carries a claimed runtime read — a `${read:}` or a
+    /// bash `${runtime_read}` keeps the key it always had.
+    #[tokio::test]
+    async fn runtime_read_text_and_marker_in_def_hash_not_the_value() -> anyhow::Result<()> {
+        use crate::engine::deferred::RUNTIME_READ_DEF_HASH_MARKER as MARKER;
+        // The consumer's def hash with `//pkg:c` running `consumer` and the
+        // producer `//pkg:p` running `producer`.
+        async fn hash(consumer: &str, producer: &str) -> anyhow::Result<Vec<u8>> {
+            let engine = engine_with(vec![
+                run_target("//pkg:p", &[], producer),
+                run_target("//pkg:c", &[], consumer),
+            ])?;
+            let addr = hmodel::htaddr::parse_addr("//pkg:c")?;
+            let def = engine.clone().get_def(engine.new_state(), &addr).await?;
+            Ok(def.target_def.hash.clone())
+        }
+
+        let rr = "echo ${runtime_read://pkg:p}";
+        let v1 = hash(rr, "echo v1 > out").await?;
+        assert!(
+            v1.ends_with(MARKER),
+            "a claimed runtime read carries the marker"
+        );
+        // The producer changing — its command, and so its value — moves nothing.
+        assert_eq!(v1, hash(rr, "echo v2 > out").await?);
+        // The reference text does.
+        assert_ne!(
+            v1,
+            hash("echo ${runtime_read://pkg:p} ", "echo v1 > out").await?
+        );
+        assert_ne!(
+            v1,
+            hash("echo ${runtime_read://pkg:p|g}", "echo v1 > out").await?
+        );
+
+        // No claimed runtime read, no marker.
+        for other in [
+            "echo ${read://pkg:p}",
+            "echo ${runtime_read}",
+            "echo $${runtime_read://pkg:p}",
+            "echo hi",
+        ] {
+            let h = hash(other, "echo v1 > out").await?;
+            assert!(!h.ends_with(MARKER), "{other}");
+        }
+        Ok(())
+    }
+
     /// Exec target with a custom `run` command (e.g. `"exit 1"` to fail, or a
     /// script that emits log lines). Used by the error-handling tests.
     fn run_target(addr: &str, deps: &[&str], run: &str) -> pluginstatictarget::Target {

@@ -1115,6 +1115,141 @@ mod tests {
         both("z ${src://a:b}", "a ${read://a:b}");
     }
 
+    /// I6: the fourth cell. Unhashed (the producer's content stays out of the
+    /// key), unstaged (the host reads the bytes, and `runtime: false` keeps the
+    /// producer's `transitive` out), typed as a runtime read, and carrying no
+    /// annotation — neither the `${src:}` mark nor a credential's.
+    #[test]
+    fn a_runtime_read_edge_is_unhashed_and_not_staged() {
+        for text in [
+            "${runtime_read://infra:version}",
+            "v=${runtime_read://infra:version|txt}",
+        ] {
+            let refs = collect(&cfg(&[("run", s(text))]), &pkg()).expect(text);
+            let inputs = inputs_for(&refs);
+            assert_eq!(inputs.len(), 1, "{text}");
+            let i = &inputs[0];
+            assert!(
+                !i.hashed,
+                "{text}: the producer's content must not reach hashin"
+            );
+            assert!(!i.runtime, "{text}: a runtime read is never staged");
+            assert_eq!(i.origin, InputOrigin::RuntimeRead, "{text}");
+            assert!(i.annotations.is_empty(), "{text}: {:?}", i.annotations);
+            assert!(
+                i.origin_id.starts_with("option|runtime_read|"),
+                "{text}: {}",
+                i.origin_id
+            );
+            assert_eq!(i.r#ref.r#ref.format(), "//infra:version", "{text}");
+            assert!(has_runtime_read(&refs), "{text}");
+        }
+        // The marker's predicate is about the kind, not about any reference.
+        let read = collect(&cfg(&[("run", s("${read://infra:v}"))]), &pkg()).expect("read");
+        assert!(!has_runtime_read(&read));
+        assert!(!has_runtime_read(&[]));
+    }
+
+    /// D11: a `${read:}` and a `${runtime_read:}` of one producer are two cells,
+    /// whichever field text sorts first — and the hashed one is never the one
+    /// dropped, or the producer's content would leave a key that asked for it.
+    #[test]
+    fn read_and_runtime_read_of_one_producer_keep_both_edges() {
+        let both = |fields: &[(&str, &str)]| {
+            let config: Vec<(&str, Value)> = fields.iter().map(|(k, v)| (*k, s(v))).collect();
+            let refs = collect(&cfg(&config), &pkg()).expect("collect");
+            let inputs = inputs_for(&refs);
+            assert_eq!(inputs.len(), 2, "{fields:?}");
+            let hashed: Vec<_> = inputs.iter().filter(|i| i.hashed).collect();
+            assert_eq!(hashed.len(), 1, "{fields:?}: the hashed edge survives");
+            assert_eq!(hashed[0].origin, InputOrigin::Read, "{fields:?}");
+            let unhashed: Vec<_> = inputs.iter().filter(|i| !i.hashed).collect();
+            assert_eq!(unhashed[0].origin, InputOrigin::RuntimeRead, "{fields:?}");
+            assert!(
+                inputs.iter().all(|i| !i.runtime),
+                "{fields:?}: neither stages"
+            );
+            assert!(
+                inputs.iter().all(|i| i.r#ref.r#ref.format() == "//a:b"),
+                "{fields:?}"
+            );
+            assert_ne!(inputs[0].origin_id, inputs[1].origin_id, "{fields:?}");
+        };
+        // `read` text sorts first…
+        both(&[("x", "${read://a:b}"), ("y", "${runtime_read://a:b}")]);
+        // …and `runtime_read` text sorts first.
+        both(&[("x", "z ${read://a:b}"), ("y", "a ${runtime_read://a:b}")]);
+        // One field naming both, either way round.
+        both(&[("x", "${runtime_read://a:b} ${read://a:b}")]);
+        both(&[("x", "${read://a:b} ${runtime_read://a:b}")]);
+    }
+
+    /// D11, the staged side: `${src:}` and `${runtime_read:}` of one producer
+    /// keep both edges, each in its own cell.
+    #[test]
+    fn src_and_runtime_read_of_one_producer() {
+        let both = |a: &str, b: &str| {
+            let refs = collect(&cfg(&[("x", s(a)), ("y", s(b))]), &pkg()).expect("collect");
+            let inputs = inputs_for(&refs);
+            assert_eq!(inputs.len(), 2, "{a} {b}");
+            let src = inputs
+                .iter()
+                .find(|i| i.origin == InputOrigin::Src)
+                .expect("src edge");
+            assert!(src.hashed && src.runtime, "{a} {b}");
+            assert!(src.annotations.contains_key(DEFERRED_SRC_ANNOTATION));
+            let rr = inputs
+                .iter()
+                .find(|i| i.origin == InputOrigin::RuntimeRead)
+                .expect("runtime_read edge");
+            assert!(!rr.hashed && !rr.runtime, "{a} {b}");
+            assert!(rr.annotations.is_empty());
+        };
+        both("${src://a:b}", "${runtime_read://a:b}");
+        both("z ${src://a:b}", "a ${runtime_read://a:b}");
+    }
+
+    /// D10: one field naming every kind is substituted completely. Without a
+    /// sandbox the host finishes it; with a `${src:}` it hands the runtime read
+    /// on with the other values, so the completing pass (driver-support's
+    /// `complete_deferred`, tested there under this name) has it.
+    #[test]
+    fn one_field_mixing_runtime_read_with_read_src_resource() {
+        use hplugin::driver::Allotment;
+        let def = TargetDef {
+            addr: hmodel::htaddr::parse_addr("//auth:t").expect("addr"),
+            ..Default::default()
+        };
+        let no_src = "${runtime_read://v:ver} ${read://c:cfg} -j${resource:cpu}";
+        let with_src = "${src://t:tool} ${runtime_read://v:ver} ${read://c:cfg} -j${resource:cpu}";
+        let refs = collect(&cfg(&[("a", s(no_src)), ("b", s(with_src))]), &pkg()).expect("collect");
+        let by_addr = BTreeMap::from([
+            ("//v:ver".to_string(), "1.2.3".to_string()),
+            ("//c:cfg".to_string(), "on".to_string()),
+        ]);
+        let cpu = Allotment::new([("cpu".to_string(), "4".to_string())]);
+        let out = Engine::render_deferred(&def, &refs, &by_addr, Some(&cpu)).expect("render");
+
+        match out.get(no_src) {
+            Some(DeferredValue::Ready(v)) => assert_eq!(v, "1.2.3 on -j4"),
+            other => panic!("{other:?}"),
+        }
+        match out.get(with_src) {
+            Some(DeferredValue::NeedsSandbox { reads, srcs }) => {
+                assert_eq!(
+                    reads,
+                    &BTreeMap::from([
+                        ("//c:cfg".to_string(), "on".to_string()),
+                        ("//v:ver".to_string(), "1.2.3".to_string()),
+                    ]),
+                    "the runtime read travels with the read values"
+                );
+                assert_eq!(srcs.keys().collect::<Vec<_>>(), ["//t:tool"]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// A `${src:}` edge is `(hashed, staged)` and a `${read:}` edge is not.
     #[test]
     fn the_two_kinds_land_in_different_cells() {
