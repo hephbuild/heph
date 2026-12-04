@@ -197,3 +197,41 @@ fn inspect_spec_prints_meta() {
         "{what}"
     );
 }
+
+/// The one `heph run --json` entry for `addr` in `out`'s array.
+fn run_entry(out: &Output, addr: &str, what: &str) -> serde_json::Value {
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect(what);
+    doc.as_array()
+        .expect(what)
+        .iter()
+        .find(|e| e["addr"] == addr)
+        .cloned()
+        .unwrap_or_else(|| panic!("no entry for {addr}\n{what}"))
+}
+
+/// `heph run --json` of a family left unbound: exit 1, its entry failed with
+/// the typed `family_unbound` object naming the missing param and the attach
+/// entries its values come from. Bound, it builds and the object is null.
+#[test]
+fn run_json_on_a_family_carries_family_unbound() {
+    let ws = workspace();
+    let args = ["run", "--json", "//p:fam"];
+    let out = run(ws.path(), &args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(1), "{what}");
+    let entry = run_entry(&out, "//p:fam", &what);
+    assert_eq!(entry["outcome"], "failed", "{what}");
+    assert_eq!(
+        entry["family_unbound"],
+        serde_json::json!({"missing": ["test"], "attach": ["a_test.go"]}),
+        "{what}"
+    );
+
+    let args = ["run", "--json", "//p:fam@test=TestA"];
+    let out = run(ws.path(), &args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{what}");
+    let entry = run_entry(&out, "//p:fam@test=TestA", &what);
+    assert_ne!(entry["outcome"], "failed", "{what}");
+    assert_eq!(entry["family_unbound"], serde_json::Value::Null, "{what}");
+}
