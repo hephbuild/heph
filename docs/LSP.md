@@ -24,7 +24,8 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 
 | File | What it owns |
 |---|---|
-| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/save/close, routing (each request's `workDoneToken` handed to the listing), formatting, `heph/packageTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit |
+| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation, the lens opt-in), open/change/save/close, watched files, routing (each request's `workDoneToken` handed to the listing), formatting, `textDocument/codeLens`, `heph/packageTargets`, `heph/fileTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit |
+| `lens.rs` | The code lenses (see "Lenses"): each open file's rows, resolved off the loop, cached by text, refreshed after an invalidation |
 | `lex.rs` | The token array: kind, span and bracket link per token, lexer errors as tokens |
 | `site.rs` | The resolver: `Site`, `Resolution`, the bracket stack, call extents, the AST overlay |
 | `handlers.rs` | The site-kind table and the merge policy; the renderers and item builders |
@@ -143,8 +144,10 @@ symbols are where they are listed.
 
 | Declared by | Symbol | `detail` | Range |
 |---|---|---|---|
-| a top-level call that declared one target (`target(…)`, `tool("go")`) | the address, `//pkg:name`, kind `Object` | the call, on one line, cut at 60 characters | the call |
-| a top-level call that declared several (a macro, a loop's `target(…)`) | the call, kind `Function`, one `Object` child per address | `N targets` | the call, for the parent and every child |
+| a top-level call that declared one target (`target(…)`, `tool("go")`) | the address, `//pkg:name`, kind `Object` | the target's doc title; without a `doc`, the call, on one line, cut at 60 characters | the call |
+| a top-level call that declared several (a macro, a loop's `target(…)`) | the call, kind `Function`, one `Object` child per address | `N targets`; each child's, its doc title (none without a `doc`) | the call, for the parent and every child |
+
+The titles are the buffer's, unsaved edits included (see "Doc surfaces").
 
 A document that does not evaluate answers no call-site symbols: the last good
 evaluation's spans no longer match its text. They come back with the next edit
@@ -154,8 +157,9 @@ that evaluates. `workspace/symbol` is not served.
 
 A BUILD file's symbols start with one more: a `Namespace` named `Listed
 targets`, detail `N targets`, with one `Object` child per address the engine
-lists in the document's package that no call in the buffer declared, sorted.
-These are the targets another provider lists in the package (a Go package's
+lists in the document's package that no call in the buffer declared, sorted,
+each detailed with its doc title when the listing has one. These are the
+targets another provider lists in the package (a Go package's
 targets, say), or another BUILD file in it declares. They have no place in the
 buffer, so the container and its children span `(0,0)-(0,0)`. The container is
 left out when it would be empty.
@@ -201,7 +205,10 @@ container and `heph/packageTargets` list through the engine
   again, so a package or target added on disk shows up without a restart.
 - **Dropped on save.** `didSave` (the server advertises `save` in
   `textDocumentSync`) drops the saved package's targets and the package
-  listings of the root, the package and every directory above it.
+  listings of the root, the package and every directory above it. A saved
+  `.star` or config file (`.hephconfig`, `.hephconfig2`) can change any
+  package's targets, so it drops every listing; so does one the file watcher
+  reports (see "Lenses", "Invalidation").
 - **Progress.** A listing can take seconds (`go list`), and the loop answers
   nothing while it runs, so a listing that misses the cache reports
   `$/progress` begin and end. The token is the request's `workDoneToken` when
@@ -210,6 +217,111 @@ container and `heph/packageTargets` list through the engine
   (`window/workDoneProgress/create`); else there is no progress at all.
 - **Failures** answer empty and are logged (`lsp: listing failed`), not
   cached: the next request tries again.
+
+## Lenses
+
+A source file with attached targets (a target's `attach` entries name it)
+gets one code lens per row the resolver gives it: a "Run test" above a Go test function, say. The rows are
+`Engine::file_targets`', the one resolver `heph inspect file` and
+`heph/fileTargets` call too, run on the **buffer's text**, so for the same
+bytes a lens and the CLI cannot disagree (I8).
+
+An extension that wants lenses opens every file under the root with this
+server (`documentSelector: [{scheme: "file"}]`), not only BUILD files.
+
+- **Opt-in.** A lens runs `heph.run`, a client command. A client gets lenses
+  only when it sends `initializationOptions: {"runCommand": true}` (the
+  boolean; anything else is no). Only then does the server advertise
+  `codeLensProvider` (`resolveProvider: false`). Any other client is answered
+  `[]` for every `textDocument/codeLens`, never reaches the resolver, and the
+  server logs once, at `info` when it initializes: `lsp: serving no code
+  lenses: the client did not set initializationOptions.runCommand: true …`.
+  The option name is a client contract. `heph/fileTargets` is not gated.
+- **A lens.** Its range is the row's line (0-based, at column 0; a file row
+  sits on line 0), its title the row's doc title, its command `heph.run`, and
+  its one argument the row, exactly as `heph/fileTargets` returns it (below).
+  The extension runs the row's `argv` in a terminal from its `cwd`. For a row
+  with `debug` it adds `--param <port_param>=N`, waits for the port and
+  attaches with `protocol`. The server never spawns a run.
+- **Answered without blocking.** A codeLens waits at most 50 ms
+  (`RunOptions.lens_wait`) for its rows. Past that it answers the last rows
+  this file had (none, the first time), a worker thread finishes the
+  resolution, and when the rows land the server sends
+  `workspace/codeLens/refresh` (request id `heph/<n>`), so the client asks
+  again and gets them. Only a client that advertised
+  `workspace.codeLens.refreshSupport` is sent one; another sees the rows on its
+  next codeLens. The loop answers every other request meanwhile.
+- **Cached by text.** An answer is reused while the buffer's text is the same
+  and nothing that changes a listing happened since. An edit to the buffer
+  resolves again, which costs a scan (the scan cache is keyed by content) and
+  never a listing. Closing a file drops its rows.
+- **Not open, not a lens.** A document that is not open, or one outside the
+  root, answers `[]`.
+
+### Non-Starlark documents
+
+A `file:` document that is neither a BUILD file (the buildfile provider's
+`patterns`) nor a `.star`/`.bzl` file is a source file. It is kept as text,
+for its lenses only: never lexed, parsed, evaluated or diagnosed. Completion,
+hover, definition and document symbols answer it empty, and formatting
+answers `null`.
+
+### Invalidation
+
+What a target is attached to comes from listings, so whatever can change a
+listing reaches the engine (`LspEngine::invalidate_changed` with the
+root-relative path: a `.star` or config file drops every package's cached
+listing, any other file its directory's package). It also drops the
+server's own listing (see "Listing"), and makes every open file's lenses
+resolve again, followed by a refresh.
+
+- **`didSave`** of a BUILD file, a `.star` file or the config file. Saving a
+  source file changes no listing: its lenses follow its text.
+- **`workspace/didChangeWatchedFiles`**: a file **created or deleted**
+  anywhere under the root (a new `_test.go` adds a test target), or a
+  **change** to a BUILD, `.star` or config file. An ordinary source file's
+  change is ignored. So is every event under a hidden directory (any path
+  component before the file name starting with `.`: `.git`, `.heph`,
+  `.devenv`…): a build writes thousands of files there, and no package lives
+  in one.
+- **The watcher.** At `initialized`, a client that opted in and advertised
+  `workspace.didChangeWatchedFiles.dynamicRegistration` is asked to watch
+  `**/*` (`client/registerCapability`, registration id
+  `heph/watchedFiles`), so a file created outside the editor (a `git
+  checkout`) still refreshes the lenses. Another client sends only what it
+  watches by itself.
+
+## Doc surfaces
+
+A target's `doc`, `params` and `attach` show where a BUILD file names it. The
+meta is the buffer's evaluation when the open buffer declares the target, so
+an unsaved `doc` shows at once; otherwise it is the engine's listing
+(`LspEngine::list_targets_meta`, from the same cache as `list_targets`, so it
+costs no extra call).
+
+- **Hover** on an address string (`//pkg:name` or `:name`; address args are
+  ignored) or on a `target(name = "…")` value:
+
+  ```text
+  **Run test**  ·  `//go/payments:test_run`
+
+  One test function of //go/payments, uncached, in your terminal.
+
+  ---
+
+  params: `test` (required), `count` (default `1`)
+  attach: `*_test.go`  ·  pattern `^func ((?:Test|Benchmark|Fuzz)…`
+  ```
+
+  The title and address, then the doc's body, then a `---` and one line for
+  the params and one per attach entry (a `line` entry adds `· line N`; a
+  pattern is cut at 40 characters). A target with no meta has no hover on an
+  address; its `name` value keeps the stock hover.
+- **Address completion** (`//pkg:`, `:`): an item's `detail` is the doc
+  title and its documentation `**title**` then the body. A target with no
+  `doc` keeps the `target` detail.
+- **Document symbols:** the doc title is the `detail` (see "Document
+  symbols").
 
 ## Custom requests
 
@@ -240,6 +352,37 @@ need not have a BUILD file: that is the point of the request.
   completion and the document symbols (see "Listing"), so a save in the
   package drops it, and a listing that misses the cache reports `$/progress`
   on the request's `workDoneToken`, or on a token the server creates.
+
+### `heph/fileTargets`
+
+The targets attached to one file, for an extension that builds its own UI (a
+Test Explorer tree, a QuickPick) without parsing lenses. Not gated by
+`runCommand`.
+
+- **Params:** `{ "uri": "<file URI>", "line"?: <n>, "explain"?: <bool> }`.
+  `line` is **1-based** and keeps the rows that line selects; `explain` says
+  why each target did or did not attach.
+- **Text:** the open buffer's, unsaved edits included, when the file is open;
+  else the file on disk.
+- **Result:** the object `heph inspect file --json` prints, built by the
+  engine's one rendering (`file_targets_json`): `file`, `line`, `rows`,
+  `skipped`, `with_entries`, `explain`. Lines in it are 1-based.
+- **A row** (also a lens's `heph.run` argument): `addr`, `target`
+  (`package`, `name`, `args`), `title`, `doc`, `at` (`kind`: `file`, `line` or
+  `symbol`; `line`, `end_line`, `symbol`), `argv` (`argv[0]` the heph
+  executable), `cwd`, `entrypoint`, `cached`, `debug` (`protocol`,
+  `port_param`). Every field is present, `null` when unset. **Add-only:** a
+  field may be added, never renamed or removed, and a reader ignores one it
+  does not know.
+- **Errors:**
+  - `InvalidParams` (-32602), answered on the loop before the resolver runs,
+    for a URI that is not a local `file:` URI, a path outside the heph root,
+    or `line: 0`; and from the resolver for a directory or a missing file with
+    no open buffer. The message says which.
+  - `RequestFailed` (-32803) when the engine fails, with its error.
+- **Off the loop.** The resolution, which may list cold packages, runs on its
+  own thread, which sends the response; the loop answers other requests
+  meanwhile. It reports no `$/progress`.
 
 ### `heph/sessions`
 
