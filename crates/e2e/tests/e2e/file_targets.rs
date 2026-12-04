@@ -477,3 +477,81 @@ async fn def_walks_skip_families_file_targets() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// The editor and the CLI answer the same document for the same bytes (I8):
+/// `EngineLsp`'s `file_targets` over an unsaved buffer, which is what
+/// `heph/fileTargets` returns and what codeLens renders, equals
+/// `heph inspect file --json`'s rendering (`FileView`) of the resolver's
+/// answer for those bytes, and each lens's `heph.run` argument is that
+/// document's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lsp_codelens_matches_inspect() -> anyhow::Result<()> {
+    use heph::engine::{EngineLsp, FileView};
+    use hplugin::lsp::{FileTargetsQuery, LspEngine as _, row_json};
+
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        &format!(
+            r#"target(name = "t_run", driver = "bash", run = "echo ${{param:test}} > $OUT", out = "r",
+    doc = "Run test\n\nOne test function, uncached.",
+    params = {{"test": heph.core.param(), "port": heph.core.param(default = "2345")}},
+    debug = {{"protocol": "delve", "port": "port"}},
+    attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])
+target(name = "suite", driver = "bash", run = "echo s > $OUT", out = "s", attach = ["*_test.go"])
+target(name = "bad", driver = "bash", run = "echo ${{param:flag}} > $OUT", out = "b",
+    params = {{"flag": heph.core.param()}},
+    attach = [heph.core.attach("*_test.go", pattern = r"^// (\S+)", bind = {{"flag": "{{symbol}}"}})])
+"#
+        ),
+    );
+    ws.write_file(
+        "p/a_test.go",
+        "package p\n\nfunc TestOnDisk(t *testing.T) {}\n",
+    );
+    // The buffer, not the file on disk: only its tests may show.
+    // `-v` binds a value the param rules refuse: a `value_unaddressable` skip.
+    let buffer = "// -v\npackage p\n\nfunc TestA(t *testing.T) {}\n\nfunc TestB(t *testing.T) {}\n";
+
+    let cli = resolve(&ws.engine, "p/a_test.go", Some(buffer), None).await?;
+    let cli = serde_json::to_value(FileView::from(&cli))?;
+
+    let lsp = EngineLsp::new(Arc::clone(&ws.engine));
+    let answer = tokio::task::spawn_blocking(move || {
+        lsp.file_targets(FileTargetsQuery {
+            file: "p/a_test.go".to_owned(),
+            text: Some(Arc::from(buffer.as_bytes())),
+            line: None,
+            explain: true,
+        })
+    })
+    .await?
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    assert_eq!(answer.json, cli);
+    let rows: Vec<String> = cli["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["addr"].as_str().expect("addr").to_owned())
+        .collect();
+    assert_eq!(
+        rows,
+        ["//p:suite", "//p:t_run@test=TestA", "//p:t_run@test=TestB"],
+        "{cli:#}"
+    );
+    assert_eq!(cli["rows"][1]["debug"]["port_param"], "port", "{cli:#}");
+    assert_eq!(
+        cli["skipped"][0]["reason"], "value_unaddressable",
+        "{cli:#}"
+    );
+    assert_eq!(cli["skipped"][0]["addr"], "//p:bad", "{cli:#}");
+    assert_eq!(cli["skipped"][0]["line"], 1, "{cli:#}");
+    assert!(cli["explain"].is_object(), "{cli:#}");
+    // A lens's argument is the document's row, byte for byte.
+    assert_eq!(answer.rows.len(), rows.len());
+    for (i, row) in answer.rows.iter().enumerate() {
+        assert_eq!(row_json(row)?, cli["rows"][i], "row {i}");
+    }
+    Ok(())
+}
