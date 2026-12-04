@@ -146,20 +146,26 @@ struct Answer {
     rows: Arc<[Row]>,
 }
 
+/// The same text: the same allocation (the server hands every request for an
+/// unchanged buffer the document's own), else the same bytes.
+fn same(a: &Arc<[u8]>, b: &Arc<[u8]>) -> bool {
+    Arc::ptr_eq(a, b) || **a == **b
+}
+
 impl Slot {
-    fn current(&self, text: &[u8]) -> Option<&Arc<[Row]>> {
+    fn current(&self, text: &Arc<[u8]>) -> Option<&Arc<[Row]>> {
         self.answer
             .as_ref()
-            .filter(|a| a.generation == self.generation && *a.text == *text)
+            .filter(|a| a.generation == self.generation && same(&a.text, text))
             .map(|a| &a.rows)
     }
 
     /// A worker is resolving `text` in this generation: its answer will be
     /// [`Self::current`], so queueing the text again would resolve it twice.
-    fn resolving(&self, text: &[u8]) -> bool {
+    fn resolving(&self, text: &Arc<[u8]>) -> bool {
         self.in_flight
             .as_ref()
-            .is_some_and(|(t, g)| *g == self.generation && **t == *text)
+            .is_some_and(|(t, g)| *g == self.generation && same(t, text))
     }
 }
 
@@ -195,7 +201,7 @@ impl Lenses {
                 // Its answer will be current: anything still queued is an
                 // older text, which no request wants now.
                 slot.wanted = None;
-            } else if slot.wanted.as_deref() != Some(&*text) {
+            } else if !slot.wanted.as_ref().is_some_and(|w| same(w, &text)) {
                 slot.wanted = Some(Arc::clone(&text));
             }
             !std::mem::replace(&mut slot.running, true)
@@ -634,6 +640,22 @@ mod tests {
         engine.release();
         assert!(eventually(|| lenses.rows(FILE, text("two")).len() == 1));
         assert_eq!(slots(&lenses), 1);
+    }
+
+    /// Edits typed while a resolution runs are coalesced: the worker resolves
+    /// the one it started with, then only the newest text, never each edit.
+    #[test]
+    fn rapid_edits_resolve_twice() {
+        let (lenses, engine, _rt) = lenses(Duration::from_millis(1));
+        engine.gate();
+        assert!(lenses.rows(FILE, text("edit 0")).is_empty());
+        assert!(eventually(|| engine.calls() == 1), "the worker started");
+        for i in 1..10 {
+            assert!(lenses.rows(FILE, text(&format!("edit {i}"))).is_empty());
+        }
+        engine.release();
+        assert!(eventually(|| lenses.rows(FILE, text("edit 9")).len() == 1));
+        assert_eq!(engine.calls(), 2);
     }
 
     /// A resolution that panics releases its slot: the waiting request is

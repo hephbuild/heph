@@ -5145,6 +5145,35 @@ fn lsp_listing_invalidation() {
     assert_eq!(lsp.attached.invalidated().len(), 1 + changes.len());
 }
 
+/// An unchanged buffer reaches the resolver as one allocation, the open
+/// document's own, whatever asks for it: a lens, `heph/fileTargets`, or a
+/// lens resolved again after an invalidation. No request copies the text.
+#[test]
+fn lsp_unchanged_buffer_is_never_copied() {
+    let mut lsp = Lsp::with_lens_wait(TIMEOUT);
+    lsp.initialize_with_options(lens_caps(), run_command());
+    lsp.attached.set_rows(TEST_FILE, test_rows(&lsp));
+    let doc = open_test_file(&mut lsp);
+    code_lens(&mut lsp, &doc.uri);
+    lsp.request("heph/fileTargets", json!({"uri": doc.uri}));
+    lsp.request("heph/fileTargets", json!({"uri": doc.uri, "line": 3}));
+    files_changed(&lsp, &[("go/pay/refund_test.go", CREATED)]);
+    lsp.next_server_request("workspace/codeLens/refresh");
+    code_lens(&mut lsp, &doc.uri);
+
+    let texts: Vec<Arc<[u8]>> = lsp
+        .attached
+        .queries()
+        .into_iter()
+        .map(|q| q.text.expect("the open buffer"))
+        .collect();
+    assert_eq!(texts.len(), 4, "lens, two fileTargets, lens again");
+    assert_eq!(&*texts[0], TEST_BUFFER.as_bytes());
+    for (i, t) in texts.iter().enumerate() {
+        assert!(Arc::ptr_eq(&texts[0], t), "query {i} copied the buffer");
+    }
+}
+
 /// A change resolves again only the open files under the directory it was
 /// in, whose owners are the packages it can change: a file created in
 /// another directory, a sibling sharing a name prefix, or a subdirectory
