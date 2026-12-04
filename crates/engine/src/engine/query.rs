@@ -1,6 +1,6 @@
 use crate::engine::Engine;
 use crate::engine::discovery::{
-    Discovery, Gaps, Stage, is_cancellation, provider_of, walked_package,
+    Discovery, GapScope, Gaps, Stage, is_cancellation, provider_of, walked_package,
 };
 use crate::engine::error::{CancelledError, CycleError, TargetNotFoundError};
 use crate::engine::packages::merge_packages;
@@ -33,6 +33,17 @@ impl PackageScan {
     /// Every provider probed and listed the package: nothing was skipped.
     pub(super) fn complete(&self) -> bool {
         self.skipped.is_empty()
+    }
+
+    /// Record what the scan skipped into `gaps`, each at the stage that
+    /// failed and under the provider that failed it, and take the skips out
+    /// of the scan. True when there was one.
+    pub(super) fn record_skips(&mut self, rs: &RequestState, gaps: &Gaps) -> bool {
+        let any = !self.skipped.is_empty();
+        for skip in self.skipped.drain(..) {
+            gaps.record(rs, skip.stage, &skip.provider, skip.scope, skip.error);
+        }
+        any
     }
 }
 
@@ -186,7 +197,7 @@ fn warn_listed_mismatch(
 struct Skip {
     stage: Stage,
     provider: String,
-    scope: String,
+    scope: GapScope,
     error: anyhow::Error,
 }
 
@@ -324,16 +335,13 @@ impl Engine {
             // Every way out of the walk on an error goes through this one value,
             // never through `?` straight out, so it can be `abandon`ed first.
             let fatal: Option<anyhow::Error> = 'walk: loop {
-                let scan = match per_pkg.next().await {
+                let mut scan = match per_pkg.next().await {
                     None => break 'walk None,
                     Some(Ok(scan)) => scan,
                     Some(Err(e)) => break 'walk Some(e),
                 };
                 if let Some(gaps) = &gaps {
-                    for skip in scan.skipped {
-                        skipped_any = true;
-                        gaps.record(skip.stage, &skip.provider, skip.scope, &skip.error);
-                    }
+                    skipped_any |= scan.record_skips(&rs, gaps);
                 }
                 // Every provider's listing of a package is in this one scan, so
                 // this is where they are reconciled. Not worth an `Addr` clone
@@ -370,7 +378,8 @@ impl Engine {
                                 Err(e) => match &gaps {
                                     Some(gaps) if !is_cancellation(&rs, &e) => {
                                         skipped_any = true;
-                                        gaps.record(Stage::Spec, provider_of(&e), addr.format(), &e);
+                                        let provider = provider_of(&e).to_owned();
+                                        gaps.record(&rs, Stage::Spec, &provider, GapScope::Target(addr.clone()), e);
                                         continue;
                                     }
                                     _ => break 'walk Some(e),
@@ -395,7 +404,7 @@ impl Engine {
                                         Err(e) => match &gaps {
                                             Some(gaps) if !is_cancellation(&rs, &e) => {
                                                 skipped_any = true;
-                                                gaps.record(Stage::Def, &spec.provider, addr.format(), &e);
+                                                gaps.record(&rs, Stage::Def, &spec.provider, GapScope::Target(addr.clone()), e);
                                                 continue;
                                             }
                                             _ => break 'walk Some(e),
@@ -585,7 +594,7 @@ impl Engine {
                 scan.skipped.push(Skip {
                     stage: Stage::Probe,
                     provider: provider_of(&e).to_string(),
-                    scope: format!("//{pkg}"),
+                    scope: GapScope::Package(pkg.clone()),
                     error: e,
                 });
                 return Ok(scan);
@@ -620,7 +629,7 @@ impl Engine {
                     scan.skipped.push(Skip {
                         stage: Stage::List,
                         provider: provider.name.clone(),
-                        scope: format!("//{pkg}"),
+                        scope: GapScope::Package(pkg.clone()),
                         error: e,
                     });
                     scan.listing_gap = true;
@@ -693,16 +702,13 @@ impl Engine {
             futures::pin_mut!(per_pkg);
 
             let fatal: Option<anyhow::Error> = loop {
-                let scan = match per_pkg.next().await {
+                let mut scan = match per_pkg.next().await {
                     None => break None,
                     Some(Ok(scan)) => scan,
                     Some(Err(e)) => break Some(e),
                 };
                 if let Some(gaps) = &gaps {
-                    for skip in scan.skipped {
-                        skipped_any = true;
-                        gaps.record(skip.stage, &skip.provider, skip.scope, &skip.error);
-                    }
+                    skipped_any |= scan.record_skips(&rs, gaps);
                 }
                 let facts_usable = trusted && !packages_gap && !scan.listing_gap;
                 for mut c in merge_listings(scan.candidates) {
@@ -742,7 +748,14 @@ impl Engine {
         match skip_unresolvable(&addr, self.get_spec(rs.clone(), &addr).await) {
             Err(e) => match &gaps {
                 Some(gaps) if !is_cancellation(&rs, &e) => {
-                    gaps.record(Stage::Spec, provider_of(&e), addr.format(), &e);
+                    let provider = provider_of(&e).to_owned();
+                    gaps.record(
+                        &rs,
+                        Stage::Spec,
+                        &provider,
+                        GapScope::Target(addr.clone()),
+                        e,
+                    );
                     Ok(None)
                 }
                 _ => Err(e),
@@ -773,12 +786,7 @@ impl Engine {
                 Err(e) if is_cancellation(rs, &e) => return Err(e),
                 Err(e) => {
                     skipped = true;
-                    gaps.record(
-                        Stage::Packages,
-                        &provider.name,
-                        "all packages".to_string(),
-                        &e,
-                    );
+                    gaps.record(rs, Stage::Packages, &provider.name, GapScope::Listing, e);
                 }
             }
         }
@@ -894,7 +902,14 @@ impl Engine {
             Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => Ok(None),
             Err(e) => match &gaps {
                 Some(gaps) if !is_cancellation(&rs, &e) => {
-                    gaps.record(Stage::Spec, provider_of(&e), addr.format(), &e);
+                    let provider = provider_of(&e).to_owned();
+                    gaps.record(
+                        &rs,
+                        Stage::Spec,
+                        &provider,
+                        GapScope::Target(addr.clone()),
+                        e,
+                    );
                     Ok(None)
                 }
                 _ => Err(e),
@@ -2129,19 +2144,27 @@ mod tests {
         }
 
         /// (stage, provider, count, example scopes) per group.
-        fn groups(report: &GapReport) -> Vec<(Stage, &str, usize, Vec<&str>)> {
+        fn groups(report: &GapReport) -> Vec<Group> {
             report
                 .groups
                 .iter()
                 .map(|g| {
                     (
                         g.stage,
-                        g.provider.as_str(),
+                        g.provider.clone(),
                         g.count,
-                        g.examples.iter().map(|e| e.scope.as_str()).collect(),
+                        g.examples.iter().map(|e| e.scope.to_string()).collect(),
                     )
                 })
                 .collect()
+        }
+
+        type Group = (Stage, String, usize, Vec<String>);
+
+        /// A group as [`groups`] gives it.
+        fn g(stage: Stage, provider: &str, count: usize, scopes: &[&str]) -> Group {
+            let scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+            (stage, provider.to_owned(), count, scopes)
         }
 
         #[tokio::test]
@@ -2163,8 +2186,10 @@ mod tests {
             assert_eq!(got, ["//p:a", "//p:c"]);
             let report = gaps.report();
             assert_eq!(report.skipped, 1);
-            assert_eq!(groups(&report), [(Stage::Spec, "faulty", 1, vec!["//p:b"])]);
-            assert_eq!(report.groups[0].examples[0].cause, "go list: exit status 1");
+            assert_eq!(groups(&report), [g(Stage::Spec, "faulty", 1, &["//p:b"])]);
+            let example = &report.groups[0].examples[0];
+            assert_eq!(example.record.diagnostic.message, "go list: exit status 1");
+            assert!(example.own, "{example:?}");
             Ok(())
         }
 
@@ -2259,7 +2284,7 @@ mod tests {
             assert_eq!(got, ["//p:a"]);
             assert_eq!(
                 groups(&gaps.report()),
-                [(Stage::List, "faulty", 1, vec!["//p"])]
+                [g(Stage::List, "faulty", 1, &["//p"])]
             );
             Ok(())
         }
@@ -2280,7 +2305,37 @@ mod tests {
             assert_eq!(got, ["//p:a"]);
             assert_eq!(
                 groups(&gaps.report()),
-                [(Stage::Probe, "faulty", 1, vec!["//q"])]
+                [g(Stage::Probe, "faulty", 1, &["//q"])]
+            );
+            Ok(())
+        }
+
+        /// `heph validate`'s listed-facts check and its walks share one sink:
+        /// a package whose probe fails is the probe skip the walk records,
+        /// once, never also a listing skip (EVAL-11's "2 skipped").
+        #[tokio::test]
+        async fn listed_facts_skip_a_failed_probe_as_the_walk_does() -> anyhow::Result<()> {
+            let (engine, _root) = faulty_engine(
+                vec![],
+                vec![target("p", "a", &[]), target("q", "b", &[])],
+                Faults {
+                    fail_probe: vec!["q".to_string()],
+                    fail_list: vec!["p".to_string()],
+                    ..Default::default()
+                },
+            )?;
+            let gaps = Gaps::new("//...");
+            let m = Matcher::PackagePrefix(PkgBuf::from(""));
+            walk(&engine, &m, Discovery::KeepGoing(gaps.clone())).await?;
+            Arc::clone(&engine)
+                .listed_fact_mismatches(engine.new_state(), &m, Discovery::KeepGoing(gaps.clone()))
+                .await?;
+            assert_eq!(
+                groups(&gaps.report()),
+                [
+                    g(Stage::Probe, "faulty", 1, &["//q"]),
+                    g(Stage::List, "faulty", 1, &["//p"]),
+                ]
             );
             Ok(())
         }
@@ -2301,7 +2356,7 @@ mod tests {
             assert_eq!(got, ["//p:a"]);
             assert_eq!(
                 groups(&gaps.report()),
-                [(Stage::Packages, "faulty", 1, vec!["all packages"])]
+                [g(Stage::Packages, "faulty", 1, &["all packages"])]
             );
             // `Engine::packages` itself never answers short: it reads the same
             // memoized cell and still fails, so `states_under` cannot hash a
@@ -2340,7 +2395,7 @@ mod tests {
             assert_eq!(got, ["//p:a", "//p:c"]);
             assert_eq!(
                 groups(&gaps.report()),
-                [(Stage::Spec, "faulty", 1, vec!["//p:b"])]
+                [g(Stage::Spec, "faulty", 1, &["//p:b"])]
             );
             Ok(())
         }
@@ -2413,7 +2468,7 @@ mod tests {
             assert_eq!(got, ["//p:a"]);
             assert_eq!(
                 groups(&gaps.report()),
-                [(Stage::Def, "faulty", 1, vec!["//p:b"])]
+                [g(Stage::Def, "faulty", 1, &["//p:b"])]
             );
 
             let (engine, _root) = faulty_engine(vec![], targets(), Faults::default())?;
@@ -2444,9 +2499,13 @@ mod tests {
             let got = walk(&engine, &label("x"), Discovery::KeepGoing(gaps.clone())).await?;
             assert_eq!(got, ["//p:a"]);
             let report = gaps.report();
-            assert_eq!(groups(&report), [(Stage::Spec, "faulty", 1, vec!["//p:b"])]);
+            assert_eq!(groups(&report), [g(Stage::Spec, "faulty", 1, &["//p:b"])]);
             assert!(
-                report.groups[0].examples[0].cause.contains("//gone:dep"),
+                report.groups[0].examples[0]
+                    .record
+                    .diagnostic
+                    .message
+                    .contains("//gone:dep"),
                 "{report:?}"
             );
 
@@ -2483,7 +2542,7 @@ mod tests {
             assert_eq!(got, ["//d:w"]);
             assert_eq!(
                 groups(&gaps.report()),
-                [(Stage::Probe, "faulty", 3, vec!["//a", "//a/b", "//a/b/c"])]
+                [g(Stage::Probe, "faulty", 3, &["//a", "//a/b", "//a/b/c"])]
             );
             Ok(())
         }
@@ -2575,7 +2634,7 @@ mod tests {
             assert_eq!(reports[0].skipped, 3);
             assert_eq!(
                 groups(&reports[0]),
-                [(Stage::Spec, "faulty", 3, vec!["//p:t3", "//p:t5", "//p:t7"])]
+                [g(Stage::Spec, "faulty", 3, &["//p:t3", "//p:t5", "//p:t7"])]
             );
             Ok(())
         }

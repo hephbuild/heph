@@ -177,12 +177,7 @@ impl ManagedDriver for GoTestmainDriver {
             .inputs
             .iter()
             .find(|m| m.input.origin_id == def.golist_origin_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "go_testmain: golist input {} not found",
-                    def.golist_origin_id
-                )
-            })?;
+            .ok_or_else(|| anyhow::anyhow!("go_testmain: the golist input was not staged"))?;
 
         let list_path = managed.require_list_path()?;
         let list_f = std::fs::File::open(list_path)

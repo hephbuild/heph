@@ -1492,6 +1492,7 @@ pub fn credential_mount_to_pb(m: &hplugin::driver::CredentialMount) -> pb::Crede
             .map(|p| p.to_string_lossy().into_owned())
             .collect(),
         redact: m.redact.clone(),
+        netrc: m.netrc.as_ref().map(|p| p.to_string_lossy().into_owned()),
         ..Default::default()
     }
 }
@@ -1517,6 +1518,12 @@ pub fn credential_mount_from_pb(
             .map(std::path::PathBuf::from)
             .collect(),
         redact: m.redact,
+        // Absent from a host before 0.22.1 (and empty is absent): the driver
+        // then reads `env.NETRC`.
+        netrc: m
+            .netrc
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from),
     })
 }
 
@@ -2200,17 +2207,10 @@ pub fn diagnostic_error_to_pb(err: &anyhow::Error) -> pb::Error {
 }
 
 /// The path of the [`CycleError`](hplugin::error::CycleError) on `err`'s
-/// chain, as wire addresses (`Error.cycle`): its two ends, or the one address
-/// when they are the same; empty when there is none.
+/// chain, as wire addresses (`Error.cycle`); empty when there is none.
 pub fn cycle_path_to_pb(err: &anyhow::Error) -> Vec<pb::Addr> {
     hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(err)
-        .map(|c| {
-            let mut path = vec![addr_to_pb(&c.from)];
-            if c.to != c.from {
-                path.push(addr_to_pb(&c.to));
-            }
-            path
-        })
+        .map(|c| c.path.iter().map(addr_to_pb).collect())
         .unwrap_or_default()
 }
 
@@ -2399,8 +2399,9 @@ fn cap_link_bytes(frames: &mut [Link], causes: &mut [Link]) {
 
 /// The typed error a wire `typed` arm carries, decoded for `plugin`'s call at
 /// `stage` ([`diagnostic_from_pb_of`]). A cycle whose path is not kept, or
-/// names none, is one through `through` (a `get`'s address), else none: the
-/// frames say what failed. A diagnostic whose message is blank is none too.
+/// names none, is one through `through` (a `get`'s address), else naming no
+/// path. A diagnostic whose message is blank is none: the frames say what
+/// failed.
 fn typed_from_pb(
     typed: Option<pb::error::Typed>,
     stage: Stage,
@@ -2411,9 +2412,10 @@ fn typed_from_pb(
         pb::error::Typed::Diagnostic(d) => {
             diagnostic_from_pb_of(Some(*d).into(), stage, plugin).map(TypedError::Diagnostic)
         }
-        pb::error::Typed::Cycle(c) => {
-            kept_cycle(cycle_path_from_pb(c.path), through).map(TypedError::Cycle)
-        }
+        pb::error::Typed::Cycle(c) => Some(TypedError::Cycle(kept_cycle(
+            cycle_path_from_pb(c.path),
+            through,
+        ))),
         pb::error::Typed::Cancelled(_) => Some(TypedError::Cancelled),
     }
 }
@@ -2453,7 +2455,7 @@ pub fn error_from_pb_of(e: pb::Error, stage: Stage, plugin: Option<&str>) -> any
 }
 
 /// The most addresses a cycle's path keeps from the other side of the seam.
-/// A longer one is not kept ([`kept_cycle`]), its text kept bounded.
+/// A longer one crosses as a cycle that names no path, its text kept bounded.
 pub const CYCLE_PATH_CAP: usize = 1024;
 
 /// A wire cycle's path, decoded: the path, or `None` when it is not kept,
@@ -2494,22 +2496,15 @@ fn addr_fields(a: &Addr) -> impl Iterator<Item = &str> {
         .chain(a.args.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]))
 }
 
-/// The cycle a path the other side sent stands for: from its first address to
-/// its last when it is kept and names one, and otherwise one through only
-/// `through` (a `get`'s or a callback's address). `None` when there is
-/// neither: the error is then its frames alone. Nothing is read out of any
-/// text.
-fn kept_cycle(
-    kept: Option<Vec<Addr>>,
-    through: Option<&Addr>,
-) -> Option<hplugin::error::CycleError> {
-    let (from, to) = match kept.as_deref() {
-        Some([first, .., last]) => (first, last),
-        Some([only]) => (only, only),
-        _ => (through?, through?),
+/// The cycle a path the other side sent stands for: that path when it is kept
+/// and names one, and otherwise one through only `through` (a `get`'s or a
+/// callback's address), or naming no path. Nothing is read out of any text.
+fn kept_cycle(kept: Option<Vec<Addr>>, through: Option<&Addr>) -> hplugin::error::CycleError {
+    let path = match kept {
+        Some(path) if !path.is_empty() => path,
+        _ => through.cloned().into_iter().collect(),
     };
-    let (from, to) = (from.clone(), to.clone());
-    Some(hplugin::error::CycleError { from, to })
+    hplugin::error::CycleError { path }
 }
 
 /// `err` as a host callback sends it back to the plugin: the encoded wire
@@ -2577,8 +2572,8 @@ pub fn get_not_found_pb() -> pb::GetError {
 
 /// The host's error for a plugin's `GetError` reply to a `get` of `addr`: a
 /// not-found, or the plugin's error ([`error_from_pb_of`] at the spec stage,
-/// for `plugin`), where a cycle whose path is not kept is one known only to
-/// pass through `addr`. A missing outcome is an error, never a not-found, which
+/// for `plugin`), where a cycle that names no path is one known only to pass
+/// through `addr`. A missing outcome is an error, never a not-found, which
 /// would read as "no such target".
 pub fn get_error_from_pb(
     ge: pb::GetError,
@@ -3156,6 +3151,26 @@ mod tests {
         let mut args = BTreeMap::new();
         args.insert("goos".to_string(), "linux".to_string());
         Addr::new(PkgBuf::from(pkg), name.to_string(), args)
+    }
+
+    /// 0.22.1: a credential mount's own netrc crosses; absent (a 0.22.0
+    /// host) or empty reads as none, so the driver falls back to `NETRC`.
+    #[test]
+    fn a_credential_mounts_own_netrc_crosses() {
+        let m = hplugin::driver::CredentialMount {
+            addr: addr("auth", "c"),
+            netrc: Some(std::path::PathBuf::from("/creds/__auth__c/netrc")),
+            ..Default::default()
+        };
+        let back = credential_mount_from_pb(credential_mount_to_pb(&m)).expect("decode");
+        assert_eq!(back, m);
+        for absent in [None, Some(String::new())] {
+            let pb = pb::CredentialMount {
+                netrc: absent,
+                ..credential_mount_to_pb(&m)
+            };
+            assert_eq!(credential_mount_from_pb(pb).expect("decode").netrc, None);
+        }
     }
 
     #[test]
@@ -6035,12 +6050,8 @@ nested: { a: 1, b: [x, y] }
         assert!(!is_cycle(&back));
         assert_eq!(format!("{back:#}"), "calling p.f: cancelled");
 
-        let a = hmodel::htaddr::parse_addr("//p:a").expect("addr");
-        let cycle = anyhow::Error::new(hplugin::error::CycleError {
-            from: a.clone(),
-            to: a,
-        })
-        .context("calling p.f");
+        let cycle = anyhow::Error::new(hplugin::error::CycleError { path: Vec::new() })
+            .context("calling p.f");
         assert_eq!(Typed::of(&cycle), Some(Typed::Cycle));
         assert!(matches!(
             wire(&cycle).typed,
@@ -6051,7 +6062,7 @@ nested: { a: 1, b: [x, y] }
         assert!(!hplugin::error::is_cancelled(&back));
         assert_eq!(
             format!("{back:#}"),
-            "calling p.f: cyclic dependency detected: //p:a → //p:a"
+            "calling p.f: cyclic dependency detected"
         );
 
         // A bare typed error has no text of its own: no context frame.
@@ -6071,11 +6082,11 @@ nested: { a: 1, b: [x, y] }
     }
 
     /// A cycle that crosses the seam says "cyclic dependency detected" once,
-    /// with its two ends, under the sender's own frames. The ends cross
-    /// typed, as the `Error.cycle` arm's path: nothing is read back out of
-    /// any text (U44).
+    /// with its path when the sender's error named one, under the sender's own
+    /// frames. The path crosses typed, in the `Error.cycle` arm: nothing is
+    /// read back out of any text (U44).
     #[test]
-    fn a_wire_cycle_says_it_once_and_keeps_its_ends() {
+    fn a_wire_cycle_says_it_once_and_keeps_its_path() {
         use hplugin::error::CycleError;
         let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
         let wire = |err: &anyhow::Error| -> pb::Error {
@@ -6085,46 +6096,41 @@ nested: { a: 1, b: [x, y] }
             Some(pb::error::Typed::Cycle(c)) => c.path.clone(),
             other => panic!("not a cycle arm: {other:?}"),
         };
-        let ends = |e: &anyhow::Error| {
-            let c = hcore::hmemoizer::downcast_chain_ref::<CycleError>(e).expect("a cycle");
-            (c.from.clone(), c.to.clone())
+        let path = |e: &anyhow::Error| {
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(e)
+                .expect("a cycle")
+                .path
+                .clone()
         };
-        let to_self = CycleError {
-            from: addr("//p:b"),
-            to: addr("//p:b"),
+        let through = CycleError::through(addr("//p:b"));
+        let ring = CycleError {
+            path: vec![addr("//p:a"), addr("//p:b"), addr("//p:a")],
         };
-        let edge = CycleError {
-            from: addr("//p:a"),
-            to: addr("//p:b"),
-        };
-        for (sent, path, want) in [
+        for (sent, want) in [
             (
-                anyhow::Error::new(to_self.clone()).context("listing via note_dep"),
-                vec![addr("//p:b")],
-                "listing via note_dep: cyclic dependency detected: //p:b → //p:b",
+                anyhow::Error::new(through.clone()).context("listing via note_dep"),
+                "listing via note_dep: cyclic dependency detected through //p:b",
             ),
             (
-                anyhow::Error::new(edge.clone())
+                anyhow::Error::new(ring.clone())
                     .context("resolving //p:a")
                     .context("listing via query"),
-                vec![addr("//p:a"), addr("//p:b")],
-                "listing via query: resolving //p:a: cyclic dependency detected: //p:a → //p:b",
+                "listing via query: resolving //p:a: cyclic dependency detected: //p:a → //p:b → //p:a",
             ),
             (
-                anyhow::Error::new(edge.clone()),
-                vec![addr("//p:a"), addr("//p:b")],
-                "cyclic dependency detected: //p:a → //p:b",
+                anyhow::Error::new(ring.clone()),
+                "cyclic dependency detected: //p:a → //p:b → //p:a",
             ),
         ] {
             let pb = wire(&sent);
             assert_eq!(
                 wire_path(&pb),
-                path.iter().map(addr_to_pb).collect::<Vec<_>>(),
-                "the ends are on the wire, typed: {want}"
+                path(&sent).iter().map(addr_to_pb).collect::<Vec<_>>(),
+                "the path is on the wire, typed: {want}"
             );
             let back = error_from_pb_of(pb, Stage::Eval, Some("p"));
             assert_eq!(format!("{back:#}"), want);
-            assert_eq!(ends(&back), ends(&sent), "{want}");
+            assert_eq!(path(&back), path(&sent), "{want}");
             assert_eq!(
                 format!("{back:#}")
                     .matches("cyclic dependency detected")
@@ -6135,7 +6141,7 @@ nested: { a: 1, b: [x, y] }
         }
         // A bare cycle has no context frame of its own.
         assert_eq!(
-            error_from_pb_of(wire(&anyhow::Error::new(edge.clone())), Stage::Eval, None)
+            error_from_pb_of(wire(&anyhow::Error::new(ring.clone())), Stage::Eval, None)
                 .chain()
                 .count(),
             1,
@@ -6151,21 +6157,16 @@ nested: { a: 1, b: [x, y] }
             frames: frames.iter().map(|f| (*f).to_owned()).collect(),
             ..Default::default()
         };
-        // A longer path keeps its first and last addresses.
-        let ring = [addr("//p:a"), addr("//p:b"), addr("//p:c")];
-        let back = error_from_pb_of(
-            cycle_pb(&["x"], ring.iter().map(addr_to_pb).collect()),
-            Stage::Eval,
-            None,
-        );
-        assert_eq!(ends(&back), (addr("//p:a"), addr("//p:c")));
-        // A frame that reads as a cycle is not one when the arm carries no
-        // path and the call has no address: no frame is read, let alone
-        // parsed, and the error is the sender's frames alone.
-        let text = "listing: cyclic dependency detected: //p:a → //p:b";
+        // A frame that reads as a path names none when the arm carries none:
+        // no frame is read, let alone parsed.
+        let text = "listing: cyclic dependency detected: //p:a → //p:b → //p:a";
         let back = error_from_pb_of(cycle_pb(&[text], Vec::new()), Stage::Eval, None);
-        assert!(!is_cycle(&back), "{back:#}");
-        assert_eq!(format!("{back:#}"), text);
+        assert!(is_cycle(&back), "{back:#}");
+        assert!(path(&back).is_empty(), "{back:#}");
+        assert_eq!(
+            format!("{back:#}"),
+            format!("{text}: cyclic dependency detected")
+        );
         // A path under a frame that says otherwise keeps the path, and the
         // frame as the sender's.
         let back = error_from_pb_of(
@@ -6176,37 +6177,52 @@ nested: { a: 1, b: [x, y] }
             Stage::Eval,
             None,
         );
-        assert_eq!(ends(&back), (addr("//p:b"), addr("//p:b")));
+        assert_eq!(path(&back), [addr("//p:b")]);
         assert_eq!(
             format!("{back:#}"),
-            "a loop, said differently: cyclic dependency detected: //p:b → //p:b"
+            "a loop, said differently: cyclic dependency detected through //p:b"
         );
 
-        // A path over the cap, or with an address that does not decode, is
-        // not kept: with no address to fall back on, the sender's frames
-        // alone, kept and bounded.
+        // A path over the cap, or with an address that does not decode,
+        // crosses as a path-less cycle under the sender's frames, kept and
+        // bounded.
         let long = vec![addr_to_pb(&addr("//p:a")); CYCLE_PATH_CAP + 1];
+        let text = format!(
+            "x: cyclic dependency detected: {}",
+            vec!["//p:a"; CYCLE_PATH_CAP + 1].join(" → ")
+        );
         let back = error_from_pb_of(cycle_pb(&["x"], long), Stage::Eval, None);
-        assert!(!is_cycle(&back), "over the cap: {back:#}");
-        assert_eq!(format!("{back:#}"), "x");
+        assert!(is_cycle(&back) && path(&back).is_empty(), "over the cap");
+        assert_eq!(format!("{back:#}"), "x: cyclic dependency detected");
         // A path of exactly the cap is kept: `//p:a`'s fields are two bytes,
         // so it is at the byte bound too.
         let at_cap = vec![addr_to_pb(&addr("//p:a")); CYCLE_PATH_CAP];
         let back = error_from_pb_of(cycle_pb(&["x"], at_cap), Stage::Eval, None);
-        assert_eq!(ends(&back), (addr("//p:a"), addr("//p:a")), "at the cap");
+        assert_eq!(
+            path(&back),
+            vec![addr("//p:a"); CYCLE_PATH_CAP],
+            "at the cap"
+        );
+        // A frame over the cap is capped.
+        let back = error_from_pb_of(
+            cycle_pb(&[text.as_str()], vec![pb::Addr::default()]),
+            Stage::Eval,
+            None,
+        );
+        assert!(format!("{back:#}").len() < text.len(), "the text is capped");
         let broken = vec![addr_to_pb(&addr("//p:a")), pb::Addr::default()];
         let back = error_from_pb_of(cycle_pb(&["x"], broken), Stage::Eval, None);
-        assert!(!is_cycle(&back), "{back:#}");
-        assert_eq!(format!("{back:#}"), "x");
+        assert!(is_cycle(&back) && path(&back).is_empty(), "{back:#}");
+        assert_eq!(format!("{back:#}"), "x: cyclic dependency detected");
 
         // A run failure sends no cycle arm: the cycle is a frame like any
         // other there.
-        let other = anyhow::Error::new(edge).context("boom");
+        let other = anyhow::Error::new(ring).context("boom");
         let sent = diagnostic_error_to_pb(&other);
         assert_eq!(sent.typed, None);
         assert_eq!(
             sent.frames,
-            ["boom", "cyclic dependency detected: //p:a → //p:b"]
+            ["boom", "cyclic dependency detected: //p:a → //p:b → //p:a"]
         );
     }
 
@@ -6361,24 +6377,26 @@ nested: { a: 1, b: [x, y] }
     }
 
     /// A `get`'s cycle arm decodes as any `Error`'s does, under the plugin's
-    /// frames; one whose path is not kept (none sent, over the cap, or with
-    /// an address that does not decode) is a cycle through the address the
+    /// frames; one that names no path (none sent, over the cap, or with an
+    /// address that does not decode) is a cycle through the address the
     /// host asked for.
     #[test]
-    fn a_get_cycle_keeps_its_ends_else_runs_through_its_addr() {
+    fn a_get_cycle_keeps_its_path_else_runs_through_its_addr() {
         use hplugin::error::CycleError;
         let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
-        let ends = |e: &anyhow::Error| {
-            let c = hcore::hmemoizer::downcast_chain_ref::<CycleError>(e).expect("a cycle");
-            (c.from.clone(), c.to.clone())
+        let path = |e: &anyhow::Error| {
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(e)
+                .expect("a cycle")
+                .path
+                .clone()
         };
         let asked = addr("//p:t");
-        let sent = [addr("//p:a"), addr("//p:b")];
-        let back = get_cycle_error(sent.iter().map(addr_to_pb).collect(), "in get", &asked);
-        assert_eq!(ends(&back), (addr("//p:a"), addr("//p:b")));
+        let ring = [addr("//p:a"), addr("//p:b"), addr("//p:a")];
+        let back = get_cycle_error(ring.iter().map(addr_to_pb).collect(), "in get", &asked);
+        assert_eq!(path(&back), ring);
         assert_eq!(
             format!("{back:#}"),
-            "in get: cyclic dependency detected: //p:a → //p:b"
+            "in get: cyclic dependency detected: //p:a → //p:b → //p:a"
         );
 
         let over = vec![addr_to_pb(&addr("//p:a")); CYCLE_PATH_CAP + 1];
@@ -6389,20 +6407,19 @@ nested: { a: 1, b: [x, y] }
             ("broken", broken),
         ] {
             let back = get_cycle_error(sent, "in get", &asked);
-            assert_eq!(ends(&back), (asked.clone(), asked.clone()), "{what}");
+            assert_eq!(path(&back), std::slice::from_ref(&asked), "{what}");
             assert_eq!(
                 format!("{back:#}"),
-                "in get: cyclic dependency detected: //p:t → //p:t",
+                "in get: cyclic dependency detected through //p:t",
                 "{what}"
             );
         }
     }
 
     /// A path one address of which holds a control character, or whose
-    /// addresses are over `MESSAGE_CAP` bytes in all, is not kept: the
-    /// sender's frames alone, or a `get`'s cycle through the address asked
-    /// for, its text said once. The fields are checked; the text is never
-    /// parsed.
+    /// addresses are over `MESSAGE_CAP` bytes in all, crosses as a path-less
+    /// cycle (a `get`'s: one through the address asked for), its text said
+    /// once. The fields are checked; the text is never parsed.
     #[test]
     fn a_cycle_path_of_unbounded_addresses_is_not_kept() {
         use hplugin::error::CycleError;
@@ -6411,9 +6428,11 @@ nested: { a: 1, b: [x, y] }
             name: Some(name.to_owned()),
             ..Default::default()
         };
-        let ends = |e: &anyhow::Error| {
-            let c = hcore::hmemoizer::downcast_chain_ref::<CycleError>(e).expect("a cycle");
-            (c.from.clone(), c.to.clone())
+        let path = |e: &anyhow::Error| {
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(e)
+                .expect("a cycle")
+                .path
+                .clone()
         };
         let asked = hmodel::htaddr::parse_addr("//p:t").expect("addr");
         let long = "n".repeat(64 * 1024);
@@ -6425,11 +6444,12 @@ nested: { a: 1, b: [x, y] }
             ("a newline", raw("p\nq", "a")),
             ("an argument's escape", arg),
         ] {
-            let sent = vec![raw("p", "a"), bad];
-            let decoded = |a: &pb::Addr| addr_from_pb(a.clone()).expect("decodes");
+            let sent = vec![raw("p", "a"), bad, raw("p", "a")];
             let typed = CycleError {
-                from: decoded(&sent[0]),
-                to: decoded(&sent[1]),
+                path: sent
+                    .iter()
+                    .map(|a| addr_from_pb(a.clone()).expect("decodes"))
+                    .collect(),
             };
             let typed_pb = pb::error::Typed::Cycle(Box::new(pb::error::Cycle {
                 path: sent.clone(),
@@ -6438,7 +6458,7 @@ nested: { a: 1, b: [x, y] }
             assert_eq!(
                 error_to_pb(&anyhow::Error::new(typed).context("in x")).typed,
                 Some(typed_pb.clone()),
-                "{what}: the sender's ends, as sent"
+                "{what}: the sender's path, as sent"
             );
             let e = pb::Error {
                 typed: Some(typed_pb),
@@ -6446,14 +6466,18 @@ nested: { a: 1, b: [x, y] }
                 ..Default::default()
             };
             let back = error_from_pb_of(via_bytes(&e), Stage::Eval, None);
-            assert!(!is_cycle(&back), "{what}");
-            assert_eq!(format!("{back:#}"), "in x", "{what}");
-
-            let back = get_cycle_error(sent, "in x", &asked);
-            assert_eq!(ends(&back), (asked.clone(), asked.clone()), "{what}");
+            assert!(path(&back).is_empty(), "{what}");
             assert_eq!(
                 format!("{back:#}"),
-                "in x: cyclic dependency detected: //p:t → //p:t",
+                "in x: cyclic dependency detected",
+                "{what}"
+            );
+
+            let back = get_cycle_error(sent, "in x", &asked);
+            assert_eq!(path(&back), std::slice::from_ref(&asked), "{what}");
+            assert_eq!(
+                format!("{back:#}"),
+                "in x: cyclic dependency detected through //p:t",
                 "{what}"
             );
         }
@@ -6472,19 +6496,10 @@ nested: { a: 1, b: [x, y] }
         use hplugin::error::{CancelledError, CycleError};
         let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
         let ring = CycleError {
-            from: addr("//p:a"),
-            to: addr("//p:b"),
+            path: vec![addr("//p:a"), addr("//p:b"), addr("//p:a")],
         };
-        // An address the path's text bounds refuse: the path is not kept.
-        let unbounded = addr_from_pb(pb::Addr {
-            package: Some("p".to_owned()),
-            name: Some("a\x1b]0;pwned\x07".to_owned()),
-            ..Default::default()
-        })
-        .expect("decodes");
         let over = CycleError {
-            from: unbounded.clone(),
-            to: unbounded,
+            path: vec![addr("//p:a"); CYCLE_PATH_CAP + 1],
         };
         // `outer: <typed>: io: refused`: the typed error over its own cause,
         // under the sender's context.
@@ -6525,15 +6540,15 @@ nested: { a: 1, b: [x, y] }
         let back = error_from_pb_of(wire(&sent), Stage::Eval, None);
         assert_eq!(
             format!("{back:#}"),
-            "outer: cyclic dependency detected: //p:a → //p:b: io: refused",
+            "outer: cyclic dependency detected: //p:a → //p:b → //p:a: io: refused",
             "Error cycle"
         );
         let sent = under(cause().context(over.clone()));
         let back = error_from_pb_of(wire(&sent), Stage::Eval, None);
         assert_eq!(
             format!("{back:#}"),
-            "outer: io: refused",
-            "Error cycle not kept"
+            "outer: cyclic dependency detected: io: refused",
+            "Error cycle over the cap"
         );
 
         // GetError: the plugin's get reply, as the SDK encodes it.
@@ -6555,14 +6570,14 @@ nested: { a: 1, b: [x, y] }
         let back = get(under(cause().context(ring.clone())));
         assert_eq!(
             format!("{back:#}"),
-            "outer: cyclic dependency detected: //p:a → //p:b: io: refused",
+            "outer: cyclic dependency detected: //p:a → //p:b → //p:a: io: refused",
             "GetError cycle"
         );
         let back = get(under(cause().context(over)));
         assert_eq!(
             format!("{back:#}"),
-            "outer: cyclic dependency detected: //p:t → //p:t: io: refused",
-            "GetError cycle not kept"
+            "outer: cyclic dependency detected through //p:t: io: refused",
+            "GetError cycle over the cap"
         );
 
         // RunFailure: no exit, and an exit.
@@ -6650,10 +6665,8 @@ nested: { a: 1, b: [x, y] }
             split(&["waiting", "cancelled"], &[]),
             "no typed error asked for: the whole chain"
         );
-        let a = hmodel::htaddr::parse_addr("//p:a").expect("addr");
         let ring = CycleError {
-            from: a.clone(),
-            to: a,
+            path: vec![hmodel::htaddr::parse_addr("//p:a").expect("addr")],
         };
         let multi =
             anyhow::Error::new(hcore::hmemoizer::MultiError(vec![anyhow::Error::new(ring)]))
@@ -6713,8 +6726,7 @@ nested: { a: 1, b: [x, y] }
         use hplugin::error::{CancelledError, CycleError};
         let addr = |s: &str| hmodel::htaddr::parse_addr(s).expect("addr");
         let ring = CycleError {
-            from: addr("//p:a"),
-            to: addr("//p:b"),
+            path: vec![addr("//p:a"), addr("//p:b"), addr("//p:a")],
         };
         let cross = |sent: &anyhow::Error| -> (pb::Error, anyhow::Error) {
             let wire = via_bytes(&error_to_pb(sent));
@@ -6735,8 +6747,8 @@ nested: { a: 1, b: [x, y] }
         assert!(matches!(wire.typed, Some(pb::error::Typed::Cycle(_))));
         assert_eq!((wire.frames, wire.causes), (texts(&FRAMES), texts(&CAUSES)));
         assert_eq!(
-            hcore::hmemoizer::downcast_chain_ref::<CycleError>(&back).map(|c| (&c.from, &c.to)),
-            Some((&ring.from, &ring.to))
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(&back).map(|c| &c.path),
+            Some(&ring.path)
         );
 
         // Cancelled.
@@ -6785,14 +6797,11 @@ nested: { a: 1, b: [x, y] }
         let d = Diagnostic::new(Stage::Spec, "bad option").with_plugin("p");
         let back = get(&around(d.clone()));
         assert_eq!(hplugin::diagnostic::find_diagnostic(&back), Some(&d));
-        let through = CycleError {
-            from: asked.clone(),
-            to: asked.clone(),
-        };
+        let through = CycleError::through(asked.clone());
         let back = get(&around(through.clone()));
         assert_eq!(
-            hcore::hmemoizer::downcast_chain_ref::<CycleError>(&back).map(|c| (&c.from, &c.to)),
-            Some((&through.from, &through.to))
+            hcore::hmemoizer::downcast_chain_ref::<CycleError>(&back).map(|c| &c.path),
+            Some(&through.path)
         );
         // No outcome is an error, never a not-found.
         assert!(matches!(

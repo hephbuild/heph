@@ -486,7 +486,42 @@ tool telemetry status	oldest_event_age_ms	number?	free	default
 tool telemetry status	oldest_event_ms	number?	free	default
 tool telemetry status	pending_events	number	free	default
 tool telemetry status	spool_path	string?	free	default
-validate	problems	[string]	free	default
+validate	problems	[object]	free	default
+validate	problems[].addr	string?	free	default
+validate	problems[].boundary	string?	free	default
+validate	problems[].causes	[string]	free	default
+validate	problems[].check	"codegen_overlap"	free	default
+validate	problems[].check	"gitignore"	free	default
+validate	problems[].check	"link"	free	default
+validate	problems[].check	"listed_facts"	free	default
+validate	problems[].check	"shadowed_check"	free	default
+validate	problems[].check	string	free	default
+validate	problems[].error	string	free	default
+validate	problems[].file	string?	free	default
+validate	problems[].hints	[object]	free	default
+validate	problems[].hints[].kind	"credential_source"	free	default
+validate	problems[].hints[].kind	"declare_tool"	free	default
+validate	problems[].hints[].kind	"did_you_mean"	free	default
+validate	problems[].hints[].kind	"other"	free	default
+validate	problems[].hints[].kind	"see_log"	free	default
+validate	problems[].hints[].kind	"valid_values"	free	default
+validate	problems[].hints[].kind	string	free	default
+validate	problems[].hints[].text	string	free	default
+validate	problems[].location	object?	free	default
+validate	problems[].location.col	number?	free	default
+validate	problems[].location.file	string	free	default
+validate	problems[].location.line	number?	free	default
+validate	problems[].location.stale	bool	free	default
+validate	problems[].stage	"cache"	free	default
+validate	problems[].stage	"cli"	free	default
+validate	problems[].stage	"config"	free	default
+validate	problems[].stage	"eval"	free	default
+validate	problems[].stage	"link"	free	default
+validate	problems[].stage	"parse"	free	default
+validate	problems[].stage	"run"	free	default
+validate	problems[].stage	"spec"	free	default
+validate	problems[].stage	string?	free	default
+validate	problems[].truncated	bool	free	default
 validate	warnings	[string]	free	default
 version	output_contract	number	free	default
 version	version	string	free	default

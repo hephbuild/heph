@@ -269,6 +269,21 @@ so two checkouts sharing one heph home never share material. `env` is the
 command's environment only and is never presented to the consumer: a
 consumer's `AWS_CONFIG_FILE` is the config heph generates for it.
 
+`exec`'s `timeout` (a duration, default `5m`) bounds its command: still running
+then, it is stopped and the source fails with "`<program>` timed out after
+<timeout>", a failure and not a cancellation, so the chain's error and its
+sign-in hint read as for a command that exited non-zero. The clock runs from the
+spawn (under a `runner`, from its preparation, which the probe has already
+done). The default is `5m` so that a command which itself runs a browser or
+device-code sign-in still has time to finish; a command that can wait on a
+person longer sets a longer one (`timeout = "30m"`), or moves that wait to
+`login`, which has no bound. `timeout = "0s"` is refused, and there is no value
+that means "no limit". Unlike `env`, it is **not** part of the
+declaration's identity: it is never serialized, so it reaches no resolution key
+and setting it keeps the source's cached material. The in-sandbox refresh runs
+the same command under the same bound; `login`, which waits on a person, is not
+bounded by it.
+
 `when` is a **fixed vocabulary** evaluated by heph, deliberately not an expression
 language: `ci`, `ci:<provider>`, `interactive`, `env:NAME`, `os:linux`,
 `os:darwin`. The moment it becomes a language, BUILD files start containing
@@ -363,6 +378,12 @@ heph.auth.exec(["vault", "kv", "get", "-field=token", "secret/cloudflare"],
 
 Secret managers therefore need no source kind of their own and no preset: they are
 `exec` with a field map, or a target when the tool lives in an environment.
+
+A source may not need, directly or through other credentials, the credential it is
+acquired for. Such a loop fails as `credential loop: //auth:a → //auth:b → //auth:a`,
+in walk order from the first member reached. The failure belongs to the credential
+whose source closes the loop (`//auth:b` here), and it points at that credential's
+`sources`. The fix is usually a bootstrap credential that reads no state of its own.
 
 ### Does the produced file hold a secret?
 
@@ -459,6 +480,7 @@ error from inside the SDK rather than from heph.
 | Token | Resolves to |
 |---|---|
 | `${<field>}` | a material field, by name |
+| `${netrc:<field>}` | a material field as one netrc token: refused when it is empty, holds whitespace or starts with `"`, naming the field and never the value |
 | `${file:<name>}` | the absolute path of a presented file |
 | `${helper:command}` | absolute path of the heph binary |
 | `${helper:args}` | the argv tail selecting a dialect and this credential |
@@ -659,16 +681,30 @@ and `bases`, which is also the hermetic way to take one.
 ## `http_fetch`
 
 `http_fetch` downloads in-process too, so like the registry drivers it reads one
-presentation an HTTP client already understands: a netrc file, which
-`heph.auth.netrc([...])` writes at `0600` and points `NETRC` at.
+presentation an HTTP client already understands: a netrc file at `0600`, which
+`NETRC` points at.
+
+`heph.auth.netrc([...])` returns a typed presentation, `{"netrc": {machines,
+login, password}}`, not `{files, env}`, so heph knows which machines each
+credential covers and writes the file itself. A target naming several netrc
+credentials gets **one** merged netrc holding every credential's entries, in
+machine order, and each of them points `NETRC` at it, the way AWS credentials
+share one generated config. One machine in two
+of them is refused, naming both credentials and the machine: a request carries
+one identity. Each credential's own entries are also handed to the driver
+apart from the merged file, so `http_fetch` still says which credential a
+host's entry came from. A netrc written by hand as `files` plus `env.NETRC` is
+not merged: two of them still collide on `NETRC`, and one beside a
+`heph.auth.netrc` credential is refused, since it would shadow the merged file.
 
 ```python
 files = target(
     name    = "files",
     driver  = "auth.credential",
     # `USERNAME` and `TOKEN` are read from the environment heph runs in: your
-    # shell, or CI secrets. `heph.auth.netrc` writes `login ${username} password
-    # ${token}` by default; pass `login =` / `password =` for other field names.
+    # shell, or CI secrets. `heph.auth.netrc` writes `login ${netrc:username}
+    # password ${netrc:token}` by default; pass `login = "${user}"` /
+    # `password = "${pat}"` for other field names.
     sources = [heph.auth.env(["USERNAME", "TOKEN"])],
     present = heph.auth.netrc(["files.acme.dev"]),
 )
@@ -691,7 +727,8 @@ share one entry. The rules are the registry drivers' rules:
 - **No `credentials` means anonymous.** The developer's own `~/.netrc` is never
   read. There is no `ambient_credentials` here.
 - **A host no credential covers is an error**, never an anonymous request, and
-  two credentials covering one host are refused. A netrc `default` entry covers
+  two credentials covering one host are refused. Two covering different hosts
+  share the one merged netrc. A netrc `default` entry covers
   no host. Honoring it would let a declaration written for one server
   authenticate a request to any other. The error says it was skipped.
 - **A credential that is not a netrc presentation is not consulted**, and the
@@ -711,10 +748,16 @@ share one entry. The rules are the registry drivers' rules:
 - **A 401 or 403 says how the request went out**: anonymously (and how to add
   `credentials`), or from which credential's `machine` entry.
 
-netrc cannot hold an empty value or one containing whitespace. Material like
-that renders into a file the driver cannot read, and the error says why
-without quoting the file. curl's quoted tokens are refused rather than sent
-with their quotes.
+netrc cannot hold an empty value or one containing whitespace.
+`heph.auth.netrc` writes each material field of its `login` and `password` as
+`${netrc:<field>}`, so such material is refused when the credential is
+presented, before any driver reads the file: "material field `token` holds
+whitespace", naming the field and never the value. A value starting with `"`
+is refused the same way, since curl reads it as a quoted token. Whitespace in
+the literal text of `login` or `password` is refused when the BUILD file is
+evaluated. A hand-written netrc presentation that uses a bare `${<field>}`
+gets no such check; the driver's reader still refuses the file without
+quoting it.
 
 The residual risk applies here too, and more directly: the rendered URL is the
 whole key, and a server can serve different bytes per identity. It includes no
@@ -781,6 +824,13 @@ source's own credential can carry that credential, and a run that prints a part
 of it is scrubbed too. A refresh a credential helper calls back from
 inside the sandbox has no consumer in hand, and its material does not reach that
 scrub yet.
+
+A source command that fails has its **stderr recorded**: the failure keeps its
+last 20 lines (at most 4 KiB, saying how many earlier lines are not shown), and
+that tail reaches everything the failure does — the message, `run --json`,
+`diagnostic.json` and the session's events. It is scrubbed as above, but a
+command that prints a secret it was not handed by heph (its own vendor token,
+say) has it recorded. Its stdout is the credential and is never recorded.
 
 One residual is accepted (E11): when a credential's source is a **target** (a
 producer), the credentials that target itself declares (`credentials = [...]`
@@ -885,6 +935,14 @@ forced under each and compare — which is a short CI script rather than a flag.
 - **Two credentials claiming one AWS profile** on the same consumer are refused
   too. Two AWS credentials with *different* profiles are not: they share one
   generated config, and both carry the same `AWS_CONFIG_FILE`.
+- **Two `heph.auth.netrc` credentials claiming one machine** are refused the same
+  way. With different machines they share one generated netrc, and both carry
+  the same `NETRC`.
+- **A credential named in `deps` or `tools`** is refused, located at that option:
+  it would be run as an input and the target would run without the identity.
+  `heph run //auth:c` is refused too: a credential is acquired for the targets
+  that name it, never run on its own, and the error points at `heph auth
+  explain //auth:c`.
 
 ## ABI
 

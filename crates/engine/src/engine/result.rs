@@ -2379,16 +2379,45 @@ fn first_member(e: anyhow::Error) -> anyhow::Error {
 /// the driver's spec parse refused, an unknown option, the `driver` no plugin
 /// registered), else the call itself for a failure to parse the spec. `None`
 /// for any other failure: a run, a link or a cache failure is not about the
-/// declaration, even when its chain happens to name an option.
+/// declaration, even when its chain happens to name an option. Credential
+/// failures carry the option they are about, typed, at any stage: a
+/// credential's `present` naming what it does not have, the `sources` of the
+/// credential closing a credential loop, and a target listed under
+/// `credentials` that is none.
 fn culprit_location(
     rs: &RequestState,
     culprit: &Addr,
     e: &anyhow::Error,
     stage: hcore::diagnostic::Stage,
 ) -> Option<hplugin::provider::DeclAt> {
+    // A credential's `present` naming what it does not have: located where
+    // the presentation failed, at that credential's `present`.
+    if let Some(d) = hcore::hmemoizer::find::<crate::engine::credential::PresentDefect>(e)
+        && &d.credential == culprit
+    {
+        return d.at.clone();
+    }
+    // A credential loop: at the closing credential's `sources`.
+    if let Some(l) = hcore::hmemoizer::find::<crate::engine::credential::CredentialLoop>(e)
+        && &l.closing == culprit
+    {
+        return l.at.clone();
+    }
+    // A credential listed under `deps`/`tools`: at that option.
+    if let Some(c) = hcore::hmemoizer::find::<crate::engine::credential::CredentialAsInput>(e)
+        && &c.consumer == culprit
+    {
+        return c.at.clone();
+    }
     let no_driver = downcast_chain_ref::<hplugin::error::DriverNotFound>(e).is_some();
     if stage != hcore::diagnostic::Stage::Parse && !no_driver {
         return None;
+    }
+    // A target listed under `credentials` that is none: at that option.
+    if let Some(n) = downcast_chain_ref::<crate::engine::credential::NotACredential>(e)
+        && &n.consumer == culprit
+    {
+        return n.at.clone();
     }
     let field = hplugin::htspec::error_option(e)
         .or_else(|| no_driver.then_some(hplugin::error::DriverNotFound::FIELD));
@@ -2500,6 +2529,97 @@ async fn primed<T>(
     out
 }
 
+/// `e`'s record against `culprit`, entered through `entry` and reached by
+/// `path`, met at `addr`: compacted, with its suggestions and its
+/// declaration's location, as every box and `--json` read it.
+fn culprit_record(
+    rs: &RequestState,
+    addr: &Addr,
+    e: &anyhow::Error,
+    culprit: &Culprit,
+    entry: &Addr,
+    path: &[Addr],
+) -> hcore::failure::FailureRecord {
+    let scrub = match culprit.target() {
+        Some(c) => rs.scrub_for(&[addr, entry, c]),
+        None => rs.scrub_for(&[addr, entry]),
+    };
+    let mut record = crate::engine::failure_record::compact(e, culprit, entry, &scrub);
+    if let Culprit::Target(c) = culprit {
+        record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
+    }
+    record.path = path.iter().map(Addr::format).collect();
+    if record.diagnostic.location.is_none()
+        && let Culprit::Target(c) = culprit
+        && let Some(at) = culprit_location(rs, c, e, record.diagnostic.stage)
+    {
+        // A location the text may no longer be at says so, in the
+        // message both renderers show, within the caps `compact` kept.
+        crate::engine::failure_record::locate(&mut record, at);
+    }
+    record
+}
+
+/// The record `heph run` draws its box from, for `e`, a failure a walk met
+/// at `addr` outside [`Engine::result`] (`heph validate`'s checks): blamed,
+/// compacted, suggested, located and given its path from a target
+/// [`RequestState::mark_requested`] named, as a recorded failure is. It is
+/// recorded nowhere: no registry claim, no failure slot, no event.
+pub async fn failure_record_of(
+    engine: &Arc<Engine>,
+    rs: &Arc<RequestState>,
+    addr: &Addr,
+    e: &anyhow::Error,
+) -> hcore::failure::FailureRecord {
+    prime_not_found(engine, rs, addr, e).await;
+    let (culprit, entry) = blame(addr, e);
+    let path = rs.culprit_path(&entry);
+    culprit_record(rs, addr, e, &culprit, &entry, &path)
+}
+
+/// [`failure_record_of`] for a failure a walk met at no target: scanning a
+/// package (`heph validate`'s complete walk, EVAL-11). Blamed only on the
+/// culprit its chain names, as a keep-going walk's skip of no target is
+/// ([`gap_record`]), and given no path: no target led into it. `None` when
+/// the chain names no culprit. Recorded nowhere.
+pub fn walk_failure_record(
+    rs: &RequestState,
+    e: &anyhow::Error,
+) -> Option<hcore::failure::FailureRecord> {
+    culprit_on_chain(e)?;
+    Some(gap_record(rs, None, e).0)
+}
+
+/// The record a keep-going walk keeps for `e`, which skipped the target
+/// `at`, or a package or a provider's listing (`None`), with whether the
+/// failure is the skipped scope's own (S1): what the incomplete-selection
+/// block draws for an example, with the box's own rows. Blamed as a box's
+/// record is ([`blame`]); a skip of no target is blamed only on what its
+/// chain names ([`culprit_on_chain`]), and with nothing named the record
+/// is the error alone, the scope's own. Recorded nowhere, and given no path:
+/// the block's first column says what was reached.
+pub(crate) fn gap_record(
+    rs: &RequestState,
+    at: Option<&Addr>,
+    e: &anyhow::Error,
+) -> (hcore::failure::FailureRecord, bool) {
+    if let Some(addr) = at {
+        let (culprit, entry) = blame(addr, e);
+        let own = culprit.target() == Some(addr);
+        return (culprit_record(rs, addr, e, &culprit, &entry, &[]), own);
+    }
+    let (culprit, entry) = named_culprit(e);
+    match (&culprit, entry) {
+        (Some(c), Some(entry)) => (culprit_record(rs, entry, e, c, entry, &[]), false),
+        _ => {
+            let scrub = rs.scrub_for(&[]);
+            let record =
+                crate::engine::failure_record::compact_as(e, culprit.as_ref(), None, &scrub);
+            (record, culprit.is_none())
+        }
+    }
+}
+
 /// Records `e` against `culprit`, entered through `entry`, and returns the
 /// marker naming it, with whether this call's record won the claim.
 fn record_culprit(
@@ -2571,26 +2691,7 @@ fn record_culprit_ref(
     });
     // Compacted once, here, for the claim's winner only: the one choke point
     // where a failure is scrubbed and bounded (D7b, I7).
-    let record = unclaimed.then(|| {
-        let scrub = match culprit.target() {
-            Some(c) => rs.scrub_for(&[addr, &entry, c]),
-            None => rs.scrub_for(&[addr, &entry]),
-        };
-        let mut record = crate::engine::failure_record::compact(e, &culprit, &entry, &scrub);
-        if let Culprit::Target(c) = &culprit {
-            record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
-        }
-        record.path = path.iter().map(Addr::format).collect();
-        if record.diagnostic.location.is_none()
-            && let Culprit::Target(c) = &culprit
-            && let Some(at) = culprit_location(rs, c, e, record.diagnostic.stage)
-        {
-            // A location the text may no longer be at says so, in the
-            // message both renderers show, within the caps `compact` kept.
-            crate::engine::failure_record::locate(&mut record, at);
-        }
-        Arc::new(record)
-    });
+    let record = unclaimed.then(|| Arc::new(culprit_record(rs, addr, e, &culprit, &entry, &path)));
     let claim = record
         .as_ref()
         .filter(|r| !r.surface_top && !material)
@@ -3147,7 +3248,11 @@ fn without_stops(e: anyhow::Error) -> anyhow::Error {
 /// - else the innermost [`InputDefFailed`] input, or `get spec:` /
 ///   `get_def:` [`StageFrame`] address, is the target whose own spec or def
 ///   raised the error — or, when a [`FileEvalFailed`] is on the chain, that
-///   file, entered through it;
+///   file, entered through it; a credential whose `present` names what it
+///   does not have ([`PresentDefect`](crate::engine::credential::PresentDefect))
+///   counts as such a frame: its declaration's defect, not its consumer's;
+///   so does the credential whose source closes a credential loop
+///   ([`CredentialLoop`](crate::engine::credential::CredentialLoop));
 /// - else the error is `addr`'s own (or its file's, for a requested target
 ///   in a source file that did not evaluate).
 ///
@@ -3155,25 +3260,11 @@ fn without_stops(e: anyhow::Error) -> anyhow::Error {
 /// `execute` and `run` frames are added by the target doing the work, over
 /// errors that may be an input's, which the frames above already name.
 fn blame(addr: &Addr, e: &anyhow::Error) -> (Culprit, Addr) {
-    let mut missing: Option<&MissingDep> = None;
-    let mut frame: Option<&Addr> = None;
-    let mut file: Option<&FileEvalFailed> = None;
-    for f in hcore::hmemoizer::frames(e) {
-        if let Some(m) = f.downcast_ref::<MissingDep>() {
-            missing = Some(m);
-        }
-        if let Some(i) = f.downcast_ref::<InputDefFailed>() {
-            frame = Some(&i.input);
-        }
-        if let Some(s) = f.downcast_ref::<StageFrame>()
-            && matches!(s.boundary, Boundary::GetSpec | Boundary::GetDef)
-        {
-            frame = Some(&s.addr);
-        }
-        if let Some(x) = f.downcast_ref::<FileEvalFailed>() {
-            file = Some(x);
-        }
-    }
+    let ChainBlame {
+        missing,
+        frame,
+        file,
+    } = chain_blame(e);
     if let Some(m) = missing {
         return (Culprit::Target(m.declarer.clone()), m.declarer.clone());
     }
@@ -3181,6 +3272,71 @@ fn blame(addr: &Addr, e: &anyhow::Error) -> (Culprit, Addr) {
     match file {
         Some(f) => (Culprit::File(Arc::clone(&f.file)), entry),
         None => (Culprit::Target(entry.clone()), entry),
+    }
+}
+
+/// What the frames of a failure say about whose it is, innermost of each
+/// kind: the walk [`blame`] decides from.
+struct ChainBlame<'a> {
+    missing: Option<&'a MissingDep>,
+    frame: Option<&'a Addr>,
+    file: Option<&'a FileEvalFailed>,
+}
+
+fn chain_blame(e: &anyhow::Error) -> ChainBlame<'_> {
+    let mut out = ChainBlame {
+        missing: None,
+        frame: None,
+        file: None,
+    };
+    for f in hcore::hmemoizer::frames(e) {
+        if let Some(m) = f.downcast_ref::<MissingDep>() {
+            out.missing = Some(m);
+        }
+        if let Some(i) = f.downcast_ref::<InputDefFailed>() {
+            out.frame = Some(&i.input);
+        }
+        if let Some(s) = f.downcast_ref::<StageFrame>()
+            && matches!(s.boundary, Boundary::GetSpec | Boundary::GetDef)
+        {
+            out.frame = Some(&s.addr);
+        }
+        if let Some(x) = f.downcast_ref::<FileEvalFailed>() {
+            out.file = Some(x);
+        }
+        if let Some(d) = f.downcast_ref::<crate::engine::credential::PresentDefect>() {
+            out.frame = Some(&d.credential);
+        }
+        if let Some(l) = f.downcast_ref::<crate::engine::credential::CredentialLoop>() {
+            out.frame = Some(&l.closing);
+        }
+    }
+    out
+}
+
+/// The culprit [`blame`] gives `e` when its chain names one: a missing
+/// dep's declarer, a file that did not evaluate, or the innermost target
+/// whose spec or def raised it. `None` for an error that names no target,
+/// which [`blame`] puts on the target that hit it.
+pub fn culprit_on_chain(e: &anyhow::Error) -> Option<Culprit> {
+    named_culprit(e).0
+}
+
+/// [`culprit_on_chain`], with the target the failure was entered through
+/// when the chain names one: the declarer of a missing dep, else the
+/// innermost spec or def frame.
+fn named_culprit(e: &anyhow::Error) -> (Option<Culprit>, Option<&Addr>) {
+    let ChainBlame {
+        missing,
+        frame,
+        file,
+    } = chain_blame(e);
+    if let Some(m) = missing {
+        return (Some(Culprit::Target(m.declarer.clone())), Some(&m.declarer));
+    }
+    match file {
+        Some(f) => (Some(Culprit::File(Arc::clone(&f.file))), frame),
+        None => (frame.map(|a| Culprit::Target(a.clone())), frame),
     }
 }
 
@@ -4302,7 +4458,7 @@ impl Engine {
             rs.emit(result_end_event(rs, &addr, Some(detail), end, None));
             gaps.withdraw(
                 crate::engine::discovery::Stage::Probe,
-                &format!("//{}", addr.package),
+                &crate::engine::discovery::GapScope::Package(addr.package.clone()),
             );
             blamed.push((addr, marker));
         }
@@ -7808,6 +7964,17 @@ impl Engine {
                     }));
                 }
             };
+            // Every provider's spec, not only a BUILD file's `target()`: a
+            // cdylib provider never runs that check, and a name is a directory
+            // of the cache (`__target_<name>`), where a `/` nests one target
+            // inside another and `x/../../../y` climbs out of `<home>/cache`.
+            if let Err(e) = hmodel::htaddr::check_name(&spec.addr.name) {
+                return Err(e.context(InProvider {
+                    provider: provider.name.clone(),
+                    what: format!("resolving target `{addr}`"),
+                    target: Some(addr.clone()),
+                }));
+            }
 
             return anyhow::Ok(Arc::new(EngineTargetSpec {
                 spec: Arc::new(spec),
@@ -8191,8 +8358,7 @@ mod failure_fate_tests {
     #[test]
     fn failure_fate_cycle_under_input_def_propagates() {
         let cycle: anyhow::Error = CycleError {
-            from: a("//d:t"),
-            to: a("//c:y"),
+            path: vec![a("//c:y"), a("//d:t"), a("//c:y")],
         }
         .into();
         let e = at_input(cycle, "//d:t", "//c:y", "deps");
@@ -8208,8 +8374,7 @@ mod failure_fate_tests {
     fn failure_fate_cycle_in_an_aggregate_propagates() {
         for share in [false, true] {
             let cycle: anyhow::Error = CycleError {
-                from: a("//d:t"),
-                to: a("//c:y"),
+                path: vec![a("//d:t"), a("//c:y")],
             }
             .into();
             let cycle = at_input(cycle, "//d:t", "//c:y", "deps");
@@ -8237,8 +8402,7 @@ mod failure_fate_tests {
         let cycle = || -> anyhow::Error {
             at_input(
                 CycleError {
-                    from: a("//d:t"),
-                    to: a("//c:y"),
+                    path: vec![a("//d:t"), a("//c:y")],
                 }
                 .into(),
                 "//d:t",
@@ -11046,13 +11210,9 @@ mod tests {
             Box::pin(async move {
                 match (fails, kind) {
                     (false, _) => Err(GetError::NotFound),
-                    (true, FailKind::Cycle) => Err(GetError::Other(
-                        CycleError {
-                            from: addr.clone(),
-                            to: addr,
-                        }
-                        .into(),
-                    )),
+                    (true, FailKind::Cycle) => {
+                        Err(GetError::Other(CycleError::through(addr).into()))
+                    }
                     (true, FailKind::Typed) => Err(GetError::Other(ProviderBlewUp.into())),
                 }
             })

@@ -170,7 +170,7 @@ target(name = "push", driver = "oci.push", image = ":img",
     let hashout = archive.hashout()?;
     assert!(!hashout.is_empty(), "the archive must carry a hashout");
     assert!(
-        err.contains(&format!("push quay.io/acme/app:{hashout} ")),
+        err.contains(&format!("push quay.io/acme/app:{hashout}: ")),
         "the error must name the resolved reference: {err}"
     );
     Ok(())

@@ -844,7 +844,7 @@ async fn shadow_runs_user_target_validate_fails() {
     assert_eq!(
         conflicts,
         [
-            "//pkg:build-lint-check, declared at pkg/BUILD:1, shadows the BUILD-file check \
+            "//pkg:build-lint-check, declared at pkg/BUILD:1:1, shadows the BUILD-file check \
           `build-lint-check`: rename the target, or remove it to get the check back"
         ]
     );

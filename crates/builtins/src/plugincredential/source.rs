@@ -129,6 +129,13 @@ pub enum SourceKind {
         /// existed.
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        /// How long the command may run before it is stopped and the source
+        /// fails as timed out: [`EXEC_DEFAULT_TIMEOUT`] unless the source sets
+        /// `timeout`. How long to wait does not decide which material the
+        /// command yields, so it is never serialized: it reaches no
+        /// resolution key, and a source that sets it keeps its cached material.
+        #[serde(skip)]
+        timeout: std::time::Duration,
     },
     /// Host paths and variables exposed in place — `~/.aws`, `~/.config/gcloud`.
     /// Nothing is copied into the credential store.
@@ -183,6 +190,12 @@ impl InlineKind {
         Self::ALL.into_iter().find(|k| k.name() == s)
     }
 }
+
+/// How long an `exec` source's command may run when the source sets no
+/// `timeout`: long enough for a vendor CLI that waits on a browser sign-in or
+/// a device code, short enough that a hung one fails rather than blocking the
+/// build until Ctrl-C.
+pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The `provider` spellings an `oidc` source accepts; the parser checks against
 /// this list.
@@ -244,7 +257,11 @@ impl SourceDecl {
     /// Every kind ships a default so a chain that applies nowhere is never a bare
     /// "no source applies": the fix is attached to the line that failed. An
     /// author who knows better overrides it with `hint`.
-    pub fn default_hint(&self) -> String {
+    ///
+    /// `sign_in_repairs` is the walk's typed verdict on this source's skip
+    /// (the engine's `WalkStep::sign_in_repairs`): an exec source offers its
+    /// `login` only then, never for a program that is not there.
+    pub fn default_hint(&self, sign_in_repairs: bool) -> String {
         match &self.kind {
             SourceKind::Env { names } => format!(
                 "set {} in this environment, or add it to the job's secrets",
@@ -253,15 +270,27 @@ impl SourceDecl {
             SourceKind::File { path, .. } => {
                 format!("create {path}, or sign in with the tool that writes it")
             }
-            SourceKind::Exec { run, login, .. } => {
+            // An exec source has no `tools`: its program is looked up where it
+            // runs, on this host's PATH or in its runner. A name with a `/` is
+            // a path, as `execvp` reads it, and is never looked up.
+            SourceKind::Exec {
+                run, login, runner, ..
+            } => {
                 let program = run.first().map(String::as_str).unwrap_or("the command");
-                if login.is_empty() {
-                    format!("install {program}, or add it to the target's tools")
+                let fix = match runner {
+                    _ if program.contains('/') => {
+                        format!("create {program}, or point `run` at an executable that exists")
+                    }
+                    None => format!(
+                        "install {program} on this host's PATH, or give the source a `runner` \
+                         that provides it"
+                    ),
+                    Some(r) => format!("install {program} in the runner {r}"),
+                };
+                if sign_in_repairs && !login.is_empty() {
+                    format!("{fix}; then run `heph auth login`")
                 } else {
-                    format!(
-                        "install {program}, or add it to the target's tools; then run \
-                         `heph auth login`"
-                    )
+                    fix
                 }
             }
             SourceKind::Passthrough { paths, .. } => {
@@ -412,6 +441,23 @@ impl SourceDecl {
                     .transpose()?
                     .unwrap_or_default();
                 validate_exec_env(&env)?;
+                let timeout = match m.get("timeout") {
+                    None => EXEC_DEFAULT_TIMEOUT,
+                    Some(v) => {
+                        use anyhow::Context as _;
+                        let t = string(v, "timeout")?;
+                        let d = hcore::units::parse_duration(&t)
+                            .context("an `exec` source's `timeout`")?;
+                        if d.is_zero() {
+                            anyhow::bail!(
+                                "an `exec` source's `timeout` must be longer than zero; leave it \
+                                 out for the default ({})",
+                                hcore::units::format_duration(EXEC_DEFAULT_TIMEOUT)
+                            );
+                        }
+                        d
+                    }
+                };
                 reject(
                     m,
                     &[
@@ -426,6 +472,7 @@ impl SourceDecl {
                         "login",
                         "runner",
                         "env",
+                        "timeout",
                     ],
                     "exec",
                 )?;
@@ -439,6 +486,7 @@ impl SourceDecl {
                     // here rather than naming a target called `local`.
                     runner: runner.filter(|r| r != "local"),
                     env,
+                    timeout,
                 }
             }
             InlineKind::Passthrough => {
@@ -692,6 +740,36 @@ mod tests {
         ]))
     }
 
+    /// `timeout` on an exec source: 5m when unset, parsed as a duration, refused
+    /// when zero or not a duration — and never part of the resolution key, so
+    /// setting it keeps the source's cached material.
+    #[test]
+    fn an_exec_source_timeout_defaults_and_reaches_no_key() {
+        let exec = |timeout: Option<&str>| {
+            let mut m = vec![("kind", s("exec")), ("run", list(&["aws"]))];
+            if let Some(t) = timeout {
+                m.push(("timeout", s(t)));
+            }
+            SourceDecl::parse(&map(&m))
+        };
+        let timeout_of = |d: &SourceDecl| match &d.kind {
+            SourceKind::Exec { timeout, .. } => *timeout,
+            other => panic!("not exec: {other:?}"),
+        };
+        let default = exec(None).expect("default");
+        assert_eq!(timeout_of(&default), EXEC_DEFAULT_TIMEOUT);
+        let short = exec(Some("1s")).expect("1s");
+        assert_eq!(timeout_of(&short), std::time::Duration::from_secs(1));
+        assert_eq!(
+            serde_json::to_string(&default).expect("default"),
+            serde_json::to_string(&short).expect("short"),
+        );
+        for bad in ["0s", "soon"] {
+            let err = exec(Some(bad)).expect_err(bad);
+            assert!(format!("{err:#}").contains("timeout"), "{bad}: {err:#}");
+        }
+    }
+
     /// `env` on an exec source: `${workspace}` is the only token, `$$` the only
     /// escape, and `PATH` is the probe's to answer.
     #[test]
@@ -938,6 +1016,7 @@ mod tests {
                 login: vec![],
                 runner: None,
                 env: BTreeMap::new(),
+                timeout: EXEC_DEFAULT_TIMEOUT,
             },
             SourceKind::Passthrough {
                 paths: BTreeMap::from([("c".to_string(), "~/.aws".to_string())]),
@@ -959,8 +1038,76 @@ mod tests {
                 present: None,
                 hint: None,
             };
-            assert!(!d.default_hint().is_empty(), "{} has no hint", d.label());
+            assert!(
+                !d.default_hint(false).is_empty(),
+                "{} has no hint",
+                d.label()
+            );
         }
+    }
+
+    /// An exec source has no `tools`, so its hint never says to add one: it
+    /// names where the program is looked up (this host's PATH, or its runner),
+    /// and a path is created, not installed.
+    #[test]
+    fn an_exec_hint_names_where_the_program_is_looked_up() {
+        let exec = |program: &str, runner: Option<&str>| SourceDecl {
+            kind: SourceKind::Exec {
+                run: vec![program.to_string()],
+                fields: BTreeMap::new(),
+                expires: None,
+                login: vec![],
+                runner: runner.map(str::to_string),
+                env: BTreeMap::new(),
+                timeout: EXEC_DEFAULT_TIMEOUT,
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        };
+        let host = exec("vault", None).default_hint(false);
+        assert_eq!(
+            host,
+            "install vault on this host's PATH, or give the source a `runner` that provides it"
+        );
+        assert_eq!(
+            exec("vault", Some("//tools:devenv")).default_hint(false),
+            "install vault in the runner //tools:devenv"
+        );
+        assert_eq!(
+            exec("/opt/bin/vault", None).default_hint(false),
+            "create /opt/bin/vault, or point `run` at an executable that exists"
+        );
+        for h in [&host, &exec("vault", Some("//t:r")).default_hint(false)] {
+            assert!(!h.contains("tools"), "{h}");
+        }
+    }
+
+    /// An exec source with a `login` offers it only when the walk says a
+    /// sign-in repairs its skip (typed), never for a missing program.
+    #[test]
+    fn an_exec_hint_offers_the_sign_in_only_when_it_repairs() {
+        let d = SourceDecl {
+            kind: SourceKind::Exec {
+                run: vec!["vault".to_string()],
+                fields: BTreeMap::new(),
+                expires: None,
+                login: vec![vec!["vault".to_string(), "login".to_string()]],
+                runner: None,
+                env: BTreeMap::new(),
+                timeout: EXEC_DEFAULT_TIMEOUT,
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        };
+        assert!(!d.default_hint(false).contains("heph auth login"));
+        assert!(
+            d.default_hint(true)
+                .ends_with("; then run `heph auth login`")
+        );
     }
 
     #[test]

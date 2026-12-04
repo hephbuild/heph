@@ -933,6 +933,41 @@ async fn executor_query_lying_no_drops_dep_and_validate_reports() -> anyhow::Res
     Ok(())
 }
 
+/// `heph validate` reports a listed fact that lies as a `listed_facts`
+/// problem about the target, drawn as a box headed by it.
+#[tokio::test]
+async fn validate_boxes_a_listed_fact_lie() -> anyhow::Result<()> {
+    use heph::commands::validate::{Check, validate_engine_at};
+    let (ws, _) = workspace(
+        c1_targets(),
+        Faults {
+            name: Some("liar"),
+            listed_labels: vec![(parse_addr("//p:test")?, vec![])],
+            ..Default::default()
+        },
+    )?;
+    let validated = validate_engine_at(
+        Arc::clone(&ws.engine),
+        ws.dir.path(),
+        heph::pluginbuildfile::ShadowedChecks::default(),
+    )
+    .await?;
+    let [p] = validated.view.problems.as_slice() else {
+        panic!("one problem: {:#?}", validated.view.problems);
+    };
+    assert_eq!(p.check, Check::ListedFacts);
+    assert_eq!(p.addr.as_deref(), Some("//p:test"));
+    assert_eq!(p.stage, None, "a check's own finding: no stage raised it");
+    assert!(p.error.contains("provider `liar` lists //p:test"), "{p:#?}");
+    let text = validated.text.unwrap_or_default();
+    assert!(text.starts_with("✗ //p:test\n"), "{text}");
+    assert!(
+        text.ends_with("error: validation failed: 1 problem\n"),
+        "{text}"
+    );
+    Ok(())
+}
+
 /// C35: the dropped dep changes the consumer's key.
 #[tokio::test]
 async fn lying_no_changes_consumer_key() -> anyhow::Result<()> {

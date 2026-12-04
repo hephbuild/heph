@@ -89,6 +89,14 @@ pub(crate) fn presentation_ty() -> ParamType {
         ("env", str_map()),
         ("files", str_map()),
         ("helper", helper_ty()),
+        (
+            "netrc",
+            ParamType::strukt(vec![
+                ("machines", strs()),
+                ("login", ParamType::String),
+                ("password", ParamType::String),
+            ]),
+        ),
     ])
 }
 
@@ -134,6 +142,7 @@ pub(crate) fn source_ty() -> ParamType {
         ("login", ParamType::list(strs())),
         ("runner", ParamType::String),
         ("env", str_map()),
+        ("timeout", ParamType::String),
         ("paths", str_map()),
         ("provider", oidc_provider_ty()),
         ("audience", ParamType::String),
@@ -337,6 +346,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::optional("login", ParamType::list(strs()), Value::Null()),
                 Param::optional("runner", ParamType::String, Value::Null()),
                 Param::optional("env", str_map(), Value::Null()),
+                Param::optional("timeout", ParamType::String, Value::Null()),
             ],
             "A source running one command whose **stdout** is the credential. Probes \
              that `run[0]` resolves inside `runner`, then runs it there. Stdout is JSON \
@@ -348,9 +358,11 @@ pub fn definitions() -> Vec<PluginFnDef> {
              not a presentation — and `${workspace}` in a value is the workspace \
              root, so `env = {\"AWS_CONFIG_FILE\": \"${workspace}/aws/config\"}` points \
              the CLI at a config the repository commits. `PATH` is refused: the probe \
-             looks the program up on this host's. A command that writes files is a \
-             target, not a source — there is deliberately no way to name output files \
-             here.",
+             looks the program up on this host's. `timeout` (default `5m`) stops a \
+             command that has not exited by then and fails the source with \
+             \"`<program>` timed out after <timeout>\"; it reaches no key. A command \
+             that writes files is a target, not a source — there is deliberately no \
+             way to name output files here.",
             |args| {
                 let run = positional_strings(args, "exec", "`run`")?;
                 let mut out = HashMap::from([
@@ -360,7 +372,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         Value::List(run.into_iter().map(Value::String).collect()),
                     ),
                 ]);
-                for k in ["fields", "expires", "login", "runner", "env"] {
+                for k in ["fields", "expires", "login", "runner", "env", "timeout"] {
                     if let Some(v) = args.named.get(k)
                         && !matches!(v, Value::Null())
                     {
@@ -688,27 +700,70 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::optional("login", ParamType::String, s("${username}")),
                 Param::optional("password", ParamType::String, s("${token}")),
             ],
-            "Present the credential as a `0600` netrc file plus `NETRC` pointing at \
-             it. The fallback of last resort: no callback and no expiry field, so it is \
-             a snapshot. It is here because Go's module fetch over HTTPS honours it, \
-             and private Go modules otherwise have no credential path at all. It is \
-             also what `http_fetch` reads: the entry naming the URL's host is sent as \
-             basic auth.",
+            "Present the credential as netrc entries, one per machine, in a `0600` \
+             netrc file plus `NETRC` pointing at it. Every netrc credential of one \
+             target shares that file, so a target can hold one per host; two covering \
+             the same machine are refused. The fallback of last resort: no callback \
+             and no expiry field, so it is a snapshot. It is here because Go's module \
+             fetch over HTTPS honours it, and private Go modules otherwise have no \
+             credential path at all. It is also what `http_fetch` reads: the entry \
+             naming the URL's host is sent as basic auth. Each material field in \
+             `login` and `password` is written as `${netrc:<field>}`, so a value that \
+             is not one netrc token (empty, holding whitespace, or starting with `\"`) \
+             is refused when presented, naming the field and never the value.",
             |args| {
                 let machines = positional_strings(args, "netrc", "`machines`")?;
                 let login = opt_str(args, "login").unwrap_or_else(|| "${username}".to_string());
                 let password = opt_str(args, "password").unwrap_or_else(|| "${token}".to_string());
-                let body = machines
-                    .iter()
-                    .map(|m| format!("machine {m} login {login} password {password}\n"))
-                    .collect::<String>();
-                Ok(map(vec![
-                    ("files", map(vec![("netrc", s(body))])),
-                    ("env", map(vec![("NETRC", s("${file:netrc}"))])),
-                ]))
+                let login = as_netrc_tokens("login", &login)?;
+                let password = as_netrc_tokens("password", &password)?;
+                Ok(map(vec![(
+                    "netrc",
+                    map(vec![
+                        (
+                            "machines",
+                            Value::List(machines.into_iter().map(Value::String).collect()),
+                        ),
+                        ("login", s(login)),
+                        ("password", s(password)),
+                    ]),
+                )]))
             },
         ),
     ]
+}
+
+/// `heph.auth.netrc`'s `login` or `password` template, with each material
+/// field `${name}` written as `${netrc:name}`, which the host refuses at render
+/// when the value is not one netrc token (empty, whitespace, a leading `"`).
+///
+/// The literal text around the fields is known here, so it is checked here:
+/// whitespace in it would split the token whatever the material is. Every
+/// other reference is kept as written.
+fn as_netrc_tokens(param: &str, tmpl: &str) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    use hcore::template::Piece;
+    let mut out = String::with_capacity(tmpl.len() + 8);
+    for piece in hcore::template::parse(tmpl).with_context(|| format!("`{param}`"))? {
+        match piece {
+            Piece::Text(t) => {
+                if t.chars().any(char::is_whitespace) {
+                    anyhow::bail!("`{param}` holds whitespace, which would split its netrc token");
+                }
+                out.push_str(t);
+            }
+            Piece::Escape => out.push_str("$$"),
+            Piece::Ref(r) if r.kind.is_none() => {
+                out.push_str("${");
+                out.push_str(super::present::NETRC_KIND);
+                out.push(':');
+                out.push_str(r.arg);
+                out.push('}');
+            }
+            Piece::Ref(r) => out.push_str(r.raw),
+        }
+    }
+    Ok(out)
 }
 
 /// The `external_account` document `heph.auth.gcp` generates.
@@ -1162,15 +1217,90 @@ mod tests {
     }
 
     #[test]
-    fn the_netrc_body_is_one_line_per_machine() {
+    fn netrc_is_a_typed_presentation_of_every_machine() {
         let v = call("netrc", vec![list(&["a.corp", "b.corp"])], &[]).expect("call");
         let p = Presentation::parse(&v).expect("parse");
-        assert_eq!(
-            p.files.get("netrc").map(|d| d.raw()),
-            Some(
-                "machine a.corp login ${username} password ${token}\nmachine b.corp login ${username} password ${token}\n"
-            )
+        let n = p.netrc.expect("a typed netrc presentation");
+        assert_eq!(n.machines, ["a.corp", "b.corp"]);
+        assert_eq!(n.login.raw(), "${netrc:username}");
+        assert_eq!(n.password.raw(), "${netrc:token}");
+        // The host owns the file and `NETRC`: the preset writes neither.
+        assert!(
+            p.files.is_empty() && p.env.is_empty(),
+            "{:?}",
+            (p.files, p.env)
         );
+    }
+
+    /// A hand-written `netrc` presentation is checked on the declaration: a
+    /// machine that is not one token, none at all, or `NETRC` / a `netrc`
+    /// file of its own beside it.
+    #[test]
+    fn a_typed_netrc_is_checked_where_it_is_declared() {
+        let netrc = |machines: &[&str]| {
+            map(vec![
+                ("machines", list(machines)),
+                ("login", s("${username}")),
+                ("password", s("${token}")),
+            ])
+        };
+        for (v, want) in [
+            (
+                map(vec![("netrc", netrc(&["a corp"]))]),
+                "netrc machine \"a corp\" holds whitespace",
+            ),
+            (
+                map(vec![("netrc", netrc(&[]))]),
+                "at least one entry in `machines`",
+            ),
+            (
+                map(vec![
+                    ("netrc", netrc(&["a.corp"])),
+                    ("env", map(vec![("NETRC", s("/x"))])),
+                ]),
+                "`NETRC` in `env` beside `netrc`",
+            ),
+            (
+                map(vec![
+                    ("netrc", netrc(&["a.corp"])),
+                    ("files", map(vec![("netrc", s("x"))])),
+                ]),
+                "a `files` entry named `netrc` beside `netrc`",
+            ),
+        ] {
+            let err = Presentation::parse(&v).expect_err(want);
+            assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+        }
+        Presentation::parse(&map(vec![("netrc", netrc(&["a.corp"]))])).expect("well-formed");
+    }
+
+    /// 3d: each material field in `login`/`password` becomes a netrc token the
+    /// host checks at render; literal text that cannot be one token is
+    /// refused here, naming the argument.
+    #[test]
+    fn netrc_fields_are_written_as_netrc_tokens() {
+        let v = call(
+            "netrc",
+            vec![list(&["a.corp"])],
+            &[("login", s("ci-${user}")), ("password", s("$${token}"))],
+        )
+        .expect("call");
+        let n = Presentation::parse(&v)
+            .expect("parse")
+            .netrc
+            .expect("netrc");
+        assert_eq!(
+            (n.login.raw(), n.password.raw()),
+            ("ci-${netrc:user}", "$${token}")
+        );
+        for (param, value, want) in [
+            ("login", "my user", "`login` holds whitespace"),
+            ("password", "${token} x", "`password` holds whitespace"),
+        ] {
+            let err =
+                call("netrc", vec![list(&["a.corp"])], &[(param, s(value))]).expect_err(value);
+            assert!(format!("{err:#}").contains(want), "{value:?}: {err:#}");
+        }
     }
 
     #[test]

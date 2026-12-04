@@ -346,7 +346,7 @@ which is the shape the credentials design already uses for delegation.
 
 | When | Behaviour |
 |---|---|
-| the producer exits non-zero | fail, naming the producer and showing its log — the same shape as any failing dependency, because that is what it is. The consuming *field* is not in this message: the producer is reached while computing the consumer's `hashin`, before anything substitutes. The synthesized edge carries it as an `origin_id` (`option\|run[1]`), which is what `heph inspect deps` reads |
+| the producer exits non-zero | fail, naming the producer and showing its log — the same shape as any failing dependency, because that is what it is. The consuming *field* is not in this message: the producer is reached while computing the consumer's `hashin`, before anything substitutes. The synthesized edge records it in its origin id (`option\|run[1]`), internal correlation that no message, `--json` or inspect output says (except `heph inspect def`, which prints the hashed definition as it is); `heph inspect deps` lists the producer as an ordinary dependency |
 | the output is zero bytes | fail. A silently-empty ARN is worse than a stopped build |
 | the output has more than one line | fail; do not take the first line |
 | the producer emits several files | fail, listing them, pointing at `\|<group>` |

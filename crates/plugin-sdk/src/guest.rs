@@ -121,10 +121,10 @@ pub(crate) fn callback_error(
 /// host's error as it crossed: an encoded wire `Error`, decoded as any wire
 /// error is ([`error_from_bytes`](plugin_abi::convert::error_from_bytes)):
 /// its typed error as itself, its chain rebuilt frame for frame around it,
-/// under the same caps. A cycle is the host's path's ends; when that path is
-/// empty or not kept it is one through `through`, the address the callback
-/// asked about (`note_dep` and `result` ask about one), else it is not typed
-/// and the frames are all there is. Nothing is read out of a frame's text.
+/// under the same caps. A cycle is the host's path, under the same bounds
+/// as a wire path; when that path is empty or not kept it is one through
+/// `through`, the address the callback asked about (`note_dep` and `result`
+/// ask about one), else naming none. Nothing is read out of a frame's text.
 fn callback_failed(
     callback: &str,
     plugin: Option<&str>,

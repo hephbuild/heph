@@ -118,18 +118,21 @@ impl DepGroups {
         let mut out: Vec<String> = Vec::new();
         for origin in self.origins(group) {
             // A support input can share its dep's origin but has no list file.
-            let Some(list_path) = req
+            let Some((m, list_path)) = req
                 .inputs
                 .iter()
                 .filter(|m| m.input.origin_id == origin)
-                .find_map(|m| m.list_path.as_deref())
+                .find_map(|m| Some((m, m.list_path.as_deref()?)))
             else {
                 continue;
             };
+            // Named by its producer, never by the list's path, whose name
+            // carries the origin id: that id is internal correlation (O1).
+            let producer = m.input.source_addr.format();
             let f = std::fs::File::open(list_path)
-                .with_context(|| format!("open dep list {list_path:?} of {origin}"))?;
+                .with_context(|| format!("open the dep list of {producer}"))?;
             for line in std::io::BufReader::new(f).lines() {
-                let line = line.with_context(|| format!("read dep list {list_path:?}"))?;
+                let line = line.with_context(|| format!("read the dep list of {producer}"))?;
                 if !line.is_empty() {
                     out.push(line);
                 }
@@ -253,5 +256,18 @@ mod tests {
                 .expect_err("nothing staged for lib");
             assert_eq!(err.to_string(), "no staged file for dep group lib");
         }
+    }
+
+    /// O1: a list that cannot be opened is named by its producer, never by
+    /// the input's internal origin id.
+    #[test]
+    fn an_unreadable_list_names_its_producer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("gone.list");
+        let err = single(vec![input(&dep_origin("lib", 0), Some(gone))], 1)
+            .expect_err("the list is gone");
+        let said = format!("{err:#}");
+        assert!(said.contains("//dep:x"), "{said}");
+        assert!(!said.contains(&dep_origin("lib", 0)), "{said}");
     }
 }

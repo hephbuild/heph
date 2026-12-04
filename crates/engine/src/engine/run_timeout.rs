@@ -181,8 +181,9 @@ async fn deadline(clock: Option<watch::Receiver<RunClockState>>, timeout: Durati
     }
 }
 
-/// Aborts [`enforce`]'s watchdog task however `enforce` ends.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// Aborts a watchdog task however its owner ends: [`enforce`]'s, and a
+/// credential command's timeout.
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

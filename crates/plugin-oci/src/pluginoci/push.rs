@@ -318,7 +318,10 @@ impl ManagedDriver for Driver {
         )?;
         let digest = registry::push_layout(&layout, &dest, def.insecure, &creds)
             .await
-            .with_context(|| format!("push {dest} ({})", creds.failure_hint()))?;
+            .map_err(|e| {
+                let context = creds.failure_context(format!("push {dest}"), &e);
+                e.context(context)
+            })?;
         tracing::debug!(target_addr = %req.request.target.addr.format(), reference = %dest, %digest, "pushed");
 
         write_ref(&req, &registry::full_ref(&dest)?).await?;

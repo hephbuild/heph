@@ -386,7 +386,10 @@ impl ManagedDriver for Driver {
         let pulled =
             super::registry::pull_layout(&def.src, &def.platform, def.insecure, &blob_dir, &creds)
                 .await
-                .with_context(|| format!("pull image {} ({})", def.src, creds.failure_hint()))?;
+                .map_err(|e| {
+                    let context = creds.failure_context(format!("pull image {}", def.src), &e);
+                    e.context(context)
+                })?;
         let super::registry::Pulled {
             index,
             blobs,

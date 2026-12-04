@@ -3169,6 +3169,7 @@ exit 0
                 env: BTreeMap::new(),
                 path_prefix: vec![],
                 redact: vec![secret.to_string()],
+                netrc: None,
             });
         let sandbox_dir = req.sandbox_dir.clone();
         Driver::with_binary(bin)

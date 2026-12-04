@@ -295,6 +295,7 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
             env: BTreeMap::from([("GH_TOKEN".to_string(), "credential".to_string())]),
             path_prefix: vec![],
             redact: vec![],
+            netrc: None,
         }],
     )
     .await;

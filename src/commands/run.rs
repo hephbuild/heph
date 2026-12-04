@@ -1390,10 +1390,15 @@ pub async fn build(
     gaps: &Gaps,
 ) -> anyhow::Result<Vec<Arc<crate::engine::EResult>>> {
     match matcher {
-        Matcher::Addr(addr) => engine
-            .result_addr(rs, &addr, outputs, opts)
-            .await
-            .map(|r| vec![r]),
+        Matcher::Addr(addr) => {
+            // A credential named on its own: acquired for its consumers,
+            // never run. A selection of packages still passes over it inertly.
+            engine.refuse_credential_run(&rs, &addr).await?;
+            engine
+                .result_addr(rs, &addr, outputs, opts)
+                .await
+                .map(|r| vec![r])
+        }
         m => engine
             .result(rs, &m, outputs, opts)
             .await

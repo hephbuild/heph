@@ -190,13 +190,16 @@ impl ManagedDriver for Driver {
         )?;
         let lookup = registry::manifest_ref(&reference, def.insecure, &creds)
             .await
-            .with_context(|| format!("look up {reference} ({})", creds.failure_hint()))?;
+            .map_err(|e| {
+                let context = creds.failure_context(format!("look up {reference}"), &e);
+                e.context(context)
+            })?;
         let pinned = match lookup {
             Lookup::Found(pinned) => pinned,
             Lookup::Missing(answer) => anyhow::bail!(
                 "{reference} does not exist: the registry answered {answer}. Check the \
                  repository and tag, or that the target pushing it ran first ({})",
-                creds.failure_hint()
+                creds.identity()
             ),
         };
         tracing::debug!(target_addr = %req.request.target.addr.format(), %reference, %pinned, "exists");
@@ -424,7 +427,10 @@ mod tests {
         .await;
         let err = format!("{:#}", res.err().expect("a wrong password is refused"));
         assert!(!err.contains("does not exist"), "{err}");
-        assert!(err.contains("declared credentials"), "{err}");
+        assert!(
+            err.contains("(authenticated with credential //auth:c0)"),
+            "the refused credential is named: {err}"
+        );
         assert!(!sbx.pkg.join("exists.ref").exists());
     }
 
@@ -489,6 +495,10 @@ mod tests {
             err.contains(&format!("authenticate to {}", reg.host())),
             "{err}"
         );
+        assert!(
+            err.contains("(authenticated with credential //auth:c0)"),
+            "the refused credential is named: {err}"
+        );
         assert!(!err.contains("does not exist"), "{err}");
         assert!(
             !reg.requests().iter().any(|r| r.contains("/manifests/")),
@@ -496,6 +506,22 @@ mod tests {
             reg.requests()
         );
         assert!(!sbx.pkg.join("exists.ref").exists());
+    }
+
+    /// A failure the registry did not answer with a refusal says nothing about
+    /// who the request went as: an unreachable registry is no credential's
+    /// fault.
+    #[tokio::test]
+    async fn a_failure_that_is_no_refusal_names_no_identity() {
+        let host = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").to_string()
+        };
+        let p = Presented::new("//auth:c0", &[&host], BOT_ANSWER);
+        let (_sbx, res) = run(&format!("{host}/acme/app:1"), vec![p.mount.clone()], 1).await;
+        let err = format!("{:#}", res.err().expect("nothing listens"));
+        assert!(err.contains(&format!("look up {host}/acme/app:1")), "{err}");
+        assert!(!err.contains("authenticated with"), "{err}");
     }
 
     /// A reference by digest alone resolves to itself.

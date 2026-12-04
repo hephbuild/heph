@@ -180,18 +180,20 @@ pub enum InvokeOutcome {
     "{entrypoint} is an entrypoint (`entrypoint = True`) and cannot be an input{}: an entrypoint runs in \
      the caller's working directory and environment, so a build step depending on it could run \
      something outside any sandbox. Depend on what it runs instead",
-    consumer_clause(.consumer.as_ref(), .origin_id)
+    consumer_clause(.consumer.as_ref())
 )]
 pub struct EntrypointAsInput {
     pub entrypoint: Addr,
+    /// The refused input's origin id: internal correlation, never said in
+    /// the message (an origin id never reaches a user).
     pub origin_id: String,
     pub consumer: Option<Addr>,
 }
 
-fn consumer_clause(consumer: Option<&Addr>, origin_id: &str) -> String {
+fn consumer_clause(consumer: Option<&Addr>) -> String {
     match consumer {
-        Some(c) => format!(" (of {c}, as `{origin_id}`)"),
-        None => format!(" (as `{origin_id}`)"),
+        Some(c) => format!(" (of {c})"),
+        None => String::new(),
     }
 }
 

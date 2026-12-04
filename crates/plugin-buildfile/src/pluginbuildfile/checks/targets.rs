@@ -8,6 +8,7 @@
 
 use super::loads::LoadWalk;
 use anyhow::Context;
+use hcore::diagnostic::SourceLoc;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hplugin::provider::{ListedFacts, ProvenanceFrame, TargetSpec};
@@ -107,12 +108,29 @@ pub struct ShadowedCheck {
     /// The user's target, which `list` and `get` answer for the check's name.
     pub addr: Addr,
     /// Where it was declared: the innermost call site (`target()`, or the
-    /// plugin function's call), and the outermost one when that is elsewhere
-    /// (a macro in a loaded file, called from the BUILD file). `None` only if
-    /// evaluation recorded no call site.
-    pub declared_at: Option<String>,
+    /// plugin function's call). `None` if evaluation recorded no call site,
+    /// or recorded one outside the workspace.
+    pub declared_at: Option<SourceLoc>,
+    /// The outermost call site, when that is elsewhere: a macro in a loaded
+    /// file, called from the BUILD file. `None` when it is the declaration's
+    /// own, or outside the workspace.
+    pub called_from: Option<SourceLoc>,
     /// The check it shadows, its target name.
     pub check: &'static str,
+}
+
+impl ShadowedCheck {
+    /// What is wrong, without the target and where it was declared, which a
+    /// box shows in its header and excerpt: the check it shadows, the call
+    /// it was declared through, and what to do.
+    pub fn problem(&self) -> String {
+        let mut out = format!("shadows the BUILD-file check `{}`", self.check);
+        if let Some(from) = &self.called_from {
+            out.push_str(&format!(" (called from {from})"));
+        }
+        out.push_str(": rename the target, or remove it to get the check back");
+        out
+    }
 }
 
 impl std::fmt::Display for ShadowedCheck {
@@ -121,41 +139,37 @@ impl std::fmt::Display for ShadowedCheck {
         if let Some(at) = &self.declared_at {
             write!(f, ", declared at {at},")?;
         }
-        write!(
-            f,
-            " shadows the BUILD-file check `{}`: rename the target, or remove it to get the check back",
-            self.check
-        )
+        write!(f, " {}", self.problem())
     }
 }
 
 /// The [`ShadowedCheck`]s of `pkg`'s targets, given each target's name and
 /// call-site provenance (outermost frame first, as evaluation captures it).
-/// Paths are shown relative to `root`.
+/// Each site is a location relative to `root`, at the call's start.
 pub(crate) fn shadowed_checks<'a>(
     root: &std::path::Path,
     pkg: &hmodel::htpkg::PkgBuf,
     targets: impl IntoIterator<Item = (&'a str, &'a [ProvenanceFrame])>,
 ) -> Vec<ShadowedCheck> {
+    // A frame outside the workspace (or not UTF-8 under it) has no
+    // workspace-relative location to give.
     let site = |f: &ProvenanceFrame| {
-        let file = std::path::Path::new(&f.file);
-        let shown = file.strip_prefix(root).unwrap_or(file);
-        format!("{}:{}", shown.display(), f.line_start)
+        let rel = std::path::Path::new(&f.file)
+            .strip_prefix(root)
+            .ok()?
+            .to_str()?;
+        SourceLoc::checked(rel.to_owned(), f.line_start, f.col_start).ok()
     };
     targets
         .into_iter()
         .filter_map(|(name, provenance)| {
             let check = CheckKind::from_name(name)?;
-            let declared_at = match (provenance.last(), provenance.first()) {
-                (Some(inner), Some(outer)) if inner != outer => {
-                    Some(format!("{} (called from {})", site(inner), site(outer)))
-                }
-                (Some(inner), _) => Some(site(inner)),
-                (None, _) => None,
-            };
+            let inner = provenance.last();
+            let outer = provenance.first().filter(|outer| Some(*outer) != inner);
             Some(ShadowedCheck {
                 addr: Addr::new(pkg.clone(), name.to_string(), Default::default()),
-                declared_at,
+                declared_at: inner.and_then(site),
+                called_from: outer.and_then(site),
                 check: check.name(),
             })
         })

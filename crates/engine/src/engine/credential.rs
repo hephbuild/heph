@@ -43,7 +43,10 @@ use anyhow::Context as _;
 use hbuiltins::plugincredential::{
     CredentialDef, DRIVER_NAME, Dialect, Presentation, SourceDecl, SourceKind, When,
     parse_declaration,
-    present::{AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, validate_aws_profile_name},
+    present::{
+        AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, NETRC_ENV, NETRC_FILE, NETRC_KIND,
+        NetrcTokenProblem, validate_aws_profile_name,
+    },
     source::{detected_ci_provider, render_exec_env},
 };
 use hcore::template::Ref;
@@ -159,19 +162,17 @@ impl Chain {
         }
     }
 
-    /// `Err` when `addr` is already being acquired further up, naming the loop.
-    fn enter(&self, addr: &Addr) -> anyhow::Result<()> {
-        if !self.visited.iter().any(|a| a == addr) {
-            return Ok(());
-        }
-        let mut path: Vec<String> = self.visited.iter().map(Addr::format).collect();
-        path.push(addr.format());
-        anyhow::bail!(
-            "credential {addr} is its own source, directly or through another credential: {}. A chain \
-             cannot depend on itself — the fix is usually a second, bootstrap credential \
-             that reads no state of its own",
-            path.join(" → ")
-        )
+    /// The loop entering `addr` would close, when `addr` is already being
+    /// acquired further up: from `addr` to the credential whose source names
+    /// it (the last one entered, the loop's closing credential), then `addr`
+    /// again. The credentials before `addr` led into the loop and are not
+    /// part of it.
+    fn loop_through(&self, addr: &Addr) -> Option<(Vec<Addr>, &Addr)> {
+        let start = self.visited.iter().position(|a| a == addr)?;
+        let closing = self.visited.last()?;
+        let mut path: Vec<Addr> = self.visited.get(start..)?.to_vec();
+        path.push(addr.clone());
+        Some((path, closing))
     }
 
     /// The chain as seen by the sources *of* `addr`.
@@ -236,6 +237,28 @@ pub struct WalkStep {
     pub skipped: Option<String>,
     /// What to tell a human, when this source was skipped.
     pub hint: String,
+    /// Skipped for a reason running its `login` repairs: what the probe
+    /// looked for is what a sign-in writes. Never for a missing program, an
+    /// unmet `when` or a probe that failed: no sign-in fixes those.
+    pub sign_in_repairs: bool,
+}
+
+/// Why a probe skipped a source.
+#[derive(Debug, Clone)]
+struct Skip {
+    reason: String,
+    /// See [`WalkStep::sign_in_repairs`].
+    sign_in_repairs: bool,
+}
+
+impl Skip {
+    /// A skip no sign-in repairs.
+    fn because(reason: String) -> Self {
+        Self {
+            reason,
+            sign_in_repairs: false,
+        }
+    }
 }
 
 /// Every source was skipped. The commonest failure in CI, and today an
@@ -278,8 +301,14 @@ impl std::error::Error for NoApplicableSourceError {}
 /// A credential exists here but needs a human to sign in.
 ///
 /// A build never signs anyone in: it fails with the exact command to run, and a
-/// human runs it. The `login` argvs travel as structured data rather than as
-/// prose so `--json` consumers and the TUI render the same instruction.
+/// human runs it. The command is a hint ([`AuthRequiredError::hint`]), not
+/// part of the sentence, so no renderer glues the next cause onto the
+/// address; the `login` argvs travel as structured data so `--json`
+/// consumers and the TUI render the same instruction.
+///
+/// Raised only when a source with a `login` was skipped for a reason its
+/// sign-in repairs ([`WalkStep::sign_in_repairs`]); `source` names that
+/// source and `login` holds its sign-in commands.
 #[derive(Debug)]
 pub struct AuthRequiredError {
     pub addr: Addr,
@@ -291,15 +320,367 @@ impl std::fmt::Display for AuthRequiredError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "credential {} needs a sign-in ({}) — run: heph auth login {}",
-            self.addr, self.source, self.addr
+            "credential {} needs a sign-in ({})",
+            self.addr, self.source
         )
     }
 }
 
 impl std::error::Error for AuthRequiredError {}
 
+/// How a credential command ended, when it did not succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandExit {
+    /// It exited with this non-zero code.
+    Code(i32),
+    /// A signal ended it.
+    Signal(i32),
+    /// It was still running at the source's `timeout`, and was stopped.
+    TimedOut(std::time::Duration),
+}
+
+impl CommandExit {
+    /// How `status` ended; `None` for a success.
+    fn of(status: std::process::ExitStatus) -> Option<Self> {
+        use std::os::unix::process::ExitStatusExt as _;
+        if status.success() {
+            return None;
+        }
+        Some(match (status.code(), status.signal()) {
+            (Some(code), _) => Self::Code(code),
+            (None, Some(sig)) => Self::Signal(sig),
+            // Neither a code nor a signal: a stopped child, which `wait`
+            // does not report for a process it did not trace.
+            (None, None) => Self::Code(-1),
+        })
+    }
+}
+
+/// A source's command ran and did not succeed: `program` as the source
+/// names it, how it ended, and what it said on stderr (never stdout, which
+/// is the credential).
+#[derive(Debug)]
+pub struct CommandFailedError {
+    pub program: String,
+    pub exit: CommandExit,
+    pub stderr: StderrTail,
+}
+
+impl std::fmt::Display for CommandFailedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let program = &self.program;
+        match self.exit {
+            CommandExit::Code(code) => write!(f, "`{program}` exited with code {code}")?,
+            CommandExit::Signal(sig) => write!(f, "`{program}` was killed by signal {sig}")?,
+            CommandExit::TimedOut(after) => write!(
+                f,
+                "`{program}` timed out after {}",
+                hcore::units::format_duration(after)
+            )?,
+        }
+        let StderrTail { text, omitted } = &self.stderr;
+        match (*omitted, text.is_empty()) {
+            (0, true) => Ok(()),
+            (0, false) => write!(f, ": {text}"),
+            (n, _) => write!(f, ": ({n} earlier lines of stderr not shown)\n{text}"),
+        }
+    }
+}
+
+/// The lines of a source's stderr that a failure keeps.
+const STDERR_LINES: usize = 20;
+/// The bytes of a source's stderr that a failure keeps, so twenty long
+/// lines cannot fill a message, a record and a session's events.
+const STDERR_BYTES: usize = 4096;
+
+/// The end of a source's stderr, as a failure records it: its last
+/// [`STDERR_LINES`] lines within [`STDERR_BYTES`], and how many earlier
+/// lines were left out. Whatever is kept is recorded wherever the failure
+/// goes (the message, `diagnostic.json`, the session's events).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StderrTail {
+    pub text: String,
+    /// Lines before `text` not shown.
+    pub omitted: usize,
+}
+
+impl StderrTail {
+    fn of(raw: &[u8]) -> Self {
+        let all = String::from_utf8_lossy(raw);
+        let lines: Vec<&str> = all.trim().lines().collect();
+        let mut kept = 0usize;
+        let mut bytes = 0usize;
+        for line in lines.iter().rev().take(STDERR_LINES) {
+            // The newline joining it to the line after it.
+            let len = line.len() + usize::from(kept > 0);
+            if kept > 0 && bytes + len > STDERR_BYTES {
+                break;
+            }
+            bytes += len;
+            kept += 1;
+        }
+        let omitted = lines.len() - kept;
+        let mut text = lines.get(omitted..).unwrap_or_default().join("\n");
+        // One last line over the cap on its own: its end, which is where a
+        // command says what went wrong.
+        if text.len() > STDERR_BYTES {
+            let mut cut = text.len() - STDERR_BYTES;
+            while !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            text = format!("…{}", text.get(cut..).unwrap_or_default());
+        }
+        Self { text, omitted }
+    }
+}
+
+impl std::error::Error for CommandFailedError {}
+
+/// The context on a source's failure to acquire: which credential, through
+/// which source, and whether its sign-in may repair it — typed, so the
+/// record offers `heph auth login` from the fact rather than from the words.
+#[derive(Debug)]
+pub struct AcquireFailed {
+    pub addr: Addr,
+    pub source: String,
+    /// The source declares a `login` and its command ran and failed: what
+    /// a lapsed sign-in looks like from here.
+    pub sign_in: bool,
+}
+
+impl std::fmt::Display for AcquireFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "credential {} via {}", self.addr, self.source)
+    }
+}
+
+impl std::error::Error for AcquireFailed {}
+
+impl AcquireFailed {
+    /// What to run about it, when a sign-in may repair it.
+    pub fn hint(&self) -> Option<hcore::diagnostic::Hint> {
+        self.sign_in.then(|| sign_in_hint(&self.addr))
+    }
+}
+
+/// A credential whose source needs a credential already being acquired
+/// further up, under the source's `credentials` or as the source itself (a
+/// delegation): a loop, which no acquisition can finish. Its failure is the
+/// closing credential's, the one whose source names the earlier member
+/// (`blame`), located at that credential's `sources`, the option both
+/// spellings sit in; a consumer that led into it is skipped behind it. A target
+/// dependency cycle is the requested target's instead: it has no one site
+/// that closes it, where a loop is caught at the edge that does.
+#[derive(Debug)]
+pub struct CredentialLoop {
+    /// The loop in walk order, from the member the walk reached first back
+    /// to it: `a → b → a`, `a → a` for a source that needs its own
+    /// credential. The credentials that led into it are not in it.
+    pub path: Vec<Addr>,
+    /// The credential whose source names the first member of `path`.
+    pub closing: Addr,
+    /// `closing`'s `sources` option, when its provider reports a source.
+    pub at: Option<hplugin::provider::DeclAt>,
+}
+
+impl CredentialLoop {
+    /// How to break it.
+    pub fn hint(&self) -> hcore::diagnostic::Hint {
+        hcore::diagnostic::Hint::new(
+            hcore::diagnostic::HintKind::Other,
+            format!(
+                "a credential cannot need itself, directly or through another: give {}'s source \
+                 a bootstrap credential that reads no state of its own",
+                self.closing
+            ),
+        )
+    }
+}
+
+impl std::fmt::Display for CredentialLoop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("credential loop")?;
+        for (i, addr) in self.path.iter().enumerate() {
+            f.write_str(if i == 0 { ": " } else { " → " })?;
+            f.write_str(&addr.format())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CredentialLoop {}
+
+/// A target that is no credential, listed under a consumer's `credentials`.
+/// Typed so the record is located at the option that lists it, not at the
+/// start of the consumer's call.
+#[derive(Debug)]
+pub struct NotACredential {
+    pub consumer: Addr,
+    pub addr: Addr,
+    /// The listed target's driver.
+    pub driver: String,
+    /// The consumer's option that lists it (the input's origin), when its
+    /// provider reports a source.
+    pub at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for NotACredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            consumer,
+            addr,
+            driver,
+            ..
+        } = self;
+        write!(
+            f,
+            "{consumer} lists {addr} under `credentials`, but {addr} is a `{driver}` target — \
+             `credentials` takes addresses of `{DRIVER_NAME}` targets. Did you mean to put it \
+             in `deps`?"
+        )
+    }
+}
+
+impl std::error::Error for NotACredential {}
+
+/// A credential listed as an ordinary input (`deps`, `tools`, …): the
+/// inverse of [`NotACredential`]. Refused rather than given nothing: an input
+/// of an `auth.credential` target has no outputs, so the consumer ran without
+/// the identity it named, with nothing to say so. Decided by the input's
+/// driver, never by its name.
+#[derive(Debug)]
+pub struct CredentialAsInput {
+    pub consumer: Addr,
+    pub credential: Addr,
+    /// The option that lists it, as the consumer's call spells it (`deps`,
+    /// `transitive.tools`); `None` when its builder did not say.
+    pub option: Option<&'static str>,
+    /// That option located, when the consumer's provider reports a source.
+    pub at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for CredentialAsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            credential, option, ..
+        } = self;
+        match option {
+            Some(option) => write!(
+                f,
+                "{credential} is a credential: name it in `credentials = [...]`, not `{option}`"
+            ),
+            None => write!(
+                f,
+                "{credential} is a credential: name it in `credentials = [...]`, not as an input"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CredentialAsInput {}
+
+/// `heph run <credential>`: a credential is acquired for the targets that
+/// name it, never run on its own.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{addr} is a credential: it is acquired for the targets that name it in `credentials = \
+     [...]`, never run on its own. `heph auth explain {addr}` shows which source it would use"
+)]
+pub struct CredentialNotRunnable {
+    pub addr: Addr,
+}
+
+impl Engine {
+    /// Refuse `addr` when it is a credential, for a command that would run
+    /// it directly. Decided by its spec's driver; a spec that does not
+    /// resolve is left for the run to report.
+    pub async fn refuse_credential_run(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<()> {
+        match Arc::clone(self).get_spec(rs.clone(), addr).await {
+            Ok(spec) if spec.driver == DRIVER_NAME => {
+                Err(CredentialNotRunnable { addr: addr.clone() }.into())
+            }
+            Ok(_) | Err(_) => Ok(()),
+        }
+    }
+}
+
+/// A `present` template naming what its credential does not have: a
+/// material field the chosen source does not yield, a file the presentation
+/// does not write, a `${helper:…}` it has no dialect or no such argument
+/// for, a template kind that does not exist. Raised by [`render`]; what
+/// makes a presentation failure the credential's own defect
+/// ([`PresentDefect`]) rather than its consumer's.
+#[derive(Debug)]
+struct UnknownPresentRef(String);
+
+impl std::fmt::Display for UnknownPresentRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnknownPresentRef {}
+
+/// The context on a presentation that failed because the credential's
+/// `present` names what it does not have ([`UnknownPresentRef`]): a defect
+/// of the credential's declaration, as a missing dep is its declarer's. Its
+/// failure is the credential's (`blame`), located at its `present`, and the
+/// consumer is skipped behind it.
+#[derive(Debug)]
+pub struct PresentDefect {
+    pub credential: Addr,
+    pub consumer: Addr,
+    /// The credential's `present` option, when its provider reports a
+    /// source.
+    pub at: Option<hplugin::provider::DeclAt>,
+}
+
+impl std::fmt::Display for PresentDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "present credential {} to {}",
+            self.credential, self.consumer
+        )
+    }
+}
+
+impl std::error::Error for PresentDefect {}
+
+/// Why the program at `path` cannot be run, if it cannot: it is not there,
+/// or it is not an executable file.
+fn program_path_unusable(path: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Some(format!("{} does not exist", path.display()))
+        }
+        Err(e) => Some(format!("{} cannot be read: {e}", path.display())),
+        Ok(m) if !m.is_file() || m.permissions().mode() & 0o111 == 0 => {
+            Some(format!("{} is not executable", path.display()))
+        }
+        Ok(_) => None,
+    }
+}
+
+/// The hint that runs `addr`'s sign-in.
+pub(crate) fn sign_in_hint(addr: &Addr) -> hcore::diagnostic::Hint {
+    hcore::diagnostic::Hint::new(
+        hcore::diagnostic::HintKind::Other,
+        format!("run `heph auth login {addr}`"),
+    )
+}
+
 impl AuthRequiredError {
+    /// What to run about it.
+    pub fn hint(&self) -> hcore::diagnostic::Hint {
+        sign_in_hint(&self.addr)
+    }
+
     /// This error, with the chain walk that produced it as its cause.
     ///
     /// Both, deliberately: the walk says *why nothing applied*, and this says
@@ -428,12 +809,14 @@ impl Engine {
             };
 
             if spec.driver != DRIVER_NAME {
-                anyhow::bail!(
-                    "{consumer} lists {addr} under `credentials`, but {addr} is a `{}` target — \
-                     `credentials` takes addresses of `{DRIVER_NAME}` targets. Did you mean to \
-                     put it in `deps`?",
-                    spec.driver
-                );
+                let at = rs.decl_field_loc(consumer, input.origin.field()).await;
+                return Err(NotACredential {
+                    consumer: consumer.clone(),
+                    addr,
+                    driver: spec.driver.clone(),
+                    at,
+                }
+                .into());
             }
 
             let def = parse_declaration(&spec)
@@ -466,7 +849,15 @@ impl Engine {
         // Before anything takes a lock. A credential that names itself would
         // otherwise park on its own cell forever — a one-line BUILD typo turning
         // into a wedged build with no diagnostic, no timeout and no error.
-        chain.enter(addr)?;
+        if let Some((path, closing)) = chain.loop_through(addr) {
+            let at = rs.decl_field_loc(closing, Some("sources")).await;
+            return Err(CredentialLoop {
+                path,
+                closing: closing.clone(),
+                at,
+            }
+            .into());
+        }
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
         if spec.driver != DRIVER_NAME {
             anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
@@ -526,18 +917,23 @@ impl Engine {
             // is the whole value of the message: one is a command to run, the
             // other is a configuration bug. The login argvs travel as structured
             // data so `--json` consumers and the terminal render the same
-            // instruction.
-            let repairable: Vec<Vec<String>> = walk
+            // instruction. Only a skip a sign-in repairs counts: a source whose
+            // program is not installed declares a `login` too, and running it
+            // would fail the same way.
+            let repairable: Vec<&WalkStep> = walk.iter().filter(|s| s.sign_in_repairs).collect();
+            let login: Vec<Vec<String>> = repairable
                 .iter()
                 .filter_map(|s| def.sources.get(s.index))
                 .flat_map(source_login)
                 .cloned()
                 .collect();
-            if !repairable.is_empty() {
+            if let Some(first) = repairable.first()
+                && !login.is_empty()
+            {
                 return Err(AuthRequiredError {
                     addr: addr.clone(),
-                    source: walk.first().map(|s| s.label.clone()).unwrap_or_default(),
-                    login: repairable,
+                    source: first.label.clone(),
+                    login,
                 }
                 .context(NoApplicableSourceError {
                     addr: addr.clone(),
@@ -564,7 +960,17 @@ impl Engine {
             let got = self
                 .acquire_credential(rs, &cred_addr, &inner)
                 .await
-                .with_context(|| format!("{addr} source {} needs {cred_addr}", step.label))?;
+                .map_err(|e| {
+                    // A loop is the closing credential's failure, and its
+                    // path names each hop of it: no hop restates one, and
+                    // none that led into it (a consumer's route is the
+                    // record's path, as a dependency cycle's is).
+                    if e.is::<CredentialLoop>() {
+                        e
+                    } else {
+                        e.context(format!("{addr} source {} needs {cred_addr}", step.label))
+                    }
+                })?;
             inner = inner.with_key(got.key);
         }
 
@@ -616,7 +1022,20 @@ impl Engine {
         let mut material = self
             .acquire_from(rs, addr, source, &key, &inner)
             .await
-            .with_context(|| format!("credential {addr} via {}", step.label))?;
+            .map_err(|e| {
+                // A delegation that closes a loop: the loop's failure, as
+                // above.
+                if e.is::<CredentialLoop>() {
+                    return e;
+                }
+                let sign_in = !source_login(source).is_empty()
+                    && hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
+                e.context(AcquireFailed {
+                    addr: addr.clone(),
+                    source: step.label.clone(),
+                    sign_in,
+                })
+            })?;
 
         // A declared `ttl` fills in for material whose source reports no expiry —
         // and is also what makes such material cacheable at all.
@@ -692,10 +1111,10 @@ impl Engine {
                  declaration changed while a target was running"
             )
         })?;
-        if let Some(reason) = self
+        if let Some(Skip { reason, .. }) = self
             .probe_source(rs, addr, source)
             .await
-            .unwrap_or_else(|e| Some(format!("{e:#}")))
+            .unwrap_or_else(|e| Some(Skip::because(format!("{e:#}"))))
         {
             anyhow::bail!(
                 "credential {addr} expired and its source {} cannot be re-run here: {reason}. A \
@@ -807,69 +1226,84 @@ impl Engine {
         let mut out = Vec::with_capacity(def.sources.len());
         let mut chosen = false;
         for (index, source) in def.sources.iter().enumerate() {
-            let hint = source.hint.clone().unwrap_or_else(|| source.default_hint());
+            // The default hint offers a sign-in only when the skip's typed
+            // `sign_in_repairs` says one repairs it.
+            let hint = |sign_in_repairs: bool| {
+                source
+                    .hint
+                    .clone()
+                    .unwrap_or_else(|| source.default_hint(sign_in_repairs))
+            };
             if chosen {
                 out.push(WalkStep {
                     index,
                     label: source.label(),
                     skipped: Some("not reached: an earlier source applied".to_string()),
-                    hint,
+                    hint: hint(false),
+                    sign_in_repairs: false,
                 });
                 continue;
             }
-            let skipped = match self.probe_source(rs, addr, source).await {
-                Ok(None) => None,
-                Ok(Some(reason)) => Some(reason),
+            let skip = match self.probe_source(rs, addr, source).await {
+                Ok(skip) => skip,
                 // A probe that *errors* is a skip with the error as the reason:
                 // it answers "not applicable here" just as well as a clean miss,
                 // and turning it into a build failure would make an unrelated
                 // broken tool on PATH fatal to a chain that has a working
                 // alternative below it.
-                Err(e) => Some(format!("{e:#}")),
+                Err(e) => Some(Skip::because(format!("{e:#}"))),
             };
-            chosen |= skipped.is_none();
+            chosen |= skip.is_none();
+            let sign_in_repairs = skip.as_ref().is_some_and(|s| s.sign_in_repairs);
             out.push(WalkStep {
                 index,
                 label: source.label(),
-                skipped,
-                hint,
+                skipped: skip.map(|s| s.reason),
+                hint: hint(sign_in_repairs),
+                sign_in_repairs,
             });
         }
         out
     }
 
-    /// `Ok(None)` = applicable. `Ok(Some(reason))` = skipped, with the reason.
+    /// `Ok(None)` = applicable. `Ok(Some(skip))` = skipped, with the reason.
     async fn probe_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         source: &SourceDecl,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<Skip>> {
         if let Some(when) = &source.when
             && let Some(reason) = when_unmet(when)
         {
-            return Ok(Some(reason));
+            return Ok(Some(Skip::because(reason)));
         }
         Ok(match &source.kind {
             SourceKind::Env { names } => names
                 .iter()
                 .find(|n| host_env(n).is_none())
-                .map(|n| format!("{n} unset")),
+                .map(|n| Skip::because(format!("{n} unset"))),
             SourceKind::File { path, .. } => {
                 let p = expand_home(path);
-                (!p.exists()).then(|| format!("{} does not exist", p.display()))
+                (!p.exists()).then(|| Skip::because(format!("{} does not exist", p.display())))
             }
             SourceKind::Exec { run, runner, .. } => {
                 let program = run.first().map(String::as_str).unwrap_or_default();
                 self.probe_program(rs, addr, program, runner.as_deref())
                     .await?
+                    .map(Skip::because)
             }
-            SourceKind::Passthrough { paths, .. } => paths
+            // What a passthrough exposes is what its tool's sign-in writes,
+            // so a missing path is the one skip its `login` repairs.
+            SourceKind::Passthrough { paths, login } => paths
                 .values()
                 .map(|p| expand_home(p))
                 .find(|p| !p.exists())
-                .map(|p| format!("{} does not exist", p.display())),
-            SourceKind::Oidc { provider, .. } => oidc_unavailable(provider),
+                .map(|p| Skip {
+                    reason: format!("{} does not exist", p.display()),
+                    sign_in_repairs: !login.is_empty(),
+                }),
+            SourceKind::Oidc { provider, .. } => oidc_unavailable(provider).map(Skip::because),
             // A target has no cheap probe — you cannot ask "is this applicable
             // here?" of a target without running it — so it is selected by `when`
             // alone, which is exactly right for the case it serves: "am I in CI"
@@ -892,6 +1326,12 @@ impl Engine {
         runner: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
         let Some(runner) = runner else {
+            // A name with a `/` is a path, as `execvp` reads it: never looked
+            // up on PATH, so say what is wrong with the path itself. A
+            // relative one is from the workspace root, where it is spawned.
+            if program.contains('/') {
+                return Ok(program_path_unusable(&self.cfg.root.join(program)));
+            }
             return Ok(which::which(program)
                 .is_err()
                 .then(|| format!("`{program}` not found on PATH")));
@@ -963,11 +1403,19 @@ impl Engine {
                 fields,
                 expires,
                 runner,
+                timeout,
                 ..
             } => {
                 let stdout = self
-                    .run_acquire_command(rs, addr, source, run, runner.as_deref(), chain)
+                    .run_acquire_command(rs, addr, source, run, runner.as_deref(), *timeout, chain)
                     .await?;
+                // A command that succeeded and printed nothing has no credential
+                // to give: refused here, rather than presented as an empty value
+                // a consumer finds out about from a server's refusal.
+                if stdout.trim().is_empty() {
+                    let program = run.first().map(String::as_str).unwrap_or_default();
+                    anyhow::bail!("`{program}` printed nothing");
+                }
                 material_from_text(&stdout, fields, expires.as_deref())
             }
             SourceKind::Passthrough { paths, .. } => {
@@ -1134,6 +1582,13 @@ impl Engine {
     /// source can name a runner and its command runs inside that environment —
     /// and so a source that shells out to a secret manager can be handed the
     /// credentials it needs, presented exactly as they would be to a consumer.
+    ///
+    /// Still running at `timeout`, the command is stopped and the source fails
+    /// with [`CommandExit::TimedOut`] — a failure, not a cancellation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one fact of the source being acquired; a struct of them would be built only to be taken apart here"
+    )]
     async fn run_acquire_command(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1141,6 +1596,7 @@ impl Engine {
         source: &SourceDecl,
         run: &[String],
         runner: Option<&str>,
+        timeout: std::time::Duration,
         chain: &Chain,
     ) -> anyhow::Result<String> {
         let (program, args) = run
@@ -1191,8 +1647,8 @@ impl Engine {
             );
         }
         let store_root = self.credential_store().root().to_path_buf();
-        let mounts = finish_aws_config(source_mounts, || presented.add_under(&store_root))
-            .context("present AWS credentials to a credential command")?;
+        let mounts = finish_presented(source_mounts, || presented.add_under(&store_root))
+            .context("present AWS and netrc credentials to a credential command")?;
         for mount in mounts {
             for (k, v) in mount.env {
                 // The source's `env` and a credential it names both setting
@@ -1241,17 +1697,45 @@ impl Engine {
             Some(a) => hexecrunner::RunnerRef::target(rs.request_id(), a),
             None => hexecrunner::RunnerRef::local(),
         };
-        let out = hexecrunner::output(runner_ref, spec, rs.ctoken())
-            .await
-            .with_context(|| format!("run {program}"))?;
+        // The command's own token: the request's cancel forwarded to it, and
+        // cancelled as timed out at `timeout`. Watched from a task of its own
+        // rather than raced against the wait, because the wait may hold its
+        // thread (the output park on macOS) and a race would not be polled
+        // until it let go; cancelling the token is what stops the process.
+        // The clock covers the runner's preparation too, which the probe has
+        // already done for this request.
+        let deadline = hcore::hasync::StdCancellationToken::new();
+        let _watchdog = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(enclose::enclose!(
+            (rs.ctoken() => parent, deadline => token) async move {
+                tokio::select! {
+                    biased;
+                    () = hcore::hasync::Cancellable::cancelled(&parent) => token.cancel(),
+                    () = tokio::time::sleep(timeout) => token.cancel_timed_out(),
+                }
+            }
+        )));
+        let out = hexecrunner::output(runner_ref, spec, &deadline).await;
         drop(presented);
-        if !out.status.success() {
+        // Only a wait that was stopped: a command that exited as the clock
+        // ran out is reported as it ended.
+        if out.is_err() && deadline.timed_out() {
+            // What it printed before it was stopped is not kept by the wait.
+            return Err(CommandFailedError {
+                program: program.clone(),
+                exit: CommandExit::TimedOut(timeout),
+                stderr: StderrTail::of(b""),
+            }
+            .into());
+        }
+        let out = out.with_context(|| format!("run {program}"))?;
+        if let Some(exit) = CommandExit::of(out.status) {
             // stderr, never stdout: stdout is the credential.
-            anyhow::bail!(
-                "{program} exited with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            return Err(CommandFailedError {
+                program: program.clone(),
+                exit,
+                stderr: StderrTail::of(&out.stderr),
+            }
+            .into());
         }
         String::from_utf8(out.stdout)
             .with_context(|| format!("{program} printed something that is not UTF-8"))
@@ -1355,7 +1839,21 @@ impl Engine {
             // which its record names, and the error names the credential.
             let acquired = self
                 .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
-                .await?;
+                .await
+                .map_err(|e| {
+                    // A stop while a source ran reaches here as that source's
+                    // own error (a spawn's "cancelled", a command killed): the
+                    // request's token decides, and the error says so by type,
+                    // as an execute's does, so nothing records it as this
+                    // consumer's failure.
+                    if !hplugin::error::is_cancelled(&e)
+                        && hcore::hasync::Cancellable::is_cancelled(rs.ctoken())
+                    {
+                        e.context(hplugin::error::CancelledError)
+                    } else {
+                        e
+                    }
+                })?;
             held.push((rc, acquired));
         }
         Ok(HeldCredentials { held })
@@ -1397,13 +1895,23 @@ impl Engine {
                 .deferred_values(rs, &rc.deferred, &rc.addr)
                 .await
                 .with_context(|| format!("resolve deferred values for credential {}", rc.addr))?;
-            presented.push(
-                self.present_material(&rc.addr, present, acquired, &dir, &values)
-                    .with_context(|| format!("present credential {} to {consumer}", rc.addr))?,
-            );
+            match self.present_material(&rc.addr, present, acquired, &dir, &values) {
+                Ok(p) => presented.push(p),
+                Err(e) if hcore::hmemoizer::find::<UnknownPresentRef>(&e).is_some() => {
+                    let at = rs.decl_field_loc(&rc.addr, Some("present")).await;
+                    return Err(e.context(PresentDefect {
+                        credential: rc.addr.clone(),
+                        consumer: consumer.clone(),
+                        at,
+                    }));
+                }
+                Err(e) => {
+                    return Err(e.context(format!("present credential {} to {consumer}", rc.addr)));
+                }
+            }
         }
-        let mounts = finish_aws_config(presented, || Ok(root.clone()))
-            .with_context(|| format!("present AWS credentials to {consumer}"))?;
+        let mounts = finish_presented(presented, || Ok(root.clone()))
+            .with_context(|| format!("present AWS and netrc credentials to {consumer}"))?;
         Ok((mounts, teardown))
     }
 
@@ -1509,6 +2017,49 @@ impl Engine {
         }
         if let Some((name, err)) = stuck {
             return Err(err.context(format!("credential {addr}: presented file `{name}`")));
+        }
+
+        // netrc entries: this credential's own file, for a driver that needs
+        // to know which credential covers a host, and its part of the merged
+        // netrc `finish_presented` writes and points `NETRC` at.
+        let mut netrc = None;
+        let mut own_netrc = None;
+        if let Some(n) = &present.netrc {
+            let token = |what: &str, tmpl: &Deferred<String>| -> anyhow::Result<String> {
+                let value = render(tmpl.raw(), &ctx, &files)
+                    .with_context(|| format!("credential {addr}: the netrc `{what}`"))?;
+                // `${netrc:<field>}` checked each field; the whole token is
+                // checked too, for the literal text around them.
+                if let Some(problem) = NetrcTokenProblem::of(&value) {
+                    anyhow::bail!(
+                        "credential {addr}: the netrc `{what}` {problem}, so it cannot be one \
+                         netrc token"
+                    );
+                }
+                Ok(value)
+            };
+            let login = token("login", &n.login)?;
+            let password = token("password", &n.password)?;
+            let entries: Vec<(String, String)> = n
+                .machines
+                .iter()
+                .zip(n.machine_keys())
+                .map(|(m, key)| {
+                    (
+                        key,
+                        format!("machine {m} login {login} password {password}\n"),
+                    )
+                })
+                .collect();
+            let path = dir.join(NETRC_FILE);
+            let own: String = entries.iter().map(|(_, line)| line.as_str()).collect();
+            crate::engine::credential_store::write_private_file(&path, own.as_bytes())
+                .with_context(|| format!("write the netrc of credential {addr}"))?;
+            own_netrc = Some(path);
+            netrc = Some(NetrcSection {
+                addr: addr.clone(),
+                entries,
+            });
         }
 
         // Helper documents, which are files heph writes rather than the author.
@@ -1699,8 +2250,9 @@ impl Engine {
                 .filter(|s| s.len() >= hplugin::driver::REDACT_MIN_LEN)
                 .map(str::to_string)
                 .collect(),
+            netrc: own_netrc,
         };
-        Ok(Presented { mount, aws })
+        Ok(Presented { mount, aws, netrc })
     }
 
     /// Drop every credential this process has acquired. `heph auth logout`.
@@ -1871,11 +2423,100 @@ pub(crate) fn source_env(
     }
 }
 
-/// One credential presented: its mount, and its part of the consumer's AWS
-/// config when it speaks the aws helper.
+/// One credential presented: its mount, its part of the consumer's AWS
+/// config when it speaks the aws helper, and its netrc entries when it
+/// presents as netrc.
 pub(crate) struct Presented {
     pub(crate) mount: CredentialMount,
     aws: Option<AwsSection>,
+    netrc: Option<NetrcSection>,
+}
+
+/// One credential's entries in a consumer's merged netrc.
+struct NetrcSection {
+    /// The credential, for a collision message.
+    addr: Addr,
+    /// `(machine, line)`: the machine lowercased, which two credentials are
+    /// compared by, and its whole `machine … login … password …` line.
+    entries: Vec<(String, String)>,
+}
+
+/// Why two credentials may not both present one netrc machine.
+fn netrc_machine_clash(machine: &str) -> String {
+    format!(
+        "both present the netrc machine `{machine}` — a request carries one identity, so drop \
+         `{machine}` from one of them"
+    )
+}
+
+/// The file name of a consumer's merged netrc, directly under its credential
+/// directory; by [`AWS_CONFIG_NAME`]'s rule it cannot collide with a
+/// credential's own directory.
+const NETRC_MERGED_NAME: &str = "netrc";
+
+/// Finish one consumer's presentations: the merged netrc, then the AWS
+/// config. `dir` is asked for once, and only when either has something to
+/// write.
+fn finish_presented(
+    presented: Vec<Presented>,
+    dir: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Vec<CredentialMount>> {
+    if presented
+        .iter()
+        .all(|p| p.aws.is_none() && p.netrc.is_none())
+    {
+        return Ok(presented.into_iter().map(|p| p.mount).collect());
+    }
+    let dir = dir()?;
+    let presented = finish_netrc(presented, &dir)?;
+    finish_aws_config(presented, || Ok(dir))
+}
+
+/// Write the netrc entries of one consumer's credentials into the one netrc
+/// it sees, and point each netrc credential's `NETRC` at it.
+///
+/// One file, because `NETRC` names one file: two credentials each pointing
+/// it at their own both claimed the variable, so a target could hold one
+/// netrc credential at most. Every netrc mount carries the same `NETRC`,
+/// which the drivers' collision check accepts, and keeps its own file in
+/// [`CredentialMount::netrc`] for a driver that attributes a host.
+///
+/// A machine two credentials present is refused, naming both: curl takes the
+/// first entry, so one identity would silently lose.
+fn finish_netrc(mut presented: Vec<Presented>, dir: &Path) -> anyhow::Result<Vec<Presented>> {
+    let mut by_machine: BTreeMap<&str, (&Addr, &str)> = BTreeMap::new();
+    for s in presented.iter().filter_map(|p| p.netrc.as_ref()) {
+        for (machine, line) in &s.entries {
+            if let Some((other, _)) = by_machine.insert(machine, (&s.addr, line))
+                && *other != s.addr
+            {
+                anyhow::bail!("{other} and {} {}", s.addr, netrc_machine_clash(machine));
+            }
+        }
+    }
+    if by_machine.is_empty() {
+        return Ok(presented);
+    }
+    // In machine order: the file is a function of the declarations, whatever
+    // order the credentials came in.
+    let doc: String = by_machine.values().map(|(_, line)| *line).collect();
+    let path = dir.join(NETRC_MERGED_NAME);
+    crate::engine::credential_store::write_private_file(&path, doc.as_bytes())
+        .context("write the merged netrc")?;
+    let path = path.to_string_lossy().into_owned();
+    for p in presented.iter_mut().filter(|p| p.netrc.is_some()) {
+        if let Some(existing) = p.mount.env.get(NETRC_ENV)
+            && *existing != path
+        {
+            anyhow::bail!(
+                "credential {}: `{NETRC_ENV}` is set both by its `netrc` and by this \
+                 presentation's `env`. Drop it from `env`",
+                p.mount.addr
+            );
+        }
+        p.mount.env.insert(NETRC_ENV.to_string(), path.clone());
+    }
+    Ok(presented)
 }
 
 /// One credential's section of a consumer's generated AWS config.
@@ -2288,36 +2929,54 @@ fn render(
     files: &BTreeMap<String, PathBuf>,
 ) -> anyhow::Result<String> {
     let material = ctx.material;
-    hcore::template::render(tmpl, |r: &Ref<'_>| match r.kind {
-        None => material.fields.get(r.arg).cloned().ok_or_else(|| {
-            anyhow::anyhow!(
-                "no material field `{}` — this source yields {}",
-                r.arg,
+    let unknown = |what: String| anyhow::Error::new(UnknownPresentRef(what));
+    let field = |name: &str| {
+        material.fields.get(name).ok_or_else(|| {
+            unknown(format!(
+                "no material field `{name}` — this source yields {}",
                 render_names(material.fields.keys())
-            )
-        }),
+            ))
+        })
+    };
+    hcore::template::render(tmpl, |r: &Ref<'_>| match r.kind {
+        None => field(r.arg).cloned(),
+        // A material field written as one netrc token. A netrc line is
+        // whitespace-separated, so a value that is empty, holds whitespace or
+        // opens with a quote changes what the line means to whichever reader
+        // parses it — and that reader's error quotes its own copy of the file.
+        // Refused here instead, naming the field and never the value.
+        Some(NETRC_KIND) => {
+            let value = field(r.arg)?;
+            if let Some(problem) = NetrcTokenProblem::of(value) {
+                anyhow::bail!(
+                    "material field `{}` {problem}, so it cannot be written as a netrc token",
+                    r.arg
+                );
+            }
+            Ok(value.clone())
+        }
         Some("file") => files
             .get(r.arg)
             .map(|p| p.to_string_lossy().into_owned())
             .ok_or_else(|| {
-                anyhow::anyhow!(
+                unknown(format!(
                     "no presented file `{}` — this credential presents {}",
                     r.arg,
                     render_names(files.keys())
-                )
+                ))
             }),
         Some("helper") => {
             let dialect = ctx.dialect.ok_or_else(|| {
-                anyhow::anyhow!(
+                unknown(format!(
                     "`${{helper:{}}}` needs a `helper` dialect on this presentation",
                     r.arg
-                )
+                ))
             })?;
             match r.arg {
                 "command" => Ok(ctx.helper_command.to_string_lossy().into_owned()),
                 "args" => Ok(serde_json::to_string(&(ctx.helper_args)(dialect))
                     .unwrap_or_else(|_e| "[]".to_string())),
-                other => anyhow::bail!("unknown `${{helper:{other}}}`"),
+                other => Err(unknown(format!("unknown `${{helper:{other}}}`"))),
             }
         }
         // A deferred value: an ARN, an audience — config whose owner is somewhere
@@ -2340,7 +2999,7 @@ fn render(
                 )
             })
         }
-        Some(other) => anyhow::bail!("unknown template kind `{other}`"),
+        Some(other) => Err(unknown(format!("unknown template kind `{other}`"))),
     })
 }
 
@@ -2563,6 +3222,45 @@ fn check_presentation_collisions(
         }
     }
 
+    // netrc presentations merge into one file `NETRC` names, so they share
+    // the variable; a machine is what two of them may not share. A
+    // hand-written `NETRC` beside one would shadow the merged file.
+    let mut machines: BTreeMap<String, &Addr> = BTreeMap::new();
+    for rc in resolved {
+        let claimed: std::collections::BTreeSet<String> = every_presentation(rc)
+            .filter_map(|p| p.netrc.as_ref())
+            .flat_map(|n| n.machine_keys())
+            .collect();
+        for m in claimed {
+            if let Some(other) = machines.get(&m)
+                && *other != &rc.addr
+            {
+                anyhow::bail!(
+                    "{consumer} declares both {other} and {}, and {}",
+                    rc.addr,
+                    netrc_machine_clash(&m)
+                );
+            }
+            machines.insert(m, &rc.addr);
+        }
+    }
+    for own in resolved {
+        if !every_presentation(own).any(|p| p.env.contains_key(NETRC_ENV)) {
+            continue;
+        }
+        let merged = resolved
+            .iter()
+            .find(|o| o.addr != own.addr && every_presentation(o).any(|p| p.netrc.is_some()));
+        if let Some(merged) = merged {
+            let (a, b) = (&own.addr, &merged.addr);
+            anyhow::bail!(
+                "{consumer} declares both {a} and {b}, and {a} presents `{NETRC_ENV}` itself, \
+                 which would shadow the netrc heph merges for {b}. Present {a} with \
+                 `heph.auth.netrc([...])` too, so the two merge"
+            );
+        }
+    }
+
     // The AWS profiles each credential could claim, by the same rule: every
     // presentation, so a clash that only one environment's source would hit
     // is refused in all of them. One credential claiming a profile through
@@ -2612,6 +3310,63 @@ fn check_presentation_collisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_stderr_keeps_its_last_lines_within_its_bytes() {
+        // Short: all of it, nothing left out.
+        assert_eq!(
+            StderrTail::of(b"\n  one\ntwo\n\n"),
+            StderrTail {
+                text: "one\ntwo".to_owned(),
+                omitted: 0
+            }
+        );
+        assert_eq!(StderrTail::of(b"").text, "");
+
+        // Long: the last twenty lines, and how many came before.
+        let long: String = (1..=100).map(|i| format!("line-{i:03}\n")).collect();
+        let tail = StderrTail::of(long.as_bytes());
+        assert_eq!(tail.omitted, 80);
+        assert!(tail.text.starts_with("line-081\n"), "{}", tail.text);
+        assert!(tail.text.ends_with("line-100"), "{}", tail.text);
+
+        // Wide: fewer lines, so the bytes stay bounded.
+        let wide: String = (0..10)
+            .map(|i| format!("{i}{}\n", "x".repeat(1000)))
+            .collect();
+        let tail = StderrTail::of(wide.as_bytes());
+        assert!(tail.text.len() <= STDERR_BYTES, "{}", tail.text.len());
+        assert_eq!(tail.omitted, 6);
+        assert!(tail.text.starts_with('6'), "{}", tail.text);
+
+        // One line over the cap: its end, cut on a character boundary.
+        let one = format!("{}end", "é".repeat(STDERR_BYTES));
+        let tail = StderrTail::of(one.as_bytes());
+        assert_eq!(tail.omitted, 0);
+        assert!(tail.text.starts_with('…') && tail.text.ends_with("éend"));
+        assert!(tail.text.len() <= STDERR_BYTES + '…'.len_utf8());
+
+        let failed = CommandFailedError {
+            program: "sh".to_owned(),
+            exit: CommandExit::Code(1),
+            stderr: StderrTail::of(long.as_bytes()),
+        }
+        .to_string();
+        assert!(
+            failed.starts_with(
+                "`sh` exited with code 1: (80 earlier lines of stderr not shown)\nline-081\n"
+            ),
+            "{failed}"
+        );
+
+        let timed_out = CommandFailedError {
+            program: "sh".to_owned(),
+            exit: CommandExit::TimedOut(std::time::Duration::from_secs(90)),
+            stderr: StderrTail::of(b""),
+        }
+        .to_string();
+        assert_eq!(timed_out, "`sh` timed out after 1m30s");
+    }
 
     #[test]
     fn forgetting_a_credential_drops_its_cells_under_every_parent_and_no_other() {
@@ -2818,6 +3573,64 @@ mod tests {
         // substituting an empty string.
         let err = render("${nope}", &with_dialect, &files).expect_err("must fail");
         assert!(format!("{err:#}").contains("token"), "{err:#}");
+    }
+
+    /// 3d: `${netrc:<field>}` renders a field that is one netrc token, and
+    /// refuses one that is not, naming the field and never the value.
+    #[test]
+    fn a_netrc_token_that_is_not_one_is_refused_by_field_name() {
+        let secret = "s3cr3t";
+        let fields = [
+            ("ok", "tok".to_string()),
+            ("empty", String::new()),
+            ("space", format!("a {secret}")),
+            ("newline", format!("{secret}\nmachine evil")),
+            ("tab", format!("{secret}\t")),
+            ("quote", format!("\"{secret}")),
+        ];
+        let material = Material {
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+            files: BTreeMap::new(),
+            expires_at: None,
+        };
+        let args = |_d: Dialect| Vec::new();
+        let cmd = PathBuf::from("/usr/local/bin/heph");
+        let deferred = BTreeMap::new();
+        let pkg = hmodel::htpkg::PkgBuf::from("auth");
+        let ctx = RenderCtx {
+            material: &material,
+            dialect: None,
+            helper_command: &cmd,
+            helper_args: &args,
+            deferred: &deferred,
+            pkg: &pkg,
+        };
+        let files = BTreeMap::new();
+        assert_eq!(
+            render("password ${netrc:ok}", &ctx, &files).expect("render"),
+            "password tok"
+        );
+        for (field, want) in [
+            ("empty", "`empty` is empty"),
+            ("space", "`space` holds whitespace"),
+            ("newline", "`newline` holds whitespace"),
+            ("tab", "`tab` holds whitespace"),
+            ("quote", "`quote` starts with `\"`"),
+        ] {
+            let err =
+                render(&format!("password ${{netrc:{field}}}"), &ctx, &files).expect_err(field);
+            let text = format!("{err:#}");
+            assert!(text.contains(want), "{field}: {text}");
+            assert!(!text.contains(secret), "{field} quotes its value: {text}");
+        }
+        // A bare `${field}` is unchanged: only the netrc kind holds the rule.
+        assert_eq!(
+            render("${space}", &ctx, &files).expect("render"),
+            format!("a {secret}")
+        );
     }
 
     #[test]
@@ -3036,12 +3849,14 @@ mod tests {
                 env: BTreeMap::new(),
                 path_prefix: vec![],
                 redact: vec![],
+                netrc: None,
             },
             aws: Some(AwsSection {
                 addr,
                 names,
                 body: format!("credential_process = cb {}\n", profile.unwrap_or("default")),
             }),
+            netrc: None,
         }
     }
 
@@ -3061,8 +3876,10 @@ mod tests {
                 env: BTreeMap::from([("GH_TOKEN".to_string(), "t".to_string())]),
                 path_prefix: vec![],
                 redact: vec![],
+                netrc: None,
             },
             aws: None,
+            netrc: None,
         };
         let mounts = finish_aws_config(
             vec![
@@ -3167,17 +3984,138 @@ mod tests {
             env: BTreeMap::from([(var.to_string(), "v".to_string())]),
             path_prefix: vec![PathBuf::from("/bin")],
             redact: vec!["secret-value".to_string()],
+            netrc: None,
         };
         let want = vec![mount("gh", "GH_TOKEN"), mount("cf", "CLOUDFLARE_API_TOKEN")];
-        let got = finish_aws_config(
+        let got = finish_presented(
             want.iter()
                 .cloned()
-                .map(|mount| Presented { mount, aws: None })
+                .map(|mount| Presented {
+                    mount,
+                    aws: None,
+                    netrc: None,
+                })
                 .collect(),
             || anyhow::bail!("must not be asked"),
         )
         .expect("no AWS section");
         assert_eq!(got, want);
+    }
+
+    fn netrc_presented(name: &str, machines: &[&str]) -> Presented {
+        let addr = Addr::new(
+            hmodel::htpkg::PkgBuf::from("auth"),
+            name.to_string(),
+            Default::default(),
+        );
+        Presented {
+            mount: CredentialMount {
+                addr: addr.clone(),
+                netrc: Some(PathBuf::from(format!("/own/{name}"))),
+                ..CredentialMount::default()
+            },
+            aws: None,
+            netrc: Some(NetrcSection {
+                addr,
+                entries: machines
+                    .iter()
+                    .map(|m| {
+                        (
+                            m.to_ascii_lowercase(),
+                            format!("machine {m} login {name} password p\n"),
+                        )
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    /// 6a: every netrc credential of a target lands in one netrc, in machine
+    /// order, each mount's `NETRC` pointing at it and its own file kept; one
+    /// machine in two credentials is refused naming both.
+    #[test]
+    fn every_netrc_credential_of_a_target_lands_in_one_netrc() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mounts = finish_presented(
+            vec![
+                netrc_presented("z", &["z.example"]),
+                netrc_presented("a", &["b.example", "a.example"]),
+            ],
+            || Ok(root.path().to_path_buf()),
+        )
+        .expect("merge");
+        let merged = root.path().join(NETRC_MERGED_NAME);
+        assert_eq!(
+            std::fs::read_to_string(&merged).expect("merged"),
+            "machine a.example login a password p\nmachine b.example login a password p\n\
+             machine z.example login z password p\n"
+        );
+        for m in &mounts {
+            assert_eq!(
+                m.env.get(NETRC_ENV).map(String::as_str),
+                merged.to_str(),
+                "{m:?}"
+            );
+            assert!(m.netrc.is_some(), "its own file is kept: {m:?}");
+        }
+        let err = finish_presented(
+            vec![
+                netrc_presented("a", &["x.example"]),
+                netrc_presented("b", &["X.EXAMPLE"]),
+            ],
+            || Ok(root.path().to_path_buf()),
+        )
+        .expect_err("one machine twice");
+        assert!(
+            format!("{err:#}")
+                .contains("//auth:a and //auth:b both present the netrc machine `x.example`"),
+            "{err:#}"
+        );
+    }
+
+    /// 6a: on the declarations, one netrc machine in two credentials is
+    /// refused, and so is a hand-written `NETRC` beside a merged netrc; two
+    /// netrc credentials for two machines are not.
+    #[test]
+    fn netrc_collisions_are_refused_on_the_declarations() {
+        let consumer = Addr::new(
+            hmodel::htpkg::PkgBuf::from("app"),
+            "use".to_string(),
+            Default::default(),
+        );
+        let netrc = |name: &str, machines: &[&str]| {
+            let mut rc = env_credential(name, "UNUSED");
+            rc.def.present = Some(Presentation {
+                netrc: Some(hbuiltins::plugincredential::present::Netrc {
+                    machines: machines.iter().map(|m| m.to_string()).collect(),
+                    login: Deferred::new("${username}"),
+                    password: Deferred::new("${token}"),
+                }),
+                ..Presentation::default()
+            });
+            rc
+        };
+        check_presentation_collisions(&consumer, &[netrc("a", &["a.x"]), netrc("b", &["b.x"])])
+            .expect("two machines");
+        let err =
+            check_presentation_collisions(&consumer, &[netrc("a", &["a.x"]), netrc("b", &["A.X"])])
+                .expect_err("one machine");
+        assert!(
+            format!("{err:#}").contains(
+                "//app:use declares both //auth:a and //auth:b, and both present the netrc \
+                 machine `a.x`"
+            ),
+            "{err:#}"
+        );
+        let err = check_presentation_collisions(
+            &consumer,
+            &[env_credential("own", NETRC_ENV), netrc("b", &["b.x"])],
+        )
+        .expect_err("NETRC beside a merged netrc");
+        assert!(
+            format!("{err:#}").contains("//auth:own presents `NETRC` itself"),
+            "{err:#}"
+        );
     }
 
     /// A variable the aws helper sets, already on the mount: the same value
@@ -3222,6 +4160,7 @@ mod tests {
                 login: vec![],
                 runner: None,
                 env,
+                timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
             },
             when: None,
             credentials: vec![],

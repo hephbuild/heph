@@ -100,8 +100,7 @@ impl ManagedDriverOs {
                         .await
                         .with_context(|| {
                             format!(
-                                "stage read-only input origin_id={} source_addr={} into {:?}",
-                                input.origin_id,
+                                "stage the read-only input from {} into {:?}",
                                 input.source_addr.format(),
                                 unpack_root,
                             )

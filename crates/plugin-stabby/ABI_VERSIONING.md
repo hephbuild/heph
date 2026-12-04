@@ -241,6 +241,18 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.22.1** (additive patch) — merged netrc. `CredentialMount.netrc` (5,
+  `string`) is the path of this credential's own netrc file. The host merges
+  every `heph.auth.netrc` credential of one target into one netrc that each
+  such mount's `NETRC` points at, so a driver attributing a host to one
+  credential (`http_fetch`) reads `netrc` instead. A path, never material, and
+  never hashed. An existing field's meaning changes with it: on a 0.22.1
+  host a netrc mount's `env["NETRC"]` is the target's merged file, no longer
+  the credential's own (the same entries with one netrc credential). An older
+  plugin reads `NETRC`: right for one netrc
+  credential, and for two it refuses the host as covered twice (fails
+  closed). A newer plugin on an older host sees the field absent and reads
+  `NETRC`, which that host never merges. No plugin must be rebuilt.
 - **0.22.0** (break, layout and wire) — every error crosses the seam as its
   chain's frames, never as joined text, and a host callback's cancel or cycle
   stays typed (E10):
@@ -293,11 +305,11 @@ skipped in silence.
     `QueryOutcome`, `StatesOutcome`) are `{ ok, error, <payload> }`, their
     `cycle`, `cancelled` and `message` fields gone: `error` (`SVec<u8>`,
     empty when `ok`) is a protobuf-encoded `Error`, decoded as any wire
-    error is, so a cycle (with its path) and a cancel cross as themselves.
-    A host diagnostic is not sent typed through a callback: the guest names
-    the callback in a diagnostic of its own, with the host's chain as its
-    causes. A cycle whose path is not kept is one through the asked address
-    for `note_dep` / `result`.
+    error is, so a cycle (with the host's whole ring as its path) and a
+    cancel cross as themselves. A host diagnostic is not sent typed through
+    a callback: the guest names the callback in a diagnostic of its own,
+    with the host's chain as its causes. A cycle whose path is not kept is
+    one through the asked address for `note_dep` / `result`.
   - The supervisor's `track`, `untrack` and `register_fuse_root` reply with
     an encoded `Error` (`SVec<u8>`, empty on success), and a runner's
     `PrepareReply::Err` / `RunnerReply::Err` carry an encoded `Error` (its

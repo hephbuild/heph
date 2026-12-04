@@ -144,7 +144,7 @@ async fn why_in(engine: &Arc<Engine>, cwd: &Path, paths: &[&str]) -> anyhow::Res
 
 async fn validate(engine: &Arc<Engine>) -> CodegenFindings {
     let rs = engine.new_state();
-    codegen_findings(engine, &rs, engine.root()).await
+    codegen_findings(engine, &rs, engine.root(), false).await
 }
 
 /// The exit code the CLI ends with: the report's, or 2 for an error (through

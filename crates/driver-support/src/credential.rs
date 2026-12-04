@@ -177,6 +177,7 @@ mod tests {
             env: BTreeMap::new(),
             path_prefix: vec![],
             redact: vec![],
+            netrc: None,
         }
     }
 

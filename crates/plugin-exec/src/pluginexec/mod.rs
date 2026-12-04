@@ -1,5 +1,6 @@
 mod entrypoint_mode;
 mod filterenv;
+mod not_found;
 mod spec;
 
 use anyhow::Context;
@@ -1064,6 +1065,14 @@ fn spec_path_to_target_path(
     pkg: &hmodel::htpkg::PkgBuf,
     codegen: &CodegenMode,
 ) -> anyhow::Result<Path> {
+    // The join would re-root `/tmp/o` to `<pkg>/tmp/o`, which the run never
+    // writes, and the target failed only after running, on an `lstat` (OPT-27).
+    if raw.starts_with('/') {
+        anyhow::bail!(
+            "{} is absolute; outputs are relative to the package",
+            hcore::htvalue::quote_str(raw)
+        );
+    }
     let content = spec::path_content(raw, pkg.as_str())
         .with_context(|| format!("resolving output path {raw:?} in package {pkg}"))?;
     Ok(Path {
@@ -2039,14 +2048,16 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
 }
 
 impl Driver {
-    /// The PATH injected into target processes, formatted for both the child's
-    /// env and the spawn-failure diagnostic. Empty `search_path` falls back to
-    /// a hardcoded default.
-    fn sandbox_path_display(&self) -> String {
-        if self.search_path.is_empty() {
-            "the target's tools and heph's builtin utilities".to_string()
-        } else {
-            self.search_path.join(":")
+    /// What `def`'s PATH holds besides its tools, as the not-found hint says
+    /// it. `caller_path`: the run sits on a caller's environment.
+    fn path_env(&self, def: &TargetDef, caller_path: bool) -> not_found::PathEnv {
+        not_found::PathEnv {
+            // Materialized before the spawn already; an error there failed
+            // the run before it got here.
+            coreutils: matches!(self.coreutils_dir(), Ok(Some(_))),
+            search_path: self.search_path.join(":"),
+            runner: def.runner.as_ref().map(|t| t.r#ref.format()),
+            caller_path,
         }
     }
 
@@ -2276,15 +2287,12 @@ impl Driver {
             for input in inputs {
                 if let Some(m) = dep_members_of(&input.origin_id).next() {
                     let list_path = m.require_list_path()?;
-                    let managed_list_f = std::fs::File::open(list_path).with_context(|| {
-                        format!(
-                            "open dep list file {:?} (origin_id={})",
-                            list_path, input.origin_id
-                        )
-                    })?;
+                    // Never the list's path: its name carries the origin id (O1).
+                    let managed_list_f = std::fs::File::open(list_path)
+                        .with_context(|| format!("open the dep list of {}", input.r#ref))?;
                     for line in std::io::BufReader::new(managed_list_f).lines() {
-                        let line = line
-                            .with_context(|| format!("read line from dep list {:?}", list_path))?;
+                        let line =
+                            line.with_context(|| format!("read the dep list of {}", input.r#ref))?;
                         if line.is_empty() {
                             continue;
                         }
@@ -2393,16 +2401,14 @@ impl Driver {
                         }
                     }
                     let list_path = m.require_list_path()?;
+                    // Never the list's path: its name carries the origin id (O1).
                     let list_f = std::fs::File::open(list_path).with_context(|| {
-                        format!(
-                            "open tool list {:?} (group={group}, origin_id={})",
-                            list_path, input.origin_id
-                        )
+                        format!("open the tool list of {} (group={group})", input.r#ref)
                     })?;
                     let mut any = false;
                     for line in std::io::BufReader::new(list_f).lines() {
-                        let file_path = line
-                            .with_context(|| format!("read line from tool list {:?}", list_path))?;
+                        let file_path =
+                            line.with_context(|| format!("read the tool list of {}", input.r#ref))?;
                         if file_path.is_empty() {
                             continue;
                         }
@@ -2446,7 +2452,7 @@ impl Driver {
                             .with_context(|| format!("copy tool {file_path:?} -> {bin_path:?}"))?;
                     }
                     if !any {
-                        anyhow::bail!("tool '{}' produced no files", input.origin_id);
+                        anyhow::bail!("tool {} produced no files", input.r#ref);
                     }
                     roots.extend(
                         candidates
@@ -2747,20 +2753,20 @@ impl Driver {
                         ""
                     },
                 )
-            } else if e.kind() == std::io::ErrorKind::NotFound && has_base_env {
-                anyhow::anyhow!(
-                    "spawn child process {program:?}{via}: {e} — not found on the run's PATH \
-                     (the target's tools, then the caller's PATH, then heph's builtin \
-                     utilities). Declare it as a tool, call it by absolute path, or put it on \
-                     your PATH. Also check that the working directory {cwd:?} exists.",
-                    cwd = spawned_as.cwd,
-                )
             } else if e.kind() == std::io::ErrorKind::NotFound {
-                anyhow::anyhow!(
-                    "spawn child process {program:?}{via}: {e} — not found on the target's PATH ({path}). A target sees only what it declares as a tool plus heph's builtin utilities; the host's directories are deliberately not there, so a program on your interactive PATH is still missing here. Declare it as a tool, call it by absolute path, or name the directories back with the driver's `path` option in .hephconfig. Also check that the working directory {cwd:?} exists.",
-                    path = self.sandbox_path_display(),
-                    cwd = spawned_as.cwd,
-                )
+                // RUN-07: the program, when it is a word looked up on PATH
+                // and not a runner's wrapper, gets the `declare_tool` hint; the cwd is
+                // named only when it is in fact missing.
+                let (message, hint) = not_found::spawn_not_found(
+                    &not_found::SpawnFailed {
+                        program,
+                        via: &via,
+                        error: &e,
+                        cwd: &spawned_as.cwd,
+                    },
+                    &self.path_env(def, has_base_env),
+                );
+                hplugin::error::RunHints::error(message, hint.into_iter().collect())
             } else {
                 anyhow::Error::new(e).context(format!("spawn child process {program:?}{via}"))
             }
@@ -3840,6 +3846,17 @@ mod tests {
             err.to_string().contains("resolving output path"),
             "got {err}"
         );
+
+        // An absolute path is refused, not re-rooted into the package (OPT-27),
+        // and the refusal says only that: no relative form is guessed, even
+        // for one that starts with the package's path.
+        for abs in ["/tmp/o", "/tmp/", "/tmp/*.o", "/a/b/rest/gen/x.txt"] {
+            let err = spec_path_to_target_path(abs, &pkg, &CodegenMode::None).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("\"{abs}\" is absolute; outputs are relative to the package"),
+            );
+        }
     }
 
     /// A package whose path holds `[ ] * ?` (Next.js `app/[slug]`): the kind
@@ -6635,13 +6652,28 @@ bash apply_transitive: fe449c83c9d9db5e
     }
 
     fn make_tool_target_def(run: Vec<String>, origin_id: &str, group: &str) -> EngineTargetDef {
+        make_tool_target_def_of(
+            run,
+            origin_id,
+            group,
+            hplugin::driver::TargetAddr::default(),
+        )
+    }
+
+    /// [`make_tool_target_def`] whose tool input declares `tool`.
+    fn make_tool_target_def_of(
+        run: Vec<String>,
+        origin_id: &str,
+        group: &str,
+        tool: hplugin::driver::TargetAddr,
+    ) -> EngineTargetDef {
         EngineTargetDef {
             raw_def: Arc::new(TargetDef {
                 run: run.into_iter().map(D::new).collect(),
                 tool_group_inputs: BTreeMap::from([(
                     group.to_string(),
                     vec![Input {
-                        r#ref: hplugin::driver::TargetAddr::default(),
+                        r#ref: tool,
                         origin: InputOrigin::Unspecified,
                         mode: InputMode::Tool,
                         origin_id: origin_id.to_string(),
@@ -6694,6 +6726,54 @@ bash apply_transitive: fe449c83c9d9db5e
             bin_tool.symlink_metadata()?.file_type().is_symlink(),
             "bin/mytool should be a symlink"
         );
+        Ok(())
+    }
+
+    /// O1: a tool that staged no files is named by the address the target
+    /// declared, never by its internal origin id.
+    #[tokio::test]
+    async fn a_tool_with_no_files_is_named_by_its_address() -> anyhow::Result<()> {
+        const PLANTED: &str = "tool|o1-origin|0";
+        // An empty list, then none at all.
+        for listed in [true, false] {
+            let driver = Driver::new_exec();
+            let ctoken = StdCancellationToken::new();
+            let tmp = tempfile::tempdir()?;
+            let tool_path = make_tool_binary(tmp.path(), "mytool", "true")?;
+            let managed_input = make_tool_managed_input(PLANTED, &tool_path, tmp.path())?;
+            let list_path = managed_input.list_path.clone().context("a list file")?;
+            if listed {
+                std::fs::write(&list_path, "")?;
+            } else {
+                std::fs::remove_file(&list_path)?;
+            }
+            let target_def = make_tool_target_def_of(
+                vec!["true".to_string()],
+                PLANTED,
+                "",
+                hplugin::driver::TargetAddr::parse("//tools:cc", &hmodel::htpkg::PkgBuf::from(""))?,
+            );
+
+            let request_id = "test".to_string();
+            let req = RunRequest::new(&request_id, &target_def, tmp.path());
+            let err = driver
+                .run(
+                    ManagedRunRequest {
+                        sandbox_dir: tmp.path().to_path_buf(),
+                        sandbox_ws_dir: tmp.path().to_path_buf(),
+                        sandbox_pkg_dir: tmp.path().to_path_buf(),
+                        request: req,
+                        inputs: vec![managed_input],
+                    },
+                    &ctoken,
+                )
+                .await
+                .err()
+                .context("a tool with no files fails the run")?;
+            let said = format!("{err:#}");
+            assert!(said.contains("//tools:cc"), "{said}");
+            assert!(!said.contains("o1-origin"), "{said}");
+        }
         Ok(())
     }
 
