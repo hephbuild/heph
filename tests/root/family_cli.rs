@@ -11,10 +11,13 @@ use std::process::{Command, Output, Stdio};
 
 const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n";
 
-/// `fam` is a family: `test` is required and has no default.
+/// `fam` is a family: `test` is required and has no default. `dflt` is not:
+/// its `test` has a default.
 const BUILD: &str = r#"
 target(name = "fam", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
     params = {"test": heph.core.param()}, attach = ["a_test.go"])
+target(name = "dflt", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
+    params = {"test": heph.core.param(default = "x")})
 "#;
 
 /// Text that only an error chain carries: a frame naming a stage of
@@ -80,6 +83,47 @@ fn inspect_on_a_family_prints_the_family_diagnostic() {
         );
         for frame in FRAMES {
             assert!(!stderr.contains(frame), "chain frame `{frame}`\n{what}");
+        }
+    }
+}
+
+/// An address its params refuse (`ParamError`: an undeclared arg, a value
+/// that is not a param value) prints the refusal's diagnostic and its hint,
+/// from a read and from `heph run` alike, and exits 1 with no chain frame.
+#[test]
+fn a_refused_param_prints_its_diagnostic() {
+    let ws = workspace();
+    // Each address, the headline it gets, and the hint under it.
+    let cases: [(&str, &str, &str); 2] = [
+        (
+            "//p:dflt@goos=linux",
+            "//p:dflt@goos=linux: `goos` is not a param of this target; it declares `test`",
+            "heph run --param test=<value> //p:dflt",
+        ),
+        (
+            "//p:dflt@test=-x",
+            "param `test`: `-x` is not a param value: it starts with `-`",
+            "no `${`, and no leading `-`",
+        ),
+    ];
+    for (addr, headline, hint) in cases {
+        for verb in [&["inspect", "spec"][..], &["inspect", "def"], &["run"]] {
+            let args: Vec<&str> = verb.iter().copied().chain([addr]).collect();
+            let out = run(ws.path(), &args);
+            let what = describe(&args, &out);
+            assert_eq!(out.status.code(), Some(1), "{what}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(headline), "{what}");
+            assert!(stderr.contains(hint), "{what}");
+            // Said once: the value rule is not repeated by the chain under it.
+            assert_eq!(
+                stderr.matches("is not a param value").count(),
+                usize::from(addr.ends_with("-x")),
+                "{what}"
+            );
+            for frame in FRAMES {
+                assert!(!stderr.contains(frame), "chain frame `{frame}`\n{what}");
+            }
         }
     }
 }

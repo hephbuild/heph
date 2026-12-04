@@ -8095,7 +8095,8 @@ impl Engine {
             // The schema lookup is the deferred walk's (`deferred_refs`).
             let spec = crate::engine::params::apply(spec, meta.as_deref(), |driver| {
                 self.drivers_by_name.get(driver).map(|d| d.driver.schema())
-            })?;
+            })
+            .map_err(crate::engine::params::refused)?;
 
             return anyhow::Ok(Arc::new(EngineTargetSpec {
                 spec: Arc::new(spec),

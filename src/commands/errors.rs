@@ -1046,10 +1046,12 @@ pub(crate) fn render_anyhow_in(
         return Some(out);
     }
     // A family the address leaves unbound (I2), refused by a read that needs
-    // its def (`inspect deps|def|hashin`): its diagnostic's headline and its
-    // hints (`--param`, the attach files), as a missing target's, never the
-    // chain it rides.
-    if crate::engine::refusal::<crate::engine::FamilyUnbound>(e).is_some()
+    // its def (`inspect deps|def|hashin`), or an address or config its
+    // params refuse (I3, I4): its diagnostic's headline and its hints
+    // (`--param`, the attach files, the value rules), as a missing
+    // target's, never the chain it rides.
+    if (crate::engine::refusal::<crate::engine::FamilyUnbound>(e).is_some()
+        || crate::engine::refusal::<crate::engine::ParamError>(e).is_some())
         && let Some(d) = hplugin::diagnostic::find_diagnostic(e)
     {
         let mut out = format!("error: {}\n", message(&d.message, &ctx.redact, rel));
