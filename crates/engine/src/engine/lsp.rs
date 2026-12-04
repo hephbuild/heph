@@ -5,17 +5,14 @@
 //! and the first of those takes `self: Arc<Self>` while the trait hands out
 //! `&self`. The wrapper holds the `Arc`.
 
-use crate::engine::{
-    Discovery, Engine, ExplainReason, FileTargets, FileTargetsRefused, Gaps, Skipped,
-};
+use crate::engine::{Discovery, Engine, FileTargets, FileTargetsRefused, FileView, Gaps};
 use anyhow::Context as _;
 use futures::TryStreamExt as _;
-use hattach::ScanSkip;
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
 use hmodel::htpkg::PkgBuf;
 use hplugin::function::FunctionRegistry;
-use hplugin::lsp::{FileTargetsAnswer, FileTargetsError, FileTargetsQuery, ListedTarget, row_json};
+use hplugin::lsp::{FileTargetsAnswer, FileTargetsError, FileTargetsQuery, ListedTarget};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -159,7 +156,9 @@ impl hplugin::lsp::LspEngine for EngineLsp {
         ));
         match found {
             Ok(found) => Ok(FileTargetsAnswer {
-                json: file_targets_json(&found),
+                json: file_targets_json(&found)
+                    .context("rendering the attached targets")
+                    .map_err(FileTargetsError::Failed)?,
                 rows: found.rows,
             }),
             Err(e) => match e.downcast_ref::<FileTargetsRefused>() {
@@ -178,120 +177,9 @@ impl hplugin::lsp::LspEngine for EngineLsp {
     }
 }
 
-/// `heph inspect file --json` and `heph/fileTargets`: one rendering of
-/// [`FileTargets`], each row through [`hplugin::lsp::row_json`], so the CLI
-/// and the editor return the same document for the same bytes (I8). Lines are
-/// 1-based; an optional field is always present, as `null` when unset. Add
-/// fields; never change one.
-pub fn file_targets_json(found: &FileTargets) -> serde_json::Value {
-    let rows: Vec<serde_json::Value> = found.rows.iter().map(row_json).collect();
-    let skipped: Vec<serde_json::Value> = found.skipped.iter().map(skipped_json).collect();
-    let explain = found.explain.as_ref().map(|x| {
-        let targets: Vec<serde_json::Value> = x
-            .targets
-            .iter()
-            .map(|t| {
-                let rows = match t.reason {
-                    ExplainReason::Attached { rows } => Some(rows),
-                    _ => None,
-                };
-                serde_json::json!({
-                    "addr": t.addr.to_string(),
-                    "reason": t.reason.code(),
-                    "rows": rows,
-                })
-            })
-            .collect();
-        let patterns: Vec<serde_json::Value> = x
-            .patterns
-            .iter()
-            .map(|p| serde_json::json!({ "pattern": &*p.pattern, "matches": p.matches }))
-            .collect();
-        serde_json::json!({
-            "owners": x.owners.iter().map(|p| format!("//{p}")).collect::<Vec<_>>(),
-            "targets": targets,
-            "patterns": patterns,
-        })
-    });
-    serde_json::json!({
-        "file": &found.file,
-        "line": found.line,
-        "rows": rows,
-        "skipped": skipped,
-        "with_entries": found.with_entries,
-        "explain": explain,
-    })
-}
-
-/// One `skipped` entry: its stable `reason` code, and what it is about.
-fn skipped_json(s: &Skipped) -> serde_json::Value {
-    let (addr, package, provider, error, line, pattern, param) = match s {
-        Skipped::ListFailed {
-            package,
-            provider,
-            error,
-        } => (
-            None,
-            Some(format!("//{package}")),
-            Some(provider.clone()),
-            Some(format!("{error:#}")),
-            None,
-            None,
-            None,
-        ),
-        Skipped::GetFailed { addr, error } => (
-            Some(addr.to_string()),
-            None,
-            None,
-            Some(format!("{error:#}")),
-            None,
-            None,
-            None,
-        ),
-        Skipped::FactsUnknownCap { addr, .. } => {
-            (Some(addr.to_string()), None, None, None, None, None, None)
-        }
-        Skipped::Scan { addr, skip } => {
-            let addr = addr.as_ref().map(ToString::to_string);
-            match skip {
-                ScanSkip::PatternTooLarge { pattern, .. } => (
-                    addr,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(pattern.to_string()),
-                    None,
-                ),
-                ScanSkip::PatternInvalid { pattern, error, .. } => (
-                    addr,
-                    None,
-                    None,
-                    Some(error.to_string()),
-                    None,
-                    Some(pattern.to_string()),
-                    None,
-                ),
-                ScanSkip::ValueUnaddressable { line, param, .. } => {
-                    (addr, None, None, None, *line, None, Some(param.to_string()))
-                }
-                ScanSkip::LineTooLong { first_line, .. } => {
-                    (addr, None, None, None, Some(*first_line), None, None)
-                }
-                ScanSkip::FileTooLarge { .. }
-                | ScanSkip::Binary
-                | ScanSkip::MatchesTruncated { .. } => (addr, None, None, None, None, None, None),
-            }
-        }
-    };
-    serde_json::json!({
-        "reason": s.code(),
-        "addr": addr,
-        "package": package,
-        "provider": provider,
-        "error": error,
-        "line": line,
-        "pattern": pattern,
-        "param": param,
-    })
+/// `heph inspect file --json` and `heph/fileTargets`: [`FileTargets`] through
+/// [`FileView`], the one rendering, so the CLI and the editor return the same
+/// document for the same bytes (I8).
+pub fn file_targets_json(found: &FileTargets) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(FileView::from(found))
 }

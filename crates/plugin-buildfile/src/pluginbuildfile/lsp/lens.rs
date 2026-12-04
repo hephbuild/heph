@@ -30,22 +30,27 @@ pub(crate) const LENS_WAIT: Duration = Duration::from_millis(50);
 
 /// The lens for one row: at its line (a file row at the top), titled with its
 /// doc title, running [`RUN_COMMAND`] with the row as `heph/fileTargets`
-/// returns it.
-pub(crate) fn code_lens(row: &Row) -> CodeLens {
+/// returns it. `None`, logged, if the row does not render as JSON.
+pub(crate) fn code_lens(row: &Row) -> Option<CodeLens> {
     let line = match row.at {
         At::File => 0,
         At::Line { line } | At::Symbol { line, .. } => line.saturating_sub(1),
     };
     let at = Position::new(line, 0);
-    CodeLens {
+    let argument = row_json(row)
+        .inspect_err(|error| {
+            tracing::warn!(addr = %row.addr, %error, "lsp: rendering a lens's row failed");
+        })
+        .ok()?;
+    Some(CodeLens {
         range: Range::new(at, at),
         command: Some(Command {
             title: row.title.to_string(),
             command: RUN_COMMAND.to_string(),
-            arguments: Some(vec![row_json(row)]),
+            arguments: Some(vec![argument]),
         }),
         data: None,
-    }
+    })
 }
 
 /// The lenses of the open files, resolved off the loop.

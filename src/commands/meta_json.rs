@@ -2,7 +2,7 @@
 //! `debug`), shared by `query --json`'s opt-in fields and `inspect file`'s
 //! rows, so the two print one shape (docs/ATTACH.md).
 
-use hattach::{DebugSpec, Doc, TargetMeta};
+use hattach::{Doc, TargetMeta};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -45,25 +45,8 @@ pub struct AttachView {
     pub bind: BTreeMap<String, String>,
 }
 
-/// `debug = {...}`: what a client attaches with, and the param naming the
-/// port.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
-pub struct DebugView {
-    /// Opaque to heph (I10): the client maps it to an attach configuration.
-    pub protocol: String,
-    /// The optional param that sets the port; a debug lens adds
-    /// `--param <port_param>=N`.
-    pub port_param: String,
-}
-
-impl From<&DebugSpec> for DebugView {
-    fn from(d: &DebugSpec) -> Self {
-        Self {
-            protocol: d.protocol.to_string(),
-            port_param: d.port.as_str().to_owned(),
-        }
-    }
-}
+/// `debug = {...}`: the rendering `inspect file`'s rows use too.
+pub use hplugin::lsp::DebugView;
 
 /// `meta`'s doc, or null.
 pub fn doc(meta: Option<&TargetMeta>) -> Option<DocView> {
