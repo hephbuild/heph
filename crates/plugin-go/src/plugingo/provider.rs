@@ -4365,6 +4365,65 @@ mod tests {
         };
     }
 
+    /// The test executor's stdlib listings are served from the on-disk cache
+    /// once listed, keyed so another platform or tag set never shares an entry.
+    #[tokio::test]
+    async fn stdlib_go_list_is_served_from_the_cache_and_keyed_on_factors() {
+        use crate::plugingo::pkg_analysis::{
+            go_list_stdout, run_go_list_stdlib_cached, stdlib_cache,
+        };
+        require_go!();
+        // A tag set no other test uses, so this test owns its entries.
+        let factors = Factors {
+            goos: current_goos(),
+            goarch: current_goarch(),
+            build_tags: vec!["heph_stdlib_cache_test".to_string()],
+            ..Default::default()
+        };
+        let entry = stdlib_cache::entry("errors", &factors).expect("cache available");
+        drop(std::fs::remove_file(&entry));
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+
+        let listed = run_go_list_stdlib_cached("errors", &factors, dir.path())
+            .await
+            .expect("list errors");
+        assert!(listed.contains_key("errors"), "{:?}", listed.keys());
+        assert!(entry.exists(), "the listing was not cached at {entry:?}");
+
+        // Swap another package's listing into the entry: reading it back
+        // proves the second call never ran `go list`.
+        let other = go_list_stdout("unicode/utf8", &factors, dir.path())
+            .await
+            .expect("list unicode/utf8");
+        std::fs::write(&entry, other).expect("overwrite entry");
+        let cached = run_go_list_stdlib_cached("errors", &factors, dir.path())
+            .await
+            .expect("cached errors");
+        assert!(cached.contains_key("unicode/utf8"), "{:?}", cached.keys());
+        std::fs::remove_file(&entry).expect("remove entry");
+
+        let other_arch = Factors {
+            goarch: if factors.goarch == "arm64" {
+                "amd64"
+            } else {
+                "arm64"
+            }
+            .to_string(),
+            ..factors.clone()
+        };
+        let no_tags = Factors {
+            build_tags: vec![],
+            ..factors.clone()
+        };
+        for key in [
+            stdlib_cache::entry("errors", &other_arch),
+            stdlib_cache::entry("errors", &no_tags),
+            stdlib_cache::entry("io", &factors),
+        ] {
+            assert_ne!(key.as_ref(), Some(&entry));
+        }
+    }
+
     // --- Test executor that resolves _golist by running go list directly ---
 
     struct GoListTestExecutor {
@@ -4479,7 +4538,16 @@ mod tests {
                 };
 
                 // Run go list (no -deps) for just this package
-                let packages = run_go_list(&import_path, &factors, &run_dir).await?;
+                let packages = if matches!(&*kind, GoPackageKind::Stdlib { .. }) {
+                    crate::plugingo::pkg_analysis::run_go_list_stdlib_cached(
+                        &import_path,
+                        &factors,
+                        &run_dir,
+                    )
+                    .await?
+                } else {
+                    run_go_list(&import_path, &factors, &run_dir).await?
+                };
                 // `-test` returns multiple variants; pick the canonical entry whose
                 // ImportPath matches the request.
                 let pkg = packages.get(&import_path).cloned().ok_or_else(|| {
