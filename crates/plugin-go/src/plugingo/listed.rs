@@ -30,6 +30,8 @@ pub(crate) const FORMAT_CHECK: &[&str] = &["go-format-check", "format-check"];
 pub(crate) const DRIVER_GOLIST: &str = "go.golist";
 /// A first- or third-party library compile.
 pub(crate) const DRIVER_COMPILE: &str = "go.compile";
+/// A binary link or a test-binary link, in-process.
+pub(crate) const DRIVER_LINK: &str = "go.link";
 /// The stdlib build, a binary link, a test-binary link, and a test run with a
 /// `pre_run`.
 pub(crate) const DRIVER_BASH: &str = "bash";
