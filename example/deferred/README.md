@@ -87,5 +87,5 @@ carried composes from a `pass_env` producer plus `${read:}` — which keeps the
 variable's *name* in the cache key and gives `inspect deps` something to say.
 
 See `docs/DEFERRED_VALUES.md` for the mechanism, the two hashes, and the
-config-or-credential test that decides which of these two features a value belongs
-to.
+config, label or credential test that decides which of `${read:}`,
+`${runtime_read:}` or a credential a value belongs to.
