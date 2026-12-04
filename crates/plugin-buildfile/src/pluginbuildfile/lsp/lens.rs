@@ -94,6 +94,11 @@ struct Slot {
     /// A request was answered with rows that are not the current text's:
     /// refresh when they land.
     owed: bool,
+    /// The file was closed while a worker resolved it: the worker drops the
+    /// slot once it has nothing left to resolve, unless the file is asked
+    /// about again first. Without it the slot outlives the file, and every
+    /// invalidation resolves a buffer nobody has open.
+    closed: bool,
 }
 
 struct Answer {
@@ -142,6 +147,8 @@ impl Lenses {
         let mut slots = self.slots();
         let generation = slots.generation;
         let slot = slots.by_file.entry(file.to_string()).or_default();
+        // Asked about again: open, whatever a close said meanwhile.
+        slot.closed = false;
         if let Some(rows) = slot.current(&text, generation) {
             return Arc::clone(rows);
         }
@@ -187,6 +194,9 @@ impl Lenses {
         slots.generation += 1;
         let mut start = Vec::new();
         for (file, slot) in &mut slots.by_file {
+            if slot.closed {
+                continue;
+            }
             // The newest text this file was asked about: one still waiting,
             // else the one resolving now, else the last answered.
             if slot.wanted.is_none() {
@@ -210,11 +220,20 @@ impl Lenses {
         }
     }
 
-    /// `file` was closed: its rows are no longer worth keeping.
+    /// `file` was closed: its rows are no longer worth keeping. A slot a
+    /// worker is resolving is the worker's to drop when it is done.
     pub(crate) fn forget(&self, file: &str) {
         let mut slots = self.slots();
-        if slots.by_file.get(file).is_some_and(|s| !s.running) {
-            slots.by_file.remove(file);
+        match slots.by_file.get_mut(file) {
+            Some(slot) if slot.running => {
+                slot.closed = true;
+                slot.wanted = None;
+                slot.owed = false;
+            }
+            Some(_) => {
+                slots.by_file.remove(file);
+            }
+            None => {}
         }
     }
 
@@ -244,13 +263,19 @@ impl Lenses {
                 let (text, generation) = {
                     let mut slots = lock(&state);
                     let generation = slots.generation;
-                    let slot = slots.by_file.entry(file.clone()).or_default();
+                    // Only this worker removes a running slot.
+                    let Some(slot) = slots.by_file.get_mut(&file) else {
+                        return;
+                    };
                     slot.in_flight = slot.wanted.take().map(|t| (t, generation));
                     match &slot.in_flight {
                         Some((text, _)) => (Arc::clone(text), generation),
                         None => {
                             slot.running = false;
                             let owed = std::mem::take(&mut slot.owed);
+                            if slot.closed {
+                                slots.by_file.remove(&file);
+                            }
                             drop(slots);
                             if owed {
                                 refresh();
@@ -275,16 +300,184 @@ impl Lenses {
                     }
                 };
                 let mut slots = lock(&state);
-                let slot = slots.by_file.entry(file.clone()).or_default();
-                slot.in_flight = None;
-                slot.answer = Some(Answer {
-                    text,
-                    generation,
-                    rows,
-                });
+                if let Some(slot) = slots.by_file.get_mut(&file) {
+                    slot.in_flight = None;
+                    slot.answer = Some(Answer {
+                        text,
+                        generation,
+                        rows,
+                    });
+                }
                 drop(slots);
                 state.landed.notify_all();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Lenses;
+    use hplugin::config::Options;
+    use hplugin::driver::DriverSchema;
+    use hplugin::function::FunctionRegistry;
+    use hplugin::lsp::{At, FileTargetsAnswer, FileTargetsError, FileTargetsQuery, LspEngine, Row};
+    use hplugin::provider::StateSchema;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    const FILE: &str = "go/pay/charge_test.go";
+
+    /// An engine whose `file_targets` counts its calls, blocks while gated
+    /// and answers one row.
+    #[derive(Default)]
+    struct Fake {
+        root: PathBuf,
+        calls: AtomicUsize,
+        /// Closed while `true`.
+        gated: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Fake {
+        fn gate(&self) {
+            *self.gated.lock().expect("gate") = true;
+        }
+
+        fn release(&self) {
+            *self.gated.lock().expect("gate") = false;
+            self.opened.notify_all();
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl LspEngine for Fake {
+        fn root(&self) -> &Path {
+            &self.root
+        }
+        fn function_registry(&self) -> Arc<FunctionRegistry> {
+            Arc::default()
+        }
+        fn driver_schema(&self, _name: &str) -> Option<DriverSchema> {
+            None
+        }
+        fn driver_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn provider_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn provider_state_schema(&self, _name: &str) -> Option<StateSchema> {
+            None
+        }
+        fn provider_options(&self, _name: &str) -> Options {
+            Options::default()
+        }
+        fn list_packages(&self, _prefix: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn list_targets(&self, _package: &str) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn file_targets(
+            &self,
+            query: FileTargetsQuery,
+        ) -> Result<FileTargetsAnswer, FileTargetsError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut gated = self.gated.lock().expect("gate");
+            while *gated {
+                gated = self.opened.wait(gated).expect("gate");
+            }
+            drop(gated);
+            let row = Row {
+                addr: hmodel::htaddr::parse_addr("//go/pay:test").expect("addr"),
+                title: Arc::from("Run test"),
+                doc: Arc::from(""),
+                at: At::File,
+                argv: vec!["heph".to_string(), "run".to_string()],
+                cwd: self.root.clone(),
+                entrypoint: true,
+                cached: false,
+                debug: None,
+            };
+            Ok(FileTargetsAnswer {
+                rows: vec![row],
+                json: serde_json::json!({"file": query.file}),
+            })
+        }
+    }
+
+    /// Lenses over a fresh [`Fake`] that wait `wait` for their rows.
+    fn lenses(wait: Duration) -> (Lenses, Arc<Fake>, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let engine = Arc::new(Fake::default());
+        let lenses = Lenses::new(
+            Arc::clone(&engine) as Arc<dyn LspEngine>,
+            rt.handle().clone(),
+            wait,
+            Arc::new(|| {}),
+        );
+        (lenses, engine, rt)
+    }
+
+    fn text(s: &str) -> Arc<[u8]> {
+        Arc::from(s.as_bytes())
+    }
+
+    /// Whether `cond` holds within 10s.
+    fn eventually(cond: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cond()
+    }
+
+    fn slots(lenses: &Lenses) -> usize {
+        lenses.slots().by_file.len()
+    }
+
+    /// A file closed while its worker resolves is dropped once the worker
+    /// is done, so no later invalidation resolves a buffer nobody has open;
+    /// asked about again before then, it stays.
+    #[test]
+    fn closed_mid_resolution_is_dropped_by_its_worker() {
+        let (lenses, engine, _rt) = lenses(Duration::from_millis(10));
+        engine.gate();
+        assert!(
+            lenses.rows(FILE, text("one")).is_empty(),
+            "the wait ran out"
+        );
+        assert!(eventually(|| engine.calls() == 1));
+        lenses.forget(FILE);
+        assert_eq!(slots(&lenses), 1, "the worker still owns it");
+        engine.release();
+        assert!(
+            eventually(|| slots(&lenses) == 0),
+            "the closed file's slot outlived its worker"
+        );
+        lenses.invalidate();
+        assert_eq!(slots(&lenses), 0);
+        assert_eq!(engine.calls(), 1, "a closed file was resolved again");
+
+        // Closed, then opened again before the worker is done: kept.
+        engine.gate();
+        assert!(lenses.rows(FILE, text("two")).is_empty());
+        assert!(eventually(|| engine.calls() == 2));
+        lenses.forget(FILE);
+        assert!(lenses.rows(FILE, text("two")).is_empty(), "still in flight");
+        engine.release();
+        assert!(eventually(|| lenses.rows(FILE, text("two")).len() == 1));
+        assert_eq!(slots(&lenses), 1);
     }
 }
