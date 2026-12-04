@@ -218,6 +218,7 @@ one `skipped (<code>): …` line each on stderr, or the `skipped` list under
 | `list_failed` | a package consulted did not list (a BUILD file that does not evaluate) |
 | `get_failed` | a candidate target did not resolve |
 | `facts_unknown_cap` | over 256 targets had to be resolved to learn their entries |
+| `rows_truncated` | over 10,000 rows over every target (each target's matches are capped, not their sum): the first 10,000 are kept, and `--explain` still counts every target's |
 
 `heph inspect file --json` prints `{file, line, rows, skipped, with_entries,
 explain}`. Each row has `addr`, `target` (`{package, name, args}`), `title`,

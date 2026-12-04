@@ -80,6 +80,7 @@ pub enum SkipReason {
     ListFailed,
     GetFailed,
     FactsUnknownCap,
+    RowsTruncated,
 }
 
 #[derive(Debug, Clone, Serialize, output::Shape)]
@@ -155,6 +156,7 @@ impl From<&Skipped> for SkippedRow {
                 row.reason = SkipReason::FactsUnknownCap;
                 row.addr = Some(addr.clone());
             }
+            Skipped::RowsTruncated { .. } => row.reason = SkipReason::RowsTruncated,
             Skipped::Scan { addr, skip } => {
                 row.addr = addr.clone();
                 row.reason = match skip {
@@ -282,6 +284,7 @@ mod tests {
                 addr: addr.clone(),
                 cap: 256,
             },
+            Skipped::RowsTruncated { kept: 1 },
             Skipped::Scan {
                 addr: None,
                 skip: ScanSkip::FileTooLarge { size: 1 },

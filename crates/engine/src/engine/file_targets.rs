@@ -39,6 +39,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// rest are skipped as `facts_unknown_cap`.
 pub const MAX_UNKNOWN_GETS: usize = 256;
 
+/// The most rows one call builds, over every target: one scan's worth
+/// ([`hattach::MAX_MATCHES`]). The scan caps each pattern's matches, not
+/// their sum over targets sharing them; the rest are skipped as
+/// `rows_truncated`.
+pub const MAX_ROWS: usize = hattach::MAX_MATCHES;
+
 /// How many owner packages [`FileTargetsCache`] keeps.
 pub const CACHE_PACKAGES: usize = 256;
 
@@ -86,6 +92,9 @@ pub enum Skipped {
     /// The scan placed fewer rows: for one target's entry (`addr`), or for
     /// the whole file (`None`).
     Scan { addr: Option<Addr>, skip: ScanSkip },
+    /// More than [`MAX_ROWS`] rows over every target; the first `kept`, in
+    /// scan order, are built.
+    RowsTruncated { kept: usize },
 }
 
 impl Skipped {
@@ -95,6 +104,7 @@ impl Skipped {
             Self::ListFailed { .. } => "list_failed",
             Self::GetFailed { .. } => "get_failed",
             Self::FactsUnknownCap { .. } => "facts_unknown_cap",
+            Self::RowsTruncated { .. } => "rows_truncated",
             Self::Scan { skip, .. } => skip.code(),
         }
     }
@@ -400,7 +410,11 @@ impl Engine {
                 skip,
             });
         }
+        // Each target's rows are capped by the scan, not their sum: past
+        // MAX_ROWS in all, a row is counted (explain) but not built.
         let mut placed: Vec<Vec<(At, Addr)>> = vec![Vec::new(); targets.len()];
+        let mut counted: Vec<usize> = vec![0; targets.len()];
+        let mut kept = 0usize;
         for row in expanded.rows {
             let Some((&t, target)) = owner_of
                 .get(row.entry)
@@ -408,10 +422,20 @@ impl Engine {
             else {
                 continue;
             };
+            if let Some(n) = counted.get_mut(t) {
+                *n += 1;
+            }
+            if kept == MAX_ROWS {
+                continue;
+            }
             let addr = bind_addr(&target.cand.listed.addr, &row.bind);
             if let Some(slot) = placed.get_mut(t) {
                 slot.push((row.at, addr));
+                kept += 1;
             }
+        }
+        if counted.iter().sum::<usize>() > kept {
+            out.skipped.push(Skipped::RowsTruncated { kept });
         }
 
         // The entrypoint flag: of the target, or of a family's first row.
@@ -442,9 +466,15 @@ impl Engine {
                 .collect()
                 .await;
 
-        for ((target, rows), probe) in targets.iter().zip(placed).zip(probes) {
+        for (((target, rows), probe), count) in targets.iter().zip(placed).zip(probes).zip(counted)
+        {
             let addr = &target.cand.listed.addr;
             let flags = match probe {
+                // Matched, and every row past the cap: attached, none shown.
+                None if count > 0 => {
+                    out.explain(addr, ExplainReason::Attached { rows: count });
+                    continue;
+                }
                 None => {
                     let reason = if target.applied == 0 {
                         ExplainReason::GlobNoMatch
@@ -469,7 +499,7 @@ impl Engine {
             let Some(meta) = target.resolved.meta.as_deref() else {
                 continue;
             };
-            out.explain(addr, ExplainReason::Attached { rows: rows.len() });
+            out.explain(addr, ExplainReason::Attached { rows: count });
             let title: Arc<str> = match &meta.doc {
                 Some(d) if !d.title().is_empty() => Arc::clone(d.title()),
                 _ => Arc::from(addr.name.as_str()),

@@ -37,7 +37,8 @@ pub mod discovery;
 pub mod file_targets;
 pub mod file_view;
 pub use file_targets::{
-    Explain, ExplainReason, ExplainTarget, FileTargets, FileTargetsRefused, PatternCount, Skipped,
+    Explain, ExplainReason, ExplainTarget, FileTargets, FileTargetsRefused, MAX_ROWS, PatternCount,
+    Skipped,
 };
 pub use file_view::FileView;
 pub mod params;

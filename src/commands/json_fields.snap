@@ -148,6 +148,7 @@ inspect file	skipped[].reason	"list_failed"	free	default
 inspect file	skipped[].reason	"matches_truncated"	free	default
 inspect file	skipped[].reason	"pattern_invalid"	free	default
 inspect file	skipped[].reason	"pattern_too_large"	free	default
+inspect file	skipped[].reason	"rows_truncated"	free	default
 inspect file	skipped[].reason	"value_unaddressable"	free	default
 inspect file	skipped[].reason	string	free	default
 inspect file	with_entries	number	free	default
