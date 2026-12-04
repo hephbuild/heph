@@ -951,16 +951,15 @@ fn runs_entries(engine: &Engine) -> std::collections::BTreeSet<std::ffi::OsStrin
 /// is not marked streamed.
 #[tokio::test]
 async fn tail_is_last_1000_of_1500_lines() -> anyhow::Result<()> {
-    let ws = hcore::fsutil::tempdir()?;
-    std::fs::create_dir_all(ws.path().join("p"))?;
-    std::fs::write(
-        ws.path().join("p").join("BUILD"),
+    let ws = crate::common::Workspace::new();
+    ws.write_build_file(
+        "p",
         r#"target(name = "f", driver = "bash", out = "f.txt", run = "for i in $(seq 1 1499); do echo line $i; done; sleep 0.5; echo to-stderr >&2; exit 3")"#,
-    )?;
-    let engine = engine(ws.path())?;
+    );
+    let engine = &ws.engine;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let rs = engine.new_state_with_events(false, Some(tx));
-    let res = Arc::clone(&engine)
+    let res = Arc::clone(engine)
         .result_addr(
             rs,
             &parse_addr("//p:f")?,
@@ -1018,19 +1017,18 @@ async fn tail_is_last_1000_of_1500_lines() -> anyhow::Result<()> {
 /// cache entry.
 #[tokio::test]
 async fn a_quiet_run_creates_no_live_file() -> anyhow::Result<()> {
-    let ws = hcore::fsutil::tempdir()?;
-    std::fs::create_dir_all(ws.path().join("p"))?;
-    std::fs::write(
-        ws.path().join("p").join("BUILD"),
+    let ws = crate::common::Workspace::new();
+    ws.write_build_file(
+        "p",
         r#"target(name = "q", driver = "bash", out = "q.txt", run = "printf q > q.txt")"#,
-    )?;
-    let engine = engine(ws.path())?;
-    result(&engine, "//p:q", &ResultOptions::default()).await?;
+    );
+    let engine = &ws.engine;
+    result(engine, "//p:q", &ResultOptions::default()).await?;
     assert!(
         !engine.home.join("runs").exists(),
         "a quiet run made no runs/ directory"
     );
-    assert_eq!(cached_log(&engine, "//p:q").await?, None);
+    assert_eq!(cached_log(engine, "//p:q").await?, None);
     Ok(())
 }
 
