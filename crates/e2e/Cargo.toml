@@ -34,6 +34,8 @@ hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }
 # `heph.go.build_addr` in-process, for the def-hash pin in `plugin_functions`.
 hplugin-go = { package = "plugin-go", path = "../plugin-go" }
 hcore = { package = "core", path = "../core" }
+# `Row` and `At`: what `Engine::file_targets` answers, in `file_targets`.
+hattach = { package = "attach", path = "../attach" }
 # `pluginfs::holds_request`: `fs_glob` checks a request's end drops its memos.
 hbuiltins = { package = "builtins", path = "../builtins", features = [
     "test-support",
