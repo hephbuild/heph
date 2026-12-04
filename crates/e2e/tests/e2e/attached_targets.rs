@@ -671,6 +671,61 @@ async fn family_skipped_by_selections() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `heph query --json --fields all`'s one row for `addr`: selected by the
+/// walk when `walk`, else handed to the row filler as is.
+async fn query_row(e: &Arc<Engine>, addr: &str, walk: bool) -> anyhow::Result<serde_json::Value> {
+    use futures::StreamExt as _;
+    use heph::commands::query::{QueryRow, push_json_rows, select};
+    let out = output::JsonArgs::<QueryRow>::try_parse_from(["--fields", "all"])?;
+    let m = Matcher::Addr(parse_addr(addr)?);
+    let rs = e.new_state();
+    let addrs = if walk {
+        select(
+            Arc::clone(e),
+            rs.clone(),
+            &m,
+            heph::engine::Discovery::Complete,
+            false,
+        )
+        .boxed()
+    } else {
+        futures::stream::iter([Ok(parse_addr(addr)?)]).boxed()
+    };
+    let mut buf = Vec::new();
+    let mut list = out
+        .printer_to(&mut buf, output::Style::Compact)
+        .start_list()?;
+    let flow = push_json_rows(e, &rs, &out, false, addrs, &mut list).await?;
+    anyhow::ensure!(flow == output::Flow::Continue, "the list stopped");
+    list.finish(&output::never_cancelled)?;
+    let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&buf)?;
+    anyhow::ensure!(rows.len() == 1, "{addr}: {rows:?}");
+    Ok(rows.remove(0))
+}
+
+/// `query --json` on a family it names outright lists it with `deps` and
+/// `hashin` null, which it has neither of, instead of failing on its
+/// refusal; the fields read from the spec are still there. Bound, it has
+/// both (the row filled for the address as given: the walk does not select
+/// a bound address).
+#[tokio::test]
+async fn query_on_a_family() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", FAMILIES);
+    let e = &ws.engine;
+
+    let row = query_row(e, "//p:fam", true).await?;
+    assert_eq!(row["labels"], serde_json::json!(["ide"]), "{row}");
+    assert_eq!(row["driver"], "bash", "{row}");
+    assert!(row["deps"].is_null(), "{row}");
+    assert!(row["hashin"].is_null(), "{row}");
+
+    let row = query_row(e, "//p:fam@test=TestA", false).await?;
+    assert_eq!(row["deps"], serde_json::json!([]), "{row}");
+    assert!(row["hashin"].is_string(), "{row}");
+    Ok(())
+}
+
 /// The addrs a walk selects, formatted and sorted.
 async fn walked(e: &Arc<Engine>, m: &Matcher) -> anyhow::Result<Vec<String>> {
     use futures::TryStreamExt as _;

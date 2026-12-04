@@ -94,8 +94,8 @@ Fields of `heph query --json` (* = printed by default):
 * name     free      Its name within the package.
 * labels   free      The labels the target declares; null under --candidates.
   driver   free      The driver that runs it; null under --candidates.
-  deps     resolved  Its declared inputs (`//pkg:name`, with an output group or filters when it names any), in the order the def declares them; null under --candidates.
-  hashin   built     Its input hash, the key of its cache entry; null under --candidates.
+  deps     resolved  Its declared inputs (`//pkg:name`, with an output group or filters when it names any), in the order the def declares them; null under --candidates and for a family the address leaves unbound.
+  hashin   built     Its input hash, the key of its cache entry; null under --candidates and for a family the address leaves unbound.
 ```
 
 | Value | Selects |
