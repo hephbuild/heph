@@ -1049,7 +1049,8 @@ fn param_conflict() -> anyhow::Result<()> {
     );
     assert_eq!(
         err.to_string(),
-        "param `test` is `TestA` in the address and `TestB` in --param"
+        "param `test` is `TestA` in the address and `TestB` in --param: drop one, or give \
+         both the same value"
     );
     assert_eq!(
         run_matcher(&["--param", "test=TestA", "//p:fam@test=TestA"])?,

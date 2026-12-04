@@ -335,7 +335,8 @@ impl std::fmt::Display for ParamConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "param `{}` is `{}` in the address and `{}` in --param",
+            "param `{}` is `{}` in the address and `{}` in --param: drop one, or give both \
+             the same value",
             self.name, self.in_address, self.in_flag
         )
     }
