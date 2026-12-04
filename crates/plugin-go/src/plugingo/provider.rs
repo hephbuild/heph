@@ -9086,7 +9086,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
         assert_eq!(
             pkg_static_embed_glob_addr("lib[x]"),
-            r"//@heph/fs:glob@e=**/*.go,p=lib\[x\]/**/*"
+            // `[`/`]` are quoted since param values round-trip every address
+            // parser, so a package path holding them prints once differently.
+            r#"//@heph/fs:glob@e=**/*.go,p="lib\\[x\\]/**/*""#
         );
     }
 
