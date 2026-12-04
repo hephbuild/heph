@@ -637,6 +637,8 @@ pub struct ExtendedTargetDef {
 pub struct BatchResult {
     pub ok: Vec<Arc<EResult>>,
     pub errors: Vec<(Addr, anyhow::Error)>,
+    /// The families the selection skipped (I2): matched, but not built.
+    pub families_skipped: usize,
 }
 
 // `EResult` + `ArtifactMeta` now live in the `heph-plugin` contract crate (the
@@ -2738,7 +2740,8 @@ fn record_culprit_ref(
                 .with_sandbox(sandbox)
                 .with_streamed(streamed)
                 .with_wrote_nothing(wrote_nothing)
-                .with_revision_changed(revision_changed(e)),
+                .with_revision_changed(revision_changed(e))
+                .with_refusal(crate::engine::params::kept_refusal(e)),
         ),
     );
     if fresh && let Some(claim) = claim {
@@ -4136,8 +4139,10 @@ impl Engine {
         // spec/def resolutions), and without the parent frame those calls get no
         // wait-for edge — a cycle running through them would hang instead of
         // reporting `MemoizerCycleError`.
+        // The families the walk skipped (I2). Read once the walk has ended.
+        let families_skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let walk = hcore::hmemoizer::spawn_with_cycle_ctx(
-            enclose!((self => engine, rs, owns_matched) {
+            enclose!((self => engine, rs, owns_matched, families_skipped) {
                 let matcher = matcher.clone();
                 let discovery = opts.discovery.clone();
                 let confirm_limit = Self::top_level_spawn_limit(engine.fan_out);
@@ -4162,6 +4167,9 @@ impl Engine {
                     // (`FuturesOrdered`), so the admission order is still the
                     // walk's order.
                     //
+                    // A family is skipped here, before the entrypoint check
+                    // (I2), and counted for the summary.
+                    //
                     // A confirmation is a provider `get`, which can build (go's
                     // runs `go list`), so it is drained like a spawned target:
                     // however the walk stops, the confirmations already in
@@ -4171,8 +4179,12 @@ impl Engine {
                     // never be told to stop, and its child process would skip
                     // `interrupt_child`'s SIGINT/grace.
                     // Boxed so `drop(addrs)` below really drops the walk.
-                    let mut addrs =
-                        Box::pin(Arc::clone(&engine).query(rs.clone(), &matcher, discovery));
+                    let mut addrs = Box::pin(Arc::clone(&engine).query_families(
+                        rs.clone(),
+                        &matcher,
+                        discovery,
+                        true,
+                    ));
                     let mut confirming = futures::stream::FuturesOrdered::new();
                     let mut addrs_done = false;
                     loop {
@@ -4186,9 +4198,10 @@ impl Engine {
                             // evaluating packages.
                             () = matched_tx.closed() => break,
                             Some(confirmed) = confirming.next(), if !confirming.is_empty() => {
-                                let confirmed: anyhow::Result<Option<Addr>> = confirmed;
+                                let confirmed: anyhow::Result<crate::engine::query::Confirmed> =
+                                    confirmed;
                                 match confirmed {
-                                    Ok(Some(addr)) => {
+                                    Ok(crate::engine::query::Confirmed::Selected(addr)) => {
                                         // Announce each match as it resolves so the
                                         // client can render a provisional "done X /
                                         // ~N" that grows while the matcher streams.
@@ -4204,7 +4217,15 @@ impl Engine {
                                             break;
                                         }
                                     }
-                                    Ok(None) => {}
+                                    Ok(crate::engine::query::Confirmed::Dropped) => {}
+                                    Ok(crate::engine::query::Confirmed::Family(addr)) => {
+                                        tracing::debug!(
+                                            addr = %addr.format(),
+                                            "a family: skipped by the selection"
+                                        );
+                                        families_skipped
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                     Err(e) => {
                                         drop(matched_tx.send(Err(e)).await);
                                         break;
@@ -4213,12 +4234,13 @@ impl Engine {
                             }
                             next = addrs.next(), if !addrs_done && confirming.len() < confirm_limit => {
                                 match next {
-                                    Some(Ok(addr)) => confirming.push_back(
+                                    Some(Ok((addr, family))) => confirming.push_back(
                                         Arc::clone(&engine).confirm_match(
                                             rs.clone(),
                                             gaps.clone(),
                                             &matcher,
                                             addr,
+                                            family,
                                         ),
                                     ),
                                     Some(Err(e)) => {
@@ -4403,6 +4425,13 @@ impl Engine {
                 complete: true,
             });
         }
+        // The walk task has been joined: nothing adds to it now.
+        let families_skipped = families_skipped.load(std::sync::atomic::Ordering::Relaxed);
+        if owns_matched && families_skipped > 0 {
+            rs.emit(crate::engine::event::BuildEventKind::FamiliesSkipped {
+                count: families_skipped,
+            });
+        }
 
         while let Some(joined) = set.join_next().await {
             Self::classify_joined(joined, fail_fast, &rs, &mut ok, &mut errors, &mut fatal);
@@ -4427,7 +4456,11 @@ impl Engine {
             return Err(CancelledError.into());
         }
 
-        Ok(BatchResult { ok, errors })
+        Ok(BatchResult {
+            ok,
+            errors,
+            families_skipped,
+        })
     }
 
     /// Keep-going's counterpart of [`blame_walk_failure`] (U2, D5).
@@ -7513,6 +7546,13 @@ impl Engine {
         let spec = Arc::clone(&self)
             .get_spec_no_track(rs.clone(), addr)
             .await?;
+
+        // A family has no def until its required params are bound (I2): here,
+        // so every way to a def (`result`, `invoke`, a dep, `${src://…}`)
+        // refuses it before the driver sees its unsubstituted config.
+        if let Some(refused) = crate::engine::params::family_unbound(addr, spec.meta.as_deref()) {
+            return Err(refused);
+        }
 
         let driver = match self.drivers_by_name.get(&spec.driver) {
             Some(driver) => driver,

@@ -14,6 +14,7 @@ use hmodel::htaddr::Addr;
 use hmodel::htmatcher;
 use hmodel::htmatcher::{ListedFacts, MatchResult};
 use hmodel::htpkg::PkgBuf;
+use hplugin::provider::TargetMeta;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -229,16 +230,35 @@ impl Engine {
     /// the spec, then the def, to decide, as before. Under KeepGoing, a
     /// package whose listings are incomplete decides nothing from facts.
     /// `heph validate` holds every listed fact to its target.
+    ///
+    /// A family (I2) is yielded like any target: `heph query` lists it. A
+    /// match only its def decides is not, since a family has no def.
     pub fn query<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         m: &'a htmatcher::Matcher,
         discovery: Discovery,
     ) -> impl Stream<Item = anyhow::Result<Addr>> + 'a {
+        self.query_families(rs, m, discovery, false)
+            .map_ok(|(addr, _)| addr)
+    }
+
+    /// [`Engine::query`], with whether each match is a family when the walk
+    /// knows it: from its resolved meta, or from its listed `family` fact.
+    /// `family_facts` reconciles the listings for that fact even when the
+    /// matcher reads none, as a selection that skips families wants.
+    pub(crate) fn query_families<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        m: &'a htmatcher::Matcher,
+        discovery: Discovery,
+        family_facts: bool,
+    ) -> impl Stream<Item = anyhow::Result<(Addr, Option<bool>)>> + 'a {
         // Merging costs a few map entries and a facts clone (reference-count
         // bumps) per candidate, plus an `Addr` clone per candidate for the
         // selection dedup: only worth it for a walk that will read a fact.
-        let uses_facts = rs.listed_facts_trust().trusts() && m.reads_listed_facts();
+        let uses_facts =
+            rs.listed_facts_trust().trusts() && (family_facts || m.reads_listed_facts());
         // A whole-graph selector (`//...` — a `PackagePrefix` rooted at the empty
         // package) enumerates every target, so its final match count is the total
         // graph size. Recorded for telemetry only when the stream is driven to
@@ -359,7 +379,7 @@ impl Engine {
                     let verdict = m.matches_listed(&addr, facts);
                     match verdict {
                         MatchResult::MatchYes => {
-                            if seen.insert(addr.clone()) { yield addr; }
+                            if seen.insert(addr.clone()) { yield (addr, facts.family()); }
                         }
                         MatchResult::MatchNo => {}
                         MatchResult::MatchShrug => {
@@ -392,11 +412,14 @@ impl Engine {
                             if by_spec != MatchResult::MatchShrug {
                                 warn_listed_mismatch(&addr, facts, &spec, None);
                             }
+                            let family = spec.meta.as_deref().is_some_and(TargetMeta::is_family);
                             match by_spec {
                                 MatchResult::MatchYes => {
-                                    if seen.insert(addr.clone()) { yield addr; }
+                                    if seen.insert(addr.clone()) { yield (addr, Some(family)); }
                                 }
                                 MatchResult::MatchNo => {}
+                                // A family has no def to decide on (I2).
+                                MatchResult::MatchShrug if family => {}
                                 MatchResult::MatchShrug => {
                                     let def = match Arc::clone(&self).get_def(spec_rs.clone(), &addr).await {
                                         Ok(def) => def,
@@ -421,7 +444,7 @@ impl Engine {
                                     ) == MatchResult::MatchYes
                                         && seen.insert(addr.clone())
                                     {
-                                        yield addr;
+                                        yield (addr, Some(false));
                                     }
                                 }
                             }
@@ -877,31 +900,62 @@ impl Engine {
     /// selected on what its spec says drops what the walk's serial arm drops
     /// for the same candidate — a cycle back through it, and under
     /// [`Discovery::KeepGoing`] a spec failure, recorded as a skip.
+    ///
+    /// A family (I2) the matcher does not name outright is skipped, before
+    /// anything asks whether it is an entrypoint: on its listed `family`
+    /// fact (`listed_family`, from [`Engine::query_families`]) when known,
+    /// else on its spec's meta. A family named outright (`//p:t`, or one of
+    /// `//a //b`) is kept, and its build refuses it with `FamilyUnbound`. A
+    /// spec that does not resolve while only the family question asked for
+    /// it is kept too: its build reports the failure, as before.
     pub(crate) async fn confirm_match(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         gaps: Option<Arc<Gaps>>,
         m: &htmatcher::Matcher,
         addr: Addr,
-    ) -> anyhow::Result<Option<Addr>> {
+        listed_family: Option<bool>,
+    ) -> anyhow::Result<Confirmed> {
+        let skips_families = !names_outright(m, &addr);
+        if skips_families && listed_family == Some(true) {
+            return Ok(Confirmed::Family(addr));
+        }
+        let family_of = |spec: &EngineTargetSpec| {
+            skips_families && spec.meta.as_deref().is_some_and(TargetMeta::is_family)
+        };
         if m.names_addr(&addr) {
-            return Ok(Some(addr));
+            // Named, so never dropped: only the family question (an `and`
+            // naming it, which does not name it outright) can need its spec.
+            if !skips_families || listed_family.is_some() {
+                return Ok(Confirmed::Selected(addr));
+            }
+            return Ok(match self.get_spec(rs, &addr).await {
+                Ok(spec) if family_of(&spec) => Confirmed::Family(addr),
+                Ok(_) | Err(_) => Confirmed::Selected(addr),
+            });
         }
         if m.matches_addr(&addr) != MatchResult::MatchYes {
-            return self.confirm_exists(rs, gaps, addr).await;
+            return Ok(match self.resolve_existing(rs, gaps, &addr).await? {
+                Some(spec) if family_of(&spec) => Confirmed::Family(addr),
+                Some(_) => Confirmed::Selected(addr),
+                None => Confirmed::Dropped,
+            });
         }
         // Selected by its addr, so selected whatever its spec says: the only
         // question is whether it exists. Any other failure is the target's own
         // and its build reports it (per target, under `--no-fail-fast`), as it
         // did before this check; the spec is memoized, so it is not resolved
         // twice.
-        match skip_unresolvable(&addr, self.get_spec(rs, &addr).await) {
-            Ok(None) => {
-                dropped_unresolved(&addr);
-                Ok(None)
-            }
-            Ok(Some(_)) | Err(_) => Ok(Some(addr)),
-        }
+        Ok(
+            match skip_unresolvable(&addr, self.get_spec(rs, &addr).await) {
+                Ok(None) => {
+                    dropped_unresolved(&addr);
+                    Confirmed::Dropped
+                }
+                Ok(Some(spec)) if family_of(&spec) => Confirmed::Family(addr),
+                Ok(Some(_)) | Err(_) => Confirmed::Selected(addr),
+            },
+        )
     }
 
     /// [`Engine::confirm_match`] without the addr shortcut: every addr is
@@ -912,8 +966,19 @@ impl Engine {
         gaps: Option<Arc<Gaps>>,
         addr: Addr,
     ) -> anyhow::Result<Option<Addr>> {
+        Ok(self.resolve_existing(rs, gaps, &addr).await?.map(|_| addr))
+    }
+
+    /// [`Engine::confirm_exists`], with the spec it resolved.
+    async fn resolve_existing(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        gaps: Option<Arc<Gaps>>,
+        addr: &Addr,
+    ) -> anyhow::Result<Option<Arc<EngineTargetSpec>>> {
+        let addr = addr.clone();
         match skip_unresolvable(&addr, self.get_spec(rs.clone(), &addr).await) {
-            Ok(Some(_)) => Ok(Some(addr)),
+            Ok(Some(spec)) => Ok(Some(spec)),
             Ok(None) => {
                 dropped_unresolved(&addr);
                 Ok(None)
@@ -943,6 +1008,26 @@ fn dropped_unresolved(addr: &Addr) {
         addr = %addr.format(),
         "selected candidate did not resolve; dropped from the selection"
     );
+}
+
+/// What [`Engine::confirm_match`] made of a match.
+#[derive(Debug)]
+pub(crate) enum Confirmed {
+    /// Built by the selection.
+    Selected(Addr),
+    /// Never there: dropped silently.
+    Dropped,
+    /// A family the selection skips (I2), counted in its summary.
+    Family(Addr),
+}
+
+/// Whether `m` names `addr` outright: an address, or an `or` of them.
+fn names_outright(m: &htmatcher::Matcher, addr: &Addr) -> bool {
+    match m {
+        htmatcher::Matcher::Addr(a) => a == addr,
+        htmatcher::Matcher::Or(ms) => ms.iter().any(|m| names_outright(m, addr)),
+        _ => false,
+    }
 }
 
 /// Drop a [`Engine::query`] candidate that cannot be resolved standalone.

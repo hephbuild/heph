@@ -289,6 +289,13 @@ pub(crate) fn compact_as(
         dep: m.dep.format(),
         declarer: m.declarer.format(),
     });
+    rec.family_unbound =
+        crate::engine::params::refusal::<hplugin::error::FamilyUnbound>(e).map(|f| {
+            hcore::failure::FamilyUnboundData {
+                missing: f.missing.iter().map(|n| n.as_str().to_owned()).collect(),
+                attach: f.attach.clone(),
+            }
+        });
     if let Some(none) = downcast_chain_ref::<NoApplicableSourceError>(e) {
         // Each skipped source's fix is a hint of its own, in chain order,
         // as well as its step's: a reader of `hints` alone gets them all.
@@ -614,6 +621,8 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         path: _,
         took_down: _,
         missing_dep: _,
+        // Param names and the attach paths and globs a BUILD file declared.
+        family_unbound: _,
         boundary: _,
         more_causes: _,
         location_is_culprit_file: _,

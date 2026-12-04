@@ -1559,6 +1559,7 @@ mod tests {
     #[test]
     fn a_non_empty_result_set_passes_through_untouched() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
             ok: vec![],
             errors: vec![],
         };
@@ -1575,6 +1576,7 @@ mod tests {
     #[test]
     fn fold_batch_surfaces_keep_going_errors() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
             ok: vec![],
             errors: vec![(addr("//pkg:a"), anyhow::anyhow!("boom"))],
         };
@@ -1587,6 +1589,7 @@ mod tests {
     #[test]
     fn fold_batch_passes_a_clean_batch_through() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
             ok: vec![],
             errors: vec![],
         };
@@ -1597,6 +1600,7 @@ mod tests {
     #[test]
     fn fold_batch_collapses_pure_cancellation() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
             ok: vec![],
             errors: vec![(addr("//pkg:a"), CancelledError.into())],
         };
@@ -1608,6 +1612,7 @@ mod tests {
     #[test]
     fn fold_batch_prefers_genuine_failures_over_cancellation() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
             ok: vec![],
             errors: vec![
                 (addr("//pkg:a"), CancelledError.into()),

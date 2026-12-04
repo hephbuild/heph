@@ -210,6 +210,10 @@ pub struct RunEntry {
     /// reports it. Each skipped source's hint is also in `hints`, of kind
     /// `credential_source`. Null elsewhere.
     pub credential_walk: Option<CredentialWalk>,
+    /// On a failed culprit that is a family requested without a value for
+    /// each of its required params: which ones, and where its values come
+    /// from. Null elsewhere.
+    pub family_unbound: Option<FamilyUnboundJson>,
     /// Its output files, the set `--list-out` prints (narrowed by
     /// `--output`). Selecting it costs what `--list-out` does: a remote
     /// hit's outputs are downloaded, which the default fields never do.
@@ -221,6 +225,16 @@ pub struct RunEntry {
     /// Its input hash.
     #[record(built)]
     pub hashin: Option<String>,
+}
+
+/// `run --json`'s `family_unbound`: a family requested unbound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct FamilyUnboundJson {
+    /// The required params the address binds no value for, in name order.
+    pub missing: Vec<String>,
+    /// The paths and globs its `attach` entries name, sorted: the files to
+    /// ask `heph inspect file` for its values.
+    pub attach: Vec<String>,
 }
 
 /// A credential none of whose sources applies here: its chain, one step per
@@ -394,6 +408,7 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         error_without_end: None,
         boundary: None,
         credential_walk: None,
+        family_unbound: None,
         outputs: None,
         hashin: None,
     }
@@ -454,6 +469,10 @@ impl Fold {
             .credential_walk
             .as_ref()
             .map(|w| CredentialWalk::of(w, |s| self.line(s)));
+        entry.family_unbound = rec.family_unbound.as_ref().map(|f| FamilyUnboundJson {
+            missing: f.missing.clone(),
+            attach: f.attach.iter().map(|a| self.line(a)).collect(),
+        });
         // What failed after the exit, typed: held in `failure` until
         // `complete` adds the slot's parts to it.
         let (not_kept, fixes_not_written) =
@@ -1369,6 +1388,10 @@ mod tests {
                     hint: "set TOKEN".to_string(),
                 }],
                 more: 0,
+            }),
+            family_unbound: Some(FamilyUnboundJson {
+                missing: vec!["test".to_string()],
+                attach: vec!["a_test.go".to_string()],
             }),
             outputs: Some(vec![PathBuf::from("o.txt")]),
             hashin: Some("h".to_string()),

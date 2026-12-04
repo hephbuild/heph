@@ -36,7 +36,8 @@ pub mod deferred;
 pub mod discovery;
 pub mod params;
 pub use discovery::{Discovery, Gaps};
-pub use params::ParamError;
+pub use hplugin::error::FamilyUnbound;
+pub use params::{ParamError, refusal};
 pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]

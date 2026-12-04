@@ -339,6 +339,14 @@ pub enum BuildEventKind {
         #[serde(default)]
         groups: Vec<SelectionGap>,
     },
+    /// The selection matched families (targets with a required param and
+    /// no value for it) and skipped them, unbuilt: the summary's `N families
+    /// skipped`. Emitted once, after the matched set is final, only when
+    /// some were. An older consumer decodes it as `Unknown`.
+    FamiliesSkipped {
+        #[serde(default)]
+        count: usize,
+    },
     ResultStart {
         addr: String,
     },
