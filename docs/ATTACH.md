@@ -201,6 +201,7 @@ go/payments/charge_test.go — 6 targets
 | `no_attach_entries` | resolved to learn its entries, and it has none |
 | `facts_unknown_cap` | its provider did not list which files it attaches to, and the cap on targets resolved to find out was reached |
 | `get_failed` | it did not resolve |
+| `not_found` | it was listed, and resolving it (or, for a family, its first row) answered that it does not exist: a listing is a candidate set, so this is not a skip |
 
 **Skips.** Rows heph could not produce are named, never dropped in silence:
 one `skipped (<code>): …` line each on stderr, or the `skipped` list under

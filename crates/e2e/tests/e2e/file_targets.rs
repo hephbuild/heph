@@ -184,6 +184,58 @@ async fn file_targets_owners() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A listed target that turns out not to exist is no skip, but `--explain`
+/// says so (`not_found`), and it does not count among the targets with
+/// entries though its listed hint did: whether its own `get` said so, or,
+/// for a family, its first row's.
+#[tokio::test]
+async fn not_found_is_explained() -> anyhow::Result<()> {
+    let ok = parse_addr("//p:ok")?;
+    let gone = parse_addr("//p:gone")?;
+    let fam = parse_addr("//p:fam")?;
+    let family_meta = TargetMeta::check(&MetaDecl {
+        params: vec![("test".to_owned(), None)],
+        attach: vec![AttachDecl {
+            files: vec!["*_test.go".to_owned()],
+            line: None,
+            pattern: Some(PAT.to_owned()),
+            bind: [("test".to_owned(), "{symbol}".to_owned())].into(),
+        }],
+        ..MetaDecl::default()
+    })?
+    .meta
+    .expect("declares attach");
+    let provider = FaultProvider::new(
+        vec![static_target("//p:ok"), static_target("//p:fam")],
+        Faults {
+            meta: vec![
+                (ok.clone(), attaching("a_test.go")?),
+                (fam.clone(), Arc::new(family_meta)),
+            ],
+            vanished: vec![(gone.clone(), Vec::new())],
+            listed_facts: Some(hints(vec![
+                (ok.clone(), vec!["a_test.go"]),
+                (gone.clone(), vec!["a_test.go"]),
+                (fam.clone(), vec!["*_test.go"]),
+            ])),
+            ..Faults::default()
+        },
+    )?;
+    let ws = fault_workspace(provider)?;
+    ws.write_file("p/a_test.go", "package p\n\nfunc TestA(t *testing.T) {}\n");
+
+    let ft = resolve(&ws.engine, "p/a_test.go", None, None).await?;
+    assert_eq!(addrs(&ft.rows), ["//p:ok"]);
+    assert!(ft.skipped.is_empty(), "{:?}", ft.skipped);
+    assert_eq!(reason(&ft, "//p:gone"), Some(ExplainReason::NotFound));
+    // The static provider has no `//p:fam@test=TestA`: the probe of the
+    // family's first row answers that it does not exist.
+    assert_eq!(reason(&ft, "//p:fam"), Some(ExplainReason::NotFound));
+    // `ok` and `fam`; `gone` is uncounted once its `get` said so.
+    assert_eq!(ft.with_entries, 2);
+    Ok(())
+}
+
 /// A failing ancestor `list` or candidate `get` leaves the rest of the
 /// answer, with a skip naming what is missing; a cancelled request fails the
 /// call with `Cancelled`, whether it was cancelled before or during it.

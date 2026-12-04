@@ -103,6 +103,7 @@ inspect file	explain.targets[].reason	"facts_unknown_cap"	free	default
 inspect file	explain.targets[].reason	"get_failed"	free	default
 inspect file	explain.targets[].reason	"glob_no_match"	free	default
 inspect file	explain.targets[].reason	"no_attach_entries"	free	default
+inspect file	explain.targets[].reason	"not_found"	free	default
 inspect file	explain.targets[].reason	"pattern_zero_matches"	free	default
 inspect file	explain.targets[].reason	string	free	default
 inspect file	explain.targets[].rows	number?	free	default
