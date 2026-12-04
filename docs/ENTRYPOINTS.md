@@ -201,6 +201,37 @@ With no TUI, an `approval`-gated target in the closure is refused unless you pas
 one is refused before it runs, since its output is the program's (see
 `docs/JSON_OUTPUT.md`).
 
+### Giving a param: `--param`
+
+An entrypoint can declare params, like any target, and read them in its
+command (`${param:test}` in a `bash` `run`). A script, an agent or an editor
+gives one with `--param KEY=VALUE` instead of writing it into the address:
+
+```python
+# go/BUILD
+target(name = "test_one", driver = "bash", entrypoint = True,
+       params = {"test": heph.core.param()}, attach = ["*_test.go"],
+       run = 'go test -run "^${param:test}$" ./...')
+```
+
+```sh
+heph run --param test=TestParse //go:test_one --raw
+```
+
+That is the same run as `heph run '//go:test_one@test=TestParse'`, with no
+address to build or quote. `--param` binds only the one address being run, and
+is refused with a selection, with a key given twice, and with a key the address
+binds to another value. A value is 1 to 65,536 bytes with no `"`, no control
+or format character, no `${`, and no leading `-`. The full rules are in
+[`CLI.md`](CLI.md#--param).
+
+`test` has no default, so `test_one` is a **family**: `heph run //go:test_one`
+without a value is refused before anything builds, naming the missing param and
+the `--param` that gives it (`FamilyUnbound`; `family_unbound` in `heph run
+--json`'s record). An entrypoint is already never part of a multi-target
+selection; a family that is a build target is skipped by one too, and counted
+in the summary (`N families skipped`).
+
 ### `heph run` of a build target
 
 This is about a target without `entrypoint = True`. heph builds it, and an
