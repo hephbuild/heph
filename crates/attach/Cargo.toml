@@ -1,0 +1,15 @@
+[package]
+name = "attach"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+hmodel = { package = "model", path = "../model" }
+# The glob dialect `heph.fs.glob` uses (`hwalk::check_glob`).
+wax = "0.7"
+# A pattern is validated by HIR translation, without compiling it.
+regex-syntax = "0.8"
+thiserror = "2.0.21"
