@@ -14,12 +14,13 @@
 use super::context::HephLspContext;
 use super::handlers::{self, Ctx, Merge, Registry};
 use super::index::SharedState;
+use super::lens::{self, Lenses};
 use super::lex::{self, Tokens};
 use super::position::{self, Encoding};
 use super::sessions::{LspSessions, PollCommand, Poller, SessionTimer, WorkspaceRoot};
 use super::site::{self, AstState, Resolution, Site};
 use super::symbols;
-use hplugin::lsp::LspEngine;
+use hplugin::lsp::{FileTargetsError, FileTargetsQuery, LspEngine};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     CompletionItem, CompletionOptions, CompletionParams, CompletionResponse, CompletionTriggerKind,
@@ -63,6 +64,9 @@ pub struct RunOptions {
     pub session_live_interval: Duration,
     /// The session poll interval otherwise.
     pub session_idle_interval: Duration,
+    /// How long a `textDocument/codeLens` waits for its rows before
+    /// answering with the cached ones and refreshing later.
+    pub lens_wait: Duration,
 }
 
 impl Default for RunOptions {
@@ -74,6 +78,7 @@ impl Default for RunOptions {
             session_timer: SessionTimer::default(),
             session_live_interval: super::sessions::LIVE_INTERVAL,
             session_idle_interval: super::sessions::IDLE_INTERVAL,
+            lens_wait: lens::LENS_WAIT,
         }
     }
 }
@@ -90,6 +95,10 @@ struct Document {
     ast_version: Option<i32>,
     /// Outside the bound repo: stock answers only, `reason: outside_root`.
     outside_root: bool,
+    /// A source file (a `file:` document that is neither a BUILD file nor
+    /// `.star`/`.bzl`): kept as text for its lenses, never lexed, parsed or
+    /// diagnosed, and every Starlark request answers it empty.
+    source: bool,
 }
 
 impl Document {
@@ -134,6 +143,17 @@ struct Server<'a> {
     poller: Option<Poller>,
     /// The progress items of the live sessions the client was shown.
     session_progress: super::sessions::Progress,
+    /// The lenses, for a client that runs `heph.run`
+    /// (`initializationOptions.runCommand`); `None`: `textDocument/codeLens`
+    /// answers `[]`.
+    lenses: Option<Lenses>,
+    /// Signalled when lenses a request was answered without have landed.
+    lens_landed: Option<crossbeam_channel::Receiver<()>>,
+    /// The client takes `workspace/codeLens/refresh`.
+    lens_refresh: bool,
+    /// Register a `**/*` file watcher at `initialized`: the client opted
+    /// into lenses and registers watchers dynamically.
+    watch_files: bool,
 }
 
 /// The engine's root, as given and canonical (an editor may spell a path
@@ -157,6 +177,52 @@ impl Root {
             || p.canonicalize()
                 .is_ok_and(|pc| self.canonical.as_ref().is_some_and(|c| pc.starts_with(c)))
     }
+
+    /// `p` relative to the root, `/`-joined, whichever way it is spelled
+    /// (an existing file is canonicalized as a last resort). `None` outside
+    /// the root, or for a path with a `..` in it.
+    fn relative(&self, p: &std::path::Path) -> Option<String> {
+        let rel = p
+            .strip_prefix(&self.path)
+            .ok()
+            .or_else(|| p.strip_prefix(self.canonical.as_ref()?).ok())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                let pc = p.canonicalize().ok()?;
+                Some(
+                    pc.strip_prefix(self.canonical.as_ref()?)
+                        .ok()?
+                        .to_path_buf(),
+                )
+            })?;
+        let mut parts = Vec::new();
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(s) => parts.push(s.to_str()?),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        Some(parts.join("/"))
+    }
+}
+
+/// Whether a change to `name` (a file name) can change what a provider
+/// lists, the way an ordinary source file's content cannot: a `.star` file
+/// or the config file. A BUILD file is [`Server::is_build_file`]'s.
+fn changes_every_listing(name: &str) -> bool {
+    name.ends_with(".star") || hconfig::CONFIG_FILE_NAMES.contains(&name)
+}
+
+/// The params of `heph/fileTargets`.
+#[derive(Debug, serde::Deserialize)]
+struct FileTargetsParams {
+    uri: Uri,
+    /// 1-based.
+    #[serde(default)]
+    line: Option<u32>,
+    #[serde(default)]
+    explain: bool,
 }
 
 /// Serve on `connection` until `exit`, or until the client hangs up, then
@@ -248,13 +314,52 @@ pub fn run_with(
         },
         create_progress,
     );
-    let ctx = HephLspContext::new(engine, options.listing_ttl, progress);
+    // Lenses run `heph.run`, a client command: a client that has not said it
+    // handles it gets none, rather than a lens that does nothing.
+    let run_command = init
+        .initialization_options
+        .as_ref()
+        .and_then(|o| o.get("runCommand"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !run_command {
+        tracing::info!(
+            "lsp: serving no code lenses: the client did not set `initializationOptions.runCommand: true`, \
+             which says it runs the `heph.run` command they carry"
+        );
+    }
+    let workspace_caps = init.capabilities.workspace.as_ref();
+    let lens_refresh = workspace_caps
+        .and_then(|w| w.code_lens.as_ref())
+        .and_then(|c| c.refresh_support)
+        .unwrap_or(false);
+    let watch_files = run_command
+        && workspace_caps
+            .and_then(|w| w.did_change_watched_files.as_ref())
+            .and_then(|d| d.dynamic_registration)
+            .unwrap_or(false);
+    let ctx = HephLspContext::new(Arc::clone(&engine), options.listing_ttl, progress);
     if let RegistryState::Ready(r) = &registry {
         ctx.set_drivers(r.driver_source.clone());
     }
+    let (lenses, lens_landed) = if run_command {
+        let (landed_tx, landed_rx) = crossbeam_channel::unbounded();
+        let lenses = Lenses::new(
+            engine,
+            ctx.runtime().clone(),
+            options.lens_wait,
+            // The loop is gone: nothing is left to refresh.
+            Arc::new(move || {
+                let _sent = landed_tx.send(());
+            }),
+        );
+        (Some(lenses), Some(landed_rx))
+    } else {
+        (None, None)
+    };
     let shared = Arc::clone(&ctx.shared);
     let result = serde_json::json!({
-        "capabilities": capabilities(encoding),
+        "capabilities": capabilities(encoding, run_command),
         "serverInfo": ServerInfo { name: "heph".to_string(), version: None },
     });
     send(&connection, Response::new_ok(id, result));
@@ -294,6 +399,10 @@ pub fn run_with(
         sessions: sessions.clone(),
         poller: None,
         session_progress: super::sessions::Progress::new(),
+        lenses,
+        lens_landed,
+        lens_refresh,
+        watch_files,
     };
     // Progress is the poller's only output: a client that cannot show it
     // costs no read at all.
@@ -343,8 +452,9 @@ fn await_initialize(connection: &Connection) -> Option<(RequestId, Value)> {
 }
 
 /// The capabilities heph declares: the stock analysis's, plus formatting and
-/// the trigger characters, with the negotiated position encoding.
-fn capabilities(encoding: Encoding) -> ServerCapabilities {
+/// the trigger characters, with the negotiated position encoding; code
+/// lenses only for a client that runs `heph.run`.
+fn capabilities(encoding: Encoding, lenses: bool) -> ServerCapabilities {
     let stock = Backend::<HephLspContext>::server_capabilities(LspServerSettings::default());
     let mut triggers = stock
         .completion_provider
@@ -374,6 +484,9 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
         )),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
+        code_lens_provider: lenses.then_some(lsp_types::CodeLensOptions {
+            resolve_provider: Some(false),
+        }),
         ..stock
     }
 }
@@ -449,7 +562,21 @@ impl Server<'_> {
             // A session view wakes the loop with no client message.
             let never = crossbeam_channel::never();
             let views = self.poller.as_ref().map_or(&never, |p| &p.views);
+            // Lenses a request was answered without landing wake it too.
+            let no_lenses = crossbeam_channel::never();
+            let landed = self.lens_landed.as_ref().unwrap_or(&no_lenses);
             let msg = crossbeam_channel::select! {
+                recv(landed) -> signal => {
+                    match signal {
+                        Ok(()) => {
+                            // One refresh for every lens that landed meanwhile.
+                            while self.lens_landed.as_ref().is_some_and(|l| l.try_recv().is_ok()) {}
+                            self.refresh_lenses();
+                        }
+                        Err(_) => self.lens_landed = None,
+                    }
+                    continue;
+                },
                 recv(self.connection.receiver) -> msg => match msg {
                     Ok(msg) => {
                         // A view the poller sent before this message is shown
@@ -481,8 +608,9 @@ impl Server<'_> {
             };
             match msg {
                 Message::Request(req) => {
-                    let resp = self.request(req);
-                    send(self.connection, resp);
+                    if let Some(resp) = self.request(req) {
+                        send(self.connection, resp);
+                    }
                 }
                 Message::Notification(n) => {
                     if n.method == "exit" {
@@ -495,13 +623,17 @@ impl Server<'_> {
         }
     }
 
-    fn request(&mut self, req: Request) -> Response {
+    /// The response to `req`, or `None` when a thread sends it later.
+    fn request(&mut self, req: Request) -> Option<Response> {
         if self.shutting_down {
-            return Response::new_err(
+            return Some(Response::new_err(
                 req.id,
                 ErrorCode::InvalidRequest as i32,
                 format!("`{}` after `shutdown`", req.method),
-            );
+            ));
+        }
+        if req.method == "heph/fileTargets" {
+            return self.file_targets(req);
         }
         let id = req.id.clone();
         // An engine listing this request runs reports progress on the
@@ -518,10 +650,10 @@ impl Server<'_> {
             .listing()
             .progress()
             .set_request_token(None);
-        match result {
+        Some(match result {
             Ok(value) => Response::new_ok(id, value),
             Err(resp) => resp,
-        }
+        })
     }
 
     fn dispatch(&mut self, req: Request) -> Result<Value, Response> {
@@ -540,6 +672,7 @@ impl Server<'_> {
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
             "textDocument/formatting" => Ok(self.formatting(&req.params)),
             "textDocument/documentSymbol" => parse(&req).map(|p| self.document_symbol(p)),
+            "textDocument/codeLens" => parse(&req).map(|p| self.code_lens(p)),
             "heph/packageTargets" => self.package_targets(&req),
             #[cfg(feature = "test-support")]
             "heph/documents" => Ok(serde_json::json!({
@@ -584,6 +717,23 @@ impl Server<'_> {
                 {
                     let pkg = handlers::pkg_of(&self.shared.root, &path);
                     self.backend.context.listing().saved(&pkg);
+                    // A source file's content changes no listing: its lenses
+                    // follow its text, through the scan's content-keyed cache.
+                    if self.changes_listing(&path) && self.invalidate(&path) {
+                        self.invalidate_lenses();
+                    }
+                }
+            }
+            "workspace/didChangeWatchedFiles" => {
+                if let Ok(p) =
+                    serde_json::from_value::<lsp_types::DidChangeWatchedFilesParams>(n.params)
+                {
+                    self.files_changed(p.changes);
+                }
+            }
+            "initialized" => {
+                if self.watch_files {
+                    self.register_watcher();
                 }
             }
             "textDocument/didClose" => {
@@ -611,6 +761,29 @@ impl Server<'_> {
         let Some(key) = uri_key(&client_uri) else {
             return;
         };
+        let outside_root = match self.documents.get(&key) {
+            Some(prev) => prev.outside_root,
+            None => matches!(&key, LspUri::File(p) if !self.root.contains(p)),
+        };
+        if let LspUri::File(path) = &key
+            && !self.is_starlark(path)
+        {
+            // A Go or Python file opened for its lenses: no Starlark error on
+            // it, ever.
+            self.documents.insert(
+                key,
+                Document {
+                    uri: client_uri,
+                    text,
+                    version,
+                    tokens: Arc::new(lex::lex("")),
+                    ast_version: None,
+                    outside_root,
+                    source: true,
+                },
+            );
+            return;
+        }
         // Lexed once per edit: the parse below (and its diagnostics) reads the
         // same token array the requests will.
         let tokens = Arc::new(lex::lex(&text));
@@ -623,10 +796,6 @@ impl Server<'_> {
         } else {
             self.documents.get(&key).and_then(|d| d.ast_version)
         };
-        let outside_root = match self.documents.get(&key) {
-            Some(prev) => prev.outside_root,
-            None => matches!(&key, LspUri::File(p) if !self.root.contains(p)),
-        };
         self.documents.insert(
             key,
             Document {
@@ -636,8 +805,213 @@ impl Server<'_> {
                 tokens,
                 ast_version,
                 outside_root,
+                source: false,
             },
         );
+    }
+
+    /// A Starlark file: a BUILD file, or a `.star`/`.bzl` one.
+    fn is_starlark(&self, path: &std::path::Path) -> bool {
+        self.is_build_file(path) || path.extension().is_some_and(|e| e == "star" || e == "bzl")
+    }
+
+    /// A change to `path`'s content can change what a provider lists: a
+    /// BUILD file, a `.star` file or the config file.
+    fn changes_listing(&self, path: &std::path::Path) -> bool {
+        self.is_build_file(path)
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(changes_every_listing)
+    }
+
+    /// Drop what the engine and the listing cached about the packages a
+    /// change to `path` (created, deleted, or a listing file edited) can
+    /// change. Whether `path` was under the root.
+    fn invalidate(&self, path: &std::path::Path) -> bool {
+        let Some(rel) = self.root.relative(path) else {
+            return false;
+        };
+        self.shared.engine.invalidate_changed(&rel);
+        let listing = self.backend.context.listing();
+        let name = rel.rsplit_once('/').map_or(rel.as_str(), |(_, n)| n);
+        if changes_every_listing(name) {
+            listing.clear();
+        } else {
+            listing.saved(&handlers::pkg_of(&self.shared.root, path));
+        }
+        true
+    }
+
+    /// Every open file's lenses resolve again, and the client is asked to
+    /// fetch them once they land.
+    fn invalidate_lenses(&self) {
+        if let Some(lenses) = &self.lenses {
+            lenses.invalidate();
+        }
+    }
+
+    /// `workspace/didChangeWatchedFiles`: a file created or deleted anywhere
+    /// can change its package's listing (a new `_test.go`); a change to an
+    /// existing one only when it is a BUILD, `.star` or config file. Files
+    /// under a hidden directory (`.git`, `.heph`, `.devenv`…) are ignored:
+    /// a build writes thousands there, and no package lives in one.
+    fn files_changed(&self, changes: Vec<lsp_types::FileEvent>) {
+        let mut any = false;
+        for change in changes {
+            let Some(path) = uri_to_file_path(&change.uri) else {
+                continue;
+            };
+            let Some(rel) = self.root.relative(&path) else {
+                continue;
+            };
+            let hidden = rel
+                .rsplit_once('/')
+                .is_some_and(|(dir, _)| dir.split('/').any(|d| d.starts_with('.')));
+            if hidden
+                || (change.typ == lsp_types::FileChangeType::CHANGED
+                    && !self.changes_listing(&path))
+            {
+                continue;
+            }
+            any |= self.invalidate(&path);
+        }
+        if any {
+            self.invalidate_lenses();
+        }
+    }
+
+    /// The id of the next request heph sends the client.
+    fn next_request_id(&mut self) -> RequestId {
+        let id = RequestId::from(format!("heph/{}", self.next_request));
+        self.next_request += 1;
+        id
+    }
+
+    /// Ask the client to watch every file under the workspace, so a file
+    /// created or deleted outside the editor still refreshes the lenses.
+    fn register_watcher(&mut self) {
+        let id = self.next_request_id();
+        let params = lsp_types::RegistrationParams {
+            registrations: vec![lsp_types::Registration {
+                id: "heph/watchedFiles".to_string(),
+                method: "workspace/didChangeWatchedFiles".to_string(),
+                register_options: Some(serde_json::json!({
+                    "watchers": [{ "globPattern": "**/*" }],
+                })),
+            }],
+        };
+        let _sent = self.connection.sender.send(Message::Request(Request::new(
+            id,
+            "client/registerCapability".to_string(),
+            params,
+        )));
+    }
+
+    /// Lenses a request was answered without have landed: ask the client to
+    /// fetch them again, if it can be asked.
+    fn refresh_lenses(&mut self) {
+        if !self.lens_refresh {
+            return;
+        }
+        let id = self.next_request_id();
+        let _sent = self.connection.sender.send(Message::Request(Request::new(
+            id,
+            "workspace/codeLens/refresh".to_string(),
+            Value::Null,
+        )));
+    }
+
+    /// `textDocument/codeLens`: one lens per row the resolver gives the open
+    /// buffer's text (I8). `[]` for a client that did not opt in, a document
+    /// that is not open, or one outside the root.
+    fn code_lens(&self, params: lsp_types::CodeLensParams) -> Value {
+        let started = Instant::now();
+        let Some(lenses) = &self.lenses else {
+            return serde_json::json!([]);
+        };
+        let Some(key) = uri_key(&params.text_document.uri) else {
+            return serde_json::json!([]);
+        };
+        let (LspUri::File(path), Some(doc)) = (&key, self.documents.get(&key)) else {
+            return serde_json::json!([]);
+        };
+        let Some(rel) = self.root.relative(path).filter(|_| !doc.outside_root) else {
+            return serde_json::json!([]);
+        };
+        let rows = lenses.rows(&rel, Arc::from(doc.text.as_bytes()));
+        let out: Vec<lsp_types::CodeLens> = rows.iter().map(lens::code_lens).collect();
+        tracing::debug!(
+            method = "codeLens",
+            file = rel,
+            answered = out.len(),
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "lsp: answered"
+        );
+        serde_json::to_value(out).unwrap_or_else(|_| serde_json::json!([]))
+    }
+
+    /// `heph/fileTargets`: `heph inspect file --json` for one file, the open
+    /// buffer's text if it is open. The params are checked on the loop; the
+    /// resolution, which can list cold packages, runs on a thread that sends
+    /// the response itself (`None` here).
+    fn file_targets(&self, req: Request) -> Option<Response> {
+        let params: FileTargetsParams = match parse(&req) {
+            Ok(p) => p,
+            Err(resp) => return Some(resp),
+        };
+        let invalid = |message: String| {
+            Some(Response::new_err(
+                req.id.clone(),
+                ErrorCode::InvalidParams as i32,
+                message,
+            ))
+        };
+        let uri = params.uri.as_str();
+        let Some(path) = uri_to_file_path(&params.uri) else {
+            return invalid(format!("`{uri}` is not a local `file:` URI"));
+        };
+        let Some(file) = self.root.relative(&path) else {
+            return invalid(format!(
+                "`{}` is outside the heph root `{}`",
+                path.display(),
+                self.root.path.display()
+            ));
+        };
+        if params.line == Some(0) {
+            return invalid("`line` is 1-based: 0 names no line".to_string());
+        }
+        let text = uri_key(&params.uri)
+            .and_then(|k| self.documents.get(&k))
+            .map(|d| Arc::<[u8]>::from(d.text.as_bytes()));
+        let query = FileTargetsQuery {
+            file,
+            text,
+            line: params.line,
+            explain: params.explain,
+        };
+        let engine = Arc::clone(&self.shared.engine);
+        let runtime = self.backend.context.runtime().clone();
+        let sender = self.connection.sender.clone();
+        let id = req.id;
+        std::thread::spawn(move || {
+            let answer = {
+                let _rt = runtime.enter();
+                engine.file_targets(query)
+            };
+            let resp = match answer {
+                Ok(answer) => Response::new_ok(id, answer.json),
+                Err(FileTargetsError::Refused(why)) => {
+                    Response::new_err(id, ErrorCode::InvalidParams as i32, why)
+                }
+                Err(FileTargetsError::Failed(e)) => {
+                    Response::new_err(id, ErrorCode::RequestFailed as i32, format!("{e:#}"))
+                }
+            };
+            // The client hung up: nobody is left to answer.
+            let _sent = sender.send(Message::Response(resp));
+        });
+        None
     }
 
     /// Parse and evaluate `text`, the open document `key` at `version`, and
@@ -691,6 +1065,7 @@ impl Server<'_> {
         let parsed: Vec<(LspUri, bool)> = self
             .documents
             .iter()
+            .filter(|(_, doc)| !doc.source)
             .map(|(key, doc)| {
                 let parsed = self.diagnose(key, &doc.uri, &doc.text, &doc.tokens, doc.version);
                 (key.clone(), parsed)
@@ -707,7 +1082,16 @@ impl Server<'_> {
         let Some(key) = uri_key(&client_uri) else {
             return;
         };
-        self.documents.remove(&key);
+        let source = self.documents.remove(&key).is_some_and(|d| d.source);
+        if let (Some(lenses), LspUri::File(path)) = (&self.lenses, &key)
+            && let Some(rel) = self.root.relative(path)
+        {
+            lenses.forget(&rel);
+        }
+        if source {
+            // Never parsed nor diagnosed: nothing else to drop.
+            return;
+        }
         self.backend.close(&key);
         self.shared.remove(&key);
         self.publish(client_uri, Vec::new(), None);
@@ -772,7 +1156,8 @@ impl Server<'_> {
     fn locate(&mut self, uri: &Uri, pos: Position) -> Option<Located> {
         let key = uri_key(uri)?;
         let ready = self.registry().is_some();
-        let doc = self.documents.get(&key)?;
+        // A source file has no Starlark site: every request answers empty.
+        let doc = self.documents.get(&key).filter(|d| !d.source)?;
         let offset = position::to_offset(&doc.text, pos, self.encoding)?;
         let overlay = self.shared.overlay(&key);
         let resolution = site::resolve(
@@ -945,9 +1330,13 @@ impl Server<'_> {
         let registry = self.registry().unwrap_or_default();
         let reg = &*registry;
         let hover = match site {
-            Site::None | Site::ArgKey { .. } | Site::FieldValue { .. } => {
-                self.stock_hover(params, &located, reg)
-            }
+            Site::None | Site::ArgKey { .. } => self.stock_hover(params, &located, reg),
+            // A target's `name` shows its doc; any other field value is the
+            // stock hover's.
+            Site::FieldValue { .. } => self
+                .with_ctx(&located.key, reg, |ctx| handlers::name_hover(site, ctx))
+                .flatten()
+                .or_else(|| self.stock_hover(params, &located, reg)),
             _ => self
                 .with_ctx(&located.key, reg, |ctx| handlers::hover(site, ctx))
                 .flatten(),
@@ -1015,7 +1404,8 @@ impl Server<'_> {
                 {
                     let pkg = handlers::pkg_of(&self.shared.root, path);
                     let listed = self.backend.context.listing().targets(&pkg);
-                    symbols.extend(symbols::listed_container(&index, &pkg, &listed));
+                    let metas = self.backend.context.target_metas(&pkg);
+                    symbols.extend(symbols::listed_container(&index, &pkg, &listed, &metas));
                 }
                 symbols.extend(symbols::document_symbols(&index, self.encoding));
                 symbols
@@ -1213,7 +1603,7 @@ impl Server<'_> {
         let Some(key) = key else {
             return Value::Null;
         };
-        let Some(doc) = self.documents.get(&key) else {
+        let Some(doc) = self.documents.get(&key).filter(|d| !d.source) else {
             return Value::Null;
         };
         let name = key.path().to_string_lossy().into_owned();
