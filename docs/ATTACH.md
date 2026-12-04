@@ -15,7 +15,7 @@ test this file?" and get a command back:
 `heph inspect file` and the editor's lenses (`heph tool build-lsp`, see
 [`LSP.md`](LSP.md)) both answer from one resolver, `Engine::file_targets`, so
 the two cannot disagree on the same file. A target's four fields are also
-`heph query --json=addr,doc,params,attach,debug`'s opt-in fields, and
+`heph query --fields addr,doc,params,attach,debug`'s opt-in fields, and
 `heph inspect spec` prints them beside `spec` (as top-level `doc`, `params`,
 `attach`, `debug`), in the same shape.
 
@@ -24,6 +24,11 @@ spec, never in it, so no driver receives them and no def hash, input hash or
 cache key moves when a doc, an attach entry or a debug port changes. A param's
 *value* does reach the def hash: it is substituted into the config before the
 driver parses it, and `//p:t@test=A` and `//p:t@test=B` are two targets.
+The exception is the `exec`/`bash` driver's `runtime_env`: a param is
+substituted there too, but `runtime_env` is kept out of the def hash under
+its own contract, that it must not affect the target's output. A param used
+only in `runtime_env` (a debug port, say) does not move the hash, so
+changing its default keeps the bare address's hash, and the cache entry.
 
 ## In a BUILD file
 
@@ -153,8 +158,8 @@ the binary does not contain fails the run instead of passing it (see below).
 entrypoints ([`ENTRYPOINTS.md`](ENTRYPOINTS.md)): they run in your terminal,
 with your environment, uncached. A lens can pass where the cached target CI
 runs fails. Every row says which kind it is (`"entrypoint": true, "cached":
-false` in the JSON), `--explain` says it in words and names the cached
-command that reproduces CI, and plugin-go's entrypoint docs end with "Runs in
+false` in the JSON), `--explain` says it in words and lists the cached
+targets attached to this file (what CI runs), and plugin-go's entrypoint docs end with "Runs in
 your environment, uncached; CI runs `:test`." A row for a cacheable target
 carries `--force`, so a click on unchanged code runs it instead of replaying
 a cache hit.
@@ -183,7 +188,10 @@ go/payments/charge_test.go — 6 targets
 - `--explain` adds the packages consulted (the file's, then each parent to
   the root), each target with attach entries there and why it did or did not
   attach, each pattern's match count, and, when rows run entrypoints, the
-  cached command that reproduces what CI runs. The text names a package as
+  cached targets attached to this file (what CI runs), or `no cached target
+  is attached to this file`. heph knows no link between an entrypoint and
+  the target CI runs for it: these are the file's cached targets, not a
+  reproducer of one row. The text names a package as
   an address does (`//p`, and `//` for the root); the JSON's
   `explain.owners` holds package paths without the `//` (`"p"`, and `""`
   for the root). The counts,
@@ -227,21 +235,23 @@ one `skipped (<code>): …` line each on stderr, or the `skipped` list under
 | `rows_truncated` | over 10,000 rows over every target (each target's matches are capped, not their sum): the first 10,000 are kept, and `--explain` still counts every target's |
 
 `heph inspect file --json` prints `{file, line, rows, skipped, with_entries,
-explain}`. Each row has `addr`, `target` (`{package, name, args}`), `title`,
-`doc`, `at` (`{kind, line, end_line, symbol}`, `kind` one of `file`, `line`,
+explain}`. A refused path prints `null` and exits 1.
+[`JSON_OUTPUT.md`](JSON_OUTPUT.md) has the stability rules.
+
+Each row has `addr`, `target` (`{package, name, args}`), `title`, `doc`,
+`at` (`{kind, line, end_line, symbol}`, `kind` one of `file`, `line`,
 `symbol`), `argv` (ready to exec: `argv[0]` is the heph that answered), `cwd`
 (the workspace root), `entrypoint`, `cached` and `debug` (`{protocol,
-port_param}`). Lines are 1-based, and an unset field is `null`, never
-missing.
+port_param}`); that is every field a row has, and the same row is
+`heph/fileTargets`' and a lens's argument ([`LSP.md`](LSP.md)). Lines are
+1-based, and an unset field is `null`, never missing.
 
 A row flattens the target's `doc`: `title` is its first line (the target's
 name when it has no doc), and the row's `doc` is the **body** alone, the
 lines after the title, `null` when there are none (a one-line doc
 included). `heph query` and `heph inspect spec` carry the same doc as
 `{title, body}`. `debug.port_param` is the param the BUILD file's
-`debug.port` names. A refused path prints `null` and exits 1. The fields are listed in
-`heph inspect file --help`; [`JSON_OUTPUT.md`](JSON_OUTPUT.md) has the
-stability rules.
+`debug.port` names.
 
 `heph query` carries the same declarations as opt-in fields, outside its
 default set:
