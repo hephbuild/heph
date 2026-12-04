@@ -622,9 +622,16 @@ t("huge", "huge.txt", r"^(\w{20000})")
     assert_eq!(out.status.code(), Some(0), "{what}");
     let err = stderr(&out);
     assert!(
-        err.contains("skipped (get_failed): //g:nod: ") && err.contains("deferred values"),
+        err.contains("skipped (get_failed): //g:nod: `opt` holds")
+            && err.contains("deferred values"),
         "{what}"
     );
+    // The refusal names the target itself: the line says it once.
+    let line = err
+        .lines()
+        .find(|l| l.contains("skipped (get_failed)"))
+        .expect("get_failed line");
+    assert_eq!(line.matches("//g:nod").count(), 1, "{what}");
     assert_eq!(
         stdout(&out).lines().count(),
         n + 1,

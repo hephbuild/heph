@@ -191,6 +191,15 @@ pub fn failure_text(error: &anyhow::Error) -> String {
     hplugin::diagnostic::cause_frames(error).join(": ")
 }
 
+/// Whether [`failure_text`] of a `get` failure already starts with the
+/// target's address, so a line about that target does not say it again:
+/// the params refusals are diagnosed in their own words, which name the
+/// address first. Read from the typed refusal, never from the text.
+pub fn failure_names_target(error: &anyhow::Error) -> bool {
+    crate::engine::refusal::<crate::engine::ParamError>(error).is_some()
+        || crate::engine::refusal::<hplugin::error::FamilyUnbound>(error).is_some()
+}
+
 impl From<&Explain> for FileExplain {
     fn from(e: &Explain) -> Self {
         Self {
