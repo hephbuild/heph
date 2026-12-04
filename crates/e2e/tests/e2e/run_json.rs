@@ -28,7 +28,7 @@ target(name = "blk", driver = "bash", run = "echo b > $OUT", out = "blk.txt", de
 "#;
 
 /// The default fields: every `free` one but `outputs`.
-const DEFAULT_KEYS: [&str; 26] = [
+const DEFAULT_KEYS: [&str; 27] = [
     "addr",
     "boundary",
     "cache",
@@ -40,6 +40,7 @@ const DEFAULT_KEYS: [&str; 26] = [
     "error_without_end",
     "exit_code",
     "failure",
+    "family_unbound",
     "file",
     "hints",
     "location",
