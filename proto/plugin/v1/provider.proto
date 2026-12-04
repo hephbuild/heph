@@ -58,6 +58,12 @@ message ListedFacts {
   string driver = 2;
   // Whether any path in def.outputs has codegen mode != NONE. Absent = unknown.
   bool has_codegen = 3;
+  // A glob set covering every file the target's `attach` entries can match
+  // (since 0.23.0). Absent = unknown; present and empty = no attach entries.
+  StringSet attach_hint = 4;
+  // Whether the target declares a required param, so it is a family no
+  // multi-target selection runs (since 0.23.0). Absent = unknown.
+  bool family = 5;
 }
 
 message ListResponse {
@@ -86,6 +92,53 @@ message GetRequest {
 }
 message GetResponse {
   TargetSpec target_spec = 1;
+  // The target's `doc`, `params`, `attach` and `debug` (since 0.23.0), beside
+  // the spec and never in it: no driver receives it (`ParseRequest` carries the
+  // spec only), so none of it reaches a hash. Absent = the target declares
+  // none. The host checks it at decode with the check BUILD evaluation runs,
+  // and refuses the target when it is invalid.
+  TargetMeta meta = 2;
+}
+
+// A target's metadata as declared, before any check: the host rebuilds the
+// declaration from it and runs the one check every provider's metadata goes
+// through. Mirrors attach::MetaDecl.
+message TargetMeta {
+  // Absent or empty = no doc.
+  string doc = 1;
+  // In declaration order.
+  repeated MetaParam params = 2;
+  repeated AttachDecl attach = 3;
+  // Absent = no debug.
+  DebugDecl debug = 4;
+  // The address args the provider lists the target with (plugin-go's `v`).
+  repeated string listed_args = 5;
+}
+
+// One declared param. `name` is required; an absent `default` makes the
+// param required and its target a family.
+message MetaParam {
+  string name = 1;
+  string default = 2;
+}
+
+// One `attach` entry as declared, mirroring `heph.core.attach(...)`; a plain
+// string entry is one file and nothing else. Mirrors attach::AttachDecl.
+message AttachDecl {
+  repeated string files = 1;
+  // Absent = no fixed line.
+  uint32 line = 2;
+  // A regex, carried as its source and never compiled at decode. Absent = no
+  // pattern.
+  string pattern = 3;
+  // Param name to bind template.
+  map<string, string> bind = 4;
+}
+
+// `debug = {"protocol": …, "port": …}`. Both required.
+message DebugDecl {
+  string protocol = 1;
+  string port = 2;
 }
 // Mirrors provider::GetError { NotFound, Other(_) } (a oneof since 0.22.0,
 // which replaced `kind`, `message`, `diagnostic`, `path` and `context` with
@@ -167,6 +220,10 @@ message SchemaField {
   ParamType ty = 2;
   string doc = 3;
   bool required = 4;
+  // Driver schemas only (since 0.23.0): whether the field's value is data, so
+  // the host may substitute a `${param:…}` in it. Absent = false, which
+  // refuses `${param:…}` in the field.
+  bool deferred = 5;
 }
 // Mirrors provider::StateSchema / driver::DriverSchema.
 message Schema {

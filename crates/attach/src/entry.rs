@@ -152,6 +152,25 @@ impl AttachEntry {
         Ok(Self { files, kind, bind })
     }
 
+    /// The declaration [`AttachEntry::new`] turns back into this entry.
+    pub fn to_decl(&self) -> AttachDecl {
+        let (line, pattern) = match &self.kind {
+            EntryKind::File => (None, None),
+            EntryKind::Line(n) => (Some(n.get()), None),
+            EntryKind::Pattern(p) => (None, Some(p.source().to_string())),
+        };
+        AttachDecl {
+            files: self.files.iter().map(|g| g.as_str().to_owned()).collect(),
+            line,
+            pattern,
+            bind: self
+                .bind
+                .iter()
+                .map(|(k, t)| (k.to_string(), t.source().to_string()))
+                .collect(),
+        }
+    }
+
     /// The entry's paths and globs, normalized.
     pub fn files(&self) -> &[AttachGlob] {
         &self.files
