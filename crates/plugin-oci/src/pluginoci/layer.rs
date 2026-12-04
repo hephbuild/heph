@@ -57,7 +57,7 @@ use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -926,6 +926,7 @@ impl ManagedDriver for Driver {
                 inputs.push(Input {
                     r#ref,
                     mode: InputMode::Standard,
+                    origin: InputOrigin::Unspecified,
                     origin_id: TAR_ORIGIN.to_string(),
                     annotations: BTreeMap::new(),
                     hashed: true,
@@ -949,6 +950,7 @@ impl ManagedDriver for Driver {
                     inputs.push(Input {
                         r#ref,
                         mode: InputMode::Standard,
+                        origin: InputOrigin::Unspecified,
                         origin_id: src_origin(i),
                         annotations: BTreeMap::new(),
                         hashed: true,

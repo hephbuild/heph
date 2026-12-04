@@ -95,6 +95,7 @@ async fn single(ws: &htestkit::Workspace, addr: &str) -> Seen {
 
 /// `addr`'s one failing `ResultEnd`: its error and the root it names.
 fn failed_end(events: &[BuildEvent], addr: &str) -> (String, Option<String>) {
+    let want = heph::htaddr::parse_addr(addr).expect("addr");
     let ends: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -103,7 +104,7 @@ fn failed_end(events: &[BuildEvent], addr: &str) -> (String, Option<String>) {
                 error: Some(error),
                 upstream_of,
                 ..
-            } if a == addr => Some((error.clone(), upstream_of.clone())),
+            } if *a == want => Some((error.clone(), upstream_of.clone())),
             _ => None,
         })
         .collect();
@@ -115,10 +116,11 @@ fn failed_end(events: &[BuildEvent], addr: &str) -> (String, Option<String>) {
 
 /// `addr` started before it ended: a view counts only a started target.
 fn started_before_end(events: &[BuildEvent], addr: &str) -> bool {
+    let want = heph::htaddr::parse_addr(addr).expect("addr");
     let at = |want_start: bool| {
         events.iter().position(|e| match &e.kind {
             BuildEventKind::ResultStart { addr: a } => want_start && a == addr,
-            BuildEventKind::ResultEnd { addr: a, .. } => !want_start && a == addr,
+            BuildEventKind::ResultEnd { addr: a, .. } => !want_start && *a == want,
             _ => false,
         })
     };
@@ -150,7 +152,8 @@ async fn a_def_that_does_not_resolve_is_announced() -> anyhow::Result<()> {
         seen.events
     );
     let (error, root) = failed_end(&seen.events, "//a:broken");
-    assert!(error.contains("target not found: //a:nope"), "{error}");
+    let said = "//a:broken depends on //a:nope, which no provider defines";
+    assert!(error.contains(said), "{error}");
     assert_eq!(root, None, "its own failure");
     assert_eq!(seen.recorded, owned(&["//a:broken"]));
 
@@ -162,7 +165,7 @@ async fn a_def_that_does_not_resolve_is_announced() -> anyhow::Result<()> {
         seen.events
     );
     let (error, root) = failed_end(&seen.events, "//a:broken");
-    assert!(error.contains("target not found: //a:nope"), "{error}");
+    assert!(error.contains(said), "{error}");
     assert_eq!(root, None);
     assert_eq!(seen.recorded, owned(&["//a:broken"]));
     Ok(())

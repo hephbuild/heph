@@ -656,7 +656,7 @@ fn result_end(events: &[BuildEvent], addr: &str) -> Option<hcore::events::TimedO
         .filter_map(|e| match &e.kind {
             BuildEventKind::ResultEnd {
                 addr: a, timed_out, ..
-            } if a == addr => Some(timed_out.clone()),
+            } if a.format() == addr => Some(timed_out.clone()),
             _ => None,
         })
         .collect();
@@ -951,7 +951,7 @@ fn timed_out_end(
                 upstream_of,
                 cancelled,
                 ..
-            } if a == addr => {
+            } if a.format() == addr => {
                 assert_eq!(upstream_of, &None, "{addr} is the root");
                 assert!(!cancelled, "{addr} timed out, it was not stopped");
                 Some((timed_out.clone(), log_tail.clone()))

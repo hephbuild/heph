@@ -964,10 +964,17 @@ impl hplugin::hook::Hook for DiagHook {
         let now = s.now_ms();
         match &ev.kind {
             BuildEventKind::ResultStart { addr } => s.op_start(Op::Result, addr, now),
-            BuildEventKind::ResultEnd { addr, error, .. } => {
-                s.op_end(Op::Result, addr, now);
+            BuildEventKind::ResultEnd {
+                addr,
+                error,
+                duplicate,
+                ..
+            } => {
+                // The in-flight table is keyed by `ResultStart`'s string.
+                s.op_end(Op::Result, &addr.format(), now);
                 s.done.fetch_add(1, Ordering::Relaxed);
-                if error.is_some() {
+                // An end that lost the culprit's claim: another counted it.
+                if error.is_some() && !duplicate {
                     s.failed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -3089,11 +3096,14 @@ mod tests {
         }));
         assert_eq!(s.open_count(Op::Result), 1);
         h.on_event(&ev(BuildEventKind::ResultEnd {
+            duplicate: false,
             left_behind: None,
             cancelled: false,
-            addr: "//a:b".into(),
+            addr: hmodel::htaddr::parse_addr("//a:b").expect("addr"),
             error: Some("boom".into()),
             upstream_of: None,
+            upstream_file: None,
+            path: Vec::new(),
             exit_status: None,
             exit_code: None,
             log_tail: None,

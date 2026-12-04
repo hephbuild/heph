@@ -20,10 +20,22 @@ pub(crate) fn start(addr: &str) -> BuildEventKind {
 }
 
 pub(crate) fn end(addr: &str, error: Option<&str>, upstream_of: Option<&str>) -> BuildEventKind {
+    end_of(hcore::events::test_support::addr(addr), error, upstream_of)
+}
+
+/// [`end`] of an address already built.
+pub(crate) fn end_of(
+    addr: hcore::events::Addr,
+    error: Option<&str>,
+    upstream_of: Option<&str>,
+) -> BuildEventKind {
     BuildEventKind::ResultEnd {
+        duplicate: false,
+        upstream_file: None,
+        path: Vec::new(),
         left_behind: None,
         cancelled: false,
-        addr: addr.into(),
+        addr,
         error: error.map(Into::into),
         upstream_of: upstream_of.map(Into::into),
         exit_status: None,

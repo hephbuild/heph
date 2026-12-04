@@ -59,7 +59,7 @@ fn result_outputs<'a>(events: &'a [BuildEventKind], addr: &str) -> &'a [OutputGr
     let (at, groups) = mine.into_iter().next().expect("one");
     let end = events
         .iter()
-        .position(|e| matches!(e, BuildEventKind::ResultEnd { addr: a, .. } if a == addr))
+        .position(|e| matches!(e, BuildEventKind::ResultEnd { addr: a, .. } if a.format() == addr))
         .expect("a ResultEnd");
     assert!(at < end, "sent before the target's ResultEnd");
     assert!(

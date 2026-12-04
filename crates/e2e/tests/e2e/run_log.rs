@@ -979,7 +979,7 @@ async fn tail_is_last_1000_of_1500_lines() -> anyhow::Result<()> {
                 log_tail,
                 ..
             } = ev.kind
-                && addr == "//p:f"
+                && addr == parse_addr("//p:f").expect("addr")
             {
                 ends.push((exit_status, log_tail));
             }

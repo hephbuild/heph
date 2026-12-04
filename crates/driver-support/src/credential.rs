@@ -103,7 +103,7 @@ pub fn inputs(
     package: &hmodel::htpkg::PkgBuf,
 ) -> anyhow::Result<Vec<hplugin::driver::targetdef::Input>> {
     use anyhow::Context as _;
-    use hplugin::driver::targetdef::{Input, InputMode};
+    use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
     use std::collections::BTreeMap;
 
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
@@ -126,6 +126,7 @@ pub fn inputs(
             annotations: BTreeMap::from([(CREDENTIAL_ANNOTATION.to_string(), "true".to_string())]),
             hashed: false,
             runtime: false,
+            origin: InputOrigin::Credentials,
         });
     }
     Ok(out)

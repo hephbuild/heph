@@ -2353,10 +2353,13 @@ mod tests {
         hook.on_event(&ev(
             5,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:x".into(),
+                addr: hcore::events::test_support::addr("//a:x"),
                 error: None,
                 upstream_of: None,
                 exit_status: None,
@@ -2528,10 +2531,13 @@ mod tests {
         hook.on_event(&ev(
             1_000,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:x".into(),
+                addr: hcore::events::test_support::addr("//a:x"),
                 error: Some("target failed".into()),
                 upstream_of: None,
                 exit_status: Some("exit status: 1".into()),
@@ -2577,10 +2583,13 @@ mod tests {
         hook.on_event(&ev(
             10,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//base:proto".into(),
+                addr: hcore::events::test_support::addr("//base:proto"),
                 error: Some("boom".into()),
                 upstream_of: None,
                 exit_status: None,
@@ -2592,10 +2601,13 @@ mod tests {
             hook.on_event(&ev(
                 20,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//svc:t{i}"),
+                    addr: hcore::events::test_support::addr(&format!("//svc:t{i}")),
                     error: Some("dependency failed".into()),
                     upstream_of: Some("//base:proto".into()),
                     exit_status: None,

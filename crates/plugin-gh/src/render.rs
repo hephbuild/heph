@@ -388,7 +388,7 @@ fn push_live_failures(b: &mut Budgeted, t: &Tally, c: &Counters) {
             .unwrap_or_default();
         let head = format!(
             "### `{}` — failed{}\n\n{}\n",
-            addr_cell(&r.addr),
+            addr_cell(r.culprit()),
             dur,
             one_line(&r.message, MAX_MSG_CHARS)
         );
@@ -774,7 +774,7 @@ fn push_zero_hit_diagnosis(b: &mut Budgeted, t: &Tally, c: &Counters) {
 
 fn push_final_failures(b: &mut Budgeted, t: &Tally, c: &Counters) {
     for r in t.roots() {
-        let mut s = format!("### `{}`\n\n", addr_cell(&r.addr));
+        let mut s = format!("### `{}`\n\n", addr_cell(r.culprit()));
         // A target that failed before it started executing has neither. Omit the
         // line rather than rendering a lone `unknown`.
         let mut meta: Vec<String> = Vec::new();
@@ -930,10 +930,13 @@ mod tests {
             t.apply(&ev(
                 1_000,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//root{i}:broken"),
+                    addr: hcore::events::test_support::addr(&format!("//root{i}:broken")),
                     error: Some("target failed".into()),
                     upstream_of: None,
                     exit_status: Some("exit status: 1".into()),
@@ -946,10 +949,13 @@ mod tests {
             t.apply(&ev(
                 2_000,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//services/api:t{i}"),
+                    addr: hcore::events::test_support::addr(&format!("//services/api:t{i}")),
                     error: Some("dependency failed".into()),
                     upstream_of: Some("//root0:broken".into()),
                     exit_status: None,
@@ -1048,10 +1054,13 @@ mod tests {
             t.apply(&ev(
                 1_000,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//pkg{i}:broken"),
+                    addr: hcore::events::test_support::addr(&format!("//pkg{i}:broken")),
                     error: Some(format!("execute failed: {huge}")),
                     upstream_of: None,
                     exit_status: None,
@@ -1084,10 +1093,13 @@ mod tests {
         t.apply(&ev(
             1_000,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:x".into(),
+                addr: hcore::events::test_support::addr("//a:x"),
                 // `format!("{e:#}")` puts the whole chain on ONE line, so a line
                 // cap alone would not bound this.
                 error: Some("y".repeat(10_000)),
@@ -1108,10 +1120,16 @@ mod tests {
         t.apply(&ev(
             1_000,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: format!("//パッケージ:{}", "名前".repeat(200)),
+                addr: hcore::events::test_support::addr(&format!(
+                    "//パッケージ:{}",
+                    "名前".repeat(200)
+                )),
                 error: Some("エラー".repeat(500)),
                 upstream_of: None,
                 exit_status: None,
@@ -1152,10 +1170,13 @@ mod tests {
             t.apply(&ev(
                 2,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//pkg:t{i}"),
+                    addr: hcore::events::test_support::addr(&format!("//pkg:t{i}")),
                     error: None,
                     upstream_of: None,
                     exit_status: None,
@@ -1211,10 +1232,13 @@ mod tests {
         t.apply(&ev(
             252_000,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:slow".into(),
+                addr: hcore::events::test_support::addr("//a:slow"),
                 error: None,
                 upstream_of: None,
                 exit_status: None,
@@ -1272,10 +1296,13 @@ mod tests {
         t.apply(&ev(
             5,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:x".into(),
+                addr: hcore::events::test_support::addr("//a:x"),
                 error: None,
                 upstream_of: None,
                 exit_status: None,
@@ -1452,10 +1479,13 @@ mod tests {
             t.apply(&ev(
                 1_000,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//root{i}:broken"),
+                    addr: hcore::events::test_support::addr(&format!("//root{i}:broken")),
                     error: Some("target failed".into()),
                     upstream_of: None,
                     exit_status: Some("exit status: 1".into()),
@@ -1649,10 +1679,13 @@ mod tests {
             t.apply(&ev(
                 2,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//pkg{}:t{i}", i % 50),
+                    addr: hcore::events::test_support::addr(&format!("//pkg{}:t{i}", i % 50)),
                     error: None,
                     upstream_of: None,
                     exit_status: None,

@@ -328,22 +328,52 @@ pub mod sandbox {
         }
 
         pub fn merge_sandbox(&mut self, inbound: Sandbox, id: String) {
+            self.merge_sandbox_noting(inbound, &id, |_, _, _| {});
+        }
+
+        /// [`merge_sandbox`](Self::merge_sandbox), calling `note` with each
+        /// entry it inserts: its id here, which list it joined, and its id in
+        /// `inbound`. An entry deduped against one already here is not
+        /// inserted, and not noted.
+        pub fn merge_sandbox_noting(
+            &mut self,
+            inbound: Sandbox,
+            id: &str,
+            mut note: impl FnMut(&str, SandboxEntry, &str),
+        ) {
             for t in inbound.tools {
-                self.push_tool(Tool {
+                let merged = Tool {
                     id: format!("{}_tool_{}", id, t.id),
                     ..t
-                });
+                };
+                if self.push_tool(merged)
+                    && let Some(merged) = self.tools.last()
+                {
+                    note(&merged.id, SandboxEntry::Tool, &t.id);
+                }
             }
 
             for d in inbound.deps {
-                self.push_dep(Dep {
+                let merged = Dep {
                     id: format!("{}_dep_{}", id, d.id),
                     ..d
-                });
+                };
+                if self.push_dep(merged)
+                    && let Some(merged) = self.deps.last()
+                {
+                    note(&merged.id, SandboxEntry::Dep, &d.id);
+                }
             }
 
             self.env.extend(inbound.env);
         }
+    }
+
+    /// Which list of a [`Sandbox`] an entry is in.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SandboxEntry {
+        Tool,
+        Dep,
     }
 
     impl Sandbox {
@@ -497,6 +527,33 @@ pub mod sandbox {
             );
             // The first merger's prefixed id wins.
             assert_eq!(sb.tools()[0].id, "_transitive_aaaa_0_tool_tool||0");
+        }
+
+        /// Each inserted entry is noted with its merged id, its list and its
+        /// inbound id; one deduped against an earlier merge is not.
+        #[test]
+        fn merge_sandbox_noting_notes_what_it_inserts() {
+            let mut sb = Sandbox::default();
+            let mut from_a = Sandbox::default();
+            from_a.push_tool(tool("//heph:node", "", "tool||0"));
+            from_a.push_dep(dep("//pkg:d", "", Mode::None, "dep||0"));
+            let mut from_b = Sandbox::default();
+            from_b.push_tool(tool("//heph:node", "", "tool||1"));
+
+            let mut noted = Vec::new();
+            for (inbound, id) in [(from_a, "a"), (from_b, "b")] {
+                sb.merge_sandbox_noting(inbound, id, |merged, entry, inner| {
+                    noted.push((merged.to_owned(), entry, inner.to_owned()));
+                });
+            }
+            let owned = |m: &str, e, i: &str| (m.to_owned(), e, i.to_owned());
+            assert_eq!(
+                noted,
+                [
+                    owned("a_tool_tool||0", SandboxEntry::Tool, "tool||0"),
+                    owned("a_dep_dep||0", SandboxEntry::Dep, "dep||0"),
+                ]
+            );
         }
 
         #[test]
@@ -972,7 +1029,7 @@ pub mod targetdef {
         }
     }
 
-    #[derive(Clone, Hash, Serialize, serde::Deserialize)]
+    #[derive(Clone, Serialize, serde::Deserialize)]
     pub struct Input {
         pub r#ref: TargetAddr,
         pub mode: InputMode,
@@ -986,6 +1043,40 @@ pub mod targetdef {
         /// (SRC_*/LIST_*/tools/etc). Default true. Set false for inputs that
         /// only contribute their hashout to the parent (e.g. `hash_deps`).
         pub runtime: bool,
+        /// Where the target declared this input, for a failure of it to name
+        /// ([`InputOrigin::label`]). Set by whoever builds the input, beside
+        /// the `origin_id` it formats; nothing ever reads it back out of
+        /// `origin_id`.
+        ///
+        /// **Off every hash and off the serialized def**: the [`Hash`] impl
+        /// below leaves it out, and serde skips it, so a def's hash, its
+        /// `raw_def` bytes and every cache key are the same whatever it holds.
+        /// It crosses the plugin seam on its own proto field.
+        #[serde(skip)]
+        pub origin: InputOrigin,
+    }
+
+    /// Every field but [`Input::origin`], in declaration order — the bytes the
+    /// derived impl wrote before `origin` existed, so no def hash moved.
+    /// Destructured, so a new field must decide here whether it reaches one.
+    impl std::hash::Hash for Input {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            let Self {
+                r#ref,
+                mode,
+                origin_id,
+                annotations,
+                hashed,
+                runtime,
+                origin: _,
+            } = self;
+            r#ref.hash(state);
+            mode.hash(state);
+            origin_id.hash(state);
+            annotations.hash(state);
+            hashed.hash(state);
+            runtime.hash(state);
+        }
     }
 
     impl Input {
@@ -1003,7 +1094,56 @@ pub mod targetdef {
                 annotations,
                 hashed: true,
                 runtime: true,
+                origin: InputOrigin::Unspecified,
             }
+        }
+    }
+
+    /// Where a target declared one of its inputs: the option it is listed in,
+    /// or the deferred reference it came from. Display only — what a failure
+    /// of the input says the author wrote — never part of a hash.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub enum InputOrigin {
+        /// Not said: a driver that does not set it. A failure names no
+        /// option, and never shows the `origin_id` in its place.
+        #[default]
+        Unspecified,
+        /// `deps`.
+        Deps,
+        /// `runtime_deps`.
+        RuntimeDeps,
+        /// `hash_deps`.
+        HashDeps,
+        /// `tools`.
+        Tools,
+        /// `scratch`.
+        Scratch,
+        /// `credentials`.
+        Credentials,
+        /// A `${read://…}` reference in the target's config.
+        Read,
+        /// A `${src://…}` reference in the target's config.
+        Src,
+        /// `runner`: the exec runner the target's command runs inside, named
+        /// on the target or by the driver's workspace-wide `runner:` option.
+        Runner,
+    }
+
+    impl InputOrigin {
+        /// How the declaration reads to its author; `None` when not said.
+        pub fn label(self) -> Option<&'static str> {
+            Some(match self {
+                Self::Unspecified => return None,
+                Self::Deps => "deps",
+                Self::RuntimeDeps => "runtime_deps",
+                Self::HashDeps => "hash_deps",
+                Self::Tools => "tools",
+                Self::Scratch => "scratch",
+                Self::Credentials => "credentials",
+                Self::Read => "${read://}",
+                Self::Src => "${src://}",
+                Self::Runner => "runner",
+            })
         }
     }
 

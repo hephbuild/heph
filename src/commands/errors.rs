@@ -11,6 +11,7 @@ use crossterm::style::Stylize;
 
 use crate::engine::error::{CancelledError, FrozenCheckError, TargetFailure};
 use crate::hmemoizer::{chain_frames, downcast_chain_ref};
+use crate::htaddr::Addr;
 use crate::tui::color::stderr_color_enabled as color_enabled;
 use crate::tui::failure_rows::left_behind_rows;
 use crate::tui::session::SessionSlot;
@@ -360,11 +361,13 @@ pub fn require_complete_selection(gaps: &crate::engine::Gaps) -> anyhow::Result<
     .into_error())
 }
 
-/// True when the error chain carries a Ctrl-C cancellation. A cancellation is
-/// never recorded as a [`TargetFailure`]; it aborts the build but is not a target
-/// fault, so commands surface it separately from the failure registry.
+/// True when the error is a cancel: every failure it carries is a
+/// `CancelledError` (U39, [`hplugin::error::is_cancelled`], the one rule the
+/// engine records by and `main` exits by). A cancellation is never recorded
+/// as a [`TargetFailure`]; it aborts the build but is not a target fault, so
+/// commands surface it separately from the failure registry.
 pub fn is_cancelled(e: &anyhow::Error) -> bool {
-    downcast_chain_ref::<CancelledError>(e).is_some()
+    hplugin::error::is_cancelled(e)
 }
 
 /// Fold a keep-going batch into the single `res` that [`finalize`] expects.
@@ -448,7 +451,7 @@ pub(crate) trait FinalizeCtx {
     fn interactive(&self) -> bool;
     fn session(&self) -> &SessionSlot;
     /// The failures the line backend printed as they failed.
-    async fn failures_printed(&self) -> HashSet<String>;
+    async fn failures_printed(&self) -> HashSet<Addr>;
     /// Pause the TUI until the returned guard drops ([`crate::tui::paused!`]).
     async fn pause(&self) -> impl Sized;
 }
@@ -460,7 +463,7 @@ impl FinalizeCtx for crate::tui::AppContext {
     fn session(&self) -> &SessionSlot {
         crate::tui::AppContext::session(self)
     }
-    async fn failures_printed(&self) -> HashSet<String> {
+    async fn failures_printed(&self) -> HashSet<Addr> {
         crate::tui::AppContext::failures_printed(self).await
     }
     async fn pause(&self) -> impl Sized {
@@ -593,7 +596,7 @@ async fn take_failure_outcome(
     // live carried that answer then and is not asked again — but it is
     // still taken, so the exit code and telemetry count it.
     let failures = rs
-        .take_failures_with_logs_where(|f| !printed_live.contains(&f.addr.format()))
+        .take_failures_with_logs_where(|f| !printed_live.contains(&f.addr))
         .await;
     if failures.is_empty() {
         return Ok(incomplete);
@@ -642,10 +645,11 @@ async fn take_failure_outcome(
 }
 
 /// Map the cancelled flag to an exit result for the no-failures path. Registry
-/// failures never reach here — they exit as [`FailedTargets`].
+/// failures never reach here — they exit as [`FailedTargets`]. A
+/// [`CancelledError`], so `main` reads it as a cancel: exit 130.
 pub(crate) fn finish_exit(cancelled: bool) -> anyhow::Result<()> {
     if cancelled {
-        anyhow::bail!("cancelled");
+        return Err(CancelledError.into());
     }
     Ok(())
 }
@@ -722,13 +726,13 @@ impl FailedTargets {
     /// tail and box rows included, the moment it failed, and the box would
     /// only say it again. The failure stays in [`failures`](Self::failures)
     /// all the same, so the exit code and telemetry still count it.
-    fn render_except(&self, printed_live: &HashSet<String>, color: bool) -> String {
+    fn render_except(&self, printed_live: &HashSet<Addr>, color: bool) -> String {
         let mut out = match &self.report {
             Some(report) => report.render(color),
             None => render_failures(
                 self.failures
                     .iter()
-                    .filter(|f| !printed_live.contains(&f.addr.format())),
+                    .filter(|f| !printed_live.contains(&f.addr)),
                 color,
                 &self.rel,
             ),
@@ -755,7 +759,7 @@ impl FailedTargets {
     pub fn reported(
         failures: Vec<Arc<TargetFailure>>,
         incomplete: Option<crate::engine::discovery::GapReport>,
-        printed_live: &HashSet<String>,
+        printed_live: &HashSet<Addr>,
         out: &mut dyn io::Write,
         color: bool,
     ) -> Self {
@@ -774,7 +778,7 @@ impl FailedTargets {
     pub fn reported_in(
         failures: Vec<Arc<TargetFailure>>,
         incomplete: Option<crate::engine::discovery::GapReport>,
-        printed_live: &HashSet<String>,
+        printed_live: &HashSet<Addr>,
         out: &mut dyn io::Write,
         color: bool,
         rel: WorkspaceRel,
@@ -798,7 +802,7 @@ impl FailedTargets {
     pub fn reported_to_stderr(
         failures: Vec<Arc<TargetFailure>>,
         incomplete: Option<crate::engine::discovery::GapReport>,
-        printed_live: &HashSet<String>,
+        printed_live: &HashSet<Addr>,
         session: &SessionSlot,
         rel: WorkspaceRel,
     ) -> Self {
@@ -997,6 +1001,7 @@ mod tests {
         // Cancellation (no registry failures) → `cancelled`.
         let e = finish_exit(true).unwrap_err();
         assert_eq!(e.to_string(), "cancelled");
+        assert!(is_cancelled(&e), "a CancelledError, so main exits 130");
 
         // Not cancelled → Ok.
         assert!(finish_exit(false).is_ok());
@@ -1099,7 +1104,7 @@ mod tests {
         interactive: bool,
         pauses: std::cell::Cell<usize>,
         session: crate::tui::session::SessionSlot,
-        printed_live: HashSet<String>,
+        printed_live: HashSet<Addr>,
     }
 
     struct FakeGuard;
@@ -1115,7 +1120,7 @@ mod tests {
         }
         /// A line backend that printed the live blocks of `addrs`.
         fn printed_live(mut self, addrs: &[&str]) -> Self {
-            self.printed_live = addrs.iter().map(|a| (*a).to_owned()).collect();
+            self.printed_live = addrs.iter().map(|a| addr(a)).collect();
             self
         }
     }
@@ -1124,7 +1129,7 @@ mod tests {
         fn interactive(&self) -> bool {
             self.interactive
         }
-        async fn failures_printed(&self) -> HashSet<String> {
+        async fn failures_printed(&self) -> HashSet<Addr> {
             self.printed_live.clone()
         }
         fn session(&self) -> &crate::tui::session::SessionSlot {
@@ -1502,9 +1507,7 @@ mod tests {
         drop(FailedTargets::reported(
             two_failures(),
             Some(some_gaps().report()),
-            &["//simple_fail:d1", "//simple_fail:d2"]
-                .map(str::to_owned)
-                .into(),
+            &["//simple_fail:d1", "//simple_fail:d2"].map(addr).into(),
             &mut sink,
             false,
         ));
@@ -1752,7 +1755,7 @@ mod tests {
         let ft = FailedTargets::reported(
             vec![Arc::clone(&live), Arc::clone(&not_live)],
             None,
-            &HashSet::from(["//web:lint".to_owned()]),
+            &HashSet::from([addr("//web:lint")]),
             &mut sink,
             false,
         );
@@ -1765,6 +1768,33 @@ mod tests {
         let boxed = render_failures_to_string(&[live], false);
         assert!(boxed.contains("2 │ last words"), "{boxed}");
         assert!(boxed.contains("  log: heph log //web:lint\n"), "{boxed}");
+    }
+
+    /// The printed set holds the typed address the end carried: of two
+    /// variants of one target, the end leaves out the one printed live,
+    /// args and all, and boxes its sibling.
+    #[test]
+    fn ci_end_leaves_out_a_variant_printed_live() {
+        let failure =
+            |a: &str| Arc::new(TargetFailure::new(addr(a), None, anyhow::anyhow!("boom")));
+        let (live, not_live) = (
+            failure("//web:lint@os=linux"),
+            failure("//web:lint@os=darwin"),
+        );
+
+        let mut sink: Vec<u8> = Vec::new();
+        let ft = FailedTargets::reported(
+            vec![Arc::clone(&live), Arc::clone(&not_live)],
+            None,
+            &HashSet::from([addr("//web:lint@os=linux")]),
+            &mut sink,
+            false,
+        );
+        assert_eq!(
+            String::from_utf8(sink).expect("utf8"),
+            render_failures_to_string(&[not_live], false),
+        );
+        assert_eq!(ft.failures().len(), 2, "the exit code counts both");
     }
 
     /// `finalize` on the line backend asks which failures were printed live

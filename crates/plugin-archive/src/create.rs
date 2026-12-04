@@ -24,7 +24,7 @@ use hdriver_support::driver_managed::{
     ManagedDriver, ManagedRunRequest, ManagedRunResponse, dep_inputs, read_listed_paths,
 };
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
-use hplugin::driver::targetdef::{Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -271,6 +271,7 @@ impl ManagedDriver for Driver {
                     .map(|r#ref| Input {
                         r#ref,
                         mode: InputMode::Standard,
+                        origin: InputOrigin::Deps,
                         origin_id: DEPS_ORIGIN.to_string(),
                         annotations: BTreeMap::new(),
                         hashed: true,
@@ -557,6 +558,10 @@ mod tests {
         let refs: Vec<String> = def.inputs.iter().map(|i| i.r#ref.r#ref.format()).collect();
         assert_eq!(refs, ["//other:a", "//pkg:b"], "sorted");
         assert!(def.inputs.iter().all(|i| i.hashed));
+        assert!(
+            def.inputs.iter().all(|i| i.origin == InputOrigin::Deps),
+            "a failure names `deps`"
+        );
         assert!(matches!(
             &def.outputs[0].paths[0].content,
             Content::FilePath(p) if p == "pkg/bundle.tar.gz"

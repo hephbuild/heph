@@ -111,6 +111,7 @@ pub(crate) fn full_document(
 fn root_json(r: &RootFailure) -> serde_json::Value {
     serde_json::json!({
         "addr": r.addr,
+        "file": r.file,
         "driver": r.driver,
         "duration_ms": r.duration_ms,
         "exit_status": r.exit_status,
@@ -207,7 +208,7 @@ pub(crate) fn annotations(roots: &[RootFailure], limit: usize) -> Vec<String> {
             }
             format!(
                 "::error title=heph {}::{}",
-                escape_annotation(&r.addr),
+                escape_annotation(r.culprit()),
                 escape_annotation(&truncate_chars(&detail, 400))
             )
         })
@@ -282,10 +283,15 @@ mod tests {
             t.apply(&ev(
                 1_000,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//very/long/package/path/number{i}:some-broken-target"),
+                    addr: hcore::events::test_support::addr(&format!(
+                        "//very/long/package/path/number{i}:some-broken-target"
+                    )),
                     error: Some(msg.clone()),
                     upstream_of: None,
                     exit_status: Some("exit status: 1".into()),
@@ -302,10 +308,13 @@ mod tests {
             t.apply(&ev(
                 2_000,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
                     timed_out: None,
-                    addr: format!("//svc:t{i}"),
+                    addr: hcore::events::test_support::addr(&format!("//svc:t{i}")),
                     error: Some("dependency failed".into()),
                     upstream_of: Some("//very/long/package/path/number0:some-broken-target".into()),
                     exit_status: None,
@@ -410,10 +419,13 @@ mod tests {
         t.apply(&ev(
             0,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
                 timed_out: None,
-                addr: "//a:x".into(),
+                addr: hcore::events::test_support::addr("//a:x"),
                 error: Some("boom".into()),
                 upstream_of: None,
                 exit_status: None,

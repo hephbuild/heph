@@ -1097,7 +1097,9 @@ pub fn listed_facts_from_pb(
 // ---- TargetDef and its parts (driver path) ----
 
 use hplugin::driver::targetdef::path::{CodegenMode, Content as PathContent, Path};
-use hplugin::driver::targetdef::{CacheConfig, FailureOutput, Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{
+    CacheConfig, FailureOutput, Input, InputMode, InputOrigin, Output, TargetDef,
+};
 
 fn input_mode_to_pb(m: &InputMode) -> pb::InputMode {
     match m {
@@ -1128,12 +1130,60 @@ fn input_to_pb(i: &Input) -> pb::Input {
             .collect(),
         hashed: Some(i.hashed),
         runtime: Some(i.runtime),
+        origin: match i.origin {
+            InputOrigin::Unspecified => None,
+            o => Some(input_origin_to_pb(o).into()),
+        },
         ..Default::default()
     }
 }
 
+fn input_origin_to_pb(o: InputOrigin) -> pb::InputOrigin {
+    match o {
+        InputOrigin::Unspecified => pb::InputOrigin::Unspecified,
+        InputOrigin::Deps => pb::InputOrigin::Deps,
+        InputOrigin::RuntimeDeps => pb::InputOrigin::RuntimeDeps,
+        InputOrigin::HashDeps => pb::InputOrigin::HashDeps,
+        InputOrigin::Tools => pb::InputOrigin::Tools,
+        InputOrigin::Scratch => pb::InputOrigin::Scratch,
+        InputOrigin::Credentials => pb::InputOrigin::Credentials,
+        InputOrigin::Read => pb::InputOrigin::Read,
+        InputOrigin::Src => pb::InputOrigin::Src,
+        InputOrigin::Runner => pb::InputOrigin::Runner,
+    }
+}
+
+/// Absent and `UNSPECIFIED` both mean "not said". Unlike the other enums on
+/// the seam, a value this build does not know is "not said" too, never a
+/// decode error: the origin is display only (it reaches no hash, no run), so
+/// it must not fail the whole `TargetDef` it rides on. The failure names no
+/// option instead.
+fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> InputOrigin {
+    let known = match o {
+        None => return InputOrigin::Unspecified,
+        Some(EnumValue::Known(o)) => o,
+        Some(EnumValue::Unknown(n)) => {
+            tracing::debug!(value = n, "unknown Input.origin read as unspecified");
+            return InputOrigin::Unspecified;
+        }
+    };
+    match known {
+        pb::InputOrigin::Unspecified => InputOrigin::Unspecified,
+        pb::InputOrigin::Deps => InputOrigin::Deps,
+        pb::InputOrigin::RuntimeDeps => InputOrigin::RuntimeDeps,
+        pb::InputOrigin::HashDeps => InputOrigin::HashDeps,
+        pb::InputOrigin::Tools => InputOrigin::Tools,
+        pb::InputOrigin::Scratch => InputOrigin::Scratch,
+        pb::InputOrigin::Credentials => InputOrigin::Credentials,
+        pb::InputOrigin::Read => InputOrigin::Read,
+        pb::InputOrigin::Src => InputOrigin::Src,
+        pb::InputOrigin::Runner => InputOrigin::Runner,
+    }
+}
+
 /// `hashed` and `runtime` are required: either decoding a dropped flag as
-/// `false` would silently change what the cache key covers.
+/// `false` would silently change what the cache key covers. `origin` is
+/// optional and never fails the decode: it is display only.
 fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
     Ok(Input {
         r#ref: target_addr_field(i.r#ref, "Input.ref")?,
@@ -1142,6 +1192,7 @@ fn input_from_pb(i: pb::Input) -> anyhow::Result<Input> {
         annotations: i.annotations.into_iter().collect(),
         hashed: required(i.hashed, "Input.hashed")?,
         runtime: required(i.runtime, "Input.runtime")?,
+        origin: input_origin_from_pb(i.origin),
     })
 }
 
@@ -4133,7 +4184,55 @@ nested: { a: 1, b: [x, y] }
             annotations: BTreeMap::from([("k".to_string(), "v".to_string())]),
             hashed,
             runtime,
+            origin: InputOrigin::Unspecified,
         }
+    }
+
+    /// `Input.origin` crosses both ways for every value, an input that does not
+    /// say decodes as not said, and so does a value this build does not know:
+    /// it is display only, so it never fails the `TargetDef` it rides on.
+    #[test]
+    fn input_origin_roundtrip() {
+        let all = [
+            InputOrigin::Unspecified,
+            InputOrigin::Deps,
+            InputOrigin::RuntimeDeps,
+            InputOrigin::HashDeps,
+            InputOrigin::Tools,
+            InputOrigin::Scratch,
+            InputOrigin::Credentials,
+            InputOrigin::Read,
+            InputOrigin::Src,
+            InputOrigin::Runner,
+        ];
+        let mut td = full_target_def();
+        td.inputs = all
+            .iter()
+            .map(|&origin| Input {
+                origin,
+                ..input(InputMode::Standard, true, true)
+            })
+            .collect();
+        let wire = target_def_to_pb(&td).expect("encode");
+        assert!(wire.inputs[0].origin.is_none(), "not said is absent");
+        let back = target_def_from_pb(via_bytes(&wire)).expect("decode");
+        let origins: Vec<InputOrigin> = back.inputs.iter().map(|i| i.origin).collect();
+        assert_eq!(origins, all);
+
+        let mut unknown = wire.clone();
+        unknown.inputs[1].origin = Some(EnumValue::Unknown(99));
+        let back = target_def_from_pb(via_bytes(&unknown)).expect("an unknown origin decodes");
+        assert_eq!(back.inputs[1].origin, InputOrigin::Unspecified);
+        assert_eq!(
+            back.inputs[2].origin,
+            InputOrigin::RuntimeDeps,
+            "the rest kept"
+        );
+
+        let mut unspecified = wire;
+        unspecified.inputs[1].origin = Some(pb::InputOrigin::Unspecified.into());
+        let back = target_def_from_pb(via_bytes(&unspecified)).expect("decode");
+        assert_eq!(back.inputs[1].origin, InputOrigin::Unspecified);
     }
 
     fn path(content: PathContent, codegen_tree: CodegenMode, collect: bool) -> Path {

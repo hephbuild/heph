@@ -58,6 +58,27 @@ message Input {
   map<string, string> annotations = 4;
   bool hashed = 5;
   bool runtime = 6;
+  // Where the target declared the input, for a failure of it to name (since
+  // 0.22.0). Display only, never part of a hash. Absent, UNSPECIFIED or a
+  // value the receiver does not know: not said (an unknown value never fails
+  // the decode), and a failure names no option.
+  InputOrigin origin = 7;
+}
+
+// Mirrors driver::targetdef::InputOrigin. A value this build does not know is
+// not a decode error: it is read as UNSPECIFIED, "not said" (see
+// `Input.origin`).
+enum InputOrigin {
+  INPUT_ORIGIN_UNSPECIFIED = 0;
+  INPUT_ORIGIN_DEPS = 1;
+  INPUT_ORIGIN_RUNTIME_DEPS = 2;
+  INPUT_ORIGIN_HASH_DEPS = 3;
+  INPUT_ORIGIN_TOOLS = 4;
+  INPUT_ORIGIN_SCRATCH = 5;
+  INPUT_ORIGIN_CREDENTIALS = 6;
+  INPUT_ORIGIN_READ = 7;
+  INPUT_ORIGIN_SRC = 8;
+  INPUT_ORIGIN_RUNNER = 9;
 }
 
 // A value this build does not know is a decode error, never read as any of

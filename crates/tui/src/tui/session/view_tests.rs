@@ -56,9 +56,12 @@ fn ev(at: u64, kind: BuildEventKind) -> BuildEvent {
 
 fn result_end(addr: &str, error: Option<&str>) -> BuildEventKind {
     BuildEventKind::ResultEnd {
+        duplicate: false,
+        upstream_file: None,
+        path: Vec::new(),
         left_behind: None,
         cancelled: false,
-        addr: addr.into(),
+        addr: hcore::events::test_support::addr(addr),
         error: error.map(Into::into),
         upstream_of: None,
         exit_status: None,

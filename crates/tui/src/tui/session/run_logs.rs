@@ -291,7 +291,9 @@ fn session_lookup(dir: &Path, home: &Path, addr: &str) -> anyhow::Result<Session
             // failure slot), or never will be (cancelled, `cache = false`),
             // and a follower waiting on it can end. Its `ExecuteEnd` comes
             // before the store, so it cannot say that.
-            (Some(BuildEventKind::ResultEnd { addr: a, .. }), _) if a == addr => {
+            // `addr` is the string the starts carry; the end's typed
+            // address in the same canonical form.
+            (Some(BuildEventKind::ResultEnd { addr: a, .. }), _) if a.format() == addr => {
                 not_streamed = None;
             }
             (
@@ -650,7 +652,10 @@ mod tests {
         SessionRecord {
             at_unix_ms: at,
             kind: Some(BuildEventKind::ResultEnd {
-                addr: addr.into(),
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
+                addr: hcore::events::test_support::addr(addr),
                 error: None,
                 upstream_of: None,
                 exit_status: None,

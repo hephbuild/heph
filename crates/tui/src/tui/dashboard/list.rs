@@ -1179,9 +1179,12 @@ mod tests {
         apply(
             &mut m,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
-                addr: "//p:done".into(),
+                addr: hcore::events::test_support::addr("//p:done"),
                 error: None,
                 upstream_of: None,
                 exit_status: None,

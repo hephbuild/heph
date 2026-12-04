@@ -1079,6 +1079,7 @@ dependencies = [
  "enclose",
  "futures",
  "libc",
+ "model",
  "rustc-hash",
  "serde",
  "serde_json",

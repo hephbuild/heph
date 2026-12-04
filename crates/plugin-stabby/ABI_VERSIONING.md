@@ -305,6 +305,15 @@ skipped in silence.
     error, so they follow the callbacks' rule: a cancel or a cycle typed, a
     host diagnostic as its frame, never typed. `RunnerReply::Err` is a
     plugin runner's own error and carries its diagnostic typed.
+  - (#697) `Input.origin` (7, enum `InputOrigin`): where the target declared
+    the input (`deps`, `runtime_deps`, `hash_deps`, `tools`, `scratch`,
+    `credentials`, `${read://}`, `${src://}`, `runner`), set by whoever builds
+    the input and read by blame to name the option a missing dep was declared
+    in. Absent or `UNSPECIFIED` is "not said" (blame names no option, and
+    never shows or parses `origin_id`), and so is a value the receiver does
+    not know: it never
+    fails the decode of the def it rides on. Display only: it reaches no
+    hash, and the serialized def skips it.
 
   The outcomes and the supervisor's replies are layout changes stabby's
   check sees. A 0.21 plugin's error would decode as an empty chain, so

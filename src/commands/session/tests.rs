@@ -21,6 +21,11 @@ use crate::tui::session::{
 const T0: u64 = 1_763_000_000_000;
 const NOW: u64 = T0 + 120_000;
 
+/// A test's address literal, for `ResultEnd::addr`.
+fn at(s: &str) -> crate::htaddr::Addr {
+    crate::htaddr::parse_addr(s).expect("addr")
+}
+
 fn opts() -> ViewOpts {
     ViewOpts {
         now_ms: NOW,
@@ -525,9 +530,12 @@ async fn commands_run_against_any_source() {
                         record(
                             T0 + 5_500,
                             BuildEventKind::ResultEnd {
+                                duplicate: false,
+                                upstream_file: None,
+                                path: Vec::new(),
                                 left_behind: None,
                                 cancelled: false,
-                                addr: "//x:y".into(),
+                                addr: at("//x:y"),
                                 error: None,
                                 upstream_of: None,
                                 exit_status: None,
@@ -762,9 +770,12 @@ async fn next_is_structured_for_every_state() {
             record(
                 T0 + 2,
                 BuildEventKind::ResultEnd {
+                    duplicate: false,
+                    upstream_file: None,
+                    path: Vec::new(),
                     left_behind: None,
                     cancelled: false,
-                    addr: addr.into(),
+                    addr: at(addr),
                     error: Some("boom".to_owned()),
                     upstream_of: None,
                     exit_status: None,
@@ -1247,9 +1258,12 @@ async fn status_lists_are_capped_and_show_has_them_all() {
         records.push(record(
             T0 + 2,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
-                addr,
+                addr: at(&addr),
                 error: Some("boom".to_owned()),
                 upstream_of: None,
                 exit_status: None,

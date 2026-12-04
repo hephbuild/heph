@@ -60,6 +60,12 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// `LOG_CAPTURE_SINCE` and `CANCEL_KEY_SINCE` are removed from this crate's
 /// public API (an in-source break for a crate that named them).
 ///
+/// Also in 0.22.0: `Input.origin` (7, `InputOrigin`) says where the target
+/// declared an input, for a failure of it to name. Display only, it reaches
+/// no hash. Absent, `UNSPECIFIED` or a value the receiver does not know is
+/// "not said": an unknown value never fails the decode, and a failure names
+/// no option.
+///
 /// 0.21.3 (additive, a patch): host paths.
 /// `RunResponse.host_paths` / `ManagedRunResponse.host_paths` (2, `repeated
 /// string`) list the host paths a run's outputs name; the host stores them with

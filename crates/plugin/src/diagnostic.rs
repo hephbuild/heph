@@ -55,6 +55,9 @@ pub use hcore::diagnostic::{
 /// string context it replaces had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
+    /// `get spec: //p:t`: looking up a runtime input's spec while collecting
+    /// its consumer's transitive deps. The error is the input's own.
+    GetSpec,
     /// `get_def: //p:t`: resolving a target's def (its spec, then the driver's
     /// parse).
     GetDef,
@@ -85,6 +88,7 @@ impl Boundary {
     /// The stage a failure under this boundary belongs to.
     pub fn stage(self) -> Stage {
         match self {
+            Self::GetSpec => Stage::Spec,
             Self::GetDef => Stage::Parse,
             Self::Link | Self::Meta => Stage::Link,
             Self::Execute
@@ -118,6 +122,7 @@ impl StageFrame {
 impl fmt::Display for StageFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.boundary {
+            Boundary::GetSpec => write!(f, "get spec: {}", self.addr.format()),
             Boundary::GetDef => write!(f, "get_def: {}", self.addr.format()),
             Boundary::Link => f.write_str("link"),
             Boundary::Meta => f.write_str("meta"),
@@ -181,13 +186,18 @@ pub fn find_diagnostic(e: &anyhow::Error) -> Option<&Diagnostic> {
 /// ([`find_diagnostic`]) is printed alone: when there is one, it is the only
 /// frame. A [`MultiError`] is one frame listing each member's cause, so every
 /// member is shown, each as this function shows it.
+///
+/// A not-found a [`MissingDep`](crate::error::MissingDep) on `e` already
+/// says ([`MissingDep::says`](crate::error::MissingDep::says)) is left out.
 pub fn cause_frames(e: &anyhow::Error) -> Vec<String> {
     if let Some(d) = find_diagnostic(e) {
         return vec![d.to_string()];
     }
     hcore::hmemoizer::frames(e)
         .into_iter()
-        .filter(|f| f.downcast_ref::<StageFrame>().is_none())
+        .filter(|f| {
+            f.downcast_ref::<StageFrame>().is_none() && !crate::error::MissingDep::says(e, f)
+        })
         .map(|f| match f.downcast_ref::<MultiError>() {
             Some(multi) => members_cause(multi),
             None => f.error().to_string(),
@@ -263,6 +273,73 @@ mod tests {
         assert_eq!(
             format!("{a:#}"),
             "execute //a:t: link: get_def: //b:t: collecting: get_def: //c:t: boom"
+        );
+    }
+
+    /// A transitive dep's spec lookup keeps its `get spec:` text and is a
+    /// spec-stage failure of the dep, not of its consumer.
+    #[test]
+    fn get_spec_frame_is_the_deps_spec_stage() {
+        let e = with_stage(
+            with_stage(anyhow::anyhow!("boom"), Boundary::GetSpec, &addr("//d:t")),
+            Boundary::Link,
+            &addr("//a:t"),
+        );
+        let frame = innermost_stage_frame(&e).expect("a stage frame");
+        assert_eq!(
+            (frame.boundary, frame.addr.clone(), frame.stage()),
+            (Boundary::GetSpec, addr("//d:t"), Stage::Spec)
+        );
+        assert_eq!(format!("{e:#}"), "link: get spec: //d:t: boom");
+        assert_eq!(cause_frames(&e), ["boom"]);
+    }
+
+    /// A missing dep reached through two dependents, built as the engine
+    /// builds it: the cause is the `MissingDep`'s words alone. No
+    /// dependent's `InputDefFailed` says its internal option id (`dep||0`)
+    /// or the address again, and the not-found under it, which it says, is
+    /// not repeated; it stays downcastable.
+    #[test]
+    fn a_missing_dep_is_said_once_without_option_ids() {
+        use crate::error::{InputDefFailed, MissingDep, TargetNotFoundError};
+        let missing = MissingDep {
+            dep: addr("//d:missing"),
+            declarer: addr("//c:y"),
+            option: Some("deps"),
+        };
+        let said = missing.to_string();
+        let input = |e: anyhow::Error, input: &str, declarer: &str| {
+            with_stage(
+                shared(e).context(InputDefFailed {
+                    input: addr(input),
+                    declarer: addr(declarer),
+                    origin_id: "dep||0".to_owned(),
+                }),
+                Boundary::GetDef,
+                &addr(declarer),
+            )
+        };
+        let e = with_stage(
+            anyhow::Error::new(TargetNotFoundError {
+                addr: addr("//d:missing"),
+            }),
+            Boundary::GetDef,
+            &addr("//d:missing"),
+        )
+        .context(missing.clone());
+        let e = with_stage(e, Boundary::GetDef, &addr("//c:y"));
+        let e = input(input(e, "//c:y", "//b:x"), "//b:x", "//a:root");
+        assert_eq!(cause_frames(&e), std::slice::from_ref(&said));
+        assert!(hcore::hmemoizer::downcast_chain_ref::<TargetNotFoundError>(&e).is_some());
+
+        // A not-found of an address other than the missing dep's is its own.
+        let other = anyhow::Error::new(TargetNotFoundError {
+            addr: addr("//d:other"),
+        })
+        .context(missing);
+        assert_eq!(
+            cause_frames(&other),
+            [said, "target not found: //d:other".to_owned()]
         );
     }
 

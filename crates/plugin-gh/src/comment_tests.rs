@@ -835,10 +835,13 @@ fn a_failed_build_s_last_comment_is_final() {
     hook.on_event(&ev(
         1_000,
         hcore::events::BuildEventKind::ResultEnd {
+            duplicate: false,
+            upstream_file: None,
+            path: Vec::new(),
             left_behind: None,
             cancelled: false,
             timed_out: None,
-            addr: "//a:broken".into(),
+            addr: hcore::events::test_support::addr("//a:broken"),
             error: Some("target failed".into()),
             upstream_of: None,
             exit_status: Some("exit status: 1".into()),

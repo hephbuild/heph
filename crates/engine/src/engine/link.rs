@@ -224,6 +224,7 @@ mod tests {
             annotations: Default::default(),
             hashed: true,
             runtime: true,
+            origin: crate::engine::driver::targetdef::InputOrigin::Unspecified,
         }
     }
 

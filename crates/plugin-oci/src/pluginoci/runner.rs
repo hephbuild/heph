@@ -41,7 +41,7 @@ use async_trait::async_trait;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -229,6 +229,7 @@ impl ManagedDriver for Driver {
             .map(|r#ref| Input {
                 r#ref,
                 mode: InputMode::Standard,
+                origin: InputOrigin::Unspecified,
                 origin_id: IMAGE_ORIGIN.to_string(),
                 annotations: BTreeMap::new(),
                 hashed: true,

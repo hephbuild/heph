@@ -89,7 +89,7 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hdriver_support::run_log::Streams;
 use hexecrunner::RunnerRef;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
-use hplugin::driver::targetdef::{Input, InputMode, Output, TargetDef};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
     ParseResponse, TargetAddr,
@@ -864,6 +864,7 @@ impl ManagedDriver for Driver {
             inputs.push(Input {
                 r#ref,
                 mode: InputMode::Standard,
+                origin: InputOrigin::Unspecified,
                 origin_id: DOCKERFILE_ORIGIN.to_string(),
                 annotations: BTreeMap::new(),
                 hashed: true,
@@ -880,6 +881,7 @@ impl ManagedDriver for Driver {
                 r#ref: TargetAddr::parse(&probe, &pkg)
                     .with_context(|| format!("parse builder-platform probe addr {probe:?}"))?,
                 mode: InputMode::Standard,
+                origin: InputOrigin::Unspecified,
                 origin_id: PLATFORM_ORIGIN.to_string(),
                 annotations: out_of_context_root(PLATFORM_ORIGIN),
                 hashed: true,
@@ -903,6 +905,7 @@ impl ManagedDriver for Driver {
                     inputs.push(Input {
                         r#ref,
                         mode: InputMode::Standard,
+                        origin: InputOrigin::Unspecified,
                         // Inside the context, under the platform's own prefix.
                         // Outside the context: unpacking two variants of one
                         // target at their shared workspace-relative path would
@@ -935,6 +938,7 @@ impl ManagedDriver for Driver {
                 inputs.push(Input {
                     r#ref,
                     mode: InputMode::Standard,
+                    origin: InputOrigin::Unspecified,
                     origin_id: context_origin(group, i),
                     annotations: BTreeMap::new(),
                     hashed: true,
@@ -966,6 +970,7 @@ impl ManagedDriver for Driver {
             inputs.push(Input {
                 r#ref,
                 mode: InputMode::Standard,
+                origin: InputOrigin::Unspecified,
                 origin_id: format!("base|{name}"),
                 annotations: out_of_context_root(&format!("base_{}", arg_key_segment(name))),
                 hashed: true,

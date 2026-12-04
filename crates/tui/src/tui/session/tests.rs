@@ -71,9 +71,12 @@ fn events() -> Vec<BuildEvent> {
         ev(
             5,
             BuildEventKind::ResultEnd {
+                duplicate: false,
+                upstream_file: None,
+                path: Vec::new(),
                 left_behind: None,
                 cancelled: false,
-                addr: "//a:bad".into(),
+                addr: hcore::events::test_support::addr("//a:bad"),
                 error: Some("boom".into()),
                 upstream_of: None,
                 exit_status: None,
@@ -90,9 +93,12 @@ fn big_event() -> BuildEvent {
     BuildEvent {
         at_unix_ms: 1,
         kind: BuildEventKind::ResultEnd {
+            duplicate: false,
+            upstream_file: None,
+            path: Vec::new(),
             left_behind: None,
             cancelled: false,
-            addr: "//a:big".into(),
+            addr: hcore::events::test_support::addr("//a:big"),
             error: Some("x".repeat(1024 * 1024)),
             upstream_of: None,
             exit_status: None,

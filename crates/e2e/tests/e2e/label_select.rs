@@ -89,7 +89,7 @@ fn built(events: &[BuildEvent]) -> Vec<String> {
         .filter_map(|e| match &e.kind {
             BuildEventKind::ResultEnd {
                 addr, error: None, ..
-            } => Some(addr.clone()),
+            } => Some(addr.format()),
             _ => None,
         })
         .collect();
