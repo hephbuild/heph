@@ -2018,7 +2018,7 @@ impl ProviderInner {
                 .map(String::as_str)
                 .unwrap_or("");
             let spec = toolchain::build_spec(addr.clone(), version, &goos, &goarch, sha256);
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
         }
 
         // The shared Go build cache: `//@heph/go/gocache:cache@<factors>` is a
@@ -2029,11 +2029,13 @@ impl ProviderInner {
         if gocache::is_gocache_pkg(addr.package.as_str()) {
             if addr.name == gocache::GOCACHE_NAME {
                 return Ok(GetResponse {
+                    meta: None,
                     target_spec: gocache::build_spec(addr.clone()),
                 });
             }
             if addr.name == gocache::GOMODCACHE_NAME {
                 return Ok(GetResponse {
+                    meta: None,
                     target_spec: gocache::build_modcache_spec(addr.clone()),
                 });
             }
@@ -2066,7 +2068,7 @@ impl ProviderInner {
             let (goos, goarch) = (current_goos(), current_goarch());
             let sha256 = govet::expected_sha256(&self.sdk_checksums, tag, &goos, &goarch);
             let spec = govet::build_spec(addr.clone(), tag, &sha256);
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
         }
 
         // Standard library install: `@heph/go/std:install` builds all of std from
@@ -2086,7 +2088,7 @@ impl ProviderInner {
                     .map_err(GetError::Other)?;
             let spec =
                 target_std::install_spec(addr.clone(), &factors, &self.go_version, &self.cctool);
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
         }
 
         let kind = match self.pkgs.decode(&addr.package) {
@@ -2131,7 +2133,7 @@ impl ProviderInner {
                 return Err(GetError::NotFound);
             }
             let spec = target_modfiles::build_spec(addr.clone(), &mod_files);
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
         }
 
         // download — module-root only, variant-independent (module bytes don't
@@ -2156,7 +2158,7 @@ impl ProviderInner {
                     version,
                     &self.go_version,
                 );
-                return Ok(GetResponse { target_spec: spec });
+                return Ok(GetResponse::new(spec));
             }
             return Err(GetError::NotFound);
         }
@@ -2262,6 +2264,7 @@ impl ProviderInner {
                 BTreeMap::from([("v".to_string(), vref.name.clone())]),
             );
             return Ok(GetResponse {
+                meta: None,
                 target_spec: magic_build_group_spec(addr.clone(), &target),
             });
         }
@@ -2476,7 +2479,7 @@ impl ProviderInner {
                         )
                     }
                 };
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Analyze unit: runs heph-govet, produces `lint.facts` (consumed by
             // dependents) + `lint-report.json` (consumed by the gate).
@@ -2562,7 +2565,7 @@ impl ProviderInner {
                         config_addr: config_addr.as_ref(),
                     },
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             "build" => {
                 if pkg.name.as_deref() != Some("main") {
@@ -2596,7 +2599,7 @@ impl ProviderInner {
                     &link,
                     &self.go_version,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Generates testmain.go for the INTERNAL test bin (only `_test` imports).
             // Internal and external (xtest) testmains are emitted separately so each
@@ -2612,6 +2615,7 @@ impl ProviderInner {
                     .await
                     .map_err(GetError::Other)?;
                 Ok(GetResponse {
+                    meta: None,
                     target_spec: build_testmain_spec(
                         addr.clone(),
                         &golist_addr,
@@ -2631,6 +2635,7 @@ impl ProviderInner {
                     .await
                     .map_err(GetError::Other)?;
                 Ok(GetResponse {
+                    meta: None,
                     target_spec: build_testmain_spec(
                         addr.clone(),
                         &golist_addr,
@@ -2701,7 +2706,7 @@ impl ProviderInner {
                     &self.go_version,
                     &module_rel,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Intermediate test target: compile XTestGoFiles.
             "build_xtest_lib" => {
@@ -2781,7 +2786,7 @@ impl ProviderInner {
                     &self.go_version,
                     &module_rel,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Compile the INTERNAL testmain.go (imports `_test "P"` only).
             // Direct imports: testmain stdlib + P (via test_lib).
@@ -2815,7 +2820,7 @@ impl ProviderInner {
                     &self.go_version,
                     &module_rel,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Compile the EXTERNAL (xtest) testmain.go (imports `_xtest "P_test"` only).
             // Direct imports: testmain stdlib + P_test (via xtest_lib).
@@ -2852,7 +2857,7 @@ impl ProviderInner {
                     &self.go_version,
                     &module_rel,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Link the INTERNAL test bin.
             // importcfg: P=build_test_lib, transitive(P.imports ∪ P.test_imports)=build_lib.
@@ -2903,7 +2908,7 @@ impl ProviderInner {
                     &all_libs,
                     &self.go_version,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Link the EXTERNAL (xtest) test bin.
             // importcfg: P=build_lib (NORMAL — xtest_lib was compiled against
@@ -2973,7 +2978,7 @@ impl ProviderInner {
                     &all_libs,
                     &self.go_version,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Run the INTERNAL test bin.
             "test" => {
@@ -2992,7 +2997,7 @@ impl ProviderInner {
                     &test_env,
                     factors.race,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Run the EXTERNAL (xtest) test bin.
             "xtest" => {
@@ -3012,7 +3017,7 @@ impl ProviderInner {
                     &test_env,
                     factors.race,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // `embed` / `embed_test` / `embed_xtest` targets are gone — the
             // `go_compile` driver resolves the embedcfg in-process. They are also
@@ -3111,7 +3116,7 @@ impl ProviderInner {
                 target_golist::build_spec_stdlib(addr, import_path, factors, &self.go_version)?
             }
         };
-        Ok(GetResponse { target_spec: spec })
+        Ok(GetResponse::new(spec))
     }
 
     fn get_stdlib(
@@ -3124,7 +3129,7 @@ impl ProviderInner {
         match addr.name.as_str() {
             "build_lib" => {
                 let spec = target_std::build_spec(addr, import_path, factors, vref);
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             _ => Err(GetError::NotFound),
         }
@@ -3341,7 +3346,7 @@ impl ProviderInner {
         } else {
             crate::plugingo::driver_format::build_format_check_spec(params)
         };
-        Ok(Some(GetResponse { target_spec }))
+        Ok(Some(GetResponse::new(target_spec)))
     }
 
     /// Whether the package directory holds any `_test.go` file, read through the
@@ -3499,7 +3504,7 @@ impl ProviderInner {
                 &analyze_addrs,
                 Some(&config_addr),
             );
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
         }
 
         // The fixer additionally stages the sources it rewrites. Union them
@@ -3534,7 +3539,7 @@ impl ProviderInner {
             &go_files,
             Some(&config_addr),
         );
-        Ok(GetResponse { target_spec: spec })
+        Ok(GetResponse::new(spec))
     }
 
     /// The addr of the module's golangci-lint config, if the module root (the

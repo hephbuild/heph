@@ -3060,6 +3060,7 @@ mod tests {
                 source,
                 ..Default::default()
             }),
+            meta: None,
             provider: provider.to_owned(),
         }))
     }

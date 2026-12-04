@@ -10,6 +10,7 @@ workspace = true
 hcore = { package = "core", path = "../core" }
 hconfig = { package = "config", path = "../config" }
 hmodel = { package = "model", path = "../model" }
+hattach = { package = "attach", path = "../attach" }
 htspec-derive = { path = "../htspec-derive" }
 anyhow = "1.0.104"
 serde = { version = "1", features = ["derive"] }

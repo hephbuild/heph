@@ -790,6 +790,7 @@ impl EProvider for Provider {
                     p.driver.clone()
                 };
                 return Ok(GetResponse {
+                    meta: None,
                     target_spec: TargetSpec {
                         addr: req.addr.clone(),
                         driver,
@@ -814,7 +815,7 @@ impl EProvider for Provider {
                     .check_spec(&req.addr, kind, opts)
                     .await
                     .map_err(GetError::Other)?;
-                return Ok(GetResponse { target_spec });
+                return Ok(GetResponse::new(target_spec));
             }
 
             Err(NotFound)

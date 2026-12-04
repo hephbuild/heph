@@ -197,6 +197,7 @@ impl EProvider for Provider {
             // per-sandbox directory that is thrown away with the sandbox.
             if req.addr.name == BLOBS_TARGET {
                 return Ok(GetResponse {
+                    meta: None,
                     target_spec: TargetSpec {
                         addr: req.addr,
                         driver: "scratch".to_string(),
@@ -233,6 +234,7 @@ impl EProvider for Provider {
                 return Err(GetError::NotFound);
             }
             Ok(GetResponse {
+                meta: None,
                 target_spec: TargetSpec {
                     addr: req.addr,
                     driver: self.driver.clone(),
