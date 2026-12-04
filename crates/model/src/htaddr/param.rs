@@ -101,7 +101,8 @@ pub enum ParamValueRule {
 }
 
 impl ParamValueRule {
-    fn says(self) -> &'static str {
+    /// What the value does wrong, completing "it …".
+    pub fn says(self) -> &'static str {
         match self {
             Self::Empty => "is empty",
             Self::TooLong => "is over 65,536 bytes",
