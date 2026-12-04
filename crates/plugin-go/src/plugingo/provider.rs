@@ -3,6 +3,7 @@ use crate::plugingo::addr_util::{
     encode_thirdparty_download,
 };
 use crate::plugingo::cc_toolchain;
+use crate::plugingo::dlv;
 use crate::plugingo::driver_link;
 use crate::plugingo::errors::NoGoFilesError;
 use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, current_goos};
@@ -1272,8 +1273,10 @@ const TEST_TARGET_NAMES: &[&str] = &[
     // The IDE entrypoint families (`target_ide::IDE_TARGET_NAMES`).
     "test_run",
     "test_file",
+    "test_debug",
     "xtest_run",
     "xtest_file",
+    "xtest_debug",
     "build_test",
     "build_xtest",
     "build_test_lib",
@@ -2049,6 +2052,27 @@ impl ProviderInner {
             return Ok(GetResponse::new(spec));
         }
 
+        // Delve, for `test_debug` / `xtest_debug`: `//@heph/go/dlv/<version>:dlv`
+        // builds the pinned delve module with this provider's toolchain. Only
+        // the pinned version exists: the embedded module graph is that
+        // version's, so another version in the address would build the same
+        // bytes under a misleading name.
+        if addr.name == dlv::DLV_NAME
+            && let Some(version) = dlv::version_from_pkg(addr.package.as_str())
+        {
+            if version != dlv::DLV_VERSION {
+                return Err(GetError::Other(anyhow::anyhow!(
+                    "go provider: delve is pinned to {}; {} names {version}",
+                    dlv::DLV_VERSION,
+                    addr.format()
+                )));
+            }
+            return Ok(GetResponse::new(dlv::build_spec(
+                addr.clone(),
+                &self.go_version,
+            )));
+        }
+
         // The shared Go build cache: `//@heph/go/gocache:cache@<factors>` is a
         // `scratch` declaration, not a buildable target. Matched here — before
         // package decoding, exactly like the toolchain above — because there is
@@ -2307,11 +2331,13 @@ impl ProviderInner {
         // error makes it skip the entry, keeping it forever. (The host-keyed
         // toolchain/govet targets, which do carry `goos`/`goarch`, are handled
         // earlier and never reach here.) An IDE entrypoint also takes its
-        // `test` param, which the engine checks and substitutes after `get`.
-        let is_family = target_ide::ide_target(&addr.name).is_some();
+        // params (`test`, and `port` on a debug family), which the engine
+        // checks and substitutes after `get`.
+        let family_params =
+            target_ide::ide_target(&addr.name).map_or(&[][..], |(_, use_case)| use_case.params());
         if let Some(bad) = addr.args.keys().find(|k| {
             !(matches!(k.as_str(), "v" | "vp" | factors::RACE_ARG)
-                || (is_family && k.as_str() == target_ide::TEST_PARAM))
+                || family_params.contains(&k.as_str()))
         }) {
             tracing::debug!(
                 addr = %addr.format(),
@@ -3061,7 +3087,7 @@ impl ProviderInner {
                 if test_env.runner.is_some() || self.runner.is_some() {
                     return Err(GetError::NotFound);
                 }
-                let spec = target_ide::entrypoint_spec(addr.clone(), &base);
+                let spec = target_ide::entrypoint_spec(addr.clone(), &base, use_case);
                 let meta = target_ide::entrypoint_meta(binary, use_case, pkg_path, files)
                     .map_err(GetError::Other)?;
                 Ok(GetResponse::with_meta(spec, meta))
@@ -4871,6 +4897,41 @@ mod tests {
             resp.target_spec.config.get("executable"),
             Some(&Value::Bool(true))
         );
+    }
+
+    /// `get` answers the debug families' delve address with the pinned build,
+    /// before any package decoding: the workspace has no such directory.
+    #[tokio::test]
+    async fn test_get_routes_the_pinned_dlv_address() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
+        let addr = hmodel::htaddr::parse_addr(dlv::DLV_ADDR).expect("parse DLV_ADDR");
+        let resp = provider_get(&p, addr.clone())
+            .await
+            .expect("the dlv address resolves");
+        assert!(resp.meta.is_none());
+        let spec = resp.target_spec;
+        let expected = dlv::build_spec(addr.clone(), &p.inner.go_version);
+        assert_eq!(spec.addr, addr);
+        assert_eq!(spec.driver, expected.driver);
+        assert_eq!(spec.labels, expected.labels);
+        assert_eq!(spec.config, expected.config);
+    }
+
+    /// Only the pinned version exists: another would build the same bytes under
+    /// another name.
+    #[tokio::test]
+    async fn test_get_refuses_an_unpinned_dlv_version() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
+        let addr = hmodel::htaddr::parse_addr("//@heph/go/dlv/v1.0.0:dlv").expect("parse");
+        let err = match provider_get(&p, addr).await {
+            Err(GetError::Other(e)) => e,
+            Err(other) => panic!("expected an error naming the pin, got {other:?}"),
+            Ok(_) => panic!("an unpinned delve version must not resolve"),
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains(dlv::DLV_VERSION), "got: {msg}");
     }
 
     /// An explicit `checksums` entry pins the binary of a tag this build knows
