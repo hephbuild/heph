@@ -3257,18 +3257,48 @@ fn layer_env(
     out
 }
 
+/// How many of the largest environment variables an E2BIG message names.
+const SPAWN_SIZE_NAMED_VARS: usize = 3;
+
 /// What a spawn hands `execve`, for an E2BIG message.
-#[derive(Clone, Copy)]
+#[derive(Debug)]
 struct SpawnSize {
     argv_bytes: usize,
     env_bytes: usize,
+    env_vars: usize,
+    /// The largest variables, largest first, with their `KEY=VALUE` size: the
+    /// limit is per string as well as in total, so these are what to look at.
+    largest: Vec<(String, usize)>,
 }
 
 impl SpawnSize {
     fn of(program: &str, args: &[OsString], env: &[(OsString, OsString)]) -> Self {
+        let entry = |(k, v): &(OsString, OsString)| k.len() + v.len() + 2;
+        // The largest entries, found in the one pass that sums them, so only
+        // the few named ever allocate.
+        let mut top: [Option<(usize, &OsString)>; SPAWN_SIZE_NAMED_VARS] =
+            [None; SPAWN_SIZE_NAMED_VARS];
+        let mut env_bytes = 0;
+        for kv in env {
+            let size = entry(kv);
+            env_bytes += size;
+            let slot = top.iter().position(|t| t.is_none_or(|(s, _)| size > s));
+            if let Some(rest) = slot.and_then(|slot| top.get_mut(slot..)) {
+                rest.rotate_right(1);
+                if let Some(first) = rest.first_mut() {
+                    *first = Some((size, &kv.0));
+                }
+            }
+        }
         Self {
             argv_bytes: program.len() + 1 + args.iter().map(|a| a.len() + 1).sum::<usize>(),
-            env_bytes: env.iter().map(|(k, v)| k.len() + v.len() + 2).sum(),
+            env_bytes,
+            env_vars: env.len(),
+            largest: top
+                .into_iter()
+                .flatten()
+                .map(|(size, name)| (name.to_string_lossy().into_owned(), size))
+                .collect(),
         }
     }
 }
@@ -3277,9 +3307,17 @@ impl std::fmt::Display for SpawnSize {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} bytes of arguments and {} bytes of environment",
-            self.argv_bytes, self.env_bytes
-        )
+            "{} bytes of arguments and {} bytes of environment in {} variable{}",
+            self.argv_bytes,
+            self.env_bytes,
+            self.env_vars,
+            if self.env_vars == 1 { "" } else { "s" },
+        )?;
+        for (i, (name, size)) in self.largest.iter().enumerate() {
+            let sep = if i == 0 { "; the largest: " } else { ", " };
+            write!(f, "{sep}{name} ({size} bytes)")?;
+        }
+        Ok(())
     }
 }
 
@@ -3814,6 +3852,38 @@ mod tests {
         assert_eq!(env_key_segment("a/b:c"), "A_B_C");
         // Non-ASCII collapses to `_` rather than leaking bytes.
         assert_eq!(env_key_segment("café"), "CAF_");
+    }
+
+    /// An E2BIG message names the largest variables, largest first, so the
+    /// reader knows which one to shrink. Ties keep the earlier variable first.
+    #[test]
+    fn spawn_size_names_the_largest_variables() {
+        let kv = |k: &str, n: usize| (OsString::from(k), OsString::from("x".repeat(n)));
+        let env = [
+            kv("SMALL", 1),
+            kv("MID", 50),
+            kv("HUGE", 500),
+            kv("TIE_A", 100),
+            kv("TIE_B", 100),
+        ];
+        let size = SpawnSize::of("bash", &[OsString::from("-c")], &env);
+        assert_eq!(
+            size.to_string(),
+            "8 bytes of arguments and 783 bytes of environment in 5 variables; the largest: \
+             HUGE (506 bytes), TIE_A (107 bytes), TIE_B (107 bytes)"
+        );
+
+        let one = SpawnSize::of("true", &[], &[kv("A", 1)]);
+        assert_eq!(
+            one.to_string(),
+            "5 bytes of arguments and 4 bytes of environment in 1 variable; the largest: A (4 \
+             bytes)"
+        );
+        let none = SpawnSize::of("true", &[], &[]);
+        assert_eq!(
+            none.to_string(),
+            "5 bytes of arguments and 0 bytes of environment in 0 variables"
+        );
     }
 
     #[test]
@@ -6579,6 +6649,90 @@ bash apply_transitive: fe449c83c9d9db5e
             .await?;
 
         assert_eq!(std::fs::read_to_string(&out)?, "unset");
+        Ok(())
+    }
+
+    /// `LIST_SRC_<G>` lists a group's deps in the order the def declares them,
+    /// whatever order the inputs arrive in and however their origin ids sort
+    /// as strings (`dep|libs|10` before `dep|libs|2`). The go plugin's links
+    /// pair the n-th line with the n-th import path on this (SANDBOX.md).
+    #[tokio::test]
+    async fn dep_list_follows_the_declared_order() -> anyhow::Result<()> {
+        let driver = Driver::new_exec().with_host_path();
+        let ctoken = StdCancellationToken::new();
+        let tmp = tempfile::tempdir()?;
+        std::fs::create_dir_all(tmp.path().join("list"))?;
+        const N: usize = 12;
+        let origin = |i: usize| format!("dep|libs|{i}");
+        // The n-th declared dep's file names it, and sorts against it.
+        let file = |i: usize| format!("pkg/f{:02}.a", N - 1 - i);
+        let addr = || {
+            Addr::new(
+                hmodel::htpkg::PkgBuf::from("pkg"),
+                "lib".to_string(),
+                BTreeMap::new(),
+            )
+        };
+
+        let mut inputs = (0..N)
+            .map(|i| {
+                make_tool_managed_input_full(
+                    &origin(i),
+                    std::path::Path::new(&file(i)),
+                    tmp.path(),
+                    addr(),
+                    "",
+                )
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        inputs.reverse();
+
+        let out = tmp.path().join("seen.txt");
+        let target_def = EngineTargetDef {
+            raw_def: Arc::new(TargetDef {
+                run: vec![
+                    D::new("sh".to_string()),
+                    D::new("-c".to_string()),
+                    D::new(format!("cat \"$LIST_SRC_LIBS\" > {}", out.display())),
+                ],
+                dep_group_inputs: BTreeMap::from([(
+                    "libs".to_string(),
+                    (0..N)
+                        .map(|i| Input {
+                            r#ref: hplugin::driver::TargetAddr::default(),
+                            origin: InputOrigin::Unspecified,
+                            mode: InputMode::Standard,
+                            origin_id: origin(i),
+                            annotations: BTreeMap::new(),
+                            hashed: true,
+                            runtime: true,
+                        })
+                        .collect(),
+                )]),
+                ..Default::default()
+            }),
+            cache: CacheConfig::on(true),
+            pty: true,
+            ..Default::default()
+        };
+
+        let request_id = "test".to_string();
+        let req = RunRequest::new(&request_id, &target_def, tmp.path());
+        driver
+            .run(
+                ManagedRunRequest {
+                    sandbox_dir: tmp.path().to_path_buf(),
+                    sandbox_ws_dir: tmp.path().to_path_buf(),
+                    sandbox_pkg_dir: tmp.path().to_path_buf(),
+                    request: req,
+                    inputs,
+                },
+                &ctoken,
+            )
+            .await?;
+
+        let want: String = (0..N).map(|i| format!("{}\n", file(i))).collect();
+        assert_eq!(std::fs::read_to_string(&out)?, want);
         Ok(())
     }
 
