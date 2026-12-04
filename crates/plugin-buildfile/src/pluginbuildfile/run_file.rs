@@ -1435,6 +1435,7 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
         ty,
         doc: doc.to_string(),
         required,
+        deferred: false,
     };
     vec![
         f("name", ParamType::String, "Target name (required).", true),
@@ -3449,12 +3450,14 @@ pub(crate) mod tests {
                     ty: ParamType::String,
                     doc: "Command line to run.".to_string(),
                     required: true,
+                    deferred: false,
                 },
                 hplugin::driver::DriverField {
                     name: "verbose".to_string(),
                     ty: ParamType::Bool,
                     doc: "Echo the command.".to_string(),
                     required: false,
+                    deferred: false,
                 },
             ],
         };

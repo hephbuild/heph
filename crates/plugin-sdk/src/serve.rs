@@ -4810,6 +4810,7 @@ mod tests {
                         ty: ParamType::list(ParamType::String),
                         doc: "Command arguments.".into(),
                         required: true,
+                        deferred: false,
                     }],
                     accepts_deferred: false,
                 }

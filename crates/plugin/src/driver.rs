@@ -3500,6 +3500,38 @@ pub struct DriverField {
     pub ty: hcore::htvalue::signature::ParamType,
     pub doc: String,
     pub required: bool,
+    /// Whether the field's value is data rather than shape: its type is a
+    /// [`Deferred`] (or a container of one), so it may carry a `${read://…}`
+    /// (when the driver [accepts deferred values](DriverSchema::accepts_deferred))
+    /// and a `${param:…}`, which the host substitutes after `get` for a target
+    /// that declares params. A field without it (deps, outputs, a runner, a
+    /// name…) refuses `${param:…}`, so a param's value can never choose an edge,
+    /// an output or a runner (I4).
+    ///
+    /// Per field, unlike `accepts_deferred`: `bash` refuses `${read://…}` in
+    /// `run`, which is still a `Deferred` field, and a param is substituted
+    /// before any driver parses, so `bash` takes `${param:…}` there. Derived by
+    /// `#[derive(Spec)]` from the field's type; `false` for a hand-written
+    /// field and for a schema decoded from a plugin.
+    pub deferred: bool,
+}
+
+impl DriverField {
+    /// A field that takes no `${param:…}` (`deferred: false`).
+    pub fn new(
+        name: impl Into<String>,
+        ty: hcore::htvalue::signature::ParamType,
+        doc: impl Into<String>,
+        required: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            doc: doc.into(),
+            required,
+            deferred: false,
+        }
+    }
 }
 
 /// Declarative description of the config a driver understands. Returned by

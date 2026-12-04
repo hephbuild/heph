@@ -215,7 +215,8 @@ fn field_codegen(
         let ident = field.ident.as_ref().expect("named field");
         let fty = &field.ty;
         let opts = parse_field_opts(&field.attrs)?;
-        out.any_deferred |= mentions_deferred(fty);
+        let deferred = mentions_deferred(fty);
+        out.any_deferred |= deferred;
         let key = opts.rename.clone().unwrap_or_else(|| ident.to_string());
         // Each field reads its key in place, so a second field on the same key
         // would read the same value and the unknown-key count would be off.
@@ -278,6 +279,7 @@ fn field_codegen(
                 ty: #param_ty,
                 doc: #doc.to_string(),
                 required: #required,
+                deferred: #deferred,
             }
         });
         out.param_tys.push(param_ty);

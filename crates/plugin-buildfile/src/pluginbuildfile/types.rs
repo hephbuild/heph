@@ -603,6 +603,7 @@ pub(crate) mod tests {
             ty,
             doc: format!("{name}'s doc"),
             required: false,
+            deferred: false,
         };
         let schema = |fields| DriverSchema {
             fields,
@@ -964,6 +965,7 @@ pub(crate) mod tests {
                     ty,
                     doc: String::new(),
                     required: false,
+                    deferred: false,
                 })
                 .collect(),
             accepts_deferred: false,
