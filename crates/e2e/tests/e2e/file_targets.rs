@@ -1,0 +1,479 @@
+#![expect(
+    clippy::panic_in_result_fn,
+    clippy::panic,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+//! `Engine::file_targets`, the one resolver behind `heph inspect file`,
+//! `heph/fileTargets` and codeLens (I8), over the real engine: which packages
+//! own a file, what a failure leaves of the answer, the unknown-hint cap, the
+//! scan staying inside the resolver (I5), on-disk names (D17), lines being
+//! display only (I9), and a family's row flags coming from its bound row.
+
+use crate::common::{Workspace, artifact_string, run_drain, run_drain_events};
+use hattach::{At, Row};
+use hcore::hmemoizer::downcast_chain_ref;
+use heph::engine::discovery::Stage;
+use heph::engine::error::{CancelledError, is_cancelled};
+use heph::engine::fault_provider::{FactsFn, FaultProvider, Faults};
+use heph::engine::{Engine, ExplainReason, FileTargets, Skipped};
+use heph::htaddr::{Addr, parse_addr};
+use heph::htmatcher::{ListedFacts, Matcher};
+use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta};
+use std::sync::Arc;
+
+/// `file_targets` of `file` on a fresh request, with `--explain`.
+async fn resolve(
+    e: &Arc<Engine>,
+    file: &str,
+    text: Option<&str>,
+    line: Option<u32>,
+) -> anyhow::Result<FileTargets> {
+    Arc::clone(e)
+        .file_targets(
+            e.new_state(),
+            file,
+            text.map(|t| Arc::<[u8]>::from(t.as_bytes())),
+            line,
+            true,
+        )
+        .await
+}
+
+fn addrs(rows: &[Row]) -> Vec<String> {
+    rows.iter().map(|r| r.addr.format()).collect()
+}
+
+fn row<'r>(ft: &'r FileTargets, addr: &str) -> &'r Row {
+    ft.rows
+        .iter()
+        .find(|r| r.addr.format() == addr)
+        .unwrap_or_else(|| panic!("no row {addr} in {:?}", addrs(&ft.rows)))
+}
+
+fn reason(ft: &FileTargets, addr: &str) -> Option<ExplainReason> {
+    ft.explain
+        .as_ref()?
+        .targets
+        .iter()
+        .find(|t| t.addr.format() == addr)
+        .map(|t| t.reason)
+}
+
+fn static_target(addr: &str) -> heph::pluginstatictarget::Target {
+    heph::pluginstatictarget::Target {
+        addr: addr.to_owned(),
+        driver: "bash".to_owned(),
+        run: Some("echo x > $OUT".to_owned()),
+        ..Default::default()
+    }
+}
+
+/// A meta attaching `files`, as a provider's `get` answers it.
+fn attaching(files: &str) -> anyhow::Result<Arc<TargetMeta>> {
+    let meta = TargetMeta::check(&MetaDecl {
+        attach: vec![AttachDecl::file(files)],
+        ..MetaDecl::default()
+    })?
+    .meta
+    .expect("declares attach");
+    Ok(Arc::new(meta))
+}
+
+/// A listing whose hint is `hint` for the targets in `hinted`, and the
+/// static provider's empty hint for the rest.
+fn hints(hinted: Vec<(Addr, Vec<&'static str>)>) -> FactsFn {
+    FactsFn::new(move |addr, _| {
+        let hint = hinted
+            .iter()
+            .find(|(a, _)| a == addr)
+            .map(|(_, h)| h.clone())
+            .unwrap_or_default();
+        Some(
+            ListedFacts::default()
+                .with_attach_hint(hint)
+                .with_family(false),
+        )
+    })
+}
+
+fn fault_workspace(provider: FaultProvider) -> anyhow::Result<htestkit::Workspace> {
+    htestkit::WorkspaceBuilder::new()?
+        .with_provider(move |_| Box::new(provider))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .build()
+}
+
+/// A cancel by the engine's one rule (`is_cancelled`): a `CancelledError` on
+/// the chain, or an aggregate (a provider's two dependencies in flight) whose
+/// every member is one.
+fn cancelled(err: &anyhow::Error) -> bool {
+    is_cancelled(err)
+}
+
+const PAT: &str = r"^func (Test\w+)";
+
+/// A file sees its own package's targets and every ancestor's, never a
+/// sibling's; and a listed `attach_hint` that does not cover the file is
+/// trusted: the target is neither attached nor fetched, whatever its meta.
+#[tokio::test]
+async fn file_targets_owners() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let t = |name: &str, attach: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "bash", run = "echo x > $OUT", out = "o", attach = ["{attach}"])"#
+        )
+    };
+    ws.write_build_file("", &t("root", "p/q/*.go"));
+    ws.write_build_file("p", &t("mid", "q/*.go"));
+    ws.write_build_file("p/q", &t("own", "*.go"));
+    // A sibling of `p/q` whose glob would match the same relative name.
+    ws.write_build_file("p/r", &t("sib", "*.go"));
+    ws.write_build_file("p/q/s", &t("child", "*.go"));
+    ws.write_file("p/q/f.go", "package q\n");
+    ws.write_file("p/r/f.go", "package r\n");
+    ws.write_file("p/q/s/f.go", "package s\n");
+
+    let ft = resolve(&ws.engine, "p/q/f.go", None, None).await?;
+    assert_eq!(ft.file, "p/q/f.go");
+    assert_eq!(addrs(&ft.rows), ["//:root", "//p:mid", "//p/q:own"]);
+    assert!(ft.rows.iter().all(|r| matches!(r.at, At::File)));
+    assert!(ft.skipped.is_empty(), "{:?}", ft.skipped);
+    let explain = ft.explain.as_ref().expect("explain");
+    assert_eq!(
+        explain
+            .owners
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        ["p/q", "p", ""]
+    );
+    // Neither the sibling nor the child package is consulted.
+    for addr in ["//p/r:sib", "//p/q/s:child"] {
+        assert_eq!(reason(&ft, addr), None, "{addr}");
+    }
+    assert_eq!(ft.with_entries, 3);
+
+    // A listed hint saying "not this file" is trusted: no row and no `get`,
+    // although `get` would answer a meta attaching the file.
+    let liar = parse_addr("//p/q:liar")?;
+    let honest = parse_addr("//p/q:honest")?;
+    let provider = FaultProvider::new(
+        vec![static_target("//p/q:liar"), static_target("//p/q:honest")],
+        Faults {
+            meta: vec![
+                (liar.clone(), attaching("f.go")?),
+                (honest.clone(), attaching("f.go")?),
+            ],
+            listed_facts: Some(hints(vec![
+                (liar.clone(), vec!["nope.go"]),
+                (honest.clone(), vec!["f.go"]),
+            ])),
+            ..Faults::default()
+        },
+    )?;
+    let gets = provider.gets();
+    let fws = fault_workspace(provider)?;
+    fws.write_file("p/q/f.go", "package q\n");
+    let ft = resolve(&fws.engine, "p/q/f.go", None, None).await?;
+    assert_eq!(addrs(&ft.rows), ["//p/q:honest"]);
+    assert_eq!(reason(&ft, "//p/q:liar"), Some(ExplainReason::GlobNoMatch));
+    let fetched = gets.addrs();
+    assert!(fetched.contains(&honest), "{fetched:?}");
+    assert!(!fetched.contains(&liar), "{fetched:?}");
+    Ok(())
+}
+
+/// A failing ancestor `list` or candidate `get` leaves the rest of the
+/// answer, with a skip naming what is missing; a cancelled request fails the
+/// call with `Cancelled`, whether it was cancelled before or during it.
+#[tokio::test]
+async fn file_targets_partial_on_failure() -> anyhow::Result<()> {
+    let ok = parse_addr("//p:ok")?;
+    let broken = parse_addr("//p:broken")?;
+    let faults = || -> anyhow::Result<Faults> {
+        Ok(Faults {
+            meta: vec![
+                (ok.clone(), attaching("f.go")?),
+                (broken.clone(), attaching("f.go")?),
+            ],
+            listed_facts: Some(hints(vec![
+                (ok.clone(), vec!["f.go"]),
+                (broken.clone(), vec!["f.go"]),
+            ])),
+            ..Faults::default()
+        })
+    };
+    let targets = || vec![static_target("//p:ok"), static_target("//p:broken")];
+
+    let provider = FaultProvider::new(
+        targets(),
+        Faults {
+            fail_list: vec![String::new()],
+            fail_get: vec![broken.clone()],
+            ..faults()?
+        },
+    )?;
+    let ws = fault_workspace(provider)?;
+    ws.write_file("p/f.go", "package p\n");
+    let ft = resolve(&ws.engine, "p/f.go", None, None).await?;
+    assert_eq!(addrs(&ft.rows), ["//p:ok"]);
+    let codes: Vec<&str> = ft.skipped.iter().map(Skipped::code).collect();
+    assert_eq!(codes.len(), 2, "{:?}", ft.skipped);
+    assert!(
+        ft.skipped.iter().any(
+            |s| matches!(s, Skipped::ListFailed { package, provider, .. }
+                if package.as_str().is_empty() && provider == "faulty")
+        ),
+        "{:?}",
+        ft.skipped
+    );
+    assert!(
+        ft.skipped
+            .iter()
+            .any(|s| matches!(s, Skipped::GetFailed { addr, .. } if *addr == broken)),
+        "{:?}",
+        ft.skipped
+    );
+    assert_eq!(reason(&ft, "//p:broken"), Some(ExplainReason::GetFailed));
+
+    // Cancelled before the call.
+    let rs = ws.engine.new_state();
+    rs.ctoken().cancel();
+    let err = Arc::clone(&ws.engine)
+        .file_targets(rs, "p/f.go", None, None, false)
+        .await
+        .expect_err("cancelled");
+    assert!(
+        downcast_chain_ref::<CancelledError>(&err).is_some(),
+        "{err:#}"
+    );
+
+    // Cancelled while the owner's `list` is in flight.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let provider = FaultProvider::new(
+        targets(),
+        Faults {
+            cancel_at: Some((Stage::List, "p".to_owned(), Arc::clone(&started))),
+            ..faults()?
+        },
+    )?;
+    let ws = fault_workspace(provider)?;
+    ws.write_file("p/f.go", "package p\n");
+    let rs = ws.engine.new_state();
+    let call = Arc::clone(&ws.engine).file_targets(Arc::clone(&rs), "p/f.go", None, None, false);
+    let cancel = async {
+        started.notified().await;
+        rs.ctoken().cancel();
+    };
+    let (res, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(call, cancel)
+    })
+    .await?;
+    let err = res.expect_err("cancelled");
+    assert!(cancelled(&err), "{err:#}");
+    Ok(())
+}
+
+/// 300 targets whose listing gives no hint: the first 256 are fetched to
+/// learn their entries, and the other 44 are skipped as `facts_unknown_cap`.
+#[tokio::test]
+async fn facts_unknown_cap() -> anyhow::Result<()> {
+    let targets = (0..300)
+        .map(|i| static_target(&format!("//p:t{i:03}")))
+        .collect();
+    let provider = FaultProvider::new(
+        targets,
+        Faults {
+            facts_unknown: true,
+            ..Faults::default()
+        },
+    )?;
+    let gets = provider.gets();
+    let ws = fault_workspace(provider)?;
+    ws.write_file("p/f.go", "package p\n");
+    let ft = resolve(&ws.engine, "p/f.go", None, None).await?;
+    assert!(ft.rows.is_empty());
+    assert_eq!(
+        gets.addrs().len(),
+        heph::engine::file_targets::MAX_UNKNOWN_GETS
+    );
+    assert_eq!(gets.addrs().len(), 256);
+    let capped: Vec<&Skipped> = ft
+        .skipped
+        .iter()
+        .filter(|s| matches!(s, Skipped::FactsUnknownCap { cap: 256, .. }))
+        .collect();
+    assert_eq!(capped.len(), 44);
+    assert_eq!(ft.skipped.len(), 44, "{:?}", ft.skipped);
+    let explain = ft.explain.as_ref().expect("explain");
+    let count = |r: ExplainReason| explain.targets.iter().filter(|t| t.reason == r).count();
+    assert_eq!(count(ExplainReason::FactsUnknownCap), 44);
+    assert_eq!(count(ExplainReason::NoAttachEntries), 256);
+    Ok(())
+}
+
+/// BUILD evaluation, a query over `//...` and a run over `//...` never scan
+/// a file for `attach` (I5); `file_targets` on a file with a pattern entry
+/// does.
+#[tokio::test]
+async fn no_scan_outside_file_targets() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        &format!(
+            r#"
+target(name = "suite", driver = "bash", run = "echo s > $OUT", out = "s", attach = ["*_test.go"])
+target(name = "t_run", driver = "bash", run = "echo ${{param:test}} > $OUT", out = "r",
+    params = {{"test": heph.core.param()}},
+    attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])
+"#
+        ),
+    );
+    ws.write_file("p/a_test.go", "package p\n\nfunc TestA(t *testing.T) {}\n");
+    let e = &ws.engine;
+    let all = Matcher::PackagePrefix("".into());
+
+    {
+        use futures::TryStreamExt as _;
+        let found: Vec<Addr> = Arc::clone(e)
+            .query(e.new_state(), &all, heph::engine::Discovery::Complete)
+            .try_collect()
+            .await?;
+        assert!(!found.is_empty());
+    }
+    assert_eq!(e.scan_counters().requests(), 0, "query //...");
+    let (res, _) = run_drain_events(e, &all).await;
+    let batch = res?;
+    assert_eq!(batch.families_skipped, 1);
+    assert_eq!(e.scan_counters().requests(), 0, "run //...");
+
+    let ft = resolve(e, "p/a_test.go", None, None).await?;
+    assert_eq!(addrs(&ft.rows), ["//p:suite", "//p:t_run@test=TestA"]);
+    assert!(e.scan_counters().requests() > 0);
+    Ok(())
+}
+
+/// A client path differing in case from the directory entry resolves to the
+/// on-disk spelling, which `{file}` binds and globs match (D17): the same
+/// answer on Linux and macOS, so nothing here is platform-gated.
+#[tokio::test]
+async fn attach_on_disk_names() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "by_glob", driver = "bash", run = "echo ${param:file} > $OUT", out = "o",
+    params = {"file": heph.core.param()},
+    attach = [heph.core.attach("*_test.go", bind = {"file": "{file}"})])
+target(name = "lit", driver = "bash", run = "echo l > $OUT", out = "l", attach = ["foo_test.go"])
+"#,
+    );
+    ws.write_file("p/Foo_test.go", "package p\n");
+
+    let ft = resolve(&ws.engine, "P/foo_test.go", None, None).await?;
+    assert_eq!(ft.file, "p/Foo_test.go");
+    assert_eq!(addrs(&ft.rows), ["//p:by_glob@file=Foo_test.go"]);
+    assert_eq!(reason(&ft, "//p:lit"), Some(ExplainReason::GlobNoMatch));
+
+    // The on-disk spelling itself gives the same answer.
+    let exact = resolve(&ws.engine, "p/Foo_test.go", None, None).await?;
+    assert_eq!(exact.file, ft.file);
+    assert_eq!(addrs(&exact.rows), addrs(&ft.rows));
+    Ok(())
+}
+
+/// Lines are display only (I9): an address taken from one version of the
+/// text still runs its own symbol after lines are inserted above it, and
+/// the line it was shown at now holds another row.
+#[tokio::test]
+async fn ranges_stale_lens_runs_its_address() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        &format!(
+            r#"target(name = "t_run", driver = "bash", run = "echo ${{param:test}} > $OUT", out = "r",
+    params = {{"test": heph.core.param()}},
+    attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])
+"#
+        ),
+    );
+    let v1 = "package p\n\nfunc TestA(t *testing.T) {}\n\nfunc TestB(t *testing.T) {}\n";
+    ws.write_file("p/a_test.go", v1);
+    let e = &ws.engine;
+
+    let ft = resolve(e, "p/a_test.go", None, Some(5)).await?;
+    assert_eq!(addrs(&ft.rows), ["//p:t_run@test=TestB"]);
+    let lens = ft.rows.first().expect("TestB's row");
+    assert!(matches!(&lens.at, At::Symbol { line: 5, symbol, .. } if &**symbol == "TestB"));
+    let stale = lens.addr.format();
+
+    // An unsaved edit inserts two lines: line 5 now holds TestA.
+    let v2 = format!("// one\n// two\n{v1}");
+    let ft = resolve(e, "p/a_test.go", Some(&v2), Some(5)).await?;
+    assert_eq!(addrs(&ft.rows), ["//p:t_run@test=TestA"]);
+    let ft = resolve(e, "p/a_test.go", Some(&v2), Some(7)).await?;
+    assert_eq!(addrs(&ft.rows), [stale.as_str()]);
+
+    // The stale lens's address still runs TestB.
+    assert_eq!(run_drain(e, &stale).await, "TestB\n");
+    Ok(())
+}
+
+/// A family has no def of its own (I2), yet its rows appear, with
+/// `entrypoint`, `cached` and `--force` read from the bound row's def; a
+/// target that is not an entrypoint but turns caching off is not `cached`
+/// and gets no `--force`.
+#[tokio::test]
+async fn def_walks_skip_families_file_targets() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let family = |name: &str, extra: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "bash", run = "echo ${{param:test}} > $OUT", out = "o", {extra}
+    params = {{"test": heph.core.param()}},
+    attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])"#
+        )
+    };
+    let build = [
+        format!(
+            r#"target(name = "ep_run", driver = "bash", run = "echo ${{param:test}}", entrypoint = True,
+    params = {{"test": heph.core.param()}},
+    attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])"#
+        ),
+        family("c_run", ""),
+        family("nc_run", "cache = False,"),
+        r#"target(name = "suite", driver = "bash", run = "echo s > $OUT", out = "s", attach = ["*_test.go"])"#.to_owned(),
+        r#"target(name = "suite_nc", driver = "bash", run = "echo s > $OUT", out = "s", cache = False, attach = ["*_test.go"])"#.to_owned(),
+    ]
+    .join("\n");
+    ws.write_build_file("p", &build);
+    ws.write_file("p/a_test.go", "package p\n\nfunc TestA(t *testing.T) {}\n");
+
+    let ft = resolve(&ws.engine, "p/a_test.go", None, None).await?;
+    assert!(ft.skipped.is_empty(), "{:?}", ft.skipped);
+    let force = |r: &Row| r.argv.iter().any(|a| a == "--force");
+    for (addr, entrypoint, cached) in [
+        ("//p:ep_run@test=TestA", true, false),
+        ("//p:c_run@test=TestA", false, true),
+        ("//p:nc_run@test=TestA", false, false),
+        ("//p:suite", false, true),
+        ("//p:suite_nc", false, false),
+    ] {
+        let r = row(&ft, addr);
+        assert_eq!(
+            (r.entrypoint, r.cached, force(r)),
+            (entrypoint, cached, cached),
+            "{addr}: {:?}",
+            r.argv
+        );
+        assert_eq!(r.argv.last().map(String::as_str), Some(addr));
+        assert_eq!(r.argv.get(1).map(String::as_str), Some("run"));
+    }
+    // The family's own address never resolved a def, and running it by the
+    // row's address builds the bound value.
+    assert_eq!(
+        artifact_string(&*ws.run("//p:c_run@test=TestA").await?),
+        "TestA\n"
+    );
+    Ok(())
+}

@@ -50,6 +50,7 @@ mod failure_report;
 mod failure_resources;
 mod failure_secrets;
 mod failure_slot;
+mod file_targets;
 mod force;
 mod fs_glob;
 mod gh_release_asset;
