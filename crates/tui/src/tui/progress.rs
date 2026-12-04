@@ -3388,9 +3388,17 @@ impl CIAppView for CiProgressView {
         }
         // The run's last line (D6.1c): which culprits failed and how many
         // requested targets they kept from running, the `skipped:` lines
-        // above it. None when nothing failed.
-        let totals =
+        // above it. None when nothing failed. It stands in for the summary,
+        // so it carries the families the selection skipped, which the
+        // summary would have.
+        let mut totals =
             crate::tui::failure_report::totals_line(&self.culprits, self.skipped_printed.len());
+        if !summary && let Some(families) = self.core.state.families_skipped_text() {
+            if !totals.is_empty() {
+                totals.push_str(" · ");
+            }
+            totals.push_str(&families);
+        }
         if !totals.is_empty() {
             self.print_line(&totals);
         }
@@ -6093,6 +6101,42 @@ mod tests {
             only.summary_line().ends_with(", 1 family skipped"),
             "{}",
             only.summary_line()
+        );
+    }
+
+    /// A run where something failed prints the totals line in place of the
+    /// summary, and the families the selection skipped close it too (board
+    /// r1 product-vision 10).
+    #[test]
+    fn families_skipped_close_the_failure_totals() {
+        let run = |events: &[BuildEventKind]| -> Vec<String> {
+            let sink = crate::tui::log_sink::LogSink::new_direct_with(std::sync::Arc::new(
+                crate::tui::session::SessionSlot::new(),
+            ));
+            let mut rx = sink.switch_to_buffered();
+            let mut v = CiProgressView::new("Running");
+            v.set_sink(sink);
+            for e in events {
+                v.apply(&ev(1, e.clone()));
+            }
+            v.finish();
+            let mut out = Vec::new();
+            while let Ok(line) = rx.try_recv() {
+                out.push(String::from_utf8(line.bytes).expect("utf-8"));
+            }
+            out
+        };
+        let lines = run(&[
+            matched(&["//p:bad", "//p:ok"], true),
+            BuildEventKind::FamiliesSkipped { count: 2 },
+            result_end("//p:ok", None),
+            failed_end("//p:bad", None, false, None),
+        ]);
+        let plain: Vec<&String> = lines.iter().filter(|l| !l.starts_with('✗')).collect();
+        assert_eq!(
+            plain,
+            ["1 failed: //p:bad · 2 families skipped\n"],
+            "{lines:#?}"
         );
     }
 
