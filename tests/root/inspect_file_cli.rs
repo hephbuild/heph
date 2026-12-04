@@ -602,7 +602,7 @@ t("huge", "huge.txt", r"^(\w{20000})")
     assert_eq!(error.matches(refusal).count(), 1, "{doc}");
 
     // `get_failed`: a listed target whose spec is refused (a param in an
-    // option of a driver that does not exist, so not deferrable).
+    // option of a driver that does not exist).
     // `facts_unknown_cap`: without listed facts, past the cap of targets
     // resolved to learn their attach entries.
     let get = hcore::fsutil::tempdir().expect("tempdir");
@@ -625,9 +625,10 @@ t("huge", "huge.txt", r"^(\w{20000})")
     let what = describe(&args, &out);
     assert_eq!(out.status.code(), Some(0), "{what}");
     let err = stderr(&out);
+    // The unknown driver is reported before the param reference it would
+    // refuse (82ea226b8).
     assert!(
-        err.contains("skipped (get_failed): //g:nod: `opt` holds")
-            && err.contains("deferred values"),
+        err.contains("skipped (get_failed): //g:nod: driver not found: nope"),
         "{what}"
     );
     // The refusal names the target itself: the line says it once.
