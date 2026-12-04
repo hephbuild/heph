@@ -418,6 +418,9 @@ pub fn driver_schema_from_pb(s: pb::Schema) -> anyhow::Result<DriverSchema> {
                     ty,
                     doc,
                     required,
+                    // Not on the wire yet: a plugin's field takes no
+                    // `${param:…}`, which fails safe (the host refuses it).
+                    deferred: false,
                 })
             })
             .collect::<anyhow::Result<_>>()?,

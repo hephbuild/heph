@@ -430,6 +430,7 @@ impl ManagedDriver for Fault {
                 ty: hcore::htvalue::signature::ParamType::String,
                 doc: "A target the def takes as its one input.".to_string(),
                 required: false,
+                deferred: false,
             }],
             ..Default::default()
         }
@@ -571,6 +572,7 @@ impl ManagedDriver for HostPaths {
                 ty: hcore::htvalue::signature::ParamType::String,
                 doc: "The absolute host path the run declares.".to_string(),
                 required: true,
+                deferred: false,
             }],
             ..Default::default()
         }

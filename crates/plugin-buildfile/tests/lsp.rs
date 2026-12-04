@@ -197,6 +197,7 @@ fn field(name: &str, ty: ParamType, doc: &str, required: bool) -> DriverField {
         ty,
         doc: doc.to_string(),
         required,
+        deferred: false,
     }
 }
 
