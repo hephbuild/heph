@@ -236,3 +236,39 @@ fn run_json_on_a_family_carries_family_unbound() {
     assert_ne!(entry["outcome"], "failed", "{what}");
     assert_eq!(entry["family_unbound"], serde_json::Value::Null, "{what}");
 }
+
+/// `--param` on a target that declares no params still runs the address it
+/// forms (I3: args pass through a param-less target), but says so: the key
+/// binds no param, so a typo'd target or a forgotten `params` would otherwise
+/// pass unnoticed (board r1 product-vision 7, feature-quality 9). A target
+/// that declares the param gets no warning.
+#[test]
+fn param_on_a_target_without_params_warns() {
+    let ws = workspace();
+    std::fs::write(
+        ws.path().join("p/BUILD"),
+        format!(
+            "{BUILD}\ntarget(name = \"plain\", driver = \"bash\", run = \"echo hi > $OUT\", \
+             out = \"o.txt\")\n"
+        ),
+    )
+    .expect("write p/BUILD");
+    let warning = "declares no params";
+
+    let args = ["run", "--param", "test=X", "//p:plain"];
+    let out = run(ws.path(), &args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{what}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(warning), "{what}");
+    assert!(stderr.contains("//p:plain@test=X"), "{what}");
+
+    let args = ["run", "--param", "test=X", "//p:dflt"];
+    let out = run(ws.path(), &args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{what}");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains(warning),
+        "{what}"
+    );
+}
