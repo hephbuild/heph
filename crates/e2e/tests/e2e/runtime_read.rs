@@ -1,0 +1,276 @@
+#![expect(
+    clippy::panic_in_result_fn,
+    clippy::panic,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+//! `${runtime_read://pkg:name}` end to end: a deferred value read when the
+//! consumer runs and never hashed.
+//!
+//! What sets it apart from `${read://…}` (whose tests are in
+//! `tests/deferred.rs`): the producer's content never reaches the
+//! consumer's key (I1), so a consumer hit — local or remote — builds and
+//! reads nothing (I2) and keeps the value it was built with (I5). The
+//! producer still has to *exist* on a hit, because input expansion loads its
+//! definition (I7). The CLI side of I8 (`query`, `inspect def`, `inspect
+//! deps` never build the producer) is in the root crate's
+//! `runtime_read_inspect_cli.rs`, since those are commands.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use heph::engine::{Engine, HomeDir, OutputMatcher, ResultOptions};
+use heph::htaddr::parse_addr;
+
+use crate::common::{Workspace, artifact_string, build_engine, drain, failure_tail, failure_text};
+
+/// A producer whose value is `value`.
+fn producer(value: &str) -> String {
+    format!(
+        r#"target(name = "v", driver = "bash", out = "value.txt", run = "printf '{value}' > value.txt")
+target(name = "other", driver = "bash", out = "o.txt", run = "true > o.txt")
+"#
+    )
+}
+
+/// A producer that fails, saying so in its log.
+const FAILING_PRODUCER: &str = r#"target(name = "v", driver = "bash", out = "value.txt", run = "echo 'producer is broken' >&2; exit 1")
+target(name = "other", driver = "bash", out = "o.txt", run = "true > o.txt")
+"#;
+
+/// A cached consumer that writes the value. Re-running it would write the
+/// producer's current value, so an old value after a producer change proves
+/// it was a hit.
+const CONSUMER: &str = r#"target(name = "a", driver = "bash", out = "a.txt", run = 'printf "got:${runtime_read://infra:v}" > $OUT')"#;
+
+/// Run `addr` on `engine`; on failure, the recorded failures' text and log
+/// tails, as the CLI renders them.
+async fn run(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
+    let parsed = parse_addr(addr)?;
+    let rs = engine.new_state();
+    let res = Arc::clone(engine)
+        .result_addr(
+            rs.clone(),
+            &parsed,
+            OutputMatcher::All,
+            &ResultOptions::default(),
+        )
+        .await;
+    match res {
+        Ok(r) => {
+            drain(rs).await;
+            Ok(artifact_string(&r))
+        }
+        Err(err) => {
+            let mut msg = format!("{err:#}");
+            for f in rs.take_failures() {
+                msg.push_str(&format!("\n{}: {}", f.addr.format(), failure_text(&f)));
+                if let Some(tail) = failure_tail(&f) {
+                    msg.push_str(&format!("\nlast log lines:\n{}", tail.text));
+                }
+            }
+            Err(anyhow::anyhow!("{msg}"))
+        }
+    }
+}
+
+async fn run_err(engine: &Arc<Engine>, addr: &str) -> String {
+    match run(engine, addr).await {
+        Ok(out) => panic!("{addr} must fail, got {out:?}"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+async fn hashin(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
+    Ok(Arc::clone(engine)
+        .meta(engine.new_state(), &parse_addr(addr)?)
+        .await?
+        .hashin)
+}
+
+/// `get_def`'s error: where a reference in a field that does not take one
+/// is refused.
+async fn link_error(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
+    Arc::clone(engine)
+        .get_def(engine.new_state(), &parse_addr(addr)?)
+        .await
+        .err()
+        .map(|e| format!("{e:#}"))
+        .ok_or_else(|| anyhow::anyhow!("{addr}: must be refused at link"))
+}
+
+fn write_build(root: &Path, pkg: &str, content: &str) {
+    let dir = root.join(pkg);
+    std::fs::create_dir_all(&dir).expect("mkdir pkg");
+    std::fs::write(dir.join("BUILD"), content).expect("write BUILD");
+}
+
+/// The value reaches the consumer's command.
+#[tokio::test]
+async fn runtime_read_value_is_substituted() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("infra", &producer("one"));
+    ws.write_build_file("app", CONSUMER);
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:one");
+    Ok(())
+}
+
+/// I1/I5: the producer's content is not in the consumer's key, so a changed
+/// producer leaves the consumer hitting, with the value it was built with.
+#[tokio::test]
+async fn runtime_read_producer_change_is_a_cache_hit() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("infra", &producer("one"));
+    ws.write_build_file("app", CONSUMER);
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:one");
+    let before = hashin(&ws.engine, "//app:a").await?;
+
+    ws.write_build_file("infra", &producer("two"));
+    let engine = ws.reopen()?;
+    // The control: the producer did change.
+    assert_eq!(run(&engine, "//infra:v").await?, "two");
+    assert_eq!(hashin(&engine, "//app:a").await?, before);
+    assert_eq!(
+        run(&engine, "//app:a").await?,
+        "got:one",
+        "a consumer hit keeps the value it was built with"
+    );
+    Ok(())
+}
+
+/// I2: a hit builds nothing — a producer that now fails does not fail it.
+#[tokio::test]
+async fn runtime_read_hit_survives_a_failing_producer() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("infra", &producer("one"));
+    ws.write_build_file("app", CONSUMER);
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:one");
+
+    ws.write_build_file("infra", FAILING_PRODUCER);
+    let engine = ws.reopen()?;
+    run_err(&engine, "//infra:v").await;
+    assert_eq!(run(&engine, "//app:a").await?, "got:one");
+    Ok(())
+}
+
+/// I2, remote side: with an empty local cache, the consumer is a remote hit,
+/// and the producer — failing now — is never built.
+#[tokio::test]
+async fn runtime_read_remote_hit_builds_nothing() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let remote = tempfile::tempdir()?;
+    let remote_uri = format!("file://{}", remote.path().display());
+    write_build(root.path(), "infra", &producer("one"));
+    write_build(root.path(), "app", CONSUMER);
+
+    let cold = build_engine(root.path(), &remote_uri);
+    assert_eq!(run(&cold, "//app:a").await?, "got:one");
+    drop(cold);
+    std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache"))?;
+
+    write_build(root.path(), "infra", FAILING_PRODUCER);
+    let warm = build_engine(root.path(), &remote_uri);
+    assert_eq!(run(&warm, "//app:a").await?, "got:one");
+    // The control: the producer does fail when something builds it.
+    let err = run_err(&warm, "//infra:v").await;
+    assert!(err.contains("producer is broken"), "{err}");
+    Ok(())
+}
+
+/// I7: on a miss the producer is built, and its failure fails the consumer,
+/// naming the producer and showing its log.
+#[tokio::test]
+async fn runtime_read_producer_failure_fails_a_miss() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("infra", FAILING_PRODUCER);
+    ws.write_build_file("app", CONSUMER);
+    let err = run_err(&ws.engine, "//app:a").await;
+    assert!(err.contains("//infra:v"), "{err}");
+    assert!(err.contains("producer is broken"), "{err}");
+    Ok(())
+}
+
+/// I7: a hit never builds the producer, but input expansion still loads its
+/// definition, so a producer that no longer exists fails a hit too.
+#[tokio::test]
+async fn runtime_read_hit_with_a_deleted_producer_fails() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("infra", &producer("one"));
+    ws.write_build_file("app", CONSUMER);
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:one");
+
+    ws.write_build_file(
+        "infra",
+        r#"target(name = "other", driver = "bash", out = "o.txt", run = "true > o.txt")"#,
+    );
+    let engine = ws.reopen()?;
+    let err = run_err(&engine, "//app:a").await;
+    assert!(
+        err.contains("depends on //infra:v, which no provider defines"),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// A transparent group producer expands to its member, and the edge stays
+/// unhashed through it: the value arrives, and a changed member is still a
+/// hit.
+#[tokio::test]
+async fn runtime_read_through_a_group_producer() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let group = r#"target(name = "g", driver = "group", deps = ["//infra:v"])"#;
+    ws.write_build_file("infra", &format!("{}{group}\n", producer("one")));
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "a.txt", run = 'printf "got:${runtime_read://infra:g}" > $OUT')"#,
+    );
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:one");
+    let before = hashin(&ws.engine, "//app:a").await?;
+
+    ws.write_build_file("infra", &format!("{}{group}\n", producer("two")));
+    let engine = ws.reopen()?;
+    assert_eq!(hashin(&engine, "//app:a").await?, before);
+    assert_eq!(run(&engine, "//app:a").await?, "got:one");
+    Ok(())
+}
+
+/// I3: the usual refusals hold for a runtime read — `out` and `deps` shape
+/// the graph, `runner` is never deferrable, and a dependency's `transitive`
+/// takes no deferred reference.
+#[tokio::test]
+async fn runtime_read_refused_in_out_deps_runner_transitive() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("infra", &producer("one"));
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "out", driver = "bash", run = "true", out = "${runtime_read://infra:v}")
+target(name = "deps", driver = "bash", run = "true", out = [], deps = ["${runtime_read://infra:v}"])
+target(name = "runner", driver = "bash", run = "true", out = [], runner = "${runtime_read://infra:v}")
+target(name = "tr", driver = "bash", run = "echo x > $OUT", out = "tr.txt",
+       transitive = {"env": {"R": "${runtime_read://infra:v}"}})
+target(name = "transitive", driver = "bash", run = "echo x > $OUT", out = "c.txt", deps = ["//app:tr"])
+"#,
+    );
+    for (addr, needles) in [
+        (
+            "//app:out",
+            &["parse `out`", "deferred value reference"][..],
+        ),
+        ("//app:deps", &["parse `deps`", "deferred value reference"]),
+        (
+            "//app:runner",
+            &["parse `runner`", "deferred value reference"],
+        ),
+        (
+            "//app:transitive",
+            &["transitive `env.R`", "deferred value reference"],
+        ),
+    ] {
+        let err = link_error(&ws.engine, addr).await?;
+        for needle in needles {
+            assert!(err.contains(needle), "{addr}: missing {needle:?} in {err}");
+        }
+    }
+    Ok(())
+}
