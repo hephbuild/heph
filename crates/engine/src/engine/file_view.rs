@@ -91,6 +91,10 @@ pub struct FileExplain {
     targets: Vec<ExplainRow>,
     /// Every pattern scanned, with its matches in the file.
     patterns: Vec<PatternRow>,
+    /// The entries of the file's directory whose names are not UTF-8
+    /// (root-relative, each invalid byte as `\xNN`): nothing attaches to
+    /// them.
+    non_utf8_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, output::Shape)]
@@ -233,6 +237,7 @@ impl From<&Explain> for FileExplain {
                     matches: p.matches,
                 })
                 .collect(),
+            non_utf8_names: e.non_utf8_names.clone(),
         }
     }
 }
@@ -344,6 +349,7 @@ mod tests {
                     reason,
                 }],
                 patterns: Vec::new(),
+                non_utf8_names: Vec::new(),
             };
             let json = serde_json::to_value(FileExplain::from(&e)).unwrap();
             assert_eq!(json["targets"][0]["reason"], reason.code());

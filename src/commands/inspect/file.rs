@@ -301,6 +301,12 @@ fn render_explain(ft: &FileTargets, explain: &Explain) -> Result<String, std::fm
             )?;
         }
     }
+    if !explain.non_utf8_names.is_empty() {
+        out.push_str("  names that are not UTF-8 (nothing attaches to them):\n");
+        for n in &explain.non_utf8_names {
+            writeln!(out, "    {n}")?;
+        }
+    }
     let entrypoints = ft.rows.iter().filter(|r| r.entrypoint && !r.cached).count();
     if entrypoints > 0 {
         writeln!(
@@ -399,6 +405,34 @@ async fn execute_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--explain` names the non-UTF-8 entries, and says nothing of them when
+    /// there are none.
+    #[test]
+    fn explain_names_non_utf8_entries() {
+        let ft = FileTargets {
+            file: "p/a_test.go".to_owned(),
+            line: None,
+            rows: Vec::new(),
+            skipped: Vec::new(),
+            with_entries: 0,
+            explain: None,
+        };
+        let mut e = Explain {
+            owners: vec!["p".into()],
+            ..Explain::default()
+        };
+        let none = render_explain(&ft, &e).unwrap();
+        assert!(!none.contains("UTF-8"), "{none}");
+        e.non_utf8_names = vec![r"p/caf\xe9_test.go".to_owned()];
+        let some = render_explain(&ft, &e).unwrap();
+        assert!(
+            some.contains(
+                "  names that are not UTF-8 (nothing attaches to them):\n    p/caf\\xe9_test.go\n"
+            ),
+            "{some}"
+        );
+    }
 
     #[test]
     fn split_line_takes_a_trailing_number_only() {

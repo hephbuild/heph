@@ -91,6 +91,7 @@ inspect failure	stage	"spec"	free	default
 inspect failure	stage	string	free	default
 inspect failure	truncated	bool	free	default
 inspect file	explain	object?	free	default
+inspect file	explain.non_utf8_names	[string]	free	default
 inspect file	explain.owners	[string]	free	default
 inspect file	explain.patterns	[object]	free	default
 inspect file	explain.patterns[].matches	number	free	default

@@ -529,7 +529,9 @@ prints `null` and exits 1 (see "An address that does not exist").
 rows, skipped, with_entries, explain}`: the targets attached to the file, each
 row's `argv` ready to exec and its `cwd`, why rows are missing (`skipped`,
 each with a typed `reason`), and with `--explain` why each nearby target did
-or did not attach. Every optional field is present, `null` when unset. No row
+or did not attach, and the names in the file's directory that are not UTF-8
+(`explain.non_utf8_names`, each invalid byte written `\xNN`; nothing attaches
+to them). Every optional field is present, `null` when unset. No row
 is `rows: []` and exit 0; a path outside the workspace, a directory or a
 missing file prints `null` and exits 1. `docs/ATTACH.md` has every field and
 code.
