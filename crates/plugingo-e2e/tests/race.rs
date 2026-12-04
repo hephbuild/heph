@@ -65,6 +65,42 @@ async fn race_detects_a_real_data_race() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A race build of a main package (`build@race=1`) links with `-race`: the
+/// binary it produces reports a real data race and exits non-zero. Every archive
+/// under it is race-instrumented, so a link without `-race` fails on undefined
+/// `__tsan_*` symbols.
+///
+/// macOS only: race binaries are refused off darwin for now (a user decision;
+/// `target_bin::check_race_binary`).
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_race_binary_links_and_detects_a_race() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    require_go!();
+    let dir = fixture("race")?;
+    let ws = make_workspace(dir)?;
+    let addr = "//racymain:build@race=1,v=host";
+    let bytes = common::artifact_bytes(&*ws.run(addr).await?);
+    let tmp = tempfile::tempdir()?;
+    let bin = tmp.path().join("racymain");
+    std::fs::write(&bin, bytes)?;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+    let out = std::process::Command::new(&bin)
+        .output()
+        .with_context(|| format!("running the binary {addr} built"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a race binary must exit non-zero on a data race: {out:?}"
+    );
+    assert!(
+        stderr.contains("WARNING: DATA RACE"),
+        "a race binary must report the race; stderr: {stderr}"
+    );
+    Ok(())
+}
+
 /// Strings that only a ThreadSanitizer report produces, any one of which proves
 /// the binary was instrumented and fired.
 ///

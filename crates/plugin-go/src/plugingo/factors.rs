@@ -296,8 +296,8 @@ pub fn race_from_args(args: &BTreeMap<String, String>) -> anyhow::Result<bool> {
         Some(v) if v == "1" => Ok(true),
         Some(other) => anyhow::bail!(
             "invalid `{RACE_ARG}` addr arg `{other}` (the only accepted value is `1`); \
-             ask for a race build with the `test_race`/`xtest_race` target rather than \
-             setting `{RACE_ARG}` by hand"
+             a race test is the `test_race`/`xtest_race` target, a race binary \
+             (macOS only) is `build@{RACE_ARG}=1`"
         ),
     }
 }

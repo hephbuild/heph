@@ -22,6 +22,23 @@ pub struct LinkConfig {
     pub deps: BTreeMap<String, Vec<String>>,
 }
 
+/// Refuse a race binary (`build@race=1`) for a `goos` other than darwin.
+///
+/// Race binaries are macOS-only for now (a user decision). Off darwin,
+/// `runtime/race` is a cgo package, so the binary link would need cgo and the C
+/// toolchain, which only the `test_race`/`xtest_race` targets are wired for. An
+/// ordinary build, and a darwin race build, pass.
+pub fn check_race_binary(addr: &Addr, factors: &Factors) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !factors.race || factors.goos == "darwin",
+        "{}: a race binary is supported on macOS only for now (this build's goos \
+         is `{}`); for race testing use the `test_race`/`xtest_race` target",
+        addr.format(),
+        factors.goos
+    );
+    Ok(())
+}
+
 /// The `go.link` spec of a `main` package's binary.
 pub fn build_spec(
     addr: Addr,
@@ -229,21 +246,48 @@ mod tests {
         );
     }
 
-    /// A binary is not a test: no `test_binary`, and no `-race` (the bash link
-    /// never passed it to a binary).
+    /// A race binary links with `-race`, since every archive under it is
+    /// instrumented; an ordinary one does not. Neither is a test binary.
     #[test]
-    fn a_binary_link_is_neither_a_test_nor_race() {
-        let factors = Factors {
+    fn a_race_binary_links_with_race_and_is_not_a_test() {
+        for race in [true, false] {
+            let factors = Factors {
+                goos: "darwin".into(),
+                goarch: "arm64".into(),
+                race,
+                ..Default::default()
+            };
+            let spec = spec_with(&factors, &LinkConfig::default());
+            assert!(
+                !spec.config.contains_key("test_binary"),
+                "{:?}",
+                spec.config
+            );
+            assert_eq!(
+                spec.config.get("race"),
+                race.then_some(&Value::Bool(true)),
+                "race={race}: {:?}",
+                spec.config
+            );
+        }
+    }
+
+    /// Race binaries are macOS-only for now: off darwin one is refused, naming
+    /// the target; an ordinary build and a darwin race build pass.
+    #[test]
+    fn a_race_binary_is_refused_off_darwin() {
+        let race = |goos: &str| Factors {
+            goos: goos.into(),
             race: true,
             ..test_factors()
         };
-        let spec = spec_with(&factors, &LinkConfig::default());
-        assert!(
-            !spec.config.contains_key("test_binary"),
-            "{:?}",
-            spec.config
-        );
-        assert!(!spec.config.contains_key("race"), "{:?}", spec.config);
+        let err = check_race_binary(&test_addr(), &race("linux"))
+            .expect_err("a linux race binary must be refused")
+            .to_string();
+        assert!(err.contains(&test_addr().format()), "{err}");
+        assert!(err.contains("macOS only"), "{err}");
+        check_race_binary(&test_addr(), &race("darwin")).expect("darwin race binary");
+        check_race_binary(&test_addr(), &test_factors()).expect("ordinary linux binary");
     }
 
     #[test]

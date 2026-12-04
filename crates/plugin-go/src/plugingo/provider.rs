@@ -2571,6 +2571,7 @@ impl ProviderInner {
                 if pkg.name.as_deref() != Some("main") {
                     return Err(GetError::NotFound);
                 }
+                target_bin::check_race_binary(addr, &factors).map_err(GetError::Other)?;
 
                 let own_lib_addr = self.build_lib_addr(addr, &vref);
                 let transitive = Arc::clone(&self)

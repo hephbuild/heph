@@ -799,13 +799,15 @@ pub fn build_link_spec(p: LinkParams) -> TargetSpec {
             )])),
         ),
     ]);
-    // `-race` on the test link only, as the bash link did: the TSan runtime
-    // comes out of `runtime/race.a`, which the provider put in `libs`.
     if test_binary {
         config.insert("test_binary".to_string(), Value::Bool(true));
-        if p.factors.race {
-            config.insert("race".to_string(), Value::Bool(true));
-        }
+    }
+    // `-race` on any race link, binary or test: every archive is instrumented,
+    // and the TSan runtime comes out of `runtime/race.a`, which the provider put
+    // in `libs`. The provider refuses a race binary off darwin
+    // (`target_bin::check_race_binary`).
+    if p.factors.race {
+        config.insert("race".to_string(), Value::Bool(true));
     }
 
     TargetSpec {
