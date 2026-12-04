@@ -12,7 +12,7 @@
 
 use crate::pluginbuildfile::run_file::RunResult;
 use hplugin::lsp::LspEngine;
-use hplugin::provider::ProvenanceFrame;
+use hplugin::provider::{ProvenanceFrame, TargetMeta};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,6 +58,10 @@ pub(crate) struct DocIndex {
     /// or imported via `load`), keyed by name. Used to synthesize a signature
     /// tooltip for undocumented functions, which the stock server skips.
     pub defs: std::collections::HashMap<String, String>,
+    /// The meta of each target the buffer declared, by `//pkg:name`: the
+    /// buffer's own `doc`, ahead of the engine's listing (from disk), for the
+    /// symbols' titles and the target hover.
+    pub metas: HashMap<String, Arc<TargetMeta>>,
     /// The buffer's source text, for extracting the identifier under the cursor.
     pub source: String,
 }
@@ -81,7 +85,13 @@ impl DocIndex {
         // Addresses per declaring call. BTreeMap keeps source order and merges
         // the targets of one call (a macro, a loop body's `target()`).
         let mut by_declaring: BTreeMap<Span, Vec<String>> = BTreeMap::new();
+        let mut metas = HashMap::new();
         for target in result.targets() {
+            if let Some(meta) = &target.meta {
+                metas
+                    .entry(format!("//{pkg}:{}", target.name))
+                    .or_insert_with(|| Arc::clone(meta));
+            }
             // Frames run outermost first, so the first one in this document
             // is the top-level statement that declared the target.
             let Some(frame) = target.provenance.iter().find(|f| f.file == filename) else {
@@ -104,6 +114,7 @@ impl DocIndex {
         DocIndex {
             declaring_calls,
             defs,
+            metas,
             source,
         }
     }

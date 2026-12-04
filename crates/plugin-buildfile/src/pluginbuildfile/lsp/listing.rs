@@ -6,6 +6,7 @@
 //! loop answers nothing while it runs.
 
 use hplugin::lsp::LspEngine;
+use hplugin::provider::TargetMeta;
 use lsp_server::{Message, Notification, Request, RequestId};
 use lsp_types::{
     NumberOrString, ProgressParams, ProgressParamsValue, ProgressToken, WorkDoneProgress,
@@ -48,7 +49,13 @@ struct Cache {
 struct Entry {
     at: Instant,
     names: Arc<[String]>,
+    /// The listed targets' metas, by name (only those that declare one);
+    /// empty for a package listing.
+    metas: Metas,
 }
+
+/// Listed targets' metas, by name.
+pub(crate) type Metas = Arc<HashMap<String, Arc<TargetMeta>>>;
 
 impl Listing {
     pub(crate) fn new(
@@ -88,9 +95,10 @@ impl Listing {
                 } else {
                     format!("{dir}/")
                 };
-                engine.list_packages(&under)
+                Ok((engine.list_packages(&under)?, HashMap::new()))
             },
-        ));
+        ))
+        .names;
         names
             .iter()
             .filter(|p| p.starts_with(prefix))
@@ -100,17 +108,40 @@ impl Listing {
 
     /// The target names in `package`, sorted; none when the listing failed.
     pub(crate) fn targets(&self, package: &str) -> Arc<[String]> {
-        logged(self.try_targets(package))
+        logged(self.listed(package)).names
+    }
+
+    /// The metas of `package`'s listed targets, by name: from the same
+    /// listing (and cache) as [`Self::targets`]. None when it failed.
+    pub(crate) fn metas(&self, package: &str) -> Metas {
+        logged(self.listed(package)).metas
     }
 
     /// The target names in `package`, sorted, or why the engine could not
     /// list them: for a caller that must tell "no targets" from a failure.
     pub(crate) fn try_targets(&self, package: &str) -> anyhow::Result<Arc<[String]>> {
+        Ok(self.listed(package)?.names)
+    }
+
+    fn listed(&self, package: &str) -> anyhow::Result<Listed> {
         self.cached(
             |c| &mut c.targets,
             package,
             &format!("Listing //{package}"),
-            |engine| engine.list_targets(package),
+            |engine| {
+                let listed = engine.list_targets_meta(package)?;
+                let mut metas = HashMap::new();
+                let names = listed
+                    .into_iter()
+                    .map(|t| {
+                        if let Some(meta) = t.meta {
+                            metas.insert(t.name.clone(), meta);
+                        }
+                        t.name
+                    })
+                    .collect();
+                Ok((names, metas))
+            },
         )
     }
 
@@ -129,6 +160,11 @@ impl Listing {
         });
     }
 
+    /// A `.star` or config file changed: any package's targets may have.
+    pub(crate) fn clear(&self) {
+        *self.cache() = Cache::default();
+    }
+
     /// The cache. A panic while it was held left it no worse than stale
     /// entries, which the TTL replaces: a poisoned lock is taken as is.
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -145,14 +181,19 @@ impl Listing {
         pick: impl Fn(&mut Cache) -> &mut HashMap<String, Entry>,
         key: &str,
         title: &str,
-        list: impl FnOnce(&dyn LspEngine) -> anyhow::Result<Vec<String>>,
-    ) -> anyhow::Result<Arc<[String]>> {
+        list: impl FnOnce(
+            &dyn LspEngine,
+        ) -> anyhow::Result<(Vec<String>, HashMap<String, Arc<TargetMeta>>)>,
+    ) -> anyhow::Result<Listed> {
         {
             let mut cache = self.cache();
             if let Some(e) = pick(&mut cache).get(key)
                 && e.at.elapsed() < self.ttl
             {
-                return Ok(Arc::clone(&e.names));
+                return Ok(Listed {
+                    names: Arc::clone(&e.names),
+                    metas: Arc::clone(&e.metas),
+                });
             }
         }
         let listed = {
@@ -160,25 +201,37 @@ impl Listing {
             let _rt = self.runtime.enter();
             list(&*self.engine)
         };
-        let names: Arc<[String]> = listed?.into();
+        let (names, metas) = listed?;
+        let listed = Listed {
+            names: names.into(),
+            metas: Arc::new(metas),
+        };
         pick(&mut self.cache()).insert(
             key.to_string(),
             Entry {
                 at: Instant::now(),
-                names: Arc::clone(&names),
+                names: Arc::clone(&listed.names),
+                metas: Arc::clone(&listed.metas),
             },
         );
-        Ok(names)
+        Ok(listed)
     }
+}
+
+/// One cached listing.
+#[derive(Clone, Default)]
+struct Listed {
+    names: Arc<[String]>,
+    metas: Metas,
 }
 
 /// `listed`, or none when it failed. Completion and the symbols degrade to
 /// what the buffer has rather than failing the request, but the error is the
 /// only explanation the user will get for a short list: never drop it.
-fn logged(listed: anyhow::Result<Arc<[String]>>) -> Arc<[String]> {
+fn logged(listed: anyhow::Result<Listed>) -> Listed {
     listed.unwrap_or_else(|e| {
         tracing::warn!(error = ?e, "lsp: listing failed");
-        Arc::from([])
+        Listed::default()
     })
 }
 

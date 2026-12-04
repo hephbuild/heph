@@ -218,6 +218,17 @@ impl HephLspContext {
         self.listing.targets(package).to_vec()
     }
 
+    /// The metas of the targets listed in `package`, by name, from the same
+    /// listing as [`Self::list_targets`].
+    pub(crate) fn target_metas(&self, package: &str) -> super::listing::Metas {
+        self.listing.metas(package)
+    }
+
+    /// The runtime engine calls are made in.
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+
     /// The on-disk BUILD file URL for a package.
     fn build_file_url(&self, package: &str) -> Option<LspUri> {
         let path = first_build_file(&self.root.join(package), &self.patterns)?;
