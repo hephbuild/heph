@@ -884,7 +884,7 @@ fn pick_entry(
     mut non_utf8: Option<&mut Vec<String>>,
 ) -> Option<String> {
     use std::os::unix::ffi::OsStrExt as _;
-    let lower = name.to_lowercase();
+    let mut lower: Option<String> = None;
     let mut exact: Option<String> = None;
     let mut folded: Option<String> = None;
     let mut ambiguous = false;
@@ -900,7 +900,7 @@ fn pick_entry(
                 return Some(n.to_owned());
             }
             exact = Some(n.to_owned());
-        } else if n.to_lowercase() == lower {
+        } else if fold_eq(n, name, &mut lower) {
             ambiguous |= folded.is_some();
             folded = Some(n.to_owned());
         }
@@ -909,6 +909,19 @@ fn pick_entry(
         return exact;
     }
     if ambiguous { None } else { folded }
+}
+
+/// Whether `n` and `name` are equal ignoring case: `to_lowercase` of each,
+/// equal. Two ASCII names compare in place, allocating nothing (an ASCII
+/// name's lowercase is its ASCII lowercase); any other pair goes through
+/// `to_lowercase`, since a non-ASCII name can lowercase to ASCII (the Kelvin
+/// sign to `k`) or by context (a final sigma). `lower` caches `name`'s.
+fn fold_eq(n: &str, name: &str, lower: &mut Option<String>) -> bool {
+    if n.is_ascii() && name.is_ascii() {
+        return n.eq_ignore_ascii_case(name);
+    }
+    let lower = lower.get_or_insert_with(|| name.to_lowercase());
+    n.to_lowercase() == *lower
 }
 
 /// A file name for display: its UTF-8 runs as they are, each other byte as
@@ -1294,6 +1307,46 @@ mod tests {
         assert_eq!(names, [r"\xff\xfe", r"b\x80c"]);
         // Not explained: nothing collected.
         assert_eq!(pick(fold, "caf\u{FFFD}_test.go", false), (None, Vec::new()));
+    }
+
+    /// The case fold agrees with comparing `to_lowercase()` on every pair,
+    /// including the ones where an ASCII-only shortcut would not: a non-ASCII
+    /// name that lowercases to ASCII (the Kelvin sign), context-dependent
+    /// lowercasing (a final sigma), and one that lengthens (`İ`).
+    #[test]
+    fn fold_eq_is_to_lowercase_equality() {
+        let names = [
+            "foo_test.go",
+            "FOO_TEST.GO",
+            "Foo_test.go",
+            "foo_test.g",
+            "",
+            "k.go",
+            "K.go",
+            "\u{212A}.go",
+            "ΟΔΟΣ.go",
+            "οδος.go",
+            "οδοσ.go",
+            "ΟΔΟΣ.GO",
+            "i\u{307}.go",
+            "\u{130}.go",
+            "I.go",
+            "i.go",
+            "ß.go",
+            "SS.go",
+            "café.go",
+            "CAFÉ.go",
+        ];
+        for a in names {
+            for b in names {
+                let mut lower = None;
+                assert_eq!(
+                    fold_eq(a, b, &mut lower),
+                    a.to_lowercase() == b.to_lowercase(),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
     }
 
     /// A call that does not explain collects no reasons: no address is
