@@ -56,6 +56,8 @@ pub struct Args {
     /// Target address (e.g. //pkg:name)
     #[arg(add = ArgValueCompleter::new(complete_target_addr))]
     pub addr: String,
+    #[command(flatten)]
+    pub build_flags: crate::commands::global::IgnoredBuildFlags,
 }
 
 /// What [`show`] is asked for: the flags, without the address.
@@ -129,6 +131,9 @@ async fn execute_async(
     };
     // Cancelled by the first ctrl-c, as every request of the engine is.
     let rs = engine.new_state();
+    // A target that does not exist reads as it does in every `inspect`
+    // (GRAPH-13), not as a log that is not kept.
+    crate::commands::utils::require_target(&engine, &rs, &addr).await?;
     show(&engine, &rs, &addr, req, opts, io::stdout(), io::stderr()).await
 }
 
@@ -191,7 +196,7 @@ where
                 say(
                     &mut err,
                     &format!(
-                        "heph: no output yet for {addr}: running {} and nothing written; heph log -f {addr} follows it",
+                        "error: no output yet for {addr}: running {} and nothing written; heph log -f {addr} follows it",
                         running_where(e.session.as_deref())
                     ),
                 );
@@ -212,7 +217,7 @@ where
                 say(
                     &mut err,
                     &format!(
-                        "heph: log unavailable for {addr}: {} ({}); {}",
+                        "error: log unavailable for {addr}: {} ({}); {}",
                         e.reason,
                         status.describe(hcore::events::now_unix_ms()),
                         unavailable_next_step(&e.info.source),
@@ -554,7 +559,7 @@ fn never_ran(engine: &Engine, addr: &Addr) -> Option<String> {
     };
     view.before_run().then(|| {
         format!(
-            "heph: {addr} failed {}; it never ran. See `heph inspect failure {addr}`",
+            "error: {addr} failed {}; it never ran. See `heph inspect failure {addr}`",
             failed_while(view.stage, view.file.as_deref())
         )
     })
@@ -581,9 +586,9 @@ fn failed_while(stage: hcore::diagnostic::Stage, file: Option<&str>) -> Cow<'sta
 
 fn no_log(addr: &Addr, hashin: Option<&str>) -> String {
     let what = match hashin {
-        None => format!("heph: no log for {addr}: none is kept here, nor in a cache entry"),
+        None => format!("error: no log for {addr}: none is kept here, nor in a cache entry"),
         Some(h) => format!(
-            "heph: no log for {addr} at its current inputs ({h}): none is kept here, nor in their cache entry"
+            "error: no log for {addr} at its current inputs ({h}): none is kept here, nor in their cache entry"
         ),
     };
     format!(
@@ -799,7 +804,7 @@ const NOT_STREAMED: &str = "this target's driver does not stream its log; it sho
 /// run and prints its log, where a plain `heph log` exits 1 at once.
 fn not_streamed(addr: &Addr, session: Option<&str>) -> String {
     format!(
-        "heph: no live log for {addr}: it is running {} on a driver that does not stream its log; run `heph log {addr}` again once the run ends, or `heph log -f {addr}` to wait for it",
+        "error: no live log for {addr}: it is running {} on a driver that does not stream its log; run `heph log {addr}` again once the run ends, or `heph log -f {addr}` to wait for it",
         running_where(session)
     )
 }
@@ -951,7 +956,7 @@ mod tests {
         let addr = parse_addr("//app:img").expect("addr");
         let msg = super::not_streamed(&addr, Some("s1"));
         assert!(
-            msg.starts_with("heph: no live log for //app:img: "),
+            msg.starts_with("error: no live log for //app:img: "),
             "{msg}"
         );
         assert!(msg.contains("session s1"), "{msg}");

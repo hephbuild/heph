@@ -5,7 +5,7 @@ use heph::log;
 use heph::tui::session::{SessionRoot, SessionSlot};
 use std::process::ExitCode;
 use std::sync::Arc;
-use tracing::error;
+use tracing::{error, warn};
 
 use heph::diag;
 mod pprof_dump;
@@ -36,6 +36,10 @@ static NOTE_INHERITED_SIGPIPE: extern "C" fn() = {
 #[derive(Parser)]
 #[command(name = "heph")]
 #[command(about = "An efficient build system", long_about = None)]
+#[command(
+    after_help = "Exit status: 0 success, 1 any failure, 2 a usage error, 130 cancelled.\n\
+                  Every flag in depth, and the exit status's exceptions: docs/CLI.md."
+)]
 struct Cli {
     #[command(flatten)]
     global: GlobalOptions,
@@ -199,16 +203,39 @@ fn main() -> ExitCode {
     // command, with no per-command list.
     // An output flag on a command without a JSON form gets a tip naming what
     // to use instead, and a mistyped subcommand is offered the nearest name,
-    // never an alias; the exit code stays clap's 2.
+    // never an alias; the exit code stays clap's 2. A `--jq` filter that does
+    // not compile is heph's failure, not a usage error: exit 1.
     let matches = soft_match.unwrap_or_else(|e| {
         let cmd = Cli::command();
         let e = commands::cli_typo::with_subcommand_suggestion(e, &cmd, std::env::args_os());
-        commands::json_contract::with_no_json_hint(e, &cmd, std::env::args_os()).exit()
+        let e = commands::json_contract::with_no_json_hint(e, &cmd, std::env::args_os());
+        if let Some(code) = output::parse_error_exit_code(&e) {
+            // Best effort, as clap's own `exit`: with stderr gone the exit
+            // code is all that is left to say it.
+            if let Err(print_err) = e.print() {
+                drop(print_err);
+            }
+            std::process::exit(code);
+        }
+        e.exit()
     });
-    let cli = match Cli::from_arg_matches(&matches) {
+    let mut cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    // A build flag on a command that builds nothing is accepted for one
+    // release: named in a warning, then dropped, so `-j 4 --resource cpu=8`
+    // or `--pprof-cpu` does nothing there (D7).
+    if let Some((command, given)) = cli.command.ignored_build_flags() {
+        // Once per flag: `given` holds each flag once, however often it
+        // was repeated. stderr only, so a `--json` stdout stays a document.
+        for flag in given {
+            warn!(
+                "`{flag}` has no effect on `heph {command}` and will be refused in a future release"
+            );
+        }
+        cli.global = GlobalOptions::unset();
+    }
     // `--fields help`: the command's field table on stdout, exit 0, before
     // anything starts. clap cannot print it from the value parser (its help
     // errors are rendered with an `error:` prefix).
@@ -301,31 +328,28 @@ fn main() -> ExitCode {
     session.configure_lookup(SessionRoot::for_reading(home.as_deref()));
 
     let exec_result = cli.command.execute(sink, &session, &cli.global);
-    // An entrypoint's program ended without success: heph exits as it did.
-    // Nothing to render — the program said what it had to say.
-    let tool_exit = exec_result
+    // `heph run --raw` of an entrypoint whose tool a signal killed: heph dies
+    // of the same signal, below, once everything else on the way out ran.
+    let reraise = exec_result
         .as_ref()
         .err()
         .and_then(|e| e.downcast_ref::<commands::run::ToolExit>())
-        .map(|t| t.0);
+        .and_then(|t| match t.exit {
+            hcore::process::Exit::Signal(sig) if t.transparent => Some(sig),
+            _ => None,
+        });
     // A `u8` rather than an `ExitCode`, which cannot be read back: the session
     // records the number.
     let code: u8 = match &exec_result {
         Ok(_) => 0,
-        Err(e) => exit_code_for(
-            e,
-            tool_exit,
-            &session,
-            commands::bootstrap::cancel_requested(),
-        ),
+        Err(e) => exit_code_for(e, &session, commands::bootstrap::cancel_requested()),
     };
     let result = ExitCode::from(code);
     // `End` and the lock release, before anything slow on the way out
-    // (telemetry, the profiler). A tool killed by a signal has no exit code;
-    // the process re-raises it below.
-    session.finish(match tool_exit {
-        Some(hcore::process::Exit::Signal(_)) => None,
-        _ => Some(i32::from(code)),
+    // (telemetry, the profiler). A process killed by a signal has no code.
+    session.finish(match reraise {
+        Some(_) => None,
+        None => Some(i32::from(code)),
     });
 
     // Best-effort, opt-out usage telemetry: spool this invocation's event and,
@@ -350,9 +374,9 @@ fn main() -> ExitCode {
         watcher.shutdown();
     }
 
-    // Die of the signal that killed the program, rather than exit 128+N: a
-    // shell treats "killed by SIGINT" and "exited 130" differently.
-    if let Some(hcore::process::Exit::Signal(sig)) = tool_exit {
+    // Die of the signal that killed the tool rather than exit 128+N: a shell
+    // treats "killed by SIGINT" and "exited 130" differently.
+    if let Some(sig) = reraise {
         hexecrunner::foreground::reraise(sig);
     }
 
@@ -363,56 +387,54 @@ fn main() -> ExitCode {
 /// first type in the chain that claims the failure decides, in this order.
 /// `cancel_requested` is [`commands::bootstrap::cancel_requested`]: the user
 /// stopped the command.
-fn exit_code_for(
-    e: &anyhow::Error,
-    tool_exit: Option<hcore::process::Exit>,
-    session: &SessionSlot,
-    cancel_requested: bool,
-) -> u8 {
-    // An entrypoint's program ended without success: heph exits as it did.
-    if let Some(exit) = tool_exit {
-        return match exit {
-            // A wait status carries 0–255, so the conversion never falls back.
-            hcore::process::Exit::Code(code) => u8::try_from(code).unwrap_or(1),
-            // Re-raised by the caller, once everything else on the way out has run.
-            _ => 1,
+fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: bool) -> u8 {
+    // An entrypoint's program ended without success, with a code or killed
+    // by a signal: 1, or 130 when heph received the stop that ended it
+    // (error-reporting U15, U19). Nothing to render: the program said what it
+    // had to say, and its own status is on the `✗` line, its only carrier
+    // (a stable format, docs/ENTRYPOINTS.md; `--json` of an entrypoint is
+    // refused). Under `--raw` the exit is the program's own: its code, or
+    // (re-raised by `main`) its signal, whoever stopped it.
+    if let Some(tool) = e.downcast_ref::<commands::run::ToolExit>() {
+        if tool.transparent {
+            return match tool.exit {
+                // A wait status carries 0–255, so this never falls back.
+                hcore::process::Exit::Code(code) => u8::try_from(code).unwrap_or(1),
+                // Re-raised by `main` once everything else on the way out ran;
+                // the code is what is left if that ever returned.
+                hcore::process::Exit::Signal(sig) => u8::try_from(128 + sig).unwrap_or(1),
+            };
+        }
+        return if cancel_requested {
+            commands::run::EXIT_CANCELLED
+        } else {
+            1
         };
     }
-    // `--jq`: a filter that failed while it ran is 2 on every command, so it
-    // never reads as a command's own code; a cancelled one is 130. An output
+    // `--jq`: a filter that failed while it ran is 1, as every failure of
+    // heph's own; a cancelled one is 130. An output
     // flag a command refused after parsing (`tool build-fmt -`) is 2, as
     // clap's refusals are.
     if let Some(code) = output::exit_code(e) {
         report(e, session);
         return code;
     }
-    // `heph tool codegen`: 1 for findings, 2 for a failure (Decision 20),
-    // and 130 for a cancel, as every command (I6).
-    if let Some(exit) = e.downcast_ref::<commands::tool::codegen::CodegenExit>() {
-        if let Some(err) = &exit.error {
-            report(err, session);
-        }
-        let cancelled = cancel_requested
-            || exit
-                .error
-                .as_ref()
-                .is_some_and(commands::errors::is_cancelled);
-        return if cancelled {
+    // `heph tool codegen` findings: the report is printed, exit 1, or 130
+    // when the user stopped the check (I6). Its failures are ordinary
+    // errors, below: 1, or 130 for a cancel (U15).
+    if e.downcast_ref::<commands::tool::codegen::CodegenExit>()
+        .is_some()
+    {
+        return if cancel_requested {
             commands::run::EXIT_CANCELLED
         } else {
-            exit.code
+            1
         };
     }
-    // `heph session`: 125 for its own failures, else the code `attach`
-    // mirrors from the session it followed. The code comes from
-    // `session::exit_code`, the mapping its tests pin.
+    // `heph session attach` mirroring the session it followed: 1 or 130,
+    // nothing to render (`session::exit_code`, the mapping its tests pin).
+    // The command's own failures are ordinary errors, below.
     if let Some(code) = commands::session::exit_code(e) {
-        if let Some(err) = e
-            .downcast_ref::<commands::session::SessionExit>()
-            .and_then(|exit| exit.error.as_ref())
-        {
-            report(err, session);
-        }
         return code;
     }
     // `heph log` found no log: its status line already said so.
@@ -420,8 +442,7 @@ fn exit_code_for(
         return 1;
     }
     // heph's own failure after the target resolved to an entrypoint (or a
-    // Ctrl-C before its tool started): its box, and 125 (or 130), so it is
-    // never read as the tool's status (R4).
+    // Ctrl-C before its tool started): its box, and 1 (or 130).
     if let Some(failed) = e.downcast_ref::<commands::run::InvokeFailed>() {
         report(&failed.error, session);
         return failed.code;
@@ -636,7 +657,7 @@ mod tests {
     fn exit_code_for_maps_a_cancel_to_130() {
         use heph::engine::error::CancelledError;
         let session = SessionSlot::new();
-        let code = |e: anyhow::Error, stopped: bool| exit_code_for(&e, None, &session, stopped);
+        let code = |e: anyhow::Error, stopped: bool| exit_code_for(&e, &session, stopped);
 
         let cancel = || anyhow::Error::new(CancelledError).context("running //p:a");
         assert_eq!(code(cancel(), false), 130, "a cancel in the chain");
@@ -694,26 +715,44 @@ mod tests {
         );
     }
 
-    /// `heph tool codegen` keeps 1 for findings and 2 for a failure, but a
-    /// cancel exits 130 there too (I6): a failure that is only a cancel, or
-    /// any end the user stopped.
+    /// `heph tool codegen` exits 1 for findings or a failure (U15), and 130
+    /// for a cancel (I6): a failure that is only a cancel, or any end the
+    /// user stopped, findings included.
     #[test]
     fn exit_code_for_maps_a_codegen_cancel_to_130() {
-        use heph::commands::tool::codegen::{CodegenExit, wrap_exit};
+        use heph::commands::tool::codegen::CodegenExit;
         use heph::engine::error::CancelledError;
         let session = SessionSlot::new();
-        let code = |e: anyhow::Result<()>, stopped: bool| {
-            exit_code_for(&wrap_exit(e).unwrap_err(), None, &session, stopped)
-        };
-        let cancel = || Err(anyhow::Error::new(CancelledError).context("running //p:a"));
-        let boom = || Err(anyhow::anyhow!("boom"));
-        let findings = || Err(CodegenExit::findings().into());
+        let code = |e: anyhow::Error, stopped: bool| exit_code_for(&e, &session, stopped);
+        let cancel = || anyhow::Error::new(CancelledError).context("running //p:a");
+        let boom = || anyhow::anyhow!("boom");
+        let findings = || anyhow::Error::new(CodegenExit);
 
         assert_eq!(code(cancel(), false), 130, "a cancel");
         assert_eq!(code(boom(), true), 130, "a failure, then a stop");
         assert_eq!(code(findings(), true), 130, "findings of a stopped check");
-        assert_eq!(code(boom(), false), 2, "a failure");
+        assert_eq!(code(boom(), false), 1, "a failure");
         assert_eq!(code(findings(), false), 1, "findings");
+    }
+
+    /// An entrypoint's tool that failed: 1, or 130 when the user stopped it
+    /// (U15, U19); under `--raw` its own code whoever stopped it (a signal
+    /// death is re-raised by `main`, 128+N only if that returned).
+    #[test]
+    fn exit_code_for_passes_a_raw_tool_exit_through() {
+        use hcore::process::Exit;
+        let session = SessionSlot::new();
+        let code = |exit: Exit, transparent: bool, stopped: bool| {
+            let e = anyhow::Error::new(heph::commands::run::ToolExit { exit, transparent });
+            exit_code_for(&e, &session, stopped)
+        };
+        assert_eq!(code(Exit::Code(3), false, false), 1);
+        assert_eq!(code(Exit::Code(3), false, true), 130);
+        assert_eq!(code(Exit::Code(3), true, false), 3);
+        assert_eq!(code(Exit::Code(3), true, true), 3, "a stop changes nothing");
+        assert_eq!(code(Exit::Code(255), true, false), 255);
+        assert_eq!(code(Exit::Signal(libc::SIGTERM), false, false), 1);
+        assert_eq!(code(Exit::Signal(libc::SIGTERM), true, true), 143);
     }
 
     fn soft(args: &[&str]) -> Result<clap::ArgMatches, clap::Error> {

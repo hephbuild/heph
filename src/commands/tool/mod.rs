@@ -51,7 +51,7 @@ pub enum ToolCommands {
     /// what; this is the one you point at something.
     ///
     /// Targets are selected exactly as for `run`: an address, a label followed
-    /// by a package matcher, or `-e '<expr>'` (see `--help`). The selection is
+    /// by a package matcher, or `-e '<expr>'` (described below). The selection is
     /// required — there is no whole-cache default, since this command deletes.
     /// A selection that needs no resolution — an address, or `all <package
     /// matcher>` — is answered from the cache alone: no BUILD files are read, so

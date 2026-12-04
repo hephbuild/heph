@@ -83,7 +83,14 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// reversed, is dropped with a `debug!` and the spec kept; a provider that
 /// sends none has diagnostics without a location. It travels provider to host
 /// only: the host leaves it out of the `ParseRequest.target_spec` it sends a
-/// driver, so no cdylib driver can hash it or carry it into a run.
+/// driver, so no cdylib driver can hash it or carry it into a run. A cdylib's
+/// tool exit: `RunOutFrame.exited` (8), sent by the SDK's foreground wait the
+/// moment it reaps the tool of a run in the caller's terminal (INHERIT or
+/// PTY), never after the run's token was cancelled. The host fires the run's
+/// `Foreground::on_exit` on reading it, so a cdylib entrypoint closes the
+/// window in which a signal after the tool's exit still read as cancelling it
+/// (R27), as the builtin exec driver does. A run that sends none is marked
+/// exited when it returns, as before.
 ///
 /// Also in 0.22.0: `Input.origin` (7, `InputOrigin`) says where the target
 /// declared an input, for a failure of it to name. Display only, it reaches

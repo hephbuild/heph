@@ -765,7 +765,7 @@ fn entrypoint_shell_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// the program's world, whose `run` is the program's argv plus the caller's
 /// args — `a b` and the empty string intact — or a helper's own args when it
 /// is given any. Ctrl-C at the prompt is the shell's, not heph's; the shell's
-/// exit status is heph's; the terminal is left as it was found and the init
+/// non-zero exit is the tool's failure (heph exits 1, and names it); the terminal is left as it was found and the init
 /// file is gone.
 #[test]
 fn entrypoint_shell_pty() {
@@ -829,10 +829,18 @@ fn entrypoint_shell_pty() {
             }
         }
     };
+    // The shell's exit 3 is the tool's: a failure, 1, whose line names it.
     assert_eq!(
         code,
-        3,
-        "the shell's status is heph's\n{}",
+        1,
+        "the shell's exit 3 is a failure\n{}",
+        session.output_lossy()
+    );
+    assert!(
+        session
+            .output_lossy()
+            .contains("✗ //pkg:tool · exit status: 3"),
+        "the shell's status is named\n{}",
         session.output_lossy()
     );
 

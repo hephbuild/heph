@@ -21,7 +21,10 @@ pub use hplugin::{driver, eresult, function, hook, provider};
 /// [`with_foreground`](foreground::ForegroundCommand::with_foreground), not
 /// field by field), the pid tracked with the host's supervisor, and the run's
 /// signals relayed by [`ForegroundChild::wait`](foreground::ForegroundChild::wait)
-/// without ever signalling a reaped pid.
+/// without ever signalling a reaped pid. The wait also tells the host the tool
+/// has exited the moment it reaps it (`RunOutFrame.exited`, ABI 0.22.0), so a
+/// signal heph receives from then on no longer reads as cancelling the tool.
+/// `with_foreground` carries that hook too; there is nothing else to call.
 ///
 /// ```ignore
 /// let RunStdio::Inherit(fg) = std::mem::take(&mut req.options.stdio) else { … };

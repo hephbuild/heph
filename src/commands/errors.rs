@@ -15,7 +15,7 @@ use crate::engine::request_state::FailFastStopped;
 use crate::hmemoizer::{chain_frames, downcast_chain_ref};
 use crate::htaddr::Addr;
 use crate::tui::color::stderr_color_enabled as color_enabled;
-use crate::tui::failure_report::{RenderCtx, RenderMode, gap_rows, render_box};
+use crate::tui::failure_report::{RenderCtx, RenderMode, gap_rows, hint_text, render_box};
 use crate::tui::session::SessionSlot;
 use crate::tui::text::{Redact, WorkspaceRel, message};
 
@@ -946,7 +946,7 @@ impl std::error::Error for FailedTargets {}
 
 /// Render an `anyhow::Error` to stderr, returning whether it was claimed. If a
 /// [`TargetFailure`] is in the chain its record's box is drawn (line mode);
-/// otherwise the error's cause chain is printed as `×` top / `╰─▶` rest. `false` means
+/// otherwise the error's cause chain is printed as `error:` top / `╰─▶` rest. `false` means
 /// nothing renderable was found and the caller should fall back to its own log; a
 /// claimed error may still print nothing, when it was already reported at the
 /// failure site. What it printed is recorded in `session`.
@@ -1030,12 +1030,23 @@ pub(crate) fn render_anyhow_in(
     if let Some(fc) = downcast_chain_ref::<FrozenCheckError>(e) {
         return Some(render_box(&frozen_record(fc), &ctx));
     }
+    // A read's missing target (D7, GRAPH-13): the headline, then each
+    // suggestion on its own line, as a box shows them.
+    if let Some(m) = downcast_chain_ref::<crate::engine::MissingTarget>(e) {
+        let mut out = format!("error: {}\n", message(&m.message, &ctx.redact, rel));
+        for h in &m.hints {
+            out.push_str("  ");
+            out.push_str(&hint_text(h, &ctx));
+            out.push('\n');
+        }
+        return Some(out);
+    }
     let frames = chain_frames(e);
     let top = frames.first()?;
     // heph's message: workspace paths relative, controls shown escaped,
     // never obeyed (D2).
     let redact = Redact::default();
-    let mut out = format!("× {}\n", message(top, &redact, rel));
+    let mut out = format!("error: {}\n", message(top, &redact, rel));
     let rest = frames.get(1..).unwrap_or(&[]);
     if !rest.is_empty() {
         out.push_str(&format!(
@@ -1075,13 +1086,13 @@ mod tests {
         let e = anyhow::anyhow!("denied\x1b[2J").context(format!("reading {}", build.display()));
         assert_eq!(
             render_anyhow_in(&e, false, &slot.workspace_rel()).as_deref(),
-            Some("× reading a/BUILD\n╰─▶ denied\\x1b[2J\n")
+            Some("error: reading a/BUILD\n╰─▶ denied\\x1b[2J\n")
         );
         // No workspace resolved: nothing rewritten, still escaped.
         assert_eq!(
             render_anyhow_in(&e, false, &SessionSlot::new().workspace_rel()),
             Some(format!(
-                "× reading {}\n╰─▶ denied\\x1b[2J\n",
+                "error: reading {}\n╰─▶ denied\\x1b[2J\n",
                 build.display()
             ))
         );
@@ -1200,7 +1211,7 @@ mod tests {
         let out = render_anyhow_to_string(&e, false).expect("rendered");
         assert_eq!(
             out,
-            "× open remote object k\n╰─▶ Generic GCS error: token refused: token refused\n"
+            "error: open remote object k\n╰─▶ Generic GCS error: token refused: token refused\n"
         );
 
         let a = crate::htaddr::parse_addr("//p:a").unwrap();

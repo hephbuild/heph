@@ -2783,9 +2783,13 @@ impl Driver {
             }
             other => anyhow::bail!("the exec driver cannot run stdio {other:?}"),
         };
-        if let Some(fg) = foreground {
+        if let Some(mut fg) = foreground {
             drop(output_log);
             hcore::hmemoizer::set_phase("pluginexec:spawn");
+            // Out before the command captures it: this driver fires it itself,
+            // after its own cancel check below, so a late signal cannot make
+            // the run read as cancelled.
+            let on_exit = fg.on_exit.take();
             let cmd = hexecrunner::foreground::ForegroundCommand::new(
                 PathBuf::from(program),
                 args_os,
@@ -2815,6 +2819,11 @@ impl Driver {
             let exit = waited.context("wait for child process")?;
             if ctoken.is_cancelled() {
                 anyhow::bail!("cancelled");
+            }
+            // Reaped, and this run's outcome is settled: a signal heph gets
+            // from here on is a late one (R27), whatever heph still does.
+            if let Some(on_exit) = on_exit {
+                on_exit.fire();
             }
             if exit != hplugin::error::Exit::Code(0) {
                 // Nothing was captured: no log artifact, never a handle into

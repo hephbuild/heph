@@ -8,7 +8,7 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::progress_app::run_engine_command_out;
-use crate::commands::utils::parse_addr_arg;
+use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::driver::sandbox::Sandbox;
 use crate::engine::driver::targetdef::TargetDef;
 use crate::tui::LogSink;
@@ -74,6 +74,13 @@ async fn execute_async(
         &args.out,
         args.dashboard.dashboard,
         move |engine, rs, ctx| async move {
+            let cancelled = || rs.ctoken().is_cancelled();
+            if let Err(missing) = require_target(&engine, &rs, &addr).await {
+                if json.enabled() {
+                    crate::tui::paused!(ctx, { json.print(&(), &cancelled) })?;
+                }
+                return Err(missing);
+            }
             // `get_def` may run provider targets, recording rich failures in `rs`;
             // `finalize` prefers those over the returned error and prints on success.
             let res = if no_transitive {
@@ -81,7 +88,6 @@ async fn execute_async(
             } else {
                 Arc::clone(&engine).get_def(rs.clone(), &addr).await
             };
-            let cancelled = || rs.ctoken().is_cancelled();
             crate::commands::errors::finalize(&ctx, &rs, res, None, |def| {
                 let view = DefView {
                     runs_as: runs_as(&def.driver, &def.target_def),

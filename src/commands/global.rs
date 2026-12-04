@@ -144,49 +144,19 @@ fn parse_stall_notice(s: &str) -> Result<std::time::Duration, String> {
 /// subcommand, then plumbed to each command's `execute`.
 #[derive(Args, Clone, Debug, Default)]
 pub struct GlobalOptions {
-    /// Run against a fresh, empty scratch cache instead of the stored one.
+    /// Run against a fresh, empty scratch cache; the stored one is untouched. Implies --force
     ///
-    /// **Deletes nothing.** The stored cache is not touched, read, or emptied —
-    /// the run is simply pointed at a throwaway directory instead, and that
-    /// directory is discarded afterwards. A later ordinary build finds its cache
-    /// exactly as it left it.
-    ///
-    /// This is how the scratch contract gets audited: a target's outputs must be
-    /// identical whether its scratch is warm or cold, so a build with
-    /// `--no-scratch` should produce the same `hashout`s as one without. If it
-    /// does not, the target depends on carried-over state and is already broken.
-    /// It implies `--force`: a scratch never reaches `hashin`, so without a
-    /// rebuild the run would just replay the result built *with* a warm cache.
-    ///
-    /// Everything else is set up as normal — the directory is created and
-    /// mounted, the environment variable is announced, the slot is locked — so a
-    /// target reading `$MYCACHE` runs cold rather than failing on an unset
-    /// variable. The audit is of your build, not of your shell.
-    ///
-    /// A build flag rather than a `heph tool scratch` subcommand — it modifies a
-    /// build rather than being one, so it belongs next to `--force`. And a bool
-    /// rather than `--scratch=on|off`: there are exactly two states, `off` is the
-    /// only one anyone types, and a valued flag named `scratch` collides with
-    /// every subcommand that wants a `--scratch` of its own (see
-    /// `tool::clean`'s test).
+    /// Checks that outputs do not depend on a warm scratch; see docs/SCRATCH.md.
     #[arg(long = "no-scratch", global = true)]
     pub no_scratch: bool,
-    /// Sample CPU and write a pprof profile to PATH. `kill -USR2 <pid>`
-    /// snapshots the profile so far without stopping the run — this is the point
-    /// of the flag, since a hung build never reaches exit. A filtered final
-    /// report is also written at exit.
+    /// Sample CPU and write a pprof profile to PATH at exit
+    ///
+    /// `kill -USR2 <pid>` writes the profile so far without stopping the run; see docs/CLI.md.
     #[arg(long = "pprof-cpu", value_name = "PATH", global = true)]
     pub pprof_cpu: Option<PathBuf>,
-    /// Write a diagnostic when a run makes no progress for this long
+    /// Write a diagnostic to `<home>/diag/` when a run makes no progress for this long
     ///
-    /// heph watches its own event stream and, if nothing at all advances for the
-    /// given duration while work is outstanding, appends one paragraph naming
-    /// what is open, for how long, and whether any bytes are moving to
-    /// `<home>/diag/stall-<pid>.log`, and logs the path at `warn`. Off with
-    /// `--stall-notice=off`. Default: 60s.
-    ///
-    /// The text is a diagnostic, not a stable interface — parse the JSON surface
-    /// instead.
+    /// `off` disables it. The text is not a stable interface; see docs/CLI.md.
     #[arg(
         long = "stall-notice",
         value_name = "DURATION",
@@ -197,17 +167,7 @@ pub struct GlobalOptions {
     pub stall_notice: std::time::Duration,
     /// Also dump every thread's backtrace on `SIGQUIT`. Can deadlock the process
     ///
-    /// `SIGQUIT` always writes the in-flight report (what work is open and what
-    /// it is waiting on), which is the half that names the stuck work and is
-    /// written by an ordinary thread. This flag adds per-thread backtraces,
-    /// which are captured *inside a signal handler* — that calls the DWARF
-    /// unwinder and the allocator, neither of which is async-signal-safe. A
-    /// thread interrupted inside `malloc` re-enters it from its own handler and
-    /// deadlocks holding the arena lock, taking the whole process with it.
-    ///
-    /// Off by default because that outcome is the opposite of what a hang
-    /// diagnostic is for. Turn it on only when the in-flight report was not
-    /// enough, on a run you are willing to lose.
+    /// Use it only when the in-flight report was not enough, on a run you can lose; see docs/CLI.md.
     #[arg(long = "diag-backtrace", global = true)]
     pub diag_backtrace: bool,
     /// Disable the interactive TUI (force CI/log-only output)
@@ -219,26 +179,16 @@ pub struct GlobalOptions {
     pub fail_fast: bool,
     /// Keep a failed target's sandbox on disk for inspection
     ///
-    /// By default a failed target's sandbox is removed once its failure slot
-    /// holds the log and the `failure_out` matches (`heph inspect failure`).
-    /// With this flag it stays until the target's next run, outside the
-    /// `sandbox` pool's cap. A credential target's sandbox is removed either
-    /// way.
+    /// It stays until the target's next run; see docs/FAILURE_OUTPUTS.md.
     #[arg(long = "keep-failed-sandboxes", global = true)]
     pub keep_failed_sandboxes: bool,
     /// Approve every `approval`-gated target without prompting. The notice (if
     /// any) is still printed in non-TUI mode.
     #[arg(long = "auto-approve", global = true)]
     pub auto_approve: bool,
-    /// CPUs the run may reserve at once, not a target count
+    /// CPUs the run may reserve at once (`8`, `2.5`, `50%`), not a target count
     ///
-    /// The `cpu` pool's capacity for this run: CPUs (`-j 8`, `-j 2.5`), or a
-    /// percentage of the default (`-j 50%`). Each target reserves what its
-    /// `resources` declares (by default one CPU, 0.1 for IO-bound drivers
-    /// such as `http`), and targets wait until
-    /// their reservation fits. The same as `--resource cpu=<N>`; giving both
-    /// is an error. Default: the config's `resources.cpu`, else the
-    /// engine's parallelism. The model is in `docs/RESOURCES.md`.
+    /// The same as `--resource cpu=<N>`; see docs/RESOURCES.md.
     #[arg(
         short = 'j',
         long = "jobs",
@@ -247,16 +197,9 @@ pub struct GlobalOptions {
         global = true
     )]
     pub jobs: Option<String>,
-    /// Set a resource pool's capacity for this run: `<name>=<n>`. Repeatable
+    /// Set a resource pool's capacity for this run: `<name>=<n>`, in the pool's unit. Repeatable
     ///
-    /// In the pool's unit: `cpu` in CPUs (`0.5`), `memory` as a size (`24G`),
-    /// a custom pool as its configured `unit` (a count unless it says
-    /// otherwise); `cpu` and `memory` also take a percentage of their default
-    /// (`memory=75%`). Above 0. `sandbox` is the engine's own pool: it bounds
-    /// sandboxes on disk (a count or a percentage of 4 per CPU).
-    /// Overrides `HEPH_RESOURCE_<NAME>`, which
-    /// overrides `resources.<name>` in `.hephconfig`. A pool may be given
-    /// once per command line. See `docs/RESOURCES.md`.
+    /// Overrides `HEPH_RESOURCE_<NAME>` and `.hephconfig`; see docs/RESOURCES.md.
     #[arg(
         long = "resource",
         value_name = "NAME=N",
@@ -298,6 +241,74 @@ impl GlobalOptions {
         }
         Ok(out)
     }
+
+    /// Every flag at its default, as a command line that gives none parses.
+    pub fn unset() -> Self {
+        let cmd = Self::augment_args(clap::Command::new("heph"));
+        cmd.try_get_matches_from(["heph"])
+            .ok()
+            .and_then(|m| <Self as clap::FromArgMatches>::from_arg_matches(&m).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// The global build flags on a command that builds nothing (`log`, `version`):
+/// still accepted, for one release, but hidden from its `--help`, ignored, and
+/// each one given named in a warning (D7). Refusing them at once would turn a
+/// script's exit 0 into clap's 2.
+///
+/// Flattened into the command's args, it defines a hidden copy of every
+/// [`GlobalOptions`] flag under the same id. clap's global propagation skips
+/// an id the subcommand already has, and copies the parsed value to every
+/// level by id, so the flag reads the same before or after the subcommand.
+#[derive(Clone, Debug, Default)]
+pub struct IgnoredBuildFlags {
+    given: Vec<String>,
+}
+
+impl IgnoredBuildFlags {
+    /// The flags the command line gave, as `--long`.
+    pub fn given(&self) -> &[String] {
+        &self.given
+    }
+
+    fn args() -> Vec<clap::Arg> {
+        GlobalOptions::augment_args(clap::Command::new("heph"))
+            .get_arguments()
+            .cloned()
+            .collect()
+    }
+}
+
+impl clap::FromArgMatches for IgnoredBuildFlags {
+    fn from_arg_matches(m: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let given = Self::args()
+            .iter()
+            .filter(|a| {
+                m.value_source(a.get_id().as_str()) == Some(clap::parser::ValueSource::CommandLine)
+            })
+            .map(|a| match a.get_long() {
+                Some(long) => format!("--{long}"),
+                None => a.get_id().to_string(),
+            })
+            .collect();
+        Ok(Self { given })
+    }
+
+    fn update_from_arg_matches(&mut self, m: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(m)?;
+        Ok(())
+    }
+}
+
+impl clap::Args for IgnoredBuildFlags {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        cmd.args(Self::args().into_iter().map(|a| a.global(false).hide(true)))
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
 }
 
 #[cfg(test)]
@@ -329,6 +340,77 @@ mod tests {
         // Default: a failed target's sandbox is removed.
         assert!(!parse(&["heph"]).keep_failed_sandboxes);
         assert!(parse(&["heph", "--keep-failed-sandboxes"]).keep_failed_sandboxes);
+    }
+
+    /// D7: a build flag on `log` or `version` parses before or after the
+    /// subcommand, is reported as given, and is gone from the command's help,
+    /// while `run` keeps taking and showing it.
+    #[test]
+    fn build_flags_on_log_and_version_are_hidden_and_reported() {
+        use crate::commands::Commands;
+        use clap::FromArgMatches as _;
+        let cli = crate::commands::gendocs::cli_command();
+        let parse = |argv: &[&str]| {
+            let m = cli
+                .clone()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let command = Commands::from_arg_matches(&m).expect("command");
+            let global = GlobalOptions::from_arg_matches(&m).expect("global");
+            (command, global)
+        };
+        for argv in [
+            &["heph", "log", "--fail-fast", "-j", "3", "//c:leaf"][..],
+            &["heph", "--fail-fast", "-j", "3", "log", "//c:leaf"],
+        ] {
+            let (command, global) = parse(argv);
+            let (name, given) = command.ignored_build_flags().expect("log ignores them");
+            assert_eq!(name, "log");
+            assert_eq!(given, ["--fail-fast", "--jobs"], "{argv:?}");
+            // The value still reaches the global parse, which `main` drops.
+            assert!(global.fail_fast, "{argv:?}");
+        }
+        let (command, _) = parse(&["heph", "version", "--no-scratch", "--keep-failed-sandboxes"]);
+        assert_eq!(
+            command.ignored_build_flags(),
+            Some((
+                "version",
+                &[
+                    "--no-scratch".to_string(),
+                    "--keep-failed-sandboxes".to_string()
+                ][..]
+            ))
+        );
+        let (command, _) = parse(&["heph", "version"]);
+        assert_eq!(command.ignored_build_flags(), Some(("version", &[][..])));
+        let (command, global) = parse(&["heph", "run", "--fail-fast", "//c:leaf"]);
+        assert_eq!(command.ignored_build_flags(), None);
+        assert!(global.fail_fast);
+
+        let help = |argv: &[&str]| match cli.clone().try_get_matches_from(argv) {
+            Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => e.to_string(),
+            other => panic!("{argv:?} printed no help: {other:?}"),
+        };
+        for argv in [
+            &["heph", "log", "--help"][..],
+            &["heph", "version", "--help"],
+        ] {
+            let text = help(argv);
+            for flag in ["--fail-fast", "--jobs", "--no-scratch", "--stall-notice"] {
+                assert!(!text.contains(flag), "{argv:?} lists {flag}:\n{text}");
+            }
+        }
+        assert!(help(&["heph", "log", "--help"]).contains("--follow"));
+        assert!(help(&["heph", "run", "--help"]).contains("--fail-fast"));
+    }
+
+    /// What `main` puts in place of the build flags a command ignores: clap's
+    /// defaults, not `Default`'s (whose `stall_notice` would read as off).
+    #[test]
+    fn unset_is_the_empty_command_line() {
+        let unset = GlobalOptions::unset();
+        assert_eq!(unset.stall_notice, std::time::Duration::from_secs(60));
+        assert!(!unset.fail_fast && unset.jobs.is_none() && unset.resources.is_empty());
     }
 
     #[test]
