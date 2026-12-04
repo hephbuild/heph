@@ -3,9 +3,13 @@
 //! Replaces the `bash`-scripted link, whose environment carried a `SRC_*`
 //! variable (and a list variable) per archive: a large enough graph made
 //! `execve` fail with `E2BIG` before the linker ever ran. Here the importcfg is
-//! written from each archive's own dep group, and `go tool link` runs under a
+//! written from each archive's own dep group, and the linker runs under a
 //! small fixed environment, so nothing handed to `execve` grows with the graph
 //! but the argv's flags, which the target declares.
+//!
+//! The linker is run directly, with `GOROOT` empty, as `go build -trimpath`
+//! runs it (see [`link_tool`]), so a binary does not carry the sandbox's GOROOT
+//! and links byte-identically from any sandbox root.
 //!
 //! Mirrors `go.compile` ([`crate::plugingo::driver_compile`]): the same
 //! toolchain resolution, the same exec runner handling, the same `go tool`
@@ -481,7 +485,34 @@ fn importcfg(libs: &[LinkLib], lists: &HashMap<&str, &Path>) -> anyhow::Result<S
     Ok(out)
 }
 
-/// `go tool link`'s arguments: the flags as resolved, one argument each.
+/// The toolchain's linker, `$GOROOT/pkg/tool/<goos>_<goarch>/link` for the
+/// platform heph runs on: where cmd/go finds it (`build.ToolDir`, set in
+/// cmd/go/internal/cfg `SetGOROOT`).
+///
+/// Run directly rather than as `go tool link` because the linker embeds a
+/// non-empty `GOROOT` from its environment as `runtime.defaultGOROOT`
+/// (cmd/link/internal/ld/main.go), and expands `$GOROOT/` file names in the
+/// line table with it (`expandGoroot`, pcln.go). `go build -trimpath` avoids
+/// both by running the linker with `GOROOT=` (`gcToolchain.ld`,
+/// cmd/go/internal/work/gc.go), but `go tool` always hands its tools the
+/// GOROOT it resolved (`cfg.CmdEnv`, cmd/go/main.go), so the only way to clear
+/// it is not to go through `go`.
+fn link_tool(goroot: &Path) -> anyhow::Result<std::path::PathBuf> {
+    use crate::plugingo::factors::{current_goarch, current_goos};
+    let tool = goroot
+        .join("pkg")
+        .join("tool")
+        .join(format!("{}_{}", current_goos(), current_goarch()))
+        .join("link");
+    anyhow::ensure!(
+        tool.is_file(),
+        "{}: the toolchain at {goroot:?} has no linker at {tool:?}",
+        listed::DRIVER_LINK
+    );
+    Ok(tool)
+}
+
+/// The linker's arguments: the flags as resolved, one argument each.
 fn link_args(
     def: &GoLinkDef,
     importcfg: &Path,
@@ -490,8 +521,6 @@ fn link_args(
     main_archive: String,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
-        "tool".into(),
-        "link".into(),
         "-importcfg".into(),
         importcfg.into(),
         format!("-buildmode={}", def.buildmode.as_str()).into(),
@@ -531,7 +560,7 @@ impl GoLinkDriver {
 
         use crate::plugingo::toolchain::Toolchain;
         let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
-        let (goroot, go_bin) = crate::plugingo::toolchain::resolve_toolchain_go(
+        let (goroot, _go_bin) = crate::plugingo::toolchain::resolve_toolchain_go(
             &def.go_version,
             &req.inputs,
             &req.sandbox_ws_dir,
@@ -559,6 +588,10 @@ impl GoLinkDriver {
             &goroot,
             &gocache,
         );
+        let linker = link_tool(&goroot)?;
+        // Empty, not absent, as `go build -trimpath` sets it: a runner's own
+        // GOROOT must not reach the linker either. See [`link_tool`].
+        env.insert("GOROOT".to_string(), String::new());
         // Non-hermetic toolchains (host, or a hostbin/nix target wrapper) may need
         // PATH; hermetic mode omits it to stay PATH-independent.
         if !matches!(
@@ -594,7 +627,7 @@ impl GoLinkDriver {
         // From the workspace root, so a staged `link.deps` file is named by its
         // workspace-relative path.
         let output = run_captured(
-            &go_bin,
+            &linker,
             args,
             &env,
             &req.sandbox_ws_dir,
@@ -934,8 +967,9 @@ mod tests {
         }
     }
 
-    /// A sandbox with a hermetic fake `go` that records its env and argv, or
-    /// runs `body` instead when given.
+    /// A sandbox with a hermetic SDK whose fake linker records its env, argv
+    /// and GOROOT, or runs `body` instead when given. Its `go` fails: a link
+    /// that ran it would not get the linker's records.
     struct Sandbox {
         dir: tempfile::TempDir,
     }
@@ -944,11 +978,9 @@ mod tests {
         fn new(body: Option<&str>) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let ws = dir.path().join("ws");
-            let go = ws
-                .join(crate::plugingo::toolchain::staged_goroot(V))
-                .join("bin")
-                .join("go");
-            std::fs::create_dir_all(go.parent().expect("bin dir")).expect("mkdir bin");
+            let goroot = ws.join(crate::plugingo::toolchain::staged_goroot(V));
+            let go = goroot.join("bin").join("go");
+            let link = Self::linker_in(&goroot);
             std::fs::create_dir_all(ws.join("app")).expect("mkdir pkg");
             std::fs::create_dir_all(dir.path().join("lists")).expect("mkdir lists");
             let rec = dir.path().display().to_string();
@@ -956,12 +988,26 @@ mod tests {
             let body = body.map(str::to_string).unwrap_or_else(|| {
                 format!(
                     "export -p > '{rec}/env.txt'\n\
+                     printf '[%s]' \"${{GOROOT-unset}}\" > '{rec}/goroot.txt'\n\
                      for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{rec}/argv.txt'"
                 )
             });
-            std::fs::write(&go, format!("#!/bin/sh\n{body}\n")).expect("write fake go");
-            std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            for (path, body) in [(&go, "exit 99"), (&link, body.as_str())] {
+                std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write fake");
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
             Self { dir }
+        }
+
+        /// Where cmd/go would find the linker under `goroot` on this host.
+        fn linker_in(goroot: &std::path::Path) -> std::path::PathBuf {
+            use crate::plugingo::factors::{current_goarch, current_goos};
+            goroot
+                .join("pkg/tool")
+                .join(format!("{}_{}", current_goos(), current_goarch()))
+                .join("link")
         }
 
         fn ws(&self) -> std::path::PathBuf {
@@ -1065,6 +1111,44 @@ mod tests {
         assert_eq!(keys[0], keys[1], "5000 libs add nothing to the env");
     }
 
+    /// Reproducibility across sandbox roots: every link, binary or test, runs
+    /// the toolchain's linker itself (not `go tool link`, which would hand it
+    /// its GOROOT back) with GOROOT set and empty, as `go build -trimpath`
+    /// does, so the sandbox's GOROOT is never written into the binary.
+    #[tokio::test]
+    async fn every_link_runs_the_linker_with_an_empty_goroot() {
+        let mut test_link = spec(1, &[]);
+        test_link
+            .config
+            .insert("test_binary".to_string(), Value::Bool(true));
+        for spec in [spec(1, &[]), test_link] {
+            let sb = Sandbox::new(None);
+            // The fake `go` exits 99: the link succeeding means it ran the linker.
+            sb.run(&parse(spec).await, &[]).await.expect("run");
+            let goroot =
+                std::fs::read_to_string(sb.dir.path().join("goroot.txt")).expect("the linker ran");
+            assert_eq!(goroot, "[]", "GOROOT is set, and empty");
+        }
+    }
+
+    /// A toolchain with no linker for this host fails naming where it looked.
+    #[tokio::test]
+    async fn a_toolchain_without_a_linker_says_where_it_looked() {
+        let sb = Sandbox::new(None);
+        let goroot = sb.ws().join(crate::plugingo::toolchain::staged_goroot(V));
+        let link = Sandbox::linker_in(&goroot);
+        std::fs::remove_file(&link).expect("rm link");
+        let e = sb
+            .run(&parse(spec(1, &[])).await, &[])
+            .await
+            .err()
+            .expect("no linker");
+        assert!(
+            format!("{e:#}").contains(&link.display().to_string()),
+            "{e:#}"
+        );
+    }
+
     /// L2: one entry is one argument, nothing split or expanded, in order,
     /// after the buildmode and before `-o`; a `${read:}` entry is its value.
     #[tokio::test]
@@ -1085,8 +1169,6 @@ mod tests {
             .expect("run");
         let ws = sb.ws();
         let want: Vec<String> = [
-            "tool",
-            "link",
             "-importcfg",
             &sb.dir
                 .path()
@@ -1131,7 +1213,7 @@ mod tests {
         let sb = Sandbox::new(None);
         sb.run(&parse(spec).await, &[]).await.expect("run");
         let argv = sb.argv();
-        let tail: Vec<&str> = argv.iter().skip(4).map(String::as_str).collect();
+        let tail: Vec<&str> = argv.iter().skip(2).map(String::as_str).collect();
         assert_eq!(
             tail.get(..7),
             Some(

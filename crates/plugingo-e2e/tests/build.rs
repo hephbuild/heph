@@ -279,12 +279,12 @@ async fn link_stamps_runtime_read_version_without_relinking() -> anyhow::Result<
 /// same binary with the hermetic SDK, whose GOROOT is a path inside the
 /// sandbox.
 ///
-/// It does not hold yet, as it did not under `bash`: the linker writes the
-/// absolute GOROOT (`<sandbox>/ws/@heph/go/toolchain/<v>/go`) into the binary
-/// as `runtime.defaultGOROOT`, and the Mach-O UUID and code signature follow
-/// from it. Nothing else differs.
+/// Under `bash` it did not hold: the linker wrote that absolute GOROOT
+/// (`<sandbox>/ws/@heph/go/toolchain/<v>/go`) into the binary as
+/// `runtime.defaultGOROOT`, and on macOS the Mach-O UUID and code signature
+/// followed from it. The link now runs the linker with `GOROOT=`, as
+/// `go build -trimpath` does.
 #[tokio::test]
-#[ignore = "pre-existing: the link embeds the sandbox's absolute GOROOT (runtime.defaultGOROOT)"]
 async fn link_is_byte_identical_across_sandbox_roots() -> anyhow::Result<()> {
     require_go!();
     let mut bins = Vec::new();
@@ -301,6 +301,31 @@ async fn link_is_byte_identical_across_sandbox_roots() -> anyhow::Result<()> {
         bins[0].len(),
         bins[1].len()
     );
+    Ok(())
+}
+
+/// The host toolchain's GOROOT is no more a part of the binary than the
+/// sandbox's: neither as `runtime.defaultGOROOT` nor as the expansion of the
+/// `$GOROOT/` file names its std was compiled with. Otherwise one link differs
+/// between two machines whose Go lives at different paths.
+#[tokio::test]
+async fn a_host_toolchain_link_carries_no_host_goroot() -> anyhow::Result<()> {
+    require_go!();
+    let out = std::process::Command::new("go")
+        .args(["env", "GOROOT"])
+        .output()?;
+    let goroot = String::from_utf8(out.stdout)?.trim().to_string();
+    anyhow::ensure!(!goroot.is_empty(), "go env GOROOT printed nothing");
+    let dir = hcore::fsutil::tempdir()?;
+    write_stamp_fixture(dir.path(), "1.0.0", "${read://infra:version}")?;
+    let ws = make_workspace_host(dir)?;
+    let bin = artifact_bytes(&*ws.run(BUILD).await?);
+    assert!(!bin.is_empty(), "the link produced a binary");
+    assert!(
+        !bin.windows(goroot.len()).any(|w| w == goroot.as_bytes()),
+        "the binary carries the host GOROOT {goroot}"
+    );
+    assert_eq!(run_binary(&ws, BUILD).await?, "1.0.0", "and it runs");
     Ok(())
 }
 
