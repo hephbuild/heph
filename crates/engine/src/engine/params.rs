@@ -68,6 +68,9 @@ pub enum ParamError {
         addr: Addr,
         field: String,
         reference: String,
+        /// The driver's options that do take one, sorted; empty when it has
+        /// none, or its schema is unknown.
+        deferrable: Vec<String>,
     },
     /// `${param:<name>}` names no declared param.
     #[error(
@@ -141,6 +144,7 @@ pub(crate) fn apply(
     let ctx = Ctx {
         addr: &spec.addr,
         meta,
+        schema: schema.as_ref(),
     };
     // Sorted, so which of two bad fields is reported never depends on hash
     // order.
@@ -206,14 +210,27 @@ fn check_args(addr: &Addr, meta: &TargetMeta) -> Result<(), ParamError> {
 struct Ctx<'a> {
     addr: &'a Addr,
     meta: &'a TargetMeta,
+    schema: Option<&'a DriverSchema>,
 }
 
 impl Ctx<'_> {
     fn not_deferrable(&self, field: &str, reference: &str) -> ParamError {
+        let mut deferrable: Vec<String> = self
+            .schema
+            .map(|s| {
+                s.fields
+                    .iter()
+                    .filter(|f| f.deferred)
+                    .map(|f| f.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        deferrable.sort_unstable();
         ParamError::NotDeferrable {
             addr: self.addr.clone(),
             field: field.to_owned(),
             reference: reference.to_owned(),
+            deferrable,
         }
     }
 
@@ -343,6 +360,84 @@ impl Ctx<'_> {
         }
         Ok(Some(out))
     }
+}
+
+/// `err` under its diagnostic, which says it whole and what to do about it,
+/// so a command prints that and not the chain it rides. The typed
+/// [`ParamError`] stays on the chain for callers that match on it.
+pub(crate) fn refused(err: ParamError) -> anyhow::Error {
+    let (addr, hints) = match &err {
+        ParamError::UndeclaredArg {
+            addr,
+            arg,
+            declared,
+        } => {
+            let mut args = addr.args.clone();
+            args.remove(arg);
+            let bare = Addr::new(addr.package.clone(), addr.name.clone(), args).format();
+            let hints = match declared.first() {
+                Some(first) => vec![Hint::new(
+                    HintKind::Other,
+                    format!(
+                        "a target that declares params takes only those; bind one: heph run \
+                         --param {first}=<value> {bare}"
+                    ),
+                )],
+                None => Vec::new(),
+            };
+            (addr, hints)
+        }
+        ParamError::InvalidValue { addr, .. } => (
+            addr,
+            vec![Hint::new(
+                HintKind::ValidValues,
+                "a param value is 1 to 65,536 bytes of UTF-8 with no `\"`, no control or format \
+                 character, no `${`, and no leading `-`",
+            )],
+        ),
+        ParamError::NotDeferrable {
+            addr, deferrable, ..
+        } => {
+            let takes = if deferrable.is_empty() {
+                "no option of this target's driver takes one".to_owned()
+            } else {
+                let names: Vec<String> = deferrable.iter().map(|f| format!("`{f}`")).collect();
+                format!(
+                    "the options of this target's driver that do: {}",
+                    names.join(", ")
+                )
+            };
+            (
+                addr,
+                vec![Hint::new(
+                    HintKind::ValidValues,
+                    format!(
+                        "only a driver option that takes deferred values accepts `${{param:…}}`, \
+                         and never in a map key or inside another `${{…}}`; {takes}"
+                    ),
+                )],
+            )
+        }
+        ParamError::UndeclaredRef { addr, name, .. } => (
+            addr,
+            vec![Hint::new(
+                HintKind::Other,
+                format!("declare `{name}` in the target's `params`, or reference one it declares"),
+            )],
+        ),
+        ParamError::Retemplated { addr, .. } => (
+            addr,
+            vec![Hint::new(
+                HintKind::Other,
+                "a value ending in `$` before a literal `{` joins into `${`; bind another value, \
+                 or put text between the reference and the `{`",
+            )],
+        ),
+    };
+    let mut d = Diagnostic::new(Stage::Spec, err.to_string()).with_addr(addr.format());
+    d.restates_source = true;
+    d.hints = hints;
+    anyhow::Error::new(err).context(d)
 }
 
 /// `addr`'s [`FamilyUnbound`] refusal when `meta` makes it a family `addr`
@@ -656,6 +751,52 @@ mod tests {
                 "{v:?}: {err:?}"
             );
         }
+    }
+
+    /// A refusal rides under its diagnostic: the headline is the refusal,
+    /// said once, and `NotDeferrable`'s hint names the driver's options that
+    /// do take a `${param:…}`, sorted.
+    #[test]
+    fn refused_carries_a_diagnostic_with_hints() {
+        let m = meta(&[("x", Some("1"))]);
+        let err = apply(
+            spec("//p:t", &[("deps", s("//a:${param:x}"))]),
+            Some(&m),
+            schema,
+        )
+        .err()
+        .expect("refused");
+        assert!(
+            matches!(&err, ParamError::NotDeferrable { deferrable, .. }
+                if deferrable == &["env".to_owned(), "run".to_owned()]),
+            "{err:?}"
+        );
+        let e = refused(err.clone());
+        assert_eq!(hcore::hmemoizer::find::<ParamError>(&e), Some(&err));
+        let d = hplugin::diagnostic::find_diagnostic(&e).expect("diagnostic");
+        assert_eq!(d.message, err.to_string());
+        assert!(d.restates_source);
+        assert!(
+            d.hints.iter().any(|h| h.text.ends_with("do: `env`, `run`")),
+            "{:?}",
+            d.hints
+        );
+
+        let mut sp = spec("//p:t", &[]);
+        sp.addr = Addr::new(
+            sp.addr.package.clone(),
+            sp.addr.name.clone(),
+            [("goos".to_owned(), "linux".to_owned())].into(),
+        );
+        let e = refused(apply(sp, Some(&m), schema).err().expect("undeclared"));
+        let d = hplugin::diagnostic::find_diagnostic(&e).expect("diagnostic");
+        assert!(
+            d.hints
+                .iter()
+                .any(|h| h.text.ends_with("heph run --param x=<value> //p:t")),
+            "{:?}",
+            d.hints
+        );
     }
 
     #[test]
