@@ -93,6 +93,73 @@ credentials the target declares. It is also the only way a build target gets
 stdin: a plain build's action reads `/dev/null`, since what it would read is no
 part of its cache key.
 
+## `--param`
+
+```
+heph run --param test=TestA //pkg:t                  same as //pkg:t@test=TestA
+heph run --param test=TestA --param race=1 //pkg:t   bind two params
+heph run --param test=TestA --shell //pkg:t          enter //pkg:t@test=TestA
+```
+
+A target can declare params (`params = {"test": heph.core.param()}` in its
+BUILD file) and read them as `${param:test}` in a driver option that accepts
+one. An address binds a param as an argument, `//pkg:t@test=TestA`.
+`--param KEY=VALUE` binds one for you, merged into the address before anything
+resolves, so a script or an editor never builds or quotes an address itself.
+It is repeatable, one param per flag.
+
+`--param` binds the **one** address `heph run` names. It is refused before
+anything builds:
+
+- with a selection (`//pkg/...`, a package, `-e`, a label): name one address,
+  or put the value in each address;
+- with a key given twice;
+- with a key the address already binds to another value: `param \`test\` is
+  \`A\` in the address and \`B\` in --param`. heph does not pick one. The same
+  value in both places is the same address and is accepted.
+
+`--shell` on that address (bare, or `--shell=ADDRESS` naming it) enters the
+bound address.
+
+The key is a param name: `[a-z][a-z0-9_]{0,31}`. The value, here as in an
+address or a param's default, is 1 to 65,536 bytes and must not:
+
+- contain `"`, which no address can carry once quoted;
+- contain a Unicode control (Cc) or format (Cf) character, the bidi
+  overrides included;
+- contain `${`, which would re-enter the template language;
+- start with `-`, so a value read from source text cannot become a flag.
+
+A key the target does not declare is refused when the target resolves, unless
+its provider owns that argument (plugin-go's `v`, for one). A target declares
+at most 8 params.
+
+### Families
+
+A param with no default is required, and a target with a required param is a
+**family**: one target per value, none of them built until the value is given.
+An address that leaves a required param unbound is refused by everything that
+needs the target's def (a build, `heph run`, a dependency on it, `inspect
+deps|def|hashin`) with the `FamilyUnbound` error. `heph inspect deps //pkg:t`
+prints it as:
+
+```
+error: //pkg:t is a family: param `test` has no value
+  give it one: heph run --param test=<value> //pkg:t
+  its values come from: a_test.go
+```
+
+and `heph run` draws the same message and hints in the target's failure box.
+The last hint lists the files its `attach` entries name, when it has any.
+`heph run --json` carries the refusal typed, as the record's `family_unbound`
+object (`missing`, `attach`), not as text.
+
+A selection skips a family it does not name outright: `//...`, a package, a
+label or a query expression builds every other target, and the run's summary
+counts what it skipped (`1 family skipped`, `N families skipped`). Naming the family's address outright (`heph
+run //pkg:t`) is refused as above. `heph query` lists a family, and its
+`--json` `deps` and `hashin` are null for one the address leaves unbound.
+
 ## `-D`, `--dashboard`
 
 The command starts on the dashboard instead of the one-line status. When it
