@@ -319,17 +319,25 @@ mod tests {
                 assert_eq!(t.filters, filters, "{text}");
                 assert_eq!(t.to_string(), text);
 
-                let tmpl = format!("x ${{src:{text}}} y");
-                let pieces = hcore::template::parse(&tmpl).expect(&tmpl);
-                let arg = pieces
-                    .iter()
-                    .find_map(|p| match p {
-                        hcore::template::Piece::Ref(r) => Some(r.arg),
-                        _ => None,
-                    })
-                    .expect("one reference");
-                assert_eq!(arg, text, "{tmpl}");
-                assert_eq!(TargetAddr::parse(arg, &base()).expect(arg), t);
+                // Every reference kind that names an address reads the
+                // quoted value whole, `${runtime_read://…}` included.
+                for kind in [
+                    hcore::template::SRC_KIND,
+                    hcore::template::READ_KIND,
+                    hcore::template::RUNTIME_READ_KIND,
+                ] {
+                    let tmpl = format!("x ${{{kind}:{text}}} y");
+                    let pieces = hcore::template::parse(&tmpl).expect(&tmpl);
+                    let arg = pieces
+                        .iter()
+                        .find_map(|p| match p {
+                            hcore::template::Piece::Ref(r) => Some(r.arg),
+                            _ => None,
+                        })
+                        .expect("one reference");
+                    assert_eq!(arg, text, "{tmpl}");
+                    assert_eq!(TargetAddr::parse(arg, &base()).expect(arg), t);
+                }
             }
         }
     }

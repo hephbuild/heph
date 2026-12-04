@@ -259,11 +259,15 @@ fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
     // A reference naming an address (`${src://p:t@test="a}b"}`) may carry a
     // quoted arg value, whose `}` and `{` are the value's: skipped as the
     // address parser reads them (`"` after `=`, `\"` and `\\` escaped).
-    let names_addr = [SRC_KIND, READ_KIND].iter().any(|k| {
-        s.get(open + 2..)
-            .and_then(|b| b.strip_prefix(k))
-            .is_some_and(|b| b.starts_with("://"))
-    });
+    // Every kind heph resolves names an address but `resource`.
+    let names_addr = DEFERRED_KINDS
+        .iter()
+        .filter(|k| **k != RESOURCE_KIND)
+        .any(|k| {
+            s.get(open + 2..)
+                .and_then(|b| b.strip_prefix(k))
+                .is_some_and(|b| b.starts_with("://"))
+        });
     let mut j = open + 2;
     while let Some(&b) = bytes.get(j) {
         if names_addr && stack.len() == 1 && b == b'"' && bytes.get(j - 1) == Some(&b'=') {
