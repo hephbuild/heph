@@ -1,7 +1,9 @@
 //! A family at the process boundary: the reads that need a def (`inspect
 //! deps`, `inspect def`, `inspect hashin`) refuse an address that leaves a
-//! required param unbound with the `FamilyUnbound` diagnostic and its
-//! `--param` hint, never the raw error chain under it.
+//! required param unbound with the `FamilyUnbound` diagnostic and its bind
+//! hint, never the raw error chain under it. The hint binds the way the
+//! command can: `heph run` of the family with `--param`, every other reader
+//! in the address.
 //!
 //! Drives the built `heph` binary: the diagnostic is rendered by the command,
 //! after the engine has finished.
@@ -12,14 +14,25 @@ use std::process::{Command, Output, Stdio};
 const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n";
 
 /// `fam` is a family: `test` is required and has no default. `dflt` is not:
-/// its `test` has a default. Only `fam` carries the label `ide`.
+/// its `test` has a default. `user` depends on `fam` unbound. Only `fam`
+/// carries the label `ide`.
 const BUILD: &str = r#"
 target(name = "fam", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
     doc = "Run test\n\nOne test, by name.",
     params = {"test": heph.core.param()}, attach = ["a_test.go"], labels = ["ide"])
 target(name = "dflt", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
     params = {"test": heph.core.param(default = "x")})
+target(name = "user", driver = "bash", run = "cat $SRC > $OUT", deps = [":fam"], out = "u.txt")
 "#;
+
+/// The bind hint in the address form: what `inspect` and a dependent's
+/// `deps` can write.
+const ADDRESS_FORM: &str = "give it one: //p:fam@test=<value>";
+/// The bind hint in `heph run`'s form, for the address the run requested.
+const RUN_PARAM_FORM: &str = "give it one: heph run --param test=<value> //p:fam";
+/// Where the values come from, root-relative.
+const VALUES_FROM: &str =
+    "its values come from p/a_test.go (heph inspect file p/a_test.go lists them)";
 
 /// Text that only an error chain carries: a frame naming a stage of
 /// resolution.
@@ -78,13 +91,35 @@ fn inspect_on_a_family_prints_the_family_diagnostic() {
             stderr.contains("//p:fam is a family: param `test` has no value"),
             "{what}"
         );
-        assert!(
-            stderr.contains("heph run --param test=<value> //p:fam"),
-            "{what}"
-        );
+        // `inspect` takes no `--param`: the hint binds in the address.
+        assert!(stderr.contains(ADDRESS_FORM), "{what}");
+        assert!(!stderr.contains("--param"), "{what}");
+        assert!(stderr.contains(VALUES_FROM), "{what}");
         for frame in FRAMES {
             assert!(!stderr.contains(frame), "chain frame `{frame}`\n{what}");
         }
+    }
+}
+
+/// `heph run` of the family itself is told to bind with `--param`; `heph run`
+/// of a dependent is told the address form, which is what its `deps` can
+/// write (board r1 product-vision 2).
+#[test]
+fn run_binds_the_requested_family_with_param_and_a_dependent_in_the_address() {
+    let ws = workspace();
+    let cases: [(&str, &str, &str); 2] = [
+        ("//p:fam", RUN_PARAM_FORM, ADDRESS_FORM),
+        ("//p:user", ADDRESS_FORM, RUN_PARAM_FORM),
+    ];
+    for (addr, want, not) in cases {
+        let args = ["run", addr];
+        let out = run(ws.path(), &args);
+        let what = describe(&args, &out);
+        assert_eq!(out.status.code(), Some(1), "{what}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(want), "{what}");
+        assert!(!stderr.contains(not), "{what}");
+        assert!(stderr.contains(VALUES_FROM), "{what}");
     }
 }
 
@@ -224,7 +259,7 @@ fn run_json_on_a_family_carries_family_unbound() {
     assert_eq!(entry["outcome"], "failed", "{what}");
     assert_eq!(
         entry["family_unbound"],
-        serde_json::json!({"missing": ["test"], "attach": ["a_test.go"]}),
+        serde_json::json!({"missing": ["test"], "attach": ["p/a_test.go"]}),
         "{what}"
     );
 
