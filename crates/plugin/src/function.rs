@@ -78,8 +78,21 @@ pub struct DeclaredTarget {
     pub transitive: Value,
     pub approval: Approval,
     /// Driver options. The keys `target()` consumes itself (`name`, `driver`,
-    /// `labels`, `transitive`, `approval`) are rejected here — they have fields.
+    /// `labels`, `transitive`, `approval`, `doc`, `params`, `attach`, `debug`)
+    /// are rejected here — they have fields.
     pub config: HashMap<String, Value>,
+    /// `target(doc = …)`, raw. This field and the three below are the
+    /// target's metadata, checked by the host exactly as a BUILD file's
+    /// ([`TargetMeta::check`](crate::provider::TargetMeta::check)) and carried
+    /// beside the spec, never in it: none of it reaches a hash (I1).
+    pub doc: Option<String>,
+    /// `target(params = {name: heph.core.param(default = …)})`: name to
+    /// default, in declaration order.
+    pub params: Vec<(String, Option<String>)>,
+    /// `target(attach = [...])`.
+    pub attach: Vec<crate::provider::AttachDecl>,
+    /// `target(debug = {"protocol": …, "port": …})`, as `(protocol, port)`.
+    pub debug: Option<(String, String)>,
 }
 
 impl Default for DeclaredTarget {
@@ -91,6 +104,10 @@ impl Default for DeclaredTarget {
             transitive: Value::Null(),
             approval: Approval::default(),
             config: HashMap::new(),
+            doc: None,
+            params: Vec::new(),
+            attach: Vec::new(),
+            debug: None,
         }
     }
 }

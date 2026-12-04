@@ -918,6 +918,8 @@ pub fn declared_target_to_pb(t: &DeclaredTarget) -> pb::DeclaredTarget {
         },
         approval: approval_to_pb(&t.approval).into(),
         config: values_to_pb(&t.config),
+        // `doc`/`params`/`attach`/`debug` do not cross yet; see
+        // `declared_target_from_pb`.
         ..Default::default()
     }
 }
@@ -945,6 +947,13 @@ pub fn declared_target_from_pb(t: pb::DeclaredTarget) -> anyhow::Result<Declared
                 .unwrap_or_default(),
             config: values_from_pb(t.config, "DeclaredTarget.config")?,
             name: name.clone(),
+            // The metadata does not cross the ABI yet: a declaring cdylib
+            // function's `doc`/`params`/`attach`/`debug` arrive empty until
+            // `pb::DeclaredTarget` carries them.
+            doc: None,
+            params: Vec::new(),
+            attach: Vec::new(),
+            debug: None,
         })
     })();
     decl.with_context(|| format!("decoding declared target {name:?}"))
@@ -3157,6 +3166,7 @@ mod tests {
                 ("n".to_string(), Value::Uint(7)),
             ]
             .into(),
+            ..Default::default()
         };
         let state = || DeclaredState {
             provider: "codegen".to_string(),
