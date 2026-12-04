@@ -1,0 +1,464 @@
+#![expect(
+    clippy::panic_in_result_fn,
+    clippy::panic,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+//! Attached targets: a target's `doc`, `params`, `attach` and `debug`, over the
+//! real engine and BUILD files.
+//!
+//! What the engine does with params after `get` (I3, I4): an address takes
+//! only declared args, `${param:k}` is substituted only into deferrable
+//! fields, and a value never re-enters templating. And what never reaches a
+//! hash (I1): the metadata itself.
+
+use crate::common::{Workspace, run_drain_events};
+use hcore::events::CacheOutcomeKind;
+use hcore::hmemoizer::downcast_chain_ref;
+use heph::engine::event::BuildEventKind;
+use heph::engine::fault_provider::{FaultProvider, Faults};
+use heph::engine::{Engine, ParamError};
+use heph::htaddr::{Addr, ParamValueRule, parse_addr};
+use heph::htmatcher::Matcher;
+use hplugin::provider::{MetaDecl, TargetMeta};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+async fn def_hash(e: &Arc<Engine>, addr: &Addr) -> anyhow::Result<String> {
+    let def = Arc::clone(e).get_def(e.new_state(), addr).await?;
+    Ok(String::from_utf8(def.target_def.hash.clone())?)
+}
+
+async fn def_hash_of(e: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
+    def_hash(e, &parse_addr(addr)?).await
+}
+
+/// The config value `key` of `addr`'s resolved spec.
+async fn config_of(
+    e: &Arc<Engine>,
+    addr: &Addr,
+    key: &str,
+) -> anyhow::Result<Option<hcore::htvalue::Value>> {
+    let spec = Arc::clone(e).get_spec(e.new_state(), addr).await?;
+    Ok(spec.config.get(key).cloned())
+}
+
+/// The typed refusal behind `err`, whatever wraps it.
+fn param_error(err: &anyhow::Error) -> &ParamError {
+    downcast_chain_ref::<ParamError>(err).unwrap_or_else(|| panic!("not a ParamError: {err:#}"))
+}
+
+/// `//p:t` with exactly `args`, bypassing the address parser so a value the
+/// parser would refuse still reaches `get`.
+fn with_args(addr: &str, args: &[(&str, &str)]) -> Addr {
+    let a = parse_addr(addr).expect("addr");
+    let args: BTreeMap<String, String> = args
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    Addr::new(a.package.clone(), a.name.clone(), args)
+}
+
+fn s(v: &str) -> hcore::htvalue::Value {
+    hcore::htvalue::Value::String(v.to_owned())
+}
+
+/// A target with `params` refuses an undeclared arg, naming the declared
+/// ones, and every value breaking a `ParamValue` rule (the spec's table).
+#[tokio::test]
+async fn params_declared_only() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"target(
+    name = "t",
+    driver = "bash",
+    run = "echo ${param:port} > $OUT",
+    out = "o.txt",
+    params = {"port": heph.core.param(default = "1")},
+)"#,
+    );
+    let e = &ws.engine;
+
+    let err = def_hash_of(e, "//p:t@goos=linux")
+        .await
+        .expect_err("undeclared");
+    match param_error(&err) {
+        ParamError::UndeclaredArg { arg, declared, .. } => {
+            assert_eq!(arg, "goos");
+            assert_eq!(
+                declared.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
+                ["port"]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let long = "a".repeat(65_537);
+    for (value, rule) in [
+        ("\"", ParamValueRule::Quote),
+        ("\u{7}", ParamValueRule::ControlOrFormat),
+        ("\u{202e}", ParamValueRule::ControlOrFormat),
+        (long.as_str(), ParamValueRule::TooLong),
+        ("", ParamValueRule::Empty),
+        ("${src://x:y}", ParamValueRule::TemplateOpen),
+        ("${param:z}", ParamValueRule::TemplateOpen),
+        ("${resource:cpu}", ParamValueRule::TemplateOpen),
+        ("-k foo", ParamValueRule::LeadingDash),
+        ("--rootdir=/", ParamValueRule::LeadingDash),
+    ] {
+        let err = def_hash(e, &with_args("//p:t", &[("port", value)]))
+            .await
+            .expect_err(value);
+        match param_error(&err) {
+            ParamError::InvalidValue { source, .. } => assert_eq!(source.rule, rule, "{value:?}"),
+            other => panic!("{value:?}: {other:?}"),
+        }
+    }
+
+    // Accepted, and substituted verbatim.
+    for value in ["a\\b", "a,b", "a b", "a|b", "a@b", "a=b"] {
+        let addr = with_args("//p:t", &[("port", value)]);
+        let run = config_of(e, &addr, "run").await?;
+        assert_eq!(run, Some(s(&format!("echo {value} > $OUT"))), "{value:?}");
+    }
+
+    // A repeated key never reaches `get`.
+    parse_addr("//p:t@port=1,port=2").expect_err("a repeated key");
+    Ok(())
+}
+
+/// A target with no `params` takes any args, as before (I3): `http_fetch`
+/// renders `{goos}` from them, and bash's `${param:offset}` is left alone.
+#[tokio::test]
+async fn args_pass_through_without_params() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "tpl",
+        r#"
+target(name = "dl", driver = "http_fetch", url = "http://127.0.0.1:1/tool_{goos}.sh")
+target(name = "sh", driver = "bash", run = "echo ${param:offset} > $OUT", out = "o.txt")
+"#,
+    );
+    let e = &ws.engine;
+    let linux = def_hash_of(e, "//tpl:dl@goos=linux").await?;
+    let darwin = def_hash_of(e, "//tpl:dl@goos=darwin").await?;
+    assert_ne!(linux, darwin, "each arg renders its own url");
+
+    let sh = parse_addr("//tpl:sh@anything=x")?;
+    def_hash(e, &sh).await?;
+    assert_eq!(
+        config_of(e, &sh, "run").await?,
+        Some(s("echo ${param:offset} > $OUT"))
+    );
+    Ok(())
+}
+
+/// A value reaches the def hash through the config it is substituted into
+/// (I1): two values, two hashes; a default in use moves the bare address; an
+/// explicit default and an omitted one are the same exec config.
+#[tokio::test]
+async fn param_substitution_reaches_def_hash() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let build = |default: &str| {
+        format!(
+            r#"
+target(
+    name = "t",
+    driver = "bash",
+    run = "echo ${{param:v}} > $OUT",
+    out = "o.txt",
+    params = {{"v": heph.core.param(default = "{default}")}},
+)
+target(
+    name = "e",
+    driver = "exec",
+    run = ["sh", "-c", "echo ${{param:v}} > $OUT"],
+    out = "o.txt",
+    params = {{"v": heph.core.param(default = "{default}")}},
+)
+"#
+        )
+    };
+    ws.write_build_file("p", &build("a"));
+    let e = &ws.engine;
+
+    let x = def_hash_of(e, "//p:t@v=x").await?;
+    let y = def_hash_of(e, "//p:t@v=y").await?;
+    assert_ne!(x, y, "two values, two def hashes");
+
+    let omitted = parse_addr("//p:e")?;
+    let explicit = parse_addr("//p:e@v=a")?;
+    assert_eq!(
+        config_of(e, &omitted, "run").await?,
+        config_of(e, &explicit, "run").await?,
+        "the default substitutes exactly what the explicit value does"
+    );
+    assert_eq!(def_hash(e, &omitted).await?, def_hash(e, &explicit).await?);
+
+    let bare_a = def_hash_of(e, "//p:t").await?;
+    ws.write_build_file("p", &build("b"));
+    let e = ws.reopen()?;
+    let bare_b = def_hash_of(&e, "//p:t").await?;
+    assert_ne!(bare_a, bare_b, "a default in use moved the def hash");
+    assert_eq!(
+        x,
+        def_hash_of(&e, "//p:t@v=x").await?,
+        "a bound value did not"
+    );
+    Ok(())
+}
+
+/// `${param:x}` only in a deferrable field (I4): refused in `deps`, `out`
+/// and `runner` after `get`, for a BUILD file and for any other provider,
+/// and in `labels` at evaluation.
+#[tokio::test]
+async fn param_ref_only_in_deferrable_fields() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "q",
+        r#"target(name = "x1", driver = "bash", run = "echo > $OUT", out = "o")"#,
+    );
+    ws.write_build_file(
+        "p",
+        r#"
+P = {"x": heph.core.param(default = "x1")}
+target(name = "deps", driver = "bash", run = "cat $SRC > $OUT", out = "o",
+    deps = ["//q:${param:x}"], params = P)
+target(name = "out", driver = "bash", run = "echo > $OUT", out = "${param:x}.txt", params = P)
+target(name = "runner", driver = "exec", run = ["true"], runner = "//q:${param:x}", params = P)
+"#,
+    );
+    let e = &ws.engine;
+    for field in ["deps", "out", "runner"] {
+        let err = def_hash_of(e, &format!("//p:{field}"))
+            .await
+            .expect_err(field);
+        match param_error(&err) {
+            ParamError::NotDeferrable {
+                field: f,
+                reference,
+                ..
+            } => {
+                assert!(f.starts_with(field), "{f}");
+                assert_eq!(reference, "${param:x}");
+            }
+            other => panic!("{field}: {other:?}"),
+        }
+    }
+
+    ws.write_build_file(
+        "l",
+        r#"target(name = "t", driver = "bash", run = "echo > $OUT", out = "o",
+    labels = ["${param:x}"], params = {"x": heph.core.param(default = "1")})"#,
+    );
+    let e = ws.reopen()?;
+    let err = def_hash_of(&e, "//l:t").await.expect_err("labels");
+    assert!(
+        downcast_chain_ref::<ParamError>(&err).is_none(),
+        "refused at evaluation"
+    );
+
+    // Another provider: the host checks its spec the same way.
+    let mut deps = std::collections::HashMap::new();
+    deps.insert(String::new(), vec!["//q:${param:x}".to_owned()]);
+    let target = heph::pluginstatictarget::Target {
+        addr: "//p:t".to_owned(),
+        driver: "bash".to_owned(),
+        run: Some("cat $SRC > $OUT".to_owned()),
+        deps,
+        ..Default::default()
+    };
+    let meta = TargetMeta::check(&MetaDecl {
+        params: vec![("x".to_owned(), Some("x1".to_owned()))],
+        ..MetaDecl::default()
+    })?
+    .meta
+    .expect("declares params");
+    let provider = FaultProvider::new(
+        vec![target],
+        Faults {
+            meta: vec![(parse_addr("//p:t")?, Arc::new(meta))],
+            ..Faults::default()
+        },
+    )?;
+    let pws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(move |_| Box::new(provider))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .build()?;
+    let err = def_hash_of(&pws.engine, "//p:t")
+        .await
+        .expect_err("a plugin's deps");
+    assert!(
+        matches!(param_error(&err), ParamError::NotDeferrable { field, .. } if field.starts_with("deps")),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// A bound value is inserted verbatim and never templated again (I4): a
+/// reference-shaped value is refused before anything is staged, and two
+/// values that would join into a `${…}` are refused.
+#[tokio::test]
+async fn param_value_never_retemplated() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    // Building it fails, so a staged producer would fail the run differently.
+    ws.write_build_file(
+        "q",
+        r#"target(name = "x", driver = "bash", run = "exit 3", out = "o")"#,
+    );
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "t", driver = "bash", run = "cat ${param:f} > $OUT", out = "o",
+    params = {"f": heph.core.param(default = "a")})
+target(name = "j", driver = "bash", run = "echo ${param:a}${param:b} > $OUT", out = "o",
+    params = {"a": heph.core.param(default = "x$"), "b": heph.core.param(default = "{read://q:x}")})
+"#,
+    );
+    let e = &ws.engine;
+    for value in ["${src://q:x}", "${resource:cpu}", "${param:z}"] {
+        let addr = with_args("//p:t", &[("f", value)]);
+        let err = def_hash(e, &addr).await.expect_err(value);
+        assert!(
+            matches!(param_error(&err), ParamError::InvalidValue { source, .. }
+                if source.rule == ParamValueRule::TemplateOpen),
+            "{value}: {err:#}"
+        );
+        // A run is refused too, and `//q:x` (which exits 3) is never built:
+        // the producer a staged `${src://q:x}` would have needed.
+        let err = ws.run_addr(addr).await.err().expect(value);
+        assert!(!format!("{err:#}").contains("exit"), "{value}: {err:#}");
+    }
+    let err = def_hash_of(e, "//p:j").await.expect_err("joined");
+    assert!(
+        matches!(param_error(&err), ParamError::Retemplated { .. }),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// `${param:nope}` names no declared param and is refused; in a target with
+/// no params, bash's `${param:offset}` is somebody else's text.
+#[tokio::test]
+async fn param_undeclared_reference() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "t", driver = "bash", run = "echo ${param:nope} > $OUT", out = "o",
+    params = {"x": heph.core.param(default = "1")})
+target(name = "bash", driver = "bash", run = "echo ${param:offset} > $OUT", out = "o")
+"#,
+    );
+    let e = &ws.engine;
+    let err = def_hash_of(e, "//p:t").await.expect_err("undeclared");
+    match param_error(&err) {
+        ParamError::UndeclaredRef { name, declared, .. } => {
+            assert_eq!(name, "nope");
+            assert_eq!(
+                declared.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
+                ["x"]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let addr = parse_addr("//p:bash")?;
+    def_hash(e, &addr).await?;
+    assert_eq!(
+        config_of(e, &addr, "run").await?,
+        Some(s("echo ${param:offset} > $OUT"))
+    );
+    Ok(())
+}
+
+/// The cache outcome of `addr` in one request.
+async fn outcome(e: &Arc<Engine>, addr: &str) -> anyhow::Result<CacheOutcomeKind> {
+    let (res, events) = run_drain_events(e, &Matcher::Addr(parse_addr(addr)?)).await;
+    let batch = res?;
+    assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+    events
+        .iter()
+        .find_map(|ev| match &ev.kind {
+            BuildEventKind::CacheOutcome {
+                addr: a, outcome, ..
+            } if a == addr => Some(*outcome),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("no cache outcome for {addr}"))
+}
+
+/// Editing a doc, an attach, a debug lens with its port param, or an unused
+/// param declaration moves neither the def hash nor the cache hit (I1).
+#[tokio::test]
+async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_file("p/x.txt", "x");
+    let build = |extra: &str| {
+        format!(
+            r#"target(name = "t", driver = "bash", run = "echo a > $OUT", out = "o.txt"{extra})"#
+        )
+    };
+    ws.write_build_file("p", &build(r#", doc = "First""#));
+    let e = Arc::clone(&ws.engine);
+    let addr = parse_addr("//p:t")?;
+    let base = def_hash(&e, &addr).await?;
+    assert_eq!(outcome(&e, "//p:t").await?, CacheOutcomeKind::Miss);
+
+    for extra in [
+        r#", doc = "Second\n\nA body.""#,
+        r#", attach = ["x.txt", heph.core.attach("x.txt", line = 1)]"#,
+        r#", params = {"port": heph.core.param(default = "2345")}, debug = {"protocol": "dap", "port": "port"}"#,
+        r#", params = {"unused": heph.core.param(default = "u")}"#,
+    ] {
+        ws.write_build_file("p", &build(extra));
+        let e = ws.reopen()?;
+        let spec = Arc::clone(&e).get_spec(e.new_state(), &addr).await?;
+        assert!(
+            spec.meta.is_some(),
+            "{extra}: meta resolved beside the spec"
+        );
+        assert_eq!(def_hash(&e, &addr).await?, base, "{extra}: def hash moved");
+        assert_eq!(
+            outcome(&e, "//p:t").await?,
+            CacheOutcomeKind::LocalHit,
+            "{extra}: rebuilt"
+        );
+    }
+    Ok(())
+}
+
+/// The fixture's def hashes, computed on origin/master 5c8ec15ea (before
+/// attached targets) with the same BUILD file, engine and drivers. Equal means
+/// the per-field schema flag, the params walk and the metadata moved no def
+/// hash of a target that declares no params, with or without address args.
+const FIXTURE: &str = r#"
+target(name = "b", driver = "bash", run = "echo a > $OUT", out = "o.txt")
+target(
+    name = "e",
+    driver = "exec",
+    run = ["sh", "-c", "echo ${param:offset} > $OUT"],
+    out = "e.txt",
+    env = {"A": "b"},
+)
+target(name = "d", driver = "bash", run = "cat $SRC > $OUT", deps = [":b"], out = "d.txt")
+target(name = "h", driver = "http_fetch", url = "http://127.0.0.1:1/tool_{goos}.sh")
+"#;
+
+const HASHES_AT_5C8EC15EA: [(&str, &str); 5] = [
+    ("//p:b", "cfab4831e2f6da7b"),
+    ("//p:e", "4e4cedb3d69f494e"),
+    ("//p:d", "bf952641b355936"),
+    ("//p:h@goos=linux", "dbc02a719aae3fde"),
+    ("//p:b@x=1", "cfab4831e2f6da7b"),
+];
+
+#[tokio::test]
+async fn existing_def_hashes_unchanged() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", FIXTURE);
+    for (a, want) in HASHES_AT_5C8EC15EA {
+        assert_eq!(def_hash_of(&ws.engine, a).await?, want, "{a}");
+    }
+    Ok(())
+}
