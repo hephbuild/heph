@@ -26,7 +26,7 @@ use hcore::htvalue::Value;
 use hcore::template::{self, Piece};
 use hmodel::htaddr::{Addr, InvalidParamValue, ParamName, ParamValue};
 use hplugin::driver::DriverSchema;
-use hplugin::error::{FamilyUnbound, TargetFailure};
+use hplugin::error::{BindForm, FamilyUnbound, TargetFailure};
 use hplugin::param_ref::{
     PARAM_OPEN, claimed_in, claims, mentions, nested_claim, refused_outside_deferrable,
 };
@@ -379,101 +379,128 @@ impl Ctx<'_> {
     }
 }
 
-/// `err` under its diagnostic, which says it whole and what to do about it,
-/// so a command prints that and not the chain it rides. The typed
-/// [`ParamError`] stays on the chain for callers that match on it.
-pub(crate) fn refused(err: ParamError) -> anyhow::Error {
-    let (addr, hints) = match &err {
-        ParamError::UndeclaredArg {
-            addr,
-            arg,
-            declared,
-            required,
-        } => {
-            let hints = if declared.is_empty() {
-                Vec::new()
-            } else {
-                vec![Hint::new(
-                    HintKind::Other,
-                    undeclared_arg_hint(addr, arg, required),
-                )]
-            };
-            (addr, hints)
+impl ParamError {
+    /// The address the refusal is about.
+    pub fn addr(&self) -> &Addr {
+        match self {
+            ParamError::UndeclaredArg { addr, .. }
+            | ParamError::InvalidValue { addr, .. }
+            | ParamError::NotDeferrable { addr, .. }
+            | ParamError::UndeclaredRef { addr, .. }
+            | ParamError::Retemplated { addr, .. }
+            | ParamError::Malformed { addr, .. } => addr,
         }
-        ParamError::InvalidValue { addr, .. } => (
-            addr,
-            vec![Hint::new(
+    }
+
+    /// The hints the refusal carries, a hint that binds params in `form`.
+    /// A pure function of the refusal, as [`FamilyUnbound::hints`] is: the
+    /// diagnostic carries the [`BindForm::Address`] list, and `heph run`
+    /// replaces it with [`BindForm::RunParam`]'s for the address it
+    /// requested.
+    pub fn hints(&self, form: BindForm) -> Vec<Hint> {
+        match self {
+            ParamError::UndeclaredArg {
+                addr,
+                arg,
+                declared,
+                required,
+            } => {
+                if declared.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Hint::new(
+                        HintKind::Other,
+                        undeclared_arg_hint(addr, arg, required, form),
+                    )]
+                }
+            }
+            ParamError::InvalidValue { .. } => vec![Hint::new(
                 HintKind::ValidValues,
                 "a param value is 1 to 65,536 bytes of UTF-8 with no `\"`, no control or format \
                  character, no `${`, and no leading `-`",
             )],
-        ),
-        ParamError::NotDeferrable {
-            addr, deferrable, ..
-        } => {
-            let takes = if deferrable.is_empty() {
-                "no option of this target's driver takes one".to_owned()
-            } else {
-                let names: Vec<String> = deferrable.iter().map(|f| format!("`{f}`")).collect();
-                format!(
-                    "the options of this target's driver that do: {}",
-                    names.join(", ")
-                )
-            };
-            (
-                addr,
+            ParamError::NotDeferrable { deferrable, .. } => {
+                let takes = if deferrable.is_empty() {
+                    "no option of this target's driver takes one".to_owned()
+                } else {
+                    let names: Vec<String> = deferrable.iter().map(|f| format!("`{f}`")).collect();
+                    format!(
+                        "the options of this target's driver that do: {}",
+                        names.join(", ")
+                    )
+                };
                 vec![Hint::new(
                     HintKind::ValidValues,
                     format!(
                         "only a driver option that takes deferred values accepts `${{param:…}}`, \
                          and never in a map key or inside another `${{…}}`; {takes}"
                     ),
-                )],
-            )
-        }
-        ParamError::UndeclaredRef { addr, name, .. } => (
-            addr,
-            vec![Hint::new(
+                )]
+            }
+            ParamError::UndeclaredRef { name, .. } => vec![Hint::new(
                 HintKind::Other,
                 format!("declare `{name}` in the target's `params`, or reference one it declares"),
             )],
-        ),
-        ParamError::Retemplated { addr, .. } => (
-            addr,
-            vec![Hint::new(
+            ParamError::Retemplated { .. } => vec![Hint::new(
                 HintKind::Other,
                 "a value ending in `$` before a literal `{` joins into `${`; bind another value, \
                  or put text between the reference and the `{`",
             )],
-        ),
-        ParamError::Malformed { addr, .. } => (
-            addr,
-            vec![Hint::new(
+            ParamError::Malformed { .. } => vec![Hint::new(
                 HintKind::Other,
                 "every `${` needs a closing `}`, and a literal `$` is written `$$`",
             )],
-        ),
-    };
-    let mut d = Diagnostic::new(Stage::Spec, err.to_string()).with_addr(addr.format());
+        }
+    }
+}
+
+/// `err` under its diagnostic, which says it whole and what to do about it,
+/// so a command prints that and not the chain it rides. The typed
+/// [`ParamError`] stays on the chain for callers that match on it.
+pub(crate) fn refused(err: ParamError) -> anyhow::Error {
+    let mut d = Diagnostic::new(Stage::Spec, err.to_string()).with_addr(err.addr().format());
     d.restates_source = true;
-    d.hints = hints;
+    // The address form, which every reader can use; `heph run` swaps in its
+    // `--param` form for the address it requested (`culprit_record`).
+    d.hints = err.hints(BindForm::Address);
     anyhow::Error::new(err).context(d)
 }
 
-/// The command that runs `addr` without its undeclared `arg`: every required
-/// param it leaves unbound as a `--param`, and no optional one (an optional
-/// param is not what the user is missing).
-fn undeclared_arg_hint(addr: &Addr, arg: &str, required: &[ParamName]) -> String {
+/// How to address `addr` without its undeclared `arg`: every required param
+/// it leaves unbound, in `form`, and no optional one (an optional param is
+/// not what the user is missing).
+fn undeclared_arg_hint(addr: &Addr, arg: &str, required: &[ParamName], form: BindForm) -> String {
     let mut args = addr.args.clone();
     args.remove(arg);
-    let bare = Addr::new(addr.package.clone(), addr.name.clone(), args).format();
-    let mut cmd = String::from("heph run");
-    for name in required {
-        cmd.push_str(" --param ");
-        cmd.push_str(name.as_str());
-        cmd.push_str("=<value>");
+    let bare = Addr::new(addr.package.clone(), addr.name.clone(), args);
+    let formatted = bare.format();
+    let mut out = String::from("a target that declares params takes only those; ");
+    match form {
+        BindForm::Address => {
+            out.push_str("address it as: ");
+            out.push_str(&formatted);
+            for (i, name) in required.iter().enumerate() {
+                out.push(if i == 0 && bare.args.is_empty() {
+                    '@'
+                } else {
+                    ','
+                });
+                out.push_str(name.as_str());
+                out.push_str("=<value>");
+            }
+        }
+        BindForm::RunParam => {
+            out.push_str("run it with: heph run");
+            for name in required {
+                out.push_str(" --param ");
+                out.push_str(name.as_str());
+                out.push_str("=<value>");
+            }
+            out.push(' ');
+            out.push_str(&formatted);
+        }
     }
-    format!("a target that declares params takes only those; run it with: {cmd} {bare}")
+    out
 }
 
 /// `addr`'s [`FamilyUnbound`] refusal when `meta` makes it a family `addr`
@@ -511,7 +538,7 @@ pub(crate) fn family_unbound(addr: &Addr, meta: Option<&TargetMeta>) -> Option<a
     d.restates_source = true;
     // The address form: the one this refusal's every reader can use. `heph
     // run` swaps in its `--param` form for the address it requested.
-    d.hints = refusal.hints(hplugin::error::BindForm::Address);
+    d.hints = refusal.hints(BindForm::Address);
     Some(anyhow::Error::new(refusal).context(d))
 }
 
@@ -834,24 +861,30 @@ mod tests {
         let e = refused(apply(sp, Some(&m), schema).err().expect("undeclared"));
         let d = hplugin::diagnostic::find_diagnostic(&e).expect("diagnostic");
         assert!(
-            d.hints.iter().any(|h| h.text.ends_with(": heph run //p:t")),
+            // The diagnostic carries the address form.
+            d.hints
+                .iter()
+                .any(|h| h.text.ends_with("; address it as: //p:t")),
             "{:?}",
             d.hints
         );
     }
 
-    /// An undeclared arg's hint is the whole command that runs the target:
-    /// every required param the address leaves unbound, and never an
-    /// optional one, which sorts first here (board r1 product-vision 3).
+    /// An undeclared arg's hint is the whole address (or `heph run` command)
+    /// that runs the target: every required param the address leaves
+    /// unbound, and never an optional one, which sorts first here (board r1
+    /// product-vision 3).
     #[test]
     fn undeclared_arg_hint_names_the_required_params() {
         let m = meta(&[("count", Some("1")), ("r1", None), ("r2", None)]);
-        let hint = |addr: &str| {
-            let e = refused(apply(spec(addr, &[]), Some(&m), schema).err().expect(addr));
-            let d = hplugin::diagnostic::find_diagnostic(&e).expect("diagnostic");
-            d.hints.iter().map(|h| h.text.clone()).collect::<Vec<_>>()
+        let hint = |addr: &str, form| {
+            let err = apply(spec(addr, &[]), Some(&m), schema).err().expect(addr);
+            err.hints(form)
+                .into_iter()
+                .map(|h| h.text)
+                .collect::<Vec<_>>()
         };
-        let hints = hint("//p:t@nosuch=1");
+        let hints = hint("//p:t@nosuch=1", BindForm::RunParam);
         assert!(
             hints
                 .iter()
@@ -859,13 +892,26 @@ mod tests {
             "{hints:?}"
         );
         assert!(!hints.iter().any(|h| h.contains("count")), "{hints:?}");
+        let hints = hint("//p:t@nosuch=1", BindForm::Address);
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.ends_with(": //p:t@r1=<value>,r2=<value>")),
+            "{hints:?}"
+        );
+        assert!(!hints.iter().any(|h| h.contains("count")), "{hints:?}");
 
         // A required param the address binds is not asked for again.
-        let hints = hint("//p:t@nosuch=1,r2=b");
+        let hints = hint("//p:t@nosuch=1,r2=b", BindForm::RunParam);
         assert!(
             hints
                 .iter()
                 .any(|h| h.ends_with(": heph run --param r1=<value> //p:t@r2=b")),
+            "{hints:?}"
+        );
+        let hints = hint("//p:t@nosuch=1,r2=b", BindForm::Address);
+        assert!(
+            hints.iter().any(|h| h.ends_with(": //p:t@r2=b,r1=<value>")),
             "{hints:?}"
         );
 

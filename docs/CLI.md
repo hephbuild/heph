@@ -145,12 +145,18 @@ prints it as:
 
 ```
 error: //pkg:t is a family: param `test` has no value
-  give it one: heph run --param test=<value> //pkg:t
-  its values come from: a_test.go
+  give it one: //pkg:t@test=<value>
+  its values come from pkg/a_test.go (heph inspect file pkg/a_test.go lists them)
 ```
 
-and `heph run` draws the same message and hints in the target's failure box.
-The last hint lists the files its `attach` entries name, when it has any.
+and `heph run` draws the same message and hints in the target's failure box,
+the first one as `give it one: heph run --param test=<value> //pkg:t` when
+the run named the family itself. A family reached through a dependent keeps
+the address form: that is what the dependent's `deps` can write. An address
+that names an undeclared param gets the same split (`address it as:` under
+`inspect`, `run it with: heph run --param …` under `heph run`). The last hint
+lists the files its `attach` entries name, relative to the workspace root,
+when it has any.
 `heph run --json` carries the refusal typed, as the record's `family_unbound`
 object (`missing`, `attach`), not as text.
 

@@ -977,8 +977,9 @@ pub struct RequestStateData {
     /// request sees it, and a [`hash_only`](Self::hash_only) request — which is
     /// a separate `RequestStateData` — never does.
     selection: std::sync::OnceLock<Selection>,
-    /// The front end binds params with `--param` (`heph run`): a family it
-    /// requested unbound is told to take one that way, rather than in its
+    /// The front end binds params with `--param` (`heph run`): an address
+    /// it requested that its params refuse (a family left unbound, an
+    /// undeclared arg) is told to bind that way, rather than in its
     /// address. See [`RequestState::offer_run_param`].
     run_param: std::sync::atomic::AtomicBool,
     /// `--shell=ADDR`: the one target of this request that is entered instead of
@@ -2220,12 +2221,14 @@ impl RequestState {
     }
 
     /// The front end binds params with `--param` (`heph run`, before it
-    /// resolves anything): a family this request requested unbound gets a
+    /// resolves anything): an address this request requested itself that
+    /// its params refuse (a family left unbound, an undeclared arg) gets a
     /// `heph run --param` hint in its record, where every other reader gets
-    /// the address form ([`FamilyUnbound::hints`]). Only the hint's words
-    /// change; nothing resolves differently.
+    /// the address form ([`FamilyUnbound::hints`], [`ParamError::hints`]).
+    /// Only the hint's words change; nothing resolves differently.
     ///
     /// [`FamilyUnbound::hints`]: hplugin::error::FamilyUnbound::hints
+    /// [`ParamError::hints`]: crate::engine::params::ParamError::hints
     pub fn offer_run_param(&self) {
         self.data
             .run_param
