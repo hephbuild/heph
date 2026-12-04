@@ -988,15 +988,12 @@ mod tests {
         assert!(!generate_testmain(&both).contains("range benchmarks"));
     }
 
-    /// The attach pattern plugin-go declares for its test entrypoints
-    /// ("What plugin-go declares"): an editor runs it per line, without
-    /// multi-line mode.
-    const ATTACH_PATTERN: &str =
-        r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
-
-    /// The names the attach pattern finds in `src`, line by line.
+    /// The names the attach pattern plugin-go declares for its test
+    /// entrypoints ("What plugin-go declares") finds in `src`, line by line:
+    /// an editor runs it per line, without multi-line mode.
     fn pattern_names(src: &str) -> Vec<String> {
-        let re = regex::Regex::new(ATTACH_PATTERN).expect("the attach pattern compiles");
+        let re = regex::Regex::new(crate::plugingo::target_ide::GO_TEST_PATTERN)
+            .expect("the attach pattern compiles");
         src.lines()
             .filter_map(|line| re.captures(line))
             .filter_map(|c| c.get(1))
