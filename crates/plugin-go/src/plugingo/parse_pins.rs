@@ -316,6 +316,47 @@ async fn download() {
 }
 
 #[tokio::test]
+async fn link() {
+    let spec = spec(
+        "go.link",
+        &[
+            ("goos", s("linux")),
+            ("goarch", s("amd64")),
+            ("go_version", s("1.26.4")),
+            ("goexperiment", list(&["b", "a"])),
+            ("buildmode", s("pie")),
+            ("race", Value::Bool(true)),
+            ("test_binary", Value::Bool(true)),
+            ("main_import_path", s("")),
+            ("import_paths", list(&["fmt", "example.com/app/dep"])),
+            ("flags", list(&["-X", "main.v=${read://app:version}", "-s"])),
+            (
+                "deps",
+                groups(&[
+                    ("gosdk", &["//@heph/go/sdk:go"]),
+                    ("testmain", &["//app/lib:testmain_lib"]),
+                    ("lib_fmt", &["//@heph/go/std:fmt"]),
+                    ("lib_example_com_app_dep", &["//app/dep:build_lib"]),
+                    ("link_deps", &["//app/lib:stamp.txt"]),
+                ]),
+            ),
+            ("out", groups(&[("bin", &["test_binary"])])),
+        ],
+    );
+    let driver =
+        super::driver_link::GoLinkDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    assert_eq!(
+        pin(&driver, spec).await,
+        golden(
+            "1b1f646130ead063",
+            10555673561633937476,
+            6768305426914331700,
+            13065895942879681666
+        )
+    );
+}
+
+#[tokio::test]
 async fn testmain() {
     let spec = spec(
         "go_testmain",

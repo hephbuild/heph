@@ -113,13 +113,14 @@ fn parse_raw(name: &str, v: &Value) -> anyhow::Result<RawVariant> {
         })?),
         None => None,
     };
+    let ldflags = opt_list("ldflags")?;
     Ok(RawVariant {
         goos: opt_str("goos")?,
         goarch: opt_str("goarch")?,
         tags: opt_list("tags")?,
         goexperiment: opt_list("goexperiment")?,
         gcflags: opt_list("gcflags")?,
-        ldflags: opt_list("ldflags")?,
+        ldflags,
         buildmode,
         inherit: opt_str("inherit")?,
     })

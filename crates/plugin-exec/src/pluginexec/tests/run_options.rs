@@ -408,6 +408,11 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
         let err = ran.err();
         assert!(err.contains("E2BIG"), "{row}: {err}");
         assert!(err.contains("bytes of environment"), "{row}: {err}");
+        // The variable to shrink is named, with its size.
+        if row.starts_with("env") {
+            let named = format!("the largest: BIG ({} bytes)", big.len() + 5);
+            assert!(err.contains(&named), "{row}: {err}");
+        }
     }
     Ok(())
 }

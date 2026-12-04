@@ -1,8 +1,6 @@
-use crate::plugingo::addr_util::{
-    go_run_prelude, insert_go_link_config, insert_toolchain_config, lib_dep_groups, to_run_value,
-    write_importcfg_script,
-};
+use crate::plugingo::addr_util::to_run_value;
 use crate::plugingo::driver_compile::{CompileParams, build_compile_spec};
+use crate::plugingo::driver_link::{LinkMain, LinkParams, build_link_spec};
 use crate::plugingo::factors::Factors;
 use crate::plugingo::listed;
 use hcore::htvalue::Value;
@@ -202,56 +200,22 @@ pub fn build_test_spec(
     all_libs: &[(String, Addr)],
     go_version: &str,
 ) -> TargetSpec {
-    let mut script = go_run_prelude(go_version);
-    script.extend(write_importcfg_script(all_libs, None));
-    // Variant ldflags inserted verbatim before `-o`.
-    let ldflags = if factors.ldflags.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", factors.ldflags.join(" "))
-    };
-    // Same coupling as the binary link (see `target_bin::generate_link_script`):
-    // the mode here must match what the archives were compiled under. A race
+    // The buildmode must match what the archives were compiled under; a race
     // build on linux already had it forced to `exe` at variant resolution
-    // (`BuildMode::for_race`), so nothing race-specific is decided here.
-    let mode = factors.buildmode.as_str();
-    // `-race` links the TSan runtime out of `runtime/race.a`, which the caller
-    // put in `all_libs`.
-    let race = if factors.race { " -race" } else { "" };
-    // `testing.Testing()` reads a string that `go test` sets at link time
-    // (`cmd/go/internal/load/test.go`); without it the binary reports it is not
-    // a test. Placed after the variant's ldflags, as `go test` does, so the
-    // last `-X` for the symbol — this one — wins.
-    script.push(format!(
-        "\"$GO\" tool link -importcfg \"$importcfg\" -buildmode={mode}{race}{ldflags} -X testing.testBinary=1 -o test_binary \"$SRC_TESTMAIN\""
-    ));
-
-    // `lib_*` groups never collide with `testmain`.
-    let mut deps = lib_dep_groups(all_libs, go_version);
-    deps.insert(
-        "testmain".to_string(),
-        Value::List(vec![Value::String(testmain_lib_addr.format())]),
-    );
-
-    let mut config: HashMap<String, Value> = HashMap::new();
-    config.insert("run".to_string(), to_run_value(script));
-    config.insert("deps".to_string(), Value::Map(deps.into_iter().collect()));
-    insert_toolchain_config(&mut config, go_version);
-    config.insert(
-        "out".to_string(),
-        Value::Map(HashMap::from([(
-            "bin".to_string(),
-            Value::List(vec![Value::String("test_binary".to_string())]),
-        )])),
-    );
-    insert_go_link_config(&mut config, factors);
-
-    TargetSpec {
+    // (`BuildMode::for_race`). `-race` links the TSan runtime out of
+    // `runtime/race.a`, which the caller put in `all_libs`. The test link
+    // takes the variant's ldflags only: `link` state is a binary's.
+    build_link_spec(LinkParams {
         addr,
-        driver: listed::DRIVER_BASH.to_string(),
-        config,
-        ..Default::default()
-    }
+        factors,
+        go_version,
+        main: LinkMain::Test {
+            testmain_lib: testmain_lib_addr,
+        },
+        libs: all_libs,
+        link_flags: &[],
+        link_deps: &BTreeMap::new(),
+    })
 }
 
 /// The `test` target: runs the linked test binary.
@@ -383,21 +347,6 @@ mod tests {
 
     /// Go version under test.
     const V: &str = crate::plugingo::toolchain::DEFAULT_GO_VERSION;
-
-    fn run_str(spec: &TargetSpec) -> String {
-        match spec.config.get("run").unwrap() {
-            Value::String(s) => s.clone(),
-            Value::List(v) => v
-                .iter()
-                .map(|x| match x {
-                    Value::String(s) => s.as_str(),
-                    _ => panic!("run entry not a string"),
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => panic!("run not string or list"),
-        }
-    }
 
     fn mk_addr(pkg: &str, name: &str) -> Addr {
         Addr::new(PkgBuf::from(pkg), name.to_string(), Default::default())
@@ -599,17 +548,58 @@ mod tests {
 
     // ---- build_test_spec ----
 
-    #[test]
-    fn test_build_test_spec_driver_is_bash() {
+    fn cfg_strs(spec: &TargetSpec, key: &str) -> Vec<String> {
+        match spec.config.get(key) {
+            Some(Value::List(v)) => v
+                .iter()
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    other => panic!("{key} entry not a string: {other:?}"),
+                })
+                .collect(),
+            other => panic!("{key} not a list: {other:?}"),
+        }
+    }
+
+    fn cfg_bool(spec: &TargetSpec, key: &str) -> bool {
+        match spec.config.get(key) {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            other => panic!("{key} not a bool: {other:?}"),
+        }
+    }
+
+    /// The test link is a `go.link` whose spec the driver parses: the testmain
+    /// archive in `testmain`, every lib an importcfg entry in its lib group.
+    #[tokio::test]
+    async fn test_build_test_spec_is_a_go_link_the_driver_parses() {
         let testmain_lib = mk_addr("pkg", "build_testmain_lib");
+        let libs = vec![
+            (
+                "example.com/pkg".to_string(),
+                mk_addr("pkg", "build_test_lib"),
+            ),
+            ("fmt".to_string(), mk_addr("@heph/go/std/fmt", "build_lib")),
+        ];
         let spec = build_test_spec(
             mk_addr("pkg", "build_test"),
             &test_factors(),
             &testmain_lib,
-            &[],
+            &libs,
             V,
         );
-        assert_eq!(spec.driver, "bash");
+        assert_eq!(spec.driver, listed::DRIVER_LINK);
+        assert_eq!(
+            cfg_strs(&spec, "import_paths"),
+            ["example.com/pkg", "fmt"],
+            "a test link's main is the testmain, so every lib is an importcfg entry"
+        );
+        assert!(
+            matches!(spec.config.get("main_import_path"), Some(Value::String(s)) if s.is_empty())
+        );
+        crate::plugingo::driver_link::parse_for_test(spec)
+            .await
+            .expect("the go.link driver parses the test link spec");
     }
 
     #[test]
@@ -626,30 +616,10 @@ mod tests {
             Value::Map(m) => m,
             _ => panic!("expected map"),
         };
-        assert!(
-            out.contains_key("bin"),
-            "build_test out must have 'bin' group"
-        );
-    }
-
-    #[test]
-    fn test_build_test_spec_run_uses_tool_link() {
-        let testmain_lib = mk_addr("pkg", "build_testmain_lib");
-        let spec = build_test_spec(
-            mk_addr("pkg", "build_test"),
-            &test_factors(),
-            &testmain_lib,
-            &[],
-            V,
-        );
-        let run = run_str(&spec);
-        assert!(
-            run.contains("tool link"),
-            "build_test run must use go tool link: {run}"
-        );
-        assert!(
-            !run.contains("test -c"),
-            "build_test run must NOT use go test -c: {run}"
+        assert_eq!(
+            out.get("bin"),
+            Some(&Value::List(vec![Value::String("test_binary".to_string())])),
+            "build_test out must be `bin` = test_binary"
         );
     }
 
@@ -659,35 +629,37 @@ mod tests {
     #[test]
     fn test_build_test_spec_link_follows_the_variant_buildmode() {
         let testmain_lib = mk_addr("pkg", "build_testmain_lib");
-        let exe = run_str(&build_test_spec(
+        let mode = |f: &Factors| match build_test_spec(
             mk_addr("pkg", "build_test"),
-            &test_factors(),
+            f,
             &testmain_lib,
             &[],
             V,
-        ));
-        assert!(exe.contains("-buildmode=exe"), "{exe}");
-
-        let pie = run_str(&build_test_spec(
-            mk_addr("pkg", "build_test"),
-            &Factors {
+        )
+        .config
+        .get("buildmode")
+        {
+            Some(Value::String(s)) => s.clone(),
+            other => panic!("buildmode: {other:?}"),
+        };
+        assert_eq!(mode(&test_factors()), "exe");
+        assert_eq!(
+            mode(&Factors {
                 buildmode: crate::plugingo::factors::BuildMode::Pie,
                 ..test_factors()
-            },
-            &testmain_lib,
-            &[],
-            V,
-        ));
-        assert!(pie.contains("-buildmode=pie"), "{pie}");
+            }),
+            "pie"
+        );
     }
 
     // `testing.Testing()` is true only when the link sets `testing.testBinary`,
-    // which `go test` does and a bare `go tool link` does not. It must come after
-    // the variant's ldflags so a variant cannot switch it off.
+    // which `go test` does and a bare `go tool link` does not. The driver puts
+    // it after the flags (`driver_link`'s argv tests); the spec marks the link
+    // as a test and carries the variant's ldflags, and nothing else, as flags.
     #[test]
     fn test_build_test_spec_link_marks_the_binary_as_a_test() {
         let testmain_lib = mk_addr("pkg", "build_testmain_lib");
-        let run = run_str(&build_test_spec(
+        let spec = build_test_spec(
             mk_addr("pkg", "build_test"),
             &Factors {
                 ldflags: vec!["-X".to_string(), "main.v=1".to_string()],
@@ -696,32 +668,9 @@ mod tests {
             &testmain_lib,
             &[],
             V,
-        ));
-        assert!(
-            run.contains("-X main.v=1 -X testing.testBinary=1 -o test_binary"),
-            "{run}"
         );
-    }
-
-    #[test]
-    fn test_build_test_spec_env_pins_cgo_disabled() {
-        let testmain_lib = mk_addr("pkg", "build_testmain_lib");
-        let spec = build_test_spec(
-            mk_addr("pkg", "build_test"),
-            &test_factors(),
-            &testmain_lib,
-            &[],
-            V,
-        );
-        let env = match spec.config.get("env").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!("expected map"),
-        };
-        assert!(
-            matches!(env.get("CGO_ENABLED"), Some(Value::String(s)) if s == "0"),
-            "link env must pin CGO_ENABLED=0 in the hashed map: {:?}",
-            env.get("CGO_ENABLED")
-        );
+        assert!(cfg_bool(&spec, "test_binary"));
+        assert_eq!(cfg_strs(&spec, "flags"), ["-X", "main.v=1"]);
     }
 
     #[test]
@@ -763,9 +712,12 @@ mod tests {
             Value::Map(m) => m,
             _ => panic!("expected deps map"),
         };
-        assert!(
-            deps.contains_key("testmain"),
-            "deps must have testmain group: {:?}",
+        assert_eq!(
+            deps.get("testmain"),
+            Some(&Value::List(vec![Value::String(
+                "//pkg:build_testmain_lib".to_string()
+            )])),
+            "deps must have the testmain group: {:?}",
             deps.keys().collect::<Vec<_>>()
         );
     }
@@ -790,13 +742,9 @@ mod tests {
             deps.keys().collect::<Vec<_>>()
         );
         assert!(
-            !spec.config.contains_key("tools"),
-            "no host go tool should be referenced"
-        );
-        let run = run_str(&spec);
-        assert!(
-            run.contains("\"$GO\""),
-            "must link with hermetic $GO: {run}"
+            matches!(spec.config.get("go_version"), Some(Value::String(s)) if s == V),
+            "the link names its toolchain: {:?}",
+            spec.config.get("go_version")
         );
     }
 
@@ -1128,12 +1076,19 @@ mod tests {
     /// out for it.
     #[test]
     fn race_link_passes_race_flag() {
-        assert!(run_str(&link_spec(&race_factors("darwin"))).contains(" -race"));
-        assert!(!run_str(&link_spec(&test_factors())).contains("-race"));
+        assert!(cfg_bool(&link_spec(&race_factors("darwin")), "race"));
+        assert!(!cfg_bool(&link_spec(&test_factors()), "race"));
+    }
+
+    fn buildmode(spec: &TargetSpec) -> String {
+        match spec.config.get("buildmode") {
+            Some(Value::String(s)) => s.clone(),
+            other => panic!("buildmode: {other:?}"),
+        }
     }
 
     // The linux "race cannot be PIE" override is applied once, at variant
-    // resolution, so this link script just spells out whatever buildmode it is
+    // resolution, so this link just spells out whatever buildmode it is
     // handed. It is tested where the decision is made — `BuildMode::for_race`,
     // and `variant::resolve` for the integration.
 
@@ -1145,9 +1100,9 @@ mod tests {
             buildmode: crate::plugingo::factors::BuildMode::Pie,
             ..race_factors("darwin")
         };
-        let run = run_str(&link_spec(&factors));
-        assert!(run.contains("-buildmode=pie"), "{run}");
-        assert!(run.contains(" -race"), "{run}");
+        let spec = link_spec(&factors);
+        assert_eq!(buildmode(&spec), "pie");
+        assert!(cfg_bool(&spec, "race"));
     }
 
     /// And a race build still honours the default (`exe`) rather than forcing
@@ -1155,25 +1110,26 @@ mod tests {
     #[test]
     fn race_link_honours_the_default_buildmode() {
         for goos in ["linux", "darwin"] {
-            let run = run_str(&link_spec(&race_factors(goos)));
-            assert!(run.contains("-buildmode=exe"), "{goos}: {run}");
+            assert_eq!(buildmode(&link_spec(&race_factors(goos))), "exe", "{goos}");
         }
     }
 
-    /// linux race enables cgo (for `runtime/race`), and the value lives in the
-    /// hashed `env` so a stale non-cgo link can't be served from cache.
-    #[test]
-    fn race_link_env_tracks_cgo() {
-        let cgo = |f: &Factors| match link_spec(f).config.get("env").unwrap() {
-            Value::Map(m) => match m.get("CGO_ENABLED") {
-                Some(Value::String(s)) => s.clone(),
-                other => panic!("expected CGO_ENABLED string: {other:?}"),
-            },
-            other => panic!("expected env map: {other:?}"),
+    /// linux race enables cgo (for `runtime/race`). The driver derives
+    /// `CGO_ENABLED` from goos and race and hashes it, so the race link's def
+    /// hash moves with race on linux.
+    #[tokio::test]
+    async fn race_link_def_hash_tracks_race() {
+        let hash = async |f: &Factors| {
+            crate::plugingo::driver_link::parse_for_test(link_spec(f))
+                .await
+                .expect("parse")
+                .hash
         };
-        assert_eq!(cgo(&race_factors("linux")), "1");
-        assert_eq!(cgo(&race_factors("darwin")), "0");
-        assert_eq!(cgo(&test_factors()), "0");
+        let plain = Factors {
+            race: false,
+            ..race_factors("linux")
+        };
+        assert_ne!(hash(&race_factors("linux")).await, hash(&plain).await);
     }
 
     /// A race run target is labelled apart from the ordinary suite. `label(test)`

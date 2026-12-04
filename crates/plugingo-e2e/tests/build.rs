@@ -7,9 +7,10 @@ mod common;
 
 use anyhow::Context as _;
 use common::{
-    HERMETIC_GO, artifact_paths, fixture, make_workspace, make_workspace_hermetic,
+    HERMETIC_GO, artifact_bytes, artifact_paths, fixture, make_workspace, make_workspace_hermetic,
     make_workspace_host, require_go,
 };
+use htestkit::Workspace;
 
 #[tokio::test]
 async fn test_simple_lib_build_lib() -> anyhow::Result<()> {
@@ -156,6 +157,175 @@ async fn test_with_dep_cmd_build() -> anyhow::Result<()> {
         !artifact_paths(&result).is_empty(),
         "cmd build should produce at least one artifact"
     );
+    Ok(())
+}
+
+/// A `main` package printing `main.version`, and a `//infra:version` target
+/// whose single output is `version`. `stamp` is the `-X` value the link reads.
+fn write_stamp_fixture(root: &std::path::Path, version: &str, stamp: &str) -> anyhow::Result<()> {
+    std::fs::write(root.join("go.mod"), "module example.com/stamp\n\ngo 1.21\n")?;
+    std::fs::create_dir_all(root.join("app"))?;
+    std::fs::write(
+        root.join("app/main.go"),
+        "package main\n\nimport \"fmt\"\n\nvar version string\n\nfunc main() { fmt.Print(version) }\n",
+    )?;
+    std::fs::write(
+        root.join("app/BUILD"),
+        format!(
+            r#"provider_state(provider = "go", link = {{"flags": ["-X", "main.version={stamp}"]}})"#
+        ),
+    )?;
+    write_version(root, version)
+}
+
+/// (Re)write `//infra:version`'s output to `version`.
+fn write_version(root: &std::path::Path, version: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(root.join("infra"))?;
+    std::fs::write(
+        root.join("infra/BUILD"),
+        format!(
+            r#"target(name = "version", driver = "bash", out = "version.txt", run = "printf '{version}' > $OUT")"#
+        ),
+    )?;
+    Ok(())
+}
+
+/// Run the binary `addr` builds and return what it prints.
+async fn run_binary(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bytes = artifact_bytes(&*ws.run(addr).await?);
+    let dir = tempfile::tempdir()?;
+    let bin = dir.path().join("bin");
+    std::fs::write(&bin, bytes)?;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+    let out = std::process::Command::new(&bin)
+        .output()
+        .with_context(|| format!("running the binary {addr} built"))?;
+    anyhow::ensure!(out.status.success(), "{addr}'s binary failed: {out:?}");
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+async fn hashin(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
+    Ok(ws
+        .engine
+        .clone()
+        .meta(ws.engine.new_state(), &heph::htaddr::parse_addr(addr)?)
+        .await?
+        .hashin)
+}
+
+/// The same engine's state, rebuilt over the same workspace and cache: the
+/// user running heph again after an edit.
+fn reopen(ws: Workspace) -> anyhow::Result<Workspace> {
+    let dir = ws.dir;
+    drop(ws.engine);
+    make_workspace(dir)
+}
+
+const BUILD: &str = "//app:build@v=host";
+
+/// `-X main.version=${read://…}` stamps the producer's value, and the value
+/// is part of the link's key: a new version relinks and stamps the new one.
+#[tokio::test]
+async fn link_stamps_read_version() -> anyhow::Result<()> {
+    require_go!();
+    let dir = hcore::fsutil::tempdir()?;
+    write_stamp_fixture(dir.path(), "1.0.0", "${read://infra:version}")?;
+    let ws = make_workspace(dir)?;
+    assert_eq!(run_binary(&ws, BUILD).await?, "1.0.0");
+    let before = hashin(&ws, BUILD).await?;
+
+    write_version(ws.dir.path(), "2.0.0")?;
+    let ws = reopen(ws)?;
+    assert_ne!(
+        hashin(&ws, BUILD).await?,
+        before,
+        "a ${{read:}} value is keyed: a new version is a new link"
+    );
+    assert_eq!(run_binary(&ws, BUILD).await?, "2.0.0");
+    Ok(())
+}
+
+/// `-X main.version=${runtime_read://…}` stamps the producer's value without
+/// keying the link on it: a new version is a link hit, and the binary keeps
+/// the stamp it was linked with.
+#[tokio::test]
+async fn link_stamps_runtime_read_version_without_relinking() -> anyhow::Result<()> {
+    require_go!();
+    let dir = hcore::fsutil::tempdir()?;
+    write_stamp_fixture(dir.path(), "1.0.0", "${runtime_read://infra:version}")?;
+    let ws = make_workspace(dir)?;
+    assert_eq!(run_binary(&ws, BUILD).await?, "1.0.0");
+    let before = hashin(&ws, BUILD).await?;
+
+    write_version(ws.dir.path(), "2.0.0")?;
+    let ws = reopen(ws)?;
+    // The control: the producer did change.
+    assert_eq!(
+        common::artifact_string(&*ws.run("//infra:version").await?),
+        "2.0.0"
+    );
+    assert_eq!(hashin(&ws, BUILD).await?, before);
+    assert_eq!(
+        run_binary(&ws, BUILD).await?,
+        "1.0.0",
+        "a link hit keeps the stamp it was linked with"
+    );
+    Ok(())
+}
+
+/// O5: a link's bytes do not depend on where the sandbox is. Two copies of one
+/// workspace, each with its own home and so its own sandbox root, link the
+/// same binary with the hermetic SDK, whose GOROOT is a path inside the
+/// sandbox.
+///
+/// Under `bash` it did not hold: the linker wrote that absolute GOROOT
+/// (`<sandbox>/ws/@heph/go/toolchain/<v>/go`) into the binary as
+/// `runtime.defaultGOROOT`, and on macOS the Mach-O UUID and code signature
+/// followed from it. The link now runs the linker with `GOROOT=`, as
+/// `go build -trimpath` does.
+#[tokio::test]
+async fn link_is_byte_identical_across_sandbox_roots() -> anyhow::Result<()> {
+    require_go!();
+    let mut bins = Vec::new();
+    for _ in 0..2 {
+        let dir = hcore::fsutil::tempdir()?;
+        write_stamp_fixture(dir.path(), "1.0.0", "${read://infra:version}")?;
+        let ws = make_workspace_hermetic(dir)?;
+        bins.push(artifact_bytes(&*ws.run(BUILD).await?));
+    }
+    assert!(!bins[0].is_empty(), "the link produced a binary");
+    assert!(
+        bins[0] == bins[1],
+        "the same link from two sandbox roots differs ({} vs {} bytes)",
+        bins[0].len(),
+        bins[1].len()
+    );
+    Ok(())
+}
+
+/// The host toolchain's GOROOT is no more a part of the binary than the
+/// sandbox's: neither as `runtime.defaultGOROOT` nor as the expansion of the
+/// `$GOROOT/` file names its std was compiled with. Otherwise one link differs
+/// between two machines whose Go lives at different paths.
+#[tokio::test]
+async fn a_host_toolchain_link_carries_no_host_goroot() -> anyhow::Result<()> {
+    require_go!();
+    let out = std::process::Command::new("go")
+        .args(["env", "GOROOT"])
+        .output()?;
+    let goroot = String::from_utf8(out.stdout)?.trim().to_string();
+    anyhow::ensure!(!goroot.is_empty(), "go env GOROOT printed nothing");
+    let dir = hcore::fsutil::tempdir()?;
+    write_stamp_fixture(dir.path(), "1.0.0", "${read://infra:version}")?;
+    let ws = make_workspace_host(dir)?;
+    let bin = artifact_bytes(&*ws.run(BUILD).await?);
+    assert!(!bin.is_empty(), "the link produced a binary");
+    assert!(
+        !bin.windows(goroot.len()).any(|w| w == goroot.as_bytes()),
+        "the binary carries the host GOROOT {goroot}"
+    );
+    assert_eq!(run_binary(&ws, BUILD).await?, "1.0.0", "and it runs");
     Ok(())
 }
 

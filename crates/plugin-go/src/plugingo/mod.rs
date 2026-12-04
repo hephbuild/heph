@@ -5,6 +5,7 @@ mod driver_compile;
 mod driver_download;
 mod driver_format;
 mod driver_golist;
+mod driver_link;
 mod driver_lint;
 mod driver_testmain;
 mod embed;
@@ -35,6 +36,7 @@ pub use driver_compile::GoCompileDriver;
 pub use driver_download::GoDownloadDriver;
 pub use driver_format::{GoFormatDriver, format_sources_pattern};
 pub use driver_golist::GoGolistDriver;
+pub use driver_link::GoLinkDriver;
 pub use driver_lint::{GoLintDriver, GoLintFixDriver, GoLintGateDriver};
 pub use driver_testmain::GoTestmainDriver;
 pub use provider::{Config, Provider};
@@ -63,6 +65,9 @@ pub fn managed_drivers(
         // backs every Go build/list/test target.
         Box::new(GoToolchainDriver),
         Box::new(GoCompileDriver::new().with_default_runner(runner.clone())),
+        // Binary and test-binary links: importcfg from per-lib groups, a fixed
+        // environment, flags as argv.
+        Box::new(GoLinkDriver::new().with_default_runner(runner.clone())),
         Box::new(GoDownloadDriver::new().with_default_runner(runner.clone())),
         Box::new(GoTestmainDriver),
         // Per-package go/analysis (vet) with serialized facts, nogo-style.

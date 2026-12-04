@@ -226,15 +226,6 @@ impl Factors {
     pub fn cgo_enabled_value(&self) -> &'static str {
         cgo_enabled_value(&self.goos, self.race)
     }
-
-    /// `GOEXPERIMENT` env value (`"a,b"`), or `None` when no experiments are set.
-    pub fn goexperiment_env(&self) -> Option<String> {
-        if self.goexperiment.is_empty() {
-            None
-        } else {
-            Some(self.goexperiment.join(","))
-        }
-    }
 }
 
 /// The variant coordinate carried on a target address: the variant `name` (`v`
@@ -305,8 +296,8 @@ pub fn race_from_args(args: &BTreeMap<String, String>) -> anyhow::Result<bool> {
         Some(v) if v == "1" => Ok(true),
         Some(other) => anyhow::bail!(
             "invalid `{RACE_ARG}` addr arg `{other}` (the only accepted value is `1`); \
-             ask for a race build with the `test_race`/`xtest_race` target rather than \
-             setting `{RACE_ARG}` by hand"
+             a race test is the `test_race`/`xtest_race` target, a race binary \
+             (macOS only) is `build@{RACE_ARG}=1`"
         ),
     }
 }
@@ -576,13 +567,5 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(base, racy);
-    }
-
-    #[test]
-    fn test_goexperiment_env() {
-        let mut f = Factors::default();
-        assert_eq!(f.goexperiment_env(), None);
-        f.goexperiment = vec!["arenas".into(), "loopvar".into()];
-        assert_eq!(f.goexperiment_env(), Some("arenas,loopvar".to_string()));
     }
 }
