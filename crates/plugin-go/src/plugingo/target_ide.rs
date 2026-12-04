@@ -13,7 +13,7 @@
 //! finds test functions travels in the meta for heph to run.
 
 use crate::plugingo::listed;
-use crate::plugingo::target_test::TestRunBase;
+use crate::plugingo::target_test::{TEST_BINARY, TestRunBase, Word};
 use anyhow::Context;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
@@ -87,20 +87,37 @@ pub(crate) fn ide_target(name: &str) -> Option<(TestBinary, UseCase)> {
     })
 }
 
+/// The `-test.run` value of every family: the tests `${param:test}` names,
+/// anchored, so the `{symbols}` alternation `a|b` works unchanged.
+const TEST_FILTER: &str = "^(?:${param:test})$";
+
+/// Under bash, the environment variable the filter travels in
+/// ([`Word::Param`]).
+pub(crate) const TEST_FILTER_VAR: &str = "HEPH_GO_TEST_RUN";
+
 /// The entrypoint over `base`'s binary that runs the tests `${param:test}`
 /// names. `run` and `env` are deferrable, so the engine substitutes the
-/// param; the provider never sees a value it has to quote for a shell other
-/// than the `'…'` [`TestRunBase::run`] puts around the filter.
+/// param. The provider never quotes a value for a shell: under exec the
+/// filter is one argv element, under bash it is read from
+/// [`TEST_FILTER_VAR`].
 pub(crate) fn entrypoint_spec(addr: Addr, base: &TestRunBase<'_>) -> TargetSpec {
-    let filter = format!("^(?:${{param:{TEST_PARAM}}})$");
+    let words = [
+        Word::Fixed(TEST_BINARY),
+        Word::Fixed("-test.run"),
+        Word::Param {
+            var: TEST_FILTER_VAR,
+            text: TEST_FILTER,
+        },
+    ];
+    let (run, command_env) = base.command(&words, true);
     let mut config: HashMap<String, Value> = HashMap::from([
         ("entrypoint".to_string(), Value::Bool(true)),
         ("args".to_string(), Value::Bool(true)),
         ("workdir".to_string(), Value::String("sandbox".to_string())),
-        ("run".to_string(), base.run(&["-test.run", &filter], true)),
+        ("run".to_string(), run),
         ("deps".to_string(), base.deps()),
     ]);
-    base.insert_entrypoint_env(&mut config);
+    base.insert_entrypoint_env(&mut config, command_env);
     TargetSpec {
         addr,
         driver: base.driver().to_string(),
@@ -343,16 +360,48 @@ mod tests {
         assert!(!spec.config.contains_key("env"));
     }
 
+    fn run_lines(spec: &TargetSpec) -> Vec<String> {
+        let Some(Value::List(lines)) = spec.config.get("run") else {
+            panic!("run is a list: {:?}", spec.config.get("run"));
+        };
+        lines
+            .iter()
+            .map(|l| match l {
+                Value::String(s) => s.clone(),
+                other => panic!("run line {other:?}"),
+            })
+            .collect()
+    }
+
+    fn env_strings(spec: &TargetSpec) -> BTreeMap<String, String> {
+        match spec.config.get("env") {
+            Some(Value::Map(m)) => m
+                .iter()
+                .map(|(k, v)| match v {
+                    Value::String(s) => (k.clone(), s.clone()),
+                    other => panic!("env value {other:?}"),
+                })
+                .collect(),
+            other => panic!("env is a map: {other:?}"),
+        }
+    }
+
+    fn pre_run_env() -> TestEnv {
+        TestEnv {
+            pre_run: vec!["export X=1".to_string()],
+            env: BTreeMap::from([(TEST_FILTER_VAR.to_string(), "package's".to_string())]),
+            ..TestEnv::default()
+        }
+    }
+
     /// Under a `pre_run`, the entrypoint is bash like `:test`: the package's
-    /// lines, then the binary with the filter single-quoted and the caller's
-    /// args.
+    /// lines, then the binary with the filter read from the environment and
+    /// the caller's args. The filter is the reference itself, laid over a
+    /// package env of the same name.
     #[test]
     fn entrypoint_with_pre_run_is_bash() {
         let query = addr("_data", &[]);
-        let test_env = TestEnv {
-            pre_run: vec!["export X=1".to_string()],
-            ..TestEnv::default()
-        };
+        let test_env = pre_run_env();
         let base = TestRunBase {
             build_test_addr: addr("build_test", &[("v", "host")]),
             data_query_addr: &query,
@@ -362,23 +411,83 @@ mod tests {
         let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base);
         assert_eq!(spec.driver, "bash");
         assert_eq!(spec.driver, cached.driver);
-        let Some(Value::List(lines)) = spec.config.get("run") else {
-            panic!("run is a list: {:?}", spec.config.get("run"));
-        };
-        let lines: Vec<&str> = lines
-            .iter()
-            .map(|l| match l {
-                Value::String(s) => s.as_str(),
-                other => panic!("run line {other:?}"),
-            })
-            .collect();
         assert_eq!(
-            lines,
+            run_lines(&spec),
             [
                 "export X=1",
-                r#"./test_binary -test.run '^(?:${param:test})$' "$@""#
+                r#"./test_binary -test.run "$HEPH_GO_TEST_RUN" "$@""#
             ]
         );
+        assert_eq!(
+            env_strings(&spec).get(TEST_FILTER_VAR).map(String::as_str),
+            Some("^(?:${param:test})$")
+        );
+        assert!(TEST_FILTER.contains(&format!("${{param:{TEST_PARAM}}}")));
+    }
+
+    /// Values a `ParamValue` accepts that a shell would read: under bash, the
+    /// test binary still gets each as exactly the filter it names, and the
+    /// shell runs nothing of it. The engine's substitution is a plain
+    /// replacement of the reference, done here the same way.
+    #[test]
+    fn bash_entrypoint_never_lets_a_shell_read_the_value() {
+        let query = addr("_data", &[]);
+        let test_env = pre_run_env();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base);
+        let script = run_lines(&spec).join("\n");
+        let env = env_strings(&spec);
+        let reference = format!("${{param:{TEST_PARAM}}}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("test_binary");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n",
+        )
+        .expect("write the fake binary");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        for value in [
+            "a'b",
+            "'; touch pwned; '",
+            "$(touch pwned)",
+            "`touch pwned`",
+            "x;touch pwned",
+            "$HOME",
+            "a b|c\\d",
+            "*",
+        ] {
+            hmodel::htaddr::ParamValue::new(value).expect("a value the engine accepts");
+            let substituted: BTreeMap<String, String> = env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.replace(&reference, value)))
+                .collect();
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .arg("bash")
+                .arg("-test.v")
+                .current_dir(dir.path())
+                .env_clear()
+                .envs(&substituted)
+                .output()
+                .expect("run bash");
+            assert!(out.status.success(), "{value}: {out:?}");
+            let args = String::from_utf8(out.stdout).expect("utf-8");
+            assert_eq!(
+                args.lines().collect::<Vec<_>>(),
+                ["-test.run", &format!("^(?:{value})$"), "-test.v"],
+                "{value}"
+            );
+            assert!(!dir.path().join("pwned").exists(), "{value} ran");
+        }
     }
 
     fn entry_bind(meta: &TargetMeta) -> Vec<(String, String)> {

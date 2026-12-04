@@ -289,10 +289,8 @@ impl TestRunBase<'_> {
         listed::test_driver(!self.test_env.pre_run.is_empty())
     }
 
-    /// `./test_binary` with `args`. Under exec, a literal argv. Under bash, the
-    /// package's `pre_run` lines, then one line with each arg single-quoted
-    /// when it is not a plain word, and `"$@"` after them when the caller's
-    /// args are passed on.
+    /// `./test_binary` with `args`, every one of them [`Word::Fixed`]: see
+    /// [`Self::command`].
     ///
     /// Both drivers run with cwd = the target's package dir, and the engine
     /// stages dep outputs at `<pkg>/<file>` under the sandbox's workspace. A
@@ -300,28 +298,61 @@ impl TestRunBase<'_> {
     /// `test_binary` lands next to it and `./test_binary` resolves regardless
     /// of package depth.
     pub fn run(&self, args: &[&str], caller_args: bool) -> Value {
+        let words: Vec<Word<'_>> = std::iter::once(TEST_BINARY)
+            .chain(args.iter().copied())
+            .map(Word::Fixed)
+            .collect();
+        self.command(&words, caller_args).0
+    }
+
+    /// The `run` of a command of `words`, and the `env` entries it needs.
+    ///
+    /// Under exec, a literal argv: no shell reads it, and exec appends the
+    /// caller's args itself. Under bash, the package's `pre_run` lines, then
+    /// one line: a [`Word::Fixed`] single-quoted when it is not a plain word,
+    /// a [`Word::Param`] as `"$<var>"` with its text moved into `env` under
+    /// `var`, and `"$@"` last when the caller's args are passed on. A param's
+    /// value is substituted by the engine after the spec is built, so quoting
+    /// it here would quote the reference, not the value: a value holding a
+    /// `'` would close the quote in the caller's shell. Read from the
+    /// environment, it is one word whatever it holds.
+    pub(crate) fn command(
+        &self,
+        words: &[Word<'_>],
+        caller_args: bool,
+    ) -> (Value, Vec<(&'static str, String)>) {
         if self.test_env.pre_run.is_empty() {
-            // exec passes argv literally (no shell), and appends the caller's
-            // args itself.
-            return Value::List(
-                std::iter::once("./test_binary")
-                    .chain(args.iter().copied())
-                    .map(|a| Value::String(a.to_string()))
-                    .collect(),
-            );
+            let argv = words
+                .iter()
+                .map(|w| match w {
+                    Word::Fixed(text) | Word::Param { text, .. } => Value::String(text.to_string()),
+                })
+                .collect();
+            return (Value::List(argv), Vec::new());
         }
         // bash: each list element is one shell line, joined with `\n`.
-        let mut line = String::from("./test_binary");
-        for a in args {
-            line.push(' ');
-            push_shell_word(&mut line, a);
+        let mut line = String::new();
+        let mut env = Vec::new();
+        for w in words {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            match w {
+                Word::Fixed(text) => push_shell_word(&mut line, text),
+                Word::Param { var, text } => {
+                    line.push_str("\"$");
+                    line.push_str(var);
+                    line.push('"');
+                    env.push((*var, text.to_string()));
+                }
+            }
         }
         if caller_args {
             line.push_str(" \"$@\"");
         }
         let mut lines: Vec<String> = self.test_env.pre_run.clone();
         lines.push(line);
-        to_run_value(lines)
+        (to_run_value(lines), env)
     }
 
     /// `bin`, the test binary, and `data`, the package's `go_test_data`.
@@ -368,9 +399,16 @@ impl TestRunBase<'_> {
     /// `env`. `pass_env` and `runtime_pass_env` are dropped, since the caller's
     /// whole environment is already there (E3); exec refuses both on an
     /// entrypoint, as it does `runtime_env`, `runner` and `resources`.
-    pub fn insert_entrypoint_env(&self, config: &mut HashMap<String, Value>) {
+    ///
+    /// `command_env`, what [`Self::command`] moved out of a bash line, is laid
+    /// over both, so a package's env cannot replace a param's value.
+    pub fn insert_entrypoint_env(
+        &self,
+        config: &mut HashMap<String, Value>,
+        command_env: Vec<(&'static str, String)>,
+    ) {
         let test_env = self.test_env;
-        if test_env.env.is_empty() && test_env.runtime_env.is_empty() {
+        if test_env.env.is_empty() && test_env.runtime_env.is_empty() && command_env.is_empty() {
             return;
         }
         let merged: HashMap<String, Value> = test_env
@@ -378,9 +416,29 @@ impl TestRunBase<'_> {
             .iter()
             .chain(&test_env.runtime_env)
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .chain(
+                command_env
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), Value::String(v))),
+            )
             .collect();
         config.insert("env".to_string(), Value::Map(merged));
     }
+}
+
+/// The staged test binary, next to its runner (see [`TestRunBase::run`]).
+pub(crate) const TEST_BINARY: &str = "./test_binary";
+
+/// One word of a test runner's command, as [`TestRunBase::command`] renders
+/// it for the target's driver.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Word<'a> {
+    /// Text plugin-go wrote, a `${src:…}` reference at most: safe to quote.
+    Fixed(&'a str),
+    /// Text holding a `${param:…}` reference, whose value the engine
+    /// substitutes later. Under bash it travels in the environment variable
+    /// `var`, never in the shell line.
+    Param { var: &'static str, text: &'a str },
 }
 
 /// `word` as one bash word: as is when it holds only characters bash never
