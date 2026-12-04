@@ -5292,6 +5292,7 @@ dependencies = [
  "plugin-buildfile",
  "plugin-query",
  "proc",
+ "rustc-hash",
  "serde",
  "serde_json",
  "serde_yaml",

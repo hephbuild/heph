@@ -18,6 +18,26 @@ impl fmt::Display for TargetNotFoundError {
 
 impl std::error::Error for TargetNotFoundError {}
 
+/// A target names a driver no plugin registered. Typed so a diagnostic can
+/// point at the target's `driver` option ([`DriverNotFound::FIELD`]).
+#[derive(Debug, Clone)]
+pub struct DriverNotFound {
+    pub driver: String,
+}
+
+impl DriverNotFound {
+    /// The option of the declaring call that names the driver.
+    pub const FIELD: &'static str = "driver";
+}
+
+impl fmt::Display for DriverNotFound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "driver not found: {}", self.driver)
+    }
+}
+
+impl std::error::Error for DriverNotFound {}
+
 /// Returned the instant a request's cancellation token is observed set, so a
 /// cancelled build stops resolving and executing new targets immediately
 /// rather than draining the entire matched set. Callers match on this to
@@ -354,14 +374,19 @@ pub struct MissingDep {
     /// input's builder did not say: the message then names no option. An
     /// input's origin id is internal correlation and is never shown here.
     pub option: Option<&'static str>,
+    /// Where the declarer declares it: its [`SpecSource`]'s call, or finer
+    /// when its provider can locate the declaration's field. `None` when the
+    /// declarer's spec carries no source (a provider that reports none).
+    /// The message says when the file changed since it was evaluated
+    /// ([`DeclAt::changed`]).
+    ///
+    /// [`SpecSource`]: crate::provider::SpecSource
+    /// [`DeclAt::changed`]: crate::provider::DeclAt::changed
+    pub at: Option<crate::provider::DeclAt>,
 }
 
 impl fmt::Display for MissingDep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Until targets carry their source location, the package is the
-        // closest the message can point to: whatever source its provider
-        // declared it from is that package's.
-        let pkg = self.declarer.package.as_str();
         write!(
             f,
             "{} depends on {}, which no provider defines (",
@@ -371,7 +396,15 @@ impl fmt::Display for MissingDep {
         if let Some(option) = self.option {
             write!(f, "`{option}`, ")?;
         }
-        f.write_str("declared in ")?;
+        f.write_str("declared ")?;
+        if let Some(at) = &self.at {
+            return write!(f, "at {at})");
+        }
+        // Without a source, the package is the closest the message can
+        // point to: whatever source its provider declared it from is that
+        // package's.
+        f.write_str("in ")?;
+        let pkg = self.declarer.package.as_str();
         if pkg.is_empty() {
             f.write_str("the root package)")
         } else {
@@ -412,19 +445,25 @@ impl MissingDep {
     /// `otherwise` wraps it (a context, or a [`StageFrame`] through
     /// [`with_stage`](crate::diagnostic::with_stage)).
     ///
+    /// `at` is asked, with the option `option` gave, where the declarer
+    /// declares it ([`MissingDep::at`]); only on the not-found path.
+    ///
     /// [`StageFrame`]: crate::diagnostic::StageFrame
     pub fn wrap_or(
         e: anyhow::Error,
         dep: &Addr,
         declarer: &Addr,
         option: impl FnOnce() -> Option<&'static str>,
+        at: impl FnOnce(Option<&'static str>) -> Option<crate::provider::DeclAt>,
         otherwise: impl FnOnce(anyhow::Error) -> anyhow::Error,
     ) -> anyhow::Error {
         if Self::names(&e, dep) {
+            let option = option();
             return e.context(Self {
                 dep: dep.clone(),
                 declarer: declarer.clone(),
-                option: option(),
+                at: at(option),
+                option,
             });
         }
         otherwise(e)
@@ -1704,5 +1743,32 @@ mod tests {
     #[test]
     fn last_n_lines_with_start_empty_starts_at_one() {
         assert_eq!(last_n_lines_with_start("", 10), (String::new(), 1));
+    }
+
+    /// A missing dep whose declarer's spec carries no source points at the
+    /// declarer's package: "package //c" in a package, "the root package"
+    /// at the root, never `//` alone.
+    #[test]
+    fn missing_dep_without_a_source_names_the_package() {
+        let addr = |s| hmodel::htaddr::parse_addr(s).expect("addr");
+        let missing = |declarer, option| MissingDep {
+            dep: addr("//d:gone"),
+            declarer: addr(declarer),
+            option,
+            at: None,
+        };
+        assert_eq!(
+            missing("//c:x", Some("deps")).to_string(),
+            "//c:x depends on //d:gone, which no provider defines (`deps`, declared in package //c)"
+        );
+        assert_eq!(
+            missing("//:x", Some("deps")).to_string(),
+            "//:x depends on //d:gone, which no provider defines (`deps`, declared in the root package)"
+        );
+        // An input whose builder named no option: the message names none.
+        assert_eq!(
+            missing("//c:x", None).to_string(),
+            "//c:x depends on //d:gone, which no provider defines (declared in package //c)"
+        );
     }
 }

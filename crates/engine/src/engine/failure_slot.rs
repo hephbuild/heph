@@ -293,15 +293,20 @@ pub struct SlotManifest {
 /// packages its manifest lists, and the provider that evaluated it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FileSlot {
+    /// The workspace-relative file the slot is about: compared as a string,
+    /// so a clear never hashes a key.
+    file: Arc<str>,
     packages: Vec<String>,
     provider: Option<String>,
 }
 
 impl FileSlot {
-    /// Whether a spec `provider` resolved for a target of `package` says this
-    /// slot's file evaluated again: the provider that failed on the file
-    /// evaluated one of the packages the file was reached through without
-    /// error, and so loaded every file of that package cleanly (H-M3 rule b).
+    /// Whether a spec `provider` resolved for a target of `package`, declared
+    /// in the file `source`, says this slot's file evaluated again: the spec
+    /// was declared in that very file (H-M3 rule a), or the provider that
+    /// failed on the file evaluated one of the packages the file was reached
+    /// through without error, and so loaded every file of that package
+    /// cleanly (rule b).
     ///
     /// Rule (b) assumes a listed package still loads the file, which the
     /// engine cannot see: no provider reports a package's loaded files. A
@@ -311,8 +316,9 @@ impl FileSlot {
     /// next evaluation of a package that still loads `F` fills it again.
     /// Closing it needs the provider to report each package's load set.
     fn cleared_by(&self, spec: &EngineTargetSpec, package: &str) -> bool {
-        self.provider.as_deref().is_none_or(|p| p == spec.provider)
-            && self.packages.iter().any(|p| p == package)
+        spec.spec.source.as_ref().map(|s| s.file()) == Some(&*self.file)
+            || (self.provider.as_deref().is_none_or(|p| p == spec.provider)
+                && self.packages.iter().any(|p| p == package))
     }
 }
 
@@ -1234,7 +1240,8 @@ pub(crate) fn write_claim(
     let key = claim.key();
     let slots = &engine.failure_slots;
     let file_slot = match &claim.culprit {
-        hplugin::error::Culprit::File(_) => Some(FileSlot {
+        hplugin::error::Culprit::File(rel) => Some(FileSlot {
+            file: rel.clone(),
             packages: claim.packages.clone(),
             provider: claim.provider.clone(),
         }),
@@ -1997,7 +2004,11 @@ fn list_slots(root: &Path) -> (HashSet<String>, HashMap<String, FileSlot>) {
 /// is not a file's, or lists no package: no target's clear can take it
 /// (it is gc's).
 fn file_slot_of(m: SlotManifest) -> Option<FileSlot> {
-    (matches!(m.slot_for, SlotFor::File { .. }) && !m.packages.is_empty()).then_some(FileSlot {
+    let SlotFor::File { path } = m.slot_for else {
+        return None;
+    };
+    (!m.packages.is_empty()).then(|| FileSlot {
+        file: path.into(),
         packages: m.packages,
         provider: m.provider,
     })
@@ -3028,10 +3039,22 @@ mod tests {
         assert!(!slots.slot_dir(&b).exists());
     }
 
-    /// A spec `provider` resolved.
-    fn resolved(provider: &str) -> Option<Arc<EngineTargetSpec>> {
+    /// A spec `provider` resolved, declared in `file`.
+    fn resolved(provider: &str, file: Option<&str>) -> Option<Arc<EngineTargetSpec>> {
+        let source = file.map(|f| {
+            let call = hcore::diagnostic::Span {
+                start_line: 1,
+                start_col: 1,
+                end_line: 1,
+                end_col: 2,
+            };
+            hplugin::provider::SpecSource::checked(Arc::from(f), call).expect("source")
+        });
         Some(Arc::new(EngineTargetSpec {
-            spec: Arc::new(hplugin::provider::TargetSpec::default()),
+            spec: Arc::new(hplugin::provider::TargetSpec {
+                source,
+                ..Default::default()
+            }),
             provider: provider.to_owned(),
         }))
     }
@@ -3063,14 +3086,20 @@ mod tests {
         let old = file_slot_of(&root, "o/BUILD", &["o"], None);
         let slots = FailureSlots::new(home.path());
 
-        slots.clear(&addr("//other:t"), || resolved("bf")).await;
+        slots
+            .clear(&addr("//other:t"), || resolved("bf", Some("other/BUILD")))
+            .await;
         assert!(d.exists() && defs.exists());
-        slots.clear(&addr("//d:t"), || resolved("bf")).await;
+        slots
+            .clear(&addr("//d:t"), || resolved("bf", Some("d/BUILD")))
+            .await;
         assert!(!d.exists(), "d/BUILD evaluated again");
         assert!(!defs.exists(), "d loads lib/defs.bzl, which evaluated");
         assert!(none.exists(), "a slot naming no package is gc's");
         assert_eq!(slots.read_file("d/BUILD"), None);
-        slots.clear(&addr("//o:t"), || resolved("other")).await;
+        slots
+            .clear(&addr("//o:t"), || resolved("other", None))
+            .await;
         assert!(!old.exists(), "an older slot names no provider");
     }
 
@@ -3084,15 +3113,32 @@ mod tests {
         let d = file_slot_of(&root, "d/BUILD", &["d"], Some("a"));
         let slots = FailureSlots::new(home.path());
 
-        slots.clear(&addr("//d:t"), || resolved("b")).await;
+        slots.clear(&addr("//d:t"), || resolved("b", None)).await;
         assert!(
             d.exists(),
             "provider b resolving //d:t cleared provider a's file"
         );
         slots.clear(&addr("//d:t"), || None).await;
         assert!(d.exists(), "no resolved spec clears no file slot");
-        slots.clear(&addr("//d:t"), || resolved("a")).await;
+        slots
+            .clear(&addr("//d:t"), || resolved("a", Some("d/BUILD")))
+            .await;
         assert!(!d.exists());
+    }
+
+    /// H-M3 rule a: a target declared in the file itself clears its slot,
+    /// whatever package the slot lists: a fixed `.bzl` declaring a target.
+    #[tokio::test]
+    async fn a_target_declared_in_the_file_clears_its_slot() {
+        let home = tempfile::tempdir().expect("home");
+        let root = home.path().join(FAILURES_DIR);
+        let defs = file_slot_of(&root, "lib/defs.bzl", &["e"], Some("bf"));
+        let slots = FailureSlots::new(home.path());
+
+        slots
+            .clear(&addr("//z:t"), || resolved("other", Some("lib/defs.bzl")))
+            .await;
+        assert!(!defs.exists(), "a target declared in lib/defs.bzl resolved");
     }
 
     /// CQ-4: a file claim registered before a clear that says the file
@@ -3126,7 +3172,7 @@ mod tests {
         );
         assert!(slots.slot_busy(&file_key("d/BUILD")));
         let d = addr("//d:t");
-        let clear = slots.clear(&d, || resolved("bf"));
+        let clear = slots.clear(&d, || resolved("bf", Some("d/BUILD")));
         drop(busy);
         clear.await;
         slots.writes_drained().await;
@@ -3186,7 +3232,7 @@ mod tests {
             async move {
                 engine
                     .failure_slots
-                    .clear(&addr("//d:t"), || resolved("bf"))
+                    .clear(&addr("//d:t"), || resolved("bf", Some("d/BUILD")))
                     .await;
             }
         });
@@ -3418,7 +3464,7 @@ mod tests {
             async move {
                 engine
                     .failure_slots
-                    .clear(&addr("//a:t"), || resolved("bf"))
+                    .clear(&addr("//a:t"), || resolved("bf", Some("a/BUILD")))
                     .await;
             }
         });
@@ -3474,7 +3520,9 @@ mod tests {
             Some(vec!["a".to_owned()]),
             "the claims did not write out of order"
         );
-        slots.clear(&addr("//a:t"), || resolved("bf")).await;
+        slots
+            .clear(&addr("//a:t"), || resolved("bf", Some("a/BUILD")))
+            .await;
         assert_eq!(
             slots.read_file("d/BUILD"),
             None,
@@ -3513,7 +3561,7 @@ mod tests {
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            slots.clear(&addr("//a:t"), || resolved("bf")),
+            slots.clear(&addr("//a:t"), || resolved("bf", Some("a/BUILD"))),
         )
         .await
         .map_err(anyhow::Error::from)
@@ -3566,7 +3614,9 @@ mod tests {
             slots.read_file("d/BUILD").map(|m| m.packages),
             Some(vec!["a".to_owned()])
         );
-        slots.clear(&addr("//a:t"), || resolved("bf")).await;
+        slots
+            .clear(&addr("//a:t"), || resolved("bf", Some("a/BUILD")))
+            .await;
         assert_eq!(
             slots.read_file("d/BUILD"),
             None,

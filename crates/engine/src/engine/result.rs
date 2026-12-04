@@ -2374,6 +2374,28 @@ fn first_member(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// Where in `culprit`'s declaring call its failure `e` points, for a record
+/// that has no location of its own: the option the error is about (a field
+/// the driver's spec parse refused, an unknown option, the `driver` no plugin
+/// registered), else the call itself for a failure to parse the spec. `None`
+/// for any other failure: a run, a link or a cache failure is not about the
+/// declaration, even when its chain happens to name an option.
+fn culprit_location(
+    rs: &RequestState,
+    culprit: &Addr,
+    e: &anyhow::Error,
+    stage: hcore::diagnostic::Stage,
+) -> Option<hplugin::provider::DeclAt> {
+    let no_driver = downcast_chain_ref::<hplugin::error::DriverNotFound>(e).is_some();
+    if stage != hcore::diagnostic::Stage::Parse && !no_driver {
+        return None;
+    }
+    let field = hplugin::htspec::error_option(e)
+        .or_else(|| no_driver.then_some(hplugin::error::DriverNotFound::FIELD));
+    // `get_def` loaded the index before raising either failure.
+    rs.loaded_decl_field_loc(culprit, field)
+}
+
 /// Records `e` against `culprit`, entered through `entry`, and returns the
 /// marker naming it, with whether this call's record won the claim.
 fn record_culprit(
@@ -2452,6 +2474,14 @@ fn record_culprit_ref(
         };
         let mut record = crate::engine::failure_record::compact(e, &culprit, &entry, &scrub);
         record.path = path.iter().map(Addr::format).collect();
+        if record.diagnostic.location.is_none()
+            && let Culprit::Target(c) = &culprit
+            && let Some(at) = culprit_location(rs, c, e, record.diagnostic.stage)
+        {
+            // A location the text may no longer be at says so, in the
+            // message both renderers show, within the caps `compact` kept.
+            crate::engine::failure_record::locate(&mut record, at);
+        }
         Arc::new(record)
     });
     let claim = record
@@ -7157,10 +7187,17 @@ impl Engine {
 
         let driver = match self.drivers_by_name.get(&spec.driver) {
             Some(driver) => driver,
-            None => anyhow::bail!("driver not found: {}", spec.driver),
+            None => {
+                // The failure points at the `driver` option: its index.
+                rs.load_source_index(addr).await;
+                return Err(hplugin::error::DriverNotFound {
+                    driver: spec.driver.clone(),
+                }
+                .into());
+            }
         };
 
-        let res = driver
+        let parsed = driver
             .driver
             .parse(
                 ParseRequest {
@@ -7169,8 +7206,18 @@ impl Engine {
                 },
                 rs.ctoken(),
             )
-            .await
-            .with_context(|| format!("{} parse", driver.name))?;
+            .await;
+        let res = match parsed {
+            Ok(res) => res,
+            Err(e) => {
+                // A refused spec points at the option it names: its index.
+                // A cancelled parse shows no diagnostic, so loads none.
+                if !crate::engine::discovery::is_cancellation(&rs, &e) {
+                    rs.load_source_index(addr).await;
+                }
+                return Err(e.context(format!("{} parse", driver.name)));
+            }
+        };
         let mut def = rewrite_query_inputs(res.target_def, addr, &spec.provider);
         // Expand the engine-baked `//@heph/introspect:outputs` magic input into
         // one `@heph/fs` input per declared output path of this target. Done
@@ -7366,18 +7413,22 @@ impl Engine {
                 let input_ref = &input.r#ref;
                 enclose!((self => engine, rs) async move {
                     let dep = &input_ref.r#ref;
-                    let spec = Arc::clone(&engine)
-                        .get_spec(rs.clone(), dep)
-                        .await
-                        .map_err(|e| {
-                            MissingDep::wrap_or(
+                    let spec = match Arc::clone(&engine).get_spec(rs.clone(), dep).await {
+                        Ok(spec) => spec,
+                        Err(e) => {
+                            // Boxed, as in `input_def`: an edge's future holds
+                            // a pointer for this failure-only path (FQ r2 N-1).
+                            return Err(Box::pin(rs.missing_dep_or(
                                 e,
                                 dep,
                                 declarer,
+                                crate::engine::expand::DeclaredIn::Own(input.origin),
                                 || crate::engine::deferred::declared_origin(input),
                                 |e| hplugin::diagnostic::with_stage(e, Boundary::GetSpec, dep),
-                            )
-                        })?;
+                            ))
+                            .await);
+                        }
+                    };
 
                     // For transparent targets (groups), use the pre-computed applied_transitive
                     // which already recursively aggregates all nested deps' transitives.
@@ -7539,6 +7590,7 @@ impl Engine {
                             e.context(InProvider {
                                 provider: provider.name.clone(),
                                 what: format!("probing package `//{pkg}`"),
+                                target: None,
                             })
                         })?;
                     Ok(Arc::new(res.states))
@@ -7633,6 +7685,7 @@ impl Engine {
                     return Err(e.context(InProvider {
                         provider: provider.name.clone(),
                         what: format!("resolving target `{addr}`"),
+                        target: Some(addr.clone()),
                     }));
                 }
             };
@@ -7764,6 +7817,7 @@ mod failure_fate_tests {
             &input,
             &declarer,
             || Some(origin),
+            |_| None,
             |e| {
                 e.context(InputDefFailed {
                     input: input.clone(),
@@ -7991,6 +8045,7 @@ mod failure_fate_tests {
             dep: a("//d:t"),
             declarer: a("//c:y"),
             option: Some("deps"),
+            at: None,
         });
         assert!(
             matches!(failure_fate(&a("//c:y"), &e), FailureFate::Propagate),

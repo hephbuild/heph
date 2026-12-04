@@ -549,18 +549,21 @@ impl Engine {
                 if by_addr.contains_key(&key) {
                     continue;
                 }
-                let value = self
-                    .read_deferred_value_cached(rs, &p.addr)
-                    .await
-                    .map_err(|e| {
-                        hplugin::error::MissingDep::wrap_or(
-                            e,
-                            &p.addr.r#ref,
-                            consumer,
-                            || InputOrigin::Read.label(),
-                            |e| e.context(format!("{consumer}: `{}` in `{}`", r.raw, r.path)),
-                        )
-                    })?;
+                let value = match self.read_deferred_value_cached(rs, &p.addr).await {
+                    Ok(value) => value,
+                    Err(e) => {
+                        return Err(rs
+                            .missing_dep_or(
+                                e,
+                                &p.addr.r#ref,
+                                consumer,
+                                crate::engine::expand::DeclaredIn::Own(InputOrigin::Read),
+                                || InputOrigin::Read.label(),
+                                |e| e.context(format!("{consumer}: `{}` in `{}`", r.raw, r.path)),
+                            )
+                            .await);
+                    }
+                };
                 by_addr.insert(key, value);
             }
         }

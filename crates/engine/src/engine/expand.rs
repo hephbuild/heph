@@ -3,13 +3,12 @@ use crate::engine::deferred::declared_origin;
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::sandbox::{Sandbox, SandboxEntry};
 use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
-use crate::engine::error::{InputDefFailed, MissingDep, MultiError};
+use crate::engine::error::{InputDefFailed, MultiError};
 use crate::engine::invoke::EntrypointAsInput;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ExtendedTargetDef;
 use async_recursion::async_recursion;
 use enclose::enclose;
-use futures::FutureExt as _;
 use futures::stream::{FuturesOrdered, Stream, StreamExt as _};
 use hcore::hmemoizer::{nest, unwrap_arc_err};
 use hmodel::htaddr::Addr;
@@ -525,7 +524,8 @@ impl Engine {
     /// could run something in a developer's cwd.
     ///
     /// A def that fails is marked where it fails, for the failure classifier:
-    /// a not-found of the input itself is `declarer`'s [`MissingDep`] (the
+    /// a not-found of the input itself is `declarer`'s
+    /// [`MissingDep`](crate::engine::error::MissingDep) (the
     /// target, or the group, that names it), anything else the input's own
     /// failure ([`InputDefFailed`]), never `declarer`'s.
     ///
@@ -533,7 +533,7 @@ impl Engine {
     /// its declarer is the record's, not `declarer`, which only received it.
     fn input_defs<'a>(
         self: &Arc<Self>,
-        rs: &Arc<RequestState>,
+        rs: &'a Arc<RequestState>,
         declarer: &'a Addr,
         inputs: &'a [Input],
         merged: &'a MergedTransitives,
@@ -541,47 +541,112 @@ impl Engine {
     {
         inputs
             .iter()
-            .map(move |input| {
-                Arc::clone(self)
-                    .get_def(rs.clone(), &input.r#ref.r#ref)
-                    .map(move |def| {
-                        let def = def.map_err(|e| {
-                            let dep = &input.r#ref.r#ref;
-                            // Looked up on the failure only: a def without
-                            // merged transitives has an empty map, and a
-                            // resolved input never asks.
-                            let decl = merged.get(input);
-                            let declarer =
-                                decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
-                            MissingDep::wrap_or(
-                                e,
-                                dep,
-                                declarer,
-                                || match decl {
-                                    Some(decl) => Some(decl.option.name()),
-                                    None => declared_origin(input),
-                                },
-                                |e| {
-                                    e.context(InputDefFailed {
-                                        input: dep.clone(),
-                                        declarer: declarer.clone(),
-                                        origin_id: input.origin_id.clone(),
-                                    })
-                                },
-                            )
-                        })?;
-                        if def.target_def.entrypoint.is_some() {
-                            return Err(EntrypointAsInput {
-                                entrypoint: input.r#ref.r#ref.clone(),
-                                origin_id: input.origin_id.clone(),
-                                consumer: None,
-                            }
-                            .into());
-                        }
-                        Ok((input, def))
-                    })
-            })
+            .map(move |input| self.input_def(rs, declarer, merged, input))
             .collect::<FuturesOrdered<_>>()
+    }
+
+    /// One edge of [`input_defs`](Self::input_defs): `input`'s def.
+    fn input_def<'a>(
+        self: &Arc<Self>,
+        rs: &'a Arc<RequestState>,
+        declarer: &'a Addr,
+        merged: &'a MergedTransitives,
+        input: &'a Input,
+    ) -> impl Future<Output = anyhow::Result<(&'a Input, Arc<ExtendedTargetDef>)>> + Send + use<'a>
+    {
+        let def = Arc::clone(self).get_def(Arc::clone(rs), &input.r#ref.r#ref);
+        async move {
+            let def = match def.await {
+                Ok(def) => def,
+                Err(e) => {
+                    let dep = &input.r#ref.r#ref;
+                    // Looked up on the failure only: a def without merged
+                    // transitives has an empty map, and a resolved input
+                    // never asks.
+                    let decl = merged.get(input);
+                    let declarer = decl.and_then(TransitiveDecl::declarer).unwrap_or(declarer);
+                    // Boxed: every in-flight edge holds a pointer for this
+                    // failure-only path, not the index load's state (FQ r2
+                    // N-1; `an_edge_future_does_not_hold_the_index_load`).
+                    return Err(Box::pin(rs.missing_dep_or(
+                        e,
+                        dep,
+                        declarer,
+                        decl.map_or(DeclaredIn::Own(input.origin), |decl| {
+                            DeclaredIn::Transitive(decl.option)
+                        }),
+                        || match decl {
+                            Some(decl) => Some(decl.option.name()),
+                            None => declared_origin(input),
+                        },
+                        |e| {
+                            e.context(InputDefFailed {
+                                input: dep.clone(),
+                                declarer: declarer.clone(),
+                                origin_id: input.origin_id.clone(),
+                            })
+                        },
+                    ))
+                    .await);
+                }
+            };
+            if def.target_def.entrypoint.is_some() {
+                return Err(EntrypointAsInput {
+                    entrypoint: input.r#ref.r#ref.clone(),
+                    origin_id: input.origin_id.clone(),
+                    consumer: None,
+                }
+                .into());
+            }
+            Ok((input, def))
+        }
+    }
+}
+
+#[cfg(test)]
+mod edge_future_size_tests {
+    use crate::engine::driver::TargetAddr;
+    use crate::engine::driver::targetdef::{Input, InputMode};
+    use crate::engine::{Config, Engine};
+    use std::sync::Arc;
+
+    /// An edge's future reserves a pointer for the error path's source-index
+    /// load, not the load's own state (FQ r2 N-1): every in-flight edge of
+    /// every target holds one, and the load runs only when a dep is missing.
+    #[tokio::test]
+    async fn an_edge_future_does_not_hold_the_index_load() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let engine = Arc::new(Engine::new(Config::for_tests(root.path()))?);
+        let rs = engine.new_state();
+        let declarer = hmodel::htaddr::parse_addr("//a:x")?;
+        let input = Input::standard(
+            TargetAddr {
+                r#ref: hmodel::htaddr::parse_addr("//a:y")?,
+                output: None,
+                filters: vec![],
+            },
+            InputMode::Link,
+            "deps||0".to_owned(),
+            Default::default(),
+        );
+        let merged = super::MergedTransitives::default();
+        let edge = std::mem::size_of_val(&engine.input_def(&rs, &declarer, &merged, &input));
+        let load = std::mem::size_of_val(&rs.load_source_index(&declarer));
+        let wrap = std::mem::size_of_val(&rs.missing_dep_or(
+            anyhow::anyhow!("x"),
+            &declarer,
+            &declarer,
+            super::DeclaredIn::Own(super::InputOrigin::Unspecified),
+            || None,
+            |e| e,
+        ));
+        // 832 bytes inlined, 64 boxed, at the time of writing.
+        assert!(
+            edge < load && edge < wrap,
+            "an edge's future ({edge} bytes) holds the error path's \
+             (`missing_dep_or` {wrap}, its index load {load}): box it"
+        );
+        Ok(())
     }
 }
 
@@ -611,11 +676,36 @@ pub(crate) enum TransitiveOption {
 }
 
 impl TransitiveOption {
+    /// The declaring call's option every [`TransitiveOption`] is under.
+    pub(crate) const FIELD: &'static str = "transitive";
+
     /// The option as a BUILD file spells it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Deps => "transitive.deps",
             Self::Tools => "transitive.tools",
+        }
+    }
+}
+
+/// Where in its declaring call a failing input was declared, for a
+/// diagnostic that points at it
+/// ([`missing_dep_or`](crate::engine::request_state::RequestState::missing_dep_or)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclaredIn {
+    /// One of the call's own options, by the origin the input's builder set.
+    Own(InputOrigin),
+    /// An option of the call's `transitive`.
+    Transitive(TransitiveOption),
+}
+
+impl DeclaredIn {
+    /// The call's option a source index locates, as the call spells it;
+    /// `None` points at the call itself.
+    pub(crate) fn field(self) -> Option<&'static str> {
+        match self {
+            Self::Own(origin) => origin.field(),
+            Self::Transitive(_) => Some(TransitiveOption::FIELD),
         }
     }
 }
@@ -727,6 +817,34 @@ mod transitive_tests {
     #[test]
     fn transitive_id_format_is_frozen() {
         assert_eq!(transitive_id("ab12", 3), "_transitive_ab12_3");
+    }
+
+    /// A diagnostic about an input points at the option it was declared
+    /// in: one of the call's own by its origin, or `transitive` for either
+    /// of that option's lists; none, the call, for an origin that names no
+    /// option.
+    #[test]
+    fn declared_in_field_is_the_option_the_index_locates() {
+        for (declared, field) in [
+            (DeclaredIn::Own(InputOrigin::Deps), Some("deps")),
+            (DeclaredIn::Own(InputOrigin::Tools), Some("tools")),
+            (
+                DeclaredIn::Own(InputOrigin::Credentials),
+                Some("credentials"),
+            ),
+            (DeclaredIn::Own(InputOrigin::Read), None),
+            (DeclaredIn::Own(InputOrigin::Unspecified), None),
+            (
+                DeclaredIn::Transitive(TransitiveOption::Deps),
+                Some("transitive"),
+            ),
+            (
+                DeclaredIn::Transitive(TransitiveOption::Tools),
+                Some("transitive"),
+            ),
+        ] {
+            assert_eq!(declared.field(), field, "{declared:?}");
+        }
     }
 }
 
@@ -1313,8 +1431,9 @@ mod tests {
         let Err(err) = Arc::clone(&engine).expand_inputs(rs, &def).await else {
             panic!("a missing merged transitive resolved");
         };
-        let missing = hcore::hmemoizer::downcast_chain_ref::<MissingDep>(&err)
-            .unwrap_or_else(|| panic!("want a MissingDep, got: {err:#}"));
+        let missing =
+            hcore::hmemoizer::downcast_chain_ref::<crate::engine::error::MissingDep>(&err)
+                .unwrap_or_else(|| panic!("want a MissingDep, got: {err:#}"));
         assert_eq!(missing.dep, gone);
         assert_eq!(missing.declarer, real, "{err:#}");
         assert_ne!(missing.declarer, consumer);

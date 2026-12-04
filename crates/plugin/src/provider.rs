@@ -106,6 +106,122 @@ pub struct TargetSpec {
     pub labels: Vec<String>,
     pub transitive: Sandbox,
     pub approval: Approval,
+    /// Where the provider declared the target, when it knows (e.g. the
+    /// buildfile provider's `target()` call in `p/BUILD`).
+    ///
+    /// **Diagnostics only: never in a def, a run, an env, argv or outputs.**
+    /// Moving a declaration down a line, or into a helper, must not change the
+    /// moved target's `hashin` (I1); targets that read the edited file rebuild,
+    /// as for any edit. It is skipped by serde, and [`SpecSource`] has no `Hash`,
+    /// so a driver that hashes its spec cannot pick it up by accident. A
+    /// cdylib driver never receives it: the host leaves it out of the
+    /// `ParseRequest` it sends.
+    #[serde(skip)]
+    pub source: Option<SpecSource>,
+}
+
+/// Where a provider declared a target: a workspace-relative source file and
+/// the span of the call that declared it (the buildfile provider's
+/// `target(...)` call, say, in the `.bzl` file when a macro made it).
+///
+/// Only the file, the call and what the provider recorded of them at
+/// evaluation ([`Evaluated`]) are kept, one `Arc`, four `u32`s and 17 bytes
+/// per spec: a diagnostic that wants a finer span (one keyword argument) asks
+/// the provider for it on the error path. No `Hash` (I1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecSource {
+    file: Arc<str>,
+    call: hcore::diagnostic::Span,
+    evaluated: Option<Evaluated>,
+}
+
+/// What the declaring provider recorded of a [`SpecSource`]'s file and call
+/// when it evaluated them, for its own [`SourceIndex`] to check the file as
+/// it is now against. A fact of that evaluation, never re-derived from the
+/// text: with the content matching, the call at the source's span is the
+/// call that declared the target.
+///
+/// In-process only: it does not cross the plugin ABI (a cdylib provider has
+/// no [`SourceIndex`]), and like the rest of a `SpecSource` it reaches no
+/// def, hash or run (I1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evaluated {
+    /// A digest of the whole file as it was evaluated. The provider picks
+    /// the function, and only its own index compares it, with the same
+    /// function over the file it reads then.
+    pub content: [u8; 16],
+    /// What the call's arguments are.
+    pub args: CallArgs,
+}
+
+/// What the arguments of a [`SpecSource`]'s call are, as the provider saw
+/// the call at evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallArgs {
+    /// The target's options (the buildfile provider's `target()` call,
+    /// whatever name it was reached by): an option is the keyword argument
+    /// of its name, when the call spells it out.
+    Options,
+    /// Not the target's options: a function's own arguments (a plugin
+    /// function that declared the target), so an option is not looked up
+    /// among them.
+    Other,
+}
+
+impl SpecSource {
+    /// `file` and `call` as a source, or why not: `file` must be what a
+    /// [`SourceLoc`](hcore::diagnostic::SourceLoc) accepts (workspace-relative,
+    /// not climbing out with `..`, no control character, under the cap) and
+    /// `call` a 1-based, ordered span.
+    pub fn checked(file: Arc<str>, call: hcore::diagnostic::Span) -> Result<Self, String> {
+        hcore::diagnostic::SourceLoc::check_file(&file)?;
+        if !call.is_valid() {
+            return Err(format!(
+                "the call span {call:?} is not a 1-based, ordered span"
+            ));
+        }
+        Ok(Self {
+            file,
+            call,
+            evaluated: None,
+        })
+    }
+
+    /// This source, with what its provider recorded at evaluation.
+    #[must_use]
+    pub fn with_evaluated(self, evaluated: Evaluated) -> Self {
+        Self {
+            evaluated: Some(evaluated),
+            ..self
+        }
+    }
+
+    /// What the provider recorded at evaluation, when it did: `None` for a
+    /// source that crossed the plugin ABI, or one built without it.
+    pub fn evaluated(&self) -> Option<Evaluated> {
+        self.evaluated
+    }
+
+    /// The workspace-relative file the call is in.
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+
+    /// The file, shared.
+    pub fn file_arc(&self) -> &Arc<str> {
+        &self.file
+    }
+
+    /// The declaring call's span.
+    pub fn call(&self) -> hcore::diagnostic::Span {
+        self.call
+    }
+
+    /// Where the declaring call starts: what a diagnostic points at when it
+    /// has nothing finer.
+    pub fn call_loc(&self) -> hcore::diagnostic::SourceLoc {
+        self.call.start_in(&self.file)
+    }
 }
 
 /// The name of a resource pool a target reserves from (`cpu`, `memory`, or a
@@ -460,5 +576,165 @@ pub trait Provider: Send + Sync {
     /// complete and document them. Default: none.
     fn state_schema(&self) -> Option<StateSchema> {
         None
+    }
+
+    /// Optional, on the error path only: an index of the workspace-relative
+    /// source `file` that finds an option inside a call this provider
+    /// reported as a [`SpecSource`] ([`SourceIndex::locate`]). The engine
+    /// asks once per file per request, however many diagnostics point into
+    /// it, so a provider may parse the file here and nowhere else.
+    ///
+    /// The engine calls it on its blocking pool, so it may block (read and
+    /// parse the file). It must not call back into the engine: it runs
+    /// while a diagnostic is being built, and other diagnostics about the
+    /// same file wait for it.
+    ///
+    /// A file that no longer reads, or whose content is not what was
+    /// evaluated, still gets an index, one whose
+    /// [`locate`](SourceIndex::locate) is [`Located::Changed`]: `None` says
+    /// the provider cannot index the file, not that it changed.
+    ///
+    /// Default: none, and diagnostics point at the call. An in-process seam:
+    /// a cdylib provider keeps the default.
+    fn source_index(&self, _file: &str) -> Option<Arc<dyn SourceIndex>> {
+        None
+    }
+}
+
+/// What [`Provider::source_index`] returns: one source file, read as it is
+/// now. Diagnostics only (I1), like [`SpecSource`].
+pub trait SourceIndex: Send + Sync {
+    /// Where option `field` (a driver config key, `driver`, …) is in
+    /// `source`, the call that declared the target: its span, or the call
+    /// alone (`field` `None`, or an option the call does not spell out); or
+    /// [`Located::Changed`] when the file is not the one evaluated, by the
+    /// [`Evaluated`] facts the provider recorded then (its content differs,
+    /// it is gone or no longer reads, or the source has no such record).
+    /// The text is never what decides that the file is unchanged.
+    fn locate(&self, source: &SpecSource, field: Option<&str>) -> Located;
+}
+
+/// What [`SourceIndex::locate`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Located {
+    /// The option's span, in the call as evaluated.
+    Field(hcore::diagnostic::Span),
+    /// The call is there as evaluated, and nothing finer was found: a
+    /// diagnostic points at the call.
+    Call,
+    /// The file changed since it was evaluated, under the call: a
+    /// diagnostic points at the call as evaluated and says so.
+    Changed,
+}
+
+/// Where a diagnostic about a declaration points: its option, else its
+/// call, as the spec's [`SpecSource`] has it; and whether the file changed
+/// since it was evaluated, so the location may no longer be where the text
+/// is now ([`Located::Changed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclAt {
+    pub loc: hcore::diagnostic::SourceLoc,
+    pub changed: bool,
+}
+
+impl DeclAt {
+    /// What a message says of a location in a file that changed.
+    pub const CHANGED: &'static str = "file changed since evaluation";
+
+    /// The location a diagnostic about the declaration carries: `loc`,
+    /// [`stale`](hcore::diagnostic::SourceLoc::stale) when the file changed.
+    pub fn location(&self) -> hcore::diagnostic::SourceLoc {
+        hcore::diagnostic::SourceLoc {
+            stale: self.changed,
+            ..self.loc.clone()
+        }
+    }
+
+    /// Where `located` points in `source`'s file.
+    pub fn new(source: &SpecSource, located: Located) -> Self {
+        match located {
+            Located::Field(span) => Self {
+                loc: span.start_in(source.file()),
+                changed: false,
+            },
+            Located::Call => Self {
+                loc: source.call_loc(),
+                changed: false,
+            },
+            Located::Changed => Self {
+                loc: source.call_loc(),
+                changed: true,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for DeclAt {
+    /// `c/BUILD:2:5`, and `, file changed since evaluation` after it when
+    /// the file changed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.loc)?;
+        if self.changed {
+            write!(f, ", {}", Self::CHANGED)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hcore::diagnostic::Span;
+
+    fn span(l: u32, c: u32, el: u32, ec: u32) -> Span {
+        Span {
+            start_line: l,
+            start_col: c,
+            end_line: el,
+            end_col: ec,
+        }
+    }
+
+    /// I1: serde never carries where a target was declared, so a driver that
+    /// hashes its spec's serde form hashes the same bytes wherever the target
+    /// moves; and a payload written without the field decodes.
+    #[test]
+    fn target_spec_serde_skips_source() {
+        let mut spec = TargetSpec {
+            addr: hmodel::htaddr::parse_addr("//p:t").unwrap(),
+            driver: "exec".into(),
+            ..Default::default()
+        };
+        let bare = serde_json::to_string(&spec).unwrap();
+        spec.source = Some(SpecSource::checked("p/BUILD".into(), span(4, 1, 6, 2)).unwrap());
+        let with = serde_json::to_string(&spec).unwrap();
+        assert_eq!(bare, with, "the source is not serialized");
+        assert!(!with.contains("p/BUILD"), "{with}");
+        let back: TargetSpec = serde_json::from_str(&with).unwrap();
+        assert!(back.source.is_none());
+        assert_eq!(back.addr, spec.addr);
+    }
+
+    #[test]
+    fn spec_source_refuses_what_a_location_refuses() {
+        for file in ["", "/ws/p/BUILD", "../p/BUILD", "p/../../x", "p/\x1bBUILD"] {
+            assert!(
+                SpecSource::checked(file.into(), span(1, 1, 1, 2)).is_err(),
+                "{file:?}"
+            );
+        }
+        for bad in [
+            span(0, 1, 1, 1),
+            span(1, 0, 1, 1),
+            span(2, 1, 1, 1),
+            span(1, 5, 1, 4),
+        ] {
+            assert!(
+                SpecSource::checked("p/BUILD".into(), bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        let s = SpecSource::checked("p/BUILD".into(), span(3, 5, 3, 9)).unwrap();
+        assert_eq!(s.call_loc().to_string(), "p/BUILD:3:5");
     }
 }

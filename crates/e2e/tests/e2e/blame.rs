@@ -31,6 +31,7 @@ use heph::pluginexec;
 use heph::pluginstatictarget::Target;
 use hplugin::diagnostic::{Boundary, Stage};
 use hplugin::error::{CancelledError, Culprit, TargetFailure};
+use hplugin::provider::DeclAt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -207,6 +208,8 @@ struct RecordedMissing<'a> {
     dep: Addr,
     declarer: Addr,
     message: &'a str,
+    /// Where the declarer was declared: the record's diagnostic location.
+    at: Option<DeclAt>,
 }
 
 impl RecordedMissing<'_> {
@@ -236,6 +239,10 @@ fn missing_dep(f: &TargetFailure) -> RecordedMissing<'_> {
         dep: addr(&m.dep),
         declarer: addr(&m.declarer),
         message: &f.record.diagnostic.message,
+        at: f.record.diagnostic.location.clone().map(|loc| DeclAt {
+            changed: loc.stale,
+            loc,
+        }),
     }
 }
 
@@ -652,19 +659,42 @@ async fn deep_missing_dep_blames_declarer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// PR 1's interim text: before targets carry a source location, the
-/// `MissingDep` names the declarer's package (U27: the engine names no
-/// provider's file kind).
+/// D3: the `MissingDep` names where the declarer was declared, from its
+/// spec's `SpecSource` (the file its provider reported), and the record's
+/// location is that place. `//c:y` is on line 2, after a comment.
 #[tokio::test]
-async fn missing_dep_interim_text_names_the_package() -> anyhow::Result<()> {
-    let ws = chain_to_c(r#"deps = ["//d:missing"]"#, &[("d", D_PRESENT)]);
+async fn missing_dep_names_the_declaring_call() -> anyhow::Result<()> {
+    let c = format!("# y\n{}", t("y", r#"deps = ["//d:missing"]"#));
+    let ws = chain_to_c("", &[("d", D_PRESENT)]);
+    ws.write_build_file("c", &c);
     let r = run(&ws.engine, "//a:root").await;
-    let text = crate::common::failure_text(r.assert_blames("//c:y"));
-    assert!(
-        text.contains("//c:y depends on //d:missing, which no provider defines"),
+    let f = r.assert_blames("//c:y");
+    let text = crate::common::failure_text(f);
+    // At the `deps` option of the declaring call, not the call's start.
+    let col = c
+        .lines()
+        .nth(1)
+        .and_then(|l| l.find("deps"))
+        .expect("deps on line 2")
+        + 1;
+    // The declarer's words alone: no dependent's internal option id
+    // (`dep||0` of //b:x), and not the not-found again after them.
+    assert_eq!(
+        f.record.diagnostic.message,
+        format!(
+            "//c:y depends on //d:missing, which no provider defines \
+             (`deps`, declared at c/BUILD:2:{col})"
+        ),
         "{text}"
     );
-    assert!(text.contains("(`deps`, declared in package //c)"), "{text}");
+    let at = f.record.diagnostic.location.as_ref().expect("a location");
+    let pos = at.at.expect("a position");
+    assert_eq!(
+        (at.file.as_str(), pos.line, pos.col as usize),
+        ("c/BUILD", 2, col),
+        "{at}"
+    );
+    assert!(!at.stale, "c/BUILD did not change: {at:?}");
     Ok(())
 }
 
@@ -868,6 +898,34 @@ async fn deep_get_error_blames_the_input() -> anyhow::Result<()> {
     let r = run(&ws.engine, "//f:root").await;
     r.assert_blames("//f:l3");
     assert_not_blamed(&r, &["//f:root", "//f:l1", "//f:l2"]);
+    Ok(())
+}
+
+/// STAGE-01: the provider's `get` of the requested target itself fails.
+/// The record is the root's, its text carries no `get_def:` frame, and the
+/// box a terminal shows names the address once: in its header, not again
+/// in the message.
+#[tokio::test]
+async fn root_get_error_names_root_once() -> anyhow::Result<()> {
+    let ws = stage_ws(
+        Faults {
+            fail_get: vec![addr("//f:root")],
+            ..Default::default()
+        },
+        DriverFaults::default(),
+        |_| {},
+    )?;
+    let r = run(&ws.engine, "//f:root").await;
+    let f = r.assert_blames("//f:root");
+    let text = crate::common::failure_text(f);
+    assert!(!text.contains("get_def:"), "{text}");
+    assert!(text.contains("go list: exit status 1"), "{text}");
+    let rendered = heph::tui::failure_report::render_box(
+        &f.record,
+        &heph::tui::failure_report::RenderCtx::default(),
+    );
+    assert!(!rendered.contains("get_def:"), "{rendered}");
+    assert_eq!(rendered.matches("//f:root").count(), 1, "{rendered}");
     Ok(())
 }
 

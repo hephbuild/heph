@@ -315,6 +315,19 @@ skipped in silence.
     not know: it never
     fails the decode of the def it rides on. Display only: it reaches no
     hash, and the serialized def skips it.
+  - Where a target was declared: `TargetSpec.source` (7) carries a
+    `SpecSource` (targetdef.proto): a workspace-relative file and the
+    declaring call's start and end line:col. Diagnostics only: it never
+    reaches a def, a run or a hash (the in-process `TargetSpec.source` is
+    `#[serde(skip)]`, and its type has no `Hash`). The host decodes it
+    leniently: a file that is empty, absolute, contains `..` or holds a
+    control character, or a span that is incomplete, 0-based or reversed, is
+    dropped and the spec kept. A provider that sends none has diagnostics
+    without a location. The field travels from a provider to the host only:
+    the host clears it from the spec in a parse request to a cdylib driver.
+    In source, it is a break for an out-of-tree plugin crate: a
+    `TargetSpec { .. }` literal needs `source` (or `..Default::default()`),
+    and `MissingDep` gained `at`.
 
   The outcomes and the supervisor's replies are layout changes stabby's
   check sees. A 0.21 plugin's error would decode as an empty chain, so
