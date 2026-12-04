@@ -254,12 +254,12 @@ impl From<&Skipped> for SkippedRow {
             } => {
                 row.package = Some(package.as_str().to_owned());
                 row.provider = Some(provider.clone());
-                row.error = Some(format!("{error:#}"));
+                row.error = Some(failure_text(error));
             }
             Skipped::GetFailed { addr, error } => {
                 row.reason = SkipReason::GetFailed;
                 row.addr = Some(addr.clone());
-                row.error = Some(format!("{error:#}"));
+                row.error = Some(failure_text(error));
             }
             Skipped::FactsUnknownCap { addr, .. } => {
                 row.reason = SkipReason::FactsUnknownCap;
@@ -299,6 +299,12 @@ impl From<&Skipped> for SkippedRow {
     }
 }
 
+/// A `list`/`get` failure as one text: its diagnostic alone when it has one
+/// (a refusal it restates is not said twice), else its frames, joined.
+fn failure_text(error: &anyhow::Error) -> String {
+    hplugin::diagnostic::cause_frames(error).join(": ")
+}
+
 /// A skip, said for a human (the text output's stderr line).
 fn skip_message(s: &Skipped) -> String {
     match s {
@@ -307,10 +313,13 @@ fn skip_message(s: &Skipped) -> String {
             provider,
             error,
         } => format!(
-            "{}: provider {provider} could not list the package: {error:#}",
-            pkg_label(package.as_str())
+            "{}: provider {provider} could not list the package: {}",
+            pkg_label(package.as_str()),
+            failure_text(error)
         ),
-        Skipped::GetFailed { addr, error } => format!("{}: {error:#}", addr.format()),
+        Skipped::GetFailed { addr, error } => {
+            format!("{}: {}", addr.format(), failure_text(error))
+        }
         Skipped::FactsUnknownCap { addr, cap } => format!(
             "{}: its attach hint is unknown, and the first {cap} such targets were resolved",
             addr.format()
