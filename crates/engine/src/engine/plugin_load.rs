@@ -99,10 +99,14 @@ fn load_dylib_plugins(
     // Each instance's registry handle resolves through this engine's slot, so a
     // second engine in the process never reaches these plugins' functions.
     let functions = e.function_slot();
+    // Plugins load while the engine is built, before any TUI owns the terminal:
+    // a download draws its own line on stderr, as a self-upgrade does.
+    let downloads = hfetch::progress::DownloadUi::stderr();
     let loaded = manifests
         .into_par_iter()
         .map(|m| -> anyhow::Result<_> {
-            let resolved = resolve_manifest_dylib(&m.identifier, m.checksum.as_deref(), root)?;
+            let resolved =
+                resolve_manifest_dylib(&m.identifier, m.checksum.as_deref(), root, &downloads)?;
             let dylib = &resolved.dylib;
             // The plugin's name is its manifest's: the binary reports none.
             let hplugin_stabby::load_stable::LoadedComponents {
@@ -212,6 +216,7 @@ fn resolve_manifest_dylib(
     src: &config_yaml::PluginIdentifier,
     manifest_checksum: Option<&str>,
     root: &std::path::Path,
+    downloads: &hfetch::progress::DownloadUi,
 ) -> anyhow::Result<ResolvedManifest> {
     let (manifest_bytes, manifest_dir, manifest_src) = match src {
         config_yaml::PluginIdentifier::Path(p) => {
@@ -228,7 +233,9 @@ fn resolve_manifest_dylib(
             // Manifest json is cached under ~/.heph/plugins alongside its artifacts.
             // A body that is not this manifest (an error page served as a 200) is
             // refused before it is cached, so a re-run fetches it again.
-            let mp = download_plugin(u, |tmp| {
+            // The plugin's name is in the manifest, so the line names its file.
+            let file = u.rsplit('/').next().unwrap_or(u);
+            let mp = download_plugin(downloads, &format!("plugin manifest {file}"), u, |tmp| {
                 let bytes = std::fs::read(tmp).with_context(|| {
                     format!("read downloaded plugin manifest {}", tmp.display())
                 })?;
@@ -265,7 +272,10 @@ fn resolve_manifest_dylib(
         })?;
     let dylib = match (&art.path, &art.url) {
         (Some(p), None) => resolve_path(p, &manifest_dir),
-        (None, Some(u)) => download_plugin(u, |_| Ok(()))?,
+        (None, Some(u)) => {
+            let label = format!("plugin {}", manifest.name);
+            download_plugin(downloads, &label, u, |_| Ok(()))?
+        }
         _ => anyhow::bail!(
             "plugin `{}` artifact for {os}/{arch} must set exactly one of `path`/`url`",
             manifest.name
@@ -760,12 +770,17 @@ fn cache_entry_name(url: &str) -> String {
 ///
 /// `accept` sees the downloaded file before it is cached: an error refuses it,
 /// and nothing is left behind for the next run to reuse.
+///
+/// A file that is fetched shows on `downloads` as `label` while it downloads.
 #[cfg(unix)]
 fn download_plugin(
+    downloads: &hfetch::progress::DownloadUi,
+    label: &str,
     url: &str,
     accept: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<std::path::PathBuf> {
-    download_plugin_in(&plugin_cache_dir()?, url, DOWNLOAD_BACKOFF, accept)
+    let dir = plugin_cache_dir()?;
+    download_plugin_in(&dir, downloads, label, url, DOWNLOAD_BACKOFF, accept)
 }
 
 /// The wait before each retry of a plugin download that failed transiently
@@ -782,6 +797,8 @@ const DOWNLOAD_BACKOFF: &[std::time::Duration] = &[
 #[cfg(unix)]
 fn download_plugin_in(
     dir: &std::path::Path,
+    downloads: &hfetch::progress::DownloadUi,
+    label: &str,
     url: &str,
     backoff: &[std::time::Duration],
     accept: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
@@ -806,7 +823,11 @@ fn download_plugin_in(
     // Download to a temp path then rename so a partial download is never seen as
     // a usable binary by a concurrent run.
     let tmp = dir.join(format!(".{name}.download"));
-    if let Err(err) = download_retrying(url, &tmp, backoff).and_then(|()| accept(&tmp)) {
+    let fetched = {
+        let dl = downloads.start(label);
+        download_retrying(&dl, url, &tmp, backoff)
+    };
+    if let Err(err) = fetched.and_then(|()| accept(&tmp)) {
         // Best effort: a leftover is truncated by the next attempt anyway.
         if let Err(rm_err) = std::fs::remove_file(&tmp) {
             tracing::debug!(path = %tmp.display(), error = %rm_err, "remove partial plugin download");
@@ -822,8 +843,10 @@ fn download_plugin_in(
 
 /// [`download_to`], tried again after each wait in `backoff` while the failure
 /// is transient. A non-transient failure (a 404, a write error) returns at once.
+/// `dl` shows the bytes of each attempt, and the wait before the next.
 #[cfg(unix)]
 fn download_retrying(
+    dl: &hfetch::progress::Download<'_>,
     url: &str,
     dest: &std::path::Path,
     backoff: &[std::time::Duration],
@@ -831,7 +854,7 @@ fn download_retrying(
     let mut waits = backoff.iter();
     let mut attempt = 1usize;
     loop {
-        let err = match download_to(url, dest) {
+        let err = match download_to(dl, url, dest) {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
@@ -841,23 +864,24 @@ fn download_retrying(
         let Some(wait) = waits.next() else {
             return Err(err.context(format!("download {url}: gave up after {attempt} attempts")));
         };
-        tracing::warn!(
-            url,
-            attempt,
-            retry_in_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
-            error = format!("{err:#}"),
-            "plugin download failed, retrying"
-        );
+        dl.retrying(attempt, *wait, &err);
         std::thread::sleep(*wait);
+        dl.restart();
         attempt += 1;
     }
 }
 
-/// Stream `url` into `dest` (created or truncated).
+/// Stream `url` into `dest` (created or truncated), counting the bytes on `dl`.
 #[cfg(unix)]
-fn download_to(url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+fn download_to(
+    dl: &hfetch::progress::Download<'_>,
+    url: &str,
+    dest: &std::path::Path,
+) -> anyhow::Result<()> {
     let f = std::fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
-    hfetch::get(url, &mut std::io::BufWriter::new(f))
+    let mut out = std::io::BufWriter::new(f);
+    hfetch::Fetcher::default()
+        .get(url, &mut dl.count(&mut out), |len| dl.set_total(len))
         .with_context(|| format!("download plugin to {}", dest.display()))?;
     Ok(())
 }
@@ -867,6 +891,7 @@ fn download_to(url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
 #[cfg(all(test, unix))]
 mod download_tests {
     use super::{download_plugin_in, parse_manifest};
+    use hfetch::progress::DownloadUi;
     use std::io::{Read, Write};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -904,9 +929,78 @@ mod download_tests {
     const NO_WAIT: &[std::time::Duration] = &[std::time::Duration::ZERO; 3];
 
     fn fetch(dir: &std::path::Path, url: &str) -> anyhow::Result<std::path::PathBuf> {
-        download_plugin_in(dir, url, NO_WAIT, |tmp| {
+        fetch_on(&DownloadUi::new(None), dir, url)
+    }
+
+    fn fetch_on(
+        ui: &DownloadUi,
+        dir: &std::path::Path,
+        url: &str,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        download_plugin_in(dir, ui, "plugin demo", url, NO_WAIT, |tmp| {
             parse_manifest(&std::fs::read(tmp)?, None, url).map(drop)
         })
+    }
+
+    /// A terminal stand-in: everything drawn, readable afterwards.
+    #[derive(Clone, Default)]
+    struct Screen(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for Screen {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Screen {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("screen")).into_owned()
+        }
+    }
+
+    /// A download is on the line while it runs, a retry says why and when, and
+    /// the line is gone once loading ends.
+    #[test]
+    fn a_download_shows_on_the_line_and_is_wiped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, _served) = serve(vec![
+            ("503 Service Unavailable", "busy"),
+            ("200 OK", MANIFEST),
+        ]);
+        let screen = Screen::default();
+        let ui = DownloadUi::new(Some(Box::new(screen.clone())));
+        fetch_on(&ui, dir.path(), &url).expect("loads after retrying");
+        drop(ui);
+
+        let text = screen.text();
+        assert!(text.contains("downloading plugin demo"), "{text:?}");
+        assert!(text.contains("HTTP 503, retrying in 0s"), "{text:?}");
+        assert!(
+            text.ends_with("\r\x1b[K"),
+            "the line must be wiped: {text:?}"
+        );
+    }
+
+    /// A plugin already in the cache is not downloaded, and nothing is drawn.
+    #[test]
+    fn a_cached_plugin_draws_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, served) = serve(vec![("200 OK", MANIFEST)]);
+        fetch(dir.path(), &url).expect("loads");
+
+        let screen = Screen::default();
+        let ui = DownloadUi::new(Some(Box::new(screen.clone())));
+        fetch_on(&ui, dir.path(), &url).expect("cached");
+        drop(ui);
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        assert_eq!(screen.text(), "");
     }
 
     fn cached_files(dir: &std::path::Path) -> Vec<String> {
@@ -1445,7 +1539,8 @@ mod tests {
         let manifest = dir.path().join("types-plugin.json");
         std::fs::write(&manifest, br#"{"name": "types", "artifacts": []}"#).expect("write");
         let src = super::config_yaml::PluginIdentifier::Path(manifest.display().to_string());
-        let err = super::resolve_manifest_dylib(&src, None, dir.path())
+        let downloads = hfetch::progress::DownloadUi::new(None);
+        let err = super::resolve_manifest_dylib(&src, None, dir.path(), &downloads)
             .err()
             .expect("types is reserved");
         assert_eq!(

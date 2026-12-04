@@ -287,13 +287,9 @@ fn download_url(tag: &str, flavour: &str, os: &str, arch: &str) -> String {
 mod imp {
     use super::{UPGRADED_ENV, binary_name, download_url, host_os_arch};
     use anyhow::{Context, anyhow};
-    use std::io::{IsTerminal, Write};
+    use std::io::Write;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::thread::JoinHandle;
-    use std::time::Duration;
 
     /// `~/.heph/versions/<tag>/` — where downloaded release binaries are cached,
     /// shared across workspaces (a pinned version is workspace-independent).
@@ -327,133 +323,14 @@ mod imp {
         install_atomic(&dir, &dest, |w| download_with_ui(&url, tag, w))?;
         Ok(dest)
     }
-
-    /// Download `tag`'s binary, surfacing progress in the mode that fits the caller.
-    ///
-    /// - **Interactive** (stderr is a tty): a live spinner + byte progress on a
-    ///   single stderr line, cleared completely on completion so no trace of the
-    ///   upgrade is left behind.
-    /// - **Non-interactive** (piped/CI logs): a single `tracing::info!` line, as
-    ///   before — no cursor tricks that would garble a log file.
+    /// Download `tag`'s binary. On a terminal a line on stderr tracks the bytes
+    /// and is wiped once the download ends, so nothing of the upgrade is left
+    /// on screen; otherwise one log line says what is downloading.
     fn download_with_ui(url: &str, tag: &str, out: &mut (dyn Write + Send)) -> anyhow::Result<()> {
-        if !std::io::stderr().is_terminal() {
-            tracing::info!("downloading heph {tag}");
-            return download(url, out, None);
-        }
-        let progress = Arc::new(Progress::default());
-        let spinner = spawn_spinner(tag.to_string(), Arc::clone(&progress));
-        let result = download(url, out, Some(Arc::clone(&progress)));
-        // Stop the spinner and let it wipe its line before we hand control back.
-        progress.done.store(true, Ordering::SeqCst);
-        drop(spinner.join());
-        result
-    }
-
-    /// Live download progress shared between the fetch thread (writer) and the
-    /// spinner thread (reader). `total` is 0 until the response headers arrive.
-    #[derive(Default)]
-    struct Progress {
-        downloaded: AtomicU64,
-        total: AtomicU64,
-        done: AtomicBool,
-    }
-
-    const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-    /// Redraw the spinner line on stderr until `progress.done`, then clear it
-    /// entirely (leaving no "upgraded" residue). Runs on its own thread so the
-    /// blocking download can stream on another.
-    fn spawn_spinner(tag: String, progress: Arc<Progress>) -> JoinHandle<()> {
-        std::thread::spawn(move || {
-            let mut err = std::io::stderr();
-            let mut frame = 0usize;
-            while !progress.done.load(Ordering::SeqCst) {
-                let glyph = SPINNER_FRAMES
-                    .get(frame % SPINNER_FRAMES.len())
-                    .unwrap_or(&"");
-                frame = frame.wrapping_add(1);
-                let line = progress_line(
-                    glyph,
-                    &tag,
-                    progress.downloaded.load(Ordering::Relaxed),
-                    progress.total.load(Ordering::Relaxed),
-                );
-                // `\r` + `\x1b[K` overwrites the current line each tick.
-                drop(write!(err, "\r{line}\x1b[K"));
-                drop(err.flush());
-                std::thread::sleep(Duration::from_millis(80));
-            }
-            // Wipe the line so nothing about the upgrade remains on screen.
-            drop(write!(err, "\r\x1b[K"));
-            drop(err.flush());
-        })
-    }
-
-    /// The spinner's text (no cursor codes): `⠹ downloading heph v1.2.3 3.1/8.0 MiB`,
-    /// dropping the total while it is still unknown.
-    fn progress_line(glyph: &str, tag: &str, downloaded: u64, total: u64) -> String {
-        if total > 0 {
-            format!(
-                "{glyph} downloading heph {tag} {}/{}",
-                fmt_bytes(downloaded),
-                fmt_bytes(total)
-            )
-        } else {
-            format!("{glyph} downloading heph {tag} {}", fmt_bytes(downloaded))
-        }
-    }
-
-    /// Human-readable byte count for the progress line.
-    fn fmt_bytes(n: u64) -> String {
-        const KIB: f64 = 1024.0;
-        const MIB: f64 = 1024.0 * 1024.0;
-        let bytes = n as f64;
-        if bytes >= MIB {
-            format!("{:.1} MiB", bytes / MIB)
-        } else if bytes >= KIB {
-            format!("{:.0} KiB", bytes / KIB)
-        } else {
-            format!("{n} B")
-        }
-    }
-
-    /// Stream `url` into `out`, so `progress` (when present) tracks bytes as
-    /// they arrive.
-    fn download(
-        url: &str,
-        out: &mut (dyn Write + Send),
-        progress: Option<Arc<Progress>>,
-    ) -> anyhow::Result<()> {
-        let mut sink = ProgressSink {
-            out,
-            progress: progress.as_deref(),
-        };
-        hfetch::Fetcher::default().get(url, &mut sink, |len| {
-            if let Some(p) = progress.as_deref() {
-                p.total.store(len, Ordering::Relaxed);
-            }
-        })?;
+        let ui = hfetch::progress::DownloadUi::stderr();
+        let dl = ui.start(format!("heph {tag}"));
+        hfetch::Fetcher::default().get(url, &mut dl.count(out), |len| dl.set_total(len))?;
         Ok(())
-    }
-
-    /// Passes the body on to `out`, counting bytes into `progress` as they land.
-    struct ProgressSink<'a> {
-        out: &'a mut (dyn Write + Send),
-        progress: Option<&'a Progress>,
-    }
-
-    impl Write for ProgressSink<'_> {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            let n = self.out.write(data)?;
-            if let Some(p) = self.progress {
-                p.downloaded.fetch_add(n as u64, Ordering::Relaxed);
-            }
-            Ok(n)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            self.out.flush()
-        }
     }
 
     /// Stream the binary through `write` into a temp file, mark it executable,
@@ -504,7 +381,7 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        use super::{fmt_bytes, install_atomic, progress_line};
+        use super::install_atomic;
         use std::io::Write;
 
         fn write_script(w: &mut (dyn Write + Send)) -> anyhow::Result<()> {
@@ -580,30 +457,6 @@ mod imp {
             install_atomic(dir.path(), &dest, write_script).expect("retry");
             let out = std::process::Command::new(&dest).output().expect("exec");
             assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
-        }
-
-        #[test]
-        fn fmt_bytes_scales_by_unit() {
-            assert_eq!(fmt_bytes(512), "512 B");
-            assert_eq!(fmt_bytes(2048), "2 KiB");
-            assert_eq!(fmt_bytes(3 * 1024 * 1024 + 100 * 1024), "3.1 MiB");
-        }
-
-        #[test]
-        fn progress_line_includes_total_when_known() {
-            assert_eq!(
-                progress_line("⠹", "v1.2.3", 1024 * 1024, 8 * 1024 * 1024),
-                "⠹ downloading heph v1.2.3 1.0 MiB/8.0 MiB"
-            );
-        }
-
-        #[test]
-        fn progress_line_drops_total_while_unknown() {
-            // total == 0 means Content-Length was absent; show only what arrived.
-            assert_eq!(
-                progress_line("⠋", "v2.0.0", 4096, 0),
-                "⠋ downloading heph v2.0.0 4 KiB"
-            );
         }
     }
 }
