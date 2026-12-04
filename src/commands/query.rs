@@ -71,10 +71,11 @@ pub struct QueryRow {
     driver: Option<String>,
     /// Its declared inputs (`//pkg:name`, with an output group or filters
     /// when it names any), in the order the def declares them; null under
-    /// --candidates.
+    /// --candidates and for a family the address leaves unbound.
     #[record(resolved)]
     deps: Option<Vec<TargetAddr>>,
-    /// Its input hash, the key of its cache entry; null under --candidates.
+    /// Its input hash, the key of its cache entry; null under --candidates
+    /// and for a family the address leaves unbound.
     #[record(built)]
     hashin: Option<String>,
 }
@@ -83,7 +84,9 @@ pub struct QueryRow {
 /// from the selection.
 #[derive(Debug, Clone, Copy)]
 struct Wants {
-    /// `labels` or `driver`: the spec, already resolved by plain `query`.
+    /// Any field read from the target: the spec, already resolved by plain
+    /// `query`, carries `labels` and `driver`, and says whether `deps` and
+    /// `hashin` exist (a family the address leaves unbound has neither).
     spec: bool,
     labels: bool,
     driver: bool,
@@ -97,12 +100,14 @@ impl Wants {
         let wants = |field| !candidates && out.wants(field);
         let labels = wants(QueryRow::LABELS);
         let driver = wants(QueryRow::DRIVER);
+        let deps = wants(QueryRow::DEPS);
+        let hashin = wants(QueryRow::HASHIN);
         Self {
-            spec: labels || driver,
+            spec: labels || driver || deps || hashin,
             labels,
             driver,
-            deps: wants(QueryRow::DEPS),
-            hashin: wants(QueryRow::HASHIN),
+            deps,
+            hashin,
         }
     }
 }
@@ -120,7 +125,14 @@ async fn query_row(
     } else {
         None
     };
-    let deps = if wants.deps {
+    // A family `addr` does not bind has no def and no hash: both are null
+    // for it rather than its refusal failing the whole query.
+    let family = spec.as_ref().is_some_and(|s| {
+        s.meta
+            .as_ref()
+            .is_some_and(|m| !m.unbound_params(&addr).is_empty())
+    });
+    let deps = if wants.deps && !family {
         let def = Arc::clone(&engine).get_def(rs.clone(), &addr).await?;
         Some(
             def.target_def
@@ -132,7 +144,7 @@ async fn query_row(
     } else {
         None
     };
-    let hashin = if wants.hashin {
+    let hashin = if wants.hashin && !family {
         Some(engine.meta(rs, &addr).await?.hashin)
     } else {
         None
