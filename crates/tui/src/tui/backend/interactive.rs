@@ -22,6 +22,8 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
 
+use super::bell::{BEL, Bell, Ring};
+use super::notify::Notify;
 use super::select::{Action, Selection};
 use crate::tui::app::{App, AppContext, Control, Decide, MouseInput, ScreenKey, TUIAppView};
 use crate::tui::dashboard::WHEEL_ROWS;
@@ -546,6 +548,9 @@ pub async fn run<A: App + 'static>(
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut spinner_idx: usize = 0;
+    let mut bell = Bell::default();
+    // Read once: the terminal does not change under a run.
+    let notify = Notify::from_env(|k| std::env::var_os(k));
     let mut paused = false;
     // A resume received but not yet carried out. Rebuilding the viewport costs a
     // cursor query, one terminal round-trip, so the resume waits for the next
@@ -954,6 +959,25 @@ pub async fn run<A: App + 'static>(
                 // The approval view's flash, and a request that left the
                 // queue: either can close it, so before the check below.
                 view.advance(now_unix_ms());
+                // A request that joined the run's approval queue rings the
+                // bell, its first ring with a desktop notification naming
+                // it. After the paused early-out: the terminal is the
+                // child's then, and a request queued meanwhile rings on
+                // resume. Between frames, so the byte lands outside one.
+                let alert = view.take_approval_bell();
+                let out = match bell.tick(alert.is_some(), Instant::now()) {
+                    Ring::Quiet => None,
+                    Ring::First => alert.map(|a| {
+                        let mut out = notify.sequence(&a);
+                        out.extend_from_slice(BEL);
+                        out
+                    }),
+                    Ring::Second => Some(BEL.to_vec()),
+                };
+                if let Some(out) = out {
+                    let mut err = io::stderr().lock();
+                    drop(err.write_all(&out).and_then(|()| err.flush()));
+                }
                 // The view opened or closed its full screen.
                 if view.full_screen() != full.is_some() {
                     if full.take().is_some() {

@@ -11,7 +11,7 @@ use tokio::sync::oneshot::error::TryRecvError;
 use super::TuiProgressView;
 use super::test_events::{T0, at, start};
 use crate::tui::app::{Decide, TUIAppView};
-use crate::tui::approval::{ApprovalCenter, ApprovalNoticeView, ApprovalTicket};
+use crate::tui::approval::{ApprovalAlert, ApprovalCenter, ApprovalNoticeView, ApprovalTicket};
 use crate::tui::dashboard::Tab;
 use crate::tui::dashboard::approval::{FLASH_HINT, FLASH_MS, LOCKOUT_MS, test_store};
 use crate::tui::session::ApprovalStanding;
@@ -171,6 +171,64 @@ fn approve_armed_after_delay() {
     v.back_to_main();
     assert!(!v.in_approval_view() && !v.full_screen());
     assert!(pending(&mut c), "Esc leaves it pending");
+}
+
+/// The run's view alerts once per request that joins its queue, naming the
+/// newest and how many are pending: not again while it is pending, once for
+/// several queued between two asks, never for a decision, a request
+/// cancelled before it was asked about, or one a standing Y decided before
+/// it queued; and again for a request that joins later.
+#[test]
+fn a_request_joining_the_queue_rings_the_bell() {
+    let center = ApprovalCenter::new();
+    let mut v = view(&center);
+    let alert = |addr: &str, pending| {
+        Some(ApprovalAlert {
+            addr: addr.to_owned(),
+            pending,
+        })
+    };
+    assert_eq!(v.take_approval_bell(), None, "nothing pending");
+
+    let build = center.build();
+    let one = center.request(&build, "//p:one".into(), Vec::new());
+    assert_eq!(v.take_approval_bell(), alert("//p:one", 1), "the first");
+    assert_eq!(v.take_approval_bell(), None, "still pending: it has rung");
+
+    let two = center.request(&build, "//p:two".into(), Vec::new());
+    let _three = center.request(&build, "//p:three".into(), Vec::new());
+    assert_eq!(
+        v.take_approval_bell(),
+        alert("//p:three", 3),
+        "two queued between asks: the newest"
+    );
+    assert_eq!(v.take_approval_bell(), None, "both have rung");
+
+    drop(center.request(&build, "//p:gone".into(), Vec::new()));
+    assert_eq!(
+        v.take_approval_bell(),
+        None,
+        "cancelled before it was asked about"
+    );
+
+    assert!(center.respond(one.seq, true, Vec::new()).is_some());
+    assert_eq!(v.take_approval_bell(), None, "a decision");
+
+    drop(center.set_standing(two.seq, ApprovalStanding::Approve));
+    let _four = center.request(&build, "//p:four".into(), Vec::new());
+    assert_eq!(
+        v.take_approval_bell(),
+        None,
+        "decided by Y before it queued"
+    );
+
+    drop(build);
+    let _five = center.request(&center.build(), "//p:five".into(), Vec::new());
+    assert_eq!(
+        v.take_approval_bell(),
+        alert("//p:five", 1),
+        "a request in a later build"
+    );
 }
 
 /// With a request pending, no decision key decides on the line, the

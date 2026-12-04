@@ -430,7 +430,7 @@ fn gated_build(gate: &std::path::Path) -> String {
 struct Gated {
     pty: common::pty::Pty,
     gate: std::path::PathBuf,
-    _ws: common::Workspace,
+    ws: common::Workspace,
 }
 
 impl Gated {
@@ -469,7 +469,7 @@ impl Gated {
         ws.write("pkg/BUILD", &build(&gate)).expect("write BUILD");
         let script = format!("{prelude}exec \"$HEPH\" {args}");
         let pty = common::pty::Pty::script_at_cursor(&dist, ws.root(), &script, env);
-        Self { pty, gate, _ws: ws }
+        Self { pty, gate, ws }
     }
 
     /// Play `steps`; the snapshots they took, by name.
@@ -2269,6 +2269,125 @@ fn held_keys_decide_nothing() {
             .any(|l| l.contains("✗ rejected //pkg:two · by standing rejection (N)")),
         "no rejection line for //pkg:two: {lines:?}"
     );
+}
+
+/// Longer than the gap between a request's two rings.
+const BELL_SETTLE: Duration = Duration::from_millis(600);
+
+/// `heph session attach <arg>` on a terminal of its own, with the run's
+/// `HOME`, drawing its first frame.
+fn attach(g: &Gated, home: &str, arg: &str) -> common::pty::Pty {
+    let pty = common::pty::Pty::spawn(
+        &Dist::locate(),
+        g.ws.root(),
+        &["session", "attach", arg],
+        &[("HOME", home)],
+    );
+    common::wait_until("the attached TUI to engage", DEADLINE, || {
+        pty.dsr_queries() > 0
+    });
+    pty
+}
+
+/// A viewer's terminal neither rang nor got a notification.
+fn assert_silent(pty: &common::pty::Pty, who: &str) {
+    assert_eq!(
+        (pty.bells(), pty.notifications()),
+        (0, Vec::<String>::new()),
+        "{who} alerted\n{}",
+        pty.seen()
+    );
+}
+
+/// What the run's terminal is told for `//pkg:one`, then `//pkg:two`.
+const NOTIFIED: [&str; 2] = [
+    "heph: approval required: //pkg:one",
+    "heph: approval required: //pkg:two · 2 pending",
+];
+
+/// Each request that joins the run's approval queue rings the run's
+/// terminal twice, the first ring with a desktop notification naming it
+/// (OSC 9 here: the harness's terminal is no kitty, Ghostty or WezTerm);
+/// one still pending alerts no more, a notice carrying a bell byte rings
+/// nothing as it is read, nor does a request a standing Y decides. A
+/// terminal attached to the session while it runs shows the prompt and
+/// neither rings nor notifies, and neither does one replaying it once it
+/// is over.
+#[test]
+fn approval_requests_ring_only_the_run_terminal() {
+    // One HOME for the run and its viewers: where sessions are recorded.
+    let home_dir = tempfile::tempdir().expect("home");
+    let home = home_dir.path().to_str().expect("utf-8 home").to_owned();
+    let mut g = Gated::start_build(approval_build, "", &[("HOME", &home)], "//pkg:sum");
+    g.pty.wait_screen("//pkg:one alone", DEADLINE, |s| {
+        prompted_for(s, "//pkg:one", " · enter to review")
+    });
+    common::wait_until("//pkg:one's two rings", DEADLINE, || g.pty.bells() >= 2);
+    g.pty.wait_screen("//pkg:two behind it", DEADLINE, |s| {
+        prompted_for(s, "//pkg:one", " · 2 pending")
+    });
+    common::wait_until("//pkg:two's two rings", DEADLINE, || g.pty.bells() >= 4);
+    std::thread::sleep(BELL_SETTLE);
+    assert_eq!(g.pty.bells(), 4, "two rings per request\n{}", g.pty.seen());
+    assert_eq!(g.pty.notifications(), NOTIFIED, "one per request");
+
+    // `exec` made the shell heph: the PTY's child is the run.
+    let mut live = attach(&g, &home, &g.pty.pid().to_string());
+    live.wait_screen("the viewer's prompt", DEADLINE, |s| {
+        rows_of(s).any(|r| {
+            r.contains("approval required: //pkg:one")
+                && r.contains("decide in the terminal that runs it")
+        })
+    });
+    std::thread::sleep(BELL_SETTLE);
+    assert_silent(&live, "the viewer");
+
+    // The notice of //pkg:one carries a bell byte: on screen, it is text.
+    g.pty.send(ENTER);
+    g.pty.wait_screen("the view, armed", DEADLINE, |s| {
+        viewing(s, "//pkg:one", "1 of 2 pending") && decision_armed(s)
+    });
+    g.pty.send(b"Y");
+    g.pty
+        .wait_screen("the line, Y standing", DEADLINE, line_auto_approving);
+    // The third asks after Y: approved as it arrives, never queued.
+    g.play(&[Step::OpenGate]);
+    assert_eq!(g.exit(), common::pty::Ended::Code(0), "{}", g.pty.seen());
+    assert_eq!(
+        g.pty.bells(),
+        4,
+        "rang after the second request\n{}",
+        g.pty.seen()
+    );
+    assert_eq!(g.pty.notifications(), NOTIFIED, "notified again");
+
+    live.send(b"q");
+    assert_eq!(
+        live.wait_exit(DEADLINE),
+        common::pty::Ended::Code(0),
+        "{}",
+        live.seen()
+    );
+    assert_silent(&live, "the viewer");
+
+    let ids: Vec<String> = std::fs::read_dir(common::session::sessions_dir(home.as_ref()))
+        .expect("the sessions dir")
+        .map(|e| {
+            e.expect("a session")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let [id] = ids.as_slice() else {
+        panic!("one session recorded: {ids:?}");
+    };
+    let mut replay = attach(&g, &home, id);
+    replay.wait_for(&format!("session {id}"), DEADLINE);
+    std::thread::sleep(BELL_SETTLE);
+    replay.send(b"q");
+    replay.wait_exit(DEADLINE);
+    assert_silent(&replay, "the replay");
 }
 
 struct Session {

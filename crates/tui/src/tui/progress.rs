@@ -1501,6 +1501,9 @@ pub struct TuiProgressView {
     /// Whether the approval glyph flashes (`✦`/`❖`). Off under reduced
     /// motion, which is `NO_COLOR` alone: there is no config key for it.
     motion: bool,
+    /// The newest approval request the bell has rung for
+    /// ([`TUIAppView::take_approval_bell`]); 0 before the first.
+    bell_through: u64,
 }
 
 /// Whose terminal a [`TuiProgressView`] draws on.
@@ -1628,6 +1631,7 @@ impl TuiProgressView {
             approval: None,
             notices: None,
             motion: std::env::var_os("NO_COLOR").is_none(),
+            bell_through: 0,
         }
     }
 
@@ -2579,6 +2583,14 @@ impl TUIAppView for TuiProgressView {
 
     fn in_approval_view(&self) -> bool {
         self.approval.is_some()
+    }
+
+    // Only the run's own queue rings: a viewer, live or over, has none
+    // (`approval_center`), and the terminal that runs the build already rang.
+    fn take_approval_bell(&mut self) -> Option<crate::tui::approval::ApprovalAlert> {
+        let (seq, alert) = self.approval_center()?.newest_since(self.bell_through)?;
+        self.bell_through = seq;
+        Some(alert)
     }
 
     fn approval_decide(&mut self, decide: crate::tui::app::Decide, now_ms: u64) {

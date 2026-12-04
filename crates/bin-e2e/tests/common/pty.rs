@@ -71,8 +71,34 @@ impl Termios {
     }
 }
 
+/// What the terminal was asked for that draws nothing, so only the
+/// emulator's callbacks see it: audible bells, and the text of each
+/// desktop notification (OSC 9, the dialect heph picks with the harness's
+/// environment).
+#[derive(Default)]
+struct Alerts {
+    bells: usize,
+    notifications: Vec<String>,
+}
+
+impl vt100::Callbacks for Alerts {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bells += 1;
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if let [b"9", text @ ..] = params {
+            let text: Vec<String> = text
+                .iter()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect();
+            self.notifications.push(text.join(";"));
+        }
+    }
+}
+
 struct Shared {
-    parser: vt100::Parser,
+    parser: vt100::Parser<Alerts>,
     /// Every screen, as rendered after each read, concatenated.
     seen: String,
     /// Every byte, in order.
@@ -181,6 +207,11 @@ impl Pty {
         cmd.env("HEPH_DISABLE_TELEMETRY", "1");
         cmd.env("RUST_BACKTRACE", "1");
         cmd.env("TERM", "xterm-256color");
+        // The emulator is the terminal, not the one the tests run in: heph
+        // picks its notification dialect from these (OSC 9 without them).
+        for var in ["TERM_PROGRAM", "KITTY_WINDOW_ID", "TMUX"] {
+            cmd.env_remove(var);
+        }
         cmd.env("HEPH", dist.heph());
         for (k, v) in env {
             cmd.env(k, v);
@@ -201,7 +232,7 @@ impl Pty {
             pair.master.take_writer().expect("take pty writer"),
         )));
         let shared = Arc::new(Mutex::new(Shared {
-            parser: parser(ROWS, COLS),
+            parser: vt100::Parser::new_with_callbacks(dim(ROWS), dim(COLS), 0, Alerts::default()),
             seen: String::new(),
             output: Vec::new(),
             dsr_queries: 0,
@@ -265,6 +296,27 @@ impl Pty {
     /// viewport asks; a run that keeps off the terminal must not.
     pub fn dsr_queries(&self) -> usize {
         self.shared.lock().expect("screen lock").dsr_queries
+    }
+
+    /// How many times the terminal rang its bell (`BEL`) so far.
+    pub fn bells(&self) -> usize {
+        self.shared
+            .lock()
+            .expect("screen lock")
+            .parser
+            .callbacks()
+            .bells
+    }
+
+    /// The text of each desktop notification (OSC 9) so far, in order.
+    pub fn notifications(&self) -> Vec<String> {
+        self.shared
+            .lock()
+            .expect("screen lock")
+            .parser
+            .callbacks()
+            .notifications
+            .clone()
     }
 
     /// Whether the terminal's cursor is visible now.
