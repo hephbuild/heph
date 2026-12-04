@@ -480,7 +480,7 @@ impl LspEngine for FakeEngine {
         let json = json!({
             "file": query.file,
             "line": query.line,
-            "rows": rows.iter().map(row_json).collect::<Vec<_>>(),
+            "rows": rows.iter().map(|r| row_json(r).expect("row json")).collect::<Vec<_>>(),
             "skipped": [],
             "with_entries": !rows.is_empty(),
             "explain": query.explain.then(|| json!({"owners": [], "targets": [], "patterns": []})),
@@ -5129,7 +5129,10 @@ fn lsp_file_targets_contract() {
         (q.file.as_str(), q.text.is_none(), q.line, q.explain),
         (TEST_FILE, true, Some(3), true)
     );
-    let expected: Vec<Value> = test_rows(&lsp).iter().map(row_json).collect();
+    let expected: Vec<Value> = test_rows(&lsp)
+        .iter()
+        .map(|r| row_json(r).expect("row json"))
+        .collect();
     assert_eq!(found["rows"], json!(expected), "{found}");
     assert_eq!(found["line"], 3);
     assert_eq!(found["rows"][1]["at"]["line"], 3, "1-based");

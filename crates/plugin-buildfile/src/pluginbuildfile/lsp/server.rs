@@ -939,7 +939,7 @@ impl Server<'_> {
             return serde_json::json!([]);
         };
         let rows = lenses.rows(&rel, Arc::from(doc.text.as_bytes()));
-        let out: Vec<lsp_types::CodeLens> = rows.iter().map(lens::code_lens).collect();
+        let out: Vec<lsp_types::CodeLens> = rows.iter().filter_map(lens::code_lens).collect();
         tracing::debug!(
             method = "codeLens",
             file = rel,

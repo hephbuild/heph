@@ -7,7 +7,11 @@ use crate::config::Options;
 use crate::driver::{DriverSchema, DriverSchemas};
 use crate::function::FunctionRegistry;
 use crate::provider::{StateSchema, TargetMeta};
+use hattach::DebugSpec;
 pub use hattach::{At, Row};
+use hmodel::htaddr::Addr;
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -154,41 +158,130 @@ impl std::error::Error for FileTargetsError {}
 /// One row as `heph inspect file --json`, `heph/fileTargets` and a lens's
 /// `heph.run` argument carry it: the one rendering, so the three cannot
 /// differ (I8). Lines are 1-based; an optional field is always present, as
-/// `null` when unset. Add fields; never change one.
-pub fn row_json(row: &Row) -> serde_json::Value {
-    let at = match &row.at {
-        At::File => serde_json::json!({
-            "kind": "file", "line": null, "end_line": null, "symbol": null,
-        }),
-        At::Line { line } => serde_json::json!({
-            "kind": "line", "line": line, "end_line": null, "symbol": null,
-        }),
-        At::Symbol {
-            line,
-            end_line,
-            symbol,
-        } => serde_json::json!({
-            "kind": "symbol", "line": line, "end_line": end_line, "symbol": &**symbol,
-        }),
-    };
-    let debug = row
-        .debug
-        .as_ref()
-        .map(|d| serde_json::json!({ "protocol": &*d.protocol, "port_param": d.port.as_str() }));
-    serde_json::json!({
-        "addr": row.addr.to_string(),
-        "target": {
-            "package": row.addr.package.as_str(),
-            "name": &row.addr.name,
-            "args": &row.addr.args,
-        },
-        "title": &*row.title,
-        "doc": &*row.doc,
-        "at": at,
-        "argv": &row.argv,
-        "cwd": row.cwd.to_string_lossy(),
-        "entrypoint": row.entrypoint,
-        "cached": row.cached,
-        "debug": debug,
-    })
+/// `null` when unset. Add fields; never change one (`inspect file`'s field
+/// snapshot pins them).
+#[derive(Debug, Clone, Serialize, output_derive::Shape)]
+pub struct RowView {
+    /// The address the row runs: the listed one, with what the row binds.
+    addr: Addr,
+    /// The address split up.
+    target: RowTarget,
+    /// The doc's title, or the target's name when it has no doc.
+    title: String,
+    /// The doc's body; empty when there is none.
+    doc: String,
+    /// Where in the file the row sits. Display only: the address alone
+    /// decides what runs (I9).
+    at: RowAt,
+    /// The command to run, ready to exec: `argv[0]` is the heph that answered.
+    argv: Vec<String>,
+    /// The directory to run it in: the workspace root.
+    cwd: String,
+    /// Whether the target is an entrypoint: it runs in the caller's
+    /// environment, so its pass is not what CI runs (E3).
+    entrypoint: bool,
+    /// Whether a run can be a cache hit; `argv` carries `--force` when it can.
+    cached: bool,
+    /// What a debugger attaches with, or null.
+    debug: Option<DebugView>,
+}
+
+/// [`RowView::target`]: the row's address split up.
+#[derive(Debug, Clone, Serialize, output_derive::Shape)]
+pub struct RowTarget {
+    package: String,
+    name: String,
+    args: BTreeMap<String, String>,
+}
+
+/// [`RowView::at`]: where the row sits in the file.
+#[derive(Debug, Clone, Serialize, output_derive::Shape)]
+pub struct RowAt {
+    kind: AtKind,
+    /// 1-based; null for a file row.
+    line: Option<u32>,
+    /// The last line of a symbol row's range (approximate: up to the line
+    /// before the entry's next match); null otherwise.
+    end_line: Option<u32>,
+    /// What the pattern captured; null unless a symbol row.
+    symbol: Option<String>,
+}
+
+/// Where a row sits: closed set, additive only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output_derive::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum AtKind {
+    File,
+    Line,
+    Symbol,
+}
+
+/// `debug = {...}`: what a client attaches with, and the param naming the
+/// port. Also `heph query --json`'s `debug` field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output_derive::Shape)]
+pub struct DebugView {
+    /// Opaque to heph (I10): the client maps it to an attach configuration.
+    pub protocol: String,
+    /// The optional param that sets the port; a debug lens adds
+    /// `--param <port_param>=N`.
+    pub port_param: String,
+}
+
+impl From<&DebugSpec> for DebugView {
+    fn from(d: &DebugSpec) -> Self {
+        Self {
+            protocol: d.protocol.to_string(),
+            port_param: d.port.as_str().to_owned(),
+        }
+    }
+}
+
+impl From<&Row> for RowView {
+    fn from(row: &Row) -> Self {
+        let at = match &row.at {
+            At::File => RowAt {
+                kind: AtKind::File,
+                line: None,
+                end_line: None,
+                symbol: None,
+            },
+            At::Line { line } => RowAt {
+                kind: AtKind::Line,
+                line: Some(*line),
+                end_line: None,
+                symbol: None,
+            },
+            At::Symbol {
+                line,
+                end_line,
+                symbol,
+            } => RowAt {
+                kind: AtKind::Symbol,
+                line: Some(*line),
+                end_line: Some(*end_line),
+                symbol: Some(symbol.to_string()),
+            },
+        };
+        Self {
+            target: RowTarget {
+                package: row.addr.package.as_str().to_owned(),
+                name: row.addr.name.clone(),
+                args: row.addr.args.clone(),
+            },
+            addr: row.addr.clone(),
+            title: row.title.to_string(),
+            doc: row.doc.to_string(),
+            at,
+            argv: row.argv.clone(),
+            cwd: row.cwd.to_string_lossy().into_owned(),
+            entrypoint: row.entrypoint,
+            cached: row.cached,
+            debug: row.debug.as_ref().map(DebugView::from),
+        }
+    }
+}
+
+/// `row` as JSON, through [`RowView`]: a lens's `heph.run` argument.
+pub fn row_json(row: &Row) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(RowView::from(row))
 }
