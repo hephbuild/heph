@@ -118,12 +118,17 @@ impl EProvider for Provider {
                 .filter(|t| t.addr.package == req.package)
                 // The spec is right here, so its labels and driver are known.
                 // `has_codegen` is the driver's `parse` to decide: unknown.
+                // `get` never answers meta, so no target is a family or
+                // attached to a file: a selection need not resolve one to
+                // learn it.
                 .map(|t| {
                     Ok(ListResponse::with_facts(
                         t.addr.clone(),
                         ListedFacts::default()
                             .with_labels(t.labels.iter().cloned())
-                            .with_driver(t.driver.as_str()),
+                            .with_driver(t.driver.as_str())
+                            .with_attach_hint(std::iter::empty::<String>())
+                            .with_family(false),
                     ))
                 })
                 .collect();
