@@ -11,6 +11,8 @@
 //! offers only the total bound, so the blocking entry points ([`Fetcher::get`],
 //! [`get`], [`get_sha256`]) run that same future on a runtime of their own.
 
+pub mod progress;
+
 use std::future::Future;
 use std::io::{Read, Write};
 use std::time::Duration;

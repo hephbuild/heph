@@ -2112,6 +2112,7 @@ dependencies = [
  "reqwest",
  "sha2 0.11.1",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
