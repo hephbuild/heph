@@ -58,6 +58,9 @@ fn skip_message(s: &Skipped) -> String {
             "{}: its attach hint is unknown, and the first {cap} such targets were resolved",
             addr.format()
         ),
+        Skipped::RowsTruncated { kept } => {
+            format!("too many rows over every target: the first {kept} are kept")
+        }
         Skipped::Scan { addr, skip } => {
             let what = match skip {
                 ScanSkip::FileTooLarge { size } => {

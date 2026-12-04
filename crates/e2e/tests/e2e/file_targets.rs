@@ -356,6 +356,49 @@ target(name = "suite", driver = "bash", run = "echo s > $OUT", out = "s", attach
     Ok(())
 }
 
+/// The scan caps each pattern's matches, not their sum over the targets
+/// sharing them: two targets over 6,000 matches would be 12,000 rows. The
+/// call builds the first `MAX_ROWS`, skips the rest once as
+/// `rows_truncated`, and `--explain` still counts each target's every row.
+#[tokio::test]
+async fn rows_truncated_over_every_target() -> anyhow::Result<()> {
+    const MATCHES: usize = 6_000;
+    const { assert!(MATCHES <= hattach::MAX_MATCHES && 2 * MATCHES > heph::engine::MAX_ROWS) };
+    let ws = Workspace::new();
+    let target = |name: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "bash", run = "echo ${{param:test}} > $OUT", out = "r",
+    params = {{"test": heph.core.param()}},
+    attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])
+"#
+        )
+    };
+    ws.write_build_file("p", &format!("{}{}", target("a"), target("b")));
+    let text: String = (0..MATCHES)
+        .map(|i| format!("func Test{i}(t *testing.T) {{}}\n"))
+        .collect();
+    ws.write_file("p/a_test.go", &text);
+
+    let ft = resolve(&ws.engine, "p/a_test.go", None, None).await?;
+    assert_eq!(ft.rows.len(), heph::engine::MAX_ROWS);
+    assert!(
+        matches!(
+            ft.skipped.as_slice(),
+            [Skipped::RowsTruncated { kept }] if *kept == heph::engine::MAX_ROWS
+        ),
+        "{:?}",
+        ft.skipped
+    );
+    for addr in ["//p:a", "//p:b"] {
+        assert_eq!(
+            reason(&ft, addr),
+            Some(ExplainReason::Attached { rows: MATCHES }),
+            "{addr}"
+        );
+    }
+    Ok(())
+}
+
 /// BUILD evaluation, a query over `//...` and a run over `//...` never scan
 /// a file for `attach` (I5); `file_targets` on a file with a pattern entry
 /// does.
