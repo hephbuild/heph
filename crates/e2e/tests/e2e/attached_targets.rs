@@ -1164,3 +1164,46 @@ async fn parse_request_never_carries_meta() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `FAMILIES` without the target that depends on the family, which a
+/// selection would build.
+fn families_without_user() -> String {
+    FAMILIES
+        .lines()
+        .filter(|l| !l.contains(r#"name = "user""#))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A selection skips families on the listed `family` fact, but reconciles a
+/// package's listings only where one of them says `family: true`: a package
+/// of plain targets, all listed `family: false`, costs no reconcile on a
+/// warm run (board r1 feature-quality 1).
+#[tokio::test]
+async fn family_skip_reconciles_only_where_a_family_is_listed() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "plain",
+        r#"
+target(name = "a", driver = "bash", run = "echo a > $OUT", out = "a.txt")
+target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt")
+"#,
+    );
+    ws.write_build_file("p", &families_without_user());
+    let e = &ws.engine;
+    for m in [
+        Matcher::Package("plain".into()),
+        Matcher::PackagePrefix("plain".into()),
+    ] {
+        let (res, _) = run_drain_events(e, &m).await;
+        let batch = res?;
+        assert!(batch.errors.is_empty(), "{m:?}: {:?}", batch.errors);
+        assert_eq!(batch.families_skipped, 0, "{m:?}");
+    }
+    assert_eq!(e.listing_merges(), 0, "no listing said family: true");
+
+    let (res, _) = run_drain_events(e, &Matcher::Package("p".into())).await;
+    assert_eq!(res?.families_skipped, 1);
+    assert_eq!(e.listing_merges(), 1, "the family's package is reconciled");
+    Ok(())
+}

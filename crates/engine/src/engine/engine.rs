@@ -236,6 +236,10 @@ pub struct Engine {
     /// [`set_codegen_written_hook`](Self::set_codegen_written_hook).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) codegen_written_hook: Option<CodegenWrittenHook>,
+    /// Test-only: package listings reconciled by walks
+    /// ([`listing_merges`](Self::listing_merges)).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) listing_merges: std::sync::atomic::AtomicU64,
     /// Shared cross-run filesystem-walk cache (separate `fswalk.db`), handed to
     /// tree-walking plugins via [`PluginInit`].
     pub(crate) walker: Arc<hwalk::CachedWalker>,
@@ -972,6 +976,8 @@ impl Engine {
             sqlite_writer_gate,
             #[cfg(any(test, feature = "test-support"))]
             codegen_written_hook: None,
+            #[cfg(any(test, feature = "test-support"))]
+            listing_merges: std::sync::atomic::AtomicU64::new(0),
             walker,
             codegen_index,
             codegen_index_opened: tokio::sync::OnceCell::new(),
