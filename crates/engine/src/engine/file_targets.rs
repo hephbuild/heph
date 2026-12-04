@@ -66,6 +66,10 @@ pub struct FileTargets {
     pub skipped: Vec<Skipped>,
     /// How many targets in the owner packages have attach entries, attached
     /// to this file or not: what an empty result's one-line summary counts.
+    /// A target whose listing gave its attach hint counts by that hint,
+    /// unless its `get` answered that it does not exist; one whose `get`
+    /// failed still counts. A target listed without a hint counts once its
+    /// `get` shows entries.
     pub with_entries: usize,
     /// With `explain`: why each target did or did not attach.
     pub explain: Option<Explain>,
@@ -146,6 +150,9 @@ pub enum ExplainReason {
     FactsUnknownCap,
     /// Its `get` or def failed (see `skipped`).
     GetFailed,
+    /// Listed, and its `get` (or, for a family, its first row's) answered
+    /// that it does not exist: a listing is a candidate set.
+    NotFound,
 }
 
 impl ExplainReason {
@@ -157,6 +164,7 @@ impl ExplainReason {
             Self::NoAttachEntries => "no_attach_entries",
             Self::FactsUnknownCap => "facts_unknown_cap",
             Self::GetFailed => "get_failed",
+            Self::NotFound => "not_found",
         }
     }
 }
@@ -336,8 +344,15 @@ impl Engine {
         for (cand, res) in cands.iter().zip(resolved) {
             let resolved = match res {
                 Ok(Some(r)) => r,
-                // Listed, and not there (a candidate set): dropped silently.
-                Ok(None) => continue,
+                // Listed, and not there (a candidate set): not a skip, and
+                // not a target with entries after all.
+                Ok(None) => {
+                    if cand.hint_known {
+                        out.with_entries = out.with_entries.saturating_sub(1);
+                    }
+                    out.explain(&cand.listed.addr, ExplainReason::NotFound);
+                    continue;
+                }
                 Err(e) if is_cancellation(&rs, &e) => return Err(e),
                 Err(e) => {
                     out.skipped.push(Skipped::GetFailed {
@@ -485,7 +500,11 @@ impl Engine {
                     continue;
                 }
                 Some(Ok(Some(e))) => e,
-                Some(Ok(None)) => continue,
+                // The probed address (a family's first row) did not resolve.
+                Some(Ok(None)) => {
+                    out.explain(addr, ExplainReason::NotFound);
+                    continue;
+                }
                 Some(Err(e)) if is_cancellation(&rs, &e) => return Err(e),
                 Some(Err(e)) => {
                     out.skipped.push(Skipped::GetFailed {

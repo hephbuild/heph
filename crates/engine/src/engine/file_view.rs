@@ -117,6 +117,7 @@ pub enum ExplainCode {
     NoAttachEntries,
     FactsUnknownCap,
     GetFailed,
+    NotFound,
 }
 
 #[derive(Debug, Clone, Serialize, output::Shape)]
@@ -223,6 +224,7 @@ impl From<&Explain> for FileExplain {
                         ExplainReason::NoAttachEntries => (ExplainCode::NoAttachEntries, None),
                         ExplainReason::FactsUnknownCap => (ExplainCode::FactsUnknownCap, None),
                         ExplainReason::GetFailed => (ExplainCode::GetFailed, None),
+                        ExplainReason::NotFound => (ExplainCode::NotFound, None),
                     };
                     ExplainRow {
                         addr: t.addr.clone(),
@@ -344,6 +346,7 @@ mod tests {
             ExplainReason::NoAttachEntries,
             ExplainReason::FactsUnknownCap,
             ExplainReason::GetFailed,
+            ExplainReason::NotFound,
         ] {
             let e = Explain {
                 owners: Vec::new(),
