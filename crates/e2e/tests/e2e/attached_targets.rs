@@ -1299,3 +1299,28 @@ target(name = "named", driver = "group", deps = [query("//p:fam")])
     );
     Ok(())
 }
+
+/// `${param:…}` in a target whose driver is not registered reports the
+/// unknown driver, not a param refusal: without the driver's schema no option
+/// is deferrable, and `NotDeferrable` would blame the reference for a typo in
+/// `driver` (board r1 product-vision 5).
+#[tokio::test]
+async fn param_ref_with_unknown_driver_reports_the_driver() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"target(name = "t", driver = "nosuch", run = "echo ${param:x}", out = "o",
+    params = {"x": heph.core.param(default = "1")})"#,
+    );
+    let err = def_hash_of(&ws.engine, "//p:t")
+        .await
+        .expect_err("unknown driver");
+    let found = downcast_chain_ref::<hplugin::error::DriverNotFound>(&err)
+        .unwrap_or_else(|| panic!("not DriverNotFound: {err:#}"));
+    assert_eq!(found.driver, "nosuch");
+    assert!(
+        downcast_chain_ref::<ParamError>(&err).is_none(),
+        "a param refusal masks the driver: {err:#}"
+    );
+    Ok(())
+}

@@ -8170,10 +8170,20 @@ impl Engine {
             // A target that declares params: its args checked, `${param:…}`
             // substituted (I3, I4). One without is moved through untouched.
             // The schema lookup is the deferred walk's (`deferred_refs`).
+            // With no driver by that name no option is deferrable, so any
+            // refusal past the lookup is the unknown driver's, said as such.
+            let mut no_driver = None;
             let spec = crate::engine::params::apply(spec, meta.as_deref(), |driver| {
-                self.drivers_by_name.get(driver).map(|d| d.driver.schema())
+                let schema = self.drivers_by_name.get(driver).map(|d| d.driver.schema());
+                if schema.is_none() {
+                    no_driver = Some(driver.to_owned());
+                }
+                schema
             })
-            .map_err(crate::engine::params::refused)?;
+            .map_err(|e| match no_driver.take() {
+                Some(driver) => self.driver_not_found(&driver),
+                None => crate::engine::params::refused(e),
+            })?;
 
             return anyhow::Ok(Arc::new(EngineTargetSpec {
                 spec: Arc::new(spec),
