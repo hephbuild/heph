@@ -46,6 +46,15 @@ impl PackageScan {
         }
         any
     }
+
+    /// The scan's skips as `(provider, error)`, taken out of it: for a
+    /// caller that reports them itself rather than into a walk's [`Gaps`].
+    pub(super) fn take_skips(&mut self) -> Vec<(String, anyhow::Error)> {
+        self.skipped
+            .drain(..)
+            .map(|s| (s.provider, s.error))
+            .collect()
+    }
 }
 
 /// End a package walk that is failing: flag it as abandoning, which ends the

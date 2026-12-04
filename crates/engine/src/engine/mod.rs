@@ -34,6 +34,10 @@ pub mod credential_store;
 mod cwd;
 pub mod deferred;
 pub mod discovery;
+pub mod file_targets;
+pub use file_targets::{
+    Explain, ExplainReason, ExplainTarget, FileTargets, FileTargetsRefused, PatternCount, Skipped,
+};
 pub mod params;
 pub use discovery::{Discovery, Gaps};
 pub use hplugin::error::FamilyUnbound;
