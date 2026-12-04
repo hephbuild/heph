@@ -184,10 +184,10 @@ It builds `--release`, so it is slow and disk-hungry on a cold tree. Don't run i
 ### What CI runs where
 
 - **Every platform** has a `Lint <os>/<arch>` and a `Test <os>/<arch>` check. `Test` runs the workspace minus `bin-e2e` and `plugingo-e2e`.
-- **`plugingo-e2e`** runs on linux/amd64: compiled once (`Go E2E build`) and run in three shards (`Go E2E k/3`), whose run counts `Go E2E count` checks against the archive. On darwin/arm64 and linux/arm64, `Test` runs two of its tests (`testmain`, `devenv_host_toolchain`) as Go smoke tests after the rest.
+- **`plugingo-e2e`** runs on linux/amd64: compiled once (`Go E2E build`) and run in three shards (`Go E2E k/3`), whose run counts `Go E2E count` checks against the archive. On darwin/arm64 and linux/arm64, `Test` runs two of its tests (`testmain`, `devenv_host_toolchain`) as Go smoke tests in the same `tst` pass: their scope keeps `plugingo-e2e`, and the `ci-go-smoke` nextest profile (`.config/nextest.toml`) filters the crate down to those two.
 - **bin-e2e** runs on all three, and gates only promotion to mainline. Artifacts reach the pre-release as each build finishes.
 
-A red `Test darwin/arm64` or `Test linux/arm64` can be the tests or the Go smoke tests; the job's step summary says which.
+A red `Test darwin/arm64` or `Test linux/arm64` can be a Go smoke test: the failing test's name says so (`plugingo-e2e::testmain`, `plugingo-e2e::devenv_host_toolchain`).
 
 ### Credentials
 

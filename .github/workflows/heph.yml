@@ -1153,10 +1153,13 @@ jobs:
   # 4,061 tests), so darwin ran nearly the whole suite anyway, and every other
   # crate went untested there.
   #
-  # darwin/arm64 and linux/arm64 then run two Go smoke tests, since the rest of
-  # `plugingo-e2e` does not run there. They carry `if: !cancelled()`, so a red
-  # test run still lets them run and report. The Summary step says which of
-  # the two failed. Lint is the `lint` job's, one leg per platform.
+  # darwin/arm64 and linux/arm64 also run two Go smoke tests, since the rest of
+  # `plugingo-e2e` does not run there: their scope keeps `plugingo-e2e`, and
+  # the `ci-go-smoke` nextest profile filters it down to those two
+  # (`.config/nextest.toml`). Inside the one `tst` pass rather than a step of
+  # their own, whose `-p plugingo-e2e` resolved features differently and so
+  # rebuilt most of the workspace before running them alone (~7 min on the
+  # macOS runner). Lint is the `lint` job's, one leg per platform.
   #
   # No macFUSE on the darwin runner: the macOS binaries weak-link libfuse, so
   # they launch with the dylib absent. `support_check` finds no macfuse.fs and
@@ -1173,10 +1176,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `tst-scope`, `nextest-profile` and `go-smoke`: linux/amd64 runs
+          # all of `plugingo-e2e` in `go_e2e`, so it drops the crate; the other
+          # two keep it and filter it to its two Go smoke tests.
           - os: linux
             arch: amd64
             runs-on: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            tst-scope: "--workspace --exclude bin-e2e --exclude plugingo-e2e"
+            nextest-profile: ci
+            go-smoke: ""
 
           # Linux ARM64 (Native). ubuntu-24.04-arm is free for public repos and
           # is the only place aarch64-linux code runs before release — the
@@ -1186,6 +1195,9 @@ jobs:
             arch: arm64
             runs-on: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            tst-scope: "--workspace --exclude bin-e2e"
+            nextest-profile: ci-go-smoke
+            go-smoke: "1"
 
           # macOS ARM64 (Apple Silicon). The runner label is the `MACOS_RUNNER`
           # repository variable, so switching between the blacksmith runner and a
@@ -1195,24 +1207,15 @@ jobs:
             arch: arm64
             runs-on: ${{ vars.MACOS_RUNNER }}
             target: aarch64-apple-darwin
+            tst-scope: "--workspace --exclude bin-e2e"
+            nextest-profile: ci-go-smoke
+            go-smoke: "1"
     steps:
       - name: Download repo
         uses: actions/download-artifact@v8
         with:
           name: repo
           path: .
-
-      # `tst` links a test binary per workspace crate; with the nix store and the
-      # heavy dep graph this can exhaust the ~14 GB ubuntu-latest root disk mid-link
-      # ("No space left on device"). Drop preinstalled toolchains this job never
-      # uses to reclaim ~15 GB before the build. Linux only (paths are linux, and
-      # the macOS runner is not disk-constrained here).
-      - name: Free disk space (linux)
-        if: matrix.os == 'linux'
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
-          df -h /
 
       - name: Setup Nix + devenv
         uses: ./.github/actions/setup-nix
@@ -1224,33 +1227,21 @@ jobs:
       - name: Test
         id: test
         shell: devenv shell bash -- -e {0}
+        # `HEPH_E2E_DEVENV_GO_SMOKE` opts `devenv_host_toolchain` in, and
+        # nothing else: `HEPH_E2E_DEVENV` would also start `crates/e2e`'s
+        # devenv suite, which CI does not run.
         env:
           RUST_BACKTRACE: "1"
-          TST_SCOPE: "--workspace --exclude bin-e2e --exclude plugingo-e2e"
+          TST_SCOPE: ${{ matrix.tst-scope }}
+          NEXTEST_PROFILE: ${{ matrix.nextest-profile }}
+          HEPH_E2E_DEVENV_GO_SMOKE: ${{ matrix.go-smoke }}
         run: tst
-
-      # The rest of `plugingo-e2e` checks heph's own Go logic (go list parsing,
-      # codegen, labels, lint rules), which is the same on every platform and
-      # runs in `go_e2e`. These two prove the Go toolchain resolves and runs on
-      # this host. Their own invocation, not part of TST_SCOPE: `--test` there
-      # would apply to every crate in the scope and drop all their other tests.
-      # `devenv_host_toolchain` skips itself unless HEPH_E2E_DEVENV is set.
-      # Not on linux/amd64, which runs all of `plugingo-e2e` in `go_e2e`.
-      - name: Go smoke tests
-        id: smoke
-        if: ${{ !cancelled() && !(matrix.os == 'linux' && matrix.arch == 'amd64') }}
-        shell: devenv shell bash -- -e {0}
-        env:
-          RUST_BACKTRACE: "1"
-          HEPH_E2E_DEVENV: "1"
-        run: cargo nextest run --locked --no-fail-fast --no-tests=fail -p plugingo-e2e --test testmain --test devenv_host_toolchain
 
       - name: Summary
         if: always()
         env:
           PLATFORM: ${{ matrix.os }}/${{ matrix.arch }}
           TESTS: ${{ steps.test.outcome }}
-          SMOKE: ${{ steps.smoke.outcome }}
         run: |
           mark() { case "$1" in success) echo "✓ passed" ;; failure) echo "✗ failed" ;; *) echo "– ${1:-not run}" ;; esac; }
           {
@@ -1259,7 +1250,6 @@ jobs:
             echo "| Step | Result |"
             echo "|---|---|"
             echo "| tests | $(mark "$TESTS") |"
-            echo "| Go smoke tests | $(mark "$SMOKE") |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Also the upload barrier, which is why it is `always()` and why every
@@ -1354,12 +1344,6 @@ jobs:
         with:
           name: repo
           path: .
-
-      - name: Free disk space (linux)
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup || true
-          df -h /
 
       - name: Setup Nix + devenv
         uses: ./.github/actions/setup-nix

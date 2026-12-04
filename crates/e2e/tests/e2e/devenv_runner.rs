@@ -29,8 +29,9 @@
 //! HEPH_E2E_DEVENV=1 cargo test -p e2e --test e2e devenv_runner::
 //! ```
 //!
-//! CI sets `HEPH_E2E_DEVENV` only for `plugingo-e2e`'s Go smoke tests, so these
-//! run locally, by hand, and nowhere else.
+//! CI never sets `HEPH_E2E_DEVENV`: its Go smoke test opts in with
+//! `HEPH_E2E_DEVENV_GO_SMOKE`, which only `plugingo-e2e` reads, so these run
+//! locally, by hand, and nowhere else.
 
 use crate::common;
 
