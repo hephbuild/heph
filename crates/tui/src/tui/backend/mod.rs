@@ -1,6 +1,7 @@
 mod bell;
 pub mod ci;
 pub mod interactive;
+mod notify;
 mod select;
 
 use crate::tui::app::App;

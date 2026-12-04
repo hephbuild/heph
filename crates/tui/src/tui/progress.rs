@@ -2587,17 +2587,10 @@ impl TUIAppView for TuiProgressView {
 
     // Only the run's own queue rings: a viewer, live or over, has none
     // (`approval_center`), and the terminal that runs the build already rang.
-    fn take_approval_bell(&mut self) -> bool {
-        let newest = self
-            .approval_center()
-            .and_then(crate::tui::approval::ApprovalCenter::newest_seq);
-        match newest {
-            Some(seq) if seq > self.bell_through => {
-                self.bell_through = seq;
-                true
-            }
-            _ => false,
-        }
+    fn take_approval_bell(&mut self) -> Option<crate::tui::approval::ApprovalAlert> {
+        let (seq, alert) = self.approval_center()?.newest_since(self.bell_through)?;
+        self.bell_through = seq;
+        Some(alert)
     }
 
     fn approval_decide(&mut self, decide: crate::tui::app::Decide, now_ms: u64) {

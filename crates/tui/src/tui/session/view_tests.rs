@@ -715,7 +715,8 @@ fn only_the_live_view_acts_on_the_run() {
     );
 }
 
-/// Only the run's own terminal rings the bell for an approval request. A
+/// Only the run's own terminal rings the bell (and posts the notification)
+/// for an approval request. A
 /// viewer of the session, attached while it runs (even one handed the run's
 /// queue) or replaying it once it is over, rings for none of the requests
 /// the session recorded, the first or one that joins while it watches.
@@ -728,7 +729,10 @@ fn only_the_live_view_rings_the_bell() {
     record_prompt(&live_feed, center.prompt());
 
     let mut live = TuiProgressView::new("run").with_approval(center.clone());
-    assert!(live.take_approval_bell(), "the run's terminal rings");
+    assert!(
+        live.take_approval_bell().is_some(),
+        "the run's terminal rings"
+    );
     // Handed the run's queue after `attached` and before it: a viewer keeps
     // neither.
     let mut attached = viewer(&live_feed, None).with_approval(center.clone());
@@ -746,7 +750,10 @@ fn only_the_live_view_rings_the_bell() {
 
     // A request joins while they watch.
     record_prompt(&live_feed, center.prompt());
-    assert!(live.take_approval_bell(), "the run's terminal rings again");
+    assert!(
+        live.take_approval_bell().is_some(),
+        "the run's terminal rings again"
+    );
     for (name, view) in [
         ("handed the queue after", &mut attached),
         ("handed the queue before", &mut handed),
@@ -755,7 +762,7 @@ fn only_the_live_view_rings_the_bell() {
         for now in [NOW, NOW + 10_000] {
             view.advance(now);
             drop(view.render_full(now, WIDTH, HEIGHT));
-            assert!(!view.take_approval_bell(), "{name} rang at {now}");
+            assert_eq!(view.take_approval_bell(), None, "{name} rang at {now}");
         }
     }
 }

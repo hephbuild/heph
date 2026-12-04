@@ -499,14 +499,14 @@ pub trait TUIAppView: Send {
         false
     }
 
-    /// Whether a request has joined this run's own approval queue since the
-    /// last call: the backend rings the terminal bell for it. A request
-    /// decided before it was queued (a standing Y/N) never joins it. A
-    /// viewer (`heph session attach`, of a live session or one that is
-    /// over) never rings: the terminal that runs the build does. Default
-    /// `false`.
-    fn take_approval_bell(&mut self) -> bool {
-        false
+    /// The newest request, if one has joined this run's own approval queue
+    /// since the last call: the backend rings the terminal bell for it, and
+    /// posts a notification naming it. A request decided before it was
+    /// queued (a standing Y/N) never joins it. A viewer (`heph session
+    /// attach`, of a live session or one that is over) never alerts: the
+    /// terminal that runs the build does. Default `None`.
+    fn take_approval_bell(&mut self) -> Option<crate::tui::approval::ApprovalAlert> {
+        None
     }
 
     /// A decision key in the approval view, pressed at `now_ms`. Dropped

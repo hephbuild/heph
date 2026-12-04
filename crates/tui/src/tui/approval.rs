@@ -239,6 +239,16 @@ pub struct ApprovalView {
     pub queued_behind: usize,
 }
 
+/// What the terminal is told when a request joins the run's queue: the
+/// newest request, and how many are pending with it. The backend rings the
+/// bell and, in a terminal that shows one, posts a notification saying so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalAlert {
+    /// As the engine queued it: untrusted until escaped.
+    pub addr: String,
+    pub pending: usize,
+}
+
 /// One pending request as a frame reads it: its number, target, notices by
 /// name and sources, and how long it has waited.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,10 +365,19 @@ impl ApprovalCenter {
         !self.lock_pruned().queue.is_empty()
     }
 
-    /// The number of the newest pending request, `None` when idle. Numbers
-    /// grow with each request, so a larger one is a request queued since.
-    pub fn newest_seq(&self) -> Option<u64> {
-        self.lock_pruned().queue.back().map(|p| p.seq)
+    /// The newest pending request and its number, if it was queued after
+    /// request `seq`: numbers grow with each request. `None` when idle, or
+    /// when nothing newer is pending (nothing is copied then).
+    pub fn newest_since(&self, seq: u64) -> Option<(u64, ApprovalAlert)> {
+        let inner = self.lock_pruned();
+        let newest = inner.queue.back().filter(|p| p.seq > seq)?;
+        Some((
+            newest.seq,
+            ApprovalAlert {
+                addr: newest.addr.clone(),
+                pending: inner.queue.len(),
+            },
+        ))
     }
 
     /// Snapshot the front request for rendering, or `None` when idle.

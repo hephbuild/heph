@@ -422,7 +422,7 @@ the only things that differ between the two:
 | --- | --- | --- |
 | Approval queue | the engine's; `y`/`n`/Enter answer it | none: the keys are inert |
 | Approval banner | shared `approval_banner`, with the keys and the `enter view` preview | the same banner from the recorded `Approval`, with no keys and no preview |
-| Approval bell | each request that joins the queue rings the terminal twice (`take_approval_bell`) | never, live or replaying a session that is over: the run's terminal rang |
+| Approval bell | each request that joins the queue rings the terminal twice, the first ring with a desktop notification naming it (`take_approval_bell`; dialects in `backend/notify.rs`) | never, live or replaying a session that is over: the run's terminal rang |
 | `q` while running | nothing (Ctrl-C cancels the run) | detaches (Ctrl-C detaches too) |
 | `q` after the end | the run has exited already | quits, with the session's exit code (Ctrl-C too) |
 | Help row | the keys | the keys, then ` · session <id> · q detach`; after the end, the ended notice leads it |
