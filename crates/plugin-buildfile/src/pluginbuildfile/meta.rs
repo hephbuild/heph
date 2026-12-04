@@ -292,6 +292,49 @@ pub(crate) fn check_param_refs(
     Ok(())
 }
 
+/// `${param:<name>}` in a driver option of `driver` that takes no deferred
+/// value, refused at the `target()` call so the author gets its location
+/// (I4); the engine checks the same rule
+/// ([`refused_outside_deferrable`](hplugin::param_ref::refused_outside_deferrable))
+/// after `get`, for every provider. Called only for a target that declares
+/// params. An empty or unregistered `driver` is left to the engine, which
+/// knows the default driver and reports an unknown one.
+pub(crate) fn check_deferrable_refs(
+    name: &str,
+    driver: &str,
+    config: &std::collections::HashMap<String, htvalue::Value>,
+    kwargs: &crate::pluginbuildfile::types::DriverKwargs,
+) -> anyhow::Result<()> {
+    if driver.is_empty() {
+        return Ok(());
+    }
+    let Some(deferrable) = kwargs.deferrable(driver) else {
+        return Ok(());
+    };
+    // Sorted, as the engine reports: the same field for the same target.
+    let mut keys: Vec<&String> = config
+        .keys()
+        .filter(|k| !deferrable.contains(k.as_str()))
+        .collect();
+    keys.sort_unstable();
+    for key in keys {
+        let reference = match hplugin::param_ref::claimed_in(key) {
+            Some(r) => Some((key.clone(), r.to_owned())),
+            None => config
+                .get(key)
+                .and_then(|v| hplugin::param_ref::refused_outside_deferrable(v, key)),
+        };
+        if let Some((at, r)) = reference {
+            anyhow::bail!(
+                "target {name:?}: `{at}` holds `{r}`, and a param can only be substituted into \
+                 a driver option that takes deferred values; `{key}` of driver `{driver}` \
+                 shapes the target"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The first string in `v` that holds a `${param:` reference.
 fn param_ref_in(v: &htvalue::Value) -> Option<&str> {
     match v {
