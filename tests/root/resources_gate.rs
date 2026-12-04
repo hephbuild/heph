@@ -13,6 +13,7 @@
 //! `declared_resources_reach_the_def…` test checks the value; this checks no
 //! driver was left out.
 
+use super::cache_tier_gate::non_test;
 use super::execrunner_gate::{repo_root, rust_files, workspace_members};
 
 /// Files whose `parse` builds a def that deliberately declares nothing.
@@ -25,14 +26,12 @@ const EXEMPT: &[(&str, &str)] = &[
         "crates/builtins/src/pluginscratch/mod.rs",
         "a scratch names a directory the engine's scratch store manages; it runs no work",
     ),
+    (
+        "crates/plugin-buildfile/src/pluginbuildfile/checks/drivers.rs",
+        "the provider generates the BUILD-file checks and writes no `resources` into their \
+         spec: there is no declaration to carry, and they admit at the engine's default",
+    ),
 ];
-
-/// The part of `text` before its first `#[cfg(test)]`: the tests of a file
-/// build defs of their own, and a mention there is not the driver's.
-fn non_test(text: &str) -> &str {
-    text.split_once("#[cfg(test)]")
-        .map_or(text, |(code, _)| code)
-}
 
 /// Whether `code` builds a driver's parse response around a `TargetDef`.
 fn builds_a_def(code: &str) -> bool {
@@ -63,8 +62,10 @@ fn every_driver_parse_carries_resources() {
             let Ok(text) = std::fs::read_to_string(&file) else {
                 continue;
             };
+            // A file's tests build defs of their own, and a mention there is
+            // not the driver's.
             let code = non_test(&text);
-            if !builds_a_def(code) {
+            if !builds_a_def(&code) {
                 continue;
             }
             let rel = file
@@ -76,7 +77,7 @@ fn every_driver_parse_carries_resources() {
                 continue;
             }
             drivers += 1;
-            if !sets_resources(code) {
+            if !sets_resources(&code) {
                 offenders.push(rel);
             }
         }
@@ -108,7 +109,7 @@ fn the_exemptions_are_current() {
             .unwrap_or_else(|e| panic!("exempt file {path} ({why}): {e}"));
         let code = non_test(&text);
         assert!(
-            builds_a_def(code) && !sets_resources(code),
+            builds_a_def(&code) && !sets_resources(&code),
             "{path} is exempt ({why}) but no longer needs to be: drop it from EXEMPT"
         );
     }
@@ -153,7 +154,7 @@ fn nothing_sets_gomaxprocs_or_gomemlimit() {
                 continue;
             };
             scanned += 1;
-            let knobs = sets_a_go_knob(non_test(&text));
+            let knobs = sets_a_go_knob(&non_test(&text));
             if !knobs.is_empty() {
                 let rel = file
                     .strip_prefix(&root)

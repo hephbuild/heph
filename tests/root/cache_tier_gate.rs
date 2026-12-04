@@ -34,26 +34,72 @@ const ALLOWED: &[(&str, &str)] = &[
         "an explicit no-op match arm; never counts them",
     ),
     (
+        "crates/tui/src/tui/progress.rs",
+        "an explicit no-op match arm; never counts them",
+    ),
+    (
         "crates/telemetry/src/telemetry/collector.rs",
         "the deprecated tier counters, documented as tier events",
     ),
 ];
 
-/// The part of `text` before its test module — the first `#[cfg(test)]` that
-/// is directly followed by a top-level `mod`. A `#[cfg(test)]` on a single
-/// item (a const, a helper fn) does not end the production code.
-fn non_test(text: &str) -> &str {
-    let mut offset = 0;
+/// `text` with each test module blanked out. A test module is a
+/// `#[cfg(test)]` directly followed by a top-level `mod`. It runs through the
+/// `}` that closes it at column 0, or ends on its own line for `mod x;`.
+/// rustfmt puts a top-level module's closing brace there, and `lint`
+/// enforces rustfmt.
+///
+/// Only the module's own lines go: production code after a mid-file test
+/// module is still scanned. Its lines are blanked rather than removed, so a
+/// line number in the result is the file's. A `#[cfg(test)]` on a single
+/// item (a const, a helper fn) is not a module, and its item is kept.
+///
+/// A line that is exactly `}` inside a multi-line string in the module ends
+/// it early. The test code after it is then scanned as production code, so
+/// the gate fails loudly rather than missing anything.
+pub(crate) fn non_test(text: &str) -> String {
+    enum At {
+        Code,
+        ModHeader,
+        InMod,
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = At::Code;
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
-        if line.trim_end() == "#[cfg(test)]"
-            && lines.peek().is_some_and(|next| next.starts_with("mod "))
-        {
-            return text.get(..offset).unwrap_or(text);
+        let trimmed = line.trim_end();
+        let blank = match at {
+            At::Code => {
+                let starts_mod = trimmed == "#[cfg(test)]"
+                    && lines.peek().is_some_and(|next| next.starts_with("mod "));
+                if starts_mod {
+                    at = At::ModHeader;
+                }
+                starts_mod
+            }
+            At::ModHeader => {
+                // `mod tests;` and `mod tests {}` end on their own line.
+                at = if trimmed.ends_with(';') || trimmed.ends_with('}') {
+                    At::Code
+                } else {
+                    At::InMod
+                };
+                true
+            }
+            At::InMod => {
+                if trimmed == "}" {
+                    at = At::Code;
+                }
+                true
+            }
+        };
+        if !blank {
+            out.push_str(line);
+        } else if line.ends_with('\n') {
+            out.push('\n');
         }
-        offset += line.len();
     }
-    text
+    out
 }
 
 /// `line` up to the `//` that starts a line comment, if any. A `//` inside a
@@ -124,7 +170,7 @@ fn no_consumer_counts_cache_tier_events() {
         if ALLOWED.iter().any(|(path, _)| *path == rel) {
             continue;
         }
-        offenders.extend(tier_mentions(non_test(&text)).map(|n| format!("{rel}:{n}")));
+        offenders.extend(tier_mentions(&non_test(&text)).map(|n| format!("{rel}:{n}")));
     }
     assert!(
         offenders.is_empty(),
@@ -148,7 +194,7 @@ fn the_cache_tier_allowlist_is_minimal() {
         let text = std::fs::read_to_string(root.join(path))
             .unwrap_or_else(|e| panic!("read allowlisted {path}: {e}"));
         assert!(
-            tier_mentions(non_test(&text)).next().is_some(),
+            tier_mentions(&non_test(&text)).next().is_some(),
             "`{path}` is allowlisted ({why}) but no longer names a tier miss \
              outside its tests — drop it from ALLOWED"
         );
@@ -168,8 +214,53 @@ fn tier_mentions_see_past_a_string_containing_slashes() {
 }
 
 #[test]
-fn non_test_stops_at_the_test_module_only() {
+fn non_test_blanks_the_test_module_only() {
     let text = "a\n#[cfg(test)]\nconst X: u8 = 1;\nb\n#[cfg(test)]\nmod tests {\nc\n}\n";
-    assert_eq!(non_test(text), "a\n#[cfg(test)]\nconst X: u8 = 1;\nb\n");
+    assert_eq!(
+        non_test(text),
+        "a\n#[cfg(test)]\nconst X: u8 = 1;\nb\n\n\n\n\n"
+    );
     assert_eq!(non_test("no tests\n"), "no tests\n");
+}
+
+/// Issue #709: production code after a mid-file test module is still
+/// production code, and keeps its line numbers.
+#[test]
+fn non_test_keeps_code_after_a_mid_file_test_module() {
+    let text = "fn a() {}\n\
+                #[cfg(test)]\n\
+                mod a_tests {\n    \
+                    fn t() {\n        \
+                        let _ = LocalCacheMiss;\n    \
+                    }\n\
+                }\n\
+                \n\
+                fn b() { RemoteCacheMiss }\n\
+                \n\
+                #[cfg(test)]\n\
+                mod tests {\n    \
+                    use super::*;\n\
+                }\n";
+    let code = non_test(text);
+    assert_eq!(code.lines().count(), text.lines().count());
+    assert_eq!(tier_mentions(&code).collect::<Vec<_>>(), vec![9]);
+}
+
+/// A module whose body is elsewhere (`mod tests;`) or empty ends on its own
+/// line; the code after it is kept.
+#[test]
+fn non_test_ends_a_one_line_module_on_its_line() {
+    let text =
+        "#[cfg(test)]\nmod tests;\nLocalCacheMiss\n#[cfg(test)]\nmod t {}\nRemoteCacheMiss\n";
+    assert_eq!(
+        tier_mentions(&non_test(text)).collect::<Vec<_>>(),
+        vec![3, 6]
+    );
+}
+
+/// A file that does not end in a newline keeps its last line unchanged.
+#[test]
+fn non_test_keeps_a_last_line_without_a_newline() {
+    assert_eq!(non_test("a\n#[cfg(test)]\nmod t;"), "a\n\n");
+    assert_eq!(non_test("a\nb"), "a\nb");
 }
