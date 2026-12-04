@@ -25,6 +25,15 @@
 //! A *presentation* preset is the opposite case: the format is fixed by a vendor,
 //! the set is small and known, and a hand-typed one fails silently inside somebody
 //! else's SDK. That asymmetry is the whole rule.
+//!
+//! `gcp_workload_identity` is a source, but on the presentation side of that
+//! line. It adds no kind and runs no tool: it is an `oidc` source plus the
+//! `gcp` presentation, and it exists because Google's federation writes one
+//! fact, the provider's resource name, as two audiences in two spellings, one
+//! on the source and one on the presentation. Getting either wrong is an
+//! `invalid_grant` from inside Google's SDK. That is the criterion for any
+//! future one: a source function is admitted only when it derives a value the
+//! author would otherwise have to spell twice, adds no kind and runs no tool.
 
 use async_trait::async_trait;
 use hcore::htvalue::Value;
@@ -460,6 +469,78 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Ok(Value::Map(out))
             },
         ),
+        def(
+            "gcp_workload_identity",
+            vec![Param::required("provider", ParamType::String)],
+            {
+                // `present` is the point of this function, so it is not offered.
+                let mut named: Vec<Param> = common_source_params()
+                    .into_iter()
+                    .filter(|p| p.name != "present")
+                    .collect();
+                named.push(Param::optional(
+                    "service_account",
+                    ParamType::String,
+                    Value::Null(),
+                ));
+                named.push(Param::optional(
+                    "ci",
+                    oidc_provider_ty(),
+                    s("github_actions"),
+                ));
+                named
+            },
+            source_ty(),
+            "Google **workload identity federation** from CI, as one source: the same \
+             inputs `google-github-actions/auth` takes. `provider` is the provider's \
+             resource name (`projects/<number>/locations/global/workloadIdentityPools/\
+             <pool>/providers/<provider>`); heph mints the CI's OIDC token for \
+             `https://iam.googleapis.com/<provider>` and presents it for \
+             `//iam.googleapis.com/<provider>`, so neither audience is written by hand. \
+             `service_account` is the account to impersonate, if any. `ci` is \
+             `heph.auth.oidc`'s `provider`: where the token is minted. Expands to \
+             `heph.auth.oidc(ci, audience = …, present = heph.auth.gcp(audience = …, \
+             impersonate = service_account))`, so the token refreshes for the whole run.",
+            |args| {
+                let provider = match args.positional.first() {
+                    Some(Value::String(p)) => p.clone(),
+                    _ => anyhow::bail!(
+                        "heph.auth.gcp_workload_identity: `provider` is required and must be a \
+                         string"
+                    ),
+                };
+                let (oidc_audience, sts_audience) = gcp_wif_audiences(&provider)?;
+                let impersonate = opt_str(args, "service_account");
+                if let Some(sa) = &impersonate
+                    && !is_service_account(sa)
+                {
+                    anyhow::bail!(
+                        "heph.auth.gcp_workload_identity: `service_account` must be an email \
+                         (name@project.iam.gserviceaccount.com), got {sa:?}"
+                    );
+                }
+                // Checked here as well as by the signature: a plugin calling
+                // through `FunctionRegistry::call` is not held to it.
+                let ci = opt_str(args, "ci").unwrap_or_else(|| "github_actions".to_string());
+                if !OIDC_PROVIDERS.contains(&ci.as_str()) {
+                    anyhow::bail!(
+                        "heph.auth.gcp_workload_identity: `ci` must be one of {OIDC_PROVIDERS:?}, \
+                         got {ci:?}"
+                    );
+                }
+                let mut out = HashMap::from([
+                    ("kind".to_string(), s("oidc")),
+                    ("provider".to_string(), s(ci)),
+                    ("audience".to_string(), s(oidc_audience)),
+                ]);
+                apply_common(&mut out, args);
+                // After `apply_common`, so a `present` passed by a caller the
+                // signature does not hold (a plugin, through the registry)
+                // cannot replace the one derived here.
+                out.insert("present".to_string(), gcp_helper(sts_audience, impersonate));
+                Ok(Value::Map(out))
+            },
+        ),
         // ---- presentation presets ----
         present_def(
             "aws_process",
@@ -546,37 +627,22 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::required("audience", ParamType::String),
                 Param::optional("impersonate", ParamType::String, Value::Null()),
             ],
-            "Present an OIDC token as Google **workload identity federation**: a \
-             `0600` token file plus the `external_account` document ADC consumers know \
-             how to use, pointed at by both `GOOGLE_APPLICATION_CREDENTIALS` and \
-             `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. Setting the override as well as \
-             the ADC variable is what collapses gcloud's two independent logins into \
-             one credential. `audience` is the full pool-provider audience \
-             (`//iam.googleapis.com/projects/…`); pass `impersonate` when the service \
-             does not accept a federated identity directly — Cloud Run, kubectl from \
-             inside GKE and HCP Terraform all require it.",
+            "Present an OIDC token as Google **workload identity federation**: an \
+             `external_account` document whose `credential_source.executable` calls \
+             back into heph, pointed at by both `GOOGLE_APPLICATION_CREDENTIALS` and \
+             `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, plus \
+             `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1`. Setting the override as well \
+             as the ADC variable is what collapses gcloud's two independent logins into \
+             one credential. The SDK asks heph for a subject token on every exchange, so \
+             a target that outlives the token keeps working. `audience` is the full \
+             pool-provider audience (`//iam.googleapis.com/projects/…`); pass \
+             `impersonate` when the service does not accept a federated identity \
+             directly — Cloud Run, kubectl from inside GKE and HCP Terraform all \
+             require it. `heph.auth.gcp_workload_identity` writes the whole source \
+             from the provider's resource name.",
             |args| {
                 let audience = req_str(args, "audience", "gcp")?;
-                let impersonate = opt_str(args, "impersonate");
-                Ok(map(vec![
-                    (
-                        "files",
-                        map(vec![
-                            ("token", s("${id_token}")),
-                            (
-                                "adc",
-                                s(gcp_external_account(&audience, impersonate.as_deref())),
-                            ),
-                        ]),
-                    ),
-                    (
-                        "env",
-                        map(vec![
-                            ("GOOGLE_APPLICATION_CREDENTIALS", s("${file:adc}")),
-                            ("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", s("${file:adc}")),
-                        ]),
-                    ),
-                ]))
+                Ok(gcp_helper(audience, opt_str(args, "impersonate")))
             },
         ),
         present_def(
@@ -711,34 +777,81 @@ pub fn definitions() -> Vec<PluginFnDef> {
     ]
 }
 
-/// The `external_account` document `heph.auth.gcp` generates.
+/// The presentation `heph.auth.gcp` and `heph.auth.gcp_workload_identity`
+/// expand to: the `gcp` helper.
 ///
-/// The file-sourced form, rather than the URL-sourced one Google's own Action
-/// writes: heph already holds the token and does not need to hand a caller a live
-/// minting endpoint plus its bearer token.
+/// The executable-sourced `external_account` form, not the file-sourced one: a
+/// file holds the token heph minted when the run started, and a Google SDK
+/// exchanges it again whenever its access token lapses (hourly). A CI OIDC
+/// token lives minutes, so a long `terraform apply` failed partway through. The
+/// helper answers each exchange with a fresh token (see `OidcRefresh` in the
+/// engine).
+fn gcp_helper(audience: String, impersonate: Option<String>) -> Value {
+    let mut helper = vec![("dialect", s("gcp")), ("audience", s(audience))];
+    if let Some(sa) = impersonate {
+        helper.push(("impersonate", s(sa)));
+    }
+    map(vec![("helper", map(helper))])
+}
+
+/// `heph.auth.gcp_workload_identity`'s two audiences, from the provider's
+/// resource name `projects/<n>/locations/<l>/workloadIdentityPools/<p>/providers/<id>`.
 ///
-/// Written out as a function with a test rather than inline, because it is the one
-/// preset expansion most likely to be wrong if hand-typed and the failure is a
-/// message from inside Google's SDK.
-fn gcp_external_account(audience: &str, impersonate: Option<&str>) -> String {
-    let mut doc = serde_json::json!({
-        "type": "external_account",
-        "audience": audience,
-        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-        "token_url": "https://sts.googleapis.com/v1/token",
-        "credential_source": { "file": "${file:token}" },
-    });
-    if let Some(sa) = impersonate
-        && let Some(obj) = doc.as_object_mut()
-    {
-        obj.insert(
-            "service_account_impersonation_url".to_string(),
-            serde_json::Value::String(format!(
-                "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:generateAccessToken"
-            )),
+/// One fact written twice in two spellings: the OIDC token is minted for
+/// `https://iam.googleapis.com/<provider>` (the provider's default allowed
+/// audience) and exchanged at STS for `//iam.googleapis.com/<provider>`. An
+/// author who wrote both by hand had to know which went where, and a mistake
+/// is an `invalid_grant` from inside Google's SDK.
+///
+/// Returns `(oidc audience, sts audience)`.
+fn gcp_wif_audiences(provider: &str) -> anyhow::Result<(String, String)> {
+    const FORM: &str =
+        "projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>";
+    for prefix in ["//iam.googleapis.com/", "https://iam.googleapis.com/"] {
+        if provider.starts_with(prefix) {
+            anyhow::bail!(
+                "heph.auth.gcp_workload_identity: `provider` is the resource name ({FORM}), \
+                 without {prefix:?} — heph derives both audiences from it"
+            );
+        }
+    }
+    let parts: Vec<&str> = provider.split('/').collect();
+    let shaped = matches!(
+        parts.as_slice(),
+        ["projects", project, "locations", location, "workloadIdentityPools", pool, "providers", id]
+            if [project, location, pool, id].iter().all(|seg| is_resource_id(seg))
+    );
+    if !shaped {
+        anyhow::bail!(
+            "heph.auth.gcp_workload_identity: `provider` must be {FORM}, got {provider:?} — \
+             the value `google-github-actions/auth` takes as `workload_identity_provider`"
         );
     }
-    doc.to_string()
+    Ok((
+        format!("https://iam.googleapis.com/{provider}"),
+        format!("//iam.googleapis.com/{provider}"),
+    ))
+}
+
+/// One segment of a GCP resource name: `[a-z0-9-]+`. Project ids and numbers,
+/// pool and provider ids, and `global` are all lowercase letters, digits and
+/// hyphens, and nothing in that set changes the URL the segment is put in (no
+/// `.`/`..` path segment, no `?`, no `/`).
+fn is_resource_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A service-account email, which lands in the impersonation URL's path:
+/// `<name>@<domain>`, the name a resource id, the domain dot-separated labels
+/// each a resource id (`project.iam.gserviceaccount.com`), so neither half can
+/// be `.` or `..`.
+fn is_service_account(sa: &str) -> bool {
+    sa.split_once('@').is_some_and(|(name, domain)| {
+        is_resource_id(name) && domain.contains('.') && domain.split('.').all(is_resource_id)
+    })
 }
 
 #[cfg(test)]
@@ -853,6 +966,18 @@ mod tests {
                 vec![s("gh-token")],
                 vec![("login", list(&["gh", "auth", "login"]))],
             ),
+            (
+                "gcp_workload_identity",
+                vec![s(WIF_PROVIDER)],
+                vec![
+                    (
+                        "service_account",
+                        s("deployer@acme.iam.gserviceaccount.com"),
+                    ),
+                    ("when", s("ci")),
+                ],
+            ),
+            ("gcp_workload_identity", vec![s(WIF_PROVIDER)], vec![]),
         ];
         for (name, positional, named) in cases {
             let v = call(name, positional, &named).unwrap_or_else(|e| panic!("{name}: {e:#}"));
@@ -1141,23 +1266,191 @@ mod tests {
         assert!(h.role.is_none(), "a callback, not a web identity");
     }
 
-    #[test]
-    fn the_gcp_document_is_the_file_sourced_external_account_form() {
-        let doc: serde_json::Value =
-            serde_json::from_str(&gcp_external_account("//iam.googleapis.com/x", None))
-                .expect("valid json");
-        assert_eq!(doc["type"], "external_account");
-        assert_eq!(doc["audience"], "//iam.googleapis.com/x");
-        assert_eq!(doc["credential_source"]["file"], "${file:token}");
-        // Absent without `impersonate`: adding it unconditionally would change
-        // which identity the credential ends up being.
-        assert!(doc.get("service_account_impersonation_url").is_none());
+    const WIF_PROVIDER: &str =
+        "projects/123456/locations/global/workloadIdentityPools/github/providers/acme";
 
-        let imp: serde_json::Value =
-            serde_json::from_str(&gcp_external_account("//a", Some("sa@p.iam"))).expect("json");
+    /// `heph.auth.gcp` is the helper, not a file holding the token minted at
+    /// the start of the run: a Google SDK exchanges the subject token again
+    /// whenever its access token lapses, long after a CI OIDC token has.
+    #[test]
+    fn gcp_presents_through_the_refreshing_helper() {
+        let v = call(
+            "gcp",
+            vec![],
+            &[
+                ("audience", s("//iam.googleapis.com/x")),
+                ("impersonate", s("sa@p.iam.gserviceaccount.com")),
+            ],
+        )
+        .expect("call");
+        let p = Presentation::parse(&v).expect("parse");
+        let h = p.helper.as_ref().expect("a helper");
+        assert_eq!(h.dialect().expect("dialect"), Dialect::Gcp);
+        assert_eq!(h.audience.as_deref(), Some("//iam.googleapis.com/x"));
         assert_eq!(
-            imp["service_account_impersonation_url"],
-            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam:generateAccessToken"
+            h.impersonate.as_deref(),
+            Some("sa@p.iam.gserviceaccount.com")
+        );
+        assert!(p.files.is_empty(), "no static token file: {v:?}");
+
+        // Absent without `impersonate`: adding it would change which identity
+        // the credential ends up being.
+        let v = call("gcp", vec![], &[("audience", s("//a"))]).expect("call");
+        let p = Presentation::parse(&v).expect("parse");
+        assert_eq!(p.helper.as_ref().and_then(|h| h.impersonate.as_ref()), None);
+    }
+
+    /// Both audiences come from the one resource name, each in the spelling
+    /// its consumer wants: GitHub mints for the `https:` one, STS exchanges
+    /// for the `//` one.
+    #[test]
+    fn gcp_workload_identity_derives_both_audiences_from_the_provider() {
+        let v = call(
+            "gcp_workload_identity",
+            vec![s(WIF_PROVIDER)],
+            &[(
+                "service_account",
+                s("deployer@acme.iam.gserviceaccount.com"),
+            )],
+        )
+        .expect("call");
+        let src = SourceDecl::parse(&v).expect("parse");
+        let super::super::source::SourceKind::Oidc { provider, audience } = &src.kind else {
+            panic!("an oidc source: {v:?}");
+        };
+        assert_eq!(provider, "github_actions");
+        assert_eq!(
+            audience,
+            &format!("https://iam.googleapis.com/{WIF_PROVIDER}")
+        );
+        let present = src.present.as_ref().expect("a presentation");
+        let h = present.helper.as_ref().expect("the gcp helper");
+        assert_eq!(h.dialect().expect("dialect"), Dialect::Gcp);
+        assert_eq!(
+            h.audience.as_deref(),
+            Some(format!("//iam.googleapis.com/{WIF_PROVIDER}").as_str())
+        );
+        assert_eq!(
+            h.impersonate.as_deref(),
+            Some("deployer@acme.iam.gserviceaccount.com")
+        );
+
+        let generic = call(
+            "gcp_workload_identity",
+            vec![s(WIF_PROVIDER)],
+            &[("ci", s("generic"))],
+        )
+        .expect("call");
+        let src = SourceDecl::parse(&generic).expect("parse");
+        assert_eq!(src.label(), "oidc(generic)");
+    }
+
+    /// The near misses an author is likely to paste, each refused at BUILD
+    /// evaluation rather than as an `invalid_grant` from STS.
+    #[test]
+    fn gcp_workload_identity_refuses_a_provider_that_is_not_a_resource_name() {
+        let bad = [
+            // An audience, in either spelling, instead of the resource name.
+            format!("//iam.googleapis.com/{WIF_PROVIDER}"),
+            format!("https://iam.googleapis.com/{WIF_PROVIDER}"),
+            // The pool without its provider, and a trailing slash.
+            "projects/1/locations/global/workloadIdentityPools/github".to_string(),
+            format!("{WIF_PROVIDER}/"),
+            // A wrong collection name, an empty segment, one segment too many.
+            "projects/1/locations/global/workloadPools/github/providers/acme".to_string(),
+            "projects//locations/global/workloadIdentityPools/github/providers/acme".to_string(),
+            format!("{WIF_PROVIDER}/extra"),
+            // Something that would change the URL it is put in.
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/a?x=1".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/a b".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/é".to_string(),
+            // Path segments a URL normalizer would collapse, and uppercase,
+            // which no GCP id contains.
+            "projects/./locations/global/workloadIdentityPools/gh/providers/acme".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/../providers/acme".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/..".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/a.b".to_string(),
+            "projects/1/locations/Global/workloadIdentityPools/gh/providers/acme".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/GH/providers/acme".to_string(),
+            "projects/1/locations/global/workloadIdentityPools/gh/providers/a_b".to_string(),
+            // A deferred value: an audience selects the token, so it is hashed.
+            "${read://infra:wif}".to_string(),
+            String::new(),
+        ];
+        for p in bad {
+            let err = call("gcp_workload_identity", vec![s(&p)], &[])
+                .expect_err(&format!("{p:?} must be refused"));
+            assert!(format!("{err:#}").contains("provider"), "{p:?}: {err:#}");
+        }
+
+        for sa in [
+            "deployer",
+            "a/b@p.iam",
+            "@p",
+            "d@",
+            "d@p/x",
+            // No dot in the domain, and `.`/`..` on either side.
+            "d@p",
+            "..@p.iam.gserviceaccount.com",
+            ".@p.iam.gserviceaccount.com",
+            "d@..",
+            "d@p..iam.gserviceaccount.com",
+            "d@.p.iam.gserviceaccount.com",
+            // Uppercase, which no GCP id contains.
+            "Deployer@p.iam.gserviceaccount.com",
+            "d@P.iam.gserviceaccount.com",
+        ] {
+            call(
+                "gcp_workload_identity",
+                vec![s(WIF_PROVIDER)],
+                &[("service_account", s(sa))],
+            )
+            .expect_err(&format!("{sa:?} must be refused"));
+        }
+        for sa in [
+            "deployer@acme.iam.gserviceaccount.com",
+            "d-1@my-project-42.iam.gserviceaccount.com",
+        ] {
+            call(
+                "gcp_workload_identity",
+                vec![s(WIF_PROVIDER)],
+                &[("service_account", s(sa))],
+            )
+            .unwrap_or_else(|e| panic!("{sa:?} must be accepted: {e:#}"));
+        }
+    }
+
+    /// The signature holds a BUILD file to `ci` in [`OIDC_PROVIDERS`] and
+    /// offers no `present`; a plugin calling through the registry is held to
+    /// neither, so the body enforces both.
+    #[test]
+    fn gcp_workload_identity_holds_a_registry_caller_to_its_signature() {
+        let err = call(
+            "gcp_workload_identity",
+            vec![s(WIF_PROVIDER)],
+            &[("ci", s("gitlab"))],
+        )
+        .expect_err("an unknown ci");
+        assert!(format!("{err:#}").contains("`ci`"), "{err:#}");
+
+        let v = call(
+            "gcp_workload_identity",
+            vec![s(WIF_PROVIDER)],
+            &[(
+                "present",
+                map(vec![("env", map(vec![("X", s("${id_token}"))]))]),
+            )],
+        )
+        .expect("call");
+        let src = SourceDecl::parse(&v).expect("parse");
+        let present = src.present.as_ref().expect("a presentation");
+        assert!(present.env.is_empty(), "the caller's `present` won: {v:?}");
+        assert_eq!(
+            present
+                .helper
+                .as_ref()
+                .map(|h| h.dialect().expect("dialect")),
+            Some(Dialect::Gcp)
         );
     }
 

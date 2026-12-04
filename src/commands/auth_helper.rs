@@ -129,6 +129,13 @@ fn material_for(inv: &Invocation) -> anyhow::Result<crate::engine::Material> {
         return Ok(pin.material);
     }
 
+    // An OIDC source re-mints from the handle the host pinned. The sandbox has
+    // no CI endpoint in its environment, so the engine's refresh below could
+    // only say it cannot.
+    if let Some(oidc) = &pin.oidc {
+        return oidc.refresh(&pin.addr, std::time::SystemTime::now());
+    }
+
     // The sandbox has its own cwd, so the workspace is named by the pin.
     std::env::set_current_dir(&pin.root)
         .with_context(|| format!("enter workspace {}", pin.root.display()))?;
@@ -482,6 +489,105 @@ mod tests {
         assert_eq!(
             doc["status"]["expirationTimestamp"],
             "2030-01-01T00:00:00+00:00"
+        );
+    }
+
+    /// A lapsed OIDC token is re-minted from the handle the host pinned, with
+    /// no engine and no workspace: the sandbox has no CI endpoint in its
+    /// environment, so this is the only way a Google SDK's hourly re-exchange
+    /// gets a token that is still valid. A fresh one is answered as is.
+    #[test]
+    fn a_lapsed_oidc_pin_is_reminted_from_its_handle() {
+        use crate::engine::credential::{HelperPin, OidcRefresh};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, "fresh-token\n").expect("write token");
+        let pin_path = dir.path().join("pin.json");
+        let write_pin = |expires_at: u64| {
+            let pin = HelperPin {
+                addr: "//auth:gcp".to_string(),
+                // Nonexistent on purpose: reaching the engine would fail here.
+                root: dir.path().join("no-workspace"),
+                source_index: 0,
+                acquired_at: 1,
+                material: material(&[("id_token", "pinned-token")], Some(expires_at)),
+                oidc: Some(OidcRefresh::File {
+                    path: token_file.clone(),
+                }),
+            };
+            std::fs::write(&pin_path, serde_json::to_vec(&pin).expect("ser")).expect("pin");
+        };
+        let inv = Invocation {
+            dialect: "gcp".to_string(),
+            pin: pin_path.clone(),
+            operation: None,
+        };
+
+        write_pin(2);
+        let doc = json(&answer(&inv).expect("refresh"));
+        assert_eq!(doc["id_token"], "fresh-token");
+
+        write_pin(4_000_000_000);
+        let doc = json(&answer(&inv).expect("pinned"));
+        assert_eq!(doc["id_token"], "pinned-token");
+    }
+
+    /// A lapsed pin whose OIDC handle is a token file, and the invocation that
+    /// reads it.
+    fn lapsed_file_pin(dir: &std::path::Path, token_file: &std::path::Path) -> Invocation {
+        use crate::engine::credential::{HelperPin, OidcRefresh};
+        let pin_path = dir.join("pin.json");
+        let pin = HelperPin {
+            addr: "//auth:gcp".to_string(),
+            root: dir.join("no-workspace"),
+            source_index: 0,
+            acquired_at: 1,
+            material: material(&[("id_token", "pinned-token")], Some(2)),
+            oidc: Some(OidcRefresh::File {
+                path: token_file.to_path_buf(),
+            }),
+        };
+        std::fs::write(&pin_path, serde_json::to_vec(&pin).expect("ser")).expect("pin");
+        Invocation {
+            dialect: "gcp".to_string(),
+            pin: pin_path,
+            operation: None,
+        }
+    }
+
+    /// The token file gone (the CI tore it down, or the job ended): the error
+    /// names the credential, its source and the file, because a Google SDK
+    /// relays it as the only line anyone sees.
+    #[test]
+    fn a_refresh_from_a_missing_token_file_names_the_credential_and_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_file = dir.path().join("gone");
+        let inv = lapsed_file_pin(dir.path(), &token_file);
+        let err = format!("{:#}", answer(&inv).expect_err("no token file"));
+        assert!(err.contains("//auth:gcp"), "{err}");
+        assert!(err.contains("oidc(generic)"), "{err}");
+        assert!(err.contains("refresh"), "{err}");
+        assert!(err.contains(&*token_file.to_string_lossy()), "{err}");
+    }
+
+    /// A token file the CI did not rotate re-mints a token that has already
+    /// lapsed. Answering with it would only move the failure into the tool's
+    /// token exchange, with an error that says nothing about why.
+    #[test]
+    fn a_reminted_token_that_already_expired_is_refused_clearly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_file = dir.path().join("token");
+        // `{"alg":"none"}` . `{"exp":1000}` . sig — 1970.
+        std::fs::write(&token_file, "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig\n")
+            .expect("write token");
+        let inv = lapsed_file_pin(dir.path(), &token_file);
+        let err = format!("{:#}", answer(&inv).expect_err("stale token"));
+        assert!(err.contains("//auth:gcp"), "{err}");
+        assert!(err.contains("oidc(generic)"), "{err}");
+        assert!(err.contains("already expired"), "{err}");
+        assert!(
+            err.contains(&format!("did not rotate {}", token_file.display())),
+            "{err}"
         );
     }
 

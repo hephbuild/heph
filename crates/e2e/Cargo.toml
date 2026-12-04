@@ -38,7 +38,7 @@ hcore = { package = "core", path = "../core" }
 hbuiltins = { package = "builtins", path = "../builtins", features = [
     "test-support",
 ] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 futures = "0.3"
 # `resources::clamp_is_logged_once_per_addr_per_request` captures the engine's
 # `info` line with a thread-local subscriber.

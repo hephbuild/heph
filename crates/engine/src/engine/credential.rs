@@ -524,13 +524,20 @@ impl Engine {
         );
 
         let store = self.credential_store();
+        // OIDC material never touches the disk tier, in either direction, though
+        // it has an expiry: its resolution key names the declaration, not the CI
+        // job, so on a self-hosted runner whose home outlives the job a later job
+        // would be served an earlier job's identity token. Minting is one HTTP
+        // call or one file read; the in-process cache (`acquire_declared`) still
+        // single-flights it and honours its `exp`.
+        let at_rest = !matches!(source.kind, SourceKind::Oidc { .. });
         let now = SystemTime::now();
         // The entry's own acquisition time rides back with it. Substituting `now`
         // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
         // exactly the entries that have been sitting longest, so a one-hour token
         // read with seventy seconds left would be handed out with a 35-second
         // margin instead of the sixty it was written to have.
-        if let Some(hit) = store.get(&key, now) {
+        if at_rest && let Some(hit) = store.get(&key, now) {
             return Ok(Acquired {
                 material: hit.material,
                 source: hit.source,
@@ -546,7 +553,7 @@ impl Engine {
         let _guard = self.credential_lock_guard(&key).await?;
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
-        if let Some(hit) = store.get(&key, SystemTime::now()) {
+        if at_rest && let Some(hit) = store.get(&key, SystemTime::now()) {
             return Ok(Acquired {
                 material: hit.material,
                 source: hit.source,
@@ -599,9 +606,11 @@ impl Engine {
                 }
             }
         }
-        store
-            .put(&key, &addr.format(), &step.label, &material, acquired_at)
-            .with_context(|| format!("cache credential {addr}"))?;
+        if at_rest {
+            store
+                .put(&key, &addr.format(), &step.label, &material, acquired_at)
+                .with_context(|| format!("cache credential {addr}"))?;
+        }
 
         Ok(Acquired {
             material,
@@ -931,10 +940,7 @@ impl Engine {
             }
             SourceKind::Oidc { provider, audience } => {
                 let token = self.mint_oidc_token(provider, audience).await?;
-                Ok(Material {
-                    fields: BTreeMap::from([("id_token".to_string(), token)]),
-                    ..Material::default()
-                })
+                Ok(oidc_material(token))
             }
             SourceKind::Target { addr: target } => {
                 let target_addr = self.parse_credential_addr(target, addr)?;
@@ -1112,16 +1118,19 @@ impl Engine {
         );
         let mut presented = CredentialTeardown::none();
         let mut source_mounts = Vec::with_capacity(source.credentials.len());
+        // What the presented credentials' consumers would have scrubbed from
+        // their log, scrubbed from this subprocess's stderr: it goes into an
+        // error that is printed, logged and put in `--json` output.
+        let mut redact: Vec<String> = Vec::new();
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let cred_spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
             let cred_def = parse_declaration(&cred_spec)?;
             let acquired = self.acquire_credential(rs, &cred_addr, chain).await?;
-            let source_decl = cred_def.sources.get(acquired.source_index);
-            let present = match source_decl {
-                Some(sd) => cred_def.presentation_for(sd)?,
-                None => anyhow::bail!("credential {cred_addr} chose a source that vanished"),
+            let Some(source_decl) = cred_def.sources.get(acquired.source_index) else {
+                anyhow::bail!("credential {cred_addr} chose a source that vanished")
             };
+            let present = cred_def.presentation_for(source_decl)?;
             // Unique per acquisition, not per resolution key: two credentials
             // naming one source-credential resolve to the same key, and a shared
             // directory means one acquisition's teardown deletes the other's
@@ -1131,7 +1140,7 @@ impl Engine {
             let cred_refs = self.deferred_refs(&cred_spec, &cred_spec.driver)?;
             let values = self.deferred_values(rs, &cred_refs, &cred_addr).await?;
             source_mounts.push(
-                self.present_material(&cred_addr, present, &acquired, &dir, &values)
+                self.present_material(&cred_addr, source_decl, present, &acquired, &dir, &values)
                     .with_context(|| format!("present {cred_addr} to a credential command"))?,
             );
         }
@@ -1139,6 +1148,7 @@ impl Engine {
         let mounts = finish_aws_config(source_mounts, || presented.add_under(&store_root))
             .context("present AWS credentials to a credential command")?;
         for mount in mounts {
+            redact.extend(mount.redact);
             for (k, v) in mount.env {
                 // The source's `env` and a credential it names both setting
                 // one variable is a conflict, refused as it is on a target.
@@ -1192,10 +1202,19 @@ impl Engine {
         drop(presented);
         if !out.status.success() {
             // stderr, never stdout: stdout is the credential.
+            let stderr = match hdriver_support::redact::Needles::new(&redact) {
+                Some(needles) => {
+                    let mut r = hdriver_support::redact::Redactor::new(needles);
+                    let mut scrubbed = r.push(&out.stderr);
+                    scrubbed.extend(r.finish());
+                    scrubbed
+                }
+                None => out.stderr,
+            };
             anyhow::bail!(
                 "{program} exited with {}: {}",
                 out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&stderr).trim()
             );
         }
         String::from_utf8(out.stdout)
@@ -1219,35 +1238,9 @@ impl Engine {
                 let token = host_env(GHA_OIDC_TOKEN).ok_or_else(|| {
                     anyhow::anyhow!("{GHA_OIDC_TOKEN} is unset — the OIDC endpoint needs it")
                 })?;
-                let url = if audience.is_empty() {
-                    url
-                } else {
-                    format!(
-                        "{url}{}audience={}",
-                        if url.contains('?') { "&" } else { "?" },
-                        urlencode(audience)
-                    )
-                };
-                let body: String = hcore::blocking::run(move || {
-                    let resp = reqwest::blocking::Client::new()
-                        .get(&url)
-                        .bearer_auth(&token)
-                        .send()
-                        .context("call the OIDC endpoint")?;
-                    let status = resp.status();
-                    let text = resp.text().context("read the OIDC response")?;
-                    if !status.is_success() {
-                        anyhow::bail!("the OIDC endpoint answered {status}");
-                    }
-                    anyhow::Ok(text)
-                })
-                .await?;
-                let doc: serde_json::Value = serde_json::from_str(&body)
-                    .context("the OIDC endpoint did not answer with JSON")?;
-                doc.get("value")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow::anyhow!("the OIDC response carried no `value`"))
+                let audience = audience.to_string();
+                hcore::blocking::run(move || mint_github_actions_oidc(&url, &token, &audience))
+                    .await
             }
             // A token some other CI provider already put where heph can find it.
             // Deliberately generic: the alternative is a provider list with no end.
@@ -1260,9 +1253,7 @@ impl Engine {
                         "neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set"
                     )
                 })?;
-                std::fs::read_to_string(&path)
-                    .map(|s| s.trim().to_string())
-                    .with_context(|| format!("read {path}"))
+                read_oidc_token_file(Path::new(&path))
             }
             other => anyhow::bail!("unknown oidc provider {other:?}"),
         }
@@ -1339,7 +1330,7 @@ impl Engine {
                 .await
                 .with_context(|| format!("resolve deferred values for credential {}", rc.addr))?;
             presented.push(
-                self.present_material(&rc.addr, present, acquired, &dir, &values)
+                self.present_material(&rc.addr, source, present, acquired, &dir, &values)
                     .with_context(|| format!("present credential {} to {consumer}", rc.addr))?,
             );
         }
@@ -1356,6 +1347,7 @@ impl Engine {
     pub(crate) fn present_material(
         self: &Arc<Self>,
         addr: &Addr,
+        source: &SourceDecl,
         present: &Presentation,
         acquired: &Acquired,
         dir: &Path,
@@ -1371,13 +1363,21 @@ impl Engine {
         // argv points here. Nothing without a helper needs the material on
         // disk.
         let pin_path = dir.join(HELPER_PIN_FILE);
+        // A secret the pin carries beyond the material: the CI's OIDC request
+        // token. Scrubbed from the log like a material field.
+        let mut pin_secrets: Vec<String> = Vec::new();
         if present.helper.is_some() {
+            let oidc = OidcRefresh::for_source(source);
+            if let Some(OidcRefresh::GithubActions { request_token, .. }) = &oidc {
+                pin_secrets.push(request_token.clone());
+            }
             let pin = HelperPin {
                 addr: addr.format(),
                 root: self.cfg.root.clone(),
                 source_index: acquired.source_index,
                 acquired_at: unix_secs(acquired.acquired_at),
                 material: material.clone(),
+                oidc,
             };
             crate::engine::credential_store::write_private_file(
                 &pin_path,
@@ -1400,8 +1400,8 @@ impl Engine {
         let mut path_prefix: Vec<PathBuf> = Vec::new();
         let mut env: BTreeMap<String, String> = BTreeMap::new();
 
-        // A file's *content* may name another presented file — `heph.auth.gcp`'s
-        // `external_account` document points at `${file:token}` — so one pass in
+        // A file's *content* may name another presented file — a hand-written
+        // `external_account` document pointing at `${file:token}` — so one pass in
         // map order is not enough. Retry until a round makes no progress, then
         // report the error from the file that is still stuck.
         //
@@ -1526,6 +1526,28 @@ impl Engine {
                         &path,
                         doc.to_string().as_bytes(),
                     )?;
+                    // `heph.auth.gcp`'s old file names, kept: `${file:adc}` is
+                    // now this refreshing document. A name the author's own
+                    // `files` (or the material) already holds wins.
+                    if !files.contains_key("adc") {
+                        files.insert("adc".to_string(), path.clone());
+                    }
+                    // `${file:token}`: the token pinned at start, in the field
+                    // order the `gcp` dialect answers with. A snapshot that
+                    // never refreshes, exactly as the old file-sourced form
+                    // was; only the document above refreshes.
+                    if !files.contains_key("token")
+                        && let Some(token) = ["id_token", "token", "value"]
+                            .iter()
+                            .find_map(|k| material.fields.get(*k))
+                    {
+                        let token_path = dir.join("gcp-token");
+                        crate::engine::credential_store::write_private_file(
+                            &token_path,
+                            token.as_bytes(),
+                        )?;
+                        files.insert("token".to_string(), token_path);
+                    }
                     let p = path.to_string_lossy().into_owned();
                     env.insert("GOOGLE_APPLICATION_CREDENTIALS".to_string(), p.clone());
                     env.insert("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE".to_string(), p);
@@ -1637,6 +1659,7 @@ impl Engine {
             // safely scrub.
             redact: material
                 .secrets()
+                .chain(pin_secrets.iter().map(String::as_str))
                 .filter(|s| s.len() >= hplugin::driver::REDACT_MIN_LEN)
                 .map(str::to_string)
                 .collect(),
@@ -1737,6 +1760,248 @@ pub struct HelperPin {
     /// Unix seconds, so `Material::usable_at` means the same thing here.
     pub acquired_at: u64,
     pub material: Material,
+    /// How to mint a fresh token when the chosen source is `oidc` and the
+    /// pinned one has lapsed. `None` for every other source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcRefresh>,
+}
+
+/// What a helper callback needs to re-mint an OIDC token from inside the
+/// sandbox.
+///
+/// The sandbox's environment is cleared, so the CI's OIDC endpoint is not in
+/// it, and a token lives minutes while a target can run for hours. Without
+/// this, a Google SDK that exchanges its subject token again an hour into a
+/// `terraform apply` gets back the expired one heph pinned at the start.
+///
+/// Pinned rather than re-derived, like the rest of the pin: it is the same
+/// source the host chose, minting for the same audience. It is also the same
+/// handle `google-github-actions/auth` writes into its credentials file for
+/// the whole job, so a target that names the credential can mint for itself
+/// while it runs. The file is `0600` in the run's sandbox and goes with it.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OidcRefresh {
+    /// GitHub Actions' request endpoint and its job-scoped bearer token.
+    GithubActions {
+        request_url: String,
+        request_token: String,
+        audience: String,
+    },
+    /// A file the CI keeps current (`HEPH_OIDC_TOKEN_FILE`), such as a
+    /// projected service-account token. Absolute: the helper runs from the
+    /// sandbox's cwd, not the host's.
+    File { path: PathBuf },
+}
+
+/// Without the request token, like [`Material`]'s: a `{pin:?}` must not be
+/// what leaks a bearer token that stays valid for the whole job.
+impl std::fmt::Debug for OidcRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GithubActions {
+                request_url,
+                audience,
+                ..
+            } => f
+                .debug_struct("GithubActions")
+                .field("request_url", request_url)
+                .field("audience", audience)
+                .finish_non_exhaustive(),
+            Self::File { path } => f.debug_struct("File").field("path", path).finish(),
+        }
+    }
+}
+
+impl OidcRefresh {
+    /// The handle for `source`, read from this (the host's) environment.
+    ///
+    /// `None` when the source is not `oidc`, or when it read a token straight
+    /// from `HEPH_OIDC_TOKEN`, which nothing refreshes.
+    pub fn for_source(source: &SourceDecl) -> Option<Self> {
+        let SourceKind::Oidc { provider, audience } = &source.kind else {
+            return None;
+        };
+        match provider.as_str() {
+            "github_actions" => Some(Self::GithubActions {
+                request_url: host_env(GHA_OIDC_URL)?,
+                request_token: host_env(GHA_OIDC_TOKEN)?,
+                audience: audience.clone(),
+            }),
+            // `mint_oidc_token` prefers the variable, so the file is what was
+            // read only when the variable is unset. Made absolute against the
+            // host's cwd, which is where `mint_oidc_token` read it: the helper
+            // resolves a relative path against the sandbox's.
+            "generic" if host_env(GENERIC_OIDC_TOKEN).is_none() => {
+                let path = host_env(GENERIC_OIDC_TOKEN_FILE)?;
+                Some(Self::File {
+                    path: std::path::absolute(&path).unwrap_or_else(|_e| PathBuf::from(path)),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The source this handle mints for, as a chain walk labels it.
+    pub fn source_label(&self) -> &'static str {
+        match self {
+            Self::GithubActions { .. } => "oidc(github_actions)",
+            Self::File { .. } => "oidc(generic)",
+        }
+    }
+
+    /// Mint a fresh token, blocking. For the helper callback, which runs no
+    /// async runtime on its common path.
+    pub fn mint_blocking(&self) -> anyhow::Result<Material> {
+        let token = match self {
+            Self::GithubActions {
+                request_url,
+                request_token,
+                audience,
+            } => mint_github_actions_oidc(request_url, request_token, audience)?,
+            Self::File { path } => read_oidc_token_file(path)?,
+        };
+        Ok(oidc_material(token))
+    }
+
+    /// Re-mint for a helper callback of credential `addr`, and refuse a token
+    /// that is no better than the lapsed one.
+    ///
+    /// Every message names the credential, the source and what to do: it
+    /// surfaces through a vendor SDK's error for an executable that failed,
+    /// often as the only line the user sees.
+    pub fn refresh(&self, addr: &str, now: SystemTime) -> anyhow::Result<Material> {
+        let source = self.source_label();
+        let material = self.mint_blocking().map_err(|e| {
+            // Mid-run, a refusal is most likely the job's request token having
+            // lapsed with the job: GitHub scopes it to the job, not the step.
+            let hint = if e.downcast_ref::<OidcEndpointRefused>().is_some() {
+                " — the job's request token may have expired with the job; re-run the job"
+            } else {
+                ""
+            };
+            e.context(format!(
+                "refresh credential {addr} from its source {source}{hint}"
+            ))
+        })?;
+        if !material.usable_at(now, now) {
+            let fix = match self {
+                Self::GithubActions { .. } => {
+                    "GitHub's OIDC endpoint handed out a token that has already expired; check \
+                     the runner's clock"
+                        .to_string()
+                }
+                Self::File { path } => format!(
+                    "the CI did not rotate {}; it still holds a token that has expired",
+                    path.display()
+                ),
+            };
+            anyhow::bail!(
+                "refresh credential {addr} from its source {source}: the new token is already \
+                 expired — {fix}"
+            );
+        }
+        Ok(material)
+    }
+}
+
+/// GitHub's OIDC request endpoint answered with a non-2xx status. Typed so a
+/// helper refresh can say what that means mid-run without reading the text.
+#[derive(Debug, thiserror::Error)]
+#[error("the OIDC endpoint answered {0}")]
+struct OidcEndpointRefused(reqwest::StatusCode);
+
+/// Call GitHub Actions' OIDC request endpoint. Blocking.
+fn mint_github_actions_oidc(url: &str, token: &str, audience: &str) -> anyhow::Result<String> {
+    let url = if audience.is_empty() {
+        url.to_string()
+    } else {
+        format!(
+            "{url}{}audience={}",
+            if url.contains('?') { "&" } else { "?" },
+            urlencode(audience)
+        )
+    };
+    // `build`, not `new`: this runs inside somebody else's tool, as its
+    // credential executable, and must fail with a message rather than panic.
+    let client = reqwest::blocking::Client::builder()
+        .build()
+        .context("build an HTTP client for the OIDC endpoint")?;
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .context("call the OIDC endpoint")?;
+    let status = resp.status();
+    let text = resp.text().context("read the OIDC response")?;
+    if !status.is_success() {
+        return Err(OidcEndpointRefused(status).into());
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).context("the OIDC endpoint did not answer with JSON")?;
+    doc.get("value")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("the OIDC response carried no `value`"))
+}
+
+fn read_oidc_token_file(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .with_context(|| format!("read {}", path.display()))
+}
+
+/// An OIDC token as material: `${id_token}`, expiring when the token does.
+///
+/// Without the expiry the token would count as unbounded: kept for the whole
+/// process and handed to a target that starts after it lapsed, and answered
+/// by a helper callback after it lapsed.
+fn oidc_material(token: String) -> Material {
+    let expires_at = jwt_expiry(&token);
+    Material {
+        fields: BTreeMap::from([("id_token".to_string(), token)]),
+        files: BTreeMap::new(),
+        expires_at,
+    }
+}
+
+/// The `exp` claim of a JWT, in Unix seconds. Not verified: the token came
+/// from the CI provider, and its audience is what verifies it.
+///
+/// `None` for anything that is not a three-part JWT whose payload is
+/// base64url JSON with a non-negative numeric `exp`. Such a token is treated
+/// as unbounded, as every OIDC token was before.
+fn jwt_expiry(token: &str) -> Option<u64> {
+    use base64::Engine as _;
+    let mut parts = token.trim().split('.');
+    let (_header, payload, _sig) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    // base64url, padded or not: RFC 7515 says unpadded, and a lenient reader
+    // costs nothing.
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let exp = claims.get("exp")?;
+    if let Some(secs) = exp.as_u64() {
+        return Some(secs);
+    }
+    // RFC 7519's NumericDate "can represent ... non-integer values": a
+    // fractional `exp` is the whole second it falls in.
+    let secs = exp.as_f64()?;
+    (secs.is_finite() && secs >= 0.0).then(|| whole_secs(secs))
+}
+
+/// `secs.floor()` as an integer, saturating at `u64::MAX` (an `as` cast from
+/// a float saturates), which [`Material::usable_at`] reads as far future.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "the caller checked `secs` is finite and non-negative"
+)]
+fn whole_secs(secs: f64) -> u64 {
+    secs.floor() as u64
 }
 
 /// The file a [`HelperPin`] is written to, beside the presented files.
@@ -3150,5 +3415,246 @@ mod tests {
         assert!(host_env("HEPH_TEST_EMPTY_CRED").is_none());
         // SAFETY: as above.
         unsafe { std::env::remove_var("HEPH_TEST_EMPTY_CRED") };
+    }
+
+    /// A JWT with `claims` as its payload, unpadded base64url like a real one.
+    fn jwt(claims: &str) -> String {
+        use base64::Engine as _;
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!(
+            "{}.{}.sig",
+            enc.encode(r#"{"alg":"RS256"}"#),
+            enc.encode(claims)
+        )
+    }
+
+    /// An OIDC token expires when its `exp` says. Before, it counted as
+    /// unbounded: kept for the whole process, and answered by a helper long
+    /// after it lapsed.
+    #[test]
+    fn an_oidc_token_expires_at_its_exp_claim() {
+        let m = oidc_material(jwt(r#"{"aud":"x","exp":1893456000}"#));
+        assert_eq!(m.expires_at, Some(1_893_456_000));
+        assert!(m.fields.contains_key("id_token"));
+    }
+
+    /// Anything that is not a well-formed JWT with a non-negative `exp` is
+    /// unbounded, as every OIDC token was before; none of it is an error.
+    #[test]
+    fn a_token_without_a_readable_exp_is_unbounded() {
+        use base64::Engine as _;
+        let padded = format!(
+            "h.{}.s",
+            base64::engine::general_purpose::URL_SAFE.encode(r#"{"exp":1893456000,"a":"bb"}"#)
+        );
+        // Padding is tolerated: RFC 7515 omits it, a lenient issuer may not.
+        assert_eq!(jwt_expiry(&padded), Some(1_893_456_000));
+        // Surrounding whitespace, as a token file read raw would carry.
+        assert_eq!(jwt_expiry(&format!("{}\n", jwt(r#"{"exp":1}"#))), Some(1));
+        // RFC 7519 NumericDate may be fractional: the second it falls in.
+        assert_eq!(jwt_expiry(&jwt(r#"{"exp":1.5}"#)), Some(1));
+        assert_eq!(
+            jwt_expiry(&jwt(r#"{"exp":1893456000.999}"#)),
+            Some(1_893_456_000)
+        );
+        // Past what `SystemTime` (or `u64`) holds: read as far future, never a
+        // panic, when the material is later checked for use.
+        assert_eq!(jwt_expiry(&jwt(r#"{"exp":1e300}"#)), Some(u64::MAX));
+        let now = std::time::SystemTime::now();
+        for claims in [
+            r#"{"exp":1e300}"#.to_string(),
+            format!(r#"{{"exp":{}}}"#, u64::MAX),
+        ] {
+            assert!(oidc_material(jwt(&claims)).usable_at(now, now), "{claims}");
+        }
+        for token in [
+            String::new(),
+            "opaque-token".to_string(),
+            "a.b".to_string(),
+            format!("{}.extra", jwt(r#"{"exp":1}"#)),
+            "h.!!!not-base64!!!.s".to_string(),
+            jwt("not json"),
+            jwt(r#"{"aud":"x"}"#),
+            jwt(r#"{"exp":"1893456000"}"#),
+            jwt(r#"{"exp":-5}"#),
+            jwt(r#"{"exp":-0.5}"#),
+            jwt(r#"["exp", 1]"#),
+        ] {
+            assert_eq!(jwt_expiry(&token), None, "{token:?}");
+        }
+    }
+
+    /// A helper re-mints from the pinned handle: GitHub's request endpoint,
+    /// with the job's bearer token and the pinned audience, and the answer's
+    /// expiry read from the token.
+    /// A one-request OIDC endpoint answering `status` with `body`. Returns the
+    /// endpoint's URL (`path_and_query` appended) and the request head it saw.
+    fn oidc_endpoint(
+        path_and_query: &str,
+        status: &'static str,
+        body: String,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://{}{path_and_query}",
+            listener.local_addr().expect("addr")
+        );
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+            let mut head = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read");
+                if line.trim().is_empty() {
+                    break;
+                }
+                head.push(line.trim().to_string());
+            }
+            let mut out = stream;
+            write!(
+                out,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write");
+            head
+        });
+        (url, server)
+    }
+
+    fn github_handle(request_url: String, audience: &str) -> OidcRefresh {
+        OidcRefresh::GithubActions {
+            request_url,
+            request_token: "job-request-token".to_string(),
+            audience: audience.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_pinned_github_actions_handle_mints_a_fresh_token() {
+        let fresh = jwt(r#"{"exp":1893456000}"#);
+        let (url, server) = oidc_endpoint(
+            "/token?api-version=2.0",
+            "200 OK",
+            format!(r#"{{"value":"{fresh}"}}"#),
+        );
+        let handle = github_handle(url, "https://iam.googleapis.com/projects/1/x");
+        let m = handle.mint_blocking().expect("mint");
+        let head = server.join().expect("server");
+        assert_eq!(m.fields.get("id_token"), Some(&fresh));
+        assert_eq!(m.expires_at, Some(1_893_456_000));
+        let request_line = head.first().expect("a request line");
+        assert!(
+            request_line.contains(
+                "?api-version=2.0&audience=https%3A%2F%2Fiam.googleapis.com%2Fprojects%2F1%2Fx"
+            ),
+            "{request_line}"
+        );
+        assert!(
+            head.iter()
+                .any(|h| h.eq_ignore_ascii_case("authorization: Bearer job-request-token")),
+            "{head:?}"
+        );
+    }
+
+    /// A request URL without a query gets `?audience=`, not `&audience=`.
+    #[test]
+    fn an_audience_starts_the_query_of_a_url_without_one() {
+        let (url, server) = oidc_endpoint(
+            "/token",
+            "200 OK",
+            format!(r#"{{"value":"{}"}}"#, jwt(r#"{"exp":1893456000}"#)),
+        );
+        github_handle(url, "aud").mint_blocking().expect("mint");
+        let head = server.join().expect("server");
+        let request_line = head.first().expect("a request line");
+        assert!(
+            request_line.starts_with("GET /token?audience=aud "),
+            "{request_line}"
+        );
+    }
+
+    /// A 2xx without `value` is an error that says so, not an empty token.
+    #[test]
+    fn an_oidc_answer_without_a_value_is_an_error() {
+        let (url, server) = oidc_endpoint("/token", "200 OK", r#"{"count":1}"#.to_string());
+        let err = github_handle(url, "")
+            .mint_blocking()
+            .expect_err("no value");
+        server.join().expect("server");
+        assert!(format!("{err:#}").contains("no `value`"), "{err:#}");
+    }
+
+    /// Mid-run, a refused request names the credential, the source, the
+    /// status, and the likely cause: the job's request token lapsed with it.
+    #[test]
+    fn a_refused_refresh_names_the_status_and_says_to_rerun_the_job() {
+        let (url, server) = oidc_endpoint(
+            "/token",
+            "401 Unauthorized",
+            r#"{"message":"Unauthorized"}"#.to_string(),
+        );
+        let err = github_handle(url, "aud")
+            .refresh("//auth:gcp", SystemTime::now())
+            .expect_err("401");
+        server.join().expect("server");
+        let err = format!("{err:#}");
+        assert!(err.contains("401"), "{err}");
+        assert!(err.contains("//auth:gcp"), "{err}");
+        assert!(err.contains("oidc(github_actions)"), "{err}");
+        assert!(err.contains("re-run the job"), "{err}");
+    }
+
+    /// A re-minted token already past its `exp` is refused with a message
+    /// that says so, rather than handed to a tool that fails on it later.
+    #[test]
+    fn a_reminted_github_token_that_already_expired_is_refused() {
+        let (url, server) = oidc_endpoint(
+            "/token",
+            "200 OK",
+            format!(r#"{{"value":"{}"}}"#, jwt(r#"{"exp":1000}"#)),
+        );
+        let err = github_handle(url, "aud")
+            .refresh("//auth:gcp", SystemTime::now())
+            .expect_err("expired");
+        server.join().expect("server");
+        let err = format!("{err:#}");
+        assert!(err.contains("//auth:gcp"), "{err}");
+        assert!(err.contains("oidc(github_actions)"), "{err}");
+        assert!(err.contains("already expired"), "{err}");
+    }
+
+    /// The request token stays valid for the whole job; a `{pin:?}` must not
+    /// be what prints it.
+    #[test]
+    fn an_oidc_handle_debug_omits_the_request_token() {
+        let rendered = format!("{:?}", github_handle("http://x/t".to_string(), "aud"));
+        assert!(rendered.contains("http://x/t"), "{rendered}");
+        assert!(!rendered.contains("job-request-token"), "{rendered}");
+    }
+
+    /// A pin round-trips its handle, and a pin with none reads as before.
+    #[test]
+    fn a_pin_carries_its_oidc_handle_and_an_old_pin_has_none() {
+        let pin = HelperPin {
+            addr: "//auth:gcp".to_string(),
+            root: PathBuf::from("/ws"),
+            source_index: 0,
+            acquired_at: 1,
+            material: Material::default(),
+            oidc: Some(OidcRefresh::File {
+                path: PathBuf::from("/var/run/token"),
+            }),
+        };
+        let back: HelperPin =
+            serde_json::from_slice(&serde_json::to_vec(&pin).expect("ser")).expect("de");
+        assert_eq!(back.oidc, pin.oidc);
+
+        let old = r#"{"addr":"//a:b","root":"/ws","source_index":0,"acquired_at":1,
+                     "material":{"fields":{},"files":{},"expires_at":null}}"#;
+        let back: HelperPin = serde_json::from_str(old).expect("de");
+        assert_eq!(back.oidc, None);
     }
 }
