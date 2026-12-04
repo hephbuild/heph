@@ -48,6 +48,93 @@ async fn test_result_matcher_eval_error_not_in_registry() -> anyhow::Result<()> 
     Ok(())
 }
 
+// Regression (#703): a long-lived engine (the BUILD-file LSP, a watch loop)
+// kept a package's failed evaluation for its whole life, so the next request
+// after the BUILD file was fixed still failed with the old error. A failure is
+// kept for the request that saw it; the next request evaluates again.
+#[tokio::test]
+async fn test_fixed_build_file_is_seen_by_the_next_request() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("a", "this is not valid starlark @#$");
+
+    let err = ws
+        .get_spec("//a:t")
+        .await
+        .err()
+        .expect("a broken BUILD file fails the request");
+    assert!(
+        format!("{err:#}").contains("`a`"),
+        "names the package: {err:#}"
+    );
+
+    ws.write_build_file("a", r#"target(name = "t", driver = "bash", run = "true")"#);
+
+    let spec = ws.get_spec("//a:t").await?;
+    assert_eq!(spec.addr.format(), "//a:t");
+    Ok(())
+}
+
+// The same, for a package that fails *after* its file parsed: a target
+// declared twice is refused when the package's files are merged, by which time
+// the file's parse was cached. A retry that merged that cached parse again
+// kept the old error after the fix.
+#[tokio::test]
+async fn test_fixed_duplicate_target_is_seen_by_the_next_request() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "a",
+        r#"
+target(name = "t", driver = "bash", run = "true")
+target(name = "t", driver = "exec", run = "true")
+"#,
+    );
+
+    let err = ws
+        .get_spec("//a:t")
+        .await
+        .err()
+        .expect("a target declared twice fails the request");
+    assert!(
+        format!("{err:#}").contains("declared twice"),
+        "names the duplicate: {err:#}"
+    );
+
+    ws.write_build_file("a", r#"target(name = "t", driver = "bash", run = "true")"#);
+
+    let spec = ws.get_spec("//a:t").await?;
+    assert_eq!(spec.addr.format(), "//a:t");
+    Ok(())
+}
+
+// The same, when the bug is in a `load()`ed helper: the helper evaluated fine
+// and only its macro fails, when the package calls it. A retry that read the
+// cached helper kept the old `fail` after the helper was fixed.
+#[tokio::test]
+async fn test_fixed_load_helper_is_seen_by_the_next_request() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_file("defs.BUILD", "def mk():\n    fail(\"broken macro\")\n");
+    ws.write_build_file("a", "load(\"//defs.BUILD\", \"mk\")\nmk()\n");
+
+    let err = ws
+        .get_spec("//a:t")
+        .await
+        .err()
+        .expect("a failing macro fails the request");
+    assert!(
+        format!("{err:#}").contains("broken macro"),
+        "names the failure: {err:#}"
+    );
+
+    ws.write_file(
+        "defs.BUILD",
+        "def mk():\n    target(name = \"t\", driver = \"bash\", run = \"true\")\n",
+    );
+
+    let spec = ws.get_spec("//a:t").await?;
+    assert_eq!(spec.addr.format(), "//a:t");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_nested_package_discovered() -> anyhow::Result<()> {
     let ws = Workspace::new();

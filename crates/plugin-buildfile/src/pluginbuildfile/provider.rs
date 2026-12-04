@@ -1,6 +1,6 @@
 use crate::pluginbuildfile::checks::loads::walk_package;
 use crate::pluginbuildfile::checks::targets::{self, CheckKind, ChecksOptions, ShadowedChecks};
-use crate::pluginbuildfile::run_file::RunResult;
+use crate::pluginbuildfile::run_file::{PkgEval, RunResult};
 use crate::pluginbuildfile::types::DriverKwargs;
 use anyhow::Context;
 use futures::future::BoxFuture;
@@ -145,8 +145,10 @@ pub struct Provider {
     /// Cache: pkg name → parsed BUILD file result. Avoids re-parsing the Starlark
     /// AST on every `list`/`get`/`probe` call for the same package (3+ calls per
     /// pkg in a typical run), and dedupes concurrent in-flight parses on the same
-    /// pkg. Caches errors too — a failed parse stays failed for the lifetime of
-    /// the provider (BUILD file contents don't change mid-session).
+    /// pkg. A package that evaluated is kept for the lifetime of the provider. A
+    /// failed one is kept only for the request that saw it ([`PkgEval::Failed`]):
+    /// the next request evaluates the package again, so a long-lived engine
+    /// sees a BUILD file once it is fixed.
     ///
     /// Every cache here lives for one invocation, and that is load-bearing: an
     /// evaluated package can contain targets a *plugin function* declared
@@ -155,7 +157,7 @@ pub struct Provider {
     /// files. Persist a package result across invocations and the declaring
     /// plugin's identity becomes part of that entry's key; keyed on BUILD
     /// content alone, an upgraded plugin's new declarations would never be seen.
-    pub(crate) pkg_cache: Memoizer<String, Result<Arc<RunResult>, Arc<anyhow::Error>>>,
+    pub(crate) pkg_cache: Memoizer<String, Result<PkgEval, Arc<anyhow::Error>>>,
     /// The sorted workspace package list, walked once. Shared with every
     /// [`BuildFileLoader`] so `heph.core.packages()` reads the same list from any
     /// package's evaluation instead of re-walking the tree per call, and reused
@@ -213,9 +215,7 @@ pub struct Provider {
 impl Provider {
     /// Field defaults shared by the real constructors (which inject the
     /// memoizer's runtime) and the test-only `Default`.
-    pub(crate) fn base(
-        pkg_cache: Memoizer<String, Result<Arc<RunResult>, Arc<anyhow::Error>>>,
-    ) -> Self {
+    pub(crate) fn base(pkg_cache: Memoizer<String, Result<PkgEval, Arc<anyhow::Error>>>) -> Self {
         Self {
             root: std::path::PathBuf::from("/"),
             build_file_patterns: default_build_file_patterns(),
@@ -521,9 +521,9 @@ impl PackageList {
     /// `get_or_try_init` is a blocking single-flight: concurrent callers park,
     /// exactly one walk runs, and the steady state is a lock-free read. A failed
     /// walk is **not** cached — the cell stays empty and the next caller retries.
-    /// That is deliberately unlike `pkg_cache`, which caches errors stickily; a
-    /// `readdir` failure is a transient environment fault, not a fact about the
-    /// workspace.
+    /// That is deliberately unlike `pkg_cache`, which keeps a failed evaluation
+    /// for the rest of its request; a `readdir` failure is a transient
+    /// environment fault, not a fact about the workspace.
     pub(crate) fn get(&self) -> anyhow::Result<Arc<Vec<String>>> {
         self.cell
             .get_or_try_init(|| {
@@ -645,7 +645,9 @@ impl EProvider for Provider {
                 return Ok(Box::new(std::iter::empty())
                     as Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>);
             }
-            let res = self.run_pkg(req.package.as_str()).await?;
+            let res = self
+                .run_pkg_for(req.package.as_str(), &req.request_id)
+                .await?;
 
             // The check targets, in every package with a BUILD file, but for
             // one a target of the package shadows (I2): that name is listed
@@ -772,7 +774,7 @@ impl EProvider for Provider {
                 return Err(NotFound);
             }
             let res = self
-                .run_pkg(req.addr.package.as_str())
+                .run_pkg_for(req.addr.package.as_str(), &req.request_id)
                 .await
                 .map_err(|e: anyhow::Error| GetError::Other(e))?;
 
@@ -824,7 +826,9 @@ impl EProvider for Provider {
         _ctoken: &'a (dyn Cancellable + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
         Box::pin(async move {
-            let res = self.run_pkg(req.package.as_str()).await?;
+            let res = self
+                .run_pkg_for(req.package.as_str(), &req.request_id)
+                .await?;
 
             Ok(ProbeResponse {
                 states: res
