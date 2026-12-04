@@ -538,7 +538,8 @@ async fn family_unbound_refused() -> anyhow::Result<()> {
             f.missing.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
             ["test"]
         );
-        assert_eq!(f.attach, ["a_test.go"]);
+        // Root-relative, as `heph inspect file` takes a path.
+        assert_eq!(f.attach, ["p/a_test.go"]);
     };
     check(&def_hash_of(e, "//p:fam").await.expect_err("get_def"));
     check(&result_err(e, "//p:fam").await);
@@ -572,7 +573,50 @@ async fn family_unbound_refused() -> anyhow::Result<()> {
     let rec = &failures.first().expect("recorded").record;
     let data = rec.family_unbound.as_ref().expect("family_unbound");
     assert_eq!(data.missing, ["test"]);
-    assert_eq!(data.attach, ["a_test.go"]);
+    assert_eq!(data.attach, ["p/a_test.go"]);
+
+    // The bind hint: `heph run` (`offer_run_param`) tells the family it
+    // requested to take `--param`, and a family reached through a dependent
+    // the address form its `deps` can write; without the offer, always the
+    // address form (board r1 product-vision 2).
+    for (requested, offer, want) in [
+        (
+            "//p:fam",
+            true,
+            "give it one: heph run --param test=<value> //p:fam",
+        ),
+        ("//p:user", true, "give it one: //p:fam@test=<value>"),
+        ("//p:fam", false, "give it one: //p:fam@test=<value>"),
+    ] {
+        let rs = e.new_state();
+        if offer {
+            rs.offer_run_param();
+        }
+        let addr = parse_addr(requested)?;
+        Arc::clone(e)
+            .result_addr(
+                rs.clone(),
+                &addr,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            )
+            .await
+            .err()
+            .expect("refused");
+        let failures = rs.take_failures();
+        let rec = &failures.first().expect("recorded").record;
+        let hints: Vec<&str> = rec
+            .diagnostic
+            .hints
+            .iter()
+            .map(|h| h.text.as_str())
+            .collect();
+        assert_eq!(
+            hints.first(),
+            Some(&want),
+            "{requested} offer={offer}: {hints:?}"
+        );
+    }
 
     // A param refusal is matched by type on the result path too.
     let err = result_err(e, "//p:dflt@goos=linux").await;

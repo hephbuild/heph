@@ -2637,8 +2637,12 @@ fn culprit_record(
     }
     // A family `heph run` requested itself is told to bind with `--param`;
     // a dependency on one keeps the address form its dependent can write.
+    // Requested itself: its path from a requested target is itself alone
+    // (`culprit_path`); `entry` is where the failure was met, which for a
+    // dependency on a family is the family too.
     if rs.run_param()
         && culprit.target() == Some(entry)
+        && path == std::slice::from_ref(entry)
         && let Some(f) = crate::engine::params::refusal::<hplugin::error::FamilyUnbound>(e)
         && f.addr == *entry
     {
