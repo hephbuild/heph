@@ -49,13 +49,13 @@ pub enum ParamError {
         declared: Vec<ParamName>,
     },
     /// The address binds a declared param to a value that is not a
-    /// [`ParamValue`].
-    #[error("{addr}: param `{param}`: {source}")]
+    /// [`ParamValue`]. `error` is said in the text, so it is not also the
+    /// source (a chain reader would say it twice).
+    #[error("{addr}: param `{param}`: {error}")]
     InvalidValue {
         addr: Addr,
         param: ParamName,
-        #[source]
-        source: InvalidParamValue,
+        error: InvalidParamValue,
     },
     /// `${param:…}` in a field that does not take one: it would let a value
     /// choose an edge, an output or a runner (I4). Also a reference inside a
@@ -191,7 +191,7 @@ fn check_args(addr: &Addr, meta: &TargetMeta) -> Result<(), ParamError> {
             ParamValue::check(v).map_err(|rule| ParamError::InvalidValue {
                 addr: addr.clone(),
                 param: name.clone(),
-                source: InvalidParamValue {
+                error: InvalidParamValue {
                     value: v.clone(),
                     rule,
                 },
@@ -695,7 +695,7 @@ mod tests {
             );
             let err = apply(sp, Some(&m), schema).err().expect(value);
             assert!(
-                matches!(&err, ParamError::InvalidValue { source, .. } if source.rule == rule),
+                matches!(&err, ParamError::InvalidValue { error, .. } if error.rule == rule),
                 "{value:?}: {err:?}"
             );
         }
