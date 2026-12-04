@@ -22,7 +22,7 @@ fn fs_tlock(outer_path: impl AsRef<Path>, inner_path: impl AsRef<Path>) -> TBrid
 
 #[tokio::test]
 async fn fs_bridge_upgrade_then_downgrade() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let l = fs_tlock(dir.path().join("outer"), dir.path().join("inner"));
 
     // upgradable read -> upgrade -> exclusive
@@ -51,7 +51,7 @@ async fn fs_bridge_upgrade_then_downgrade() {
 // them cleanly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fs_two_upgraders_no_deadlock() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let outer = Arc::new(dir.path().join("outer"));
     let inner = Arc::new(dir.path().join("inner"));
 
@@ -80,7 +80,7 @@ async fn fs_two_upgraders_no_deadlock() {
 
 #[tokio::test]
 async fn fs_bridge_writers_serialize_across_instances() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let outer = dir.path().join("outer");
     let inner = dir.path().join("inner");
     let a = fs_tlock(&outer, &inner);

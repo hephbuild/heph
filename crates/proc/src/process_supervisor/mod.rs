@@ -567,7 +567,7 @@ mod tests {
     /// that finally starts is reachable on it.
     #[test]
     fn a_failed_start_is_retried_after_a_backoff_not_latched_forever() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let exe = dir.path().join("not-yet-heph");
         let (parent, child_end) = socketpair();
         let sidecar = client::Sidecar::new(exe.clone(), child_end);
@@ -616,7 +616,7 @@ mod tests {
     /// The backoff never grows past its cap, however many starts fail.
     #[test]
     fn the_retry_backoff_is_capped() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let exe = dir.path().join("never");
         let (_parent, child_end) = socketpair();
         let sidecar = client::Sidecar::new(exe.clone(), child_end);
@@ -687,7 +687,7 @@ mod tests {
     /// `/usr/bin/perl` keeps the mask it inherited, on Linux and macOS alike.
     #[test]
     fn a_signal_during_the_sidecars_startup_does_not_kill_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let exe = dir.path().join("slow-sidecar");
         std::fs::write(
             &exe,
@@ -723,7 +723,7 @@ mod tests {
 
     #[test]
     fn spawn_sidecar_moves_a_child_end_already_on_fd_3() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let exe = dir.path().join("fake-sidecar");
         write_fake_sidecar(&exe);
         let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))

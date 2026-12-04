@@ -519,8 +519,8 @@ mod tests {
 
     fn faulty_engine(
         faults: Faults,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir, Arc<AtomicUsize>)> {
-        let root = tempfile::tempdir()?;
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir, Arc<AtomicUsize>)> {
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -710,7 +710,7 @@ mod tests {
     /// each declared in its own file (`a/BUILD`, `b/BUILD`) at line 2.
     fn located_engine(
         source_index: Option<SourceIndexFn>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         located_engine_with("nope", source_index, None)
     }
 
@@ -720,8 +720,8 @@ mod tests {
         driver: &str,
         source_index: Option<SourceIndexFn>,
         registered: Option<Box<dyn crate::engine::driver::Driver>>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
-        let root = tempfile::tempdir()?;
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config::for_tests(root.path()))?;
         if let Some(d) = registered {
             engine.register_driver(move |_| d)?;

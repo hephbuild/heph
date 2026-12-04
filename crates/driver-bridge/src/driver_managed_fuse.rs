@@ -531,7 +531,7 @@ mod tests {
     /// content again.
     #[tokio::test]
     async fn prepare_opens_each_layered_input_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (unpack_root, list_dir) = fuse_dirs(dir.path());
         let a = ThreadRecordingTar::new(&["pkg/a.txt"]);
         let b = ThreadRecordingTar::new(&["pkg/b.txt", "pkg/sub/c.txt"]);
@@ -553,7 +553,7 @@ mod tests {
     /// collision check with both named, and nothing comes back to register.
     #[tokio::test]
     async fn prepare_rejects_a_collision_between_layered_inputs() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (unpack_root, list_dir) = fuse_dirs(dir.path());
         let groups = BTreeMap::from([(
             unpack_root.clone(),
@@ -634,7 +634,7 @@ mod tests {
     /// `crates/e2e` test mounts FUSE, so this is that runner's coverage.
     #[tokio::test]
     async fn failure_out_is_staged_under_the_plain_sandbox() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let home = dir.path().join("home");
         let plain = home.join("sandbox/app/__target_t");
         let driver: Box<dyn hdriver_support::driver_managed::ManagedDriver> =
@@ -738,7 +738,7 @@ mod tests {
     /// supported target and under either `fuse-sandbox` setting.
     #[tokio::test]
     async fn slot_layers_build_off_the_runtime_workers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let fuse_lower = dir.path().join("lower");
         let (unpack_root, list_dir) = fuse_dirs(dir.path());
         let content = ThreadRecordingTar::new(&["pkg/x.txt"]);

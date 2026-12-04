@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn the_ref_is_read_trimmed() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let path = dir.path().join("load.ref");
         std::fs::write(&path, "bwan-rc-playwright:v1.57.0\n")?;
         assert_eq!(
@@ -643,7 +643,7 @@ mod tests {
     /// what `image` expects, rather than inspecting a guess.
     #[test]
     fn what_is_not_a_ref_is_refused() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let path = dir.path().join("out");
         let over = "a".repeat(usize::try_from(MAX_REF_LEN)? + 1);
         let at_cap = "a".repeat(usize::try_from(MAX_REF_LEN)?);

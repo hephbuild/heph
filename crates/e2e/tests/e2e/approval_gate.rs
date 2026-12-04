@@ -150,7 +150,7 @@ async fn gated_run(
 #[tokio::test]
 async fn the_live_view_reads_the_notice_from_the_store_and_nothing_is_written() -> anyhow::Result<()>
 {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     let (engine, seen) = gated_run(ws.path(), &build_file(""), None).await?;
 
     let notice = &seen.req.notices[0];
@@ -170,7 +170,7 @@ async fn the_live_view_reads_the_notice_from_the_store_and_nothing_is_written() 
 /// names.
 #[tokio::test]
 async fn a_reader_reads_the_notice_from_the_store() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     let (_engine, seen) = gated_run(ws.path(), &build_file(""), None).await?;
 
     let notice = &seen.req.notices[0];
@@ -198,7 +198,7 @@ async fn a_reader_reads_the_notice_from_the_store() -> anyhow::Result<()> {
 /// asserting `read_notice_from_store(..) == None` for the same input.
 #[tokio::test]
 async fn a_cache_false_input_is_readable_while_the_gate_is_pending() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     let (_engine, seen) = gated_run(ws.path(), &build_file("\n    cache = False,"), None).await?;
 
     assert_eq!(
@@ -226,7 +226,7 @@ async fn a_cache_false_input_is_readable_while_the_gate_is_pending() -> anyhow::
 /// how much there was and where to read all of it.
 #[tokio::test]
 async fn an_over_cap_notice_reads_truncated() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     let (_engine, seen) = gated_run(ws.path(), &build_file(""), Some(4)).await?;
 
     assert_eq!(
@@ -244,7 +244,7 @@ async fn an_over_cap_notice_reads_truncated() -> anyhow::Result<()> {
 /// hashes to what the gate saw.
 #[tokio::test]
 async fn a_source_file_notice_reads_from_the_workspace() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(ws.path().join("p"))?;
     std::fs::write(ws.path().join("p/TERMS"), "terms v1\n")?;
     let build = r#"

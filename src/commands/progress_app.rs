@@ -313,7 +313,7 @@ mod tests {
     async fn engine_command_takes_fail_fast_and_json_from_the_command_line() -> anyhow::Result<()> {
         use std::sync::OnceLock;
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let engine = Arc::new(Engine::new(crate::engine::Config::for_tests(root.path()))?);
         for (fail_fast, json) in [(false, false), (true, false), (false, true), (true, true)] {
             let session = Arc::new(SessionSlot::new());

@@ -650,7 +650,7 @@ pub(crate) mod tests {
 
     #[test]
     fn zstd_writer_round_trips_and_stores_fewer_bytes() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cache = LocalCacheFS::new(dir.path().to_path_buf()).expect("cache");
         let a = addr();
         let data = vec![0u8; 64 * 1024];
@@ -673,7 +673,7 @@ pub(crate) mod tests {
     /// must not finish the frame (and commit the inner writer) on drop.
     #[test]
     fn zstd_writer_dropped_uncommitted_leaves_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cache = LocalCacheFS::new(dir.path().to_path_buf()).expect("cache");
         let a = addr();
         let mut w =
@@ -705,7 +705,7 @@ pub(crate) mod tests {
 
     /// The stored bytes of `data` written through the zstd writer.
     fn encode(data: &[u8]) -> Vec<u8> {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cache = LocalCacheFS::new(dir.path().to_path_buf()).expect("cache");
         let a = addr();
         let mut w =
@@ -879,7 +879,7 @@ pub(crate) mod tests {
         use hcore::hartifactcontent::tar_index::TarIndex;
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let sqlite = Arc::new(
             LocalCacheSQLite::with_pipe_limit(
                 dir.path().join("cache.db"),
@@ -1078,7 +1078,7 @@ pub(crate) mod tests {
     /// verbatim, so it keeps the zero-copy adopt, FUSE and direct-file paths.
     #[test]
     fn a_large_precompressed_container_is_stored_verbatim() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (p, size) = tar_of_one(dir.path(), b"\x1f\x8b", 4 * 1024 * 1024);
         assert_eq!(
             container_encoding(&p, size, &ManifestArtifactContentType::Tar),
@@ -1088,7 +1088,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_large_plain_container_is_compressed() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (p, size) = tar_of_one(dir.path(), b"\x7fELF", 4 * 1024 * 1024);
         assert_eq!(
             container_encoding(&p, size, &ManifestArtifactContentType::Tar),
@@ -1101,7 +1101,7 @@ pub(crate) mod tests {
     /// path of every small artifact.
     #[test]
     fn a_small_precompressed_container_is_not_scanned() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (p, size) = tar_of_one(dir.path(), b"\x1f\x8b", 64 * 1024);
         assert!(size < MIN_SNIFF_BYTES, "fixture must be under the gate");
         assert_eq!(
@@ -1113,7 +1113,7 @@ pub(crate) mod tests {
     /// A container that does not parse as a tar is compressed, not refused.
     #[test]
     fn an_unparseable_container_is_compressed() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let p = dir.path().join("x");
         std::fs::write(&p, vec![0x7f; 4 * 1024 * 1024]).expect("write");
         assert_eq!(
@@ -1124,7 +1124,7 @@ pub(crate) mod tests {
 
     #[test]
     fn small_and_cpio_containers_are_compressed_without_a_scan() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         // Not a tar at all: a scan would fail, but neither case scans.
         let p = dir.path().join("x");
         std::fs::write(&p, b"not a tar").expect("write");

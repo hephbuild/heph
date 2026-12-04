@@ -2850,8 +2850,8 @@ mod tests {
     /// Build an `Engine` rooted at a unique temp dir so the sqlite cache db
     /// never collides across parallel tests (a shared path locks the db).
     /// The returned `TempDir` must be held alive for the test's duration.
-    fn test_engine() -> anyhow::Result<(tempfile::TempDir, Arc<Engine>)> {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn test_engine() -> anyhow::Result<(hcore::fsutil::TempDir, Arc<Engine>)> {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let engine = Arc::new(Engine::new(Config {
             parallelism: None,
@@ -3747,7 +3747,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let mut e = Engine::new(Config {
             parallelism: None,
@@ -3802,7 +3802,7 @@ mod tests {
             fn on_close(&self) {}
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let mut e = Engine::new(Config {
             parallelism: None,

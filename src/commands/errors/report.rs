@@ -245,7 +245,7 @@ mod tests {
     /// redacted from heph's text, at most `--log-lines` of the log.
     #[test]
     fn failure_report_groups_by_root() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut first = exited(
             dir.path(),
             "//crates/engine:test",
@@ -376,7 +376,7 @@ mod tests {
     /// Without a workspace, nothing is rewritten.
     #[test]
     fn report_cause_names_workspace_paths_relative() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let real = tmp.path().join("real");
         std::fs::create_dir_all(real.join("a")).expect("mkdir");
         let link = tmp.path().join("link");

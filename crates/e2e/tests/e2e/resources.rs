@@ -270,8 +270,8 @@ async fn assert_serialised(
     pool: &str,
     held_each: u64,
 ) -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let gates = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     write_build(
         ws.path(),
@@ -349,8 +349,8 @@ async fn empty_resources_count_as_cpu_one() -> anyhow::Result<()> {
 /// running at once, so the probe can see an overlap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_small_targets_do_overlap() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let gates = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     let res = r#"{"cpu": 1}"#;
     write_build(
@@ -382,8 +382,8 @@ async fn two_small_targets_do_overlap() -> anyhow::Result<()> {
 /// declaration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unbounded_custom_pool_admits_concurrently() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let gates = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     let res = r#"{"cpu": 1, "gpu": 1000}"#;
     write_build(
@@ -420,8 +420,8 @@ async fn unbounded_custom_pool_admits_concurrently() -> anyhow::Result<()> {
 /// alone (a `cpu: 1` target queues behind it), and its `${resource:cpu}` is 4.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oversize_declaration_runs_alone() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let gates = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     write_build(
         ws.path(),
@@ -475,7 +475,7 @@ async fn hashin(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
 /// declares nothing is told the 1 cpu it was granted.
 #[tokio::test]
 async fn target_sees_its_allotment() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -493,7 +493,7 @@ target(name = "plain", driver = "bash", run = "echo $N > $OUT", out = "p.txt", e
 /// `${resource:memory}` is the declared memory, in bytes.
 #[tokio::test]
 async fn target_sees_its_memory_allotment() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -508,7 +508,7 @@ async fn target_sees_its_memory_allotment() -> anyhow::Result<()> {
 /// deferrable field (here `env` and the `run` text itself).
 #[tokio::test]
 async fn custom_pool_allotment_renders() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -541,7 +541,7 @@ fn assert_has(err: &str, needles: &[&str]) {
 /// telling the author to add what they already wrote.
 #[tokio::test]
 async fn reference_to_an_unreserved_pool_is_refused_at_link() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -576,7 +576,7 @@ target(name = "ok", driver = "bash", run = "echo $G > $OUT", out = "o.txt", env 
 /// known pools; a far name gets no guess.
 #[tokio::test]
 async fn reference_to_an_unconfigured_pool_is_refused_with_a_hint() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -615,7 +615,7 @@ target(name = "far", driver = "bash", run = "echo $X > $OUT", out = "f.txt", env
 /// how to size it instead; neither is mistaken for an unknown pool.
 #[tokio::test]
 async fn the_sandbox_pool_is_neither_declared_nor_read_by_a_target() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -657,7 +657,7 @@ target(name = "reads", driver = "bash", run = "echo $S > $OUT", out = "r.txt", e
 /// second run is served the first's output.
 #[tokio::test]
 async fn jobs_flag_does_not_move_the_cache_key() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -735,7 +735,7 @@ const UNKNOWN_POOL: &str = "declares resources.docker, but docker is not a pool:
 
 #[tokio::test]
 async fn unknown_pool_is_a_def_time_error() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -770,7 +770,7 @@ async fn unknown_pool_is_a_def_time_error() -> anyhow::Result<()> {
 /// count and then refuse the same amount.
 #[tokio::test]
 async fn unknown_pool_hint_names_the_unit_of_the_amount() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -797,7 +797,7 @@ async fn unknown_pool_hint_names_the_unit_of_the_amount() -> anyhow::Result<()> 
 /// message still names `//p:lib`, the pool and the key.
 #[tokio::test]
 async fn unknown_pool_on_a_dep_still_names_the_dep() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -824,7 +824,7 @@ const GPU_TARGET: &str = r#"target(name = "t", driver = "bash", run = "echo t > 
 
 #[tokio::test]
 async fn zero_capacity_pool_errors_at_admission_naming_the_override() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(ws.path(), "p", GPU_TARGET);
     let engine = engine(ws.path(), caps(&[("gpu", 0)]))?;
     let (res, events) = build_events(&engine, &["//p:t"]).await;
@@ -849,7 +849,7 @@ async fn zero_capacity_pool_errors_at_admission_naming_the_override() -> anyhow:
 /// capacity 0: the pool exists, the run sets it.
 #[tokio::test]
 async fn validate_passes_with_a_zero_capacity_pool() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(ws.path(), "p", GPU_TARGET);
     let engine = engine(ws.path(), caps(&[("gpu", 0)]))?;
     let rs = engine.new_state();
@@ -866,7 +866,7 @@ async fn validate_passes_with_a_zero_capacity_pool() -> anyhow::Result<()> {
 /// to in `Config.resources`) over the config's 0 lets it run.
 #[tokio::test]
 async fn override_lifts_a_zero_capacity_pool() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(ws.path(), "p", GPU_TARGET);
     let engine = engine(ws.path(), caps(&[("gpu", 1)]))?;
     let (res, events) = build_events(&engine, &["//p:t"]).await;
@@ -879,7 +879,7 @@ async fn override_lifts_a_zero_capacity_pool() -> anyhow::Result<()> {
 /// is a cache hit with the same `hashin`.
 #[tokio::test]
 async fn changing_resources_keeps_the_cache_hit() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     let t = |cpu: u32| {
         format!(
             r#"target(name = "t", driver = "bash", run = "echo t > $OUT", out = "t.txt", resources = {{"cpu": {cpu}, "docker": 1}})"#
@@ -931,8 +931,8 @@ async fn changing_resources_keeps_the_cache_hit() -> anyhow::Result<()> {
 /// admission and its `resources` reserve nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn group_target_with_resources_reserves_and_runs() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let gates = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     write_build(
         ws.path(),
@@ -978,7 +978,7 @@ target(name = "g", driver = "group", deps = ["//p:leaf"], prefix = "moved", reso
 /// capacity 0 — which admission would refuse — still builds, and never starts.
 #[tokio::test]
 async fn aggregate_group_resources_reserve_nothing() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1004,7 +1004,7 @@ target(name = "g", driver = "group", deps = ["//p:leaf"], resources = {"docker":
 /// and a declaration lets it through.
 #[tokio::test]
 async fn memory_reference_without_memory_is_a_def_time_error() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1041,7 +1041,7 @@ target(name = "ok", driver = "bash", run = "echo $M > $OUT", out = "o.txt", env 
 /// written; a target that declares nothing prints no key.
 #[tokio::test]
 async fn inspect_def_prints_resources() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1072,7 +1072,7 @@ target(name = "plain", driver = "bash", run = "echo t > $OUT", out = "t.txt")
 /// that names the fix.
 #[tokio::test]
 async fn validate_reports_an_unknown_pool() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1122,7 +1122,7 @@ fn announced(events: &[BuildEvent], addr: &str) -> Option<Announced> {
 /// engine's, never part of `reserved`.
 #[tokio::test]
 async fn request_config_announces_pools_and_execute_start_reserved() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1215,8 +1215,8 @@ fn admission_waits(events: &[BuildEvent]) -> (Vec<WaitStart>, Vec<String>) {
 /// behind the first. An uncontended run announces nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admission_wait_is_announced_past_the_notice_threshold() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let gates = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     write_build(
         ws.path(),
@@ -1293,7 +1293,7 @@ async fn admission_wait_is_announced_past_the_notice_threshold() -> anyhow::Resu
     }
 
     // Uncontended: room for everything, nothing announced.
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1339,7 +1339,7 @@ impl std::io::Write for Captured {
 /// thread-local subscriber sees every engine task.
 #[tokio::test]
 async fn clamp_is_logged_once_per_addr_per_request() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1398,7 +1398,7 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt", deps =
 /// key does not move with the capacity the run was granted.
 #[tokio::test]
 async fn reference_in_env_is_hashed_as_text_and_expanded_at_run() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1416,7 +1416,7 @@ async fn reference_in_env_is_hashed_as_text_and_expanded_at_run() -> anyhow::Res
 /// variable, never text that reaches the process.
 #[tokio::test]
 async fn deferred_reference_in_transitive_env_is_refused() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1457,7 +1457,7 @@ target(name = "c_sr", driver = "bash", run = "echo x > $OUT", out = "c3.txt", de
 /// other `${…}` heph does not own — beside a real reference too.
 #[tokio::test]
 async fn non_pool_shaped_resource_reference_passes_through() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1475,7 +1475,7 @@ async fn non_pool_shaped_resource_reference_passes_through() -> anyhow::Result<(
 /// bash expands it, and a real reference in the same string still resolves.
 #[tokio::test]
 async fn nested_shell_brace_form_reaches_bash_untouched() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1492,7 +1492,7 @@ async fn nested_shell_brace_form_reaches_bash_untouched() -> anyhow::Result<()> 
 /// the pool and the unit.
 #[tokio::test]
 async fn custom_pools_read_and_render_in_their_unit() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1574,7 +1574,7 @@ async fn resources_survive_apply_transitive() -> anyhow::Result<()> {
         }
     }
 
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1618,7 +1618,7 @@ target(name = "c", driver = "drops", run = "echo $G > $OUT", out = "c.txt", deps
 /// pass, from the same allotment.
 #[tokio::test]
 async fn reference_beside_a_src_reference_is_substituted_in_one_pass() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",
@@ -1653,8 +1653,8 @@ struct CancelledWhileQueued {
 async fn cancel_while_queued_on_cpu(
     notice: Option<Duration>,
 ) -> anyhow::Result<CancelledWhileQueued> {
-    let ws = tempfile::tempdir()?;
-    let gates = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     write_build(
         ws.path(),
@@ -1860,8 +1860,8 @@ async fn join_all(
 /// opened, which here is the [`PASS_DEADLINE`] failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cpu_only_target_runs_while_the_head_waits_on_a_custom_pool() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let gates = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     write_build(
         ws.path(),
@@ -1976,8 +1976,8 @@ target(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wide_target_starts_after_exactly_its_patience() -> anyhow::Result<()> {
     const STEPS: usize = 10;
-    let ws = tempfile::tempdir()?;
-    let files = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let files = hcore::fsutil::tempdir()?;
     let dir = files.path();
     let mut content = String::from(
         r#"

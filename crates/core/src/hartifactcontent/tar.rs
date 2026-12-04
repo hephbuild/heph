@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn pack_relative_symlink_included() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let target = dir.path().join("target.txt");
         std::fs::write(&target, b"hello").unwrap();
         let link = dir.path().join("link.txt");
@@ -669,7 +669,7 @@ mod tests {
 
     #[test]
     fn walk_emits_symlink_kind() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let target = dir.path().join("target.txt");
         std::fs::write(&target, b"hi").unwrap();
         let link = dir.path().join("link.txt");
@@ -827,7 +827,7 @@ mod tests {
     fn pack_stops_inside_a_large_file() {
         const SIZE: u64 = 32 << 20;
         const TRIP_AFTER: u64 = 1 << 20;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let big = dir.path().join("big.bin");
         File::create(&big)
             .and_then(|f| f.set_len(SIZE))
@@ -856,7 +856,7 @@ mod tests {
     /// A pack stopped after one entry adds no further entry.
     #[test]
     fn pack_stops_between_entries() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let mut packer = TarPacker::new();
         for i in 0..20 {
             let p = dir.path().join(format!("f{i}"));
@@ -890,7 +890,7 @@ mod tests {
     /// Pack `files` (path, body) and `links` (path, target) laid out on disk
     /// under a temp dir, each member packed at its own relative path.
     fn pack_tree(files: &[&str], links: &[Link<'_>]) -> anyhow::Result<Vec<u8>> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::fsutil::tempdir()?;
         let mut packer = TarPacker::new();
         let mkdir = |abs: &Path| match abs.parent() {
             Some(p) => std::fs::create_dir_all(p),
@@ -1078,7 +1078,7 @@ mod tests {
     /// archive, not only against the tar it came from.
     #[test]
     fn appended_tar_links_are_checked_against_the_whole_archive() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let inner = dir.path().join("inner.tar");
         {
             let mut builder = tar::Builder::new(File::create(&inner).expect("create"));
@@ -1170,7 +1170,7 @@ mod tests {
     }
 
     fn pack_appended(entries: &[RawEntry<'_>]) -> anyhow::Result<Vec<u8>> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::fsutil::tempdir()?;
         let mut p = TarPacker::new();
         p.append_tar(raw_tar(dir.path(), entries));
         let mut buf = Vec::new();
@@ -1266,7 +1266,7 @@ mod tests {
 
     #[test]
     fn pack_absolute_symlink_errors() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let link = dir.path().join("link.txt");
         symlink("/etc/hosts", &link).unwrap();
 

@@ -1185,11 +1185,11 @@ async fn build(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
 /// on its own. A push is none of those.
 #[tokio::test]
 async fn a_published_snapshot_warms_a_cold_machine() -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
 
     // Machine one: build, then publish.
-    let a = tempfile::tempdir()?;
+    let a = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(a.path().join("build"))?;
     std::fs::create_dir_all(a.path().join("app"))?;
     std::fs::write(a.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1212,7 +1212,7 @@ async fn a_published_snapshot_warms_a_cold_machine() -> anyhow::Result<()> {
     assert!(bytes > 0);
 
     // Machine two: a different root, nothing local at all.
-    let b = tempfile::tempdir()?;
+    let b = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(b.path().join("build"))?;
     std::fs::create_dir_all(b.path().join("app"))?;
     std::fs::write(b.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1240,11 +1240,11 @@ async fn a_published_snapshot_warms_a_cold_machine() -> anyhow::Result<()> {
 /// reporting `pulled` and never once surfacing the drop the user needs to see.
 #[tokio::test]
 async fn a_cache_dropped_over_its_cap_is_not_re_pulled() -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
 
     // Publish a snapshot comfortably over the cap we will impose.
-    let a = tempfile::tempdir()?;
+    let a = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(a.path().join("build"))?;
     std::fs::create_dir_all(a.path().join("app"))?;
     std::fs::write(a.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1264,7 +1264,7 @@ async fn a_cache_dropped_over_its_cap_is_not_re_pulled() -> anyhow::Result<()> {
 
     // A second machine with a cap far below the published snapshot. Its first
     // build pulls — nothing local yet, so nothing is over the cap.
-    let b = tempfile::tempdir()?;
+    let b = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(b.path().join("build"))?;
     std::fs::create_dir_all(b.path().join("app"))?;
     std::fs::write(
@@ -1298,9 +1298,9 @@ async fn a_cache_dropped_over_its_cap_is_not_re_pulled() -> anyhow::Result<()> {
 /// a later publish wins — and republishing identical contents adds nothing.
 #[tokio::test]
 async fn publishing_advances_the_lineage_and_skips_unchanged_contents() -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(ws.path().join("build"))?;
     std::fs::create_dir_all(ws.path().join("app"))?;
     std::fs::write(ws.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1367,13 +1367,13 @@ fn files_ending(dir: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf> 
 /// and meta that promise the whole archive.
 #[tokio::test]
 async fn a_publish_uploads_the_whole_archive_to_every_writable_cache() -> anyhow::Result<()> {
-    let first = tempfile::tempdir()?;
-    let second = tempfile::tempdir()?;
+    let first = hcore::fsutil::tempdir()?;
+    let second = hcore::fsutil::tempdir()?;
     let uris = [
         format!("file://{}", first.path().display()),
         format!("file://{}", second.path().display()),
     ];
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(ws.path().join("build"))?;
     std::fs::create_dir_all(ws.path().join("app"))?;
     std::fs::write(ws.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1424,10 +1424,10 @@ async fn a_publish_uploads_the_whole_archive_to_every_writable_cache() -> anyhow
 /// was — the isolation that makes this safe on untrusted CI.
 #[tokio::test]
 async fn a_branch_reads_from_master_and_publishes_to_itself() -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
-    let mk = |marker: &str| -> anyhow::Result<tempfile::TempDir> {
-        let d = tempfile::tempdir()?;
+    let mk = |marker: &str| -> anyhow::Result<hcore::fsutil::TempDir> {
+        let d = hcore::fsutil::tempdir()?;
         std::fs::create_dir_all(d.path().join("build"))?;
         std::fs::create_dir_all(d.path().join("app"))?;
         std::fs::write(d.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1485,10 +1485,10 @@ async fn a_branch_reads_from_master_and_publishes_to_itself() -> anyhow::Result<
 #[tokio::test]
 async fn the_resolution_trace_reports_every_candidate_including_the_empty_ones()
 -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
-    let mk = || -> anyhow::Result<tempfile::TempDir> {
-        let d = tempfile::tempdir()?;
+    let mk = || -> anyhow::Result<hcore::fsutil::TempDir> {
+        let d = hcore::fsutil::tempdir()?;
         std::fs::create_dir_all(d.path().join("build"))?;
         std::fs::create_dir_all(d.path().join("app"))?;
         std::fs::write(d.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1547,7 +1547,7 @@ async fn the_resolution_trace_reports_every_candidate_including_the_empty_ones()
 /// contract in its most load-bearing form.
 #[tokio::test]
 async fn an_unreachable_remote_degrades_to_a_cold_build() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(ws.path().join("build"))?;
     std::fs::create_dir_all(ws.path().join("app"))?;
     std::fs::write(ws.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1622,11 +1622,11 @@ async fn a_broad_glob_beside_a_mount_fails_at_collection_not_the_parser() -> any
 /// listable and removable the moment it is populated any way but by building.
 #[tokio::test]
 async fn a_cold_machine_can_pull_what_it_has_never_built() -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
 
     // Machine one publishes.
-    let a = tempfile::tempdir()?;
+    let a = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(a.path().join("build"))?;
     std::fs::create_dir_all(a.path().join("app"))?;
     std::fs::write(a.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1642,7 +1642,7 @@ async fn a_cold_machine_can_pull_what_it_has_never_built() -> anyhow::Result<()>
         .await?;
 
     // Machine two has built nothing at all, so it has no slots to enumerate.
-    let b = tempfile::tempdir()?;
+    let b = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(b.path().join("build"))?;
     std::fs::write(b.path().join("build").join("BUILD"), REMOTE_DECL)?;
     let e2 = remote_engine(b.path(), &uri, "master", &[]);

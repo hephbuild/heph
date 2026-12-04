@@ -156,7 +156,7 @@ mod tests {
     /// file.
     #[tokio::test]
     async fn lock_files_keep_their_names() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ct = StdCancellationToken::new();
 
         std::fs::create_dir_all(tmp.path().join("scratch")).expect("mkdir");
@@ -187,7 +187,7 @@ mod tests {
     /// empty, so the credential lock never carries a pid.
     #[tokio::test]
     async fn only_a_stamped_write_writes_a_pid() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ct = StdCancellationToken::new();
         let lock = KeyedFileLock::new(LockBackend::Fs, tmp.path().to_path_buf(), ".x.lock");
 

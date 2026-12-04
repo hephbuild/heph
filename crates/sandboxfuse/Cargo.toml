@@ -39,4 +39,3 @@ default = ["fuse-sandbox"]
 fuse-sandbox = ["dep:fuser"]
 
 [dev-dependencies]
-tempfile = "3"

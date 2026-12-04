@@ -68,7 +68,7 @@ mod tests {
     /// the position.
     #[test]
     fn unknown_config_key_lists_the_expected_keys() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join(".hephconfig");
         std::fs::write(&path, "homeDir: .heph\nplugns: []\n").expect("write");
         let msg = format!("{:#}", crate::load(&path).expect_err("unknown key"));

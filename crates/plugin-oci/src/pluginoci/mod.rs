@@ -476,7 +476,7 @@ pub(crate) mod testfake {
 
     /// A sandbox laid out the way the managed-driver bridge lays one out.
     pub(crate) struct Sandbox {
-        pub dir: tempfile::TempDir,
+        pub dir: hcore::fsutil::TempDir,
         pub ws: PathBuf,
         pub pkg: PathBuf,
         /// Where fake binaries append one line per invocation.
@@ -485,7 +485,7 @@ pub(crate) mod testfake {
 
     impl Sandbox {
         pub(crate) fn new(package: &str) -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let ws = dir.path().join("ws");
             let pkg = if package.is_empty() {
                 ws.clone()

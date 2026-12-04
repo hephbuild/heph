@@ -18,8 +18,8 @@ fn heph_bin() -> PathBuf {
 
 /// A minimal heph workspace using the filesystem buildfile provider with its
 /// default patterns (`BUILD` and `*.BUILD`).
-fn workspace() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+fn workspace() -> hcore::fsutil::TempDir {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(".hephconfig2"),
         "plugins:\n  - builtin: buildfile\n  - builtin: exec\n",

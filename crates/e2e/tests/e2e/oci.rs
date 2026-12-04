@@ -52,13 +52,13 @@ exit 0
 "#;
 
 struct Fake {
-    dir: tempfile::TempDir,
+    dir: hcore::fsutil::TempDir,
     bin: PathBuf,
 }
 
 impl Fake {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let bin = dir.path().join("docker");
         // Not `fs::write` + `set_permissions`: tests run in parallel, and a
         // sibling test's fork between our create and our exec inherits a
@@ -514,7 +514,7 @@ target(
 /// poison the cache.
 #[tokio::test]
 async fn test_docker_build_build_failure_surfaces_the_builder_error() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let bin = dir.path().join("docker");
     hcore::fsutil::write_executable(
         &bin,

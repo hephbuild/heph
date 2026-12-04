@@ -901,7 +901,7 @@ example.com/a v1.3.0 h1:ddd=
     fn test_collect_cross_pkg_asm_headers_circl_shape() {
         // Lay out a circl-shaped module: dh/x448 asm `#include`s a sibling
         // header in math/fp448, which itself pulls in a same-dir helper.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         let x448 = root.join("dh/x448");
         let fp448 = root.join("math/fp448");
@@ -941,7 +941,7 @@ example.com/a v1.3.0 h1:ddd=
 
     #[test]
     fn test_collect_cross_pkg_asm_headers_none_when_self_contained() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let pkg = dir.path().join("crypto/foo");
         std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(

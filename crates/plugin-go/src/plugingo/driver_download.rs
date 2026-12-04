@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn copy_module_copies_the_tree_and_leaves_it_writable() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let src = dir.path().join("mod cache/c@v1");
         let dst = dir.path().join("out");
         std::fs::create_dir_all(src.join("sub/deep")).unwrap();
@@ -858,7 +858,7 @@ mod tests {
 
     #[test]
     fn copy_module_reports_a_missing_source() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let err =
             copy_module(&dir.path().join("absent"), dir.path(), &not_cancelled()).unwrap_err();
         assert!(format!("{err:#}").contains("absent"), "{err:#}");
@@ -866,7 +866,7 @@ mod tests {
 
     #[test]
     fn copy_module_refuses_a_symlink() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let src = dir.path().join("src");
         let dst = dir.path().join("dst");
         std::fs::create_dir(&src).unwrap();
@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn copy_module_stops_when_cancelled() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let src = dir.path().join("src");
         let dst = dir.path().join("dst");
         std::fs::create_dir(&src).unwrap();
@@ -929,7 +929,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_module_runs_go_behind_a_stub() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cwd = dir.path().join("cwd");
         std::fs::create_dir(&cwd).unwrap();
         let go = fake_go(
@@ -944,7 +944,7 @@ printf '{"Path":"a.b/c","Version":"v1","Dir":"/cache/c@v1"}\n'"#,
 
     #[tokio::test]
     async fn fetch_module_surfaces_what_go_said() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let go = fake_go(
             dir.path(),
             r#"printf '{"Error":"unknown revision v1"}\n'
@@ -985,7 +985,7 @@ exit 1"#,
     async fn fetch_module_under_log_capture() {
         use crate::plugingo::tool_log::test_support::Shared;
         use hdriver_support::run_log::RunLog;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cwd = dir.path().join("cwd");
         std::fs::create_dir(&cwd).unwrap();
 
@@ -1023,7 +1023,7 @@ exit 1"#,
 
     #[tokio::test]
     async fn fetch_module_fails_when_go_reports_no_dir() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let go = fake_go(dir.path(), r#"printf '{"Path":"a.b/c","Version":"v1"}\n'"#);
         let err = fetch(&go, dir.path()).await.unwrap_err();
         assert!(

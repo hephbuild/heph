@@ -34,4 +34,4 @@ xattr = "1"
 rpds = "1"
 
 [dev-dependencies]
-tempfile = "3"
+hcore = { package = "core", path = "../core" }

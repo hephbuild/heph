@@ -979,7 +979,7 @@ target(name = "b", driver = "auth.credential", sources = ["//auth:a"],
 /// credential store — and the presentation points a variable at the path.
 #[tokio::test]
 async fn a_passthrough_source_exposes_a_host_path_in_place() -> anyhow::Result<()> {
-    let host = tempfile::tempdir().expect("tempdir");
+    let host = hcore::fsutil::tempdir().expect("tempdir");
     let cfg = host.path().join("config");
     std::fs::write(&cfg, "vendor session state").expect("write");
 
@@ -1041,7 +1041,7 @@ async fn a_passthrough_with_a_missing_path_is_skipped() -> anyhow::Result<()> {
 /// heph can find it. Deliberately generic — a provider list has no end.
 #[tokio::test]
 async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let token = dir.path().join("token");
     // A trailing newline is what every CI system writes.
     std::fs::write(&token, "jwt-value\n").expect("write");
@@ -1964,7 +1964,7 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
 /// A workspace whose engine has a `sandbox` pool of `slots` and 4 cpus, with
 /// the buildfile provider and the managed bash driver.
 fn sandbox_pool_ws(slots: usize) -> anyhow::Result<htestkit::Workspace> {
-    let dir = tempfile::tempdir()?;
+    let dir = hcore::fsutil::tempdir()?;
     let root = dir.path().to_path_buf();
     let mut cfg = heph::engine::Config {
         parallelism: Some(4),
@@ -1991,10 +1991,7 @@ fn sandbox_pool_ws(slots: usize) -> anyhow::Result<htestkit::Workspace> {
     })?;
     let engine = Arc::new(engine);
     engine.install_exec_runner_host();
-    Ok(htestkit::Workspace {
-        dir: dir.into(),
-        engine,
-    })
+    Ok(htestkit::Workspace { dir, engine })
 }
 
 /// How many runs are queued for admission (cpu or a `sandbox` slot) right
@@ -2061,7 +2058,7 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
 async fn a_plain_run_of_the_producer_beside_its_consumer_runs_with_one_sandbox_slot()
 -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(1)?;
-    let gates = tempfile::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let parked = gates.path().join("parked");
     let gate = gates.path().join("open");
     write_nested_producer(&ws);
@@ -2158,7 +2155,7 @@ async fn a_target_sourced_credential_runs_at_j1() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_that_lapses_while_queued_is_acquired_again() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(1)?;
-    let gates = tempfile::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let started = gates.path().join("started");
     let gate = gates.path().join("open");
     let counter = gates.path().join("acquisitions");

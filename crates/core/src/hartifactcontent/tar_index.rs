@@ -197,7 +197,7 @@ mod tests {
         use std::collections::BTreeSet;
         use std::os::unix::fs::symlink;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let target = dir.path().join("target.txt");
         std::fs::write(&target, b"data").unwrap();
         let link = dir.path().join("link.txt");
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn build_indexes_symlinks() {
         use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let target = dir.path().join("target.txt");
         std::fs::write(&target, b"data").unwrap();
         let link = dir.path().join("link.txt");

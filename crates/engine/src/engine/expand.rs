@@ -649,7 +649,7 @@ mod edge_future_size_tests {
     /// every target holds one, and the load runs only when a dep is missing.
     #[tokio::test]
     async fn an_edge_future_does_not_hold_the_index_load() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let engine = Arc::new(Engine::new(Config::for_tests(root.path()))?);
         let rs = engine.new_state();
         let declarer = hmodel::htaddr::parse_addr("//a:x")?;
@@ -992,8 +992,10 @@ mod tests {
         }
     }
 
-    fn engine_with(specs: Vec<TargetSpec>) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
-        let root = tempfile::tempdir()?;
+    fn engine_with(
+        specs: Vec<TargetSpec>,
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -1315,7 +1317,7 @@ mod tests {
         )?;
         let gets = provider.gets();
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -1365,7 +1367,7 @@ mod tests {
     fn faulty_engine(
         targets: &[(&str, &[&str])],
         faults: crate::engine::fault_provider::Faults,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         use hbuiltins::pluginstatictarget::Target;
         let targets = targets
             .iter()
@@ -1386,7 +1388,7 @@ mod tests {
             })
             .collect();
         let provider = crate::engine::fault_provider::FaultProvider::new(targets, faults)?;
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())

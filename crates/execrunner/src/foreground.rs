@@ -1086,7 +1086,7 @@ mod tests {
 
         // Held open so that the slave does not hang up under the tool.
         let (master, slave) = hproc::pty::open_pty().expect("open_pty");
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let answers = dir.path().join("answers");
         // `/dev/tty` opens only with a controlling tty, and `tty` names the fd's:
         // both answers go to a file, since the size of the PTY's buffer is not
@@ -1134,7 +1134,7 @@ mod tests {
     /// A cancel that lands before the spawn spawns nothing.
     #[tokio::test]
     async fn foreground_spawn_cancelled_before_spawn_spawns_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let marker = dir.path().join("ran");
         let ctoken = StdCancellationToken::new();
         ctoken.cancel();
@@ -1206,7 +1206,7 @@ mod tests {
             return;
         }
         let exe = std::env::current_exe().expect("current_exe");
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for (name, sig) in [("QUIT", libc::SIGQUIT), ("ABRT", libc::SIGABRT)] {
             let mut cmd = std::process::Command::new(&exe);
             cmd.args([

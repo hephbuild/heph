@@ -1986,7 +1986,7 @@ mod tests {
     #[test]
     fn stat_path_resolves_through_layer() {
         let layer = layer_from_tar(pack(&[("a/b.txt", b"hi")]));
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         let fs = LayeredFs::new(vec![layer], upper.path().to_path_buf());
         let attr = fs.stat_path(Path::new("a/b.txt")).expect("layer file");
         assert_eq!(attr.kind, FileType::RegularFile);
@@ -1998,7 +1998,7 @@ mod tests {
     #[test]
     fn whiteout_hides_layer_file() {
         let layer = layer_from_tar(pack(&[("x.txt", b"hi")]));
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         let fs = LayeredFs::new(vec![layer], upper.path().to_path_buf());
         assert!(fs.stat_path(Path::new("x.txt")).is_some());
         fs.mark_deleted(PathBuf::from("x.txt"));
@@ -2008,7 +2008,7 @@ mod tests {
     #[test]
     fn upper_wins_over_layer() {
         let layer = layer_from_tar(pack(&[("y.txt", b"layer")]));
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         std::fs::write(upper.path().join("y.txt"), b"upperbytes").expect("write upper");
         let fs = LayeredFs::new(vec![layer], upper.path().to_path_buf());
         let attr = fs.stat_path(Path::new("y.txt")).expect("upper file");
@@ -2019,7 +2019,7 @@ mod tests {
     #[test]
     fn copy_up_materializes_layer_file_to_upper() {
         let layer = layer_from_tar(pack(&[("dir/f.txt", b"layered")]));
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         let fs = LayeredFs::new(vec![layer], upper.path().to_path_buf());
         fs.copy_up(Path::new("dir/f.txt")).expect("copy_up");
         let bytes = std::fs::read(upper.path().join("dir/f.txt")).expect("read upper");
@@ -2030,7 +2030,7 @@ mod tests {
     fn copy_up_copies_whole_file_across_short_reads() {
         let content = patterned(10_000);
         let layer = short_read_layer(pack(&[("f.bin", &content)]), 1000);
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         let fs = LayeredFs::new(vec![layer], upper.path().to_path_buf());
         fs.copy_up(Path::new("f.bin")).expect("copy_up");
         let bytes = std::fs::read(upper.path().join("f.bin")).expect("read upper");
@@ -2041,7 +2041,7 @@ mod tests {
     /// ancestor of the path (or the path itself), and hands the rest over.
     #[test]
     fn find_slot_picks_the_deepest_covering_slot() {
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         let fs = std::sync::Arc::new(LayeredFs::new_empty(upper.path().to_path_buf()));
         let lookup = |rel: &str| {
             fs.find_slot(Path::new(rel), |prefix, _, sub_rel| {
@@ -2090,7 +2090,7 @@ mod tests {
             Ok(Box::new(Cursor::new(bytes.clone())) as Box<dyn ReadSeek + Send>)
         });
         let layer = std::sync::Arc::new(Layer::new(index, opener));
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         let fs = std::sync::Arc::new(LayeredFs::new(vec![layer], upper.path().to_path_buf()));
 
         let fs_copy = std::sync::Arc::clone(&fs);
@@ -2137,7 +2137,7 @@ mod tests {
         // mode is 0o444, the reopen fails EACCES. Fix decouples
         // logical mode (reported via getattr) from upper physical
         // mode (always FUSE-process-writable).
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         let fs = LayeredFs::new(vec![], upper.path().to_path_buf());
         let rel = PathBuf::from("LICENSE");
 
@@ -2175,7 +2175,7 @@ mod tests {
         }
         let opener: LayerOpener = Box::new(move || Ok(Box::new(Cursor::new(tar_bytes.clone()))));
         let layer = std::sync::Arc::new(Layer::new(index, opener));
-        let upper = tempfile::tempdir().expect("upper");
+        let upper = hcore::fsutil::tempdir().expect("upper");
         let fs = LayeredFs::new(vec![layer], upper.path().to_path_buf());
 
         let rel = PathBuf::from("ro.txt");

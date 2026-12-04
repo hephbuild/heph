@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn order_roundtrips_when_hash_matches() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let home = dir.path();
         assert!(load_order(home, "h1").is_none());
 
@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn stale_hash_forces_remeasure() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let home = dir.path();
         store_order(home, "h1", &["a".into()]).expect("store");
         // A changed definition set (different hash) must be treated as absent.
@@ -120,7 +120,7 @@ mod tests {
     /// `load_order` parse failure below.
     #[test]
     fn concurrent_writers_never_produce_a_torn_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let home = dir.path().to_path_buf();
 
         let handles: Vec<_> = (0..8)

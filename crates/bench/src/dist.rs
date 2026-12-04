@@ -213,7 +213,7 @@ fn count_after(output: &str, word: &str) -> Option<u64> {
 /// milliseconds and the combined stdout + stderr. A non-zero exit is an error
 /// carrying that output.
 fn run_heph(dist: &Dist, corpus: &Path, args: &[&str]) -> Result<(f64, String)> {
-    let home = tempfile::tempdir().context("create HOME tempdir")?;
+    let home = hcore::fsutil::tempdir().context("create HOME tempdir")?;
     let what = args.join(" ");
     let start = Instant::now();
     let out = Command::new(dist.heph())
@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn each_binary_gets_its_own_home() {
         use super::{Dist, codegen_home, write_dist_codegen_config};
-        let corpus = tempfile::tempdir().expect("tempdir");
+        let corpus = hcore::fsutil::tempdir().expect("tempdir");
         let candidate = Dist {
             root: "/dists/candidate".into(),
         };
@@ -506,7 +506,7 @@ mod tests {
             }
             row
         };
-        let corpus = tempfile::tempdir().expect("tempdir");
+        let corpus = hcore::fsutil::tempdir().expect("tempdir");
         let home = corpus.path().join(".heph-bench-x");
         let err = check_index_rows(corpus.path(), &home, 2).expect_err("no db");
         assert!(
@@ -522,7 +522,7 @@ mod tests {
         let err = check_index_rows(corpus.path(), &home, 3).expect_err("a row short");
         assert!(format!("{err:#}").contains("3 outputs"), "{err:#}");
 
-        let settled = tempfile::tempdir().expect("tempdir");
+        let settled = hcore::fsutil::tempdir().expect("tempdir");
         let home = settled.path().join(".heph-bench-x");
         let db = db_path(settled.path(), &home);
         let rows = [row("p/a.txt", true), row("p/b.txt", true)];
@@ -557,7 +557,7 @@ mod tests {
         use heph::engine::config_yaml::{self, PluginIdentifier};
         use heph::engine::{Config, Engine};
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join(".hephconfig");
         std::fs::write(
             &path,

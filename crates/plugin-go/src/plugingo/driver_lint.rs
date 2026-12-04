@@ -1366,7 +1366,7 @@ mod tests {
         use crate::plugingo::tool_log::test_support::Shared;
         use hdriver_support::run_log::RunLog;
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let govet = dir.path().join("heph-govet");
         std::fs::write(
             &govet,

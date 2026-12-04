@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn the_go_env_file_gives_fetch_settings_and_nothing_else() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let file = dir.path().join("env");
         std::fs::write(
             &file,
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn the_go_env_file_is_found_where_go_env_w_writes_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let home = dir.path().to_str().expect("utf8");
         let relative = if cfg!(target_os = "macos") {
             "Library/Application Support/go/env"

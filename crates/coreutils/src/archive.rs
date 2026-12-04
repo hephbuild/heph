@@ -502,9 +502,9 @@ mod tests {
             std::fs::read(out).unwrap()
         };
 
-        let one = tempfile::tempdir().unwrap();
-        let two = tempfile::tempdir().unwrap();
-        let outs = tempfile::tempdir().unwrap();
+        let one = hcore::fsutil::tempdir().unwrap();
+        let two = hcore::fsutil::tempdir().unwrap();
+        let outs = hcore::fsutil::tempdir().unwrap();
         let a = build(one.path(), &outs.path().join("a.tar"));
         let b = build(two.path(), &outs.path().join("b.tar"));
         assert_eq!(a, b, "the same tree must produce byte-identical archives");
@@ -515,11 +515,11 @@ mod tests {
     /// before `a-c`, where a byte-wise sort of the names would not.
     #[test]
     fn members_are_in_path_order_whatever_the_argument_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         for rel in ["a/b", "a/c.d", "a/c/e", "a-c", "a.txt", "z"] {
             write(dir.path(), rel, rel);
         }
-        let outs = tempfile::tempdir().unwrap();
+        let outs = hcore::fsutil::tempdir().unwrap();
         let build = |name: &str, paths: &[&str]| {
             let out = outs.path().join(name);
             let mut args = vec![
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_tar_records_neither_the_builder_nor_the_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         write(dir.path(), "f", "x");
         let out = dir.path().join("a.tar");
         assert_eq!(
@@ -607,7 +607,7 @@ mod tests {
     fn tar_create_bytes_are_pinned() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         write(dir.path(), "a.txt", "aye");
         write(dir.path(), "bin/tool", "#!/bin/sh\necho hi\n");
         write(dir.path(), "secret", "s");
@@ -622,7 +622,7 @@ mod tests {
         std::os::unix::fs::symlink("a.txt", dir.path().join("link")).unwrap();
         std::os::unix::fs::symlink("../bin", dir.path().join("sub/dirlink")).unwrap();
 
-        let outs = tempfile::tempdir().unwrap();
+        let outs = hcore::fsutil::tempdir().unwrap();
         let digest = |gzip: bool, zstd: bool, mtime: u64| {
             let out = outs.path().join("out");
             let o = TarOptions {
@@ -661,10 +661,10 @@ mod tests {
     /// such names, took over.
     #[test]
     fn a_file_argument_is_archived_under_its_normalized_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         write(dir.path(), "a.txt", "aye");
         write(dir.path(), "a/b", "bee");
-        let outs = tempfile::tempdir().unwrap();
+        let outs = hcore::fsutil::tempdir().unwrap();
         let build = |name: &str, path: &str| {
             let out = outs.path().join(name);
             assert_eq!(
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn tar_round_trips_through_gzip() {
-        let src = tempfile::tempdir().unwrap();
+        let src = hcore::fsutil::tempdir().unwrap();
         write(src.path(), "hello.txt", "world");
         let out = src.path().join("a.tgz");
         assert_eq!(
@@ -725,7 +725,7 @@ mod tests {
             OK
         );
 
-        let dest = tempfile::tempdir().unwrap();
+        let dest = hcore::fsutil::tempdir().unwrap();
         assert_eq!(
             tar(argv(&[
                 "tar",
@@ -744,7 +744,7 @@ mod tests {
 
     #[test]
     fn gzip_is_reproducible_and_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let make = |name: &str| {
             write(dir.path(), name, "the same content");
             let p = dir.path().join(name);
@@ -765,7 +765,7 @@ mod tests {
 
     #[test]
     fn gzip_removes_its_input_unless_told_to_keep_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         write(dir.path(), "gone", "x");
         let p = dir.path().join("gone");
         assert_eq!(gzip(argv(&["gzip", &p.to_string_lossy()])), OK);
@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn zstd_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         write(dir.path(), "z", "compress me");
         let p = dir.path().join("z");
         assert_eq!(zstd(argv(&["zstd", "-k", &p.to_string_lossy()])), OK);
@@ -789,7 +789,7 @@ mod tests {
     fn compression_is_detected_from_the_bytes_not_the_name() {
         // A `.tar` that is actually gzipped must still extract: guessing from
         // the name is how you get a confusing failure instead of a file.
-        let src = tempfile::tempdir().unwrap();
+        let src = hcore::fsutil::tempdir().unwrap();
         write(src.path(), "f", "content");
         let out = src.path().join("misnamed.tar");
         assert_eq!(
@@ -803,7 +803,7 @@ mod tests {
             ])),
             OK
         );
-        let dest = tempfile::tempdir().unwrap();
+        let dest = hcore::fsutil::tempdir().unwrap();
         assert_eq!(
             tar(argv(&[
                 "tar",

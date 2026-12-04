@@ -439,13 +439,13 @@ pub(crate) mod tests {
     /// `docker-credential-heph` on the mount's `path_prefix`. The shim here is a
     /// script answering with `answer` and recording what it was asked.
     pub(crate) struct Presented {
-        dir: tempfile::TempDir,
+        dir: hcore::fsutil::TempDir,
         pub(crate) mount: CredentialMount,
     }
 
     impl Presented {
         pub(crate) fn new(addr: &str, registries: &[&str], answer: &str) -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let cfg = dir.path().join("docker");
             std::fs::create_dir_all(&cfg).expect("mkdir");
             let helpers: serde_json::Map<String, serde_json::Value> = registries
@@ -501,7 +501,7 @@ pub(crate) mod tests {
     }
 
     async fn resolve(mounts: &[CredentialMount], registry: &str) -> anyhow::Result<RegistryAuth> {
-        let cwd = tempfile::tempdir().expect("tempdir");
+        let cwd = hcore::fsutil::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         RegistryCredentials::for_run(&def(mounts.len()), false, mounts, cwd.path(), &ctoken)?
             .resolve(registry)
@@ -589,7 +589,7 @@ pub(crate) mod tests {
     /// to surface, not an identity to substitute.
     #[test]
     fn declared_credentials_without_mounts_are_refused() {
-        let cwd = tempfile::tempdir().expect("tempdir");
+        let cwd = hcore::fsutil::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         let err = match RegistryCredentials::for_run(&def(1), false, &[], cwd.path(), &ctoken) {
             Ok(_) => panic!("must refuse"),
@@ -852,8 +852,8 @@ pub(crate) mod tests {
     }
 
     async fn pull(stub: &StubRegistry, mount: &CredentialMount) -> anyhow::Result<()> {
-        let cwd = tempfile::tempdir().expect("tempdir");
-        let blobs = tempfile::tempdir().expect("tempdir");
+        let cwd = hcore::fsutil::tempdir().expect("tempdir");
+        let blobs = hcore::fsutil::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         let creds = RegistryCredentials::for_run(
             &def(1),
@@ -910,7 +910,7 @@ pub(crate) mod tests {
 
     #[test]
     fn no_declaration_is_anonymous_and_ambient_is_opt_in() {
-        let cwd = tempfile::tempdir().expect("tempdir");
+        let cwd = hcore::fsutil::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         assert!(matches!(
             RegistryCredentials::for_run(&def(0), false, &[], cwd.path(), &ctoken),
@@ -927,8 +927,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn no_declaration_sends_nothing_over_the_wire() {
         let stub = StubRegistry::start("Basic Ym90OnMzY3JldC1tYXRlcmlhbA==");
-        let cwd = tempfile::tempdir().expect("tempdir");
-        let blobs = tempfile::tempdir().expect("tempdir");
+        let cwd = hcore::fsutil::tempdir().expect("tempdir");
+        let blobs = hcore::fsutil::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         let creds =
             RegistryCredentials::for_run(&def(0), false, &[], cwd.path(), &ctoken).expect("none");
@@ -948,7 +948,7 @@ pub(crate) mod tests {
 
     #[test]
     fn credentials_and_ambient_together_are_refused() {
-        let cwd = tempfile::tempdir().expect("tempdir");
+        let cwd = hcore::fsutil::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         let mount = CredentialMount::default();
         assert!(

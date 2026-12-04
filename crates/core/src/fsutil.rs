@@ -364,7 +364,7 @@ mod tests {
     /// instead of failing the copy.
     #[test]
     fn copy_tree_copies_files_keeps_links_and_skips_specials() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = tempdir().expect("tempdir");
         let (src, dst) = (tmp.path().join("a"), tmp.path().join("x/b"));
         fs::create_dir_all(src.join("d")).expect("mkdir");
         fs::write(src.join("d/f"), b"x").expect("write");
@@ -478,7 +478,7 @@ mod tests {
     /// returns immediately, the first `recv_timeout` succeeds, and it fails.
     #[test]
     fn close_ensure_ro_fd_waits_for_a_forked_childs_writable_fd() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let script = dir.path().join("prog.sh");
         let file = write_script(&script);
         let (mut holder, holder_stdin) = spawn_fd_holder(&file);
@@ -533,7 +533,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_live_writable_fd_makes_exec_fail_until_the_barrier_clears_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let script = dir.path().join("prog.sh");
         let file = write_script(&script);
         let (mut holder, holder_stdin) = spawn_fd_holder(&file);
@@ -562,7 +562,7 @@ mod tests {
     /// independently-opened fd is (documented as) outside the guarantee.
     #[test]
     fn write_executable_writes_a_runnable_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let script = dir.path().join("tool");
 
         write_executable(&script, b"#!/bin/sh\necho ok\n").expect("write_executable");
@@ -577,7 +577,7 @@ mod tests {
     /// Overwriting an existing file must truncate, not leave a tail behind.
     #[test]
     fn write_executable_truncates_a_longer_previous_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let script = dir.path().join("tool");
 
         write_executable(&script, b"#!/bin/sh\necho aaaaaaaaaaaaaaaaaaaa\n").expect("first");
@@ -591,7 +591,7 @@ mod tests {
     /// buffer, lands whole and the file runs.
     #[test]
     fn write_executable_with_streams_a_runnable_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let script = dir.path().join("tool");
         // A comment line longer than the 256 KiB buffer, so the flush and
         // the writes that bypass the buffer are both exercised.
@@ -622,7 +622,7 @@ mod tests {
     /// left behind without the exec bit.
     #[test]
     fn write_executable_with_returns_the_writers_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let script = dir.path().join("tool");
 
         let err = write_executable_with(&script, |w| {
@@ -640,7 +640,7 @@ mod tests {
     /// guard lives, and takes the lock once it is dropped.
     #[test]
     fn lock_file_exclusive_blocks_until_the_holder_drops() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let path = dir.path().join("download.lock");
 
         let held = lock_file_exclusive(&path).expect("first lock");
@@ -678,7 +678,7 @@ mod tests {
     /// bring the ETXTBSY flake back with nothing going red.
     #[test]
     fn close_ensure_ro_fd_errors_when_the_file_vanishes_before_the_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let script = dir.path().join("prog.sh");
         let file = write_script(&script);
         fs::remove_file(&script).expect("unlink");

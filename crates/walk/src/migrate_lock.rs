@@ -75,7 +75,7 @@ mod tests {
     /// arrives at the timeout, not never. Released, it is taken.
     #[test]
     fn a_held_lock_times_out_naming_the_file_then_is_taken_once_released() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let db = dir.path().join("x.db");
         let held = lock_migration(&db, MIGRATE_LOCK_TIMEOUT).expect("first lock");
 

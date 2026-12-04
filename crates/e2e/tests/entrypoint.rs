@@ -318,7 +318,7 @@ target(name = "scr_sandbox", driver = "exec", entrypoint = True, workdir = "sand
     );
     let nested = ws.dir.path().join("app/deep/er");
     std::fs::create_dir_all(&nested)?;
-    let outside = tempfile::tempdir()?;
+    let outside = hcore::fsutil::tempdir()?;
     let out = outside.path().join("out.txt");
     let root = ws.dir.path().canonicalize()?;
     for (addr, cwd, want) in [
@@ -589,8 +589,8 @@ target(name = "ep_dep", driver = "exec", entrypoint = True, run = ["true"], deps
 /// both (N1).
 #[tokio::test]
 async fn entrypoint_never_cached() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let remote = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let counter = root.path().join("ran.txt");
     std::fs::create_dir_all(root.path().join("p"))?;
     std::fs::write(
@@ -825,7 +825,7 @@ async fn entrypoint_runs_through_driver_run_with_options() -> anyhow::Result<()>
         "the def's attribute forces cache off whatever the driver said"
     );
 
-    let elsewhere = tempfile::tempdir()?;
+    let elsewhere = hcore::fsutil::tempdir()?;
     let out = elsewhere.path().join("out");
     let exit = exited(
         invoke(
@@ -899,7 +899,7 @@ async fn entrypoint_is_told_the_capacity_and_reserves_nothing() -> anyhow::Resul
             )
         })
         .build()?;
-    let gates = tempfile::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let gate = gates.path().join("open");
     ws.write_build_file(
         "app",
@@ -944,7 +944,7 @@ target(
     })
     .await;
 
-    let elsewhere = tempfile::tempdir()?;
+    let elsewhere = hcore::fsutil::tempdir()?;
     let out = elsewhere.path().join("out");
     let invoked = if admitted.is_ok() {
         Some(
@@ -1012,7 +1012,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
        run = ["echo \"$HEPH_CPUS $EP_JOBS\" > \"$HEPH_TEST_OUT\""])
 "#,
     );
-    let elsewhere = tempfile::tempdir()?;
+    let elsewhere = hcore::fsutil::tempdir()?;
     let out = elsewhere.path().join("out");
     let mut req = request("//app:ep", elsewhere.path(), &[], &out)?;
     req.env.push(("HEPH_CPUS".into(), "99".into()));
@@ -1263,7 +1263,7 @@ target(name = "plain", driver = "tamper", deps = [":carrier"], run = ["true"], o
 async fn concurrent_invocations_run_in_parallel() -> anyhow::Result<()> {
     const N: usize = 16;
     let ws = Workspace::new();
-    let markers = tempfile::tempdir()?;
+    let markers = hcore::fsutil::tempdir()?;
     let counter = ws.dir.path().join("dep-built.txt");
     // Each tool writes its sandbox path to `t-$$` and renames it to `m-$$`:
     // `>` creates the file before `printf` fills it, so a marker written in
@@ -1567,7 +1567,7 @@ target(name = "nocred", driver = "bash", entrypoint = True, credentials = ["//au
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gc_keeps_closure_of_running_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let gate = tempfile::tempdir()?;
+    let gate = hcore::fsutil::tempdir()?;
     ws.write_build_file("tools", TOOLS_BUILD);
     ws.write_build_file(
         "app",
@@ -1609,7 +1609,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn force_rebuild_waits_for_running_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let gate = tempfile::tempdir()?;
+    let gate = hcore::fsutil::tempdir()?;
     ws.write_build_file("tools", TOOLS_BUILD);
     ws.write_build_file(
         "app",
@@ -2014,7 +2014,7 @@ async fn cdylib_entrypoint_runs() -> anyhow::Result<()> {
     ws.write_build_file("app", r#"target(name = "tool", driver = "fgtool")"#);
     // `HEPH_ROOT` is the engine's root as configured, not canonicalized.
     let root = ws.dir.path();
-    let caller = tempfile::tempdir()?;
+    let caller = hcore::fsutil::tempdir()?;
     let cwd = caller.path().canonicalize()?;
 
     // Ran to completion: what it saw, and its exit code.
@@ -2114,7 +2114,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
         })
         .build()?;
     ws.write_build_file("app", r#"target(name = "tool", driver = "fgtool")"#);
-    let caller = tempfile::tempdir()?;
+    let caller = hcore::fsutil::tempdir()?;
     let out = caller.path().join("seam.txt");
     let mut env = caller_env(&out);
     env.push(("HEPH_TEST_LIMITS".into(), out.as_os_str().to_owned()));
@@ -2375,7 +2375,7 @@ fn offered_recorder(offered: &Arc<std::sync::Mutex<Vec<bool>>>) -> hplugin::driv
 /// says, since that fallback takes a slave.
 #[tokio::test]
 async fn pty_fallback_warns_when_plugin_offers_none() -> anyhow::Result<()> {
-    let elsewhere = tempfile::tempdir()?;
+    let elsewhere = hcore::fsutil::tempdir()?;
     let out = elsewhere.path().join("out");
     let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
 

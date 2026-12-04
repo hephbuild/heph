@@ -530,7 +530,7 @@ mod tests {
     /// would make one image hash two ways.
     #[test]
     fn archives_are_reproducible() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let index = OciImageIndex {
             schema_version: 2,
             media_type: None,
@@ -556,7 +556,7 @@ mod tests {
     /// What a push reads back out of what `docker_build` wrote.
     #[test]
     fn a_written_layout_reads_back() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let config = b"{}".to_vec();
         let config_digest = sha256_digest(&config);
         let manifest = serde_json::json!({
@@ -614,7 +614,7 @@ mod tests {
     /// once per concurrent target. A layer now comes back as a *location*.
     #[test]
     fn reading_a_layout_locates_its_blobs_without_reading_them() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let layer = vec![b'L'; 4096];
         let layer_digest = sha256_digest(&layer);
         let index = OciImageIndex {
@@ -676,7 +676,7 @@ mod tests {
     /// this is exactly where a mismatch surfaces.
     #[test]
     fn a_non_layout_archive_says_so() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("docker.tar");
         let file = std::fs::File::create(&path).expect("create");
         let mut ar = tar::Builder::new(file);

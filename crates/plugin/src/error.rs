@@ -1753,7 +1753,7 @@ mod tests {
     /// and the error carries that log and the exit — not the output itself.
     #[test]
     fn from_output_writes_the_log_and_carries_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         std::fs::write(&log_path, "earlier step\n").expect("seed log");
         let output = std::process::Command::new("sh")
@@ -1781,7 +1781,7 @@ mod tests {
     /// A log that cannot be written does not lose the output.
     #[test]
     fn from_output_keeps_the_output_when_the_log_cannot_be_written() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let output = std::process::Command::new("sh")
             .args(["-c", "echo kept >&2; exit 1"])
             .output()
@@ -1809,7 +1809,7 @@ mod tests {
     /// own writer, the failure carries no `Log` artifact, and no file is written.
     #[tokio::test]
     async fn from_run_output_under_log_capture_writes_the_writers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         let output = sh_output("echo on-stdout; echo on-stderr >&2; exit 3");
         let (id, target) = (
@@ -1834,7 +1834,7 @@ mod tests {
     /// Without `log_capture` it is `from_output`: the log file, attached.
     #[tokio::test]
     async fn from_run_output_without_log_capture_writes_its_own_log() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         let output = sh_output("echo kept; exit 2");
         let (id, target) = (
@@ -1880,7 +1880,7 @@ mod tests {
                 std::task::Poll::Ready(Ok(()))
             }
         }
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let output = sh_output("echo a; echo b >&2; exit 1");
         let (id, target) = (
             String::from("r"),

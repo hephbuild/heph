@@ -1149,7 +1149,7 @@ mod tests {
         let len: usize = 1024 * 1024 + 7;
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data)));
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("blob");
         std::fs::write(&path, &data).expect("write");
         // The same bytes inside a larger file, as an `oci-archive` holds them.
@@ -1206,7 +1206,7 @@ mod tests {
         let client = client(true);
         let reference: Reference = format!("127.0.0.1:{port}/p/r/img:t").parse().expect("ref");
         let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(b"")));
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("empty");
         std::fs::write(&path, b"").expect("write");
 

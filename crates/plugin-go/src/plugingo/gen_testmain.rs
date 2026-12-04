@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn test_analyze_test_main_streams_from_base_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let name = "pkg_test.go";
         std::fs::write(
             dir.path().join(name),

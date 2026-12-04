@@ -228,7 +228,7 @@ fn run_box(ws: &Path, home: &Path, addr: &str, file: &str) -> String {
 #[test]
 fn a_skipped_target_or_package_shows_its_record_not_its_chain() {
     let ws = broken_workspace();
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
 
     for args in CASES {
         let out = heph(ws.path(), home.path(), args);
@@ -278,7 +278,7 @@ fn a_failed_package_listing_shows_its_record_not_its_chain() {
             "target(\n    name = \"i\",\n    driver = \"bash\",\n    run = \"true\",\n)\n",
         ),
     ]);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     let locked = ws.path().join("locked");
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
         .expect("lock the directory");
@@ -333,7 +333,7 @@ fn a_failed_package_listing_shows_its_record_not_its_chain() {
 fn validate_boxes_a_package_that_does_not_evaluate_and_skips_it_once() {
     const BUILD: &str = "target(name = \"a/b\", driver = \"bash\", run = \"echo\")\n";
     let ws = workspace(&[("p/BUILD", BUILD)]);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
 
     let run_box = run_box(ws.path(), home.path(), "//p:a/b", "p/BUILD");
 
@@ -421,7 +421,7 @@ fn validate_boxes_every_package_that_does_not_evaluate() {
     const P: &str = "target(name = \"a/b\", driver = \"bash\", run = \"echo\")\n";
     const Q: &str = "target(name = \"t\", driver = \"bash\", run = undefined_q)\n";
     let ws = workspace(&[("p/BUILD", P), ("q/BUILD", Q)]);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     let runs = [
         (
             "p/BUILD",

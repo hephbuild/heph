@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 /// A sandbox laid out as the managed layer lays it out:
 /// `<root>/sbx`, `<root>/sbx/ws`, `<root>/sbx/ws/pkg`.
 struct Sandbox {
-    _root: tempfile::TempDir,
+    _root: hcore::fsutil::TempDir,
     dir: PathBuf,
     ws: PathBuf,
     pkg: PathBuf,
@@ -19,7 +19,7 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> anyhow::Result<Self> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let dir = root.path().join("sbx");
         let ws = dir.join("ws");
         let pkg = ws.join("pkg");
@@ -152,7 +152,7 @@ fn inherit() -> (hplugin::driver::SignalSender, RunStdio) {
 #[tokio::test]
 async fn exec_run_options_table() -> anyhow::Result<()> {
     let exec = Driver::new_exec().with_host_path();
-    let elsewhere = tempfile::tempdir()?;
+    let elsewhere = hcore::fsutil::tempdir()?;
 
     // cwd: an override, outside the workspace and the sandbox.
     let (ran, sbx) = run_opts(
@@ -302,7 +302,7 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
     assert_eq!(ran.ok(), "credential", "credential over caller");
 
     // PATH: the target's tools first, then the caller's, then the builtins.
-    let coreutils = tempfile::tempdir()?;
+    let coreutils = hcore::fsutil::tempdir()?;
     let coreutils_dir = coreutils.path().to_path_buf();
     let with_toolbox = Driver::new_exec()
         .with_coreutils_enabled_for_test()
@@ -417,7 +417,7 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
 #[tokio::test]
 async fn exec_run_inherited_stdio() -> anyhow::Result<()> {
     let exec = Driver::new_exec().with_host_path();
-    let out = tempfile::tempdir()?;
+    let out = hcore::fsutil::tempdir()?;
     let report = out.path().join("report");
     let base = vec![
         kv("REPORT", &report.to_string_lossy()),
@@ -583,7 +583,7 @@ fn shell_init_without_args_is_unchanged() {
     // What `run_shell` writes without args: the same render, through each
     // driver's own shell wrapper.
     for driver in [Driver::new_exec(), Driver::new_bash()] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let argv = (driver.wrap_run_shell)(dir.path(), &run).expect("wrap");
         assert!(
             !argv.iter().any(|a| a == "-s"),
@@ -606,7 +606,7 @@ fn shell_init_without_args_is_unchanged() {
 /// command as is, `run x` overrides for that call.
 #[test]
 fn shell_init_accepts_args_with_none_given() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let argv = args_mode_init(dir.path());
     assert_eq!(argv.last().map(String::as_str), Some("--"), "{argv:?}");
     assert!(argv.iter().any(|a| a == "-s"), "{argv:?}");
@@ -635,7 +635,7 @@ fn shell_init_accepts_args_with_none_given() {
 /// command exactly them, and `eval` of what `show` prints reproduces them.
 #[test]
 fn shell_init_args_exact() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     args_mode_init(dir.path());
     let init = dir.path().join("init.sh");
     let expect = |args: &[OsString]| -> Vec<u8> {
@@ -810,7 +810,7 @@ const REPORT: &str = "echo BEGIN; printf '[%s][%s]\\n' \"${PROMPT_COMMAND-unset}
 /// a Debian bash's compiled-in `/etc/bash.bashrc` out, which `--rcfile` does not.
 #[test]
 fn shell_argv_reads_no_config() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let run = ["true".to_string()];
     let argvs = [
         (Driver::new_exec().wrap_run_shell)(dir.path(), &run).expect("exec"),
@@ -875,7 +875,7 @@ fn shell_env_carries_the_init_path_and_the_callers_prompt_command() {
 /// again, and the private variable reaches nothing.
 #[test]
 fn shell_init_runs_from_prompt_command() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let dir = root.path().join("a b'c");
     std::fs::create_dir(&dir).expect("mkdir");
     let init = dir.join("init.sh");
@@ -944,7 +944,7 @@ fn shell_init_runs_from_prompt_command() {
 #[test]
 fn shell_init_failure_says_so_and_clears_prompt_command() {
     const SAID: &str = "heph: the shell's setup failed to load";
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let init = dir.path().join("init.sh");
     let argv =
         (Driver::new_bash().wrap_run_shell)(dir.path(), &["if".to_string()]).expect("render");

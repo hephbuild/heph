@@ -921,7 +921,7 @@ mod download_tests {
 
     #[test]
     fn a_200_with_a_manifest_loads() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (url, served) = serve(vec![("200 OK", MANIFEST)]);
         let path = fetch(dir.path(), &url).expect("loads");
         let bytes = std::fs::read(&path).expect("read");
@@ -934,7 +934,7 @@ mod download_tests {
     /// the status.
     #[test]
     fn a_404_fails_at_once_naming_url_and_status() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (url, served) = serve(vec![("404 Not Found", "nope"), ("200 OK", MANIFEST)]);
         let err = fetch(dir.path(), &url).expect_err("404 fails");
         let msg = format!("{err:#}");
@@ -946,7 +946,7 @@ mod download_tests {
 
     #[test]
     fn two_503s_then_a_200_loads_after_retrying() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (url, served) = serve(vec![
             ("503 Service Unavailable", "busy"),
             ("503 Service Unavailable", "busy"),
@@ -961,7 +961,7 @@ mod download_tests {
     /// last one, with the status and the attempt count.
     #[test]
     fn a_persistent_503_gives_up() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (url, served) = serve(vec![("503 Service Unavailable", "busy"); 5]);
         let err = fetch(dir.path(), &url).expect_err("gives up");
         let msg = format!("{err:#}");
@@ -974,7 +974,7 @@ mod download_tests {
     /// body begins, and is not cached: the next run fetches again.
     #[test]
     fn a_200_with_html_fails_naming_the_url_and_is_not_cached() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (url, served) = serve(vec![
             ("200 OK", "\n<!DOCTYPE html>\n<html>Unicorn!</html>"),
             ("200 OK", MANIFEST),
@@ -1040,13 +1040,13 @@ mod checksum_stamp_tests {
     }
 
     struct Fixture {
-        _dir: tempfile::TempDir,
+        _dir: hcore::fsutil::TempDir,
         plugin: std::path::PathBuf,
         stamps: std::path::PathBuf,
     }
 
     fn fixture(content: &[u8]) -> Fixture {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let plugin = dir.path().join("plugin.dylib");
         std::fs::write(&plugin, content).expect("write plugin");
         let stamps = dir.path().join("stamps");
@@ -1441,7 +1441,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn types_name_reserved() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let manifest = dir.path().join("types-plugin.json");
         std::fs::write(&manifest, br#"{"name": "types", "artifacts": []}"#).expect("write");
         let src = super::config_yaml::PluginIdentifier::Path(manifest.display().to_string());

@@ -293,7 +293,7 @@ fn keys(v: &Value) -> Vec<&str> {
 /// opt-in `outputs` and `hashin`; the list closed although targets failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_json_entries() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "p", BUILD);
     let engine = build_engine_with_remote(root.path(), None);
 
@@ -379,8 +379,8 @@ async fn run_json_entries() {
 /// `cache: remote`, naming the cache the hit came from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_json_entries_remote_hit() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
     write_pkg(root.path(), "p", BUILD);
 
@@ -444,7 +444,7 @@ async fn run_json_entries_remote_hit() {
 /// without its `]`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_json_entries_cancelled() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(
         root.path(),
         "p",
@@ -476,7 +476,7 @@ target(name = "slow", driver = "bash", run = "sleep 60; echo > $OUT", out = "slo
 /// `heph run --fail-fast --json //p:` over [`FAIL_FAST`], bounded so a
 /// sibling fail-fast never stopped fails the test rather than hanging it.
 async fn fail_fast_run() -> JsonRun {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "p", FAIL_FAST);
     let engine = build_engine_with_remote(root.path(), None);
     tokio::time::timeout(
@@ -567,7 +567,7 @@ async fn fail_fast_json_cancelled_records_then_unterminated() {
 /// A run past its `timeout` fails, and says it timed out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_json_entries_timeout() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(
         root.path(),
         "p",
@@ -591,7 +591,7 @@ async fn run_json_entries_timeout() {
 /// run as it does without `--json`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_json_entries_zero_matches() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "p", BUILD);
     write_pkg(root.path(), "empty", "");
     let engine = build_engine_with_remote(root.path(), None);
@@ -613,7 +613,7 @@ async fn run_json_entries_zero_matches() {
 /// `]` is not, and the run fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_json_entries_broken_package() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(
         root.path(),
         "w/p",
@@ -650,7 +650,7 @@ async fn run_json_entries_broken_package() {
 /// the same file record, then the target, closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_json_broken_build_two_requested_targets() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     let t = |n: &str| {
         format!(r#"target(name = "{n}", driver = "bash", run = "echo ok > $OUT", out = "o.txt")"#)
     };
@@ -726,7 +726,7 @@ async fn run_json_broken_build_two_requested_targets() {
 /// hit and runs nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_flag_keeps_cache_hit() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "p", BUILD);
     let engine = build_engine_with_remote(root.path(), None);
 
@@ -776,7 +776,7 @@ fn bash(name: &str, extra: &str) -> String {
 /// `selected: false`, and the selected target it took down names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unselected_culprit_emitted_selected_false() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "p", BUILD);
     let engine = build_engine_with_remote(root.path(), None);
 
@@ -812,7 +812,7 @@ async fn unselected_culprit_emitted_selected_false() {
 /// requested target is skipped because of the file, with its full path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_culprit_record_shape() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     let dep = |d: &str| format!(r#", deps = ["{d}"]"#);
     write_pkg(
         root.path(),
@@ -897,7 +897,7 @@ async fn file_culprit_record_shape() {
 /// selection by address takes the same path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn package_matcher_broken_dep_file() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     let dep = r#", deps = ["//d:t"]"#;
     write_pkg(
         root.path(),
@@ -965,7 +965,7 @@ fn file_failed(run: &JsonRun, file: &str) -> usize {
 /// healthy part of the selection still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_named_package_beside_a_package_or_label_keeps_its_gap() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "q", &bash("ok", r#", labels = ["x"]"#));
     write_pkg(root.path(), "d", BROKEN_BUILD);
     let engine = build_engine_with_remote(root.path(), None);
@@ -1005,7 +1005,7 @@ async fn broken_named_package_beside_a_package_or_label_keeps_its_gap() {
 /// down, and every named address is accounted for: the list closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_named_package_beside_a_healthy_named_sibling() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "q", &bash("ok", ""));
     write_pkg(root.path(), "d", BROKEN_BUILD);
     let engine = build_engine_with_remote(root.path(), None);
@@ -1035,7 +1035,7 @@ async fn broken_named_package_beside_a_healthy_named_sibling() {
 /// file's, as a declared one would be, and the list closes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_named_package_missing_address_is_the_files() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "d", BROKEN_BUILD);
     let engine = build_engine_with_remote(root.path(), None);
 
@@ -1055,7 +1055,7 @@ async fn broken_named_package_missing_address_is_the_files() {
 /// cancel, nothing is recorded, nothing announced, and the list is open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_named_package_cancelled_before_the_walk() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "d", BROKEN_BUILD);
     let engine = build_engine_with_remote(root.path(), None);
 
@@ -1086,7 +1086,7 @@ async fn broken_named_package_cancelled_before_the_walk() {
 /// meets a `root` has already read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn culprit_record_precedes_its_skipped_records() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "p", BUILD);
     let engine = build_engine_with_remote(root.path(), None);
 
@@ -1135,7 +1135,7 @@ async fn culprit_record_precedes_its_skipped_records() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_chain_elided_in_text_and_skipped_json() {
     const DEPTH: usize = 500;
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     let mut build = bash("leaf", r#", deps = [":missing"]"#);
     for i in 0..DEPTH {
         let dep = if i + 1 == DEPTH {
@@ -1186,7 +1186,7 @@ async fn long_chain_elided_in_text_and_skipped_json() {
 /// prints one box for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn self_cycle_counts_as_failed() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), "c", &bash("me", r#", deps = [":me"]"#));
     let engine = build_engine_with_remote(root.path(), None);
 

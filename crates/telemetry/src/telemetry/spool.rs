@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn enqueue_take_delete_roundtrip() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spool = Spool::open(&dir.path().join("spool.db")).expect("open");
 
         spool.enqueue(&ev(1)).expect("enqueue");
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn take_batch_respects_limit() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spool = Spool::open(&dir.path().join("spool.db")).expect("open");
         for n in 0..5 {
             spool.enqueue(&ev(n)).expect("enqueue");
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn prunes_oldest_past_cap() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spool = Spool::open(&dir.path().join("spool.db")).expect("open");
         for n in 0..(MAX_ROWS as u64 + 10) {
             spool.enqueue(&ev(n)).expect("enqueue");
@@ -426,7 +426,7 @@ mod tests {
     /// again: a table dropped behind its back stays dropped.
     #[test]
     fn a_current_spool_opens_without_ddl() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("spool.db");
         drop(Spool::open(&path).expect("create"));
         assert_eq!(user_version(&path), SCHEMA_VERSION);
@@ -451,7 +451,7 @@ mod tests {
     /// `events` table only) is brought up on open, keeping its rows.
     #[test]
     fn a_pre_version_spool_is_migrated_with_its_rows() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("spool.db");
         Connection::open(&path)
             .expect("open")
@@ -483,7 +483,7 @@ mod tests {
     /// with an INTEGER-typed value column.
     #[test]
     fn last_flush_records_the_latest_outcome() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("spool.db");
         Connection::open(&path)
             .expect("open")
@@ -519,7 +519,7 @@ mod tests {
     /// there was anything to delete.
     #[test]
     fn remove_deletes_the_spool_and_its_sidecars() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("spool.db");
         let spool = Spool::open(&path).expect("open");
         spool.enqueue(&ev(1)).expect("enqueue");
@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn reopen_persists_rows() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("spool.db");
         Spool::open(&path)
             .expect("open")

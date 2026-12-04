@@ -4121,8 +4121,8 @@ mod tests {
     }
 
     /// A workspace with a nested module: `svc/go.mod` alongside the root one.
-    fn two_module_workspace() -> tempfile::TempDir {
-        let d = tempfile::tempdir().expect("tempdir");
+    fn two_module_workspace() -> hcore::fsutil::TempDir {
+        let d = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(
             d.path().join("go.mod"),
             "module example.com/root\ngo 1.22\n",
@@ -4543,11 +4543,11 @@ mod tests {
     }
 
     /// Copy a testdata fixture directory to a fresh tempdir sandbox.
-    fn copy_fixture(name: &str) -> tempfile::TempDir {
+    fn copy_fixture(name: &str) -> hcore::fsutil::TempDir {
         let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("src/plugingo/testdata")
             .join(name);
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         copy_dir_all(&src, tmp.path()).unwrap();
         tmp
     }
@@ -4628,7 +4628,7 @@ mod tests {
     /// the tool always runs natively, whatever platform the analyzed code targets.
     #[test]
     fn test_govet_tool_addr_source_build_gets_host_factors() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let p = provider_with_govet(tmp.path().to_path_buf(), GOVET_SOURCE_ADDR);
         let addr = p.inner.govet_tool_addr().expect("resolve govet addr");
         assert_eq!(addr.package.as_str(), GOVET_TOOL_PKG);
@@ -4639,7 +4639,7 @@ mod tests {
 
     #[test]
     fn test_govet_tool_addr_defaults_to_the_release_download_target() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let p = provider_with_govet(
             tmp.path().to_path_buf(),
             "//@heph/go/govet/v0.1.234:heph-govet",
@@ -4654,7 +4654,7 @@ mod tests {
     /// Explicit args win over the host default — e.g. pinning a linux tool binary.
     #[test]
     fn test_govet_tool_addr_keeps_explicit_args() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let p = provider_with_govet(
             tmp.path().to_path_buf(),
             "//@heph/go/govet/v0.1.234:heph-govet@goos=linux,goarch=amd64",
@@ -4670,7 +4670,7 @@ mod tests {
     /// spec walk would die on any dev build. See the sibling test below.
     #[tokio::test]
     async fn test_get_govet_dev_default_target_is_a_config_error() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
         let dev = govet::govet_addr(hcore::version::current());
         let err = match provider_get(&p, dev).await {
@@ -4707,7 +4707,7 @@ mod tests {
 
     #[test]
     fn test_govet_tool_addr_rejects_a_non_addr() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let p = provider_with_govet(tmp.path().to_path_buf(), "source");
         let err = p.inner.govet_tool_addr().expect_err("not an addr");
         assert!(
@@ -4722,7 +4722,7 @@ mod tests {
     /// over the addr args so the driver fetches the host's asset.
     #[tokio::test]
     async fn test_get_govet_download_target_is_an_http_fetch() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
         let resp = provider_get(&p, govet::govet_addr("v0.1.234"))
             .await
@@ -4743,7 +4743,7 @@ mod tests {
     /// time, so they need no config).
     #[tokio::test]
     async fn test_get_govet_download_target_uses_configured_checksum() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let (goos, goarch) = (current_goos(), current_goarch());
         let p = Provider::with_config(
             tmp.path().to_path_buf(),
@@ -4768,7 +4768,7 @@ mod tests {
 
     #[test]
     fn collect_go_packages_respects_skip() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("go.mod"), "module example.com/x\n").unwrap();
         // root/heph-home (core skip dir, non-dotted so the dot-rule can't mask
@@ -4815,7 +4815,7 @@ mod tests {
         // real (enabled) walker backing it the discovered package set must be
         // identical to a raw, uncached walk — the walker is transparent, it only
         // caches the `readdir` by directory mtime.
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("go.mod"), "module example.com/x\n").unwrap();
         std::fs::create_dir_all(root.join("a").join("b")).unwrap();
@@ -4840,7 +4840,7 @@ mod tests {
             &mut uncached,
         );
 
-        let dbdir = tempfile::tempdir().unwrap();
+        let dbdir = hcore::fsutil::tempdir().unwrap();
         let walker = CachedWalker::open(&dbdir.path().join("fswalk.db"));
         let mut cached = Vec::new();
         collect_go_packages(&walker, root, &pkgs, false, &skip, &mut cached);
@@ -4920,7 +4920,7 @@ mod tests {
         // go.sum that carries x/net's selected version. load_go_mod must expose
         // x/net so that oauth2/internal's import of x/net/context/ctxhttp can
         // resolve to a thirdparty addr instead of being silently dropped.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("go.mod"),
             "module infiot.com/infiot/tools/gogithub\n\ngo 1.12\n\nrequire golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d\n",
@@ -5108,7 +5108,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             }
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("go.mod"), "module example.com/x\n").unwrap();
         let p = Provider::new(dir.path().to_path_buf(), test_runtime()).unwrap();
 
@@ -6809,7 +6809,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     #[tokio::test]
     async fn test_non_go_package_returns_not_found() {
         require_go!();
-        let sandbox = tempfile::tempdir().unwrap();
+        let sandbox = hcore::fsutil::tempdir().unwrap();
         let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
         let result = provider_get(&p, make_addr("somepkg", "build_lib")).await;
         assert!(matches!(result, Err(GetError::NotFound)));
@@ -6929,7 +6929,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     /// different module's target. Only the same-module (root) variant is listed.
     #[tokio::test]
     async fn list_library_excludes_nested_submodule_variant() {
-        let ws = tempfile::tempdir().unwrap();
+        let ws = hcore::fsutil::tempdir().unwrap();
         std::fs::write(
             ws.path().join("go.mod"),
             "module example.com/root\ngo 1.22\n",
@@ -8891,7 +8891,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     /// `BuildMode::parse` knows.
     #[test]
     fn state_schema_accepts_what_the_state_parsers_accept() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
         let schema = p.go_state_schema().expect("schema");
         let ty = |name: &str| {

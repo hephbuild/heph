@@ -1238,8 +1238,8 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt as _;
 
-    fn logs() -> (tempfile::TempDir, RunLogs) {
-        let home = tempfile::tempdir().expect("tempdir");
+    fn logs() -> (hcore::fsutil::TempDir, RunLogs) {
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let logs = RunLogs::new(home.path());
         (home, logs)
     }
@@ -1253,7 +1253,7 @@ mod tests {
     /// root that is not there.
     #[test]
     fn inside_roots_compares_canonical_components() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let base = std::fs::canonicalize(tmp.path()).expect("canonicalize");
         let root = base.join("sb");
         std::fs::create_dir_all(root.join("d")).expect("mkdir");
@@ -1543,7 +1543,7 @@ mod tests {
     /// nothing.
     #[test]
     fn run_log_is_announced_by_its_first_byte() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let mut logs = RunLogs::new(home.path());
         let announced = Arc::new(Announced::default());
         logs.set_announcer(Arc::clone(&announced) as Arc<dyn RunLogAnnouncer>);
@@ -1608,7 +1608,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_log_create_failure_is_sticky() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         // `runs` is a file: no directory can be made under it.
         std::fs::write(home.path().join(RUNS_DIR), "not a directory").expect("write");
         let logs = RunLogs::new(home.path());

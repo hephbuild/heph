@@ -1228,8 +1228,8 @@ mod tests {
     /// Engine whose durable cache spills any blob over `spill` bytes to the FS
     /// store, so GC tests can exercise reclaiming filesystem-spilled blobs
     /// without writing megabytes.
-    fn test_engine_spill(spill: u64) -> (Arc<Engine>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn test_engine_spill(spill: u64) -> (Arc<Engine>, hcore::fsutil::TempDir) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let engine = Engine::new(Config {
             parallelism: None,
@@ -1383,8 +1383,8 @@ mod tests {
 
     /// Engine whose cache can hide just-written revisions from enumerations.
     /// `cache.barrier_reads` is the manifest-barrier counter.
-    fn test_engine_queued() -> (Arc<Engine>, Arc<QueuedWriteCache>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn test_engine_queued() -> (Arc<Engine>, Arc<QueuedWriteCache>, hcore::fsutil::TempDir) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -1406,9 +1406,9 @@ mod tests {
         Arc<Engine>,
         Arc<AtomicUsize>,
         Arc<AtomicUsize>,
-        tempfile::TempDir,
+        hcore::fsutil::TempDir,
     ) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -2808,7 +2808,7 @@ mod tests {
         // A v3 write cut short after its blob: no manifest is found, and the
         // hedge deletes the v3 manifest key anyway.
         let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let hdir = tempfile::tempdir().expect("tempdir");
+        let hdir = hcore::fsutil::tempdir().expect("tempdir");
         let mut hedged = {
             let _rt = crate::engine::test_rt_enter();
             Engine::new(Config {
@@ -2870,8 +2870,8 @@ mod tests {
     fn engine_over_db(
         mode: &str,
         free_space: Option<u64>,
-    ) -> (Arc<Engine>, tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    ) -> (Arc<Engine>, hcore::fsutil::TempDir, std::path::PathBuf) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cfg = Config {
             parallelism: None,
             ..Config::for_tests(dir.path())

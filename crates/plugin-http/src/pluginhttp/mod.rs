@@ -1141,7 +1141,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_writes_executable_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let url = serve("200 OK", BODY, 1);
 
@@ -1178,7 +1178,7 @@ mod tests {
             .collect::<Vec<_>>()
             .leak();
         let (sha, _len) = hfetch::sha256_hex_of(body).expect("hash");
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let url = serve("200 OK", body, 1);
 
@@ -1198,7 +1198,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_rejects_checksum_mismatch_without_writing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let url = serve("200 OK", b"tampered", 1);
 
@@ -1221,7 +1221,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_fails_on_http_error_status() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let url = serve("404 Not Found", b"", 1);
 
@@ -1264,7 +1264,7 @@ mod tests {
             let _ = closed_tx.send(closed);
         });
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let ctoken = hcore::hasync::StdCancellationToken::new();
         let cancel = ctoken.clone();
@@ -1314,7 +1314,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancel_mid_write_removes_the_partial_file() {
         let url = serve_endless(256 * 1024);
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let ctoken = hcore::hasync::StdCancellationToken::new();
         let cancel = ctoken.clone();
@@ -1344,7 +1344,7 @@ mod tests {
     async fn a_stalled_body_reaches_the_disk_in_full() {
         const SENT: usize = 256 * 1024;
         let url = serve_endless(SENT);
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let ctoken = StdCancellationToken::new();
         let download = tokio::spawn({
@@ -1381,7 +1381,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_download_starts_no_blocking_job() {
         let url = serve_endless(0);
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let ctoken = StdCancellationToken::new();
         let download = tokio::spawn({
@@ -1441,7 +1441,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancel_before_the_writer_runs_leaves_no_file_behind() {
         let url = serve_endless(0);
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let ctoken = hcore::hasync::StdCancellationToken::new();
         ctoken.cancel();
@@ -1464,7 +1464,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_downloads_hold_no_blocking_slot() {
         let n = hcore::blocking::concurrency_limit();
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         let mut downloads = tokio::task::JoinSet::new();
         let mut dests = Vec::with_capacity(n);
@@ -2042,7 +2042,7 @@ mod tests {
     /// Run a parsed def with `deferred` resolved as the host would, and one
     /// credential mount when the def declares one.
     async fn run_resolved(def: &TargetDef, resolved: &str) -> anyhow::Result<()> {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let id = "test".to_string();
         let mut request = hplugin::driver::RunRequest::new(&id, def, dir.path());
         request.deferred = [(
@@ -2326,7 +2326,7 @@ mod tests {
     /// that does not), and carries the target's headers.
     #[tokio::test]
     async fn fetch_sends_the_user_agent_and_the_targets_headers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let ua = format!("user-agent: {}", hfetch::user_agent().to_lowercase());
         assert!(ua.starts_with("user-agent: heph/"), "{ua}");
@@ -2468,7 +2468,7 @@ mod tests {
     /// one.
     #[tokio::test]
     async fn fetch_sends_basic_auth_only_when_given() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
 
         let (listener, url) = bind();
@@ -2506,7 +2506,7 @@ mod tests {
     /// redirect policy set on the client would silently change it.
     #[tokio::test]
     async fn a_cross_origin_redirect_drops_the_credential() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
 
         let (cdn_listener, cdn) = bind();
@@ -2546,7 +2546,7 @@ mod tests {
     /// authenticated and what to check; any other failure is no refusal.
     #[tokio::test]
     async fn a_refused_fetch_says_how_it_was_authenticated() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("tool");
         let failed = |line: &'static str| {
             let dest = dest.clone();

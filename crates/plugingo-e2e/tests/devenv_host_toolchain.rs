@@ -180,7 +180,7 @@ async fn host_toolchain_under_a_devenv_runner_uses_the_devenvs_go() -> anyhow::R
 
     // `make_workspace_*` takes ownership of the fixture tempdir, so the staged
     // binary needs somewhere of its own that lives to the end of the test.
-    let dir_keep = tempfile::tempdir()?;
+    let dir_keep = hcore::fsutil::tempdir()?;
     let ws = make_workspace_host_under_runner(dir, "//:runner")?;
     let result = ws.run("//cmd:build@v=host").await?;
 

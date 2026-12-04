@@ -599,7 +599,7 @@ mod tests {
 
     #[test]
     fn go_variant_build_declares_the_variant_the_provider_needs() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         super::write_go_variant_build(dir.path()).expect("write BUILD");
         let got = std::fs::read_to_string(dir.path().join("BUILD")).expect("read BUILD");
 
@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn go_variant_build_bakes_in_no_platform() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         super::write_go_variant_build(dir.path()).expect("write BUILD");
         let got = std::fs::read_to_string(dir.path().join("BUILD")).expect("read BUILD");
 
@@ -643,8 +643,8 @@ mod tests {
             ..Default::default()
         };
 
-        let a = tempfile::tempdir().expect("tempdir");
-        let b = tempfile::tempdir().expect("tempdir");
+        let a = hcore::fsutil::tempdir().expect("tempdir");
+        let b = hcore::fsutil::tempdir().expect("tempdir");
         generate(&params, a.path()).expect("generate a");
         generate(&params, b.path()).expect("generate b");
 
@@ -677,7 +677,7 @@ mod tests {
             fan_out: 3,
             ..Default::default()
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let manifest = generate(&params, dir.path()).expect("generate");
         assert_eq!(manifest.bash_addrs.len(), 200);
 
@@ -717,7 +717,7 @@ mod tests {
             codegen_files: 5003,
             ..Default::default()
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let manifest = generate(&params, dir.path()).expect("generate");
 
         assert_eq!(manifest.codegen_addrs.len(), 1000);
@@ -783,7 +783,7 @@ mod tests {
             packages: 8,
             ..Default::default()
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let manifest = generate(&params, dir.path()).expect("generate");
         assert!(manifest.codegen_addrs.is_empty());
         assert!(manifest.codegen_outputs.is_empty());
@@ -806,7 +806,7 @@ mod tests {
             codegen_files: 5,
             ..Default::default()
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let manifest = generate(&params, dir.path()).expect("generate");
         assert_eq!(manifest.bash_packages, ["pkg0", "pkg1", "pkg2"]);
         assert_eq!(manifest.codegen_addrs.len(), 5);
@@ -826,7 +826,7 @@ mod tests {
             codegen_files: 2,
             ..Default::default()
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         generate(&params, dir.path()).expect("generate");
         let before = std::fs::read_to_string(dir.path().join("pkg1/BUILD")).expect("read");
 
@@ -851,7 +851,7 @@ mod tests {
             go_packages: 5,
             ..Default::default()
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let manifest = generate(&params, dir.path()).expect("generate");
         assert_eq!(manifest.go_package_count, 5);
         assert!(dir.path().join("go/go.mod").is_file());
@@ -873,7 +873,7 @@ mod tests {
             fan_out: 1,
             ..Default::default()
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let manifest = generate(&params, dir.path()).expect("generate deep corpus");
         assert_eq!(manifest.bash_addrs.len(), 200);
 
@@ -904,7 +904,7 @@ mod tests {
             fan_out: 2,
             ..Default::default()
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let manifest = generate(&params, dir.path()).expect("generate");
         let touched = incrementalize(&manifest, dir.path(), 0.2, 99).expect("incrementalize");
         assert_eq!(touched, 2); // ceil(10 * 0.2)
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn incrementalize_go_touches_requested_fraction_and_skips_tests() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let go_root = dir.path().join("go");
         std::fs::create_dir_all(go_root.join("pkg")).expect("create dir");
         for n in 0..10 {

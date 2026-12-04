@@ -12,9 +12,9 @@ fn heph_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_heph"))
 }
 
-fn run(args: &[&str]) -> (Output, tempfile::TempDir) {
-    let ws = tempfile::tempdir().expect("tempdir");
-    let home = tempfile::tempdir().expect("home");
+fn run(args: &[&str]) -> (Output, hcore::fsutil::TempDir) {
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("home");
     std::fs::write(
         ws.path().join(".hephconfig2"),
         "plugins:\n  - builtin: buildfile\n  - builtin: exec\n",

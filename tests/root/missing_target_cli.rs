@@ -16,8 +16,8 @@ const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - b
 const BUILD: &str = "target(name = \"abc\", driver = \"bash\", run = \"true\")\n\
                      target(name = \"dep\", driver = \"bash\", run = \"true\", deps = [\":abc\", \":missing\"])\n";
 
-fn workspace(config: &str) -> tempfile::TempDir {
-    let ws = tempfile::tempdir().expect("tempdir");
+fn workspace(config: &str) -> hcore::fsutil::TempDir {
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
     std::fs::write(ws.path().join(".hephconfig"), config).expect("write config");
     std::fs::create_dir_all(ws.path().join("p")).expect("mkdir p");
     std::fs::write(ws.path().join("p/BUILD"), BUILD).expect("write p/BUILD");
@@ -25,7 +25,7 @@ fn workspace(config: &str) -> tempfile::TempDir {
 }
 
 fn run(ws: &Path, args: &[&str]) -> Output {
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     Command::new(env!("CARGO_BIN_EXE_heph"))
         .args(args)
         .current_dir(ws)

@@ -130,7 +130,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let home = tempfile::tempdir().unwrap();
+            let home = hcore::fsutil::tempdir().unwrap();
             let locks = std::sync::Arc::new(CodegenLocks::new(LockBackend::Fs, home.path()));
             // Another process's write-back of the target: a second lock
             // registry on the same files.
@@ -183,7 +183,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let home = tempfile::tempdir().unwrap();
+            let home = hcore::fsutil::tempdir().unwrap();
             let locks = std::sync::Arc::new(CodegenLocks::new(LockBackend::Fs, home.path()));
             let other = CodegenLocks::new(LockBackend::Fs, home.path());
             let never = StdCancellationToken::new();

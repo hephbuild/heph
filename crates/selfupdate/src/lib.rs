@@ -520,7 +520,7 @@ mod imp {
         /// left behind for a concurrent run to mistake for a usable binary.
         #[test]
         fn install_atomic_writes_a_runnable_binary_and_leaves_no_partial() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let dest = dir.path().join("heph");
 
             install_atomic(dir.path(), &dest, write_script).expect("install");
@@ -543,7 +543,7 @@ mod imp {
         /// half-installed binary at `dest` — the next run would exec it.
         #[test]
         fn install_atomic_reports_the_failing_step_and_installs_nothing() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             // `dest` is a non-empty directory: the rename cannot succeed.
             let dest = dir.path().join("occupied");
             std::fs::create_dir(&dest).expect("mkdir dest");
@@ -566,7 +566,7 @@ mod imp {
         /// nothing at `dest`; a retry then installs over the partial temp file.
         #[test]
         fn install_atomic_installs_nothing_when_the_download_fails() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let dest = dir.path().join("heph");
 
             let err = install_atomic(dir.path(), &dest, |w| {
@@ -628,7 +628,7 @@ mod tests {
     /// than by the top-level struct.
     #[test]
     fn reads_the_pin_through_a_config_this_binary_cannot_parse() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(
             root.join(".hephconfig"),

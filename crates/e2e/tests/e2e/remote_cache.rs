@@ -35,8 +35,8 @@ fn remote_object_count(dir: &Path) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_cache_cold_warm_hot() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
 
     // The output is a random value, so re-executing the target yields a
@@ -92,8 +92,8 @@ async fn remote_cache_cold_warm_hot() {
 /// cache hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dependents_key_is_the_same_from_a_fresh_run_a_local_hit_and_a_remote_hit() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
     std::fs::create_dir_all(root.path().join("pkg")).expect("mkdir pkg");
     std::fs::write(
@@ -175,8 +175,8 @@ fn dir_bytes(dir: &Path) -> u64 {
 /// comes back byte-identical — proving the deferral is a deferral, not a loss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_pull_is_lazy_per_output() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
 
     // `dep`'s output is large AND random: large so downloading it is impossible to
@@ -252,7 +252,7 @@ target(
 /// output that would match even without a cache).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn output_is_nondeterministic_without_cache() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     std::fs::create_dir_all(root.path().join("pkg")).expect("mkdir pkg");
     std::fs::write(
         root.path().join("pkg").join("BUILD"),
@@ -302,8 +302,8 @@ fn remote_objects(dir: &Path) -> Vec<(String, Vec<u8>)> {
 /// laid out as the older heph lays it out is pulled by this one and hits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_names_unchanged_for_v3() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
     std::fs::create_dir_all(root.path().join("pkg")).expect("mkdir pkg");
     std::fs::write(

@@ -441,8 +441,8 @@ mod tests {
     /// over in a different order, give the same bytes in every format.
     #[test]
     fn the_same_tree_writes_the_same_bytes_in_every_format() {
-        let one = tempfile::tempdir().unwrap();
-        let two = tempfile::tempdir().unwrap();
+        let one = hcore::fsutil::tempdir().unwrap();
+        let two = hcore::fsutil::tempdir().unwrap();
         let first = tree(one.path(), false);
         let second = tree(two.path(), true);
         touch_all(&second);
@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn the_mtime_is_the_callers_and_only_tar_carries_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let members = tree(dir.path(), false);
         for format in [Format::Tar, Format::TarGz, Format::TarZst] {
             assert_ne!(
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn tar_headers_are_flattened_and_modes_normalized() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let tar = bytes(Format::Tar, tree(dir.path(), false), 42);
         let mut archive = tar::Archive::new(&tar[..]);
         let mut seen = Vec::new();
@@ -509,11 +509,11 @@ mod tests {
     /// included, modes as normalized.
     #[test]
     fn every_format_round_trips_through_unpack() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let members = tree(dir.path(), false);
         let long = format!("deep/{}.txt", "y".repeat(110));
         for format in Format::WRITABLE {
-            let out = tempfile::tempdir().unwrap();
+            let out = hcore::fsutil::tempdir().unwrap();
             let archive = out.path().join("a");
             std::fs::write(&archive, bytes(format, members.clone(), 0)).unwrap();
             let dest = out.path().join("x");
@@ -548,7 +548,7 @@ mod tests {
     /// A zip as other tools read it: deflated files, the DOS epoch, unix modes.
     #[test]
     fn zip_entries_are_deflated_and_dated_1980() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let zip = bytes(Format::Zip, tree(dir.path(), false), 0);
         let mut archive = zip::ZipArchive::new(Cursor::new(zip)).unwrap();
         let mut f = archive.by_name("bin/tool").unwrap();
@@ -564,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_directory_or_missing_member_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("d")).unwrap();
         for (source, want) in [("d", "directory"), ("missing", "stat")] {
             let members = vec![Member {
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn a_read_only_format_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let members = tree(dir.path(), false);
         for format in Format::ALL.into_iter().filter(|f| !f.is_writable()) {
             let r = write(
@@ -611,7 +611,7 @@ mod tests {
     /// `crates/coreutils` pins its bytes).
     #[test]
     fn the_bytes_are_pinned_per_format() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let members = tree(dir.path(), false);
         let got: Vec<(&str, String)> = Format::WRITABLE
             .into_iter()
@@ -638,7 +638,7 @@ mod tests {
     fn a_name_that_could_leave_the_destination_is_refused_in_every_format() {
         use std::os::unix::ffi::OsStrExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let src = put(dir.path(), "f", "x", 0o644).source;
         let names: [&[u8]; 9] = [
             b"",
@@ -698,7 +698,7 @@ mod tests {
     fn a_non_utf8_name_is_carried_by_tar_and_refused_by_zip() {
         use std::os::unix::ffi::OsStrExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let src = put(dir.path(), "f", "body", 0o644).source;
         let raw: &[u8] = b"caf\xe9/x.txt";
         let members = vec![Member {
@@ -762,7 +762,7 @@ mod tests {
     /// or shrank since the stat fails instead of corrupting the entry.
     #[test]
     fn a_file_whose_length_changed_fails_the_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let path = put(dir.path(), "f", "0123456789", 0o644).source;
         let read = |len: u64| {
             let mut out = Vec::new();
@@ -786,7 +786,7 @@ mod tests {
     /// so reaching it would fail with `stat` instead).
     #[test]
     fn a_write_cancelled_mid_member_stops_there_in_every_format() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let big = dir.path().join("big");
         std::fs::write(&big, vec![7u8; 8 << 20]).unwrap();
         let members = vec![
@@ -832,7 +832,7 @@ mod tests {
 
     #[test]
     fn a_cancelled_write_stops() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let members = tree(dir.path(), false);
         for format in Format::WRITABLE {
             let e = write(

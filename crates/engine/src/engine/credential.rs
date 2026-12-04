@@ -3865,7 +3865,7 @@ mod tests {
     /// AWS mount pointing at the same file.
     #[test]
     fn every_aws_credential_of_a_target_lands_in_one_config() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let plain = Presented {
             mount: CredentialMount {
                 addr: Addr::new(
@@ -4035,7 +4035,7 @@ mod tests {
     /// machine in two credentials is refused naming both.
     #[test]
     fn every_netrc_credential_of_a_target_lands_in_one_netrc() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let mounts = finish_presented(
             vec![
                 netrc_presented("z", &["z.example"]),
@@ -4122,7 +4122,7 @@ mod tests {
     /// is no conflict, a different one is refused rather than overwritten.
     #[test]
     fn an_aws_variable_already_on_the_mount_must_agree() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let with = |value: String| {
             let mut p = section("e", Some("ecr"), false);
             p.mount.env.insert("AWS_CONFIG_FILE".to_string(), value);

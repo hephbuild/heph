@@ -78,7 +78,7 @@ async fn plugin_option_typo_suggests() {
     use heph::commands::bootstrap;
     use heph::engine::{ConfigYamlExt as _, Engine, config_yaml};
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let root = dir.path();
     std::fs::write(
         root.join(".hephconfig"),

@@ -626,7 +626,7 @@ mod tests {
 
     #[tokio::test]
     async fn in_process_read_count_keeps_fd_until_last_drop() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let l = FRWLock::new(dir.path().join("lock"));
 
         let r1 = l.read(&ct()).await.unwrap();
@@ -651,7 +651,7 @@ mod tests {
     async fn cross_instance_contention() {
         // Two independent instances on the same path model two processes:
         // each has its own open file description, so flock contends.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let a = FRWLock::new(&path);
         let b = FRWLock::new(&path);
@@ -674,7 +674,7 @@ mod tests {
         // thing that drives `try_lock_fresh`'s would-block early return down the
         // *read* path, where leaving the failed fd open would keep a phantom
         // reader alive for the lifetime of the instance.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let a = FRWLock::new(&path);
         let b = FRWLock::new(&path);
@@ -694,7 +694,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_contents_persists_and_truncates_through_held_fd() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let l = FLock::new(&path);
 
@@ -715,7 +715,7 @@ mod tests {
         // land on the decoy. Both halves are asserted — that the bytes reached
         // the held inode, and that the decoy was left alone — so a
         // `write_contents` that wrote nothing at all cannot pass.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let l = FLock::new(&path);
 
@@ -747,7 +747,7 @@ mod tests {
         // lock, so stamping contents must be positioned (`pwrite`) rather than
         // seek-then-write: a `rewind` + `write_all` leaves the offset at the
         // payload length, silently relocating any other guard's next read.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let l = FLock::new(dir.path().join("lock"));
 
         let g = l.lock(&ct()).await.unwrap();
@@ -768,7 +768,7 @@ mod tests {
         // path of their own to log. The error must carry the lock file's
         // identity or an ENOSPC/EIO with several addrs in flight cannot be
         // attributed to a lock.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         std::fs::write(&path, b"x").unwrap();
 
@@ -790,7 +790,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_unlock_deletes_lock_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let l = FLock::new(&path);
 
@@ -805,7 +805,7 @@ mod tests {
         // Read release must NOT delete: a cross-process shared reader could
         // still hold the inode, and removing it would let a new writer lock a
         // fresh file at the same path concurrently.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let l = FRWLock::new(&path);
 
@@ -819,7 +819,7 @@ mod tests {
     async fn serializes_across_instances_after_delete() {
         // After a holder deletes the file on release, an independent instance
         // (modeling another process) re-creates and locks it cleanly.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let a = FLock::new(&path);
         let b = FLock::new(&path);
@@ -851,7 +851,7 @@ mod tests {
         // comparison. (Its predecessor swapped the inode before `lock()`, so the
         // fd was opened after the swap, the first iteration matched, and the
         // retry arm never ran.)
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let l = FLock::new(&path);
 
@@ -891,7 +891,7 @@ mod tests {
         // Pins `STALE_RETRIES` from both sides. One fewer stale iteration than
         // the budget still acquires; the full budget gives up — and gives up as
         // *would-block*, so the caller's backoff retries rather than erroring.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
 
         let survives = FLock::new(&path);
@@ -946,7 +946,7 @@ mod tests {
         // forever. That is the decision, not an oversight — but it must stay
         // interruptible, and each of the STALE_RETRIES fds per round must be
         // closed rather than accumulated.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let l = FLock::new(dir.path().join("lock"));
         l.state.inject_stale(usize::MAX);
 
@@ -973,7 +973,7 @@ mod tests {
 
     #[tokio::test]
     async fn is_path_held_answers_for_the_lock_not_for_a_process() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let l = FLock::new(&path);
 
@@ -1017,7 +1017,7 @@ mod tests {
         // gateway lock is. A shared reader coexists with the probe's own
         // LOCK_SH, so it reads as unheld — correct for the gateway, and the
         // reason this is on `FLock` rather than shared with `FRWLock`.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let rw = FRWLock::new(&path);
 
@@ -1030,7 +1030,7 @@ mod tests {
     /// writer acquires normally right after a probe that found the path free.
     #[tokio::test]
     async fn is_path_locked_sees_a_shared_reader_and_a_writer() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let rw = FRWLock::new(&path);
         assert!(!FRWLock::is_path_locked(&path).unwrap(), "missing file");
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_write_is_cancellable_and_leaves_clean_state() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         let a = FLock::new(&path);
         let b = FLock::new(&path);

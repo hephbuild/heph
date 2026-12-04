@@ -1282,8 +1282,8 @@ impl FsWalkStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hcore::fsutil::tempdir;
     use std::sync::atomic::{AtomicI64, Ordering};
-    use tempfile::tempdir;
 
     /// A walker on `<dir>/fswalk.db` whose clock runs an hour ahead, so the
     /// files a test has just written are settled and get cached — what most

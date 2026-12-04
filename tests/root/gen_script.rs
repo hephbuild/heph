@@ -51,7 +51,7 @@ fn workspace(dir: &Path, heph: bool) -> PathBuf {
 /// Run `gen` from `cwd`, in a shell started in `root`. `gen-proto` is its own
 /// `devenv.nix` text; `buf` records the directory it generated into.
 fn run_gen(root: &Path, cwd: &Path) -> Output {
-    let bin = tempfile::tempdir().expect("bin tempdir");
+    let bin = hcore::fsutil::tempdir().expect("bin tempdir");
     write_exe(&bin.path().join("gen-proto"), &script("gen-proto"));
     write_exe(
         &bin.path().join("buf"),
@@ -74,8 +74,8 @@ fn run_gen(root: &Path, cwd: &Path) -> Output {
 
 #[test]
 fn gen_regenerates_the_checkout_it_is_run_from_not_the_shells() {
-    let a = tempfile::tempdir().expect("tempdir");
-    let b = tempfile::tempdir().expect("tempdir");
+    let a = hcore::fsutil::tempdir().expect("tempdir");
+    let b = hcore::fsutil::tempdir().expect("tempdir");
     let root = workspace(a.path(), true);
     let worktree = workspace(b.path(), true);
 
@@ -109,9 +109,9 @@ fn gen_regenerates_the_checkout_it_is_run_from_not_the_shells() {
 
 #[test]
 fn gen_refuses_a_directory_that_is_not_a_heph_checkout() {
-    let a = tempfile::tempdir().expect("tempdir");
-    let b = tempfile::tempdir().expect("tempdir");
-    let c = tempfile::tempdir().expect("tempdir");
+    let a = hcore::fsutil::tempdir().expect("tempdir");
+    let b = hcore::fsutil::tempdir().expect("tempdir");
+    let c = hcore::fsutil::tempdir().expect("tempdir");
     let root = workspace(a.path(), true);
     let other = workspace(b.path(), false);
 

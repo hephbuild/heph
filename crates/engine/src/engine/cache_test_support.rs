@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 /// An engine rooted in a fresh tempdir. The `TempDir` is returned, not dropped —
 /// hold it for the test's lifetime or the cache disappears underneath it.
-pub(crate) fn test_engine() -> (Arc<Engine>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("tempdir");
+pub(crate) fn test_engine() -> (Arc<Engine>, hcore::fsutil::TempDir) {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let _rt = crate::engine::test_rt_enter();
     let engine = Engine::new(Config {
         parallelism: None,

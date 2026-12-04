@@ -41,7 +41,7 @@ fn bash(addr: &str, run: &str, deps: &[(&str, &str)], labels: &[&str]) -> Target
 async fn forced_selector_repairs_a_stale_target_that_discovery_depends_on() -> anyhow::Result<()> {
     // State T1 reads but its input hash does not cover, so its cache entry can
     // go stale — what an out-of-date nix target looks like from the engine.
-    let state = tempfile::tempdir()?;
+    let state = hcore::fsutil::tempdir()?;
     let state_file = state.path().join("state");
     std::fs::write(&state_file, "stale")?;
 

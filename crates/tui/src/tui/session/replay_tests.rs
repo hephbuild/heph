@@ -67,7 +67,7 @@ fn field(text: &str, name: &str) -> usize {
 fn numbering_across_threads_at_the_terminal_filter() {
     const THREADS: usize = 8;
     const PER: usize = 250;
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let slot = slot_with(root.path(), Faults::default());
     let sink = LogSink::new_direct_with(Arc::clone(&slot));
     let mut rx = sink.switch_to_buffered();
@@ -130,7 +130,7 @@ fn numbering_across_threads_at_the_terminal_filter() {
 #[test]
 fn log_records_outlive_the_cap_up_to_the_ceiling() {
     const CEILING: u64 = 4096;
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let slot = slot_with(
         root.path(),
         Faults {
@@ -216,7 +216,7 @@ fn log_records_outlive_the_cap_up_to_the_ceiling() {
 /// is asserted by unit 5's `logs_while_dashboard_open_flush_in_order`.
 #[test]
 fn replay_by_sequence_prints_each_line_once() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let slot = slot_with(root.path(), Faults::default());
     let sink = LogSink::new_direct_with(Arc::clone(&slot));
     let mut rx = sink.switch_to_buffered();
@@ -362,7 +362,7 @@ fn concurrent_screens(
 /// of those that did not.
 #[test]
 fn replay_after_the_recorder_stopped() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let slot = slot_with(
         root.path(),
         Faults {

@@ -14,8 +14,8 @@ fn heph_bin() -> PathBuf {
 }
 
 /// A minimal heph workspace (buildfile provider + exec driver).
-fn workspace() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+fn workspace() -> hcore::fsutil::TempDir {
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join(".hephconfig2"),
         "providers:\n  - name: buildfile\ndrivers:\n  - name: exec\n",
@@ -52,7 +52,7 @@ fn exited_within(child: &mut std::process::Child, timeout: Duration) -> bool {
     false
 }
 
-fn spawn_lsp(ws: &tempfile::TempDir) -> std::process::Child {
+fn spawn_lsp(ws: &hcore::fsutil::TempDir) -> std::process::Child {
     let mut child = Command::new(heph_bin())
         .args(["tool", "build-lsp"])
         .current_dir(ws.path())

@@ -18,7 +18,7 @@ fn heph_bin() -> PathBuf {
 /// `heph tool config-schema` run in `cwd`, the self-upgrade left on as a user
 /// would have it.
 fn run_in(cwd: &Path) -> Output {
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     Command::new(heph_bin())
         .args(["tool", "config-schema"])
         .current_dir(cwd)
@@ -52,7 +52,7 @@ fn assert_prints_the_schema(out: &Output) {
 
 #[test]
 fn prints_the_schema_outside_a_workspace() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     assert_prints_the_schema(&run_in(dir.path()));
 }
 
@@ -61,7 +61,7 @@ fn prints_the_schema_without_loading_the_config() {
     // A config with a key this binary does not know: a command that loaded
     // it would fail, and an editor asking for the schema is often looking at
     // exactly such a file.
-    let ws = tempfile::tempdir().expect("tempdir");
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
     std::fs::write(ws.path().join(".hephconfig"), "bogus: 1\n").expect("write config");
     assert_prints_the_schema(&run_in(ws.path()));
 }

@@ -335,7 +335,7 @@ mod shell_fallback_tests {
         );
 
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let sandbox = tmp.path().join("sandbox");
         fs::create_dir_all(&sandbox)?;
 

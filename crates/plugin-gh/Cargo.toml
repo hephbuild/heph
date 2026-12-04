@@ -40,7 +40,6 @@ percent-encoding = "2.3"
 harchive = { package = "archive", path = "../archive", default-features = false }
 
 [dev-dependencies]
-tempfile = "3"
 hcore = { package = "core", path = "../core", features = ["test-support"] }
 hmodel = { package = "model", path = "../model" }
 tokio = { version = "1", features = ["rt", "macros"] }

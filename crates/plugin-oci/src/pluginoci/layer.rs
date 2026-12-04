@@ -1171,7 +1171,7 @@ mod tests {
     /// and one served from cache, and between two umasks.
     #[test]
     fn layers_are_byte_stable_and_carry_only_the_exec_bit() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let entries = [
             entry(dir.path(), "usr/bin/server", b"elf", true),
             entry(dir.path(), "etc/app.conf", b"k=v", false),
@@ -1229,7 +1229,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinks_are_preserved_not_followed() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("busybox"), b"bin").expect("write");
         std::os::unix::fs::symlink("busybox", dir.path().join("sh")).expect("symlink");
         let entries = vec![
@@ -1275,7 +1275,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn absolute_symlinks_are_refused() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::os::unix::fs::symlink("/etc/passwd", dir.path().join("p")).expect("symlink");
         let entries = vec![Entry {
             source: dir.path().join("p"),
@@ -1301,7 +1301,7 @@ mod tests {
     #[test]
     fn a_gzipped_layer_holds_the_tar_its_diff_id_names() {
         use std::io::Read as _;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let entries = vec![
             entry(dir.path(), "etc/app.conf", b"k=v", false),
             entry(dir.path(), "usr/bin/server", b"elf", true),
@@ -1376,7 +1376,7 @@ mod tests {
         runs.extend(std::iter::repeat_n(b'a', 70_000));
         runs.extend(b"ab".repeat(20_000));
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let entries = vec![
             entry(dir.path(), "etc/app.conf", b"k=v\n", false),
             entry(dir.path(), "usr/bin/noise", &noise, true),
@@ -1465,7 +1465,7 @@ mod tests {
     /// are deterministic, so only a test pins which one the layer uses.
     #[test]
     fn the_sort_key_is_the_entry_name_bytes() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut entries = vec![
             entry(dir.path(), "a/b", b"1", false),
             entry(dir.path(), "a.b", b"2", false),
@@ -1545,7 +1545,7 @@ mod tests {
     /// Adopt `bytes` as the tar `rootfs.tar` from [`TAR_DEP`]; what reached
     /// the sink.
     fn adopt(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let src = dir.path().join("rootfs.tar");
         std::fs::write(&src, bytes).expect("write");
         let mut sink = Vec::new();
@@ -1640,7 +1640,7 @@ mod tests {
         // this incompressible body: the blob inflates to the tar, and the
         // diff_id is the tar's digest.
         use std::io::Read as _;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let src = dir.path().join("rootfs.tar");
         std::fs::write(&src, &bytes).expect("write");
         let out = dir.path().join("l.tar.gz");
@@ -1673,7 +1673,7 @@ mod tests {
     /// the blob replaces it, not truncated by the blob's creation.
     #[test]
     fn a_tar_at_the_blob_path_is_read_before_it_is_replaced() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("rootfs.tar");
         let bytes = raw_tar(tar::EntryType::Regular, b"etc/motd", b"");
         std::fs::write(&path, &bytes).expect("write");

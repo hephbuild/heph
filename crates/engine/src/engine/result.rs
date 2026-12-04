@@ -8513,7 +8513,7 @@ mod tests {
     /// write-back removing it as emptied) costs one retry, not the build.
     #[test]
     fn create_in_dir_recreates_a_parent_removed_before_the_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("nm/pkg/index.js");
         let mut raced = false;
         create_in_dir(&dest, || {
@@ -8530,7 +8530,7 @@ mod tests {
     /// A second miss is an error, not a loop.
     #[test]
     fn create_in_dir_fails_when_the_parent_is_removed_twice() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dest = dir.path().join("nm/pkg/index.js");
         let err = create_in_dir(&dest, || {
             std::fs::remove_dir(dest.parent().expect("parent"))?;
@@ -8550,6 +8550,7 @@ mod tests {
     use crate::engine::request_state::ShellTarget;
     use crate::engine::result_lock::{LockBackend, ResultLock};
     use futures::future::BoxFuture;
+    use hcore::fsutil::tempdir;
     use hcore::hasync::{Cancellable, StdCancellationToken};
     use hmodel::htmatcher::Matcher;
     use hmodel::htpkg::PkgBuf;
@@ -8557,7 +8558,6 @@ mod tests {
     use std::sync::Arc as SArc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use tempfile::tempdir;
 
     #[test]
     fn write_back_hints_say_what_other_checkouts_see() {
@@ -9161,7 +9161,7 @@ mod tests {
         delay: impl Fn(usize) -> Duration + Send + Sync + 'static,
         inflight: SArc<AtomicUsize>,
         peak: SArc<AtomicUsize>,
-    ) -> anyhow::Result<(SArc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(SArc<Engine>, hcore::fsutil::TempDir)> {
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -9972,7 +9972,7 @@ mod tests {
     fn engine_with_remote(
         targets: Vec<pluginstatictarget::Target>,
         remote_uri: &str,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -10195,7 +10195,7 @@ mod tests {
     fn engine_with_remote_bash(
         targets: Vec<pluginstatictarget::Target>,
         remote_uri: &str,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -13149,7 +13149,7 @@ mod tests {
 
         // A 1012-line log, default tail of 1000 → lines 13..=1012 with
         // start_line 13.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         let full: String = (1..=1012).map(|i| format!("line{i}\n")).collect();
         std::fs::write(&log_path, &full)?;
@@ -13184,7 +13184,7 @@ mod tests {
         let rs = engine.new_state();
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         std::fs::write(&log_path, "line9\nline10\n")?;
 
@@ -13289,7 +13289,7 @@ mod tests {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let rs = engine.new_state();
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         std::fs::write(&log_path, "what the run wrote\n")?;
 
@@ -13332,7 +13332,7 @@ mod tests {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let rs = engine.new_state();
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         std::fs::write(&log_path, "one\ntwo\n")?;
         let e = slotted(
@@ -13400,7 +13400,7 @@ mod tests {
     async fn fill_waits_for_a_pending_write() -> anyhow::Result<()> {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         std::fs::write(&log_path, "the run\n")?;
 
@@ -13439,7 +13439,7 @@ mod tests {
         let engine = engine_with(vec![static_target("//pkg:a", &[], &[])])?;
         let rs = engine.new_state();
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
-        let sandbox = tempfile::tempdir().expect("tempdir");
+        let sandbox = hcore::fsutil::tempdir().expect("tempdir");
         let tar_path = sandbox.path().join("failureout.tar");
         let mut tar = hcore::hartifactcontent::tar::TarPacker::new();
         tar.create_raw(b"<html>".to_vec(), "pkg/report/index.html", false);
@@ -13477,7 +13477,7 @@ mod tests {
         let rs = engine.new_state();
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         std::fs::write(&log_path, b"#1 building\n\xff\nERROR: failed to solve\n")?;
 
@@ -13549,7 +13549,7 @@ mod tests {
         let rs = engine.new_state();
         let addr = hmodel::htaddr::parse_addr("//pkg:a")?;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         std::fs::write(&log_path, "the tool said why\n")?;
 
@@ -13648,7 +13648,7 @@ mod tests {
     fn engine_with_parallelism(
         parallelism: usize,
         targets: impl FnOnce(usize) -> Vec<pluginstatictarget::Target>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: Some(parallelism),
@@ -13667,7 +13667,7 @@ mod tests {
     /// survives across resolves (warm-cache assertions read it back).
     fn engine_with_home(
         targets: Vec<pluginstatictarget::Target>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -14885,7 +14885,7 @@ mod tests {
     /// Holds the cache/lock dirs in the returned `TempDir` (kept alive by caller).
     fn blocking_engine(
         exec_count: SArc<AtomicUsize>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir, Addr)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir, Addr)> {
         blocking_engine_outputs(exec_count, vec![("main".to_string(), "out".to_string())])
     }
 
@@ -14894,7 +14894,7 @@ mod tests {
     fn blocking_engine_outputs(
         exec_count: SArc<AtomicUsize>,
         outputs: Vec<(String, String)>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir, Addr)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir, Addr)> {
         blocking_engine_full(exec_count, outputs, "a", None, None)
     }
 
@@ -14916,7 +14916,7 @@ mod tests {
         target_name: &str,
         cleanup_thread: Option<SArc<std::sync::OnceLock<String>>>,
         wrap_cache: Option<CacheWrapper<'_>>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir, Addr)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir, Addr)> {
         let dir = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -15150,7 +15150,7 @@ mod tests {
     /// sqlite-direct cache so a test reads back exactly what was written.
     fn host_path_engine(
         driver: HostPathDriver,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir, Addr)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir, Addr)> {
         let dir = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -15644,7 +15644,7 @@ mod tests {
     async fn resolve_one_artifact_at_spill(
         spill_threshold_bytes: u64,
         output: SpillOutput,
-    ) -> (Arc<dyn Content>, tempfile::TempDir) {
+    ) -> (Arc<dyn Content>, hcore::fsutil::TempDir) {
         let dir = tempdir().expect("tempdir");
         let container = match output {
             SpillOutput::Verbatim => {
@@ -16243,7 +16243,7 @@ mod tests {
     /// and the workspace-root `TempDir` (which doubles as the home/cache root).
     fn engine_with_home_fs(
         targets: Vec<pluginstatictarget::Target>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         engine_with_home_fs_with(targets, |_, _| {})
     }
 
@@ -16253,7 +16253,7 @@ mod tests {
     fn engine_with_home_fs_with(
         targets: Vec<pluginstatictarget::Target>,
         configure: impl FnOnce(&mut Engine, &std::path::Path),
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -18776,8 +18776,8 @@ mod tests {
         shell_runs: SArc<AtomicUsize>,
         /// Set when a `wait` leaf's run gave up waiting for its stop.
         never_stopped: SArc<std::sync::atomic::AtomicBool>,
-        _root: tempfile::TempDir,
-        _logs: tempfile::TempDir,
+        _root: hcore::fsutil::TempDir,
+        _logs: hcore::fsutil::TempDir,
     }
 
     /// Engine wired to [`TerminalDriver`] + [`SpecsProvider`], with a 12-line
@@ -19475,7 +19475,7 @@ mod tests {
     /// writes back on failure, plus the error of a run of it that exited 1
     /// and collected one fix.
     fn failed_in_place_run() -> anyhow::Result<(
-        tempfile::TempDir,
+        hcore::fsutil::TempDir,
         Arc<Engine>,
         LinkedTargetDef,
         anyhow::Error,
@@ -20431,7 +20431,7 @@ mod tests {
         pub(super) fn shaped_engine(
             targets: Vec<pluginstatictarget::Target>,
             shape: Shape<'_>,
-        ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir, SArc<AtomicUsize>)> {
+        ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir, SArc<AtomicUsize>)> {
             let root = tempdir()?;
             let mut engine = Engine::new(Config {
                 parallelism: None,
@@ -21287,7 +21287,7 @@ mod contend_tests {
         let _rt = crate::engine::test_rt_enter();
         let slow = RESULT_LOCK_NOTICE * 4;
         for arm in [Arm::Gateway, Arm::Probe, Arm::Backoff] {
-            let tmp = tempfile::tempdir().expect("tempdir");
+            let tmp = hcore::fsutil::tempdir().expect("tempdir");
             let (engine, rec) = recording_engine(tmp.path());
             let rs = engine.new_state_with_events(true, None);
             let addr = hmodel::htaddr::parse_addr("//app:dep").expect("addr");
@@ -21344,7 +21344,7 @@ mod contend_tests {
         }
 
         // Under the threshold: silent.
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let (engine, rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
         let addr = hmodel::htaddr::parse_addr("//app:dep").expect("addr");

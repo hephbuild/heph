@@ -145,7 +145,7 @@ fn fixtures(ws: &Path) -> Vec<FailureRecord> {
 /// explicit `null` in the JSON.
 #[test]
 fn golden_facts_equal_across_renderers() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     for rec in fixtures(ws.path()) {
         let json = serde_json::to_value(json_facts(&rec)).expect("json");
         let d = &rec.diagnostic;
@@ -213,7 +213,7 @@ fn golden_facts_equal_across_renderers() {
 /// valid options after the frame.
 #[test]
 fn unknown_option_framed_box_marker_under_kwarg() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let rec = fixtures(ws.path()).swap_remove(3);
     for mode in MODES {
         assert_eq!(
@@ -238,7 +238,7 @@ fn unknown_option_framed_box_marker_under_kwarg() {
 /// `causes` adds no row.
 #[test]
 fn a_diagnostics_causes_show_under_it() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     std::fs::create_dir_all(ws.path().join("p")).expect("mkdir");
     std::fs::write(ws.path().join("p/BUILD"), P_BUILD).expect("write");
     let d = Diagnostic {
@@ -415,7 +415,7 @@ fn reframe_stale_span() {
         "a column past the line's end"
     );
     // Rendered: `file:line`, no excerpt.
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     std::fs::create_dir_all(ws.path().join("p")).expect("dir");
     std::fs::write(ws.path().join("p/BUILD"), src).expect("src");
     let rec = target(
@@ -432,7 +432,7 @@ fn reframe_builtin_source_no_file() {
         reframe(None, Some("def f():"), &loc("x.bzl", 3, 1), None),
         None
     );
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let rec = target(
         "//p:t",
         Diagnostic::new(Stage::Eval, "bad")
@@ -451,7 +451,7 @@ fn reframe_builtin_source_no_file() {
 /// location in another file is a row.
 #[test]
 fn file_only_location_in_the_culprit_file_has_no_at_row() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let file_only = |f: &str| SourceLoc::file_only(f.to_owned()).expect("relative");
     let rec = FailureRecord {
         file: Some("d/hunter2-hunter2/BUILD".to_owned()),
@@ -505,7 +505,7 @@ fn wrap_width_1() {
     assert_eq!(wrap("ab", 0), ["a", "b"]);
     assert_eq!(wrap("", 1), [""]);
     // A whole box at width 1 renders.
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     for rec in fixtures(ws.path()) {
         let c = RenderCtx {
             width: Some(1),
@@ -582,7 +582,7 @@ fn every_box(ws: &Path, extra: &[FailureRecord], rel: &WorkspaceRel) -> Vec<Stri
 /// F2: the renderer adds no engine frame to what it was given.
 #[test]
 fn rendered_messages_have_no_internal_frames() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     for b in every_box(ws.path(), &[], &WorkspaceRel::default()) {
         for frame in ["get_def:", "link:", "meta:", "execute", "get spec:"] {
             assert!(!b.contains(frame), "{frame}: {b}");
@@ -594,7 +594,7 @@ fn rendered_messages_have_no_internal_frames() {
 /// hint, the location.
 #[test]
 fn rendered_messages_have_no_absolute_workspace_paths() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let root = ws.path().to_string_lossy().into_owned();
     let rec = FailureRecord {
         causes: vec![format!("{root}/q/BUILD: bad")],
@@ -630,7 +630,7 @@ fn rendered_messages_have_no_absolute_workspace_paths() {
 #[test]
 fn rendered_values_are_json_notation() {
     use hcore::htvalue::Value;
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let value = Value::Map(
         [
             ("X".to_owned(), Value::Bool(true)),
@@ -848,7 +848,7 @@ fn report_mode_names_commands_not_slot_paths() {
 /// with no claim. `--json` says replaced only when it was.
 #[test]
 fn log_rows_follow_the_slot() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let with = |log: LogRef, streamed: bool| FailureRecord {
         failed_in: FailedIn::Exec,
         log: Some(log),
@@ -971,7 +971,7 @@ fn log_rows_follow_the_slot() {
 /// from it, its workspace paths kept (D2, I9).
 #[test]
 fn log_lines_escaped_and_home_redacted() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let rec = FailureRecord {
         failed_in: FailedIn::Exec,
         log: Some(slot(
@@ -1095,8 +1095,8 @@ fn raised_diagnostic_with_exit_is_shown() {
 /// CQ r2: the streamed line words paths as the box does: heph's home
 /// redacted, the workspace's paths relative to it.
 fn streamed_line_redacts_home_and_relativizes_workspace() {
-    let home = tempfile::tempdir().expect("home");
-    let ws = tempfile::tempdir().expect("ws");
+    let home = hcore::fsutil::tempdir().expect("home");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let ctx = RenderCtx {
         redact: Redact::heph_home(home.path()),
         rel: WorkspaceRel::workspace(ws.path()),
@@ -1320,7 +1320,7 @@ fn strip_sgr(s: &str) -> String {
 #[test]
 fn box_tones_and_target_colours_only_with_colour() {
     use crossterm::style::Stylize;
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let diff = FailureRecord {
         frozen_diff: Some(FrozenDiff {
             truncated: true,
@@ -1476,7 +1476,7 @@ fn box_tones_and_target_colours_only_with_colour() {
     // In colour, heph's home in a log line is redacted and its colours
     // kept; a line longer than the width wraps, each SGR whole and taking
     // no column.
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     let h = home.path().display().to_string();
     let w = |n: usize| "w".repeat(n);
     let lines = FailureRecord {
@@ -1524,7 +1524,7 @@ fn box_tones_and_target_colours_only_with_colour() {
 /// line reordered.
 #[test]
 fn excerpt_escapes_bidi_controls() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     std::fs::create_dir_all(ws.path().join("p")).expect("dir");
     std::fs::write(
         ws.path().join("p/BUILD"),
@@ -1565,7 +1565,7 @@ fn excerpt_escapes_bidi_controls() {
 /// culprit with no process behind it is its own box, its message only.
 #[test]
 fn box_groups_took_down_tail_and_log_row_per_culprit() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let short = FailureRecord {
         exit: Some(ExitData {
             code: Some(1),
@@ -1623,8 +1623,8 @@ fn box_groups_took_down_tail_and_log_row_per_culprit() {
 /// user asked to keep.
 #[test]
 fn box_redacts_home_and_names_only_the_kept_sandbox() {
-    let home = tempfile::tempdir().expect("home");
-    let ws = tempfile::tempdir().expect("ws");
+    let home = hcore::fsutil::tempdir().expect("home");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let h = home.path().display().to_string();
     let removed = FailureRecord {
         failed_in: FailedIn::Exec,
@@ -1676,7 +1676,7 @@ fn box_redacts_home_and_names_only_the_kept_sandbox() {
 /// workspace, nothing is rewritten. Both modes.
 #[test]
 fn box_message_relative_log_line_as_printed() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
     let real = tmp.path().join("real");
     std::fs::create_dir_all(real.join("a")).expect("mkdir");
     let link = tmp.path().join("link");
@@ -1732,7 +1732,7 @@ fn box_message_relative_log_line_as_printed() {
 /// the engine's answer moves only that last row.
 #[test]
 fn line_box_rows_tail_full_log_fixes_then_log_last() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let log = slot(
         &ws.path().join("s"),
         Some("f"),
@@ -1822,7 +1822,7 @@ fn line_box_rows_tail_full_log_fixes_then_log_last() {
 /// every row fits it, a 1 MiB line included.
 #[test]
 fn box_log_rows_for_adversarial_bytes() {
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let record = |name: &str, bytes: &[u8]| {
         let dir = ws.path().join(name);
         let log = slot(&dir, Some("f"), Some("f"), "");
@@ -2024,8 +2024,8 @@ fn streamed_with(left: LeftBehindData) -> FailureRecord {
 #[test]
 fn streamed_failure_tells_only_what_failed_after_the_exit() {
     use hcore::events::FixesData;
-    let home = tempfile::tempdir().expect("home");
-    let ws = tempfile::tempdir().expect("ws");
+    let home = hcore::fsutil::tempdir().expect("home");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let (h, w) = (home.path().display(), ws.path().display());
     let ctx_in = |mode| RenderCtx {
         redact: Redact::heph_home(home.path()),
@@ -2146,8 +2146,8 @@ fn streamed_failure_tells_only_what_failed_after_the_exit() {
 #[test]
 fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
     use hcore::events::FixesData;
-    let home = tempfile::tempdir().expect("home");
-    let ws = tempfile::tempdir().expect("ws");
+    let home = hcore::fsutil::tempdir().expect("home");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let (h, w) = (home.path().display(), ws.path().display());
     let boxed = |message: &str, is_end: bool, fixes| FailureRecord {
         exit: Some(ExitData {

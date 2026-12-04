@@ -726,7 +726,7 @@ mod tests {
     /// both spellings, as `workspace` reads the filesystem for the second.
     #[test]
     fn relpath_canonical_root_from_the_filesystem() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let real = dir.path().join("real");
         std::fs::create_dir(&real).expect("mkdir");
         let link = dir.path().join("link");

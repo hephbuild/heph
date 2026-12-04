@@ -21,8 +21,8 @@ target(
 )
 "#;
 
-fn workspace() -> tempfile::TempDir {
-    let ws = tempfile::tempdir().expect("tempdir");
+fn workspace() -> hcore::fsutil::TempDir {
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
     std::fs::write(
         ws.path().join(".hephconfig2"),
         "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n",
@@ -34,7 +34,7 @@ fn workspace() -> tempfile::TempDir {
 }
 
 fn run(ws: &Path, args: &[&str]) -> Output {
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     Command::new(env!("CARGO_BIN_EXE_heph"))
         .args(args)
         .current_dir(ws)

@@ -1847,20 +1847,20 @@ mod tests {
 
     #[test]
     fn install_id_is_stable_and_random() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let first = install_id(dir.path()).expect("mint");
         // Valid UUID, persisted, and stable across reads.
         uuid::Uuid::parse_str(&first).expect("uuid");
         assert_eq!(install_id(dir.path()).expect("reread"), first);
 
         // A different dir mints a different id.
-        let other = tempfile::tempdir().expect("tempdir");
+        let other = hcore::fsutil::tempdir().expect("tempdir");
         assert_ne!(install_id(other.path()).expect("mint"), first);
     }
 
     #[test]
     fn install_id_remints_on_empty_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("telemetry-id"), "  \n").expect("write");
         let id = install_id(dir.path()).expect("mint");
         uuid::Uuid::parse_str(&id).expect("uuid");
@@ -1871,7 +1871,7 @@ mod tests {
     #[test]
     #[ignore = "live network test — run manually"]
     fn flush_live_drains_spool() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         // SAFETY: single-threaded #[ignore]d test, run manually in isolation.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
 
@@ -2042,7 +2042,7 @@ mod flush_tests {
     /// the spawn; once the retry interval has passed, the next one can.
     #[test]
     fn only_one_command_claims_a_due_flush() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spool = spool_in(dir.path());
         let mut old = ev(0);
         old.created_ms = NOW - 6 * MIN;
@@ -2059,7 +2059,7 @@ mod flush_tests {
     /// A due check on a fresh spool claims nothing and writes no spawn stamp.
     #[test]
     fn a_flush_that_is_not_due_claims_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spool = spool_in(dir.path());
         spool.enqueue(&ev(0)).expect("enqueue");
         assert!(!claim_flush(&spool, NOW).expect("claim"));
@@ -2070,7 +2070,7 @@ mod flush_tests {
     /// sends nothing and leaves every row in place.
     #[test]
     fn a_held_flusher_lock_makes_the_next_flusher_back_off() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         spool_in(dir.path()).enqueue(&ev(0)).expect("enqueue");
         let held = std::fs::File::create(dir.path().join(FLUSH_LOCK_FILE)).expect("lock file");
         held.lock().expect("hold the lock");
@@ -2103,7 +2103,7 @@ mod flush_tests {
     /// than waiting for the holder to finish.
     #[test]
     fn a_waiting_flush_gives_up_on_the_lock_at_its_deadline() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         spool_in(dir.path()).enqueue(&ev(0)).expect("enqueue");
         let held = std::fs::File::create(dir.path().join(FLUSH_LOCK_FILE)).expect("lock file");
         held.lock().expect("hold the lock");
@@ -2134,7 +2134,7 @@ mod flush_tests {
     /// the batch stays spooled for the next flush.
     #[test]
     fn a_send_that_hangs_past_the_deadline_is_abandoned() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for n in 0..3 {
             spool_in(dir.path()).enqueue(&ev(n)).expect("enqueue");
         }
@@ -2164,7 +2164,7 @@ mod flush_tests {
     /// A deadline already past sends nothing at all.
     #[test]
     fn a_flush_past_its_deadline_starts_no_batch() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         spool_in(dir.path()).enqueue(&ev(0)).expect("enqueue");
         let err = run_flush(
             dir.path(),
@@ -2195,7 +2195,7 @@ mod flush_tests {
     /// they go out in a later batch.
     #[test]
     fn a_flush_sends_every_row_exactly_once_including_ones_appended_mid_send() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spool = spool_in(dir.path());
         let mut expected = Vec::new();
         for n in 0..(FLUSH_BATCH + 7) {
@@ -2239,7 +2239,7 @@ mod flush_tests {
     /// next flush, which sends it.
     #[test]
     fn a_failed_send_loses_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for n in 0..3 {
             spool_in(dir.path()).enqueue(&ev(n)).expect("enqueue");
         }
@@ -2264,7 +2264,7 @@ mod flush_tests {
     /// carries the very same UUIDs, which is what PostHog dedupes on.
     #[test]
     fn a_crash_between_send_and_delete_resends_the_same_uuids() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for n in 0..3 {
             spool_in(dir.path()).enqueue(&ev(n)).expect("enqueue");
         }
@@ -2420,7 +2420,7 @@ mod flush_tests {
     /// records nothing (that would recreate it).
     #[test]
     fn an_opted_out_flusher_sends_the_spool_to_the_sink_then_deletes_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spooled: Vec<SpooledEvent> = (0..3).map(ev_sendable).collect();
         let spool = spool_in(dir.path());
         for e in &spooled {
@@ -2454,7 +2454,7 @@ mod flush_tests {
     /// stops here, as a failed send does.
     #[test]
     fn a_flush_deletes_only_the_events_capture_settled() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spool = spool_in(dir.path());
         for n in 1..=5 {
             spool
@@ -2499,7 +2499,7 @@ mod flush_tests {
     /// is deleted anyway — no retry, nothing left on disk.
     #[test]
     fn an_opted_out_flusher_deletes_the_spool_when_the_sink_is_unreachable() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         spool_in(dir.path())
             .enqueue(&ev_sendable(0))
             .expect("enqueue");
@@ -2520,7 +2520,7 @@ mod flush_tests {
     /// holding the lock past the deadline.
     #[test]
     fn an_opted_out_flusher_deletes_the_spool_however_the_attempt_ends() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         spool_in(dir.path()).enqueue(&ev(0)).expect("enqueue");
         let err = run_final_flush(dir.path(), far(), || {
             endpoint_from(Some(std::ffi::OsStr::new("https://example.com"))).map(|_| ok_sender())
@@ -2546,7 +2546,7 @@ mod flush_tests {
     /// flush builds no sender and creates nothing, not even the lock file.
     #[test]
     fn an_opted_out_flusher_with_no_spool_creates_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let outcome = run_flusher(
             true,
             || Ok(dir.path().to_path_buf()),
@@ -2564,7 +2564,7 @@ mod flush_tests {
     /// on CI it is flushed inline and deleted.
     #[test]
     fn an_opted_out_command_hands_the_spool_off_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let no_spawn = || -> anyhow::Result<()> { panic!("no flusher may be spawned") };
         let no_sender = || -> anyhow::Result<Sender> { panic!("no sender may be built") };
 
@@ -2639,7 +2639,7 @@ mod flush_tests {
     /// clears it.
     #[test]
     fn an_enabled_flusher_sends_and_records_the_outcome() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         spool_in(dir.path()).enqueue(&ev(0)).expect("enqueue");
 
         let err = flusher_when_free(dir.path(), || {
@@ -2666,7 +2666,7 @@ mod flush_tests {
     /// loopback) sends nothing, keeps every row, and records why.
     #[test]
     fn a_rejected_endpoint_sends_nothing_and_says_why() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         spool_in(dir.path()).enqueue(&ev(0)).expect("enqueue");
         let err = flusher_when_free(dir.path(), || {
             endpoint_from(Some(std::ffi::OsStr::new("https://example.com"))).map(|_| ok_sender())
@@ -2778,7 +2778,7 @@ mod flush_tests {
     /// pending event, a failed flush and a recent spawn.
     #[test]
     fn status_json_shape_is_stable() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let spool = spool_in(dir.path());
         let mut old = ev(0);
         old.created_ms = NOW - 2 * MIN;
@@ -2848,7 +2848,7 @@ mod flush_tests {
     /// flush mode as off, and — with no spool on disk — creates none.
     #[test]
     fn status_reports_every_opt_out_and_creates_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cfg = dir.path().join("heph");
         let status = status_from(
             StatusInputs {
@@ -2930,7 +2930,7 @@ mod flush_tests {
     /// cwd `/` (so it pins no workspace).
     #[test]
     fn spawn_detached_does_not_wait_and_detaches_the_child() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let marker = dir.path().join("marker");
         let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
         cmd.args([

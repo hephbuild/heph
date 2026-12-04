@@ -121,7 +121,7 @@ target(
 /// cached: the next build runs it, and times out, again.
 #[tokio::test]
 async fn a_run_past_its_timeout_fails_as_timed_out() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(ws.path(), &slow("1"));
     let engine = engine(ws.path())?;
 
@@ -157,7 +157,7 @@ async fn a_run_past_its_timeout_fails_as_timed_out() -> anyhow::Result<()> {
 /// so the next invocation is a hit rather than a rebuild.
 #[tokio::test]
 async fn the_timeout_does_not_move_the_cache_key() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     let fast = |timeout: &str| {
         format!(
             r#"
@@ -189,7 +189,7 @@ target(
 /// attribute, before anything runs.
 #[tokio::test]
 async fn a_bad_timeout_is_refused_at_parse() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     for bad in [r#""0s""#, r#""soon""#, "-1"] {
         write_build(ws.path(), &slow(bad));
         let err = build(&engine(ws.path())?, "//p:slow")
@@ -246,8 +246,8 @@ async fn a_timeout_kills_a_grandchild_detached_from_the_runs_output() -> anyhow:
 /// Run `<grandchild> & echo $! > pid; wait` under a 1s timeout, then wait for
 /// the backgrounded grandchild to be gone.
 async fn assert_timeout_kills_grandchild(grandchild: &str) -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let marks = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let marks = hcore::fsutil::tempdir()?;
     let pid_file = marks.path().join("pid");
     write_build(
         ws.path(),
@@ -320,7 +320,7 @@ fn slot_log(engine: &Engine, addr: &str) -> Option<String> {
 /// would make the CLI drop it as "cancelled" rather than show it).
 #[tokio::test]
 async fn a_timed_out_target_keeps_its_log() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(ws.path(), &slow("1"));
     let engine = engine(ws.path())?;
     let (err, failures) = build_raw(&engine, "//p:slow").await?;
@@ -413,7 +413,7 @@ impl hplugin::driver::Driver for Unstoppable {
 /// there is no log and no failure slot to expect.
 #[tokio::test]
 async fn a_run_that_ignores_its_cancellation_is_abandoned() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         r#"target(name = "stuck", driver = "unstoppable")"#,
@@ -588,7 +588,7 @@ target(
 /// on disk for the next run, and the failure box says so.
 #[tokio::test]
 async fn an_abandoned_runs_sandbox_is_left_and_its_slot_returned() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     let run = Abandoned::run(ws.path(), false).await?;
     assert_eq!(
         run.sandbox_slots_held(),
@@ -616,7 +616,7 @@ async fn an_abandoned_runs_sandbox_is_left_and_its_slot_returned() -> anyhow::Re
 /// failed run's, and the box names where it is.
 #[tokio::test]
 async fn an_abandoned_runs_sandbox_is_kept_under_the_flag() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     let run = Abandoned::run(ws.path(), true).await?;
     assert_eq!(run.sandbox_slots_held(), 0);
     run.drain().await;
@@ -675,7 +675,7 @@ fn result_end(events: &[BuildEvent], addr: &str) -> Option<hcore::events::TimedO
 /// on its own.
 #[tokio::test]
 async fn result_end_says_the_target_timed_out() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         &format!(
@@ -756,7 +756,7 @@ async fn a_timeout_survives_apply_transitive() -> anyhow::Result<()> {
         }
     }
 
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         r#"
@@ -879,7 +879,7 @@ target(
 /// quick.
 #[tokio::test]
 async fn slow_preparation_does_not_count_against_the_timeout() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(ws.path(), &padded("echo ok > $OUT"));
     let engine = padded_engine(ws.path(), Duration::from_secs(3), Duration::ZERO)?;
     assert_eq!(build(&engine, "//p:padded").await?, "ok");
@@ -890,7 +890,7 @@ async fn slow_preparation_does_not_count_against_the_timeout() -> anyhow::Result
 /// time out a 1s target.
 #[tokio::test]
 async fn slow_collection_does_not_count_against_the_timeout() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(ws.path(), &padded("echo ok > $OUT"));
     let engine = padded_engine(ws.path(), Duration::ZERO, Duration::from_secs(3))?;
     assert_eq!(build(&engine, "//p:padded").await?, "ok");
@@ -902,7 +902,7 @@ async fn slow_collection_does_not_count_against_the_timeout() -> anyhow::Result<
 /// a failure, recorded, stopped through its own cancellation (not abandoned).
 #[tokio::test]
 async fn a_process_past_its_timeout_times_out_after_a_slow_preparation() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         &padded("echo started; sleep 60; echo done > $OUT"),
@@ -992,7 +992,7 @@ const CHATTY: &str = "for i in $(seq 1 30); do echo line $i; done; sleep 60; ech
 /// slot, and the tail comes from there.
 #[tokio::test]
 async fn a_timed_out_result_end_carries_its_log_tail() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         &format!(
@@ -1026,7 +1026,7 @@ async fn a_timed_out_result_end_carries_its_log_tail() -> anyhow::Result<()> {
 /// it handed back can hold them.
 #[tokio::test]
 async fn an_abandoned_result_end_carries_its_log_tail() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         &format!(
@@ -1078,7 +1078,7 @@ async fn timed_out_on_multi_thread(
     Option<hcore::events::TimedOutData>,
     Option<hcore::failure_log::LogTail>,
 )> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         &format!(

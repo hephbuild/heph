@@ -802,7 +802,7 @@ mod tests {
     /// written over a member before the member is read.
     #[test]
     fn out_never_overwrites_a_staged_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let staged = dir.path().join("pkg/t.tar");
         std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
         std::fs::write(&staged, "dep's bytes").unwrap();
@@ -883,7 +883,7 @@ mod tests {
     /// The run's half of the layout, on list files as the sandbox writes them.
     #[test]
     fn members_come_from_every_list_once_each() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let root = dir.path().join("ws");
         let write_list = |name: &str, rels: &[&str]| {
             let body: String = rels
@@ -933,7 +933,7 @@ mod tests {
     /// it is refused, naming both sources and the path.
     #[test]
     fn one_path_staged_from_two_sources_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let write_list = |name: &str, root: &str, rel: &str| {
             let root = dir.path().join(root);
             let p = dir.path().join(name);

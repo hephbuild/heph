@@ -1572,8 +1572,8 @@ mod tests {
         files: &[&str],
         deleted: &[&str],
         root_of: &str,
-    ) -> (tempfile::TempDir, Vec<String>) {
-        let dir = tempfile::tempdir().unwrap();
+    ) -> (hcore::fsutil::TempDir, Vec<String>) {
+        let dir = hcore::fsutil::tempdir().unwrap();
         for d in dirs {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }

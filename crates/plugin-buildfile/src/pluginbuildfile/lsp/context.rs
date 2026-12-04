@@ -550,7 +550,7 @@ mod tests {
     /// and this panics.
     #[test]
     fn listing_works_from_a_thread_with_no_ambient_runtime() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -573,7 +573,7 @@ mod tests {
     /// error is the worst moment to lose it.
     #[test]
     fn loaded_symbols_survive_a_buffer_that_fails_to_evaluate() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn first_build_file_matches_literal_and_glob_patterns() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         std::fs::write(dir.path().join("notes.txt"), "").unwrap();
         std::fs::write(dir.path().join("pkg.BUILD"), "").unwrap();
 

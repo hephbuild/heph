@@ -378,7 +378,7 @@ mod tests {
     /// matches what the recorder writes.
     #[test]
     fn replay_reads_logs_through_a_large_event_volume() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("events.ndjson");
         let mut bytes = log_record(1, "before the mark");
         assert!(
