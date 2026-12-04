@@ -998,40 +998,76 @@ fn run_matcher(argv: &[&str]) -> anyhow::Result<Matcher> {
     heph::commands::run::RunArgs::try_parse_from(argv)?.matcher(&heph::htpkg::PkgBuf::from(""))
 }
 
+/// The bind hint in the failure record of running `//p:fam` under `rs` (what
+/// `heph run` prints), `<value>` and all.
+async fn bind_hint(e: &Arc<Engine>, rs: Arc<heph::engine::request_state::RequestState>) -> String {
+    Arc::clone(e)
+        .result_addr(
+            rs.clone(),
+            &parse_addr("//p:fam").expect("addr"),
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await
+        .err()
+        .expect("family");
+    let failures = rs.take_failures();
+    let hints = &failures.first().expect("recorded").record.diagnostic.hints;
+    let hint = hints.first().unwrap_or_else(|| panic!("no hint"));
+    hint.text
+        .strip_prefix("give it one: ")
+        .unwrap_or_else(|| panic!("not a bind hint: {hints:?}"))
+        .to_owned()
+}
+
 /// `--param k=v` merges into the one address being run (D13), beside the
 /// args it already binds; the exact command the `FamilyUnbound` hint prints
-/// builds the family; a selection, a key given twice and an invalid key or
-/// value are refused before anything builds.
+/// builds the family, in both of its forms; a selection, a key given twice and
+/// an invalid key or value are refused before anything builds.
 #[tokio::test]
 async fn run_param_flag() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file("p", FAMILIES);
     let e = &ws.engine;
+    let build = |addr: Addr| async move {
+        Arc::clone(e)
+            .result_addr(
+                e.new_state(),
+                &addr,
+                heph::engine::OutputMatcher::All,
+                &heph::engine::ResultOptions::default(),
+            )
+            .await
+            .map(drop)
+    };
 
-    // The hint's command, `heph run --param test=<value> //p:fam`.
-    let err = def_hash_of(e, "//p:fam").await.expect_err("family");
-    let d = downcast_chain_ref::<hcore::diagnostic::Diagnostic>(&err)
-        .unwrap_or_else(|| panic!("no diagnostic: {err:#}"));
-    assert!(
-        d.hints
-            .iter()
-            .any(|h| h.text.ends_with("heph run --param test=<value> //p:fam")),
-        "{:?}",
-        d.hints
-    );
-    let m = run_matcher(&["--param", "test=TestA", "//p:fam"])?;
-    let Matcher::Addr(addr) = &m else {
+    // `heph run` offers `--param`: the hint is its command,
+    // `heph run --param test=<value> //p:fam`, and that command builds it.
+    let rs = e.new_state();
+    rs.offer_run_param();
+    let hint = bind_hint(e, rs).await;
+    assert_eq!(hint, "heph run --param test=<value> //p:fam");
+    let argv: Vec<String> = hint
+        .strip_prefix("heph run ")
+        .expect("a heph run command")
+        .split(' ')
+        .map(|w| w.replace("<value>", "TestA"))
+        .collect();
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let m = run_matcher(&argv)?;
+    let Matcher::Addr(addr) = m else {
         panic!("{m:?}")
     };
-    assert_eq!(addr, &parse_addr("//p:fam@test=TestA")?);
-    Arc::clone(e)
-        .result_addr(
-            e.new_state(),
-            addr,
-            heph::engine::OutputMatcher::All,
-            &heph::engine::ResultOptions::default(),
-        )
-        .await?;
+    assert_eq!(addr, parse_addr("//p:fam@test=TestA")?);
+    build(addr).await?;
+
+    // Without the offer, the address form, which any command (and a `deps`
+    // entry) can write: `//p:fam@test=<value>`, and that address builds it.
+    let hint = bind_hint(e, e.new_state()).await;
+    assert_eq!(hint, "//p:fam@test=<value>");
+    let addr = parse_addr(&hint.replace("<value>", "TestB"))?;
+    assert_eq!(addr, parse_addr("//p:fam@test=TestB")?);
+    build(addr).await?;
 
     // Merged beside the address's own args; a value the address grammar
     // would need quoted goes in as it is.
