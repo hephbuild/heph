@@ -99,6 +99,9 @@ pub struct Faults {
     /// The [`SpecSource`] `get` reports for each of these addrs; every other
     /// spec has none, as the static provider reports.
     pub sources: Vec<(Addr, SpecSource)>,
+    /// The `meta` `get` answers beside the spec for each of these addrs;
+    /// every other target has none, as the static provider answers.
+    pub meta: Vec<(Addr, Arc<hplugin::provider::TargetMeta>)>,
     /// What [`Provider::source_index`] answers for a file; `None` keeps the
     /// trait's default (no index), as a cdylib provider does.
     pub source_index: Option<SourceIndexFn>,
@@ -456,6 +459,9 @@ impl Provider for FaultProvider {
             let mut res = self.inner.get(req, ctoken).await?;
             if let Some((_, source)) = self.faults.sources.iter().find(|(a, _)| *a == addr) {
                 res.target_spec.source = Some(source.clone());
+            }
+            if let Some((_, meta)) = self.faults.meta.iter().find(|(a, _)| *a == addr) {
+                res.meta = Some(Arc::clone(meta));
             }
             Ok(res)
         })

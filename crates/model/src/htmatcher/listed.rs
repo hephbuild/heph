@@ -29,6 +29,8 @@ pub struct ListedFacts {
     labels: Option<Arc<[String]>>,
     driver: Option<Arc<str>>,
     has_codegen: Option<bool>,
+    attach_hint: Option<Arc<[String]>>,
+    family: Option<bool>,
 }
 
 impl ListedFacts {
@@ -37,6 +39,8 @@ impl ListedFacts {
         labels: None,
         driver: None,
         has_codegen: None,
+        attach_hint: None,
+        family: None,
     };
 
     /// The labels `get` returns for this addr, exactly. An empty set is "no
@@ -69,6 +73,25 @@ impl ListedFacts {
         self
     }
 
+    /// A glob set covering every file the target's `attach` entries can match
+    /// (D22): a file no hint glob matches is never attached to this target,
+    /// and that "no" is trusted. An empty set is "no attach entries", never
+    /// unknown.
+    pub fn with_attach_hint(mut self, hint: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let mut hint: Vec<String> = hint.into_iter().map(Into::into).collect();
+        hint.sort_unstable();
+        hint.dedup();
+        self.attach_hint = Some(hint.into());
+        self
+    }
+
+    /// Whether the target declares a required param, so it is a family that
+    /// no multi-target selection runs (D8, I2).
+    pub fn with_family(mut self, family: bool) -> Self {
+        self.family = Some(family);
+        self
+    }
+
     /// Sorted and deduplicated, when known.
     pub fn labels(&self) -> Option<&[String]> {
         self.labels.as_deref()
@@ -82,9 +105,22 @@ impl ListedFacts {
         self.has_codegen
     }
 
+    /// Sorted and deduplicated, when known.
+    pub fn attach_hint(&self) -> Option<&[String]> {
+        self.attach_hint.as_deref()
+    }
+
+    pub fn family(&self) -> Option<bool> {
+        self.family
+    }
+
     /// Whether any field is known.
     pub fn is_unknown(&self) -> bool {
-        self.labels.is_none() && self.driver.is_none() && self.has_codegen.is_none()
+        self.labels.is_none()
+            && self.driver.is_none()
+            && self.has_codegen.is_none()
+            && self.attach_hint.is_none()
+            && self.family.is_none()
     }
 
     /// Two listings of one target reconciled: per field, the value when both
@@ -99,6 +135,12 @@ impl ListedFacts {
         }
         if self.has_codegen != other.has_codegen {
             self.has_codegen = None;
+        }
+        if self.attach_hint != other.attach_hint {
+            self.attach_hint = None;
+        }
+        if self.family != other.family {
+            self.family = None;
         }
     }
 }
@@ -153,5 +195,41 @@ mod tests {
             m.agree(&f(b));
             assert_eq!(m.has_codegen(), want, "{a:?} + {b:?}");
         }
+    }
+
+    #[test]
+    fn attach_hint_is_normalized_and_empty_is_known() {
+        let a = ListedFacts::default().with_attach_hint(["b.go", "*.go", "b.go"]);
+        assert_eq!(
+            a.attach_hint(),
+            Some(&["*.go".to_string(), "b.go".to_string()][..])
+        );
+        assert_eq!(a, ListedFacts::default().with_attach_hint(["*.go", "b.go"]));
+        let none = ListedFacts::default().with_attach_hint(Vec::<String>::new());
+        assert_eq!(none.attach_hint(), Some(&[][..]));
+        assert!(!none.is_unknown());
+        assert!(!ListedFacts::default().with_family(false).is_unknown());
+    }
+
+    #[test]
+    fn attach_hint_and_family_merge() {
+        let mut m = ListedFacts::default()
+            .with_attach_hint(["a.go"])
+            .with_family(true);
+        m.agree(
+            &ListedFacts::default()
+                .with_attach_hint(["a.go"])
+                .with_family(true),
+        );
+        assert_eq!(m.attach_hint(), Some(&["a.go".to_string()][..]));
+        assert_eq!(m.family(), Some(true));
+        m.agree(
+            &ListedFacts::default()
+                .with_attach_hint(["b.go"])
+                .with_family(false),
+        );
+        assert_eq!(m.attach_hint(), None);
+        assert_eq!(m.family(), None);
+        assert!(m.is_unknown());
     }
 }
