@@ -66,22 +66,61 @@ pub(crate) struct Lenses {
 
 #[derive(Default)]
 struct State {
-    slots: Mutex<Slots>,
+    /// By root-relative file.
+    slots: Mutex<HashMap<String, Slot>>,
     /// Signalled whenever a worker stores an answer.
     landed: Condvar,
 }
 
-#[derive(Default)]
-struct Slots {
-    /// Bumped by [`Lenses::invalidate`]: an answer from an older generation
-    /// is served while its replacement resolves, never reused.
-    generation: u64,
-    by_file: HashMap<String, Slot>,
+/// What a batch of file changes can have changed: the targets of every file,
+/// or of the files under the directories a file changed in.
+///
+/// It follows the engine: a change drops the package of the changed file's
+/// directory ([`LspEngine::invalidate_changed`]), and a file's owners are
+/// the packages of its directory and its ancestors, so the files whose rows
+/// can move are the ones under that directory.
+#[derive(Debug, Default)]
+pub(crate) struct Scope {
+    all: bool,
+    dirs: Vec<String>,
+}
+
+impl Scope {
+    /// Every file's targets: a `.star` or config file changed.
+    pub(crate) fn everything(&mut self) {
+        self.all = true;
+    }
+
+    /// `rel` (root-relative) was created, deleted or saved.
+    pub(crate) fn changed(&mut self, rel: &str) {
+        let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+        if !self.dirs.iter().any(|d| d == dir) {
+            self.dirs.push(dir.to_string());
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.all && self.dirs.is_empty()
+    }
+
+    fn affects(&self, file: &str) -> bool {
+        self.all || self.dirs.iter().any(|dir| within(file, dir))
+    }
+}
+
+/// `file` is under `dir` (both root-relative, `""` the root): a path prefix
+/// up to a `/`, so `go/pa` holds `go/pa/x` and not `go/pay/x`.
+fn within(file: &str, dir: &str) -> bool {
+    dir.is_empty() || file.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
 }
 
 /// One root-relative file's lenses.
 #[derive(Default)]
 struct Slot {
+    /// Bumped by [`Lenses::invalidate`] when its scope holds this file: an
+    /// answer from an older generation is served while its replacement
+    /// resolves, never reused.
+    generation: u64,
     answer: Option<Answer>,
     /// The text a worker should resolve next.
     wanted: Option<Arc<[u8]>>,
@@ -108,19 +147,19 @@ struct Answer {
 }
 
 impl Slot {
-    fn current(&self, text: &[u8], generation: u64) -> Option<&Arc<[Row]>> {
+    fn current(&self, text: &[u8]) -> Option<&Arc<[Row]>> {
         self.answer
             .as_ref()
-            .filter(|a| a.generation == generation && *a.text == *text)
+            .filter(|a| a.generation == self.generation && *a.text == *text)
             .map(|a| &a.rows)
     }
 
-    /// A worker is resolving `text` in `generation`: its answer will be
+    /// A worker is resolving `text` in this generation: its answer will be
     /// [`Self::current`], so queueing the text again would resolve it twice.
-    fn resolving(&self, text: &[u8], generation: u64) -> bool {
+    fn resolving(&self, text: &[u8]) -> bool {
         self.in_flight
             .as_ref()
-            .is_some_and(|(t, g)| *g == generation && **t == *text)
+            .is_some_and(|(t, g)| *g == self.generation && **t == *text)
     }
 }
 
@@ -146,14 +185,13 @@ impl Lenses {
         let deadline = Instant::now() + self.wait;
         let start = {
             let mut slots = self.slots();
-            let generation = slots.generation;
-            let slot = slots.by_file.entry(file.to_string()).or_default();
+            let slot = slots.entry(file.to_string()).or_default();
             // Asked about again: open, whatever a close said meanwhile.
             slot.closed = false;
-            if let Some(rows) = slot.current(&text, generation) {
+            if let Some(rows) = slot.current(&text) {
                 return Arc::clone(rows);
             }
-            if slot.resolving(&text, generation) {
+            if slot.resolving(&text) {
                 // Its answer will be current: anything still queued is an
                 // older text, which no request wants now.
                 slot.wanted = None;
@@ -169,9 +207,8 @@ impl Lenses {
         }
         let mut slots = self.slots();
         loop {
-            let generation = slots.generation;
-            let slot = slots.by_file.entry(file.to_string()).or_default();
-            if let Some(rows) = slot.current(&text, generation) {
+            let slot = slots.entry(file.to_string()).or_default();
+            if let Some(rows) = slot.current(&text) {
                 return Arc::clone(rows);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -191,17 +228,21 @@ impl Lenses {
         }
     }
 
-    /// Something that can change a listing changed: every file's rows
-    /// resolve again in the background, and the client is told to ask again
-    /// once they land.
-    pub(crate) fn invalidate(&self) {
+    /// Something that can change a listing changed: the rows of every open
+    /// file `scope` holds resolve again in the background, and the client
+    /// is told to ask again once they land. A file outside it keeps its
+    /// answer, and costs no resolution and no refresh.
+    pub(crate) fn invalidate(&self, scope: &Scope) {
+        if scope.is_empty() {
+            return;
+        }
         let mut slots = self.slots();
-        slots.generation += 1;
         let mut start = Vec::new();
-        for (file, slot) in &mut slots.by_file {
-            if slot.closed {
+        for (file, slot) in slots.iter_mut() {
+            if slot.closed || !scope.affects(file) {
                 continue;
             }
+            slot.generation += 1;
             // The newest text this file was asked about: one still waiting,
             // else the one resolving now, else the last answered.
             if slot.wanted.is_none() {
@@ -229,20 +270,20 @@ impl Lenses {
     /// worker is resolving is the worker's to drop when it is done.
     pub(crate) fn forget(&self, file: &str) {
         let mut slots = self.slots();
-        match slots.by_file.get_mut(file) {
+        match slots.get_mut(file) {
             Some(slot) if slot.running => {
                 slot.closed = true;
                 slot.wanted = None;
                 slot.owed = false;
             }
             Some(_) => {
-                slots.by_file.remove(file);
+                slots.remove(file);
             }
             None => {}
         }
     }
 
-    fn slots(&self) -> MutexGuard<'_, Slots> {
+    fn slots(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
         lock(&self.state)
     }
 
@@ -267,7 +308,7 @@ impl Lenses {
     }
 }
 
-fn lock(state: &State) -> MutexGuard<'_, Slots> {
+fn lock(state: &State) -> MutexGuard<'_, HashMap<String, Slot>> {
     // A panic while held leaves at worst a stale answer.
     state
         .slots
@@ -293,12 +334,12 @@ impl Worker {
         loop {
             let (text, generation) = {
                 let mut slots = lock(&self.state);
-                let generation = slots.generation;
                 // Only this worker removes a running slot.
-                let Some(slot) = slots.by_file.get_mut(&self.file) else {
+                let Some(slot) = slots.get_mut(&self.file) else {
                     self.finished = true;
                     return;
                 };
+                let generation = slot.generation;
                 slot.in_flight = slot.wanted.take().map(|t| (t, generation));
                 match &slot.in_flight {
                     Some((text, _)) => (Arc::clone(text), generation),
@@ -306,7 +347,7 @@ impl Worker {
                         slot.running = false;
                         let owed = std::mem::take(&mut slot.owed);
                         if slot.closed {
-                            slots.by_file.remove(&self.file);
+                            slots.remove(&self.file);
                         }
                         self.finished = true;
                         drop(slots);
@@ -333,7 +374,7 @@ impl Worker {
                 }
             };
             let mut slots = lock(&self.state);
-            if let Some(slot) = slots.by_file.get_mut(&self.file) {
+            if let Some(slot) = slots.get_mut(&self.file) {
                 slot.in_flight = None;
                 slot.answer = Some(Answer {
                     text,
@@ -357,7 +398,7 @@ impl Drop for Worker {
             "lsp: a lens worker stopped before finishing: its resolution panicked, or its thread never started"
         );
         let mut slots = lock(&self.state);
-        if let Some(slot) = slots.by_file.get_mut(&self.file) {
+        if let Some(slot) = slots.get_mut(&self.file) {
             slot.running = false;
             if let Some((text, generation)) = slot.in_flight.take() {
                 slot.answer = Some(Answer {
@@ -367,7 +408,7 @@ impl Drop for Worker {
                 });
             }
             if slot.closed {
-                slots.by_file.remove(&self.file);
+                slots.remove(&self.file);
             }
         }
         drop(slots);
@@ -377,7 +418,7 @@ impl Drop for Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::Lenses;
+    use super::{Lenses, Scope, within};
     use hplugin::config::Options;
     use hplugin::driver::DriverSchema;
     use hplugin::function::FunctionRegistry;
@@ -514,7 +555,51 @@ mod tests {
     }
 
     fn slots(lenses: &Lenses) -> usize {
-        lenses.slots().by_file.len()
+        lenses.slots().len()
+    }
+
+    fn everything() -> Scope {
+        let mut scope = Scope::default();
+        scope.everything();
+        scope
+    }
+
+    /// `within` is a path prefix up to a `/`, never a string prefix.
+    #[test]
+    fn within_is_a_path_prefix() {
+        for (file, dir, want) in [
+            ("go/pay/x_test.go", "go/pay", true),
+            ("go/pay/sub/y_test.go", "go/pay", true),
+            ("go/pay/x_test.go", "go", true),
+            ("go/pay/x_test.go", "", true),
+            ("x_test.go", "", true),
+            ("go/pay/x_test.go", "go/pa", false),
+            ("go/pay/x_test.go", "go/pay/sub", false),
+            ("go/payments/x_test.go", "go/pay", false),
+            ("go/pay", "go/pay", false),
+            ("x_test.go", "go", false),
+            ("docs/x.md", "go", false),
+            ("gö/päy/x_test.go", "gö/päy", true),
+            ("gö/päy/x_test.go", "gö/pä", false),
+        ] {
+            assert_eq!(within(file, dir), want, "within({file:?}, {dir:?})");
+        }
+    }
+
+    /// A scope holds the files under the directory each change was in.
+    #[test]
+    fn a_scope_holds_the_files_under_the_changed_directories() {
+        let mut scope = Scope::default();
+        assert!(scope.is_empty());
+        scope.changed("go/pay/sub/y_test.go");
+        scope.changed("docs/x_test.go");
+        scope.changed("docs/z_test.go");
+        assert_eq!(scope.dirs, ["go/pay/sub", "docs"], "deduplicated");
+        assert!(!scope.affects(FILE));
+        assert!(scope.affects("go/pay/sub/a_test.go"));
+        scope.changed("BUILD");
+        assert!(scope.affects(FILE), "the root package owns every file");
+        assert!(everything().affects("any/where.go"));
     }
 
     /// A file closed while its worker resolves is dropped once the worker
@@ -536,7 +621,7 @@ mod tests {
             eventually(|| slots(&lenses) == 0),
             "the closed file's slot outlived its worker"
         );
-        lenses.invalidate();
+        lenses.invalidate(&everything());
         assert_eq!(slots(&lenses), 0);
         assert_eq!(engine.calls(), 1, "a closed file was resolved again");
 
