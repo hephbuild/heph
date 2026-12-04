@@ -3,12 +3,45 @@ use std::sync::Arc;
 
 use clap_complete::engine::ArgValueCompleter;
 
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
+use crate::commands::meta_json::{self, AttachView, DebugView, DocView, ParamView};
 use crate::commands::progress_app::run_engine_command_out;
 use crate::commands::utils::{parse_addr_arg, require_target};
+use crate::engine::spec::EngineTargetSpec;
 use crate::tui::LogSink;
+
+/// What `inspect spec` prints: the engine's spec (`spec`, `provider`) and,
+/// beside it, the meta its provider returned (`doc`, `params`, `attach`,
+/// `debug`), in the shape `heph query --json` gives those fields. The meta
+/// is never part of `spec`: a driver does not see it (I1).
+#[derive(Serialize)]
+struct SpecView<'a> {
+    #[serde(flatten)]
+    spec: &'a EngineTargetSpec,
+    doc: Option<DocView>,
+    params: BTreeMap<String, ParamView>,
+    attach: Vec<AttachView>,
+    debug: Option<DebugView>,
+}
+
+impl<'a> SpecView<'a> {
+    fn new(spec: &'a EngineTargetSpec) -> Self {
+        let meta = spec.meta.as_deref();
+        Self {
+            spec,
+            doc: meta_json::doc(meta),
+            params: meta_json::params(meta),
+            attach: meta_json::attach(meta),
+            debug: meta_json::debug(meta),
+        }
+    }
+}
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
@@ -59,7 +92,7 @@ async fn execute_async(
             // `finalize` prefers those over the returned error and prints on success.
             let res = Arc::clone(&engine).get_spec(rs.clone(), &addr).await;
             crate::commands::errors::finalize(&ctx, &rs, res, None, |spec| {
-                json.print(&*spec, &cancelled)
+                json.print(&SpecView::new(&spec), &cancelled)
             })
             .await
         },

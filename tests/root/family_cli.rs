@@ -15,6 +15,7 @@ const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - b
 /// its `test` has a default. Only `fam` carries the label `ide`.
 const BUILD: &str = r#"
 target(name = "fam", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
+    doc = "Run test\n\nOne test, by name.",
     params = {"test": heph.core.param()}, attach = ["a_test.go"], labels = ["ide"])
 target(name = "dflt", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
     params = {"test": heph.core.param(default = "x")})
@@ -147,4 +148,52 @@ fn a_selection_of_only_families_says_how_to_run_one() {
         "{what}"
     );
     assert!(!stderr.contains("Check the selector"), "{what}");
+}
+
+/// `inspect spec` prints the meta beside the spec, in `query --json`'s shape
+/// for the same fields, and a family's spec with its params unbound; `spec`
+/// itself, what a driver sees, carries none of it (I1).
+#[test]
+fn inspect_spec_prints_meta() {
+    let ws = workspace();
+    let args = ["inspect", "spec", "//p:fam"];
+    let out = run(ws.path(), &args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{what}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect(&what);
+    assert_eq!(
+        doc["doc"],
+        serde_json::json!({"title": "Run test", "body": "One test, by name."}),
+        "{what}"
+    );
+    assert_eq!(
+        doc["params"],
+        serde_json::json!({"test": {"default": null}}),
+        "{what}"
+    );
+    assert_eq!(
+        doc["attach"][0]["files"],
+        serde_json::json!(["a_test.go"]),
+        "{what}"
+    );
+    assert_eq!(doc["debug"], serde_json::Value::Null, "{what}");
+    assert_eq!(doc["provider"], "buildfile", "{what}");
+    assert_eq!(doc["spec"]["driver"], "bash", "{what}");
+    let spec = doc["spec"].to_string();
+    for key in ["\"doc\"", "\"params\"", "\"attach\""] {
+        assert!(!spec.contains(key), "{key} in the spec\n{what}");
+    }
+
+    // A target with no meta: the fields are there, empty.
+    let args = ["inspect", "spec", "//p:dflt"];
+    let out = run(ws.path(), &args);
+    let what = describe(&args, &out);
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect(&what);
+    assert_eq!(doc["doc"], serde_json::Value::Null, "{what}");
+    assert_eq!(doc["attach"], serde_json::json!([]), "{what}");
+    assert_eq!(
+        doc["params"],
+        serde_json::json!({"test": {"default": "x"}}),
+        "{what}"
+    );
 }
