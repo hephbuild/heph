@@ -433,3 +433,61 @@ func TestAllotment(t *testing.T) {
         .context("the Go test checks N and GOMAXPROCS itself")?;
     Ok(())
 }
+
+/// #731: a package selection over a Go library builds what the package has.
+/// The go provider lists `build` for every variant of `//lib` and declines the
+/// ones it will not build; the selection drops those rather than failing on
+/// `target not found`, with fail-fast on and off.
+#[tokio::test]
+async fn package_selection_over_a_library_drops_declined_variants() -> anyhow::Result<()> {
+    use futures::TryStreamExt as _;
+    use heph::engine::{Discovery, OutputMatcher, ResultOptions};
+    use heph::htmatcher::Matcher;
+    use heph::htpkg::PkgBuf;
+
+    require_go!();
+    // The selection builds `//lib`'s lint targets too, which need the govet
+    // built from this tree (see `make_workspace_tree_govet`).
+    let ws = common::make_workspace_tree_govet(fixture("with_dep")?)?;
+    let lib = Matcher::Package(PkgBuf::from("lib"));
+
+    // Not vacuous: the listing holds a `build` that does not resolve.
+    let listed: Vec<heph::htaddr::Addr> = ws
+        .engine
+        .clone()
+        .query(ws.engine.new_state(), &lib, Discovery::Complete)
+        .try_collect()
+        .await?;
+    let existing: Vec<heph::htaddr::Addr> = ws
+        .engine
+        .clone()
+        .query_existing(ws.engine.new_state(), &lib, Discovery::Complete)
+        .try_collect()
+        .await?;
+    assert!(
+        listed
+            .iter()
+            .any(|a| a.name == "build" && !existing.contains(a)),
+        "no declined `build` in //lib's listing: {listed:?}"
+    );
+
+    for fail_fast in [true, false] {
+        let batch = ws
+            .engine
+            .clone()
+            .result(
+                ws.engine.new_state_with_events(fail_fast, None),
+                &lib,
+                OutputMatcher::All,
+                &ResultOptions::default(),
+            )
+            .await?;
+        assert!(
+            batch.errors.is_empty(),
+            "fail_fast={fail_fast}: {:?}",
+            batch.errors
+        );
+        assert_eq!(batch.ok.len(), existing.len(), "fail_fast={fail_fast}");
+    }
+    Ok(())
+}
