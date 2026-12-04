@@ -387,9 +387,12 @@ Test Explorer tree, a QuickPick) without parsing lenses. Not gated by
   (`package`, `name`, `args`), `title`, `doc`, `at` (`kind`: `file`, `line` or
   `symbol`; `line`, `end_line`, `symbol`), `argv` (`argv[0]` the heph
   executable), `cwd`, `entrypoint`, `cached`, `debug` (`protocol`,
-  `port_param`). Every field is present, `null` when unset. **Add-only:** a
-  field may be added, never renamed or removed, and a reader ignores one it
-  does not know.
+  `port_param`). Every field is present, `null` when unset. `title` is the
+  doc's first line (the target's name without a doc), and `doc` is the body
+  alone, the lines after it: `null` when there are none. `port_param` is
+  the param the BUILD file's `debug.port` names. **Add-only:** a field may
+  be added, never renamed or removed, and a reader ignores one it does not
+  know.
 - **Errors:**
   - `InvalidParams` (-32602), answered on the loop before the resolver runs,
     for a URI that is not a local `file:` URI, a path outside the heph root,
