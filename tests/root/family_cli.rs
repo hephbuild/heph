@@ -99,7 +99,8 @@ fn a_refused_param_prints_its_diagnostic() {
         (
             "//p:dflt@goos=linux",
             "//p:dflt@goos=linux: `goos` is not a param of this target; it declares `test`",
-            "heph run --param test=<value> //p:dflt",
+            // `test` has a default, so the command binds nothing.
+            "run it with: heph run //p:dflt\n",
         ),
         (
             "//p:dflt@test=-x",

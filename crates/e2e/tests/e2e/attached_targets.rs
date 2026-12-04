@@ -84,12 +84,18 @@ async fn params_declared_only() -> anyhow::Result<()> {
         .await
         .expect_err("undeclared");
     match param_error(&err) {
-        ParamError::UndeclaredArg { arg, declared, .. } => {
+        ParamError::UndeclaredArg {
+            arg,
+            declared,
+            required,
+            ..
+        } => {
             assert_eq!(arg, "goos");
             assert_eq!(
                 declared.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
                 ["port"]
             );
+            assert!(required.is_empty(), "`port` has a default: {required:?}");
         }
         other => panic!("{other:?}"),
     }

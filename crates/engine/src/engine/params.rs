@@ -47,6 +47,9 @@ pub enum ParamError {
         addr: Addr,
         arg: String,
         declared: Vec<ParamName>,
+        /// The required params (no default) `addr` leaves unbound, sorted:
+        /// what a command that runs the target still has to bind.
+        required: Vec<ParamName>,
     },
     /// The address binds a declared param to a value that is not a
     /// [`ParamValue`]. `error` is said in the text, so it is not also the
@@ -209,6 +212,7 @@ fn check_args(addr: &Addr, meta: &TargetMeta) -> Result<(), ParamError> {
                 addr: addr.clone(),
                 arg: k.clone(),
                 declared: meta.params.keys().cloned().collect(),
+                required: meta.unbound_params(addr),
             });
         }
     }
@@ -384,19 +388,15 @@ pub(crate) fn refused(err: ParamError) -> anyhow::Error {
             addr,
             arg,
             declared,
+            required,
         } => {
-            let mut args = addr.args.clone();
-            args.remove(arg);
-            let bare = Addr::new(addr.package.clone(), addr.name.clone(), args).format();
-            let hints = match declared.first() {
-                Some(first) => vec![Hint::new(
+            let hints = if declared.is_empty() {
+                Vec::new()
+            } else {
+                vec![Hint::new(
                     HintKind::Other,
-                    format!(
-                        "a target that declares params takes only those; bind one: heph run \
-                         --param {first}=<value> {bare}"
-                    ),
-                )],
-                None => Vec::new(),
+                    undeclared_arg_hint(addr, arg, required),
+                )]
             };
             (addr, hints)
         }
@@ -458,6 +458,22 @@ pub(crate) fn refused(err: ParamError) -> anyhow::Error {
     d.restates_source = true;
     d.hints = hints;
     anyhow::Error::new(err).context(d)
+}
+
+/// The command that runs `addr` without its undeclared `arg`: every required
+/// param it leaves unbound as a `--param`, and no optional one (an optional
+/// param is not what the user is missing).
+fn undeclared_arg_hint(addr: &Addr, arg: &str, required: &[ParamName]) -> String {
+    let mut args = addr.args.clone();
+    args.remove(arg);
+    let bare = Addr::new(addr.package.clone(), addr.name.clone(), args).format();
+    let mut cmd = String::from("heph run");
+    for name in required {
+        cmd.push_str(" --param ");
+        cmd.push_str(name.as_str());
+        cmd.push_str("=<value>");
+    }
+    format!("a target that declares params takes only those; run it with: {cmd} {bare}")
 }
 
 /// `addr`'s [`FamilyUnbound`] refusal when `meta` makes it a family `addr`
@@ -811,11 +827,48 @@ mod tests {
         let e = refused(apply(sp, Some(&m), schema).err().expect("undeclared"));
         let d = hplugin::diagnostic::find_diagnostic(&e).expect("diagnostic");
         assert!(
-            d.hints
-                .iter()
-                .any(|h| h.text.ends_with("heph run --param x=<value> //p:t")),
+            d.hints.iter().any(|h| h.text.ends_with(": heph run //p:t")),
             "{:?}",
             d.hints
+        );
+    }
+
+    /// An undeclared arg's hint is the whole command that runs the target:
+    /// every required param the address leaves unbound, and never an
+    /// optional one, which sorts first here (board r1 product-vision 3).
+    #[test]
+    fn undeclared_arg_hint_names_the_required_params() {
+        let m = meta(&[("count", Some("1")), ("r1", None), ("r2", None)]);
+        let hint = |addr: &str| {
+            let e = refused(apply(spec(addr, &[]), Some(&m), schema).err().expect(addr));
+            let d = hplugin::diagnostic::find_diagnostic(&e).expect("diagnostic");
+            d.hints.iter().map(|h| h.text.clone()).collect::<Vec<_>>()
+        };
+        let hints = hint("//p:t@nosuch=1");
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.ends_with(": heph run --param r1=<value> --param r2=<value> //p:t")),
+            "{hints:?}"
+        );
+        assert!(!hints.iter().any(|h| h.contains("count")), "{hints:?}");
+
+        // A required param the address binds is not asked for again.
+        let hints = hint("//p:t@nosuch=1,r2=b");
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.ends_with(": heph run --param r1=<value> //p:t@r2=b")),
+            "{hints:?}"
+        );
+
+        let err = apply(spec("//p:t@nosuch=1", &[]), Some(&m), schema)
+            .err()
+            .expect("undeclared");
+        assert!(
+            matches!(&err, ParamError::UndeclaredArg { required, .. }
+                if required.iter().map(ParamName::as_str).eq(["r1", "r2"])),
+            "{err:?}"
         );
     }
 
