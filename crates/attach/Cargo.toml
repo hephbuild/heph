@@ -13,3 +13,15 @@ wax = "0.7"
 # A pattern is validated by HIR translation, without compiling it.
 regex-syntax = "0.8"
 thiserror = "2.0.21"
+# The scan: one `RegexSet` pass per file, captures on the lines it flags.
+regex = "1.13.2"
+# The scan's bounded caches; `get_or_insert_with` is the single flight.
+quick_cache = "0.7"
+# Content keys: the file's bytes and the pattern set.
+xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
+# `hcore::blocking::run`: the scan runs on the bounded blocking pool.
+hcore = { package = "core", path = "../core" }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync"] }
