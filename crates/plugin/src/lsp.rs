@@ -170,8 +170,10 @@ pub struct RowView {
     target: RowTarget,
     /// The doc's title, or the target's name when it has no doc.
     title: String,
-    /// The doc's body; empty when there is none.
-    doc: String,
+    /// The doc's body: the lines after its title (which is
+    /// [`title`](Self::title)); null when it has none, a one-line doc
+    /// included.
+    doc: Option<String>,
     /// Where in the file the row sits. Display only: the address alone
     /// decides what runs (I9).
     at: RowAt,
@@ -272,7 +274,7 @@ impl From<&Row> for RowView {
             },
             addr: row.addr.clone(),
             title: row.title.to_string(),
-            doc: row.doc.to_string(),
+            doc: (!row.doc.is_empty()).then(|| row.doc.to_string()),
             at,
             argv: row.argv.clone(),
             cwd: row.cwd.to_string_lossy().into_owned(),

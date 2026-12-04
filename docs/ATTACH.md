@@ -227,7 +227,14 @@ explain}`. Each row has `addr`, `target` (`{package, name, args}`), `title`,
 `symbol`), `argv` (ready to exec: `argv[0]` is the heph that answered), `cwd`
 (the workspace root), `entrypoint`, `cached` and `debug` (`{protocol,
 port_param}`). Lines are 1-based, and an unset field is `null`, never
-missing. A refused path prints `null` and exits 1. The fields are listed in
+missing.
+
+A row flattens the target's `doc`: `title` is its first line (the target's
+name when it has no doc), and the row's `doc` is the **body** alone, the
+lines after the title, `null` when there are none (a one-line doc
+included). `heph query` and `heph inspect spec` carry the same doc as
+`{title, body}`. `debug.port_param` is the param the BUILD file's
+`debug.port` names. A refused path prints `null` and exits 1. The fields are listed in
 `heph inspect file --help`; [`JSON_OUTPUT.md`](JSON_OUTPUT.md) has the
 stability rules.
 

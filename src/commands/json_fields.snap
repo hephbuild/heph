@@ -125,7 +125,7 @@ inspect file	rows[].cwd	string	free	default
 inspect file	rows[].debug	object?	free	default
 inspect file	rows[].debug.port_param	string	free	default
 inspect file	rows[].debug.protocol	string	free	default
-inspect file	rows[].doc	string	free	default
+inspect file	rows[].doc	string?	free	default
 inspect file	rows[].entrypoint	bool	free	default
 inspect file	rows[].target	object	free	default
 inspect file	rows[].target.args	{string}	free	default

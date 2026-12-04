@@ -221,8 +221,12 @@ fn inspect_file_text_and_json() {
         serde_json::json!({"kind": "file", "line": null, "end_line": null, "symbol": null})
     );
     assert!(file_row["debug"].is_null());
+    // `doc` is the body, the lines after the title.
     assert_eq!(file_row["title"], "Test package");
     assert_eq!(file_row["doc"], "Every test, cached.");
+    // A one-line doc is a title with no body: `doc` is null, not "".
+    assert_eq!(rows[0]["title"], "Run this file's tests");
+    assert!(rows[0]["doc"].is_null(), "{}", rows[0]);
     assert_eq!(
         file_row["target"],
         serde_json::json!({"package": "p", "name": "test", "args": {}})
