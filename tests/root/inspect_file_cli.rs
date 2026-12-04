@@ -353,7 +353,7 @@ fn inspect_file_text_and_json() {
 
 /// `--explain` names the owners, each candidate's reason, each pattern's
 /// count, and, with entrypoint rows, that their pass is not a CI pass and
-/// the command that reproduces what CI runs.
+/// the cached targets attached to the same file — candidates, not a link.
 #[test]
 fn inspect_file_explain() {
     let ws = workspace();
@@ -373,7 +373,7 @@ fn inspect_file_explain() {
         "  //p:test     attached (1 row)",
         "    2 matches  ^func (Test\\w*)\\(",
         "  5 rows run an entrypoint: in your environment, uncached; a pass there is not a CI pass",
-        "  reproduce what CI runs:  heph run --force //p:test",
+        "  cached targets attached to this file (what CI runs):  heph run --force //p:test",
     ] {
         assert!(text.lines().any(|l| l == line), "`{line}`\n{what}");
     }

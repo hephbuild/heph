@@ -317,13 +317,20 @@ fn render_explain(ft: &FileTargets, explain: &Explain) -> Result<String, std::fm
             "  {entrypoints} row{} run an entrypoint: in your environment, uncached; a pass there is not a CI pass",
             if entrypoints == 1 { "" } else { "s" }
         )?;
-        let mut reproducers: Vec<&Row> = ft.rows.iter().filter(|r| r.cached).collect();
-        reproducers.dedup_by(|a, b| a.addr == b.addr);
-        if reproducers.is_empty() {
-            out.push_str("  no cached target is attached to this file to reproduce them\n");
+        // Only what is attached to the same file and cached: heph knows no
+        // link between an entrypoint and the target CI runs for it, so this
+        // names candidates, never "the" reproducer.
+        let mut cached: Vec<&Row> = ft.rows.iter().filter(|r| r.cached).collect();
+        cached.dedup_by(|a, b| a.addr == b.addr);
+        if cached.is_empty() {
+            out.push_str("  no cached target is attached to this file\n");
         }
-        for r in reproducers {
-            writeln!(out, "  reproduce what CI runs:  {}", shell_command(&r.argv))?;
+        for r in cached {
+            writeln!(
+                out,
+                "  cached targets attached to this file (what CI runs):  {}",
+                shell_command(&r.argv)
+            )?;
         }
     }
     Ok(out)
