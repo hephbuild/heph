@@ -168,6 +168,49 @@ struct ListerView<'a> {
     whole: ListedFacts,
 }
 
+/// What one package's listings say about families, for a walk that skips
+/// them (I2) but reads no other fact: whether [`reconcile_by_name`] is worth
+/// its cost there. Allocation-free, one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FamilyListing {
+    /// Some listing says `family: true`: reconcile to know which addrs it
+    /// covers.
+    Reconcile,
+    /// Every listing says `family: false`, so every reconciled answer would
+    /// too: no candidate here is a family, and nothing needs reconciling.
+    NoFamily,
+    /// No listing says `true`, but one does not say: reconciling could only
+    /// turn some answers into `false`, so each candidate's is unknown and
+    /// the walk asks its spec where it must.
+    Unknown,
+}
+
+impl FamilyListing {
+    pub(crate) fn of(candidates: &[Candidate]) -> Self {
+        let mut all_false = true;
+        for c in candidates {
+            match c.facts.family() {
+                Some(true) => return Self::Reconcile,
+                Some(false) => {}
+                None => all_false = false,
+            }
+        }
+        if all_false {
+            Self::NoFamily
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// The `family` answer for an unreconciled candidate of this package.
+    pub(crate) fn unreconciled(self) -> Option<bool> {
+        match self {
+            Self::NoFamily => Some(false),
+            Self::Reconcile | Self::Unknown => None,
+        }
+    }
+}
+
 /// The selection walk's view of one package's listings: [`reconcile_by_name`],
 /// then one candidate per addr, in first-listed order.
 pub(crate) fn merge_listings(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
@@ -265,9 +308,12 @@ impl Engine {
     ) -> impl Stream<Item = anyhow::Result<(Addr, Option<bool>)>> + 'a {
         // Merging costs a few map entries and a facts clone (reference-count
         // bumps) per candidate, plus an `Addr` clone per candidate for the
-        // selection dedup: only worth it for a walk that will read a fact.
-        let uses_facts =
-            rs.listed_facts_trust().trusts() && (family_facts || m.reads_listed_facts());
+        // selection dedup: only worth it for a walk that will read a fact. A
+        // walk that reads only `family` pays it only in a package where some
+        // listing says `family: true` ([`FamilyListing`]).
+        let trusts = rs.listed_facts_trust().trusts();
+        let reads_facts = trusts && m.reads_listed_facts();
+        let family_facts = trusts && family_facts;
         // A whole-graph selector (`//...` — a `PackagePrefix` rooted at the empty
         // package) enumerates every target, so its final match count is the total
         // graph size. Recorded for telemetry only when the stream is driven to
@@ -377,8 +423,16 @@ impl Engine {
                 // Every provider's listing of a package is in this one scan, so
                 // this is where they are reconciled. Not worth an `Addr` clone
                 // per candidate when the matcher never reads a fact.
-                let facts_usable = uses_facts && !packages_gap && !scan.listing_gap;
+                let complete = !packages_gap && !scan.listing_gap;
+                let family_listing = if complete && family_facts && !reads_facts {
+                    FamilyListing::of(&scan.candidates)
+                } else {
+                    FamilyListing::Unknown
+                };
+                let facts_usable = complete
+                    && (reads_facts || family_listing == FamilyListing::Reconcile);
                 let candidates = if facts_usable {
+                    self.count_listing_merge();
                     merge_listings(scan.candidates)
                 } else {
                     scan.candidates
@@ -388,7 +442,12 @@ impl Engine {
                     let verdict = m.matches_listed(&addr, facts);
                     match verdict {
                         MatchResult::MatchYes => {
-                            if seen.insert(addr.clone()) { yield (addr, facts.family()); }
+                            let family = if facts_usable {
+                                facts.family()
+                            } else {
+                                family_listing.unreconciled()
+                            };
+                            if seen.insert(addr.clone()) { yield (addr, family); }
                         }
                         MatchResult::MatchNo => {}
                         MatchResult::MatchShrug => {
@@ -1030,6 +1089,29 @@ impl Engine {
                 _ => Err(e),
             },
         }
+    }
+}
+
+impl Engine {
+    /// Record one package's listings reconciled by a walk: the witness a
+    /// test reads through [`Engine::listing_merges`]. Nothing outside the
+    /// test build.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(clippy::unused_self, reason = "counts only in the test build")
+    )]
+    pub(crate) fn count_listing_merge(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.listing_merges
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test-only: how many package listings this engine's walks have
+    /// reconciled ([`reconcile_by_name`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn listing_merges(&self) -> u64 {
+        self.listing_merges
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
