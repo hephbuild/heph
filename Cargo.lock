@@ -348,10 +348,16 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 name = "attach"
 version = "0.1.0"
 dependencies = [
+ "core",
  "model",
+ "quick_cache",
+ "regex",
  "regex-syntax",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "wax",
+ "xxhash-rust",
 ]
 
 [[package]]

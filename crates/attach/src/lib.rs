@@ -9,18 +9,31 @@
 //! BUILD evaluation calls it, and so does the engine when it decodes a
 //! plugin's response (I11). It validates patterns without compiling them.
 //!
-//! Pure: no statics, no IO.
+//! Pure: no statics, no IO. The scan ([`Scanner`]) and its caches live here
+//! too, owned by whoever constructs the scanner (the engine).
 
 mod doc;
 mod entry;
 mod path;
 mod pattern;
+mod rows;
+mod scan;
+#[cfg(test)]
+mod scan_tests;
 mod template;
 
 pub use doc::{Doc, DocWarning, MAX_DOC_BYTES, MAX_TITLE_CHARS};
 pub use entry::{AttachDecl, AttachEntry, EntryKind, EntryRule, InvalidAttachEntry};
 pub use path::{AttachGlob, InvalidAttachPath, PathRule};
 pub use pattern::{AttachPattern, InvalidAttachPattern, MAX_PATTERN_LEN, PatternRule};
+pub use rows::{
+    Applied, At, EntryGlobs, EntryRow, Expanded, Row, ScanSkip, expand, patterns, sort_dedup,
+};
+pub use scan::{
+    BINARY_PROBE_BYTES, FileSkip, MAX_LINE_BYTES, MAX_MATCHES, MAX_SCAN_BYTES, Match,
+    PATTERN_SIZE_LIMIT, PatternFailure, PatternInfo, SET_SIZE_LIMIT, Scan, ScanCounters, Scanner,
+    ScannerConfig,
+};
 pub use template::{BindInput, BindTemplate, InvalidBindTemplate, Part, TemplateRule};
 
 use hmodel::htaddr::{
