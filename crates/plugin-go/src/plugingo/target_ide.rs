@@ -1,0 +1,575 @@
+//! What plugin-go attaches to a package's test files: a `doc` and the files
+//! on the cached `test` / `xtest`, and two uncached entrypoint families per
+//! test binary, one per use case, that an editor offers on a test function or
+//! a test file.
+//!
+//! The families take their driver, deps and env from the same
+//! [`TestRunBase`] as the cached runner of their binary, so a lens cannot
+//! drift from what CI runs except in the ways E3 names: an entrypoint runs in
+//! the caller's environment, uncached, and its doc says so.
+//!
+//! The provider opens no source file here. The test name arrives in the
+//! address (`@test=…`), the files come from `go list`, and the pattern that
+//! finds test functions travels in the meta for heph to run.
+
+use crate::plugingo::listed;
+use crate::plugingo::target_test::TestRunBase;
+use anyhow::Context;
+use hcore::htvalue::Value;
+use hmodel::htaddr::Addr;
+use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta, TargetSpec};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// The Go test functions `-test.run` can select: `Test*` and `Fuzz*` taking a
+/// `*testing.T` / `*testing.F`, the name captured. Benchmarks are left out,
+/// since `-test.run` does not run them (O11), and `TestMain(m *testing.M)`
+/// does not match. An approximation of `gen_testmain`'s scanner; where they
+/// differ, the generated testmain fails the run rather than passing it (D16).
+pub(crate) const GO_TEST_PATTERN: &str =
+    r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
+
+/// The one param of every family: the test name, or an alternation of them.
+pub(crate) const TEST_PARAM: &str = "test";
+
+/// The address args every Go run target is listed with: its variant, and the
+/// package that declares it (`VariantRef::to_args`).
+const LISTED_ARGS: &[&str] = &["v", "vp"];
+
+/// The family names, in the order `list` pushes them.
+pub(crate) const IDE_TARGET_NAMES: &[&str] = &["test_run", "test_file", "xtest_run", "xtest_file"];
+
+/// Which of a package's two test binaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestBinary {
+    /// The package's own tests, `TestGoFiles`: `build_test`, run by `test`.
+    Internal,
+    /// The external test package, `XTestGoFiles`: `build_xtest`, run by
+    /// `xtest`.
+    External,
+}
+
+impl TestBinary {
+    /// The cached runner of this binary: what CI runs.
+    pub(crate) fn runner_name(self) -> &'static str {
+        match self {
+            Self::Internal => "test",
+            Self::External => "xtest",
+        }
+    }
+
+    /// The target that links this binary.
+    pub(crate) fn build_name(self) -> &'static str {
+        match self {
+            Self::Internal => "build_test",
+            Self::External => "build_xtest",
+        }
+    }
+}
+
+/// What an editor runs from a test file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UseCase {
+    /// One test function: `{symbol}`.
+    Run,
+    /// Every test function in the file: `{symbols}`, as `a|b|c`.
+    File,
+}
+
+/// The binary and use case of a family name, or `None` for any other name.
+pub(crate) fn ide_target(name: &str) -> Option<(TestBinary, UseCase)> {
+    Some(match name {
+        "test_run" => (TestBinary::Internal, UseCase::Run),
+        "test_file" => (TestBinary::Internal, UseCase::File),
+        "xtest_run" => (TestBinary::External, UseCase::Run),
+        "xtest_file" => (TestBinary::External, UseCase::File),
+        _ => return None,
+    })
+}
+
+/// The entrypoint over `base`'s binary that runs the tests `${param:test}`
+/// names. `run` and `env` are deferrable, so the engine substitutes the
+/// param; the provider never sees a value it has to quote for a shell other
+/// than the `'…'` [`TestRunBase::run`] puts around the filter.
+pub(crate) fn entrypoint_spec(addr: Addr, base: &TestRunBase<'_>) -> TargetSpec {
+    let filter = format!("^(?:${{param:{TEST_PARAM}}})$");
+    let mut config: HashMap<String, Value> = HashMap::from([
+        ("entrypoint".to_string(), Value::Bool(true)),
+        ("args".to_string(), Value::Bool(true)),
+        ("workdir".to_string(), Value::String("sandbox".to_string())),
+        ("run".to_string(), base.run(&["-test.run", &filter], true)),
+        ("deps".to_string(), base.deps()),
+    ]);
+    base.insert_entrypoint_env(&mut config);
+    TargetSpec {
+        addr,
+        driver: base.driver().to_string(),
+        config,
+        labels: listed::owned(listed::IDE),
+        ..Default::default()
+    }
+}
+
+/// The `doc` and file list the cached `test` / `xtest` carry: `files` as one
+/// plain entry, so a test file gets the `▶ Test package` lens.
+pub(crate) fn runner_meta(
+    binary: TestBinary,
+    pkg: &str,
+    files: &[String],
+) -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    let scope = match binary {
+        TestBinary::Internal => format!("Every test in //{pkg}"),
+        TestBinary::External => format!("Every test in //{pkg}'s external test package"),
+    };
+    let doc = format!(
+        "Test package\n\n{scope}, cached. This is what CI runs; a click re-runs it with \
+         --force so you always see a real run."
+    );
+    let attach = attach_entry(files, None)
+        .into_iter()
+        .collect::<Vec<AttachDecl>>();
+    checked(
+        MetaDecl {
+            doc: Some(doc),
+            params: Vec::new(),
+            attach,
+            debug: None,
+            listed_args: listed_args(),
+        },
+        pkg,
+        binary.runner_name(),
+    )
+}
+
+/// The meta of a family: its doc, the required `test` param, and the
+/// pattern entry over `files` that binds it.
+pub(crate) fn entrypoint_meta(
+    binary: TestBinary,
+    use_case: UseCase,
+    pkg: &str,
+    files: &[String],
+) -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    let ci = binary.runner_name();
+    let (doc, bind, name) = match use_case {
+        UseCase::Run => (
+            format!(
+                "Run test\n\nOne test function of //{pkg}, uncached, in your terminal.\n\
+                 Extra flags go after `--`: `-- -test.v -test.count=3`.\n\
+                 Runs in your environment, uncached; CI runs `:{ci}`."
+            ),
+            "{symbol}",
+            "run",
+        ),
+        UseCase::File => (
+            format!(
+                "Run this file's tests\n\nEvery test function declared in the file, uncached, \
+                 in your terminal.\nRuns in your environment, uncached; CI runs `:{ci}`."
+            ),
+            "{symbols}",
+            "file",
+        ),
+    };
+    let attach = attach_entry(files, Some(bind)).into_iter().collect();
+    checked(
+        MetaDecl {
+            doc: Some(doc),
+            params: vec![(TEST_PARAM.to_string(), None)],
+            attach,
+            debug: None,
+            listed_args: listed_args(),
+        },
+        pkg,
+        &format!("{ci}_{name}"),
+    )
+}
+
+/// One entry over the `files` an attach entry accepts as a single file name,
+/// with the test pattern and `bind` when given. `None` when no file is left:
+/// an entry needs one. A name the check would refuse (a `:` wax reserves) or
+/// read as a glob (`[`) is left out rather than failing the target.
+fn attach_entry(files: &[String], bind: Option<&str>) -> Option<AttachDecl> {
+    let files: Vec<String> = files
+        .iter()
+        .filter_map(|f| hattach::AttachGlob::new(f).ok())
+        .filter(hattach::AttachGlob::is_literal)
+        .map(|g| g.as_str().to_owned())
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    Some(match bind {
+        None => AttachDecl {
+            files,
+            ..AttachDecl::default()
+        },
+        Some(template) => AttachDecl {
+            files,
+            line: None,
+            pattern: Some(GO_TEST_PATTERN.to_string()),
+            bind: BTreeMap::from([(TEST_PARAM.to_string(), template.to_string())]),
+        },
+    })
+}
+
+fn listed_args() -> Vec<String> {
+    LISTED_ARGS.iter().map(|a| (*a).to_string()).collect()
+}
+
+/// `decl` through the one check every provider's meta goes through (I11).
+fn checked(decl: MetaDecl, pkg: &str, name: &str) -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    let checked = TargetMeta::check(&decl)
+        .with_context(|| format!("go provider: the meta of //{pkg}:{name}"))?;
+    Ok(checked.meta.map(Arc::new))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugingo::target_test::{TestEnv, test_spec_from};
+    use hplugin::provider::EntryKind;
+
+    fn addr(name: &str, args: &[(&str, &str)]) -> Addr {
+        Addr::new(
+            hmodel::htpkg::PkgBuf::from("go/payments"),
+            name.to_string(),
+            args.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    }
+
+    fn files() -> Vec<String> {
+        vec!["charge_test.go".to_string(), "refund_test.go".to_string()]
+    }
+
+    fn env_with_every_knob() -> TestEnv {
+        TestEnv {
+            env: BTreeMap::from([
+                ("A".to_string(), "env".to_string()),
+                ("B".to_string(), "env".to_string()),
+            ]),
+            runtime_env: BTreeMap::from([
+                ("B".to_string(), "runtime".to_string()),
+                ("C".to_string(), "runtime".to_string()),
+            ]),
+            pass_env: vec!["HOME".to_string()],
+            runtime_pass_env: vec!["PATH".to_string()],
+            pre_run: Vec::new(),
+            runner: None,
+            resources: Some(Value::Map(HashMap::from([(
+                "cpu".to_string(),
+                Value::Int(2),
+            )]))),
+        }
+    }
+
+    fn str_map(pairs: &[(&str, &str)]) -> Value {
+        Value::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), Value::String((*v).to_string())))
+                .collect(),
+        )
+    }
+
+    /// The entrypoint runs the same binary with the same data deps as `:test`,
+    /// in the caller's environment: `env` with `runtime_env` laid over it, and
+    /// nothing exec refuses on an entrypoint.
+    #[test]
+    fn entrypoint_matches_test_but_its_environment() {
+        let query = addr("_data", &[]);
+        let test_env = env_with_every_knob();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let cached = test_spec_from(addr("test", &[("v", "host")]), &base, false);
+        let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base);
+
+        assert_eq!(spec.driver, "exec");
+        assert_eq!(spec.driver, cached.driver);
+        assert_eq!(spec.config.get("deps"), cached.config.get("deps"));
+        assert_eq!(
+            spec.config.get("env"),
+            Some(&str_map(&[
+                ("A", "env"),
+                ("B", "runtime"),
+                ("C", "runtime")
+            ])),
+        );
+        for refused in [
+            "pass_env",
+            "runtime_pass_env",
+            "runtime_env",
+            "runner",
+            "resources",
+            "out",
+            "cache",
+        ] {
+            assert!(
+                !spec.config.contains_key(refused),
+                "{refused} on an entrypoint"
+            );
+        }
+        assert_eq!(spec.config.get("entrypoint"), Some(&Value::Bool(true)));
+        assert_eq!(spec.config.get("args"), Some(&Value::Bool(true)));
+        assert_eq!(
+            spec.config.get("workdir"),
+            Some(&Value::String("sandbox".to_string()))
+        );
+        assert_eq!(
+            spec.config.get("run"),
+            Some(&Value::List(
+                ["./test_binary", "-test.run", "^(?:${param:test})$"]
+                    .into_iter()
+                    .map(|s| Value::String(s.to_string()))
+                    .collect()
+            )),
+        );
+        assert_eq!(spec.labels, vec!["ide".to_string()]);
+    }
+
+    #[test]
+    fn entrypoint_without_env_has_no_env() {
+        let query = addr("_data", &[]);
+        let test_env = TestEnv::default();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base);
+        assert!(!spec.config.contains_key("env"));
+    }
+
+    /// Under a `pre_run`, the entrypoint is bash like `:test`: the package's
+    /// lines, then the binary with the filter single-quoted and the caller's
+    /// args.
+    #[test]
+    fn entrypoint_with_pre_run_is_bash() {
+        let query = addr("_data", &[]);
+        let test_env = TestEnv {
+            pre_run: vec!["export X=1".to_string()],
+            ..TestEnv::default()
+        };
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let cached = test_spec_from(addr("test", &[("v", "host")]), &base, false);
+        let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base);
+        assert_eq!(spec.driver, "bash");
+        assert_eq!(spec.driver, cached.driver);
+        let Some(Value::List(lines)) = spec.config.get("run") else {
+            panic!("run is a list: {:?}", spec.config.get("run"));
+        };
+        let lines: Vec<&str> = lines
+            .iter()
+            .map(|l| match l {
+                Value::String(s) => s.as_str(),
+                other => panic!("run line {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "export X=1",
+                r#"./test_binary -test.run '^(?:${param:test})$' "$@""#
+            ]
+        );
+    }
+
+    fn entry_bind(meta: &TargetMeta) -> Vec<(String, String)> {
+        meta.attach[0]
+            .bind()
+            .iter()
+            .map(|(k, t)| (k.to_string(), t.source().to_string()))
+            .collect()
+    }
+
+    /// Each family is a family over `test`, attached by the test pattern to
+    /// the binary's files, with the doc that names what CI runs instead.
+    #[test]
+    fn entrypoint_meta_per_use_case() {
+        for (binary, use_case, bind, title, ci) in [
+            (
+                TestBinary::Internal,
+                UseCase::Run,
+                "{symbol}",
+                "Run test",
+                ":test",
+            ),
+            (
+                TestBinary::Internal,
+                UseCase::File,
+                "{symbols}",
+                "Run this file's tests",
+                ":test",
+            ),
+            (
+                TestBinary::External,
+                UseCase::Run,
+                "{symbol}",
+                "Run test",
+                ":xtest",
+            ),
+            (
+                TestBinary::External,
+                UseCase::File,
+                "{symbols}",
+                "Run this file's tests",
+                ":xtest",
+            ),
+        ] {
+            let meta = entrypoint_meta(binary, use_case, "go/payments", &files())
+                .expect("checks")
+                .expect("declares");
+            assert!(meta.is_family(), "{binary:?} {use_case:?}");
+            assert_eq!(
+                meta.params.keys().map(|p| p.as_str()).collect::<Vec<_>>(),
+                ["test"]
+            );
+            assert_eq!(
+                meta.listed_args.iter().map(|a| &**a).collect::<Vec<_>>(),
+                ["v", "vp"]
+            );
+            let doc = meta.doc.as_ref().expect("doc");
+            assert_eq!(&**doc.title(), title);
+            assert!(
+                doc.body().ends_with(&format!(
+                    "Runs in your environment, uncached; CI runs `{ci}`."
+                )),
+                "{:?}",
+                doc.body()
+            );
+            assert_eq!(meta.attach.len(), 1);
+            assert!(matches!(meta.attach[0].kind(), EntryKind::Pattern(_)));
+            assert_eq!(
+                meta.attach[0].pattern().map(|p| &**p.source()),
+                Some(GO_TEST_PATTERN)
+            );
+            assert_eq!(entry_bind(&meta), [("test".to_string(), bind.to_string())]);
+            assert_eq!(meta.attach_hint(), files());
+            // What `list` says of the name covers what `get` attaches, so
+            // `heph validate` stays quiet.
+            let name = format!(
+                "{}_{}",
+                binary.runner_name(),
+                match use_case {
+                    UseCase::Run => "run",
+                    UseCase::File => "file",
+                }
+            );
+            let listed = listed::facts(
+                &name,
+                false,
+                listed::ListContext {
+                    stdlib: false,
+                    test_driver: Some("exec"),
+                    ide_entrypoints: true,
+                },
+            );
+            assert_eq!(listed.family(), Some(true));
+            assert!(hattach::hint_covers(
+                listed.attach_hint().expect("hint"),
+                &meta.attach
+            ));
+        }
+    }
+
+    /// The docs are written so the check never has to cut or strip them.
+    #[test]
+    fn docs_need_no_normalizing() {
+        let pkg = "go/a/rather/deep/package/path/under/the/workspace/root";
+        for (binary, use_case) in [
+            (TestBinary::Internal, UseCase::Run),
+            (TestBinary::External, UseCase::File),
+        ] {
+            let decl = |meta: Arc<TargetMeta>| meta.to_decl();
+            let meta = entrypoint_meta(binary, use_case, pkg, &files())
+                .expect("checks")
+                .expect("declares");
+            let checked = TargetMeta::check(&decl(meta)).expect("checks");
+            assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+        }
+        let meta = runner_meta(TestBinary::External, pkg, &files())
+            .expect("checks")
+            .expect("declares");
+        assert!(
+            TargetMeta::check(&meta.to_decl())
+                .expect("checks")
+                .warnings
+                .is_empty()
+        );
+    }
+
+    /// `:test` and `:xtest` carry a doc and their files as one plain entry,
+    /// and stay ordinary targets.
+    #[test]
+    fn runner_meta_attaches_the_files() {
+        for (binary, scope) in [
+            (TestBinary::Internal, "Every test in //go/payments, cached."),
+            (
+                TestBinary::External,
+                "Every test in //go/payments's external test package, cached.",
+            ),
+        ] {
+            let meta = runner_meta(binary, "go/payments", &files())
+                .expect("checks")
+                .expect("declares");
+            assert!(!meta.is_family());
+            assert!(meta.params.is_empty());
+            let doc = meta.doc.as_ref().expect("doc");
+            assert_eq!(&**doc.title(), "Test package");
+            assert!(doc.body().starts_with(scope), "{:?}", doc.body());
+            assert_eq!(meta.attach.len(), 1);
+            assert!(matches!(meta.attach[0].kind(), EntryKind::File));
+            assert!(meta.attach[0].bind().is_empty());
+            assert_eq!(meta.attach_hint(), files());
+        }
+    }
+
+    /// A file name the attach check refuses, or would read as a glob, is left
+    /// out; with none left there is no entry, which the check would refuse
+    /// for having no files.
+    #[test]
+    fn attach_keeps_only_literal_file_names() {
+        let mixed = vec![
+            "a_test.go".to_string(),
+            "b[1]_test.go".to_string(),
+            "c:d_test.go".to_string(),
+            "e*_test.go".to_string(),
+        ];
+        let meta = entrypoint_meta(TestBinary::Internal, UseCase::Run, "p", &mixed)
+            .expect("checks")
+            .expect("declares");
+        assert_eq!(meta.attach_hint(), ["a_test.go"]);
+
+        let none = vec!["b[1]_test.go".to_string()];
+        let meta = entrypoint_meta(TestBinary::Internal, UseCase::Run, "p", &none)
+            .expect("checks")
+            .expect("declares");
+        assert!(meta.attach.is_empty());
+        assert!(meta.is_family(), "still a family without an entry");
+        let meta = runner_meta(TestBinary::Internal, "p", &none)
+            .expect("checks")
+            .expect("declares: the doc");
+        assert!(meta.attach.is_empty());
+    }
+
+    #[test]
+    fn ide_target_names_round_trip() {
+        for name in IDE_TARGET_NAMES {
+            let (binary, use_case) = ide_target(name).expect("a family name");
+            let suffix = match use_case {
+                UseCase::Run => "run",
+                UseCase::File => "file",
+            };
+            assert_eq!(*name, format!("{}_{suffix}", binary.runner_name()));
+        }
+        assert_eq!(ide_target("test"), None);
+        assert_eq!(ide_target("test_race"), None);
+    }
+}

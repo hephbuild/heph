@@ -218,34 +218,14 @@ pub fn build_test_spec(
     })
 }
 
-/// The `test` target: runs the linked test binary.
-///
-/// `data_query_addr` is a `@heph/query` addr selecting sibling targets labeled
-/// `go_test_data`. The engine expands the query lazily, so this provider does
-/// not need to scan the package itself.
+/// The `test` target: runs the linked test binary, over a [`TestRunBase`] the
+/// caller shares with the binary's IDE entrypoints.
 ///
 /// `test_env.pre_run` carries shell lines from the package's
 /// `test = {"pre_run": [...]}` provider state. When empty, the target uses the
 /// `exec` driver and runs the test binary as a literal argv. When non-empty, it
 /// switches to the `bash` driver so the `pre_run` lines execute (as shell)
 /// before the test binary.
-pub fn test_spec(
-    addr: Addr,
-    build_test_addr: Addr,
-    data_query_addr: &Addr,
-    test_env: &TestEnv,
-    race: bool,
-) -> TargetSpec {
-    let base = TestRunBase {
-        build_test_addr,
-        data_query_addr,
-        test_env,
-    };
-    test_spec_from(addr, &base, race)
-}
-
-/// [`test_spec`] over a [`TestRunBase`] the caller shares with the binary's
-/// IDE entrypoints.
 pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetSpec {
     let mut config: HashMap<String, Value> = HashMap::new();
     config.insert("run".to_string(), base.run(&["-test.v"], false));
@@ -381,6 +361,25 @@ impl TestRunBase<'_> {
                 str_list_value(&test_env.runtime_pass_env),
             );
         }
+    }
+
+    /// The same env for an entrypoint, which runs in the caller's environment
+    /// and is never hashed: `env` with `runtime_env` laid over it, in one
+    /// `env`. `pass_env` and `runtime_pass_env` are dropped, since the caller's
+    /// whole environment is already there (E3); exec refuses both on an
+    /// entrypoint, as it does `runtime_env`, `runner` and `resources`.
+    pub fn insert_entrypoint_env(&self, config: &mut HashMap<String, Value>) {
+        let test_env = self.test_env;
+        if test_env.env.is_empty() && test_env.runtime_env.is_empty() {
+            return;
+        }
+        let merged: HashMap<String, Value> = test_env
+            .env
+            .iter()
+            .chain(&test_env.runtime_env)
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        config.insert("env".to_string(), Value::Map(merged));
     }
 }
 
@@ -834,6 +833,22 @@ mod tests {
 
     fn query_addr(pkg: &str) -> Addr {
         hplugin_query::pluginquery::query_addr(&format!("//{pkg} && label(go_test_data)"), "", &[])
+    }
+
+    /// [`test_spec_from`] over a base built from its parts.
+    fn test_spec(
+        addr: Addr,
+        build_test_addr: Addr,
+        data_query_addr: &Addr,
+        test_env: &TestEnv,
+        race: bool,
+    ) -> TargetSpec {
+        let base = TestRunBase {
+            build_test_addr,
+            data_query_addr,
+            test_env,
+        };
+        test_spec_from(addr, &base, race)
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::plugingo::pkg_analysis::{
 };
 use crate::plugingo::target_bin;
 use crate::plugingo::target_golist;
+use crate::plugingo::target_ide::{self, TestBinary};
 use crate::plugingo::target_lib;
 use crate::plugingo::target_modfiles;
 use crate::plugingo::target_std;
@@ -980,6 +981,12 @@ impl ProviderInner {
                 Some(k) => k,
                 None => return empty(),
             };
+            let cx = list_context(
+                &kind,
+                &req.states,
+                req.package.as_str(),
+                self.runner.is_some(),
+            );
 
             // A first-party package inside a skipped subtree lists nothing —
             // mirroring what the package walk (`collect_go_packages`) prunes.
@@ -1136,6 +1143,12 @@ impl ProviderInner {
                                 "xtest_race",
                             ],
                         );
+                        // The IDE entrypoint families, host variants only
+                        // like the runners they stand beside. Only where an
+                        // entrypoint can run: no runner on the tests.
+                        if cx.ide_entrypoints {
+                            push_names(&mut addrs, target_ide::IDE_TARGET_NAMES);
+                        }
                     }
                 }
             }
@@ -1144,7 +1157,6 @@ impl ProviderInner {
             // selector decides from here without a `_golist` per candidate. A
             // handful of distinct (name, bare) pairs across every variant:
             // build each once and share its `Arc`s.
-            let cx = list_context(&kind, &req.states, req.package.as_str());
             let mut known: Vec<((String, bool), ListedFacts)> = Vec::new();
             let responses: Vec<anyhow::Result<ListResponse>> = addrs
                 .into_iter()
@@ -1257,6 +1269,11 @@ const TEST_TARGET_NAMES: &[&str] = &[
     "xtest",
     "test_race",
     "xtest_race",
+    // The IDE entrypoint families (`target_ide::IDE_TARGET_NAMES`).
+    "test_run",
+    "test_file",
+    "xtest_run",
+    "xtest_file",
     "build_test",
     "build_xtest",
     "build_test_lib",
@@ -1339,9 +1356,11 @@ fn is_entry_target_name(name: &str) -> bool {
 /// **Runnable** test target names — the ones that execute the built test binary
 /// (as opposed to `build_test`/`build_xtest`, which only cross-compile it). Only
 /// these are gated to the host `goos`/`goarch` in `list`, since a test binary
-/// built for another platform can't run here.
+/// built for another platform can't run here. The IDE entrypoints run the
+/// same binary, so they are gated the same way.
 fn is_run_test_target_name(name: &str) -> bool {
     matches!(name, "test" | "xtest" | "test_race" | "xtest_race")
+        || target_ide::ide_target(name).is_some()
 }
 
 /// Workspace-relative go.mod directory of a decoded package (`""` for a root
@@ -1606,13 +1625,22 @@ fn applicable_states<'a>(states: &'a [State], addr_pkg: &str, key: &str) -> Vec<
 /// What `list` knows about a package's names before `_golist`. The test driver
 /// follows the chain's `pre_run`, read the way `get` reads it; a chain whose
 /// `test` state does not parse leaves it unknown, so `get` reports that error
-/// rather than `list`.
-fn list_context(kind: &GoPackageKind, states: &[State], pkg: &str) -> listed::ListContext {
+/// rather than `list`. The IDE entrypoints list only when the chain parses
+/// and no runner applies to the package's tests: neither the chain's nor the
+/// plugin's (`provider_runner`), which `apply_runner` would put on them.
+fn list_context(
+    kind: &GoPackageKind,
+    states: &[State],
+    pkg: &str,
+    provider_runner: bool,
+) -> listed::ListContext {
+    let test_env = pick_test_env(states, pkg).ok();
     listed::ListContext {
         stdlib: matches!(kind, GoPackageKind::Stdlib { .. }),
-        test_driver: pick_test_env(states, pkg)
-            .ok()
+        test_driver: test_env
+            .as_ref()
             .map(|env| listed::test_driver(!env.pre_run.is_empty())),
+        ide_entrypoints: !provider_runner && test_env.is_some_and(|env| env.runner.is_none()),
     }
 }
 
@@ -2278,12 +2306,13 @@ impl ProviderInner {
         // `heph tool gc` reclaims an entry only when its addr is not found — an
         // error makes it skip the entry, keeping it forever. (The host-keyed
         // toolchain/govet targets, which do carry `goos`/`goarch`, are handled
-        // earlier and never reach here.)
-        if let Some(bad) = addr
-            .args
-            .keys()
-            .find(|k| !matches!(k.as_str(), "v" | "vp" | factors::RACE_ARG))
-        {
+        // earlier and never reach here.) An IDE entrypoint also takes its
+        // `test` param, which the engine checks and substitutes after `get`.
+        let is_family = target_ide::ide_target(&addr.name).is_some();
+        if let Some(bad) = addr.args.keys().find(|k| {
+            !(matches!(k.as_str(), "v" | "vp" | factors::RACE_ARG)
+                || (is_family && k.as_str() == target_ide::TEST_PARAM))
+        }) {
             tracing::debug!(
                 addr = %addr.format(),
                 arg = %bad,
@@ -2980,50 +3009,63 @@ impl ProviderInner {
                 );
                 Ok(GetResponse::new(spec))
             }
-            // Run the INTERNAL test bin.
-            "test" => {
-                if pkg.test_go_files.is_empty() {
+            // Run the INTERNAL (test) or EXTERNAL (xtest) test bin: the cached
+            // runner CI runs, and the IDE entrypoint families over the same
+            // binary, all from one `TestRunBase` (E3).
+            name => {
+                let (binary, use_case) = match (name, target_ide::ide_target(name)) {
+                    ("test", _) => (TestBinary::Internal, None),
+                    ("xtest", _) => (TestBinary::External, None),
+                    (_, Some((binary, use_case))) => (binary, Some(use_case)),
+                    // `embed` / `embed_test` / `embed_xtest` targets are gone —
+                    // the `go_compile` driver resolves the embedcfg in-process.
+                    // They are also out of `is_known_go_target_name`, so those
+                    // names now decline before the `_golist` resolve rather
+                    // than paying for one to land here.
+                    _ => return Err(GetError::NotFound),
+                };
+                let files = match binary {
+                    TestBinary::Internal => &pkg.test_go_files,
+                    TestBinary::External => &pkg.xtest_go_files,
+                };
+                if files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                let build_test_addr = self.make_addr_with_name(&addr.package, "build_test", &vref);
-                let data_query_addr = go_test_data_query_addr(addr.package.as_str());
-                let test_env =
-                    pick_test_env(&req.states, addr.package.as_str()).map_err(GetError::Other)?;
-                check_test_resources(&test_env, addr).map_err(GetError::Other)?;
-                let spec = target_test::test_spec(
-                    addr.clone(),
-                    build_test_addr,
-                    &data_query_addr,
-                    &test_env,
-                    factors.race,
-                );
-                Ok(GetResponse::new(spec))
-            }
-            // Run the EXTERNAL (xtest) test bin.
-            "xtest" => {
-                if pkg.xtest_go_files.is_empty() {
+                let pkg_path = addr.package.as_str();
+                let test_env = pick_test_env(&req.states, pkg_path).map_err(GetError::Other)?;
+                let data_query_addr = go_test_data_query_addr(pkg_path);
+                let base = target_test::TestRunBase {
+                    build_test_addr: self.make_addr_with_name(
+                        &addr.package,
+                        binary.build_name(),
+                        &vref,
+                    ),
+                    data_query_addr: &data_query_addr,
+                    test_env: &test_env,
+                };
+                let Some(use_case) = use_case else {
+                    check_test_resources(&test_env, addr).map_err(GetError::Other)?;
+                    let spec = target_test::test_spec_from(addr.clone(), &base, factors.race);
+                    // A race run carries no meta: the lenses run the ordinary
+                    // binary, and `▶ Test package` is the ordinary suite.
+                    let meta = if factors.race {
+                        None
+                    } else {
+                        target_ide::runner_meta(binary, pkg_path, files).map_err(GetError::Other)?
+                    };
+                    return Ok(GetResponse::with_meta(spec, meta));
+                };
+                // An entrypoint refuses `runner`, so under one (the package's
+                // or the plugin's) the package has only the cached runner
+                // (example 8). `list` does not list these either.
+                if test_env.runner.is_some() || self.runner.is_some() {
                     return Err(GetError::NotFound);
                 }
-                let build_xtest_addr =
-                    self.make_addr_with_name(&addr.package, "build_xtest", &vref);
-                let data_query_addr = go_test_data_query_addr(addr.package.as_str());
-                let test_env =
-                    pick_test_env(&req.states, addr.package.as_str()).map_err(GetError::Other)?;
-                check_test_resources(&test_env, addr).map_err(GetError::Other)?;
-                let spec = target_test::test_spec(
-                    addr.clone(),
-                    build_xtest_addr,
-                    &data_query_addr,
-                    &test_env,
-                    factors.race,
-                );
-                Ok(GetResponse::new(spec))
+                let spec = target_ide::entrypoint_spec(addr.clone(), &base);
+                let meta = target_ide::entrypoint_meta(binary, use_case, pkg_path, files)
+                    .map_err(GetError::Other)?;
+                Ok(GetResponse::with_meta(spec, meta))
             }
-            // `embed` / `embed_test` / `embed_xtest` targets are gone — the
-            // `go_compile` driver resolves the embedcfg in-process. They are also
-            // out of `is_known_go_target_name`, so those names now decline before
-            // the `_golist` resolve rather than paying for one to land here.
-            _ => Err(GetError::NotFound),
         }
     }
 
@@ -7867,8 +7909,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "foo",
             vec![("skip", Value::Bool(true))],
         )];
-        let cx = list_context(&kind, &bad, "foo");
+        let cx = list_context(&kind, &bad, "foo", false);
         assert_eq!(cx.test_driver, None);
+        assert!(!cx.ide_entrypoints, "a chain get rejects lists no family");
         assert_eq!(listed::facts("test", false, cx).driver(), None);
         // The labels are still known: only the driver depended on the state.
         assert_eq!(
@@ -7884,10 +7927,34 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             )],
         )];
         assert_eq!(
-            list_context(&kind, &pre_run, "foo").test_driver,
+            list_context(&kind, &pre_run, "foo", false).test_driver,
             Some("bash")
         );
-        assert_eq!(list_context(&kind, &[], "foo").test_driver, Some("exec"));
+        assert!(list_context(&kind, &pre_run, "foo", false).ide_entrypoints);
+        assert_eq!(
+            list_context(&kind, &[], "foo", false).test_driver,
+            Some("exec")
+        );
+    }
+
+    /// Example 8: a runner on the package's tests, the chain's or the
+    /// plugin's, lists no IDE entrypoint, since an entrypoint refuses
+    /// `runner`.
+    #[test]
+    fn a_test_runner_lists_no_ide_entrypoints() {
+        let kind = GoPackageKind::FirstParty {
+            module_root: PathBuf::from("m"),
+            module_path: "example.com/m".to_string(),
+            import_path: "example.com/m/foo".to_string(),
+            src_dir: PathBuf::from("m/foo"),
+        };
+        let runner = vec![state_with_test_map(
+            "foo",
+            vec![("runner", Value::String("//tools:env".to_string()))],
+        )];
+        assert!(!list_context(&kind, &runner, "foo", false).ide_entrypoints);
+        assert!(!list_context(&kind, &[], "foo", true).ide_entrypoints);
+        assert!(list_context(&kind, &[], "foo", false).ide_entrypoints);
     }
 
     #[test]

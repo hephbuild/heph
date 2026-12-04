@@ -17,6 +17,13 @@ pub(crate) const TEST: &[&str] = &["test", "go-test"];
 /// The race runners. Deliberately *not* [`TEST`]: `label(test)` keeps meaning
 /// the ordinary suite, and a race build is several times slower.
 pub(crate) const TEST_RACE: &[&str] = &["test-race", "go-test-race"];
+/// The IDE entrypoint families (`test_run`, `test_file`, and their `xtest_`
+/// twins). Not [`TEST`]: they are uncached and run in the caller's
+/// environment, so `label(test)` must not reach them.
+pub(crate) const IDE: &[&str] = &["ide"];
+/// The attach hint of every target attached to a test binary's files: a glob
+/// over the names `go list` reports, which all end in `_test.go`.
+pub(crate) const TEST_FILES_HINT: &[&str] = &["*_test.go"];
 /// The lint fixer owns the plain labels, plus `fix`.
 pub(crate) const LINT: &[&str] = &["go-lint", "lint", "fix"];
 /// The read-only lint checker.
@@ -59,6 +66,10 @@ pub(crate) struct ListContext {
     /// package's state chain, or `None` when the chain's `test` state does not
     /// parse (the entry then takes the resolve-the-spec path).
     pub(crate) test_driver: Option<&'static str>,
+    /// Whether the package gets the IDE entrypoint families: its `test` state
+    /// parses and no runner applies to its tests, neither the state's nor the
+    /// plugin's, since an entrypoint refuses `runner` (example 8).
+    pub(crate) ide_entrypoints: bool,
 }
 
 /// The driver a test run gets: `bash` when the chain sets a `pre_run`, so its
@@ -82,27 +93,50 @@ pub(crate) fn test_driver(has_pre_run: bool) -> &'static str {
 /// def by `go_listed_facts_equal_spec_and_def`; a name it cannot reach
 /// (`download`, only listed at a third-party module root) stays unknown.
 pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
-    let (labels, driver, has_codegen): (&[&str], Option<&str>, Option<bool>) = match name {
-        "_golist" => (&[], Some(DRIVER_GOLIST), Some(false)),
-        "build_lib" if cx.stdlib => (BUILD, Some(DRIVER_BASH), Some(false)),
-        "build_lib" => (BUILD, Some(DRIVER_COMPILE), Some(false)),
-        "build" if bare => (&[], Some(hbuiltins::plugingroup::DRIVER_NAME), Some(false)),
-        "build" | "build_test" | "build_xtest" => (&[], Some(DRIVER_LINK), Some(false)),
-        "test" | "xtest" => (TEST, cx.test_driver, Some(false)),
-        "test_race" | "xtest_race" => (TEST_RACE, cx.test_driver, Some(false)),
+    // The attach hint and whether the name is a family: only the test
+    // runners are attached to files (`target_ide`), and only the IDE
+    // entrypoints are families.
+    type Target<'a> = (&'a [&'a str], Option<&'a str>, Option<bool>);
+    type Attached = (&'static [&'static str], bool);
+    const NOT_ATTACHED: Attached = (&[], false);
+    let ((labels, driver, has_codegen), (hint, family)): (Target<'_>, Attached) = match name {
+        "_golist" => ((&[], Some(DRIVER_GOLIST), Some(false)), NOT_ATTACHED),
+        "build_lib" if cx.stdlib => ((BUILD, Some(DRIVER_BASH), Some(false)), NOT_ATTACHED),
+        "build_lib" => ((BUILD, Some(DRIVER_COMPILE), Some(false)), NOT_ATTACHED),
+        "build" if bare => (
+            (&[], Some(hbuiltins::plugingroup::DRIVER_NAME), Some(false)),
+            NOT_ATTACHED,
+        ),
+        "build" | "build_test" | "build_xtest" => {
+            ((&[], Some(DRIVER_LINK), Some(false)), NOT_ATTACHED)
+        }
+        "test" | "xtest" => (
+            (TEST, cx.test_driver, Some(false)),
+            (TEST_FILES_HINT, false),
+        ),
+        // A race run carries no meta: the lenses run the ordinary binary.
+        "test_race" | "xtest_race" => ((TEST_RACE, cx.test_driver, Some(false)), NOT_ATTACHED),
+        "test_run" | "test_file" | "xtest_run" | "xtest_file" => {
+            ((IDE, cx.test_driver, Some(false)), (TEST_FILES_HINT, true))
+        }
         // `format` and `lint` write the package's Go files in place, and only
         // `_golist` knows which files those are: codegen stays unknown.
-        "lint" => (LINT, Some(DRIVER_LINT_FIX), None),
-        "lint-check" => (LINT_CHECK, Some(DRIVER_LINT_GATE), Some(false)),
-        "format" => (FORMAT, Some(DRIVER_FORMAT), None),
-        "format-check" => (FORMAT_CHECK, Some(DRIVER_FORMAT_CHECK), Some(false)),
+        "lint" => ((LINT, Some(DRIVER_LINT_FIX), None), NOT_ATTACHED),
+        "lint-check" => (
+            (LINT_CHECK, Some(DRIVER_LINT_GATE), Some(false)),
+            NOT_ATTACHED,
+        ),
+        "format" => ((FORMAT, Some(DRIVER_FORMAT), None), NOT_ATTACHED),
+        "format-check" => (
+            (FORMAT_CHECK, Some(DRIVER_FORMAT_CHECK), Some(false)),
+            NOT_ATTACHED,
+        ),
         _ => return ListedFacts::default(),
     };
-    // `get` never answers meta: no go target is a family or attached to a file.
     let mut facts = ListedFacts::default()
         .with_labels(labels.iter().copied())
-        .with_attach_hint(std::iter::empty::<String>())
-        .with_family(false);
+        .with_attach_hint(hint.iter().copied())
+        .with_family(family);
     if let Some(driver) = driver {
         facts = facts.with_driver(driver);
     }
@@ -129,45 +163,53 @@ mod tests {
             Option<&'static [&'static str]>,
             Option<&'static str>,
             Option<bool>,
+            &'static [&'static str],
+            bool,
         );
         let none: &'static [&'static str] = &[];
+        let hint = TEST_FILES_HINT;
         #[rustfmt::skip]
         let table: &[Row] = &[
-            // name, bare, stdlib, test_driver => labels, driver, has_codegen
-            ("_golist", true, false, None, Some(none), Some("go.golist"), Some(false)),
-            ("build_lib", true, false, None, Some(BUILD), Some("go.compile"), Some(false)),
-            ("build_lib", true, true, None, Some(BUILD), Some("bash"), Some(false)),
-            ("build", true, false, None, Some(none), Some("group"), Some(false)),
-            ("build", false, false, None, Some(none), Some("go.link"), Some(false)),
-            ("build_test", true, false, None, Some(none), Some("go.link"), Some(false)),
-            ("build_xtest", false, false, None, Some(none), Some("go.link"), Some(false)),
-            ("test", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false)),
-            ("test", false, false, Some("bash"), Some(TEST), Some("bash"), Some(false)),
-            ("test", true, false, None, Some(TEST), None, Some(false)),
-            ("xtest", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false)),
-            ("test_race", true, false, Some("exec"), Some(TEST_RACE), Some("exec"), Some(false)),
-            ("xtest_race", true, false, Some("bash"), Some(TEST_RACE), Some("bash"), Some(false)),
-            ("lint", true, false, None, Some(LINT), Some("go.lint_fix"), None),
-            ("lint-check", true, false, None, Some(LINT_CHECK), Some("go.lint_gate"), Some(false)),
-            ("format", true, false, None, Some(FORMAT), Some("go.format"), None),
-            ("format-check", true, false, None, Some(FORMAT_CHECK), Some("go.format_check"), Some(false)),
-            ("download", true, false, None, None, None, None),
+            // name, bare, stdlib, test_driver => labels, driver, has_codegen, attach_hint, family
+            ("_golist", true, false, None, Some(none), Some("go.golist"), Some(false), none, false),
+            ("build_lib", true, false, None, Some(BUILD), Some("go.compile"), Some(false), none, false),
+            ("build_lib", true, true, None, Some(BUILD), Some("bash"), Some(false), none, false),
+            ("build", true, false, None, Some(none), Some("group"), Some(false), none, false),
+            ("build", false, false, None, Some(none), Some("go.link"), Some(false), none, false),
+            ("build_test", true, false, None, Some(none), Some("go.link"), Some(false), none, false),
+            ("build_xtest", false, false, None, Some(none), Some("go.link"), Some(false), none, false),
+            ("test", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false), hint, false),
+            ("test", false, false, Some("bash"), Some(TEST), Some("bash"), Some(false), hint, false),
+            ("test", true, false, None, Some(TEST), None, Some(false), hint, false),
+            ("xtest", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false), hint, false),
+            ("test_race", true, false, Some("exec"), Some(TEST_RACE), Some("exec"), Some(false), none, false),
+            ("xtest_race", true, false, Some("bash"), Some(TEST_RACE), Some("bash"), Some(false), none, false),
+            ("test_run", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
+            ("test_file", false, false, Some("bash"), Some(IDE), Some("bash"), Some(false), hint, true),
+            ("xtest_run", false, false, Some("bash"), Some(IDE), Some("bash"), Some(false), hint, true),
+            ("xtest_file", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
+            ("lint", true, false, None, Some(LINT), Some("go.lint_fix"), None, none, false),
+            ("lint-check", true, false, None, Some(LINT_CHECK), Some("go.lint_gate"), Some(false), none, false),
+            ("format", true, false, None, Some(FORMAT), Some("go.format"), None, none, false),
+            ("format-check", true, false, None, Some(FORMAT_CHECK), Some("go.format_check"), Some(false), none, false),
+            ("download", true, false, None, None, None, None, none, false),
         ];
-        for &(name, bare, stdlib, test_driver, labels, driver, has_codegen) in table {
+        for &(name, bare, stdlib, test_driver, labels, driver, has_codegen, hint, family) in table {
             let got = facts(
                 name,
                 bare,
                 ListContext {
                     stdlib,
                     test_driver,
+                    ide_entrypoints: true,
                 },
             );
             let mut want = ListedFacts::default();
             if let Some(labels) = labels {
                 want = want
                     .with_labels(labels.iter().copied())
-                    .with_attach_hint(std::iter::empty::<String>())
-                    .with_family(false);
+                    .with_attach_hint(hint.iter().copied())
+                    .with_family(family);
             }
             if let Some(driver) = driver {
                 want = want.with_driver(driver);

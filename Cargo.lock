@@ -5450,6 +5450,7 @@ dependencies = [
  "anyhow",
  "async-recursion",
  "async-trait",
+ "attach",
  "borsh",
  "builtins",
  "core",
