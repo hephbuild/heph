@@ -11,7 +11,7 @@ use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
     TargetSpec,
 };
-use crate::engine::query::{Candidate, reconcile_by_name};
+use crate::engine::query::{Candidate, FamilyListing, names_outright, reconcile_by_name};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::spec::EngineTargetSpec;
 use async_recursion::async_recursion;
@@ -516,7 +516,17 @@ impl ProviderExecutor for EngineProviderExecutor {
             // provider-minor, in list order, duplicates included, because that
             // sequence is folded in order into the consumer's def hash. No trust
             // marker joins the hash — the dep list already is in it.
-            let trusted = rs.listed_facts_trust().trusts() && m.reads_listed_facts();
+            //
+            // A family (I2) the matcher does not name outright is no dep: it
+            // is skipped as every multi-target selection skips one, on its
+            // listed `family` fact when that is trusted and known, else on its
+            // spec's meta. Like a listed No, a listed `family: true` only
+            // removes from the dep set; a wrong `false` keeps a family, whose
+            // build then refuses with `FamilyUnbound`. Listings are reconciled
+            // for that fact only in a package where one says `true`
+            // ([`FamilyListing`]).
+            let trusts = rs.listed_facts_trust().trusts();
+            let trusted = trusts && m.reads_listed_facts();
             let mut result = Vec::new();
             loop {
                 let mut candidates = match per_pkg.next().await {
@@ -533,7 +543,14 @@ impl ProviderExecutor for EngineProviderExecutor {
                         return Err(e);
                     }
                 };
-                if trusted {
+                let family_listing = if trusts && !trusted {
+                    FamilyListing::of(&candidates)
+                } else {
+                    FamilyListing::Unknown
+                };
+                let reconciled = trusted || family_listing == FamilyListing::Reconcile;
+                if reconciled {
+                    engine.count_listing_merge();
                     reconcile_by_name(&mut candidates);
                 }
                 for Candidate { addr, facts, .. } in candidates {
@@ -544,7 +561,25 @@ impl ProviderExecutor for EngineProviderExecutor {
                     };
                     match verdict {
                         MatchResult::MatchYes if by_addr == MatchResult::MatchYes => {
-                            result.push(addr)
+                            let listed_family = if reconciled {
+                                facts.family()
+                            } else {
+                                family_listing.unreconciled()
+                            };
+                            let family =
+                                names_outright(m, &addr).then_some(false).or(listed_family);
+                            let family = match family {
+                                Some(family) => family,
+                                None => spec_is_family(&engine, &rs, &addr).await,
+                            };
+                            if family {
+                                tracing::debug!(
+                                    addr = %addr.format(),
+                                    "a family: skipped by a query target"
+                                );
+                            } else {
+                                result.push(addr);
+                            }
                         }
                         MatchResult::MatchNo => {}
                         // A listed Yes or a shrug: resolve.
@@ -594,18 +629,21 @@ async fn resolved_match(
         Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
         Err(e) => return Err(e),
     };
+    let family = spec
+        .meta
+        .as_deref()
+        .is_some_and(hplugin::provider::TargetMeta::is_family);
+    // A family the matcher does not name outright is no dep (I2), whatever
+    // its spec matches.
+    if family && !names_outright(m, addr) {
+        tracing::debug!(addr = %addr.format(), "a family: skipped by a query target");
+        return Ok(false);
+    }
     match crate::engine::matcher_spec::match_spec(m, &spec) {
         MatchResult::MatchYes => Ok(true),
         MatchResult::MatchNo => Ok(false),
         // A family has no def to decide on (I2), as in `Engine::query`.
-        MatchResult::MatchShrug
-            if spec
-                .meta
-                .as_deref()
-                .is_some_and(hplugin::provider::TargetMeta::is_family) =>
-        {
-            Ok(false)
-        }
+        MatchResult::MatchShrug if family => Ok(false),
         MatchResult::MatchShrug => {
             let def = match Arc::clone(engine).get_def(spec_rs, addr).await {
                 Ok(def) => def,
@@ -617,6 +655,29 @@ async fn resolved_match(
                 crate::engine::matcher_target::match_target(m, &spec, &def.target_def)
                     == MatchResult::MatchYes,
             )
+        }
+    }
+}
+
+/// Whether a query-target candidate its addr selected is a family, when no
+/// listed fact said: its spec's meta, resolved speculatively as
+/// [`resolved_match`] does. A candidate that does not resolve here (one
+/// never there, a cycle back to the caller, any failure) is no family: it
+/// stays in the dep set as it did before families, and its build reports
+/// whatever is wrong with it.
+async fn spec_is_family(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) -> bool {
+    match Arc::clone(engine).get_spec(rs.speculative(), addr).await {
+        Ok(spec) => spec
+            .meta
+            .as_deref()
+            .is_some_and(hplugin::provider::TargetMeta::is_family),
+        Err(e) => {
+            tracing::debug!(
+                addr = %addr.format(),
+                error = %e,
+                "query target candidate did not resolve; kept, not a family"
+            );
+            false
         }
     }
 }
