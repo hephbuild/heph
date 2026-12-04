@@ -5145,6 +5145,51 @@ fn lsp_listing_invalidation() {
     assert_eq!(lsp.attached.invalidated().len(), 1 + changes.len());
 }
 
+/// A change resolves again only the open files under the directory it was
+/// in, whose owners are the packages it can change: a file created in
+/// another directory, a sibling sharing a name prefix, or a subdirectory
+/// reaches the engine but leaves the open file's lens as it was. A change in
+/// a parent directory, whose package also owns the file, resolves it again.
+#[test]
+fn lsp_lens_invalidation_is_scoped() {
+    let mut lsp = Lsp::with_lens_wait(TIMEOUT);
+    lsp.initialize_with_options(lens_caps(), run_command());
+    let rows = test_rows(&lsp);
+    lsp.attached.set_rows(TEST_FILE, rows[..1].to_vec());
+    let doc = open_test_file(&mut lsp);
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file"]
+    );
+    assert_eq!(lsp.attached.queries().len(), 1);
+
+    let elsewhere = [
+        "docs/x_test.go",
+        "go/payments/x_test.go",
+        "go/pay/sub/y_test.go",
+    ];
+    for rel in elsewhere {
+        files_changed(&lsp, &[(rel, CREATED)]);
+    }
+    // Waits for a resolution, if any started: none did.
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file"]
+    );
+    assert_eq!(lsp.attached.queries().len(), 1, "the lens was reused");
+    assert_eq!(lsp.attached.invalidated(), elsewhere, "the engine was told");
+
+    lsp.attached.set_rows(TEST_FILE, rows);
+    files_changed(&lsp, &[("go/x_test.go", CREATED)]);
+    lsp.next_server_request("workspace/codeLens/refresh");
+    assert_eq!(lsp.server_requests_of("workspace/codeLens/refresh"), 0);
+    assert_eq!(lsp.attached.queries().len(), 2);
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file", "Run test"]
+    );
+}
+
 /// `heph/fileTargets {uri, line?, explain?}`: the line is 1-based and passes
 /// to the resolver as is, `explain` too; an open file resolves its buffer,
 /// a closed one the disk. A bad request is `InvalidParams` before the

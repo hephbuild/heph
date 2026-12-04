@@ -755,8 +755,10 @@ impl Server<'_> {
                     self.backend.context.listing().saved(&pkg);
                     // A source file's content changes no listing: its lenses
                     // follow its text, through the scan's content-keyed cache.
-                    if self.changes_listing(&path) && self.invalidate(&path) {
-                        self.invalidate_lenses();
+                    if self.changes_listing(&path) {
+                        let mut scope = lens::Scope::default();
+                        self.invalidate(&path, &mut scope);
+                        self.invalidate_lenses(&scope);
                     }
                 }
             }
@@ -863,10 +865,11 @@ impl Server<'_> {
 
     /// Drop what the engine and the listing cached about the packages a
     /// change to `path` (created, deleted, or a listing file edited) can
-    /// change. Whether `path` was under the root.
-    fn invalidate(&self, path: &std::path::Path) -> bool {
+    /// change, and add the open files whose lenses it can move to `scope`.
+    /// Nothing for a path outside the root.
+    fn invalidate(&self, path: &std::path::Path, scope: &mut lens::Scope) {
         let Some(rel) = self.root.relative(path) else {
-            return false;
+            return;
         };
         self.shared.engine.invalidate_changed(&rel);
         let listing = self.backend.context.listing();
@@ -875,17 +878,18 @@ impl Server<'_> {
             // The engine knows the config file, not this plugin's modules.
             self.shared.engine.invalidate_all_packages();
             listing.clear();
+            scope.everything();
         } else {
             listing.saved(&handlers::pkg_of(&self.shared.root, path));
+            scope.changed(&rel);
         }
-        true
     }
 
-    /// Every open file's lenses resolve again, and the client is asked to
-    /// fetch them once they land.
-    fn invalidate_lenses(&self) {
+    /// The lenses of the open files `scope` holds resolve again, and the
+    /// client is asked to fetch them once they land.
+    fn invalidate_lenses(&self, scope: &lens::Scope) {
         if let Some(lenses) = &self.lenses {
-            lenses.invalidate();
+            lenses.invalidate(scope);
         }
     }
 
@@ -895,7 +899,7 @@ impl Server<'_> {
     /// under a hidden directory (`.git`, `.heph`, `.devenv`…) are ignored:
     /// a build writes thousands there, and no package lives in one.
     fn files_changed(&self, changes: Vec<lsp_types::FileEvent>) {
-        let mut any = false;
+        let mut scope = lens::Scope::default();
         for change in changes {
             let Some(path) = uri_to_file_path(&change.uri) else {
                 continue;
@@ -912,11 +916,9 @@ impl Server<'_> {
             {
                 continue;
             }
-            any |= self.invalidate(&path);
+            self.invalidate(&path, &mut scope);
         }
-        if any {
-            self.invalidate_lenses();
-        }
+        self.invalidate_lenses(&scope);
     }
 
     /// The id of the next request heph sends the client.
