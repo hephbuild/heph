@@ -782,3 +782,112 @@ async fn def_walks_skip_families() -> anyhow::Result<()> {
     assert!(found.is_empty(), "{found:?}");
     Ok(())
 }
+
+/// `heph run`'s matcher from its command line, from the workspace root.
+fn run_matcher(argv: &[&str]) -> anyhow::Result<Matcher> {
+    heph::commands::run::RunArgs::try_parse_from(argv)?.matcher(&heph::htpkg::PkgBuf::from(""))
+}
+
+/// `--param k=v` merges into the one address being run (D13), beside the
+/// args it already binds; the exact command the `FamilyUnbound` hint prints
+/// builds the family; a selection, a key given twice and an invalid key or
+/// value are refused before anything builds.
+#[tokio::test]
+async fn run_param_flag() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", FAMILIES);
+    let e = &ws.engine;
+
+    // The hint's command, `heph run --param test=<value> //p:fam`.
+    let err = def_hash_of(e, "//p:fam").await.expect_err("family");
+    let d = downcast_chain_ref::<hcore::diagnostic::Diagnostic>(&err)
+        .unwrap_or_else(|| panic!("no diagnostic: {err:#}"));
+    assert!(
+        d.hints
+            .iter()
+            .any(|h| h.text.ends_with("heph run --param test=<value> //p:fam")),
+        "{:?}",
+        d.hints
+    );
+    let m = run_matcher(&["--param", "test=TestA", "//p:fam"])?;
+    let Matcher::Addr(addr) = &m else {
+        panic!("{m:?}")
+    };
+    assert_eq!(addr, &parse_addr("//p:fam@test=TestA")?);
+    Arc::clone(e)
+        .result_addr(
+            e.new_state(),
+            addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await?;
+
+    // Merged beside the address's own args; a value the address grammar
+    // would need quoted goes in as it is.
+    let m = run_matcher(&["--param", "port=41234", "//p:fam@test=TestA"])?;
+    assert_eq!(
+        m,
+        Matcher::Addr(with_args(
+            "//p:fam",
+            &[("test", "TestA"), ("port", "41234")]
+        ))
+    );
+    let m = run_matcher(&["--param", "test=A|B c", "-e", "//p:fam"])?;
+    assert_eq!(m, Matcher::Addr(with_args("//p:fam", &[("test", "A|B c")])));
+
+    for (argv, says) in [
+        (
+            &[
+                "--param",
+                "test=A",
+                "-e",
+                "//p/...",
+                "--dangerously-allow-all",
+            ][..],
+            "a selection",
+        ),
+        (&["--param", "test=A", "ide", "//p/..."], "a selection"),
+        (&["--param", "test=A", "-e", "label(ide)"], "a selection"),
+        (
+            &["--param", "test=A", "--param", "test=B", "//p:fam"],
+            "given twice",
+        ),
+        (
+            &["--param", "test=A", "--param", "test=A", "//p:fam"],
+            "given twice",
+        ),
+        (&["--param", "test", "//p:fam"], "KEY=VALUE"),
+        (&["--param", "Test=A", "//p:fam"], "--param Test=A"),
+        (&["--param", "test=-v", "//p:fam"], "--param test=-v"),
+        (&["--param", "test=${x}", "//p:fam"], "--param test=${x}"),
+    ] {
+        let err = run_matcher(argv).expect_err("refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(says), "{argv:?}: {msg}");
+    }
+    Ok(())
+}
+
+/// `--param test=B` on `@test=A` is the typed `ParamConflict` naming both
+/// values; the same value in both places is the same address.
+#[test]
+fn param_conflict() -> anyhow::Result<()> {
+    use heph::commands::run::ParamConflict;
+    let err = run_matcher(&["--param", "test=TestB", "//p:fam@test=TestA"]).expect_err("conflict");
+    let c = downcast_chain_ref::<ParamConflict>(&err)
+        .unwrap_or_else(|| panic!("not a ParamConflict: {err:#}"));
+    assert_eq!(
+        (c.name.as_str(), c.in_address.as_str(), c.in_flag.as_str()),
+        ("test", "TestA", "TestB")
+    );
+    assert_eq!(
+        err.to_string(),
+        "param `test` is `TestA` in the address and `TestB` in --param"
+    );
+    assert_eq!(
+        run_matcher(&["--param", "test=TestA", "//p:fam@test=TestA"])?,
+        Matcher::Addr(parse_addr("//p:fam@test=TestA")?)
+    );
+    Ok(())
+}
