@@ -209,9 +209,10 @@ target(
     Ok(())
 }
 
-/// `${param:x}` only in a deferrable field (I4): refused in `deps`, `out`
-/// and `runner` after `get`, for a BUILD file and for any other provider,
-/// and in `labels` at evaluation.
+/// `${param:x}` only in a deferrable field (I4): a BUILD file is refused at
+/// evaluation, at the `target()` call, in `deps`, `out`, `runner` and
+/// `labels`; any other provider after `get`, by the engine. A deferrable
+/// field (bash's `run`) takes one.
 #[tokio::test]
 async fn param_ref_only_in_deferrable_fields() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -219,45 +220,66 @@ async fn param_ref_only_in_deferrable_fields() -> anyhow::Result<()> {
         "q",
         r#"target(name = "x1", driver = "bash", run = "echo > $OUT", out = "o")"#,
     );
-    ws.write_build_file(
-        "p",
-        r#"
-P = {"x": heph.core.param(default = "x1")}
-target(name = "deps", driver = "bash", run = "cat $SRC > $OUT", out = "o",
-    deps = ["//q:${param:x}"], params = P)
-target(name = "out", driver = "bash", run = "echo > $OUT", out = "${param:x}.txt", params = P)
-target(name = "runner", driver = "exec", run = ["true"], runner = "//q:${param:x}", params = P)
-"#,
-    );
+    const P: &str = r#"params = {"x": heph.core.param(default = "x1")}"#;
+    let cases = [
+        (
+            "deps",
+            format!(
+                "target(name = \"t\", driver = \"bash\", run = \"cat $SRC > $OUT\", out = \"o\",\n    deps = [\"//q:${{param:x}}\"], {P})"
+            ),
+            "`deps[0]` holds `${param:x}`",
+        ),
+        (
+            "out",
+            format!(
+                "target(name = \"t\", driver = \"bash\", run = \"echo > $OUT\", out = \"${{param:x}}.txt\", {P})"
+            ),
+            "`out` holds `${param:x}`",
+        ),
+        (
+            "runner",
+            format!(
+                "target(name = \"t\", driver = \"exec\", run = [\"true\"], runner = \"//q:${{param:x}}\", {P})"
+            ),
+            "`runner` holds `${param:x}`",
+        ),
+        (
+            "labels",
+            format!(
+                "target(name = \"t\", driver = \"bash\", run = \"echo > $OUT\", out = \"o\",\n    labels = [\"${{param:x}}\"], {P})"
+            ),
+            "labels: `${param:x}` references a param",
+        ),
+    ];
+    for (pkg, build, _) in &cases {
+        // A comment line first: the call is on line 2.
+        ws.write_build_file(pkg, &format!("# {pkg}\n{build}"));
+    }
     let e = &ws.engine;
-    for field in ["deps", "out", "runner"] {
-        let err = def_hash_of(e, &format!("//p:{field}"))
-            .await
-            .expect_err(field);
-        match param_error(&err) {
-            ParamError::NotDeferrable {
-                field: f,
-                reference,
-                ..
-            } => {
-                assert!(f.starts_with(field), "{f}");
-                assert_eq!(reference, "${param:x}");
-            }
-            other => panic!("{field}: {other:?}"),
-        }
+    for (pkg, _, says) in &cases {
+        let err = def_hash_of(e, &format!("//{pkg}:t")).await.expect_err(pkg);
+        assert!(
+            downcast_chain_ref::<ParamError>(&err).is_none(),
+            "{pkg}: refused at evaluation, not after get: {err:#}"
+        );
+        let d = downcast_chain_ref::<hcore::diagnostic::Diagnostic>(&err)
+            .unwrap_or_else(|| panic!("{pkg}: no diagnostic: {err:#}"));
+        assert!(d.message.contains(says), "{pkg}: {}", d.message);
+        let loc = d
+            .location
+            .as_ref()
+            .unwrap_or_else(|| panic!("{pkg}: no location"));
+        assert_eq!(loc.file, format!("{pkg}/BUILD"), "{pkg}");
+        assert_eq!(loc.at.map(|a| a.line), Some(2), "{pkg}");
     }
 
+    // A deferrable field takes it.
     ws.write_build_file(
-        "l",
-        r#"target(name = "t", driver = "bash", run = "echo > $OUT", out = "o",
-    labels = ["${param:x}"], params = {"x": heph.core.param(default = "1")})"#,
+        "ok",
+        &format!("target(name = \"t\", driver = \"bash\", run = \"echo ${{param:x}} > $OUT\", out = \"o\", {P})"),
     );
     let e = ws.reopen()?;
-    let err = def_hash_of(&e, "//l:t").await.expect_err("labels");
-    assert!(
-        downcast_chain_ref::<ParamError>(&err).is_none(),
-        "refused at evaluation"
-    );
+    def_hash_of(&e, "//ok:t").await?;
 
     // Another provider: the host checks its spec the same way.
     let mut deps = std::collections::HashMap::new();

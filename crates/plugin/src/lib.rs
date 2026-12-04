@@ -27,6 +27,7 @@ pub mod function;
 pub mod hook;
 pub mod htspec;
 pub mod lsp;
+pub mod param_ref;
 pub mod provider;
 
 // The `htspec` derive macros (SpecEnum/SpecStruct/…) expand to code that

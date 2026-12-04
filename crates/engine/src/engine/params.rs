@@ -23,18 +23,15 @@
 
 use hcore::diagnostic::{Diagnostic, Hint, HintKind, Stage};
 use hcore::htvalue::Value;
-use hcore::template::{self, Piece, Ref};
+use hcore::template::{self, Piece};
 use hmodel::htaddr::{Addr, InvalidParamValue, ParamName, ParamValue};
 use hplugin::driver::DriverSchema;
 use hplugin::error::{FamilyUnbound, TargetFailure};
+use hplugin::param_ref::{
+    PARAM_OPEN, claimed_in, claims, mentions, nested_claim, refused_outside_deferrable,
+};
 use hplugin::provider::{TargetMeta, TargetSpec};
 use std::fmt;
-
-/// The kind `${param:<name>}` is written with.
-pub const PARAM_KIND: &str = "param";
-
-/// What every claimed reference starts with: the cheap pre-scan.
-const PARAM_OPEN: &str = "${param:";
 
 /// Why a target's params refused its address or its config. Matched by type,
 /// never by text.
@@ -163,9 +160,17 @@ pub(crate) fn apply(
             .as_ref()
             .and_then(|s| s.fields.iter().find(|f| f.name == *key))
             .is_some_and(|f| f.deferred);
-        if let Some(v) = spec.config.get(key)
-            && let Some(new) = ctx.value(v, key, deferrable)?
-        {
+        let Some(v) = spec.config.get(key) else {
+            continue;
+        };
+        // The rule plugin-buildfile checks at evaluation, too.
+        if !deferrable {
+            if let Some((at, r)) = refused_outside_deferrable(v, key) {
+                return Err(ctx.not_deferrable(&at, &r));
+            }
+            continue;
+        }
+        if let Some(new) = ctx.value(v, key)? {
             edits.push((key.clone(), new));
         }
     }
@@ -198,40 +203,6 @@ fn check_args(addr: &Addr, meta: &TargetMeta) -> Result<(), ParamError> {
     Ok(())
 }
 
-/// Whether any string under `v`, map keys included, holds `${param:`.
-fn mentions(v: &Value) -> bool {
-    match v {
-        Value::String(s) => s.contains(PARAM_OPEN),
-        Value::List(items) => items.iter().any(mentions),
-        Value::Map(m) => m.iter().any(|(k, v)| k.contains(PARAM_OPEN) || mentions(v)),
-        _ => false,
-    }
-}
-
-/// Whether `r` is heph's: `${param:<name>}` with a well-formed name. Any other
-/// spelling (`${param:0:3}`, `${param:-x}`) is somebody else's text.
-fn claims(r: &Ref<'_>) -> bool {
-    r.kind == Some(PARAM_KIND) && ParamName::is_valid(r.arg)
-}
-
-/// The first `${param:<name>}` anywhere in `s`, nested inside another `${…}`
-/// or not, by its text: for the places nothing is substituted (a map key, the
-/// inside of another reference).
-fn claimed_in(s: &str) -> Option<&str> {
-    let mut rest = s;
-    while let Some(at) = rest.find(PARAM_OPEN) {
-        let from = rest.get(at..).unwrap_or_default();
-        let body = from.get(PARAM_OPEN.len()..).unwrap_or_default();
-        if let Some(end) = body.find('}')
-            && ParamName::is_valid(body.get(..end).unwrap_or_default())
-        {
-            return from.get(..PARAM_OPEN.len() + end + 1);
-        }
-        rest = body;
-    }
-    None
-}
-
 struct Ctx<'a> {
     addr: &'a Addr,
     meta: &'a TargetMeta,
@@ -246,11 +217,12 @@ impl Ctx<'_> {
         }
     }
 
-    /// `v` with its references substituted, or `None` when nothing changed.
-    fn value(&self, v: &Value, path: &str, deferrable: bool) -> Result<Option<Value>, ParamError> {
+    /// `v`, in a field that takes deferred values, with its references
+    /// substituted, or `None` when nothing changed.
+    fn value(&self, v: &Value, path: &str) -> Result<Option<Value>, ParamError> {
         match v {
             Value::String(s) if s.contains(PARAM_OPEN) => {
-                Ok(self.string(s, path, deferrable)?.map(Value::String))
+                Ok(self.string(s, path)?.map(Value::String))
             }
             Value::List(items) => {
                 let mut out: Option<Vec<Value>> = None;
@@ -258,7 +230,7 @@ impl Ctx<'_> {
                     if !mentions(item) {
                         continue;
                     }
-                    if let Some(new) = self.value(item, &format!("{path}[{i}]"), deferrable)? {
+                    if let Some(new) = self.value(item, &format!("{path}[{i}]"))? {
                         let out = out.get_or_insert_with(|| items.clone());
                         if let Some(slot) = out.get_mut(i) {
                             *slot = new;
@@ -283,7 +255,7 @@ impl Ctx<'_> {
                         return Err(self.not_deferrable(&at, r));
                     }
                     if let Some(item) = m.get(k)
-                        && let Some(new) = self.value(item, &at, deferrable)?
+                        && let Some(new) = self.value(item, &at)?
                     {
                         out.get_or_insert_with(|| m.clone()).insert(k.clone(), new);
                     }
@@ -295,31 +267,21 @@ impl Ctx<'_> {
     }
 
     /// `s` with its `${param:…}` substituted, or `None` when it claims none.
-    fn string(&self, s: &str, field: &str, deferrable: bool) -> Result<Option<String>, ParamError> {
+    fn string(&self, s: &str, field: &str) -> Result<Option<String>, ParamError> {
         // An unterminated `${` is not a template: a shell program's business,
         // reproduced as it is, as the deferred walk does.
         let Ok(pieces) = template::parse(s) else {
             return Ok(None);
         };
-        // A reference inside one heph does not claim — `${src://p:t@x=${param:v}}`
-        // would let a value choose an edge, and `${A:-${param:v}}` would reach
-        // the driver unsubstituted.
-        for p in &pieces {
-            if let Piece::Ref(r) = p
-                && !claims(r)
-                && let Some(inner) = r.raw.get(2..).and_then(claimed_in)
-            {
-                return Err(self.not_deferrable(field, inner));
-            }
+        // A reference inside one heph does not claim is refused even here.
+        if let Some(inner) = nested_claim(&pieces) {
+            return Err(self.not_deferrable(field, inner));
         }
-        let Some(first) = pieces.iter().find_map(|p| match p {
-            Piece::Ref(r) if claims(r) => Some(r),
-            _ => None,
-        }) else {
+        if !pieces
+            .iter()
+            .any(|p| matches!(p, Piece::Ref(r) if claims(r)))
+        {
             return Ok(None);
-        };
-        if !deferrable {
-            return Err(self.not_deferrable(field, first.raw));
         }
 
         let mut out = String::with_capacity(s.len());

@@ -539,6 +539,9 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                     &dt.transitive,
                     !dt.params.is_empty(),
                 )?;
+                if !dt.params.is_empty() {
+                    meta::check_deferrable_refs(&dt.name, &dt.driver, &dt.config, extra.kwargs)?;
+                }
                 validate_target_decl(&dt.name, &dt.labels)?;
                 if let Some(k) = dt
                     .config
@@ -1271,6 +1274,10 @@ pub(crate) struct Extra<'a> {
     /// macro declarations interleave. One evaluation sees few files.
     /// An `FxHashMap`: every declaration hashes its file's absolute path.
     pub source_file: std::cell::RefCell<rustc_hash::FxHashMap<String, SourceFile>>,
+    /// The registered drivers' `Kwargs` and deferrable fields: `target()`
+    /// refuses a `${param:…}` in a driver option that takes no deferred
+    /// value, at the call (I4).
+    pub kwargs: &'a crate::pluginbuildfile::types::DriverKwargs,
 }
 
 /// A file declarations were made in ([`Extra::source_file`]): its
@@ -1608,6 +1615,10 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
             .map_err(starlark::Error::new_other)?;
         meta::check_param_refs(&name, &labels, &transitive_raw, !raw_meta.params.is_empty())
             .map_err(starlark::Error::new_other)?;
+        if !raw_meta.params.is_empty() {
+            meta::check_deferrable_refs(&name, &driver, &config, extra.kwargs)
+                .map_err(starlark::Error::new_other)?;
+        }
         validate_target_decl(&name, &labels).map_err(starlark::Error::new_other)?;
         if !matches!(transitive_raw, htvalue::Value::Null()) {
             transitive = sandbox_from(transitive_raw, &PkgBuf::from(extra.pkg))
@@ -3271,6 +3282,7 @@ fn eval_ast(
             cell: std::cell::RefCell::new(None),
             capture_provenance,
             source_file: std::cell::RefCell::default(),
+            kwargs: &loader.kwargs,
             on_target: {
                 let targets = targets.clone();
                 Box::new(move |p| {
