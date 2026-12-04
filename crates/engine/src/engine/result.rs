@@ -648,6 +648,16 @@ pub struct BatchResult {
     pub errors: Vec<(Addr, anyhow::Error)>,
     /// The families the selection skipped (I2): matched, but not built.
     pub families_skipped: usize,
+    /// The least of those, by package, name and args: the one an empty
+    /// selection names when it says how to run a family. `None` when none
+    /// was skipped.
+    pub first_family: Option<Addr>,
+}
+
+/// Whether `a` sorts before `b`: by package, name, then args. Stable across
+/// runs, unlike the order a concurrent walk finds them in.
+fn addr_before(a: &Addr, b: &Addr) -> bool {
+    (a.package.as_str(), a.name.as_str(), &a.args) < (b.package.as_str(), b.name.as_str(), &b.args)
 }
 
 // `EResult` + `ArtifactMeta` now live in the `heph-plugin` contract crate (the
@@ -4150,8 +4160,9 @@ impl Engine {
         // reporting `MemoizerCycleError`.
         // The families the walk skipped (I2). Read once the walk has ended.
         let families_skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_family: Arc<parking_lot::Mutex<Option<Addr>>> = Arc::default();
         let walk = hcore::hmemoizer::spawn_with_cycle_ctx(
-            enclose!((self => engine, rs, owns_matched, families_skipped) {
+            enclose!((self => engine, rs, owns_matched, families_skipped, first_family) {
                 let matcher = matcher.clone();
                 let discovery = opts.discovery.clone();
                 let confirm_limit = Self::top_level_spawn_limit(engine.fan_out);
@@ -4234,6 +4245,10 @@ impl Engine {
                                         );
                                         families_skipped
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let mut first = first_family.lock();
+                                        if first.as_ref().is_none_or(|f| addr_before(&addr, f)) {
+                                            *first = Some(addr);
+                                        }
                                     }
                                     Err(e) => {
                                         drop(matched_tx.send(Err(e)).await);
@@ -4469,6 +4484,7 @@ impl Engine {
             ok,
             errors,
             families_skipped,
+            first_family: first_family.lock().take(),
         })
     }
 

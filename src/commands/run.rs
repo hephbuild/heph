@@ -1498,20 +1498,33 @@ pub async fn build(
                 .await
                 .map(|r| vec![r])
         }
-        m => engine
-            .result(rs, &m, outputs, opts)
-            .await
-            // NOT `.map(|batch| batch.ok)`: keep-going failures ride
-            // inside the Ok and must fold into `res`, or an error the
-            // registry didn't record exits 0 in silence. See `fold_batch`.
-            .and_then(crate::commands::errors::fold_batch)
+        m => {
+            let batch = Arc::clone(&engine)
+                .result(Arc::clone(&rs), &m, outputs, opts)
+                .await?;
+            let (families, first_family) = (batch.families_skipped, batch.first_family.clone());
+            // NOT `batch.ok`: keep-going failures ride inside the Ok and
+            // must fold into `res`, or an error the registry didn't record
+            // exits 0 in silence. See `fold_batch`.
+            let results = crate::commands::errors::fold_batch(batch)?;
+            // A selection that matched only families ran nothing, and says
+            // how to run one (I2), not "check your selector".
+            if results.is_empty()
+                && gaps.is_empty()
+                && let Some(family) = first_family
+            {
+                return Err(
+                    crate::commands::errors::only_families(&engine, rs, family, families)
+                        .await
+                        .into(),
+                );
+            }
             // A selector that chose nothing is a failed run, not a
             // successful empty one — see `require_non_empty`. Unless the
             // walk skipped something: then the skips are the answer, not
             // "check your selector".
-            .and_then(|results| {
-                crate::commands::errors::require_non_empty_unless_incomplete(results, gaps)
-            }),
+            crate::commands::errors::require_non_empty_unless_incomplete(results, gaps)
+        }
     }
 }
 
