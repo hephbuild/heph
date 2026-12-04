@@ -204,10 +204,11 @@ pub enum InspectCommands {
     /// uncached: its pass is not what CI runs (--explain names the target
     /// that is).
     ///
-    /// --json prints `{file, line, rows, skipped, explain}`: each row's
-    /// `argv` is ready to exec and `cwd` is the workspace root. Nothing
-    /// attached exits 0; a path outside the workspace, a directory or a
-    /// missing file exits 1.
+    /// --json prints `{file, line, rows, skipped, with_entries, explain}`:
+    /// each row's `argv` is ready to exec and `cwd` is the workspace root.
+    /// Nothing attached exits 0; a path outside the workspace, a directory or
+    /// a missing file exits 1 (`null` under --json). docs/ATTACH.md has the
+    /// whole model.
     ///
     /// Examples:
     ///
