@@ -5440,6 +5440,7 @@ mod tests {
             InputOrigin::Read,
             InputOrigin::Src,
             InputOrigin::Runner,
+            InputOrigin::RuntimeRead,
         ] {
             let mut moved = def.clone();
             for input in moved

@@ -1578,6 +1578,27 @@ mod tests {
         }
     }
 
+    /// **D9: a plugin from before `${runtime_read://}` is refused.** A 0.22
+    /// cdylib compiled in its own list of the kinds heph resolves, without
+    /// `runtime_read`, so its spec decoder would let the reference through a
+    /// plain `String` field as literal text and its managed run would leave it
+    /// unsubstituted. The 0.23 minimum refuses every 0.22 patch at load.
+    #[test]
+    fn abi_minor_bump_refuses_an_old_cdylib() {
+        for old in ["0.22.0", "0.22.1", "0.22.9"] {
+            let msg = refusal(Some(old));
+            assert!(
+                msg.contains(&format!(
+                    "(plugin {old}; host {}, which loads ^{})",
+                    plugin_abi::ABI_SEMVER,
+                    plugin_abi::MIN_PLUGIN_ABI,
+                )),
+                "{msg}"
+            );
+        }
+        assert_eq!(plugin_abi::MIN_PLUGIN_ABI, "0.23.0");
+    }
+
     /// A later minor is a break: refused, as newer than this heph.
     #[test]
     fn a_plugin_from_the_next_minor_is_refused() {

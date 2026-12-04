@@ -1195,6 +1195,7 @@ fn input_origin_to_pb(o: InputOrigin) -> pb::InputOrigin {
         InputOrigin::Read => pb::InputOrigin::Read,
         InputOrigin::Src => pb::InputOrigin::Src,
         InputOrigin::Runner => pb::InputOrigin::Runner,
+        InputOrigin::RuntimeRead => pb::InputOrigin::RuntimeRead,
     }
 }
 
@@ -1223,6 +1224,7 @@ fn input_origin_from_pb(o: Option<EnumValue<pb::InputOrigin>>) -> InputOrigin {
         pb::InputOrigin::Read => InputOrigin::Read,
         pb::InputOrigin::Src => InputOrigin::Src,
         pb::InputOrigin::Runner => InputOrigin::Runner,
+        pb::InputOrigin::RuntimeRead => InputOrigin::RuntimeRead,
     }
 }
 
@@ -4499,6 +4501,7 @@ nested: { a: 1, b: [x, y] }
             InputOrigin::Read,
             InputOrigin::Src,
             InputOrigin::Runner,
+            InputOrigin::RuntimeRead,
         ];
         let mut td = full_target_def();
         td.inputs = all
@@ -4528,6 +4531,36 @@ nested: { a: 1, b: [x, y] }
         unspecified.inputs[1].origin = Some(pb::InputOrigin::Unspecified.into());
         let back = target_def_from_pb(via_bytes(&unspecified)).expect("decode");
         assert_eq!(back.inputs[1].origin, InputOrigin::Unspecified);
+    }
+
+    /// D9: `${runtime_read://}`'s origin crosses as wire value 10, and a peer
+    /// that predates it — which sees 10 as a value it does not know — reads it
+    /// as "not said" rather than failing the def. The edge's flags ride beside
+    /// it unchanged, so an older peer still sees an unhashed, unstaged edge.
+    #[test]
+    fn old_host_or_plugin_sees_runtime_read_origin() {
+        let mut td = full_target_def();
+        td.inputs = vec![Input {
+            origin: InputOrigin::RuntimeRead,
+            ..input(InputMode::Standard, false, false)
+        }];
+        let wire =
+            target_def_from_pb(via_bytes(&target_def_to_pb(&td).expect("encode"))).expect("decode");
+        assert_eq!(wire.inputs[0].origin, InputOrigin::RuntimeRead);
+        assert!(!wire.inputs[0].hashed && !wire.inputs[0].runtime);
+
+        let mut pb_td = target_def_to_pb(&td).expect("encode");
+        assert_eq!(
+            pb_td.inputs[0].origin,
+            Some(EnumValue::Known(pb::InputOrigin::RuntimeRead))
+        );
+        assert_eq!(pb::InputOrigin::RuntimeRead as i32, 10);
+        // What a 0.22 peer sees: a number it has no name for. Not through
+        // `via_bytes`, which would decode 10 with this build's names again.
+        pb_td.inputs[0].origin = Some(EnumValue::Unknown(10));
+        let back = target_def_from_pb(pb_td).expect("an old peer decodes");
+        assert_eq!(back.inputs[0].origin, InputOrigin::Unspecified);
+        assert!(!back.inputs[0].hashed && !back.inputs[0].runtime);
     }
 
     fn path(content: PathContent, codegen_tree: CodegenMode, collect: bool) -> Path {
