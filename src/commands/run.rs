@@ -1291,6 +1291,9 @@ impl App for RunApp {
                 terminal: shell_terminal,
             }),
         );
+        // This command binds params with `--param`: a family it requested is
+        // told so, before anything resolves.
+        rs.offer_run_param();
         // The request's first event, before anything resolves: the clock
         // counts from it, and the lookups below can take as long as a
         // provider does to evaluate its source (STAGE-18).

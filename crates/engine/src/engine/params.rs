@@ -485,26 +485,33 @@ pub(crate) fn family_unbound(addr: &Addr, meta: Option<&TargetMeta>) -> Option<a
     if missing.is_empty() {
         return None;
     }
+    // Root-relative, as `heph inspect file` takes a path: an attach entry
+    // is relative to the declaring package.
+    let pkg = addr.package.as_str();
+    let rooted = |p: &str| {
+        if pkg.is_empty() {
+            p.to_owned()
+        } else {
+            format!("{pkg}/{p}")
+        }
+    };
+    let example = meta
+        .attach
+        .iter()
+        .flat_map(|e| e.files())
+        .find(|g| g.is_literal())
+        .map(|g| rooted(g.as_str()));
     let refusal = FamilyUnbound {
         addr: addr.clone(),
         missing,
-        attach: meta.attach_hint(),
+        attach: meta.attach_hint().iter().map(|p| rooted(p)).collect(),
+        example,
     };
-    let formatted = addr.format();
-    let mut d = Diagnostic::new(Stage::Spec, refusal.to_string()).with_addr(formatted.clone());
+    let mut d = Diagnostic::new(Stage::Spec, refusal.to_string()).with_addr(addr.format());
     d.restates_source = true;
-    for name in &refusal.missing {
-        d.hints.push(Hint::new(
-            HintKind::Other,
-            format!("give it one: heph run --param {name}=<value> {formatted}"),
-        ));
-    }
-    if !refusal.attach.is_empty() {
-        d.hints.push(Hint::new(
-            HintKind::Other,
-            format!("its values come from: {}", refusal.attach.join(", ")),
-        ));
-    }
+    // The address form: the one this refusal's every reader can use. `heph
+    // run` swaps in its `--param` form for the address it requested.
+    d.hints = refusal.hints(hplugin::error::BindForm::Address);
     Some(anyhow::Error::new(refusal).context(d))
 }
 
