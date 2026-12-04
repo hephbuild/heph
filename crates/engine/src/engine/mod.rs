@@ -34,7 +34,9 @@ pub mod credential_store;
 mod cwd;
 pub mod deferred;
 pub mod discovery;
+pub mod params;
 pub use discovery::{Discovery, Gaps};
+pub use params::ParamError;
 pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]

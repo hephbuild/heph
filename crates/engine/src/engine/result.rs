@@ -8041,6 +8041,12 @@ impl Engine {
                     target: Some(addr.clone()),
                 }));
             }
+            // A target that declares params: its args checked, `${param:…}`
+            // substituted (I3, I4). One without is moved through untouched.
+            // The schema lookup is the deferred walk's (`deferred_refs`).
+            let spec = crate::engine::params::apply(spec, meta.as_deref(), |driver| {
+                self.drivers_by_name.get(driver).map(|d| d.driver.schema())
+            })?;
 
             return anyhow::Ok(Arc::new(EngineTargetSpec {
                 spec: Arc::new(spec),
