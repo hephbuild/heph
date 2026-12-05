@@ -83,6 +83,14 @@ target(name = "test_run", driver = "bash", entrypoint = True, labels = ["ide"],
 - A target that declares params takes only those as address arguments; one
   that declares none keeps accepting any argument its driver reads, and its
   `${param:…}` text is left alone (bash's `${param:offset}` survives).
+- An argument a driver reads is better declared. `http_fetch`'s
+  `url = "…/tool_{goos}"` becomes `url = "…/tool_${param:goos}"` with
+  `params = {"goos": heph.core.param()}`: the url renders to the same string,
+  so the def hash does not move, but `@goos` is now required (the bare
+  address is a family rather than a url error) and any other argument is
+  refused. plugin-go's `heph-govet` download is declared this way. Its
+  `goos`/`goarch` are params, which the provider binds in every address it
+  makes.
 - A value is 1 to 65,536 bytes, with no `"`, no control or format character,
   no `${`, and no leading `-`. The same rule holds for an address argument, a
   default, a `--param` value and a value a match binds.

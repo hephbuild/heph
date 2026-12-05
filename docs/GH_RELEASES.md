@@ -229,8 +229,9 @@ call fails, with a message listing the cells (leave `default` out to evaluate
 the file anywhere). A consumer of `TOOL.default` has this machine's address in
 its config, so its cache key moves with the machine.
 
-The asset name is not templated: `http_fetch`'s `{goos}`-style placeholders
-take one `sha256` for every platform, so they cannot pin a per-platform asset.
+The asset name is not templated: a `${param:goos}` in an `http_fetch` url (or
+the older `{goos}` placeholder) takes one `sha256` for every platform, so it
+cannot pin a per-platform asset.
 
 ## Troubleshooting
 

@@ -52,9 +52,18 @@ pub const DRIVER_NAME: &str = "http_fetch";
 /// Config for an `http_fetch` target.
 #[derive(Spec)]
 struct HttpFetchSpec {
-    /// URL to download. `{arg}` placeholders are substituted with the target
-    /// addr's args (e.g. `…/heph-govet_{goos}_{goarch}` on
-    /// `:heph-govet@goos=linux,goarch=amd64`); `{{` / `}}` are literal braces.
+    /// URL to download. A part that varies per address is a declared param,
+    /// `url = "…/tool_${param:goos}"` with a `goos` entry in the target's
+    /// `params`, which the host substitutes before this driver parses the
+    /// url (`docs/ATTACH.md`): `:tool@goos=linux` fetches `…/tool_linux`.
+    ///
+    /// The older form, for a target that declares no params: `{arg}`
+    /// placeholders are substituted with the address's args (`…/tool_{goos}`
+    /// on `:tool@goos=linux`); `{{` / `}}` are literal braces. Both render
+    /// the same url, so moving a target from one to the other keeps its def
+    /// hash. The driver renders `{…}` after the host's substitution, so a
+    /// param value holding a brace is read as a placeholder: keep braces out
+    /// of url values (a url carries them percent-encoded anyway).
     ///
     /// Or a URL computed by another target: `${read://pkg:name}` is that
     /// target's single output, substituted at run (`docs/DEFERRED_VALUES.md`).
