@@ -64,6 +64,28 @@ fn addr(pkg: &str, name: &str, args: &[(&str, &str)]) -> Addr {
     )
 }
 
+/// `deps` with each `bin` address moved into the variant's debug tree
+/// (`debug=1`): what a debug family runs in place of `:test`'s binary.
+fn in_debug_tree(deps: &Value) -> anyhow::Result<Value> {
+    let Value::Map(deps) = deps else {
+        anyhow::bail!("deps is not a map: {deps:?}");
+    };
+    let mut deps = deps.clone();
+    let Some(Value::List(bins)) = deps.get_mut("bin") else {
+        anyhow::bail!("deps has no bin list: {deps:?}");
+    };
+    for bin in bins {
+        let Value::String(s) = bin else {
+            anyhow::bail!("a bin is not an address: {bin:?}");
+        };
+        let a = parse_addr(s)?;
+        let mut args = a.args.clone();
+        args.insert("debug".to_string(), "1".to_string());
+        *s = Addr::new(a.package.clone(), a.name.clone(), args).format();
+    }
+    Ok(Value::Map(deps))
+}
+
 /// `//<pkg>:<name>@v=host`.
 fn host(pkg: &str, name: &str) -> Addr {
     addr(pkg, name, &[("v", "host")])
@@ -275,7 +297,13 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
             Some(&Value::Bool(true)),
             "{family}"
         );
-        assert_eq!(spec.config.get("deps"), ci.config.get("deps"), "{family}");
+        // A debug family runs the same binary from the debug tree.
+        let want_deps = if family.ends_with("_debug") {
+            ci.config.get("deps").map(in_debug_tree).transpose()?
+        } else {
+            ci.config.get("deps").cloned()
+        };
+        assert_eq!(spec.config.get("deps").cloned(), want_deps, "{family}");
         assert_eq!(
             string_map(spec.config.get("env")),
             want_env,
@@ -1129,19 +1157,22 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
 
     // `:test`, then `:test_run`: the test binary builds, delve does not.
     let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
+    // By address, not by a matcher: a selection walks what is listed, and the
+    // debug tree's targets are never listed, so a matcher would build nothing
+    // and pass.
     let started_at = std::time::Instant::now();
-    let batch = ws
-        .engine
-        .clone()
-        .result(
-            rs.clone(),
-            &Matcher::Addr(host("two", "test")),
-            OutputMatcher::All,
-            &ResultOptions::default(),
-        )
-        .await?;
+    drop(
+        ws.engine
+            .clone()
+            .result_addr(
+                rs.clone(),
+                &host("two", "test"),
+                OutputMatcher::All,
+                &ResultOptions::default(),
+            )
+            .await?,
+    );
     drop(rs);
-    assert!(batch.errors.is_empty(), "{:#?}", batch.errors);
     eprintln!("ordinary `:test`, cold: {:?}", started_at.elapsed());
     let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
     let out = out_dir(tmp.path(), "run")?;
@@ -1173,18 +1204,18 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
     let debug_build = async |pkg: &str| -> anyhow::Result<std::time::Duration> {
         let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
         let started_at = std::time::Instant::now();
-        let batch = ws
-            .engine
-            .clone()
-            .result(
-                rs.clone(),
-                &Matcher::Addr(addr(pkg, "build_test", &debug_args)),
-                OutputMatcher::All,
-                &ResultOptions::default(),
-            )
-            .await?;
+        drop(
+            ws.engine
+                .clone()
+                .result_addr(
+                    rs.clone(),
+                    &addr(pkg, "build_test", &debug_args),
+                    OutputMatcher::All,
+                    &ResultOptions::default(),
+                )
+                .await?,
+        );
         drop(rs);
-        anyhow::ensure!(batch.errors.is_empty(), "{:#?}", batch.errors);
         Ok(started_at.elapsed())
     };
     let first = debug_build("two").await?;
