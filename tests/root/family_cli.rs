@@ -136,14 +136,16 @@ fn a_refused_param_prints_its_diagnostic() {
     let cases: [(&str, &str, &str, &str); 3] = [
         (
             "//p:dflt@goos=linux",
-            "//p:dflt@goos=linux: `goos` is not a param of this target; it declares `test`",
+            "//p:dflt@goos=linux: `goos` is not an arg of this target; it takes only its \
+             params `test`",
             // `test` has a default, so the hint binds nothing.
             "address it as: //p:dflt\n",
             "run it with: heph run //p:dflt\n",
         ),
         (
             "//p:fam@goos=linux",
-            "//p:fam@goos=linux: `goos` is not a param of this target; it declares `test`",
+            "//p:fam@goos=linux: `goos` is not an arg of this target; it takes only its \
+             params `test`",
             "address it as: //p:fam@test=<value>\n",
             "run it with: heph run --param test=<value> //p:fam\n",
         ),
@@ -289,13 +291,12 @@ fn run_json_on_a_family_carries_family_unbound() {
     assert_eq!(entry["family_unbound"], serde_json::Value::Null, "{what}");
 }
 
-/// `--param` on a target that declares no params still runs the address it
-/// forms (I3: args pass through a param-less target), but says so: the key
-/// binds no param, so a typo'd target or a forgotten `params` would otherwise
-/// pass unnoticed (board r1 product-vision 7, feature-quality 9). A target
-/// that declares the param gets no warning.
+/// `--param` on a target that declares no params is refused: the address it
+/// forms carries an arg the target does not take, so a typo'd target or a
+/// forgotten `params` fails rather than passing unnoticed. A target that
+/// declares the param runs.
 #[test]
-fn param_on_a_target_without_params_warns() {
+fn param_on_a_target_without_params_is_refused() {
     let ws = workspace();
     std::fs::write(
         ws.path().join("p/BUILD"),
@@ -305,22 +306,23 @@ fn param_on_a_target_without_params_warns() {
         ),
     )
     .expect("write p/BUILD");
-    let warning = "declares no params";
+    let refusal = "`test` is not an arg of this target; it takes no args";
 
     let args = ["run", "--param", "test=X", "//p:plain"];
     let out = run(ws.path(), &args);
     let what = describe(&args, &out);
-    assert_eq!(out.status.code(), Some(0), "{what}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(warning), "{what}");
-    assert!(stderr.contains("//p:plain@test=X"), "{what}");
+    assert_eq!(out.status.code(), Some(1), "{what}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(refusal),
+        "{what}"
+    );
 
     let args = ["run", "--param", "test=X", "//p:dflt"];
     let out = run(ws.path(), &args);
     let what = describe(&args, &out);
     assert_eq!(out.status.code(), Some(0), "{what}");
     assert!(
-        !String::from_utf8_lossy(&out.stderr).contains(warning),
+        !String::from_utf8_lossy(&out.stderr).contains(refusal),
         "{what}"
     );
 }

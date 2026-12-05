@@ -607,8 +607,8 @@ impl ProviderExecutor for EngineProviderExecutor {
 
 /// Whether a query-target candidate that neither its addr nor a listed No
 /// decided matches `m`: by its resolved spec, then by its def if the spec
-/// shrugs. `Ok(false)` for a candidate that was never there or that cycles
-/// back to the query's caller.
+/// shrugs. `Ok(false)` for a candidate that was never there (not found, or
+/// its target refuses its args) or that cycles back to the query's caller.
 ///
 /// Resolving here is a speculative inspection, not a dependency: a
 /// speculative rs means a rejected candidate leaves no edge in the shared dep
@@ -624,6 +624,8 @@ async fn resolved_match(
     let spec = match Arc::clone(engine).get_spec(spec_rs.clone(), addr).await {
         Ok(spec) => spec,
         Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => return Ok(false),
+        // Its target refuses its args: never there either (`skip_unresolvable`).
+        Err(e) if crate::engine::params::refused_arg(addr, &e).is_some() => return Ok(false),
         // Cycle means this target depends (transitively) on the current query
         // caller. It cannot be a dep of the caller — skip it rather than error.
         Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
@@ -8187,8 +8189,10 @@ impl Engine {
                     target: Some(addr.clone()),
                 }));
             }
-            // A target that declares params: its args checked, `${param:…}`
-            // substituted (I3, I4). One without is moved through untouched.
+            // Every target's args checked against its params and its
+            // provider's address args; for one that declares params,
+            // `${param:…}` substituted (I4). One without is moved through
+            // untouched.
             // The schema lookup is the deferred walk's (`deferred_refs`).
             // With no driver by that name no option is deferrable, so any
             // refusal past the lookup is the unknown driver's, said as such.

@@ -80,10 +80,36 @@ target(name = "test_run", driver = "bash", entrypoint = True, labels = ["ide"],
   (`run` and `env` of `exec`/`bash`). Anywhere else (a dep, an output, a
   label, `transitive`) it is refused, so a value never chooses an edge, an
   output or a runner.
-- A target that declares params takes only those as address arguments; one
-  that declares none keeps accepting any argument its driver reads, and its
+- Every address argument, on every target, is one the target is known to
+  take: a param it declares, or one of its **provider's address args**. A
+  target that declares no params takes only its provider's args, and a BUILD
+  target, whose provider declares none, takes no argument at all:
+  `//p:t@x=1` on a param-less `target()` is refused at `get`, and so is a
+  `heph run --param` on it. A target with no params is never walked, so its
   `${param:…}` text is left alone (bash's `${param:offset}` survives).
-- An argument a driver reads is better declared. `http_fetch`'s
+- A provider's address args are the keys that name *which* of its targets an
+  address means, read by its own `get` rather than bound by a caller. The
+  provider declares them once (`Provider::address_args`, read when it is
+  registered; a cdylib answers it across the ABI): plugin-go's `v`, `vp`,
+  `race`, `debug`, `os`, `arch`, `go`, `goos`, `goarch`, `mod`, `var`; fs's
+  `f`, `p`, `e`; query's `expr`, `_base`, `exclude_provider`, `_origin`;
+  oci's `builder`. A provider may also list one target with an arg of its
+  own (`TargetMeta::listed_args`), which that target takes too.
+- Anything else is refused, typed (`ParamError::UndeclaredArg`), and the
+  message names what the target does take, its params and its provider's
+  args, or says it takes none:
+
+  ```
+  //p:t@x=1: `x` is not an arg of this target; it takes no args
+  ```
+
+  Its hints say how to address the target without the arg and how to
+  declare it as a param. A *listed* address whose target refuses its args
+  (plugin-go's `//lib:build@v=host,vp=""` when a BUILD target named `build`
+  answers first) is unresolvable: selections (`//...`, a label) skip it like
+  a listing nobody answers, naming it outright still fails, and `heph
+  validate` reports the listing.
+- An argument a driver reads is declared as a param. `http_fetch`'s
   `url = "…/tool_{goos}"` becomes `url = "…/tool_${param:goos}"` with
   `params = {"goos": heph.core.param()}`: the url renders to the same string,
   so the def hash does not move, but `@goos` is now required (the bare

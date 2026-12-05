@@ -7,6 +7,7 @@ mod common;
 
 use common::{artifact_paths, fixture, make_workspace, require_go};
 use futures::TryStreamExt;
+use heph::engine::listed::ListedFactMismatch;
 use heph::htaddr::Addr;
 use heph::htmatcher::Matcher;
 use heph::htpkg::PkgBuf;
@@ -300,8 +301,10 @@ async fn buildfile_target_shadowing_a_go_listing_is_selected_by_its_own_labels()
     assert!(batch.errors.is_empty(), "{:?}", batch.errors);
     assert!(!batch.ok.is_empty());
 
-    // Validate reports go's listing all the same: it claims facts about an addr
-    // the buildfile provider resolves (D13). Nothing else is reported.
+    // Validate reports go's listings all the same: the bare name claims facts
+    // about an addr the buildfile provider resolves (D13), and each variant
+    // (`@v=…`) names an arg the BUILD target refuses, which the selections
+    // above skipped. Nothing else is reported.
     let mismatches = ws
         .engine
         .clone()
@@ -311,18 +314,35 @@ async fn buildfile_target_shadowing_a_go_listing_is_selected_by_its_own_labels()
             heph::engine::Discovery::Complete,
         )
         .await?;
-    let shown: Vec<String> = mismatches.iter().map(ToString::to_string).collect();
-    assert!(
-        !shown.is_empty(),
-        "go's listing of //lib:build is not reported"
-    );
-    assert!(
-        shown
-            .iter()
-            .all(|m| m.contains("provider `go` lists //lib:build")
-                && m.contains("provider `buildfile` resolves it")),
-        "{shown:#?}"
-    );
+    let (mut not_resolver, mut refused) = (0, 0);
+    for m in &mismatches {
+        match m {
+            ListedFactMismatch::NotResolver {
+                addr,
+                provider,
+                resolved_by,
+            } if addr.format() == "//lib:build"
+                && provider == "go"
+                && resolved_by == "buildfile" =>
+            {
+                not_resolver += 1;
+            }
+            ListedFactMismatch::ArgsRefused {
+                addr,
+                provider,
+                arg,
+            } if addr.package.as_str() == "lib"
+                && addr.name == "build"
+                && provider == "go"
+                && arg == "v" =>
+            {
+                refused += 1;
+            }
+            other => panic!("{other}: {mismatches:#?}"),
+        }
+    }
+    assert_eq!(not_resolver, 1, "{mismatches:#?}");
+    assert!(refused > 0, "go's variants of //lib:build: {mismatches:#?}");
     Ok(())
 }
 

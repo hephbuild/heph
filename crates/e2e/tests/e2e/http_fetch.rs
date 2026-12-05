@@ -127,6 +127,7 @@ target(
     driver = "http_fetch",
     url = "{url}/tool_{{goos}}.sh",
     executable = True,
+    params = {{"goos": heph.core.param()}},
 )
 "#
         ),

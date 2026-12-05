@@ -108,6 +108,11 @@ pub struct Faults {
     /// `list` reads `states_under` its package through the executor first,
     /// failing if that does: go gathering a module's variants.
     pub list_reads_states_under: bool,
+    /// The provider's address args; `None` keeps the static provider's,
+    /// every arg its targets' addresses carry. `Some(vec![])` makes `get`
+    /// refuse an arg its target declares no param for: a target listed
+    /// under args nobody accepts.
+    pub address_args: Option<Vec<String>>,
 }
 
 /// [`Faults::source_index`]: the index of a file, called as the engine
@@ -273,7 +278,10 @@ impl Provider for FaultProvider {
     }
 
     fn address_args(&self) -> Vec<String> {
-        self.inner.address_args()
+        match &self.faults.address_args {
+            Some(args) => args.clone(),
+            None => self.inner.address_args(),
+        }
     }
 
     fn list<'a>(
