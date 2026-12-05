@@ -830,6 +830,121 @@ async fn dlv_call(
         .with_context(|| format!("{method}: no result in {line:?}"))
 }
 
+/// The fixture's dependency `calc`, whose `Sum` the debug session steps into.
+const CALC_GO: &str = include_str!("../testdata/attached/calc/calc.go");
+
+/// What a frame's function says delve read about its optimization: `true`
+/// when its compile unit was not built with `-N -l`.
+fn frame_optimized(frame: &serde_json::Value) -> Option<bool> {
+    frame
+        .pointer("/function/optimized")
+        .and_then(serde_json::Value::as_bool)
+}
+
+/// From the test function's stop on `goroutine`, break inside a dependency
+/// package and read it as someone stepping into it would: `calc.Sum`, which
+/// an optimized build inlines and whose local `total` it does not keep. The
+/// debug tree's binary stops there with `total` readable as `2`, and neither
+/// that frame nor the standard library's `testing.tRunner` below it is
+/// optimized: every package of the tree was compiled with `-N -l`.
+async fn dlv_dependency_frame(
+    conn: &mut tokio::io::BufStream<tokio::net::TcpStream>,
+    goroutine: i64,
+) -> anyhow::Result<()> {
+    let line = CALC_GO
+        .lines()
+        .position(|l| l.contains("return total"))
+        .context("calc.go has no `return total`")?
+        + 1;
+    let bp = dlv_call(
+        conn,
+        5,
+        "RPCServer.CreateBreakpoint",
+        serde_json::json!({"Breakpoint": {}, "LocExpr": format!("calc.go:{line}")}),
+    )
+    .await?;
+    let bp_id = bp
+        .pointer("/Breakpoint/id")
+        .and_then(serde_json::Value::as_i64)
+        .with_context(|| format!("no breakpoint id in {bp}"))?;
+    let state = dlv_call(
+        conn,
+        6,
+        "RPCServer.Command",
+        serde_json::json!({"name": "continue"}),
+    )
+    .await?;
+    anyhow::ensure!(
+        state
+            .pointer("/State/currentThread/breakPoint/id")
+            .and_then(serde_json::Value::as_i64)
+            == Some(bp_id),
+        "continue did not stop in calc.Sum: {state}"
+    );
+    let total = dlv_call(
+        conn,
+        7,
+        "RPCServer.Eval",
+        serde_json::json!({
+            "Scope": {"GoroutineID": goroutine, "Frame": 0},
+            "Expr": "total",
+            "Cfg": null,
+        }),
+    )
+    .await
+    .context("reading `total` in calc.Sum")?;
+    eprintln!(
+        "calc.Sum's `total` under delve: {:?}",
+        total.get("Variable")
+    );
+    anyhow::ensure!(
+        total
+            .pointer("/Variable/value")
+            .and_then(serde_json::Value::as_str)
+            == Some("2")
+            && total
+                .pointer("/Variable/unreadable")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty),
+        "`total` does not read as 2: {total}"
+    );
+    let trace = dlv_call(
+        conn,
+        8,
+        "RPCServer.Stacktrace",
+        serde_json::json!({"Id": goroutine, "Depth": 20}),
+    )
+    .await?;
+    let frames = trace
+        .get("Locations")
+        .and_then(serde_json::Value::as_array)
+        .with_context(|| format!("no stack trace: {trace}"))?;
+    let frame = |name: &str| {
+        frames.iter().find(|f| {
+            f.pointer("/function/name")
+                .and_then(serde_json::Value::as_str)
+                == Some(name)
+        })
+    };
+    for name in ["example.com/attached/calc.Sum", "testing.tRunner"] {
+        let f = frame(name).with_context(|| format!("no {name} frame: {trace}"))?;
+        eprintln!("{name} frame: optimized={:?}", frame_optimized(f));
+        anyhow::ensure!(
+            frame_optimized(f) == Some(false),
+            "{name} was built optimized: {f}"
+        );
+    }
+    // Clear it, so the run continues to its exit.
+    dlv_call(
+        conn,
+        9,
+        "RPCServer.ClearBreakpoint",
+        serde_json::json!({"Id": bp_id}),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Attach to the headless delve on `port` as an editor would, once it
 /// listens: break on the test function `func` (`<import path>.<name>`),
 /// continue to it, check the stack trace has it on top with its source line,
@@ -909,11 +1024,12 @@ async fn dlv_session(port: u16, func: &str) -> anyhow::Result<i64> {
                 .is_some_and(|l| l > 0),
         "the stack trace does not start in {func} with a source line: {trace}"
     );
+    dlv_dependency_frame(&mut conn, goroutine).await?;
     // Run it to its exit, so the tests the filter selected run and record.
     // delve answers a `continue` that ends in the exit with the exited state.
     let state = dlv_call(
         &mut conn,
-        5,
+        10,
         "RPCServer.Command",
         serde_json::json!({"name": "continue"}),
     )
@@ -930,7 +1046,7 @@ async fn dlv_session(port: u16, func: &str) -> anyhow::Result<i64> {
     // replies; what matters is that delve exits, which the invoke reports.
     let _detached = dlv_call(
         &mut conn,
-        6,
+        11,
         "RPCServer.Detach",
         serde_json::json!({"Kill": true}),
     )
@@ -1013,6 +1129,7 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
 
     // `:test`, then `:test_run`: the test binary builds, delve does not.
     let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
+    let started_at = std::time::Instant::now();
     let batch = ws
         .engine
         .clone()
@@ -1025,6 +1142,7 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
         .await?;
     drop(rs);
     assert!(batch.errors.is_empty(), "{:#?}", batch.errors);
+    eprintln!("ordinary `:test`, cold: {:?}", started_at.elapsed());
     let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
     let out = out_dir(tmp.path(), "run")?;
     let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
@@ -1043,6 +1161,52 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
         "not vacuous: the test binary was built: {started:?}"
     );
     assert!(!started.iter().any(|a| is_dlv(a)), "{started:?}");
+    // Neither built anything of the debug tree.
+    assert!(
+        !started.iter().any(|a| a.contains("debug=1")),
+        "{started:?}"
+    );
+
+    // The debug tree: the first debug binary of the variant builds it, the
+    // standard library included; a second package's reuses its archives.
+    let debug_args = [("debug", "1"), ("v", "host"), ("vp", "")];
+    let debug_build = async |pkg: &str| -> anyhow::Result<std::time::Duration> {
+        let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
+        let started_at = std::time::Instant::now();
+        let batch = ws
+            .engine
+            .clone()
+            .result(
+                rs.clone(),
+                &Matcher::Addr(addr(pkg, "build_test", &debug_args)),
+                OutputMatcher::All,
+                &ResultOptions::default(),
+            )
+            .await?;
+        drop(rs);
+        anyhow::ensure!(batch.errors.is_empty(), "{:#?}", batch.errors);
+        Ok(started_at.elapsed())
+    };
+    let first = debug_build("two").await?;
+    let (_, outcomes) = drain_events(&mut rx);
+    let std_install = |(a, o): &(String, hcore::events::CacheOutcomeKind)| {
+        (a.contains("@heph/go/std:install") && a.contains("debug=1")).then_some(*o)
+    };
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| std_install(o) == Some(hcore::events::CacheOutcomeKind::Miss)),
+        "the first debug binary builds the debug std: {outcomes:?}"
+    );
+    let second = debug_build("pre").await?;
+    let (_, outcomes) = drain_events(&mut rx);
+    assert!(
+        !outcomes
+            .iter()
+            .any(|o| std_install(o) == Some(hcore::events::CacheOutcomeKind::Miss)),
+        "a second debug binary in the variant rebuilt the debug std: {outcomes:?}"
+    );
+    eprintln!("debug tree, first binary (//two): {first:?}; second binary (//pre): {second:?}");
 
     // Test-only, and the user's decision (D18): on a Mac whose debugserver
     // cannot run, the debug session hangs on a prompt rather than failing, so
