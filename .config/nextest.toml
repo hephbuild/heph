@@ -17,6 +17,17 @@ fail-fast = false
 # so the cause is at the bottom of a long CI log.
 failure-output = "immediate-final"
 
+# Tests whose honest cost is near the 10-minute kill.
+# `link_is_byte_identical_across_sandbox_roots` builds the hermetic SDK's std
+# from source twice, once per home, because the two homes are what give it two
+# sandbox roots: 525s when it passed, killed at 600s on a slower runner (the
+# same code). Sharing a cache between the homes would make the second std a hit,
+# so the test would no longer prove the compile outputs are root-independent.
+# It gets 20 minutes; its `go_e2e` shard job allows 30.
+[[profile.ci.overrides]]
+filter = 'package(plugingo-e2e) & binary(build) & test(=link_is_byte_identical_across_sandbox_roots)'
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 # The `ci` profile for the `Test` jobs that do not run all of `plugingo-e2e`
 # (darwin/arm64, linux/arm64): their scope keeps the crate, and this filter
 # keeps only its two Go smoke tests, which prove the Go toolchain resolves and
