@@ -1,3 +1,5 @@
 package two
 
-func Two() int { return 2 }
+import "example.com/attached/calc"
+
+func Two() int { return calc.Sum(1, 1) }
