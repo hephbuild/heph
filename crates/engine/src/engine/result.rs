@@ -677,6 +677,20 @@ pub(crate) fn declared_names(declared: &[hplugin::provider::EndpointSpec]) -> St
     format!("only {}", names.join(", "))
 }
 
+/// The declared output paths of an endpoint's `program` dep, in the output
+/// group its `deps` reference selects (`group`, or every group): the one
+/// file the `get_def` check requires, and the path `--prepare` stages it at.
+pub(crate) fn program_outputs<'a>(
+    pdef: &'a TargetDef,
+    group: Option<&str>,
+) -> Vec<&'a hplugin::driver::targetdef::path::Content> {
+    pdef.outputs
+        .iter()
+        .filter(|o| group.is_none_or(|g| g == o.group))
+        .flat_map(|o| o.paths.iter().map(|p| &p.content))
+        .collect()
+}
+
 async fn spec_is_family(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) -> bool {
     match Arc::clone(engine).get_spec(rs.speculative(), addr).await {
         Ok(spec) => spec
@@ -5138,13 +5152,7 @@ impl Engine {
                 .get_def(rs.clone(), program)
                 .await
                 .with_context(|| format!("{addr}: endpoint `{name}`'s program"))?;
-            let paths: Vec<&Content> = pdef
-                .target_def
-                .outputs
-                .iter()
-                .filter(|o| dep.r#ref.output.as_ref().is_none_or(|g| *g == o.group))
-                .flat_map(|o| o.paths.iter().map(|p| &p.content))
-                .collect();
+            let paths = program_outputs(&pdef.target_def, dep.r#ref.output.as_deref());
             match paths[..] {
                 [Content::FilePath(_)] => {}
                 [_] => return Err(refuse("declares an output that is not a single file")),

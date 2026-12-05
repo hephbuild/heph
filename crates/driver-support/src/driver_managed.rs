@@ -797,6 +797,14 @@ pub fn resolve_unpack_root(input: &RunInput, sandbox_dir: &Path, ws_dir: &Path) 
         .unwrap_or_else(|| ws_dir.to_path_buf())
 }
 
+/// The workspace dir of the sandbox at `sandbox_dir`: where an input without
+/// an `unpack_root` lands, at its workspace-relative path. The one place the
+/// layout is spelled: both sandbox runners create it ([`group_inputs`]), and
+/// `heph run --prepare` predicts an invocation's paths from it.
+pub fn ws_dir(sandbox_dir: &Path) -> PathBuf {
+    sandbox_dir.join("ws")
+}
+
 pub fn list_path_for(input: &RunInput, list_dir: &Path) -> Option<PathBuf> {
     match input.artifact.r#type {
         inputartifact::Type::Dep => Some(list_dir.join(format!("input_{}.list", input.origin_id))),
@@ -819,7 +827,7 @@ pub struct GroupedInputs {
 /// where each materializes. Shared by the OS and FUSE runners, so the grouping
 /// both the collision check and the unpack rely on has one definition.
 pub fn group_inputs(inputs: Vec<RunInput>, sandbox_dir: &Path) -> anyhow::Result<GroupedInputs> {
-    let ws_dir = sandbox_dir.join("ws");
+    let ws_dir = ws_dir(sandbox_dir);
     fs::create_dir_all(&ws_dir).with_context(|| format!("create ws dir {:?}", ws_dir))?;
 
     let list_dir = sandbox_dir.join("list");
