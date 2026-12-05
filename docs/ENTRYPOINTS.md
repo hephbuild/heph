@@ -245,9 +245,9 @@ names it instead:
 heph run //go:test_one --param test=TestParse --invocation vsc-7f3a
 ```
 
-The run's sandbox is then `…/__invoke/<name>/id-vsc-7f3a/` (under FUSE's mount
-when the run goes through FUSE). The ID is 1 to 64 characters of `a-z`, `0-9`,
-`_` and `-`; upper case is refused, so an ID names one directory on a
+The run's sandbox is then `…/__invoke/<name>/id-vsc-7f3a/`, a plain path on
+every platform: an invocation's sandbox never goes through FUSE. The ID is 1
+to 64 characters of `a-z`, `0-9`, `_` and `-`; upper case is refused, so an ID names one directory on a
 case-insensitive volume too. It works on any single entrypoint, and is refused
 with a multi-target selection and on a build target. Like every flag of heph's,
 it goes before `--`: after it, `--invocation` is the program's argument.
@@ -257,6 +257,19 @@ live one holds fails with exit 1 and `InvocationInUse`, naming the holder's pid
 and session: pick a fresh ID. A client uses a new one per session. The ID stays
 held until the sandbox is gone, including the teardown of a run that was
 cancelled, so a rerun at once can be refused for a moment.
+
+How a client tells the failures apart, and what it does about each:
+
+- **Exit 1, with `is in use by a live invocation` on stderr**: the ID is
+  taken. Retry with a fresh ID.
+- **The run exits before its endpoint's port is ready**: the port was taken,
+  or the debugger failed to start. Retry with new ports (`--endpoint`) and a
+  new ID.
+- After a few retries, stop and show the run's log (its stderr) to the user.
+
+`InvocationInUse` has no `--json` kind: the stderr text is the only signal,
+and it is not a contract either, so a client that cannot match it treats the
+exit like any other early one and retries with a fresh ID.
 
 What a killed heph left at `id-<ID>/` is removed by the ID's next run, before it
 starts. Anything else at that path, such as a symlink, a file or a directory
@@ -291,8 +304,12 @@ endpoint debug (gdb-remote) at 127.0.0.1:41234
 invocation vsc-7f3a in /home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a
 ```
 
-These lines are for people, and for checking what `--prepare` predicted. Do
-not parse them.
+These lines are for people, and for checking what `--prepare` predicted. They
+are not a contract: do not parse them. A client knows the ports and the ID
+because it chose them, and reads paths from `--prepare --json`. If the
+`endpoint … at` line shows an address other than the one `--prepare` printed,
+the run is not the one that was prepared (the flags differ): do not attach
+with the prepared configuration.
 
 ### Learning the paths before the run: `--prepare`
 
@@ -313,10 +330,14 @@ stderr, and the exit codes are `run`'s (0, 1, 130).
 selection, with an unbound family, and with `--copy-out`. With `--json`, stdout
 holds one `PrepareEntry` record (see [`JSON_OUTPUT.md`](JSON_OUTPUT.md#heph-run---prepare)).
 Without it, stdout holds a short `key: value` block that is not a contract.
+The record names the invocation, the sandbox's workspace directory (a plain
+`<home>/sandbox/…` path on every platform), and for each declared endpoint its
+protocol, its address, a source map and the staged path of its `program`.
 The paths are predictions: they exist once the run has staged its inputs, which
 is before the debugger listens. Run the same command without `--prepare`
 afterwards; every build step is then a cache hit and the program starts at
-once.
+once. When to attach is the protocol label's to say: wait for the port by
+its probe rule (see [`ATTACH.md`](ATTACH.md#protocol-labels)).
 
 ### `heph run` of a build target
 

@@ -34,10 +34,18 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 ///
 /// 0.24.0 (a break): attached targets. `GetResponse.meta` (2, `TargetMeta`:
 /// a target's doc, params with optional defaults, attach entries as
-/// declared, debug and listed args), `ListedFacts.attach_hint` (4) and
-/// `family` (5), `DeclaredTarget`'s `doc`/`params`/`attach`/`debug` (7–10)
-/// and `SchemaField.deferred` (5). The host checks a plugin's meta at decode
-/// with the check BUILD evaluation runs. A break, not a patch: an old host
+/// declared, listed args and `endpoints` (6, `EndpointDecl`: name, protocol,
+/// port, program)), `ListedFacts.attach_hint` (4) and `family` (5),
+/// `DeclaredTarget`'s `doc`/`params`/`attach` (7–9) and `endpoints` (11),
+/// and `SchemaField.deferred` (5). `TargetMeta` field 4 and `DeclaredTarget`
+/// field 10 (the pre-release `debug`, which `endpoints` replaced) are
+/// reserved. `endpoint` joins the deferred kinds compiled into each
+/// cdylib's decoder (`DEFERRED_KINDS`): `${endpoint:<name>}` is claimed in a
+/// deferrable field and rendered at run from `RunRequest.endpoints`, and a
+/// decoder built before it would not refuse one in a field that takes none.
+/// The
+/// host checks a plugin's meta at decode with the check BUILD evaluation
+/// runs. A break, not a patch: an old host
 /// would skip `meta` and run a family as an ordinary target, so a 0.24
 /// plugin must be refused there, and an old plugin's field-less answers
 /// would read as "no params" here. `MIN_PLUGIN_ABI` rises to 0.24.0 and

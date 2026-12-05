@@ -223,9 +223,15 @@ could use up the single session some servers accept.
 4. It looks up the endpoint's protocol in its own table and waits for the port
    by the label's probe rule (below). Then it fills in the attach
    configuration from step 2 (address, `source_map`, `program`) and attaches.
-   It stops waiting when the run from step 3 exits: a run that ends before the
-   port is ready means the port was taken or the debugger failed to start, and
-   the client picks again.
+   It stops waiting when the run from step 3 exits, and retries from step 1
+   by what the exit says:
+   - exit 1 with `is in use by a live invocation` on stderr: the ID is taken.
+     It retries with a fresh ID.
+   - any other exit before the port is ready: the port was taken or the
+     debugger failed to start. It retries with new ports and a new ID.
+
+   After a few retries it stops and shows the run's log (its stderr) to the
+   user, rather than retrying forever.
 
 From a terminal or an agent, the default port or any port of your own works:
 `--endpoint` is optional, and `heph inspect file` prints `(debug: delve on port 2345)`

@@ -206,7 +206,7 @@ pub trait FromSpecValue: Sized {
 ///
 /// Only the kinds heph actually **resolves** are reserved —
 /// [`DEFERRED_KINDS`](hcore::template::DEFERRED_KINDS): `read`, `runtime_read`,
-/// `src` and `resource`. `${FOO:-default}`, `${OUT}`, `${src:0:3}` (bash substring expansion),
+/// `src`, `resource` and `endpoint`. `${FOO:-default}`, `${OUT}`, `${src:0:3}` (bash substring expansion),
 /// `${env:FOO}` (several tools' own template syntax) and `sed 's/${/X/'` all have
 /// to survive being written in an ordinary field: heph expands none of them, so
 /// none can be *misread* as something it does, and a reservation that swallowed

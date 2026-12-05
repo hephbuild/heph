@@ -490,7 +490,7 @@ what the run needs, invokes nothing, and prints one `PrepareEntry` record
 |---|---|
 | `addr` | the target's address, with the params it was bound with |
 | `invocation` | the `--invocation` ID |
-| `sandbox` | the workspace directory the run will use inside the invocation sandbox. Under FUSE, the lower path |
+| `sandbox` | the workspace directory the run will use inside the invocation sandbox: a plain `<home>/sandbox/…` path on every platform |
 | `endpoints` | one entry per declared endpoint, sorted by name |
 | `endpoints[].name`, `protocol` | as declared. `protocol` is the label a client acts on |
 | `endpoints[].address` | `127.0.0.1:<port>`: the port from `--endpoint`, else the declared default. What the target's `${endpoint:<name>}` renders |
@@ -499,7 +499,15 @@ what the run needs, invokes nothing, and prints one `PrepareEntry` record
 
 The paths are predictions: they exist once the run has staged its inputs,
 which is before the debugger listens. The record is add-only like any other.
-A failed `--prepare` exits 1, as a failed run does.
+A path that is not UTF-8 cannot be carried: `--prepare --json` then fails
+(exit 1), naming the path; without `--json` it is printed as is.
+
+A failed `--prepare` exits 1, as a failed run does, and with `--json` writes
+nothing to stdout: there is no failure record. Its error text on stderr is
+not a contract. An invocation ID a live run holds (`InvocationInUse`) has no
+JSON kind either: the run started without `--prepare` exits 1 with the reason
+on stderr, which a client cannot tell from other failures by contract, so it
+retries with a fresh ID (see [`ENTRYPOINTS.md`](ENTRYPOINTS.md#naming-the-sandbox---invocation)).
 
 ### `heph validate`
 
