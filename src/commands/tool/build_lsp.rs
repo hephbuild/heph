@@ -85,7 +85,23 @@ pub fn execute(
         .context("building tokio runtime for build-lsp")?;
     let _guard = runtime.enter();
     let (engine, _shutdown) = bootstrap::new_engine(global, session)?;
-    crate::pluginbuildfile::serve_stdio(Arc::new(crate::engine::EngineLsp::new(engine)))
+    // This workspace's sessions, as editor progress and `heph/sessions`. The
+    // LSP's own engine work records none (it does not run under `run_app`).
+    let sessions: Option<Arc<dyn crate::pluginbuildfile::LspSessions>> =
+        match crate::commands::session::sessions_root() {
+            Ok(root) => Some(Arc::new(
+                crate::commands::session::lsp::SessionsForLsp::new(
+                    &root,
+                    runtime.handle().clone(),
+                    crate::commands::session::stall_threshold(global.stall_notice),
+                ),
+            )),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "no sessions in the editor");
+                None
+            }
+        };
+    crate::pluginbuildfile::serve_stdio(Arc::new(crate::engine::EngineLsp::new(engine)), sessions)
 }
 
 #[cfg(test)]

@@ -5284,6 +5284,7 @@ dependencies = [
  "builtins",
  "config",
  "core",
+ "crossbeam-channel",
  "driver-support",
  "enclose",
  "futures",

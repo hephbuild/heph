@@ -16,6 +16,7 @@ use super::handlers::{self, Ctx, Merge, Registry};
 use super::index::SharedState;
 use super::lex::{self, Tokens};
 use super::position::{self, Encoding};
+use super::sessions::{LspSessions, PollCommand, Poller, SessionTimer};
 use super::site::{self, AstState, Resolution, Site};
 use super::symbols;
 use hplugin::lsp::LspEngine;
@@ -53,6 +54,15 @@ pub struct RunOptions {
     /// packages) is reused before the engine is asked again. A save in the
     /// package drops it sooner.
     pub listing_ttl: Duration,
+    /// Where this workspace's heph sessions are read from; `None`: no
+    /// session progress, and `heph/sessions` answers `[]`.
+    pub sessions: Option<Arc<dyn LspSessions>>,
+    /// What the session poller waits with.
+    pub session_timer: SessionTimer,
+    /// The session poll interval while a session of this workspace is live.
+    pub session_live_interval: Duration,
+    /// The session poll interval otherwise.
+    pub session_idle_interval: Duration,
 }
 
 impl Default for RunOptions {
@@ -60,6 +70,10 @@ impl Default for RunOptions {
         RunOptions {
             registry_wait: Duration::from_secs(5),
             listing_ttl: super::listing::LISTING_TTL,
+            sessions: None,
+            session_timer: SessionTimer::default(),
+            session_live_interval: super::sessions::LIVE_INTERVAL,
+            session_idle_interval: super::sessions::IDLE_INTERVAL,
         }
     }
 }
@@ -110,6 +124,15 @@ struct Server<'a> {
     documents: HashMap<LspUri, Document>,
     registry: RegistryState,
     shutting_down: bool,
+    /// The next id of a request heph sends the client.
+    next_request: u64,
+    /// Where `heph/sessions` reads from.
+    sessions: Option<Arc<dyn LspSessions>>,
+    /// The session poller, while it runs: only for a client that takes
+    /// server-created progress (`window.workDoneProgress`).
+    poller: Option<Poller>,
+    /// The progress items of the live sessions the client was shown.
+    session_progress: super::sessions::Progress,
 }
 
 /// The engine's root, as given and canonical (an editor may spell a path
@@ -266,8 +289,32 @@ pub fn run_with(
         documents: HashMap::new(),
         registry,
         shutting_down: false,
+        next_request: 0,
+        sessions: options.sessions.clone(),
+        poller: None,
+        session_progress: super::sessions::Progress::new(),
     };
+    // Progress is the poller's only output: a client that cannot show it
+    // costs no read at all.
+    if let Some(sessions) = options.sessions
+        && create_progress
+    {
+        match Poller::start(
+            sessions,
+            server.root.path.to_string_lossy().into_owned(),
+            options.session_timer,
+            (options.session_live_interval, options.session_idle_interval),
+        ) {
+            Ok(p) => server.poller = Some(p),
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "no session progress"),
+        }
+    }
     server.main_loop();
+    // Joined before returning, whichever way the loop ended: no thread
+    // outlives the server.
+    if let Some(mut poller) = server.poller.take() {
+        poller.stop();
+    }
     Ok(())
 }
 
@@ -353,6 +400,12 @@ struct PackageTargetsParams {
     uri: Uri,
 }
 
+/// The params of `heph/windowFocus`.
+#[derive(serde::Deserialize)]
+struct WindowFocusParams {
+    focused: bool,
+}
+
 fn uri_key(uri: &Uri) -> Option<LspUri> {
     LspUri::try_from(uri.clone()).ok()
 }
@@ -391,7 +444,40 @@ struct Located {
 
 impl Server<'_> {
     fn main_loop(&mut self) {
-        while let Ok(msg) = self.connection.receiver.recv() {
+        loop {
+            // A session view wakes the loop with no client message.
+            let never = crossbeam_channel::never();
+            let views = self.poller.as_ref().map_or(&never, |p| &p.views);
+            let msg = crossbeam_channel::select! {
+                recv(self.connection.receiver) -> msg => match msg {
+                    Ok(msg) => {
+                        // A view the poller sent before this message is shown
+                        // before it is handled, whichever `select!` picked.
+                        while let Some(view) =
+                            self.poller.as_ref().and_then(|p| p.views.try_recv().ok())
+                        {
+                            self.show_sessions(view);
+                        }
+                        msg
+                    }
+                    Err(_) => return,
+                },
+                recv(views) -> view => {
+                    match view {
+                        Ok(view) => self.show_sessions(view),
+                        // The poller is gone (it panicked): no more views, so
+                        // end every item it showed rather than leave them
+                        // spinning.
+                        Err(_) => {
+                            self.show_sessions(super::sessions::SessionView::default());
+                            if let Some(mut p) = self.poller.take() {
+                                p.stop();
+                            }
+                        }
+                    }
+                    continue;
+                },
+            };
             match msg {
                 Message::Request(req) => {
                     let resp = self.request(req);
@@ -441,8 +527,13 @@ impl Server<'_> {
         match req.method.as_str() {
             "shutdown" => {
                 self.shutting_down = true;
+                // Nothing is shown after `shutdown`: stop reading sessions.
+                if let Some(mut p) = self.poller.take() {
+                    p.stop();
+                }
                 Ok(Value::Null)
             }
+            "heph/sessions" => self.list_sessions(&req),
             "textDocument/completion" => parse(&req).map(|p| self.completion(p)),
             "textDocument/hover" => parse(&req).map(|p| self.hover(p)),
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
@@ -497,6 +588,15 @@ impl Server<'_> {
             "textDocument/didClose" => {
                 if let Ok(p) = serde_json::from_value::<DidCloseTextDocumentParams>(n.params) {
                     self.close(p.text_document.uri);
+                }
+            }
+            // The editor window gained or lost focus: sessions are polled
+            // only while it has it.
+            "heph/windowFocus" => {
+                if let Ok(p) = serde_json::from_value::<WindowFocusParams>(n.params)
+                    && let Some(poller) = &self.poller
+                {
+                    poller.send(PollCommand::Focus(p.focused));
                 }
             }
             // Every request is answered before the next message is read, so
@@ -972,6 +1072,38 @@ impl Server<'_> {
             })?;
         let targets: Vec<String> = names.iter().map(|n| format!("//{package}:{n}")).collect();
         Ok(serde_json::json!({ "package": package, "targets": targets }))
+    }
+
+    /// Move the session progress items the client shows to `view`.
+    fn show_sessions(&mut self, view: super::sessions::SessionView) {
+        let next_request = &mut self.next_request;
+        let messages = self.session_progress.update(view, || {
+            let id = RequestId::from(format!("heph/{next_request}"));
+            *next_request += 1;
+            id
+        });
+        for msg in messages {
+            // The client hung up: the loop sees the closed channel next.
+            let _sent = self.connection.sender.send(msg);
+        }
+    }
+
+    /// `heph/sessions`: the rows of `heph session list --json` for this
+    /// workspace.
+    fn list_sessions(&self, req: &Request) -> Result<Value, Response> {
+        let Some(sessions) = &self.sessions else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        sessions
+            .list(&self.root.path.to_string_lossy())
+            .map(Value::Array)
+            .map_err(|e| {
+                Response::new_err(
+                    req.id.clone(),
+                    ErrorCode::InternalError as i32,
+                    format!("listing sessions: {e:#}"),
+                )
+            })
     }
 
     /// `path`'s file name matches the buildfile provider's patterns: it is a
