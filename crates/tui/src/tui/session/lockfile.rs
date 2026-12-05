@@ -106,7 +106,7 @@ mod tests {
     /// held; the retry rides it out instead of failing the session.
     #[test]
     fn owner_lock_retries_under_probe() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
         std::fs::write(&path, b"").expect("create");
         let probe = File::open(&path).expect("open probe");

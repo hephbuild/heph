@@ -84,7 +84,7 @@ fn hashin_of(shown: &Shown) -> &str {
 /// test throughout, so a command that took either would never return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_cmd_never_builds() -> anyhow::Result<()> {
-    let c = tempfile::tempdir()?;
+    let c = hcore::fsutil::tempdir()?;
     let marker = c.path().join("ran");
     let provider = FaultProvider::new(
         vec![Target {
@@ -155,8 +155,8 @@ target(name = "bad", driver = "bash", out = "b.txt", deps = [":dep"], run = "ech
 /// (ctrl-c) aborts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_cmd_current() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let c = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let c = hcore::fsutil::tempdir()?;
     let (root, ran) = (ws.path(), c.path().join("t-ran"));
 
     current_build(root, c.path(), 1, false)?;
@@ -253,8 +253,8 @@ async fn log_cmd_current() -> anyhow::Result<()> {
 /// wrote, the failure slot a failure left, and `Engine::meta`'s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_cmd_current_is_meta() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let c = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let c = hcore::fsutil::tempdir()?;
     let root = ws.path();
     current_build(root, c.path(), 1, false)?;
     let e = engine(root, None)?;

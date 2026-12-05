@@ -459,13 +459,13 @@ mod tests {
     /// A presented netrc credential, the way the host writes one for
     /// `heph.auth.netrc(machines)`.
     struct Presented {
-        _dir: tempfile::TempDir,
+        _dir: hcore::fsutil::TempDir,
         mount: CredentialMount,
     }
 
     impl Presented {
         fn netrc(addr: &str, body: &str) -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let path = dir.path().join("netrc");
             std::fs::write(&path, body).expect("write netrc");
             let mount = CredentialMount {
@@ -480,8 +480,8 @@ mod tests {
 
         /// Credentials presented as a 0.22.1 host merges them: each mount's
         /// `NETRC` is the merged file of every body, and its `netrc` its own.
-        fn merged(creds: &[(&str, &str)]) -> (tempfile::TempDir, Vec<CredentialMount>) {
-            let dir = tempfile::tempdir().expect("tempdir");
+        fn merged(creds: &[(&str, &str)]) -> (hcore::fsutil::TempDir, Vec<CredentialMount>) {
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let merged = dir.path().join("netrc");
             let all: String = creds.iter().map(|(_, body)| *body).collect();
             std::fs::write(&merged, all).expect("write merged netrc");

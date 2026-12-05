@@ -899,7 +899,7 @@ mod fake {
     pub(super) const LOCKED: &str = "github:o/r/STORE-PATH-MARKER-locked";
 
     pub(super) struct Fake {
-        pub(super) dir: tempfile::TempDir,
+        pub(super) dir: hcore::fsutil::TempDir,
         pub(super) nix: PathBuf,
         pub(super) store: PathBuf,
     }
@@ -908,7 +908,7 @@ mod fake {
         /// `flake metadata` prints a progress line, then `{"url": LOCKED}`.
         /// The build prints a progress line, then the store path.
         pub(super) fn new() -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let store = dir.path().join(format!("{STORE_TOKEN}-env"));
             std::fs::create_dir_all(store.join("bin")).expect("mkdir store");
             for p in ["rg", "fd"] {
@@ -1202,7 +1202,7 @@ mod host_path_tests {
     /// command that rebuilds it; with the program present it execs it.
     #[tokio::test]
     async fn wrapper_checks_its_program_before_exec() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let program = dir.path().join("it's here");
         std::fs::write(&program, "#!/bin/sh\necho ran \"$@\"\n").expect("write program");
         use std::os::unix::fs::PermissionsExt as _;

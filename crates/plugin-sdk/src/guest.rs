@@ -449,7 +449,7 @@ mod tests {
     // Content's stream bails, so any successful read proves the path was used.)
     #[test]
     fn file_backed_artifact_reads_from_disk_not_stream() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("art.bin");
         std::fs::write(&path, big_payload()).expect("write artifact");
 

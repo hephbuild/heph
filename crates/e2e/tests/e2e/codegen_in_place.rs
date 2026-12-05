@@ -615,7 +615,7 @@ async fn frozen_writes_nothing_on_failure() -> anyhow::Result<()> {
 #[tokio::test]
 async fn failure_registers_no_fixpoint() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let runs = tempfile::tempdir()?;
+    let runs = hcore::fsutil::tempdir()?;
     let count = runs.path().join("count");
     // Fails while it changed something, passes once the tree is fixed.
     ws.write_build_file(
@@ -654,12 +654,12 @@ target(
 /// one run, one write, however many output variants of the addr asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unavailable_rebuild_writes_once() -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let remote_uri = format!("file://{}", remote.path().display());
     // Outside both workspaces, and the same path in both: the run string is
     // hashed, so this is what lets one revision pass in one and fail in the
     // other.
-    let side = tempfile::tempdir()?;
+    let side = hcore::fsutil::tempdir()?;
     let (flag, count) = (side.path().join("fail"), side.path().join("count"));
     let build = format!(
         r#"
@@ -675,7 +675,7 @@ target(
         count = count.display(),
         flag = flag.display(),
     );
-    let root = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(root.path().join("fix"))?;
     std::fs::write(root.path().join("fix/BUILD"), &build)?;
     std::fs::write(root.path().join("fix/src.txt"), "HELLO")?;

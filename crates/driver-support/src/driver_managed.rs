@@ -1663,7 +1663,7 @@ mod echo_failure_log_tests {
     /// its stderr, since the engine leaves the tail out of the box there.
     #[tokio::test]
     async fn echoes_the_log_to_an_interactive_runs_stderr() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let e = failed(&tmp.path().join("log.txt"));
         let target = hplugin::driver::targetdef::TargetDef::default();
         let id = "t".to_string();
@@ -1682,7 +1682,7 @@ mod echo_failure_log_tests {
     /// written, not even to a stdout sink a non-interactive run may have.
     #[tokio::test]
     async fn no_echo_when_not_interactive() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let e = failed(&tmp.path().join("log.txt"));
         let target = hplugin::driver::targetdef::TargetDef::default();
         let id = "t".to_string();
@@ -1728,7 +1728,7 @@ mod source_map_tests {
     }
 
     fn pack_files(files: &[(&str, &str)]) -> Vec<u8> {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut packer = TarPacker::new();
         for (rel, body) in files {
             let abs = dir.path().join(rel);
@@ -1859,7 +1859,7 @@ mod source_map_tests {
     // `Is a directory` (EISDIR) buried in `tar.pack`.
     #[test]
     fn file_output_pointing_at_dir_errors_clearly() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("out")).expect("mkdir");
         let p = out_path(path::Content::FilePath("out".to_string()));
         let mut tar = TarPacker::new();
@@ -1876,7 +1876,7 @@ mod source_map_tests {
     // than silently single-walking the file.
     #[test]
     fn dir_output_pointing_at_file_errors_clearly() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fs::write(dir.path().join("out"), b"x").expect("write");
         let p = out_path(path::Content::DirPath("out".to_string()));
         let mut tar = TarPacker::new();
@@ -1900,7 +1900,7 @@ mod source_map_tests {
     // exactly that, so this fails without the sort rather than passing by luck.
     #[test]
     fn dir_output_packs_in_a_stable_order() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let out = dir.path().join("out");
         fs::create_dir_all(out.join("sub")).expect("mkdir");
         for rel in ["z.txt", "sub/b.txt", "sub/a.txt", "a.txt"] {
@@ -2121,7 +2121,7 @@ mod source_map_tests {
     /// (`hcore::blocking::in_blocking_job` is the witness).
     #[tokio::test]
     async fn source_map_generation_runs_off_the_runtime_workers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let ws_dir = dir.path().join("ws");
         let pkg_dir = dir.path().join("ws/pkg");
         fs::create_dir_all(&pkg_dir).expect("mkdir");
@@ -2174,7 +2174,7 @@ mod source_map_tests {
     /// single definition — and this single test.
     #[tokio::test]
     async fn unpacking_an_input_runs_off_the_runtime_workers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let dst = dir.path().join("ws");
         fs::create_dir_all(&dst).expect("mkdir");
         let (content, thread) = recording_content(&[("pkg/x.txt", "hello")]);
@@ -2215,7 +2215,7 @@ mod source_map_tests {
     /// input has none to read.
     #[test]
     fn listed_paths_reads_the_list_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let input = listed_input(dir.path(), "src", "//p:a", "/ws/p/a\n\n/ws/p/b\n");
         assert_eq!(
             input.listed_paths().expect("listed"),
@@ -2268,7 +2268,7 @@ mod source_map_tests {
     /// producer and the count.
     #[test]
     fn single_dep_file_accepts_exactly_one_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut support = listed_input(dir.path(), "src", "//p:support", "/ws/p/s\n");
         support.input.artifact.r#type = inputartifact::Type::Support;
         let one = listed_input(dir.path(), "one", "//p:one", "/ws/p/one\n");
@@ -2318,7 +2318,7 @@ mod source_map_tests {
     /// several files say how to name one, the several sorted.
     #[test]
     fn staged_path_needs_exactly_one_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let inputs = [
             listed_input(dir.path(), "one", "//p:one", "/ws/p/one\n"),
             listed_input(dir.path(), "none", "//p:none", ""),
@@ -2356,7 +2356,7 @@ mod source_map_tests {
     #[tokio::test]
     async fn no_input_error_says_an_origin_id() {
         const PLANTED: &str = "planted|o1-origin|0";
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut support = make_input(PLANTED, "//p:sup", &[]);
         support.list_path = None;
         let mut broken = make_input(PLANTED, "//p:broken", &[]);
@@ -2437,7 +2437,7 @@ mod cancel_tests {
     /// cancellation, and writes nothing past the entry it was cancelled at.
     #[tokio::test]
     async fn a_cancelled_unpack_stops_with_a_cancellation() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let ct = StdCancellationToken::new();
         let at = ct.clone();
         let content: Arc<dyn HContent> = Arc::new(Entries {
@@ -2460,7 +2460,7 @@ mod cancel_tests {
     /// The same unpack, uncancelled, writes every entry.
     #[tokio::test]
     async fn an_uncancelled_unpack_writes_everything() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let content: Arc<dyn HContent> = Arc::new(Entries {
             n: 200,
             on_entry: Box::new(|_| {}),
@@ -2511,7 +2511,7 @@ mod cancel_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_unpack_stops_writing() {
         use std::sync::Barrier;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let reached = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         let (r, l) = (Arc::clone(&reached), Arc::clone(&release));
@@ -2557,8 +2557,8 @@ mod cancel_tests {
     }
 
     /// A sandbox with `ws/out/<name>` files, and a target collecting `out`.
-    fn sandbox_with_outputs(files: &[(&str, &[u8])]) -> (tempfile::TempDir, TargetDef) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn sandbox_with_outputs(files: &[(&str, &[u8])]) -> (hcore::fsutil::TempDir, TargetDef) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let out = dir.path().join("ws/out");
         fs::create_dir_all(&out).expect("mkdir");
         for (name, body) in files {

@@ -237,7 +237,7 @@ async fn a_program_path_says_what_is_wrong_with_it() -> anyhow::Result<()> {
     assert!(!w.contains("on PATH"), "{w}");
     assert_no_secret(&ws, &run)?;
 
-    let tools = tempfile::tempdir()?;
+    let tools = hcore::fsutil::tempdir()?;
     let tool = tools.path().join("notexec");
     std::fs::write(&tool, "#!/bin/sh\necho hi\n")?;
     let ws = workspace(
@@ -604,7 +604,7 @@ async fn a_hung_source_times_out() -> anyhow::Result<()> {
 /// failure slot is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_during_a_credential_source_is_a_cancellation() -> anyhow::Result<()> {
-    let marker_dir = tempfile::tempdir()?;
+    let marker_dir = hcore::fsutil::tempdir()?;
     let marker = marker_dir.path().join("started");
     let ws = workspace(
         &format!(

@@ -4,16 +4,16 @@
 use super::loads::{LoadWalk, walk_package};
 use crate::pluginbuildfile::provider::{PackageList, default_build_file_patterns};
 use crate::pluginbuildfile::run_file::{BuildFileLoader, RunResult};
+use hcore::fsutil::TempDir;
 use hplugin::function::FunctionRegistry;
 use hwalk::CachedWalker;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use tempfile::TempDir;
 
 /// A workspace holding `files` (workspace-relative path, content).
 pub(super) fn ws(files: &[(&str, &str)]) -> TempDir {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
     for (path, content) in files {
         let abs = tmp.path().join(path);
         if let Some(parent) = abs.parent() {

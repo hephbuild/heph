@@ -288,7 +288,7 @@ mod tests {
     /// I3: a session whose lock is held is never removed, however old.
     #[test]
     fn cleanup_skips_live_sessions() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let now = SystemTime::now();
         let live = ended(root.path(), now, Duration::ZERO, 1, 10);
         let old = ended(root.path(), now, Duration::ZERO, 2, 10);
@@ -306,7 +306,7 @@ mod tests {
     /// byte budget counted from the newest.
     #[test]
     fn cleanup_keeps_recent_ended() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let now = SystemTime::now();
         let ids: Vec<SessionId> = (0..25u8)
             .map(|i| ended(root.path(), now, Duration::ZERO, i, 1))
@@ -331,7 +331,7 @@ mod tests {
     /// only the budget removes anything.
     #[test]
     fn cleanup_total_byte_budget() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let now = SystemTime::now();
         let oldest = ended(root.path(), now, 3 * MIN, 1, 300);
         let old = ended(root.path(), now, 2 * MIN, 2, 600);
@@ -367,7 +367,7 @@ mod tests {
     /// held lock with garbage meta is a live session.
     #[test]
     fn cleanup_never_parses_meta() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let now = SystemTime::now();
         let live = ended(root.path(), now, Duration::ZERO, 1, 1);
         let dead = ended(root.path(), now, Duration::ZERO, 2, 1);
@@ -390,7 +390,7 @@ mod tests {
     /// names that are not ids are not ours to touch.
     #[test]
     fn cleanup_removes_lockless_and_ignores_foreign_names() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let now = SystemTime::now();
         let id = SessionId::new(1, 1);
         std::fs::create_dir(root.path().join(id.encode())).expect("mkdir");
@@ -408,7 +408,7 @@ mod tests {
     /// it right now).
     #[test]
     fn cleanup_removes_stale_tombs() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let now = SystemTime::now();
         let tomb = root
             .path()
@@ -429,7 +429,7 @@ mod tests {
     /// directory is removed exactly once, and the live one survives.
     #[test]
     fn concurrent_cleanups() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let now = SystemTime::now();
         let ids: Vec<SessionId> = (0..40u8)
             .map(|i| ended(root.path(), now, Duration::ZERO, i, 1))

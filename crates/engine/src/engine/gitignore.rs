@@ -670,7 +670,7 @@ mod tests {
         ];
 
         // git's own reading.
-        let repo = tempfile::tempdir()?;
+        let repo = hcore::fsutil::tempdir()?;
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .arg("-C")
@@ -1109,7 +1109,7 @@ mod tests {
     #[tokio::test]
     async fn gitignore_patterns_refuse_a_partial_selection() -> anyhow::Result<()> {
         for fail_fast in [true, false] {
-            let root = tempfile::tempdir()?;
+            let root = hcore::fsutil::tempdir()?;
             let mut engine = Engine::new(Config {
                 parallelism: None,
                 ..Config::for_tests(root.path())
@@ -1144,7 +1144,7 @@ mod tests {
     async fn gitignore_patterns_keep_every_package_that_cannot_be_read() -> anyhow::Result<()> {
         use crate::engine::fault_provider::{FaultProvider, Faults};
         for fail_fast in [true, false] {
-            let root = tempfile::tempdir()?;
+            let root = hcore::fsutil::tempdir()?;
             let mut engine = Engine::new(Config {
                 parallelism: None,
                 ..Config::for_tests(root.path())
@@ -1199,7 +1199,7 @@ mod tests {
             }
         }
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -1245,7 +1245,7 @@ mod tests {
 
     #[tokio::test]
     async fn listed_but_unresolvable_target_is_skipped() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())

@@ -198,7 +198,7 @@ mod tests {
     }
 
     fn make_engine(names: &[&'static str]) -> anyhow::Result<Arc<Engine>> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())

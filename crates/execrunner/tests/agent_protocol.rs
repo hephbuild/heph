@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 /// An agent serving on a socket in a temp dir, for the life of the test.
 struct Agent {
-    _dir: tempfile::TempDir,
+    _dir: hcore::fsutil::TempDir,
     socket: PathBuf,
     /// This agent's own registry, so a test can run its teardown without
     /// reaching any other test's targets.
@@ -37,7 +37,7 @@ struct Agent {
 
 impl Agent {
     fn start() -> Agent {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         // Short, because macOS caps `sun_path` at 104 bytes and a temp dir is
         // most of that already.
         let socket = dir.path().join("a.sock");
@@ -154,7 +154,7 @@ fn the_target_gets_the_agents_environment_with_the_requests_on_top() {
 /// when the environment it runs in ships another by the same name.
 #[test]
 fn the_targets_path_entries_lead_and_the_environments_follow() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let from_target = dir.path().join("target-bin");
     let from_env = dir.path().join("env-bin");
     for (d, who) in [(&from_target, "target"), (&from_env, "environment")] {
@@ -219,7 +219,7 @@ fn a_signalled_target_is_reported_as_signalled() {
 #[test]
 fn the_requests_cwd_is_honoured() {
     let agent = Agent::start();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let out = capture();
     let mut req = sh("pwd");
     req.cwd = dir.path().to_path_buf();
@@ -280,7 +280,7 @@ fn a_missing_program_fails_the_request() {
 #[test]
 fn a_signal_from_the_client_reaches_the_target() {
     let agent = Agent::start();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let pidfile = dir.path().join("pid");
     let out = capture();
 
@@ -315,7 +315,7 @@ fn a_signal_from_the_client_reaches_the_target() {
 #[test]
 fn a_target_dies_when_its_client_disconnects() {
     let agent = Agent::start();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let pidfile = dir.path().join("pid");
     let out = capture();
 
@@ -367,7 +367,7 @@ fn target_with_a_sigint_ignoring_grandchild(dir: &Path) -> (ExecRequest, PathBuf
 #[test]
 fn a_relayed_signal_kills_what_is_left_of_the_targets_group() {
     let agent = Agent::start();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let (req, pidfile, gpidfile) = target_with_a_sigint_ignoring_grandchild(dir.path());
     let out = capture();
 
@@ -405,7 +405,7 @@ fn a_relayed_signal_kills_what_is_left_of_the_targets_group() {
 #[test]
 fn a_disconnect_kills_what_is_left_of_the_targets_group() {
     let agent = Agent::start();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let (req, pidfile, gpidfile) = target_with_a_sigint_ignoring_grandchild(dir.path());
     let out = capture();
 
@@ -446,7 +446,7 @@ fn a_disconnect_kills_what_is_left_of_the_targets_group() {
 #[test]
 fn the_agents_teardown_kills_every_target_in_flight() {
     let agent = Agent::start();
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let (req, pidfile, gpidfile) = target_with_a_sigint_ignoring_grandchild(dir.path());
     let out = capture();
 
@@ -585,6 +585,7 @@ fn a_session_whose_launch_dies_fails_fast() {
     let dir = tempfile::Builder::new()
         .prefix("hs")
         .tempdir_in("/tmp")
+        .map(hcore::fsutil::TempDir::from)
         .expect("tempdir");
     let mut reg = RunnerRegistry::default();
     reg.register(Arc::new(SessionRunner::with_socket_root(

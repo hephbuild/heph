@@ -983,9 +983,9 @@ mod tests {
     use crate::engine::Config;
     use futures::TryStreamExt;
     use hbuiltins::pluginstatictarget;
+    use hcore::fsutil::tempdir;
     use hmodel::htmatcher::Matcher;
     use std::collections::HashMap;
-    use tempfile::tempdir;
 
     mod merge {
         use super::*;
@@ -1915,7 +1915,7 @@ mod tests {
         delay: impl Fn(usize) -> std::time::Duration + Send + Sync + 'static,
         inflight: Arc<std::sync::atomic::AtomicUsize>,
         peak: Arc<std::sync::atomic::AtomicUsize>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
@@ -2125,7 +2125,7 @@ mod tests {
             healthy: Vec<pluginstatictarget::Target>,
             targets: Vec<pluginstatictarget::Target>,
             faults: Faults,
-        ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+        ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
             let root = tempdir()?;
             let mut engine = Engine::new(Config {
                 parallelism: None,

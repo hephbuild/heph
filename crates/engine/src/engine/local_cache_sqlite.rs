@@ -1857,8 +1857,8 @@ impl Drop for SqliteCacheWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hcore::fsutil::tempdir;
     use std::io::{Read, Write};
-    use tempfile::tempdir;
 
     fn open(path: &std::path::Path) -> Result<LocalCacheSQLite> {
         LocalCacheSQLite::with_pipe_limit(path.to_path_buf(), 1024, 4)

@@ -1729,7 +1729,7 @@ mod tests {
     /// skipped record there is no pass.
     #[tokio::test]
     async fn finish_fills_held_records() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine =
             Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
         let rs = engine.new_state_with_events(false, None);
@@ -1791,7 +1791,7 @@ mod tests {
     /// culprit is a file names it in `root_file` alone.
     #[tokio::test]
     async fn finish_splits_root_and_root_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine =
             Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
         let rs = engine.new_state_with_events(false, None);
@@ -1849,7 +1849,7 @@ mod tests {
     /// no second pass.
     #[tokio::test]
     async fn finish_releases_held_records() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine =
             Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
         let rs = engine.new_state_with_events(false, None);
@@ -1911,7 +1911,7 @@ mod tests {
     #[tokio::test]
     async fn finish_pure_chain_output_size() {
         const N: usize = 1_000;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine =
             Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
         let rs = engine.new_state_with_events(false, None);
@@ -1949,7 +1949,7 @@ mod tests {
     #[tokio::test]
     async fn finish_builds_one_path_at_a_time() {
         const N: usize = 50;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine =
             Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
         let rs = engine.new_state_with_events(false, None);
@@ -2257,7 +2257,7 @@ mod tests {
         events: Vec<BuildEventKind>,
         w: W,
     ) -> (Collected<()>, bool) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine =
             Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
         let rs = engine.new_state_with_events(false, None);

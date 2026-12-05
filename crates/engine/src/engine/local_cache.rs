@@ -1617,8 +1617,8 @@ mod tests {
     use hmodel::htpkg::PkgBuf;
     use std::collections::BTreeMap;
 
-    fn test_engine() -> (Engine, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn test_engine() -> (Engine, hcore::fsutil::TempDir) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(dir.path())
@@ -1630,8 +1630,8 @@ mod tests {
     /// Engine whose durable cache spills to plain files above `threshold` bytes,
     /// so a test can exercise the file-backed route (the only one that can adopt
     /// an artifact file) without writing the 8 MiB the default would need.
-    fn test_engine_spilling_at(threshold: u64) -> (Engine, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn test_engine_spilling_at(threshold: u64) -> (Engine, hcore::fsutil::TempDir) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine = Engine::new(Config {
             parallelism: None,
             spill_threshold_bytes: threshold,
@@ -1644,8 +1644,8 @@ mod tests {
     /// Engine wired to the remote cache at `remote_uri` (a `file://` dir shared
     /// across engines). Returns an `Arc` so the `self: &Arc<Self>` upload helper
     /// can be called.
-    fn engine_with_remote(remote_uri: &str) -> (Arc<Engine>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn engine_with_remote(remote_uri: &str) -> (Arc<Engine>, hcore::fsutil::TempDir) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let engine = Engine::new(Config {
             parallelism: None,
             remote_caches: vec![crate::engine::RemoteCacheDef {
@@ -1669,7 +1669,7 @@ mod tests {
     /// whole revision (manifest + blob) coming from the one remote.
     #[tokio::test]
     async fn remote_cache_round_trips_between_engines() {
-        let remote = tempfile::tempdir().expect("remote dir");
+        let remote = hcore::fsutil::tempdir().expect("remote dir");
         let remote_uri = format!("file://{}", remote.path().display());
         let ctoken = StdCancellationToken::new();
         let addr = test_addr();
@@ -1814,7 +1814,7 @@ mod tests {
     /// no explicit cleanup left to notice if one of them stops being a guard.
     #[tokio::test]
     async fn a_completed_upload_leaves_no_temp_blobs_behind() {
-        let remote = tempfile::tempdir().expect("remote dir");
+        let remote = hcore::fsutil::tempdir().expect("remote dir");
         let remote_uri = format!("file://{}", remote.path().display());
         let ctoken = StdCancellationToken::new();
         let addr = test_addr();
@@ -1857,7 +1857,7 @@ mod tests {
     async fn spawn_remote_upload_tracks_bg_pending_and_lands() {
         use std::sync::atomic::Ordering;
 
-        let remote = tempfile::tempdir().expect("remote dir");
+        let remote = hcore::fsutil::tempdir().expect("remote dir");
         let remote_uri = format!("file://{}", remote.path().display());
         let ctoken = StdCancellationToken::new();
         let addr = test_addr();
@@ -1910,7 +1910,7 @@ mod tests {
     async fn spawn_remote_upload_reads_under_a_read_lock() {
         use std::sync::atomic::Ordering;
 
-        let remote = tempfile::tempdir().expect("remote dir");
+        let remote = hcore::fsutil::tempdir().expect("remote dir");
         let remote_uri = format!("file://{}", remote.path().display());
         let ctoken = StdCancellationToken::new();
         let addr = test_addr();
@@ -1974,7 +1974,7 @@ mod tests {
     /// A missing remote entry yields `None` (→ execute), not an error.
     #[tokio::test]
     async fn remote_download_miss_is_none() {
-        let remote = tempfile::tempdir().expect("remote dir");
+        let remote = hcore::fsutil::tempdir().expect("remote dir");
         let remote_uri = format!("file://{}", remote.path().display());
         let (engine, _d) = engine_with_remote(&remote_uri);
         let ctoken = StdCancellationToken::new();
@@ -1995,7 +1995,7 @@ mod tests {
     /// decided "already built".
     #[tokio::test]
     async fn remote_probe_rejects_a_revision_whose_blob_is_gone() {
-        let remote = tempfile::tempdir().expect("remote dir");
+        let remote = hcore::fsutil::tempdir().expect("remote dir");
         let remote_uri = format!("file://{}", remote.path().display());
         let ctoken = StdCancellationToken::new();
         let addr = test_addr();
@@ -2609,7 +2609,7 @@ mod tests {
         for (path, inline_threshold, in_memory) in
             [("bytes", 1024 * 1024, true), ("stream", 0, false)]
         {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let cache: Arc<dyn LocalCache> = Arc::new(
                 LocalCacheSQLite::with_pipe_limit(
                     dir.path().join("cache.db"),
@@ -3477,7 +3477,7 @@ mod tests {
     /// reaches the remote, whatever the target's `cache.remote` said.
     #[tokio::test]
     async fn an_entry_with_host_paths_is_never_uploaded() {
-        let remote = tempfile::tempdir().expect("remote dir");
+        let remote = hcore::fsutil::tempdir().expect("remote dir");
         let remote_uri = format!("file://{}", remote.path().display());
         let ctoken = StdCancellationToken::new();
         let addr = test_addr();
@@ -3583,7 +3583,7 @@ mod tests {
         }
     }
 
-    fn engine_with_cache(cache: Arc<dyn LocalCache>) -> (Engine, tempfile::TempDir) {
+    fn engine_with_cache(cache: Arc<dyn LocalCache>) -> (Engine, hcore::fsutil::TempDir) {
         let (mut engine, dir) = test_engine();
         engine.local_cache = cache;
         (engine, dir)
@@ -3795,7 +3795,7 @@ mod tests {
     #[tokio::test]
     async fn failure_artifacts_never_reach_a_manifest() -> anyhow::Result<()> {
         use crate::engine::result::{OutputMatcher, ResultOptions};
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut engine = Engine::new(Config {
             parallelism: None,

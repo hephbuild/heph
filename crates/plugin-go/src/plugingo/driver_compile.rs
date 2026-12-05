@@ -977,7 +977,7 @@ mod log_tests {
 
     #[tokio::test]
     async fn a_compiles_log_reaches_the_writers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let go = fake_go(dir.path(), "echo 'note: inlining'\necho 'warning: x' >&2");
         let (out, err) = (Shared::default(), Shared::default());
         step(&go, dir.path(), &mut captured(&out, &err))
@@ -993,7 +993,7 @@ mod log_tests {
 
     #[tokio::test]
     async fn a_failed_compile_under_log_capture_names_no_log() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let go = fake_go(dir.path(), "echo 'a.go:1: undefined: x' >&2\nexit 2");
         let (out, err) = (Shared::default(), Shared::default());
         let e = step(&go, dir.path(), &mut captured(&out, &err))
@@ -1019,7 +1019,7 @@ mod log_tests {
     /// streams to `log.txt` and returns it, as before.
     #[tokio::test]
     async fn an_older_host_keeps_its_own_log_on_failure() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = dir.path().join("log.txt");
         let ok = fake_go(dir.path(), "echo quiet >&2");
         step(&ok, dir.path(), &mut ToolLog::OwnFile(log_path.clone()))

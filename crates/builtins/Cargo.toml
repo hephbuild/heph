@@ -34,4 +34,3 @@ enclose = "1"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["time"] }
-tempfile = "3"

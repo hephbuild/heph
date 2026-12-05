@@ -288,7 +288,7 @@ mod tests {
     // it.
     #[test]
     fn unset_hooks_are_silent_and_set_hooks_fire_only_their_own_call() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let a = addr();
 
         let reader_calls = Arc::new(AtomicUsize::new(0));

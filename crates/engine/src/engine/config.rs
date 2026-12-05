@@ -359,13 +359,13 @@ mod tests {
     /// scope" — one shared lineage — rather than an error.
     #[test]
     fn git_branch_outside_a_checkout_expands_to_empty() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         assert_eq!(expand_scope("${git:branch}", tmp.path()), "");
     }
 
     #[test]
     fn git_branch_reads_the_current_branch_from_head() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join(".git")).expect("mkdir");
         std::fs::write(
             tmp.path().join(".git").join("HEAD"),
@@ -380,7 +380,7 @@ mod tests {
     /// A detached HEAD is a sha, not a lineage anyone means to share.
     #[test]
     fn a_detached_head_expands_to_empty() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join(".git")).expect("mkdir");
         std::fs::write(
             tmp.path().join(".git").join("HEAD"),

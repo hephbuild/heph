@@ -1329,7 +1329,7 @@ mod tests {
     /// list's, in the UI: I4.)
     #[test]
     fn log_tail_is_bounded() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
 
         // A 1 GB log, as a failure slot's `log.txt` (sparse: no disk).
         let path = dir.path().join("log.txt");

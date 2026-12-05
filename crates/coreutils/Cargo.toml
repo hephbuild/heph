@@ -80,5 +80,5 @@ regex-syntax = "0.8"
 grep-matcher = "0.1"
 
 [dev-dependencies]
-tempfile = "3"
+hcore = { package = "core", path = "../core" }
 uucore = "0.13"

@@ -415,7 +415,7 @@ mod tests {
     /// sweep would be fighting over the same tree.
     #[test]
     fn the_sweep_reclaims_dead_audit_dirs_and_spares_live_ones() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let root = audit_root(tmp.path());
 
         // pid 1 always exists; a very high pid almost certainly does not, and
@@ -443,7 +443,7 @@ mod tests {
     /// writes. Both still sweep on the same pid.
     #[test]
     fn two_runs_in_one_process_do_not_share_an_audit_directory() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let pid = std::process::id();
         assert_ne!(
             audit_run_dir(tmp.path(), pid, 0),
@@ -527,7 +527,7 @@ mod tests {
 
     #[test]
     fn slot_meta_round_trips_and_rejects_a_foreign_format() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         write_slot_meta(tmp.path(), "s", &meta("//a:b"));
         assert_eq!(read_slot_meta(tmp.path(), "s"), Some(meta("//a:b")));
 
@@ -544,7 +544,7 @@ mod tests {
     /// recorded origin cannot drift.
     #[test]
     fn writing_meta_twice_keeps_the_first() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         write_slot_meta(tmp.path(), "s", &meta("//first:one"));
         write_slot_meta(tmp.path(), "s", &meta("//second:two"));
         assert_eq!(
@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn measure_counts_bytes_and_does_not_follow_symlinks() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let d = tmp.path().join("t");
         std::fs::create_dir_all(d.join("sub")).expect("mkdir");
         std::fs::write(d.join("a"), vec![0u8; 100]).expect("write");

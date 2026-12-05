@@ -211,7 +211,7 @@ mod tests {
     /// `BUILD` holding `on_disk`; `field` of the `target()` call at `call`,
     /// for a spec evaluated from `evaluated`.
     fn located_in(evaluated: &str, on_disk: &str, call: SpanKey, field: Option<&str>) -> Located {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("BUILD"), on_disk).expect("write");
         index(dir.path(), "BUILD").locate(&source(evaluated, call, CallArgs::Options), field)
     }
@@ -304,7 +304,7 @@ target(
     /// changed.
     #[test]
     fn a_source_with_no_record_is_changed() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("BUILD"), SRC).expect("write");
         let (start_line, start_col, end_line, end_col) = B;
         let bare = SpecSource::checked(
@@ -331,7 +331,7 @@ target(
     fn only_a_target_call_is_searched() {
         let src =
             "heph.go.library(name = \"b\", deps = [])\nt = target\nt(name = \"c\", deps = [])\n";
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("BUILD"), src).expect("write");
         let index = index(dir.path(), "BUILD");
         assert_eq!(
@@ -376,7 +376,7 @@ target(
         let src: String = (0..n)
             .map(|i| format!("target(name = \"t{i}\", deps = [])\n"))
             .collect();
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("BUILD"), &src).expect("write");
         let visited = || CALLS_VISITED.with(std::cell::Cell::get);
         let before = visited();
@@ -405,7 +405,7 @@ target(
     /// it changed since evaluation, so the diagnostic can say so.
     #[test]
     fn a_file_that_no_longer_parses_changed() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("BUILD"), "target(").expect("write");
         for file in ["BUILD", "gone"] {
             assert_eq!(

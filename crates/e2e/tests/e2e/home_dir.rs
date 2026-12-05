@@ -52,7 +52,7 @@ async fn run_with_config(root: &Path, home_dir: Option<PathBuf>) -> Arc<Engine> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_home_is_dot_heph_under_the_root() {
-    let ws = tempfile::tempdir().expect("tempdir");
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
     let root = ws.path();
     let e = run_with_config(root, None).await;
 
@@ -68,8 +68,8 @@ async fn the_default_home_is_dot_heph_under_the_root() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_absolute_home_dir_is_used_as_written() {
-    let ws = tempfile::tempdir().expect("tempdir");
-    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
+    let elsewhere = hcore::fsutil::tempdir().expect("tempdir");
     let root = ws.path();
     let home = elsewhere.path().join("state");
     let e = run_with_config(root, Some(home.clone())).await;

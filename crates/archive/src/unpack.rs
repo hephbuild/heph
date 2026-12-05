@@ -1214,7 +1214,7 @@ mod tests {
         format: Format,
         strip: u32,
         executable: bool,
-    ) -> (tempfile::TempDir, anyhow::Result<usize>) {
+    ) -> (hcore::fsutil::TempDir, anyhow::Result<usize>) {
         let opts = UnpackOptions {
             strip_components: strip,
             executable: if executable {
@@ -1234,8 +1234,8 @@ mod tests {
         bytes: &[u8],
         format: Format,
         opts: UnpackOptions,
-    ) -> (tempfile::TempDir, anyhow::Result<usize>) {
-        let dir = tempfile::tempdir().unwrap();
+    ) -> (hcore::fsutil::TempDir, anyhow::Result<usize>) {
+        let dir = hcore::fsutil::tempdir().unwrap();
         let archive = dir.path().join(name);
         std::fs::write(&archive, bytes).unwrap();
         let out = dir.path().join("out");
@@ -1257,7 +1257,7 @@ mod tests {
     }
 
     /// The files under `out/`, sorted, workspace-style (`a/b`).
-    fn listing(dir: &tempfile::TempDir) -> Vec<String> {
+    fn listing(dir: &hcore::fsutil::TempDir) -> Vec<String> {
         let out = dir.path().join("out");
         let mut seen = Vec::new();
         let mut todo = vec![out.clone()];
@@ -1289,7 +1289,11 @@ mod tests {
     }
 
     /// Unpack `bytes` as `format` into a fresh `out/` of a fresh tempdir.
-    fn run(bytes: &[u8], format: Format, strip: u32) -> (tempfile::TempDir, anyhow::Result<usize>) {
+    fn run(
+        bytes: &[u8],
+        format: Format,
+        strip: u32,
+    ) -> (hcore::fsutil::TempDir, anyhow::Result<usize>) {
         run_with(bytes, format, strip, Limits::default(), &never)
     }
 
@@ -1299,8 +1303,8 @@ mod tests {
         strip: u32,
         limits: Limits,
         cancelled: &dyn Fn() -> bool,
-    ) -> (tempfile::TempDir, anyhow::Result<usize>) {
-        let dir = tempfile::tempdir().unwrap();
+    ) -> (hcore::fsutil::TempDir, anyhow::Result<usize>) {
+        let dir = hcore::fsutil::tempdir().unwrap();
         let archive = dir.path().join("archive");
         std::fs::write(&archive, bytes).unwrap();
         let out = dir.path().join("out");
@@ -1313,11 +1317,11 @@ mod tests {
         (dir, r)
     }
 
-    fn read(dir: &tempfile::TempDir, rel: &str) -> String {
+    fn read(dir: &hcore::fsutil::TempDir, rel: &str) -> String {
         std::fs::read_to_string(dir.path().join("out").join(rel)).unwrap()
     }
 
-    fn mode(dir: &tempfile::TempDir, rel: &str) -> u32 {
+    fn mode(dir: &hcore::fsutil::TempDir, rel: &str) -> u32 {
         std::fs::symlink_metadata(dir.path().join("out").join(rel))
             .unwrap()
             .permissions()
@@ -1963,7 +1967,7 @@ mod tests {
             E::File("big", &big, 0o644),
             E::File("small", b"s", 0o644),
         ]));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let archive = dir.path().join("t");
         std::fs::write(&archive, &bytes).unwrap();
         // Entries: `big`'s header is polled once; then the skip's reads.
@@ -2365,7 +2369,7 @@ mod tests {
     /// inflates to anything else, is too short, or is not gzip at all is not.
     #[test]
     fn gz_holds_tar_reads_the_inflated_head() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let mut short_tar = sample_tar();
         short_tar.truncate(Format::SNIFF_LEN);
         for (body, want) in [
@@ -2386,7 +2390,7 @@ mod tests {
 
     #[test]
     fn a_bare_gz_is_bounded_and_cancellable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let archive = dir.path().join("big.gz");
         std::fs::write(&archive, gz(&vec![b'x'; 4 << 20])).unwrap();
         let opts = UnpackOptions {
@@ -2636,7 +2640,7 @@ mod tests {
 
     #[test]
     fn an_existing_destination_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let archive = dir.path().join("a.tar");
         std::fs::write(&archive, sample_tar()).unwrap();
         let out = dir.path().join("out");
@@ -2663,7 +2667,7 @@ mod tests {
     fn cancellation_stops_mid_entry() {
         let big = vec![b'x'; 4 << 20];
         let bytes = gz(&tar_bytes(&[E::File("big", &big, 0o644)]));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let archive = dir.path().join("archive");
         std::fs::write(&archive, &bytes).unwrap();
         let out = dir.path().join("out");
@@ -2686,7 +2690,7 @@ mod tests {
     fn cancellation_stops_mid_entry_in_an_xz() {
         let big = vec![b'x'; 4 << 20];
         let bytes = xz(&tar_bytes(&[E::File("big", &big, 0o644)]));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let archive = dir.path().join("archive");
         std::fs::write(&archive, &bytes).unwrap();
         let out = dir.path().join("out");

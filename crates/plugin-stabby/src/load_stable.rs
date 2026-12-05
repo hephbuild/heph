@@ -2011,7 +2011,7 @@ mod tests {
     #[test]
     fn a_plugin_gets_its_supervisor_sink_only_once_the_supervisor_runs() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let exe = dir.path().join("fake-supervisor");
         // Stands in for `heph __supervisor --ipc-fd N`: holds its socket end
         // until the host's end closes.

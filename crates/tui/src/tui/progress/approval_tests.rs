@@ -121,7 +121,7 @@ fn approve_armed_after_delay() {
     }
 
     // The next request gets its own lockout; a notice tab keeps the clock.
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let center = ApprovalCenter::new();
     let build = center.build();
     let mut a = center.request(&build, "//p:a".into(), Vec::new());
@@ -424,7 +424,7 @@ fn control_bytes_never_reach_terminal_notice() {
     ];
     let cols: u16 = 40;
     for (name, content, want) in cases {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let center = ApprovalCenter::new();
         let _t = center.request(
             &center.build(),
@@ -457,7 +457,7 @@ fn control_bytes_never_reach_terminal_notice() {
 /// view, the prompt row nor the line ever shows a notice's path.
 #[test]
 fn no_home_path_on_any_screen_approval_view() {
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let home_str = home.path().display().to_string();
     let center = ApprovalCenter::new();
     let build = center.build();
@@ -495,7 +495,7 @@ fn no_home_path_on_any_screen_approval_view() {
 #[test]
 fn approval_view_narrow_and_short() {
     use crate::tui::dashboard::approval::ApprovalClick;
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let center = ApprovalCenter::new();
     let build = center.build();
     let _t = center.request(
@@ -550,7 +550,7 @@ fn approval_view_narrow_and_short() {
 #[test]
 fn a_drag_in_the_notice_selects_all_of_it() {
     use ratatui::layout::Position;
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let center = ApprovalCenter::new();
     let mut content: String = (1..=40).map(|i| format!("line{i}\n")).collect();
     content.push_str(&"x".repeat(50));
@@ -595,7 +595,7 @@ fn a_drag_in_the_notice_selects_all_of_it() {
 #[test]
 fn a_drags_scroll_stays_with_the_notice_it_came_from() {
     use ratatui::layout::Position;
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let center = ApprovalCenter::new();
     let content: String = (1..=40).map(|i| format!("line{i}\n")).collect();
     let mut tickets: Vec<ApprovalTicket> = ["//p:a", "//p:b"]

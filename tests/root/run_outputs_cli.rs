@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 struct Ws {
-    dir: tempfile::TempDir,
-    home: tempfile::TempDir,
-    remote: tempfile::TempDir,
+    dir: hcore::fsutil::TempDir,
+    home: hcore::fsutil::TempDir,
+    remote: hcore::fsutil::TempDir,
 }
 
 impl Ws {
@@ -25,9 +25,9 @@ impl Ws {
     /// by its bytes.
     fn new() -> Self {
         let ws = Self {
-            dir: tempfile::tempdir().expect("tempdir"),
-            home: tempfile::tempdir().expect("home"),
-            remote: tempfile::tempdir().expect("remote"),
+            dir: hcore::fsutil::tempdir().expect("tempdir"),
+            home: hcore::fsutil::tempdir().expect("home"),
+            remote: hcore::fsutil::tempdir().expect("remote"),
         };
         std::fs::write(
             ws.dir.path().join(".hephconfig"),

@@ -38,7 +38,7 @@ const FOOTER_ANNOTATIONS: &str = "annotations are required by requireTypeAnnotat
 
 /// A workspace on disk and the shadow record its buildfile plugin fills.
 struct Ws {
-    dir: tempfile::TempDir,
+    dir: hcore::fsutil::TempDir,
     shadowed: ShadowedChecks,
 }
 
@@ -47,7 +47,7 @@ impl Ws {
     /// `options` (YAML mapping lines, `""` for none).
     fn new(files: &[(&str, &str)], options: &str) -> Self {
         let ws = Self {
-            dir: tempfile::tempdir().expect("tempdir"),
+            dir: hcore::fsutil::tempdir().expect("tempdir"),
             shadowed: ShadowedChecks::default(),
         };
         for (path, content) in files {

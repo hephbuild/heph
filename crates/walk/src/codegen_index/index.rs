@@ -618,13 +618,13 @@ mod tests {
     }
 
     struct Ws {
-        _dir: tempfile::TempDir,
+        _dir: hcore::fsutil::TempDir,
         root: PathBuf,
         home: PathBuf,
     }
 
     fn ws() -> Ws {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let root = dir.path().join("ws");
         std::fs::create_dir_all(&root).unwrap();
         let home = root.join(".heph");
@@ -1153,7 +1153,7 @@ mod tests {
 
     #[test]
     fn shared_home_keys_db_by_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let home = dir.path().join("home");
         let (r1, r2) = (dir.path().join("r1"), dir.path().join("r2"));
         std::fs::create_dir_all(&r1).unwrap();

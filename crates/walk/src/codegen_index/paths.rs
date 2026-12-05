@@ -172,8 +172,8 @@ mod tests {
 
     #[test]
     fn a_home_inside_the_root_keeps_the_plain_name_and_outside_is_keyed() {
-        let root = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
+        let root = hcore::fsutil::tempdir().unwrap();
+        let other = hcore::fsutil::tempdir().unwrap();
         let inside = db_path(root.path(), &root.path().join(".heph"));
         assert_eq!(inside.file_name().unwrap(), "index.db");
         let rel = db_path(root.path(), Path::new(".heph"));
@@ -184,7 +184,7 @@ mod tests {
             name.starts_with("index-") && name.ends_with(".db"),
             "{name}"
         );
-        let second = tempfile::tempdir().unwrap();
+        let second = hcore::fsutil::tempdir().unwrap();
         assert_ne!(outside, db_path(second.path(), other.path()));
     }
 

@@ -122,7 +122,7 @@ async fn test_codegen_build_binary_outputs_hello() -> anyhow::Result<()> {
     let ws = make_workspace(dir)?;
     let result = ws.run("//:build@v=host").await?;
 
-    let tmp = tempfile::tempdir().context("create tempdir for binary")?;
+    let tmp = hcore::fsutil::tempdir().context("create tempdir for binary")?;
     let mut binary_path: Option<std::path::PathBuf> = None;
 
     for artifact in &result.artifacts {

@@ -310,7 +310,7 @@ mod tests {
     /// the await would have added.
     #[tokio::test]
     async fn emit_scope_with_cancelled_during_on_error_still_ends() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let _rt = crate::engine::test_rt_enter();
         let mut e = Engine::new(Config {
             parallelism: None,

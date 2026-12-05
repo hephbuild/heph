@@ -218,7 +218,7 @@ fn default_builder_can_export() -> bool {
         if !docker_available() {
             return false;
         }
-        let Ok(dir) = tempfile::tempdir() else {
+        let Ok(dir) = hcore::fsutil::tempdir() else {
             return false;
         };
         let ctx = dir.path();

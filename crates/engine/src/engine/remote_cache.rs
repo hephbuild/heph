@@ -2535,7 +2535,7 @@ mod tests {
     /// cache silently signing with the other's credentials; name both and stop.
     #[test]
     fn caches_that_share_an_environment_namespace_are_rejected() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let err = RemoteCacheSet::new(
             &[
                 def("build-cache", "memory:///a", true, true),
@@ -2812,7 +2812,7 @@ mod tests {
     /// up on it.
     #[tokio::test]
     async fn scratch_reads_share_the_breaker() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let backend = Arc::new(CountingFailBackend::default());
         let set = RemoteCacheSet::with_backend(backend.clone(), dir.path().to_path_buf());
 
@@ -2906,7 +2906,7 @@ mod tests {
     /// cache for every artifact and scratch read in the run.
     #[tokio::test]
     async fn a_local_write_failure_on_a_snapshot_pull_spares_the_breaker() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let body = vec![7u8; 3 * SNAPSHOT_STREAM_BUF];
         let set =
             RemoteCacheSet::with_backend(Arc::new(OneBodyBackend(body)), dir.path().to_path_buf());
@@ -2960,7 +2960,7 @@ mod tests {
     /// its breaker and is skipped.
     #[tokio::test]
     async fn failing_backend_is_best_effort_and_trips_breaker() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let set = failing_set(dir.path().to_path_buf());
         let addr = addr();
 
@@ -2986,7 +2986,7 @@ mod tests {
     /// snapshot read returns the error.
     #[tokio::test]
     async fn a_failed_bulk_open_is_a_blob_miss_and_a_snapshot_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         // Not an auth failure, which would disable the cache at once.
         let set = RemoteCacheSet::with_backend(
             Arc::new(CountingFailBackend::default()),
@@ -3356,7 +3356,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         });
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let set = RemoteCacheSet::with_backend(backend.clone(), dir.path().to_path_buf());
         let rev = RemoteRevision {
             cache_idx: 0,
@@ -3508,7 +3508,7 @@ mod tests {
             manifest: borsh::to_vec(&manifest).expect("serialize"),
         });
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut cache_def = def("slow", "memory:///slow", true, true);
         cache_def.concurrency = CONCURRENCY;
         let set = Arc::new(RemoteCacheSet {
@@ -3524,7 +3524,7 @@ mod tests {
             cache_idx: 0,
             manifest,
         });
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         for i in 0..shared_slots + 4 {
             let (set, rev, addr, tmp) = (
                 Arc::clone(&set),
@@ -3630,7 +3630,7 @@ mod tests {
             manifest: borsh::to_vec(&manifest).expect("serialize"),
         });
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut cache_def = def("probe", "memory:///probe", true, true);
         cache_def.concurrency = CONCURRENCY;
         let set = Arc::new(RemoteCacheSet {
@@ -3904,7 +3904,7 @@ mod tests {
     /// live response stream per artifact.
     #[tokio::test]
     async fn blob_pulls_fan_out_within_the_blob_bound() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let addr = addr();
         let artifacts: Vec<RemoteManifestArtifact> =
             (0..FANOUT_ARTIFACTS).map(probe_artifact).collect();
@@ -3970,7 +3970,7 @@ mod tests {
     /// holds an `object_store` multipart buffer.
     #[tokio::test]
     async fn put_revision_fans_out_within_the_blob_bound() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let addr = addr();
 
         // One shared temp file is enough — the bound is on how many puts are open
@@ -4036,7 +4036,7 @@ mod tests {
     /// since the other blobs never finish.
     #[tokio::test]
     async fn a_failed_blob_stops_the_revision_upload() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let addr = addr();
         let blob_src = dir.path().join("src.blob");
         std::fs::write(&blob_src, b"data").expect("write blob");
@@ -4122,7 +4122,7 @@ mod tests {
     /// blob is done, never gets there.
     #[tokio::test]
     async fn a_slow_first_blob_does_not_hold_the_pull_back() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let addr = addr();
         let count = REVISION_BLOB_CONCURRENCY + 1;
         let artifacts: Vec<RemoteManifestArtifact> = (0..count).map(probe_artifact).collect();
@@ -4172,7 +4172,7 @@ mod tests {
     async fn the_uploaded_manifest_mirrors_the_local_one() {
         use crate::engine::driver::outputartifact;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let remote = RemoteCacheSet::new(
             &[def("m", "memory:///m", true, true)],
             dir.path().to_path_buf(),
@@ -4320,7 +4320,7 @@ mod tests {
     /// leaves the build hanging on the very transfer the user gave up on.
     #[tokio::test]
     async fn blob_fetch_aborts_on_cancellation() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let addr = addr();
         let set = StalledBlobBackend::set(&addr, dir.path().to_path_buf());
 
@@ -4359,7 +4359,7 @@ mod tests {
     /// partial file.
     #[tokio::test]
     async fn a_dropped_blob_fetch_reclaims_its_partial_temp() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let addr = addr();
         let set = StalledBlobBackend::set(&addr, dir.path().to_path_buf());
 
@@ -4413,7 +4413,7 @@ mod tests {
     // runtime needs a worker other than the one parked on it to drive the task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_encode_reclaims_its_finished_temp() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let tmp_dir = dir.path().to_path_buf();
         let (created_tx, created_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -4470,7 +4470,7 @@ mod tests {
     /// is fatal, not a miss.
     #[test]
     fn the_sweep_reclaims_only_provably_abandoned_temps() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
 
         let plant = |name: &str, age: Option<Duration>| {
             let path = dir.path().join(name);
@@ -4588,7 +4588,7 @@ mod tests {
             def("a", "memory:///a", true, true),
             def("b", "memory:///b", true, true),
         ];
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let set = RemoteCacheSet::new(&defs, dir.path().to_path_buf()).expect("set");
         let addr = addr();
 
@@ -4671,7 +4671,7 @@ mod tests {
     /// temp is handed back.
     #[tokio::test]
     async fn a_blob_larger_than_the_write_buffer_lands_whole() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let addr = addr();
         let len = 3 * BLOB_TEMP_WRITE_BUFFER + 12_345;
         let blob: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
@@ -4718,7 +4718,7 @@ mod tests {
     #[tokio::test]
     async fn a_gzip_blob_in_a_v2_manifest_is_a_miss() {
         let defs = vec![def("a", "memory:///a", true, true)];
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let set = RemoteCacheSet::new(&defs, dir.path().to_path_buf()).expect("set");
         let addr = addr();
         let blob = dir.path().join("b");
@@ -4754,7 +4754,7 @@ mod tests {
     #[tokio::test]
     async fn a_v1_remote_entry_is_not_read() {
         let defs = vec![def("a", "memory:///a", true, true)];
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let set = RemoteCacheSet::new(&defs, dir.path().to_path_buf()).expect("set");
         let addr = addr();
         let manifest = RemoteManifest {
@@ -4819,7 +4819,7 @@ mod tests {
         const CACHES: usize = 3;
         const BLOBS: usize = 4;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let barrier = Arc::new(tokio::sync::Barrier::new(CACHES * BLOBS));
         let caches = (0..CACHES)
             .map(|i| {
@@ -4857,7 +4857,7 @@ mod tests {
     #[tokio::test]
     async fn read_only_cache_is_not_written() {
         let defs = vec![def("ro", "memory:///ro", true, false)];
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let set = RemoteCacheSet::new(&defs, dir.path().to_path_buf()).expect("set");
         let addr = addr();
 

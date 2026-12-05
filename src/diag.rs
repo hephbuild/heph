@@ -617,7 +617,7 @@ mod tests {
         // `OnceLock`, so this test would decide where every *other* test in the
         // binary thinks dumps go — which is exactly how it broke
         // `the_dump_path_is_absolute`, ordering-dependent and only on CI.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("dump.txt");
 
         sweep(&path);
@@ -687,7 +687,7 @@ mod tests {
     /// A symlink planted where the dump goes is not written through.
     #[test]
     fn a_dump_is_not_written_through_a_symlink() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let dir = tmp.path().join("diag");
 
         let fd = open_dump(&dir.join("dump.txt")).expect("open");
@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn a_fresh_private_dir_is_0700_and_its_parents_are_not() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let parent = tmp.path().join("p");
         let dir = parent.join("heph-diag-x");
         ensure_private_dir(&dir).expect("private dir");
@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn a_preexisting_open_or_symlinked_private_dir_is_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
 
         let open = tmp.path().join("open");
         std::fs::create_dir(&open).expect("mkdir");
@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn an_inflight_request_is_answered_once() {
         use crate::tui::session::files;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         assert!(!answer_inflight_request(dir.path(), String::new));
         std::fs::write(dir.path().join(files::INFLIGHT_REQUEST), b"").expect("request");
         assert!(answer_inflight_request(dir.path(), || "REPORT".to_owned()));

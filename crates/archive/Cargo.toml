@@ -39,7 +39,6 @@ lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "x
 wax = { version = "0.7", optional = true }
 
 [dev-dependencies]
-tempfile = "3"
 # The golden byte pins in `write`'s tests.
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 # `.tar.xz` fixtures for the unpacker's tests.

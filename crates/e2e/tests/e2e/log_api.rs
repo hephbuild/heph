@@ -177,8 +177,8 @@ fn gated(name: &str, c: &Path, before: &str, after: &str, code: u8) -> String {
 /// failure and a success, and a `cache = false` success's kept live file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_api_picks_latest_source() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let c = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let c = hcore::fsutil::tempdir()?;
     let root = ws.path();
     let flaky = |word: &str, code: u8| {
         format!(
@@ -282,8 +282,8 @@ target(name = "nocache", driver = "bash", cache = False, out = "n.txt", run = "e
 /// for the start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_api_follow_ends_with_run() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let c = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let c = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         &(gated("pending", c.path(), "echo one", "echo two", 0)
@@ -356,8 +356,8 @@ async fn wait_file(path: &Path) {
 /// none; once over, the old answers hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_quiet_run_is_started_without_a_session() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let c = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let c = hcore::fsutil::tempdir()?;
     let cp = c.path().display();
     write_build(
         ws.path(),
@@ -479,9 +479,9 @@ fn chatty(name: &str, c: &Path, code: u8) -> String {
 /// record after the unlink, before the end record lands, gets the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn follow_survives_live_file_unlink() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let c = tempfile::tempdir()?;
-    let user = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let c = hcore::fsutil::tempdir()?;
+    let user = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         &(chatty("ok", c.path(), 0) + &chatty("bad", c.path(), 1)),
@@ -629,10 +629,10 @@ fn append_record(dir: &Path, record: &SessionRecord) {
 /// ignored; a live session that recorded no `RunLog` reads as no log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_follow_across_engines() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let elsewhere = tempfile::tempdir()?;
-    let c = tempfile::tempdir()?;
-    let user = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
+    let elsewhere = hcore::fsutil::tempdir()?;
+    let c = hcore::fsutil::tempdir()?;
+    let user = hcore::fsutil::tempdir()?;
     write_build(ws.path(), &gated("g", c.path(), "echo one", "echo two", 0))?;
 
     let (slot_a, sessions) = session_slot(user.path());
@@ -835,12 +835,12 @@ async fn log_follow_across_engines() -> anyhow::Result<()> {
 /// `duplicate_cache_entry_copies_log_only_when_present`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_remote_fetch_on_demand() -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
     let (producer, reader, stale) = (
-        tempfile::tempdir()?,
-        tempfile::tempdir()?,
-        tempfile::tempdir()?,
+        hcore::fsutil::tempdir()?,
+        hcore::fsutil::tempdir()?,
+        hcore::fsutil::tempdir()?,
     );
     let body = r#"target(name = "t", driver = "bash", out = "t.txt", run = "echo log-$RANDOM$RANDOM; echo $RANDOM$RANDOM > t.txt")"#;
     for ws in [&producer, &reader, &stale] {
@@ -945,9 +945,9 @@ async fn log_remote_fetch_on_demand() -> anyhow::Result<()> {
 /// with `LogUnavailable` rather than wait on it forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiting_follow_that_ends_in_a_remote_hit_fetches_or_fails() -> anyhow::Result<()> {
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
-    let (producer, reader) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (producer, reader) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
     let body = r#"target(name = "t", driver = "bash", out = "t.txt", run = "echo remote-log; echo x > t.txt")"#;
     for ws in [&producer, &reader] {
         write_build(ws.path(), body)?;

@@ -287,7 +287,7 @@ async fn nothing_on_cancel_of_a_timed_sibling() -> anyhow::Result<()> {
 /// `slow_attrs` is spliced into the cancelled sibling's `target(…)`.
 async fn nothing_on_cancel_of(slow_attrs: &str) -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     let c = ctl.path().display();
     ws.write_build_file(
         "p",
@@ -479,7 +479,7 @@ target(name = "none", driver = "bash", failure_out = ["missing.txt", "*.nope"],
 #[tokio::test]
 async fn symlink_out_of_sandbox_not_copied() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     std::fs::write(ctl.path().join("secret.txt"), "secret-outside-marker")?;
     std::fs::create_dir(ctl.path().join("dir"))?;
     std::fs::write(ctl.path().join("dir/secret.txt"), "secret-outside-marker")?;
@@ -626,7 +626,7 @@ async fn odd_names() -> anyhow::Result<()> {
 #[tokio::test]
 async fn overlapping_out_is_independent() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     let c = ctl.path().display();
     ws.write_build_file(
         "p",
@@ -726,7 +726,7 @@ fn toggled(ws: &Workspace, ctl: &Path) {
 #[tokio::test]
 async fn cleared_when_target_next_passes() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path());
     std::fs::write(ctl.path().join("fail"), "one")?;
     failures(&ws.engine, "//p:t", &ResultOptions::default()).await?;
@@ -743,7 +743,7 @@ async fn cleared_when_target_next_passes() -> anyhow::Result<()> {
 #[tokio::test]
 async fn replaced_by_next_failure() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path());
     std::fs::write(ctl.path().join("fail"), "one")?;
     failures(&ws.engine, "//p:t", &ResultOptions::default()).await?;

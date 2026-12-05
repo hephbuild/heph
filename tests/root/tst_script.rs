@@ -33,7 +33,7 @@ fn tst_script() -> String {
 /// `TST_SCOPE` is cleared unless `scope` sets it: CI runs this test inside a
 /// step that exports one, and the default-scope assertions must not read it.
 fn run_tst(fail_on: usize, args: &[&str], scope: Option<&str>) -> (i32, Vec<String>) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let log = dir.path().join("calls");
     let stub = dir.path().join("cargo");
     std::fs::write(

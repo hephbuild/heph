@@ -546,7 +546,7 @@ mod tests {
     /// write-back copies the sandbox file's mode onto the user's file.
     #[test]
     fn format_keeps_file_mode() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path();
         std::fs::create_dir_all(ws.join("pkg")).expect("mkdir");
         for (file, mode) in [("pkg/BUILD", 0o755), ("pkg/more.BUILD", 0o644)] {
@@ -572,7 +572,7 @@ mod tests {
     /// the log carries the parse error.
     #[test]
     fn format_unparseable_names_file() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path();
         std::fs::create_dir_all(ws.join("pkg")).expect("mkdir");
         std::fs::write(ws.join("pkg/BUILD"), "x    =  1\n").expect("write");

@@ -956,7 +956,7 @@ mod tests {
     /// handed over, and `reclaim` needs none.
     #[test]
     fn reclaim_removes_a_failed_material_sandbox() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = dir.path().join("__target_fetch");
         std::fs::create_dir_all(sandbox.join("ws")).expect("mkdir");
         std::fs::write(sandbox.join("ws/cred.json"), b"secret").expect("write");
@@ -975,7 +975,7 @@ mod tests {
     /// redirects the run away from it).
     #[test]
     fn reclaim_removes_a_failed_material_sandboxs_fuse_upper() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = dir.path().join("sandbox/__target_fetch");
         let upper = dir.path().join("sandboxfuse1/upper/__target_fetch");
         std::fs::create_dir_all(sandbox.join("ws")).expect("mkdir");
@@ -1010,7 +1010,7 @@ mod tests {
 
     #[test]
     fn enqueue_removes_tempdir_via_closure() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let target = dir.path().join("nested");
         std::fs::create_dir_all(target.join("a/b")).expect("mkdir");
         std::fs::write(target.join("a/b/file"), b"x").expect("write file");
@@ -1211,7 +1211,7 @@ mod tests {
     fn remove_dir_all_recovers_from_readonly_dirs() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let root = tmp.path().join("sandbox");
         let inner = root.join("ro");
         std::fs::create_dir_all(&inner).expect("mkdir");
@@ -1246,7 +1246,7 @@ mod tests {
     /// queued walk re-checks at run time.
     #[test]
     fn a_superseded_pre_run_removal_declines_instead_of_deleting_the_new_sandbox() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
         std::fs::create_dir_all(&sandbox).expect("mkdir");
 
@@ -1286,7 +1286,7 @@ mod tests {
     /// would delete N+1's freshly written outputs.
     #[test]
     fn a_superseded_cleanup_job_declines_instead_of_deleting_the_new_sandbox() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
 
         // Execute N claims the path and queues its cleanup with generation N.
@@ -1337,7 +1337,7 @@ mod tests {
     /// same path, instead of racing it.
     #[test]
     fn remove_stale_waits_for_an_in_flight_cleanup_walk() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
         std::fs::create_dir_all(&sandbox).expect("mkdir");
         let generation_now = generation::claim(&sandbox);
@@ -1399,7 +1399,7 @@ mod tests {
     /// unrelated sandbox's reclaim.
     #[test]
     fn generations_are_independent_per_path() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
         let gen_a = generation::claim(&a);
@@ -1456,7 +1456,7 @@ mod tests {
     /// cleanup.
     #[test]
     fn a_failed_execute_removes_its_sandbox_once_the_failure_is_kept() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
         let pending = counter();
         let (teardown, bridge_ran) = failed_teardown(&sandbox, &pending);
@@ -1487,7 +1487,7 @@ mod tests {
     /// tree later; this addr's next run reclaims it.
     #[test]
     fn a_kept_failed_execute_leaves_its_sandbox() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
         let pending = counter();
         let (teardown, bridge_ran) = failed_teardown(&sandbox, &pending);
@@ -1520,7 +1520,7 @@ mod tests {
     /// `a_failed_execute_removes_its_sandbox_once_the_failure_is_kept`.
     #[test]
     fn a_dropped_teardown_reclaims_its_sandbox() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
         std::fs::create_dir_all(&sandbox).expect("mkdir");
         std::fs::write(sandbox.join("half-written"), b"x").expect("write");
@@ -1548,7 +1548,7 @@ mod tests {
     /// "enqueues, and declines when superseded".
     #[test]
     fn a_superseded_teardown_reclaim_declines() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
 
         let pending = counter();
@@ -1574,7 +1574,7 @@ mod tests {
     /// consuming the teardown, so no reclaim can follow.
     #[test]
     fn a_completed_teardown_enqueues_the_bridge_job_once() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
         std::fs::create_dir_all(&sandbox).expect("mkdir");
 
@@ -1607,7 +1607,7 @@ mod tests {
     /// drivers that hand back no cleanup closure.
     #[test]
     fn a_completed_teardown_without_a_job_enqueues_nothing() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
         let pending = counter();
         let claim = generation::claim(&sandbox);
@@ -1769,7 +1769,7 @@ mod tests {
             (PoolName::cpu(), Limit::Bounded(4 * CPU)),
             (PoolName::sandbox(), Limit::Bounded(1)),
         ]);
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let pending = counter();
 
         type Resolve = fn(SandboxTeardown, &std::path::Path);

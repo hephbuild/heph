@@ -212,7 +212,7 @@ mod tests {
     /// the origin's, and a support input without one is passed over.
     #[test]
     fn shared_origin_reads_the_list_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let list = list_file(dir.path(), "a.list", &["lib/a.a", "lib/b.a"]);
         let origin = dep_origin("lib", 0);
         let got = single(
@@ -231,7 +231,7 @@ mod tests {
     /// is empty): the path comes from the next one.
     #[test]
     fn empty_first_origin_falls_through() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let empty = list_file(dir.path(), "empty.list", &[]);
         let second = list_file(dir.path(), "second.list", &["lib/second.a"]);
         let got = single(
@@ -249,7 +249,7 @@ mod tests {
     /// the error names the group.
     #[test]
     fn absent_origin_is_an_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let other = list_file(dir.path(), "other.list", &["other/x.a"]);
         for n in [0, 1] {
             let err = single(vec![input(&dep_origin("other", 0), Some(other.clone()))], n)
@@ -262,7 +262,7 @@ mod tests {
     /// the input's internal origin id.
     #[test]
     fn an_unreadable_list_names_its_producer() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let gone = dir.path().join("gone.list");
         let err = single(vec![input(&dep_origin("lib", 0), Some(gone))], 1)
             .expect_err("the list is gone");

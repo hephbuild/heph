@@ -876,7 +876,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut engine = crate::engine::Engine::new(crate::engine::Config::for_tests(dir.path()))

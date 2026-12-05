@@ -832,7 +832,7 @@ async fn validate_reports_lister_not_resolver() -> anyhow::Result<()> {
 /// a dependency whose listing lies No is still forced.
 #[tokio::test]
 async fn force_selection_ignores_listed_facts() -> anyhow::Result<()> {
-    let state = tempfile::tempdir()?;
+    let state = hcore::fsutil::tempdir()?;
     let state_file = state.path().join("state");
     std::fs::write(&state_file, "stale")?;
     let dep = Target {

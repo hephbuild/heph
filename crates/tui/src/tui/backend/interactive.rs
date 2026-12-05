@@ -1882,7 +1882,7 @@ mod tests {
         use tokio::sync::{mpsc, oneshot};
 
         const SENT: usize = 5;
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let session = Session::open(
             &SessionRoot::new(root.path()),
             SessionStart {

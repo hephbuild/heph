@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn capture_on_a_non_terminal_is_an_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let f = std::fs::File::create(dir.path().join("f")).expect("file");
         let raw = RawTerminal::capture(f.as_raw_fd());
         raw.expect_err("a file has no termios");

@@ -773,7 +773,7 @@ mod tests {
     /// `format` when neither does.
     #[test]
     fn the_format_is_inferred_from_the_name_else_the_bytes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let mut ustar = vec![0u8; 512];
         ustar[257..262].copy_from_slice(b"ustar");
         let gzip = [0x1f, 0x8b, 0x08, 0];
@@ -820,7 +820,7 @@ mod tests {
     /// alone decides no more than that.
     #[test]
     fn a_gz_name_is_a_tar_gz_when_it_inflates_to_a_tar() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let mut ustar = vec![0u8; 1024];
         ustar[257..262].copy_from_slice(b"ustar");
         for (name, body, want) in [

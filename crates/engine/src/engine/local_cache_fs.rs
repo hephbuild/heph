@@ -378,8 +378,8 @@ fn read_any_target_addr(target_dir: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hcore::fsutil::tempdir;
     use std::io::{Read, Write};
-    use tempfile::tempdir;
 
     #[test]
     fn test_local_cache_fs() -> Result<()> {

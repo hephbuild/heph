@@ -951,12 +951,12 @@ mod tests {
     }
 
     use super::*;
+    use hcore::fsutil::tempdir;
     use hcore::hasync::StdCancellationToken;
     use hmodel::htaddr::parse_addr;
     use hplugin::config::Options;
     use hplugin::provider::GetRequest;
     use std::fs;
-    use tempfile::tempdir;
 
     /// A source over an unsealed slot errs, and the error is not cached: the
     /// same source (and every clone of it) builds the `Kwargs` once sealed.
@@ -2070,7 +2070,7 @@ provider_state(provider = "go", root = "src", strict = True)
 
     /// A workspace holding `files`, and a provider over it with the checks on
     /// (as `plugin_parts` builds it) or off (`Provider` alone).
-    fn checks_ws(files: &[(&str, &str)], checks: bool) -> (tempfile::TempDir, Provider) {
+    fn checks_ws(files: &[(&str, &str)], checks: bool) -> (hcore::fsutil::TempDir, Provider) {
         let tmp = tempdir().expect("tempdir");
         for (path, content) in files {
             let abs = tmp.path().join(path);

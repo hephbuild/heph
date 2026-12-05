@@ -166,7 +166,7 @@ mod tests {
     /// once its newline lands — following the same open file.
     #[test]
     fn reader_waits_for_a_torn_line() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("events.ndjson");
         let mut w = std::fs::File::create(&path).expect("create");
         w.write_all(b"{\"at_unix_ms\":1,\"kind\":{\"type\":\"ResultStart\",\"addr\":\"//a:b\"}}\n{\"at_unix_ms\":2,\"kind\":{\"type\":\"Result")
@@ -190,7 +190,7 @@ mod tests {
     /// without counting.
     #[test]
     fn undecodable_line_is_skipped_and_counted() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("events.ndjson");
         std::fs::write(
             &path,

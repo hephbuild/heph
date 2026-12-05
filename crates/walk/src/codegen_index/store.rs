@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn a_row_round_trips_and_every_write_bumps_the_generation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let store = Store::open(&fresh(dir.path()), &StoreOptions::default()).unwrap();
         assert_eq!(store.generation().unwrap(), 0);
         let mut row = Row::new(b"p/a.go".to_vec(), "//p:gen", RowKind::File);
@@ -981,7 +981,7 @@ mod tests {
     /// name as a prefix (`gen0`, `genx`, `ge`).
     #[test]
     fn load_under_takes_the_dir_in_every_casing_and_nothing_beside_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let store = Store::open(&fresh(dir.path()), &StoreOptions::default()).unwrap();
         let all: &[&[u8]] = &[
             b"gen",
@@ -1054,7 +1054,7 @@ mod tests {
     /// so `load_under` finds them.
     #[test]
     fn migration_2_folds_existing_rows() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let db = dir.path().join("index.db");
         let c = Connection::open(&db).unwrap();
         set_wal(&c, &db).unwrap();
@@ -1073,7 +1073,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_commits_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let store = Store::open(&fresh(dir.path()), &StoreOptions::default()).unwrap();
         let err = store
             .write(|w| -> Result<()> {
@@ -1087,7 +1087,7 @@ mod tests {
 
     #[test]
     fn corrupt_index_errors_naming_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let db = dir.path().join("index.db");
         std::fs::write(&db, vec![0xa5_u8; 8192]).unwrap();
         let err = Store::open(&db, &opts(Duration::from_millis(500))).unwrap_err();
@@ -1098,7 +1098,7 @@ mod tests {
 
     #[test]
     fn locked_index_errors_after_busy_timeout() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let db = fresh(dir.path());
         let timeout = Duration::from_millis(300);
         let store = Store::open(&db, &opts(timeout)).unwrap();
@@ -1117,7 +1117,7 @@ mod tests {
 
     #[test]
     fn newer_schema_refused_without_ddl() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let db = fresh(dir.path());
         let newer = SCHEMA_VERSION + 1;
         Connection::open(&db)
@@ -1148,7 +1148,7 @@ mod tests {
 
     #[test]
     fn index_migration_is_transactional_under_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let db = dir.path().join("index.db");
         // A version-0 db (an empty file is one).
         std::fs::write(&db, b"").unwrap();
@@ -1190,7 +1190,7 @@ mod tests {
 
     #[test]
     fn creation_leaves_one_complete_file_and_deletes_stale_tmp() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let cg = dir.path().join("codegen");
         std::fs::create_dir_all(&cg).unwrap();
         let stale = cg.join(format!("{TMP_PREFIX}1-2-3.db"));
@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn creation_rechecks_and_never_replaces_an_existing_db() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let db = fresh(dir.path());
         let store = Store::open(&db, &StoreOptions::default()).unwrap();
         store
@@ -1241,7 +1241,7 @@ mod tests {
 
     #[test]
     fn a_missing_db_is_an_error_not_a_new_empty_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let db = dir.path().join("index.db");
         let err = Store::open(&db, &opts(Duration::from_millis(200))).unwrap_err();
         assert!(

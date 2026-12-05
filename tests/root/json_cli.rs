@@ -18,8 +18,8 @@ const BROKEN: &str = "q/BUILD";
 
 /// A workspace with two targets in `p` and, when `broken`, a package `q`
 /// whose BUILD file fails to evaluate.
-fn workspace(broken: bool) -> tempfile::TempDir {
-    let ws = tempfile::tempdir().expect("tempdir");
+fn workspace(broken: bool) -> hcore::fsutil::TempDir {
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
     std::fs::write(
         ws.path().join(".hephconfig2"),
         "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n",
@@ -74,7 +74,7 @@ fn describe(out: &Output) -> String {
 #[test]
 fn bad_jq_fails_before_the_engine() {
     let ws = workspace(true);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
 
     // The control: the same query with a good filter does evaluate it.
     let control = run(
@@ -88,7 +88,7 @@ fn bad_jq_fails_before_the_engine() {
         describe(&control)
     );
 
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     for (flags, code) in [
         (&["--jq", ".[] | select("][..], 1),
         (&["--jq", "no_such_function"], 1),
@@ -120,7 +120,7 @@ fn bad_jq_fails_before_the_engine() {
 fn incomplete_list_is_unclosed() {
     let ws = workspace(true);
     for extra in [&[][..], &["--fail-fast"]] {
-        let home = tempfile::tempdir().expect("home");
+        let home = hcore::fsutil::tempdir().expect("home");
         let mut args = vec!["query", "-e", "//...", "--json"];
         args.extend(extra);
         let out = run(ws.path(), home.path(), &args);
@@ -142,7 +142,7 @@ fn incomplete_list_is_unclosed() {
 
     // The control: the whole walk closes it.
     let ws = workspace(false);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     let out = run(ws.path(), home.path(), &["query", "-e", "//...", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
     let rows: Vec<serde_json::Value> =
@@ -162,7 +162,7 @@ fn incomplete_list_is_unclosed() {
 #[test]
 fn no_json_command_names_what_to_use_instead() {
     let ws = workspace(false);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     for flags in [&["--json"][..], &["--fields", "addr"], &["--jq", "."]] {
         let mut args = vec!["log", "//p:a"];
         args.extend(flags);
@@ -184,7 +184,7 @@ fn no_json_command_names_what_to_use_instead() {
 #[test]
 fn stdin_build_fmt_refuses_output_flags_with_2() {
     let ws = workspace(false);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     for flags in [&["--json"][..], &["--fields", "checked"], &["--jq", "."]] {
         let mut args = vec!["tool", "build-fmt", "-"];
         args.extend(flags);
@@ -204,7 +204,7 @@ fn stdin_build_fmt_refuses_output_flags_with_2() {
 #[test]
 fn fields_help_on_a_closed_pipe_exits_0() {
     let ws = workspace(false);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     let (reader, writer) = std::io::pipe().expect("pipe");
     drop(reader);
     let out = Command::new(env!("CARGO_BIN_EXE_heph"))
@@ -227,7 +227,7 @@ fn fields_help_on_a_closed_pipe_exits_0() {
 #[test]
 fn jq_runtime_error_exits_1() {
     let ws = workspace(false);
-    let home = tempfile::tempdir().expect("home");
+    let home = hcore::fsutil::tempdir().expect("home");
     let out = run(
         ws.path(),
         home.path(),

@@ -669,7 +669,7 @@ mod tests {
 
     #[test]
     fn the_sidecar_round_trips_and_a_bad_one_reads_as_absent() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let db = dir.path().join("cache.db");
         assert_eq!(last_vacuum(&db), None);
         let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn statvfs_reports_free_space_for_a_real_directory() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         assert!(available_bytes(dir.path(), None)? > 0);
         assert_eq!(available_bytes(dir.path(), Some(7))?, 7);
         Ok(())
@@ -784,7 +784,7 @@ mod tests {
     /// the pages moved — with the failure as a note, not an error.
     #[test]
     fn an_unwritable_sidecar_still_reports_the_vacuum() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let path = dir.path().join("cache.db");
         let mut conn = db_with_free_pages(&path, "INCREMENTAL")?;
         std::fs::create_dir(sidecar_path(&path))?;
@@ -813,7 +813,7 @@ mod tests {
     /// next write commits.
     #[test]
     fn a_failed_conversion_leaves_the_database_and_connection_as_they_were() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let path = dir.path().join("cache.db");
         let mut conn = db_with_free_pages(&path, "NONE")?;
         conn.busy_timeout(Duration::from_millis(50))?;

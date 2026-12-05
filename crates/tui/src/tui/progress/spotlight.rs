@@ -583,7 +583,7 @@ mod tests {
         );
 
         // A lock held by another session names it.
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let sessions = SessionRoot::new(root.path());
         let holder = Session::open(&sessions, SessionStart::default()).expect("holder");
         let own = Session::open(&sessions, SessionStart::default()).expect("own");

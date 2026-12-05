@@ -1687,6 +1687,7 @@ impl hplugin::driver::Driver for Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hcore::fsutil::tempdir;
     use hcore::hasync::StdCancellationToken;
     use hmodel::htaddr::parse_addr;
     use hplugin::driver::{Driver as EDriver, RunRequest};
@@ -1694,7 +1695,6 @@ mod tests {
     use hwalk::codegen_index::CodegenIndex;
     use hwalk::file_hashout;
     use std::fs;
-    use tempfile::tempdir;
 
     fn ctoken() -> StdCancellationToken {
         StdCancellationToken::new()
@@ -1954,7 +1954,7 @@ mod tests {
 
     #[test]
     fn test_parent_finds_in_ancestor() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let root = tmp.path();
         fs::write(root.join("go.mod"), "").unwrap();
         fs::create_dir_all(root.join("a/b")).unwrap();
@@ -1967,7 +1967,7 @@ mod tests {
 
     #[test]
     fn test_parent_prefers_closest() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let root = tmp.path();
         fs::write(root.join("go.mod"), "").unwrap();
         fs::create_dir_all(root.join("a/b")).unwrap();
@@ -1981,7 +1981,7 @@ mod tests {
 
     #[test]
     fn test_parent_checks_starting_dir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let root = tmp.path();
         fs::create_dir_all(root.join("a/b")).unwrap();
         fs::write(root.join("a/b/go.mod"), "").unwrap();
@@ -1994,7 +1994,7 @@ mod tests {
 
     #[test]
     fn test_parent_not_found_is_null() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let root = tmp.path();
         fs::create_dir_all(root.join("a/b")).unwrap();
         assert_eq!(call_parent(root, "a/b", "go.mod"), None);
@@ -2002,7 +2002,7 @@ mod tests {
 
     #[test]
     fn test_parent_does_not_escape_root() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let root = tmp.path();
         // A file OUTSIDE the workspace root must never be returned.
         fs::write(root.join("outside.txt"), "").unwrap();
@@ -2013,7 +2013,7 @@ mod tests {
 
     #[test]
     fn test_parent_rejects_nested_path() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let ctx = FnCallContext {
             pkg: "",
             root: tmp.path(),

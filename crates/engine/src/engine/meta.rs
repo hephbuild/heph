@@ -211,8 +211,8 @@ mod tests {
     use hplugin::eresult::ArtifactMeta;
     use std::collections::BTreeMap;
 
-    fn test_engine() -> (Engine, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn test_engine() -> (Engine, hcore::fsutil::TempDir) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let engine = Engine::new(Config {
             parallelism: None,

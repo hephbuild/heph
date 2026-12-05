@@ -202,8 +202,8 @@ mod tests {
 
     fn engine_with(
         targets: Vec<pluginstatictarget::Target>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
-        let root = tempfile::tempdir()?;
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -496,7 +496,7 @@ mod tests {
 
     #[tokio::test]
     async fn listed_but_unresolvable_target_is_skipped() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())

@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn first_match_on_path_wins() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         let (a, b) = (t.path().join("a"), t.path().join("b"));
         let want = exe(&a, "tool");
         exe(&b, "tool");
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn dash_a_prints_every_match_in_path_order() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         let (a, b) = (t.path().join("a"), t.path().join("b"));
         let first = exe(&a, "tool");
         let second = exe(&b, "tool");
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn a_non_executable_file_is_not_a_match() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         let dir = t.path().join("bin");
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("data"), "x").expect("write");
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn any_missing_name_fails_but_the_found_ones_still_print() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         let dir = t.path().join("bin");
         let tool = exe(&dir, "tool");
         let (code, out) = which(&["nope", "tool", ""], &path_of(&[&dir]), t.path());
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn dash_s_is_silent_and_keeps_the_status() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         let dir = t.path().join("bin");
         exe(&dir, "tool");
         let path = path_of(&[&dir]);
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn usage_errors_exit_1_as_bsd_does() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         let path = path_of(&[t.path()]);
         assert_eq!(which(&[], &path, t.path()).0, 1);
         assert_eq!(which(&["-x", "tool"], &path, t.path()).0, 1);
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn options_end_at_the_first_name() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         let dir = t.path().join("bin");
         let tool = exe(&dir, "tool");
         // `-s` after a name is a program to look up, not "be silent".
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn a_name_with_a_slash_is_checked_and_printed_as_given() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         exe(&t.path().join("rel"), "tool");
         std::fs::write(t.path().join("rel/data"), "x").expect("write");
         let empty = path_of(&[&t.path().join("nowhere")]);
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn after_double_dash_a_dash_name_is_a_name() {
-        let t = tempfile::tempdir().expect("tempdir");
+        let t = hcore::fsutil::tempdir().expect("tempdir");
         let dir = t.path().join("bin");
         let tool = exe(&dir, "-a");
         let (code, out) = which(&["--", "-a"], &path_of(&[&dir]), t.path());

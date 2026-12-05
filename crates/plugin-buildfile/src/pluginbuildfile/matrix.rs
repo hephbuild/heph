@@ -897,7 +897,7 @@ mod tests {
         files: &[(&str, &str)],
         pkg: &str,
     ) -> anyhow::Result<Arc<crate::pluginbuildfile::run_file::RunResult>> {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let all = files.iter().copied().chain([(
             "t/eq.star",
             "def eq(got, want):\n    if got != want:\n        fail(\"want %r, got %r\" % (want, got))\n",

@@ -248,10 +248,10 @@ fn returns_log_workspace(outside: &Path) -> anyhow::Result<htestkit::Workspace> 
 async fn a_silent_driver_reads_not_streamed_until_its_log_is_imported() -> anyhow::Result<()> {
     use heph::engine::{LogNotStreamed, LogOptions, LogSource};
     use heph::tui::session::{HeaderKind, SessionHeader, SessionRunLogLocator, SessionSlot};
-    let outside = tempfile::tempdir()?;
-    let gate = tempfile::tempdir()?;
+    let outside = hcore::fsutil::tempdir()?;
+    let gate = hcore::fsutil::tempdir()?;
     let gate = gate.path().join("gate");
-    let user = tempfile::tempdir()?;
+    let user = hcore::fsutil::tempdir()?;
     let ws = returns_log_workspace(outside.path())?;
     ws.write_build_file(
         "app",
@@ -405,10 +405,10 @@ async fn a_silent_driver_reads_not_streamed_until_its_log_is_imported() -> anyho
 async fn a_follow_of_a_cancelled_silent_run_ends() -> anyhow::Result<()> {
     use heph::engine::{FollowStep, LogOptions};
     use heph::tui::session::{HeaderKind, SessionHeader, SessionRunLogLocator, SessionSlot};
-    let outside = tempfile::tempdir()?;
-    let gate = tempfile::tempdir()?;
+    let outside = hcore::fsutil::tempdir()?;
+    let gate = hcore::fsutil::tempdir()?;
     let gate = gate.path().join("gate");
-    let user = tempfile::tempdir()?;
+    let user = hcore::fsutil::tempdir()?;
     let ws = returns_log_workspace(outside.path())?;
     ws.write_build_file(
         "app",
@@ -501,8 +501,8 @@ async fn a_follow_of_a_cancelled_silent_run_ends() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_of_a_returned_log_import_never_sees_a_splice() -> anyhow::Result<()> {
     use heph::engine::{FollowStep, LogOptions};
-    let outside = tempfile::tempdir()?;
-    let gate = tempfile::tempdir()?;
+    let outside = hcore::fsutil::tempdir()?;
+    let gate = hcore::fsutil::tempdir()?;
     let gate = gate.path().join("gate");
     let ws = returns_log_workspace(outside.path())?;
     ws.write_build_file(
@@ -587,7 +587,7 @@ fn slot_log(engine: &Engine, addr: &str) -> Option<String> {
 /// returned log is.
 #[tokio::test]
 async fn returned_log_imported() -> anyhow::Result<()> {
-    let outside = tempfile::tempdir()?;
+    let outside = hcore::fsutil::tempdir()?;
     let ws = returns_log_workspace(outside.path())?;
     ws.write_build_file(
         "auth",
@@ -753,7 +753,7 @@ fn live_files(engine: &Engine) -> Vec<PathBuf> {
 /// live file.
 #[tokio::test]
 async fn log_never_reaches_hashin() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(ws.path().join("p"))?;
     std::fs::write(
         ws.path().join("p").join("BUILD"),
@@ -859,7 +859,7 @@ fn announcing_engine(root: &Path, to: &Arc<Announced>) -> anyhow::Result<Arc<Eng
 /// `RunLog` record and sends no `PoolUsage` and no `ResultOutputs`.
 #[tokio::test]
 async fn warm_build_pays_nothing_for_logs() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(ws.path().join("p"))?;
     std::fs::write(
         ws.path().join("p").join("BUILD"),
@@ -951,16 +951,15 @@ fn runs_entries(engine: &Engine) -> std::collections::BTreeSet<std::ffi::OsStrin
 /// is not marked streamed.
 #[tokio::test]
 async fn tail_is_last_1000_of_1500_lines() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    std::fs::create_dir_all(ws.path().join("p"))?;
-    std::fs::write(
-        ws.path().join("p").join("BUILD"),
+    let ws = crate::common::Workspace::new();
+    ws.write_build_file(
+        "p",
         r#"target(name = "f", driver = "bash", out = "f.txt", run = "for i in $(seq 1 1499); do echo line $i; done; sleep 0.5; echo to-stderr >&2; exit 3")"#,
-    )?;
-    let engine = engine(ws.path())?;
+    );
+    let engine = &ws.engine;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let rs = engine.new_state_with_events(false, Some(tx));
-    let res = Arc::clone(&engine)
+    let res = Arc::clone(engine)
         .result_addr(
             rs,
             &parse_addr("//p:f")?,
@@ -1018,19 +1017,18 @@ async fn tail_is_last_1000_of_1500_lines() -> anyhow::Result<()> {
 /// cache entry.
 #[tokio::test]
 async fn a_quiet_run_creates_no_live_file() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    std::fs::create_dir_all(ws.path().join("p"))?;
-    std::fs::write(
-        ws.path().join("p").join("BUILD"),
+    let ws = crate::common::Workspace::new();
+    ws.write_build_file(
+        "p",
         r#"target(name = "q", driver = "bash", out = "q.txt", run = "printf q > q.txt")"#,
-    )?;
-    let engine = engine(ws.path())?;
-    result(&engine, "//p:q", &ResultOptions::default()).await?;
+    );
+    let engine = &ws.engine;
+    result(engine, "//p:q", &ResultOptions::default()).await?;
     assert!(
         !engine.home.join("runs").exists(),
         "a quiet run made no runs/ directory"
     );
-    assert_eq!(cached_log(&engine, "//p:q").await?, None);
+    assert_eq!(cached_log(engine, "//p:q").await?, None);
     Ok(())
 }
 
@@ -1079,7 +1077,7 @@ fn names<'a>(
 /// removes its live files.
 #[tokio::test]
 async fn runs_dir_gc_respects_its_lock() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(ws.path().join("p"))?;
     std::fs::write(
         ws.path().join("p").join("BUILD"),

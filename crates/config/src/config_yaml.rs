@@ -1342,7 +1342,7 @@ caches:
 
     #[test]
     fn empty_file_is_default() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join(".hephconfig2");
         std::fs::write(&path, b"").expect("write");
         let cfg = load(&path).expect("load");
@@ -1619,7 +1619,7 @@ caches:
 
     #[test]
     fn load_with_profiles_layers_in_order() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(
             root.join(".hephconfig"),
@@ -1647,7 +1647,7 @@ caches:
 
     #[test]
     fn load_with_profiles_no_profiles_is_base() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "homeDir: .base\n").expect("write base");
 
@@ -1657,7 +1657,7 @@ caches:
 
     #[test]
     fn load_with_profiles_missing_profile_errors() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "homeDir: .base\n").expect("write base");
 
@@ -1668,7 +1668,7 @@ caches:
 
     #[test]
     fn version_layered_by_profile() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "version: v1.0.0\n").expect("write base");
         std::fs::write(root.join("ci.hephconfig"), "version: v2.0.0\n").expect("write profile");
@@ -1679,7 +1679,7 @@ caches:
 
     #[test]
     fn config_file_name_prefers_legacy_then_canonical() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
 
         // Neither present: fall back to the canonical name for error paths.
@@ -1696,7 +1696,7 @@ caches:
 
     #[test]
     fn load_from_canonical_config_when_legacy_absent() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "homeDir: .canonical\n").expect("write canonical");
 
@@ -1706,7 +1706,7 @@ caches:
 
     #[test]
     fn load_prefers_legacy_when_both_present() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "homeDir: .canonical\n").expect("write canonical");
         std::fs::write(root.join(".hephconfig2"), "homeDir: .legacy\n").expect("write legacy");
@@ -1717,7 +1717,7 @@ caches:
 
     #[test]
     fn legacy_base_uses_legacy_profile_suffix() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig2"), "homeDir: .base\n").expect("write base");
         // Profile must follow the chosen base name: `.hephconfig2`, not `.hephconfig`.
@@ -1805,7 +1805,7 @@ plugins:
 
     #[test]
     fn version_pin_layered_load_ignores_unknown_fields() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(
             root.join(".hephconfig"),
@@ -1824,7 +1824,7 @@ plugins:
 
     #[test]
     fn version_pin_empty_config_is_default() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), b"").expect("write base");
 
@@ -1834,7 +1834,7 @@ plugins:
 
     #[test]
     fn version_pin_layers_profiles_like_the_full_config() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(
             root.join(".hephconfig"),
@@ -1856,7 +1856,7 @@ plugins:
 
     #[test]
     fn version_pin_follows_the_legacy_base_and_its_profile_suffix() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         // `.hephconfig2` wins over `.hephconfig`, and profiles follow the chosen
         // base — the pin loader must not diverge from the full loader here.
@@ -1874,7 +1874,7 @@ plugins:
         // Leniency is about *unknown fields*, not about a file that isn't YAML —
         // silently pretending there is no pin would strand the workspace on the
         // wrong binary. The error must name the file.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "version: [unterminated\n").expect("write base");
 
@@ -1887,7 +1887,7 @@ plugins:
     fn version_pin_missing_profile_errors() {
         // Same as the full loader: a named profile that isn't there is a hard
         // error, since the pin it would have set is unknowable.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "version: v1.0.0\n").expect("write base");
 
@@ -2148,7 +2148,7 @@ plugins:
     fn resources_merge_per_pool_across_profiles() {
         use hcore::capacity::Capacity::Amount;
         use hcore::capacity::Unit;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(
             root.join(".hephconfig"),
@@ -2193,7 +2193,7 @@ plugins:
             ("slots: {unit: bytes, value: 2G}", "slots: 4G", false),
         ];
         for (base, profile, refused) in rows {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let root = dir.path();
             std::fs::write(root.join(".hephconfig"), format!("resources:\n  {base}\n"))
                 .expect("write base");

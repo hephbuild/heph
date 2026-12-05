@@ -9,7 +9,7 @@
 //!      cdylib plugin takes, since its own copy of the tracker static was never
 //!      initialised — reaches the same sidecar and is reaped too.
 //!
-//! Tests use `tempfile::TempDir` for any filesystem state and unique pids
+//! Tests use `hcore::fsutil::TempDir` for any filesystem state and unique pids
 //! everywhere so concurrent runs cannot collide.
 
 #![cfg(unix)]
@@ -366,7 +366,7 @@ fn supervisor_reaps_grandchildren_via_pgid_kill() {
     // a pipe to ferry the grandchild pid back (read would block until the
     // backgrounded sleep also closed its inherited end, i.e. for 120s). A
     // tempfile dodges this.
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let pid_file = dir.path().join("gc.pid");
     let script = format!("sleep 120 & echo $! > '{}'; wait", pid_file.display());
     let mut cmd = Command::new("/bin/sh");
@@ -603,7 +603,7 @@ fn supervisor_retry_child_process() {
 /// is reaped when the process is SIGKILLed.
 #[test]
 fn failed_supervisor_start_spawns_nothing_and_a_later_spawn_retries() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let exe = std::env::current_exe().expect("current_exe");
     let mut child = {
         let _gate = spawn_gate();

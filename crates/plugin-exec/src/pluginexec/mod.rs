@@ -3560,7 +3560,7 @@ mod tests {
         };
 
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let req = RunRequest::new(&request_id, &target_def, tmp.path());
 
@@ -4000,7 +4000,7 @@ mod tests {
 
     #[test]
     fn bash_args_public_spills_long_cmd_to_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let short = "echo hi";
         let short_args = bash_args_public(dir.path(), short, vec![]).expect("short");
         assert!(short_args.iter().any(|a| a == "-c"));
@@ -4151,7 +4151,7 @@ mod tests {
     // design has to get right).
     #[test]
     fn test_render_shell_init_runn_executes_prefix() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let init_path = dir.path().join("init.sh");
         let run = vec![
             "printf 'a\\n' >> out.txt".to_string(),
@@ -4231,7 +4231,7 @@ mod tests {
 
         let mut stdout = Vec::new();
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
         req.stdout = Some(&mut stdout);
@@ -4272,7 +4272,7 @@ mod tests {
         };
 
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let req = RunRequest::new(&request_id, &target_def, tmp.path());
 
@@ -4318,7 +4318,7 @@ mod tests {
         let mut stdin = std::io::Cursor::new(b"test data");
         let mut stdout = Vec::new();
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
         req.stdin = Some(&mut stdin);
@@ -4353,7 +4353,7 @@ mod tests {
         };
 
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         // Use a pipe that will never resolve to simulate a hang
         let (mut reader, _writer) = io::duplex(64);
@@ -4399,7 +4399,7 @@ mod tests {
         };
 
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let req = RunRequest::new(&request_id, &target_def, tmp.path());
 
@@ -4448,7 +4448,7 @@ mod tests {
 
         let mut stdout = Vec::new();
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
         req.stdout = Some(&mut stdout);
@@ -4599,7 +4599,7 @@ mod tests {
         let mut out_handle = out_sink.clone();
         let mut err_handle = err_sink.clone();
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
         req.stdout = Some(&mut out_handle);
@@ -4657,7 +4657,7 @@ mod tests {
         };
 
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let req = RunRequest::new(&request_id, &target_def, tmp.path());
 
         driver.run(make_req(req), &ctoken).await?;
@@ -4704,7 +4704,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
         req.stdout = Some(&mut stdout);
@@ -4836,7 +4836,7 @@ mod tests {
         let mut stdin = std::io::Cursor::new(vec![b'x'; STDIN_BYTES]);
         let mut stdout = PacedSink::new(SINK_DELAY);
         let request_id = "test-request".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
         req.stdin = Some(&mut stdin);
@@ -4915,7 +4915,7 @@ mod tests {
         };
         let mut stdout = Vec::new();
         let request_id = "test".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
         req.stdout = Some(&mut stdout);
         driver.run(make_req(req), &ctoken).await?;
@@ -5011,7 +5011,7 @@ mod tests {
         };
         let mut stdout = Vec::new();
         let request_id = "test".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let mut req = RunRequest::new(&request_id, &target_def, tmp.path());
         req.stdout = Some(&mut stdout);
         req.allotment = allotment;
@@ -6444,7 +6444,7 @@ bash apply_transitive: fe449c83c9d9db5e
         let script = "printf 'argv:%s\\n' \"$0\" \"$@\"; \
                       env | grep -v -E '^(_|SHLVL|PWD|OLDPWD)=' | sort; \
                       echo dirs:; find \"$WORKSPACE_ROOT\" -type d | sort";
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let mut seen = Vec::new();
         for failure_out in [
             None,
@@ -6607,7 +6607,7 @@ bash apply_transitive: fe449c83c9d9db5e
         }
         let driver = Driver::new_exec().with_host_path();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         // The tool's file is at `<tmp>/node`, outside `<tmp>/pkg`: no root.
         let tool_path = make_tool_binary(tmp.path(), "node", "echo ok")?;
@@ -6743,7 +6743,7 @@ bash apply_transitive: fe449c83c9d9db5e
     async fn dep_list_routes_the_dep_not_a_support_sharing_its_origin() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         std::fs::create_dir_all(tmp.path().join("list"))?;
         let origin_id = "dep|lib|0";
         let src = || {
@@ -6861,7 +6861,7 @@ bash apply_transitive: fe449c83c9d9db5e
     async fn test_tool_binary_symlinked_in_bin() -> anyhow::Result<()> {
         let driver = Driver::new_exec();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let tool_path = make_tool_binary(tmp.path(), "mytool", "echo mytool_output")?;
         let origin_id = "tool||0";
@@ -6902,7 +6902,7 @@ bash apply_transitive: fe449c83c9d9db5e
         for listed in [true, false] {
             let driver = Driver::new_exec();
             let ctoken = StdCancellationToken::new();
-            let tmp = tempfile::tempdir()?;
+            let tmp = hcore::fsutil::tempdir()?;
             let tool_path = make_tool_binary(tmp.path(), "mytool", "true")?;
             let managed_input = make_tool_managed_input(PLANTED, &tool_path, tmp.path())?;
             let list_path = managed_input.list_path.clone().context("a list file")?;
@@ -6945,7 +6945,7 @@ bash apply_transitive: fe449c83c9d9db5e
     async fn test_tool_callable_by_name() -> anyhow::Result<()> {
         let driver = Driver::new_exec();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let tool_path = make_tool_binary(tmp.path(), "mytool", "echo tool_was_called")?;
         let origin_id = "tool||0";
@@ -6977,7 +6977,7 @@ bash apply_transitive: fe449c83c9d9db5e
     async fn test_tool_bin_prepended_to_existing_path() -> anyhow::Result<()> {
         let driver = Driver::new_bash();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let tool_path = make_tool_binary(tmp.path(), "mytool", "echo ok")?;
         let origin_id = "tool||0";
@@ -7060,7 +7060,7 @@ bash apply_transitive: fe449c83c9d9db5e
         use hplugin::driver::{RunInput, inputartifact, outputartifact};
 
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         // Pretend nix produced 4 wrapper scripts; each output group ships one.
         let store_dir = tmp.path().join("store");
@@ -7178,7 +7178,7 @@ bash apply_transitive: fe449c83c9d9db5e
     async fn test_multi_output_tool_symlinks_all_binaries() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         // Four real binary files on disk.
         let tool_dir = tmp.path().join("store");
@@ -7271,7 +7271,7 @@ bash apply_transitive: fe449c83c9d9db5e
     async fn test_no_bin_dir_without_tools() -> anyhow::Result<()> {
         let driver = Driver::new_bash();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let target_def = EngineTargetDef {
             raw_def: Arc::new(TargetDef {
@@ -7302,7 +7302,7 @@ bash apply_transitive: fe449c83c9d9db5e
     async fn overlapping_tool_filenames_dedupe_silently() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let dir_a = tmp.path().join("a");
         let dir_b = tmp.path().join("b");
@@ -7376,7 +7376,7 @@ bash apply_transitive: fe449c83c9d9db5e
     async fn same_source_tool_filename_dedupes_silently() -> anyhow::Result<()> {
         let driver = Driver::new_exec().with_host_path();
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let tool_path = make_tool_binary(tmp.path(), "node", "echo ok")?;
         let src = Addr::new(
@@ -7491,7 +7491,7 @@ bash apply_transitive: fe449c83c9d9db5e
         };
 
         let request_id = "test".to_string();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let req = RunRequest::new(&request_id, &target_def, tmp.path());
 
@@ -7568,7 +7568,7 @@ bash apply_transitive: fe449c83c9d9db5e
     fn coreutils_is_ignored_while_the_toolbox_is_off() {
         // A host supplies the toolbox unconditionally; policy lives in the
         // option, so an off driver must not resolve anything.
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let d = Driver::from_options_exec(&coreutils_opts(false))
             .expect("from_options")
             .with_coreutils(7, fake_shims(tmp.path()));
@@ -7594,7 +7594,7 @@ bash apply_transitive: fe449c83c9d9db5e
 
     #[test]
     fn coreutils_on_materializes_the_shims_once() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let d = Driver::from_options_exec(&coreutils_opts(true))
             .expect("from_options")
             .with_coreutils(1, fake_shims(home.path()));
@@ -7610,7 +7610,7 @@ bash apply_transitive: fe449c83c9d9db5e
 
     #[tokio::test]
     async fn coreutils_moves_the_def_hash_and_only_when_on() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = hcore::fsutil::tempdir()?;
         let off = Driver::new_exec();
         let on = Driver::from_options_exec(&coreutils_opts(true))?
             .with_coreutils(1, fake_shims(home.path()));
@@ -7664,7 +7664,7 @@ bash apply_transitive: fe449c83c9d9db5e
     /// kept serving artifacts built by an older `cp` after a heph upgrade.
     #[tokio::test]
     async fn coreutils_version_survives_apply_transitive() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = hcore::fsutil::tempdir()?;
         let mut sandbox = hplugin::driver::sandbox::Sandbox::default();
         sandbox.env.insert(
             "TR_VAR".to_string(),
@@ -7852,12 +7852,12 @@ bash apply_transitive: fe449c83c9d9db5e
         // The point of dropping the host `PATH`: a recipe that reaches for an
         // undeclared binary is reaching outside its own cache key, and must
         // fail rather than silently succeed on whichever machine has it.
-        let home = tempfile::tempdir()?;
+        let home = hcore::fsutil::tempdir()?;
         let driver = Driver::new_bash()
             .with_coreutils_enabled_for_test()
             .with_coreutils(1, fake_shims(home.path()));
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let target_def = EngineTargetDef {
             raw_def: Arc::new(TargetDef {
@@ -7916,12 +7916,12 @@ bash apply_transitive: fe449c83c9d9db5e
     /// `PATH`. Before the fix this printed `bash: bash: command not found`.
     #[tokio::test]
     async fn a_bash_target_can_call_bash() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
+        let home = hcore::fsutil::tempdir()?;
         let driver = Driver::new_bash()
             .with_coreutils_enabled_for_test()
             .with_coreutils(1, fake_shims(home.path()));
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let target_def = EngineTargetDef {
             raw_def: Arc::new(TargetDef {
@@ -7980,12 +7980,12 @@ bash apply_transitive: fe449c83c9d9db5e
         // supplies rather than what the target asked for, so they go last: they
         // fill a gap the environment leaves and never shadow a binary it
         // deliberately ships.
-        let home = tempfile::tempdir()?;
+        let home = hcore::fsutil::tempdir()?;
         let driver = Driver::new_bash()
             .with_coreutils_enabled_for_test()
             .with_coreutils(1, fake_shims(home.path()));
         let ctoken = StdCancellationToken::new();
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
 
         let tool_path = make_tool_binary(tmp.path(), "mytool", "echo ok")?;
         let origin_id = "tool||0";

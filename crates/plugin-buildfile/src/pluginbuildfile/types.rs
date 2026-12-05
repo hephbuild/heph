@@ -662,10 +662,10 @@ pub(crate) mod tests {
     }
 
     fn kwargs_loader() -> (
-        tempfile::TempDir,
+        hcore::fsutil::TempDir,
         crate::pluginbuildfile::run_file::BuildFileLoader,
     ) {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let loader = crate::pluginbuildfile::run_file::tests::source_loader_with(
             tmp.path().to_path_buf(),
             test_kwargs(),
@@ -1328,10 +1328,10 @@ pub(crate) mod tests {
     }
 
     fn source_loader() -> (
-        tempfile::TempDir,
+        hcore::fsutil::TempDir,
         crate::pluginbuildfile::run_file::BuildFileLoader,
     ) {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let loader =
             crate::pluginbuildfile::run_file::tests::source_loader(tmp.path().to_path_buf());
         (tmp, loader)

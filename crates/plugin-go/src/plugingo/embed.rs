@@ -512,7 +512,7 @@ mod tests {
             Some(g) => g,
             None => return,
         };
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join("go.mod"), "module example.com/m\ngo 1.22\n").unwrap();
         let pkg = root.join("p");

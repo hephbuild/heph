@@ -685,6 +685,7 @@ mod tests {
         let root = tempfile::Builder::new()
             .prefix("hs")
             .tempdir_in("/tmp")
+            .map(hcore::fsutil::TempDir::from)
             .expect("tempdir");
         let socket = socket_path(root.path(), "ab12cd34-999.sock").expect("placed");
 
@@ -713,7 +714,7 @@ mod tests {
     #[test]
     fn a_short_socket_dir_others_can_enter_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let dir = root.path().join("open");
         std::fs::create_dir(&dir).expect("mkdir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
@@ -723,7 +724,7 @@ mod tests {
 
     #[test]
     fn a_symlinked_short_socket_dir_is_refused() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let target = root.path().join("real");
         std::fs::create_dir(&target).expect("mkdir");
         let link = root.path().join("link");
@@ -750,7 +751,7 @@ mod tests {
             std::env::var_os("PATH").is_some(),
             "the test needs an ambient variable to be absent from the launch"
         );
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cfg = SessionConfig {
             launch: vec!["/usr/bin/env".to_string()],
             cwd: Some(dir.path().to_string_lossy().into_owned()),

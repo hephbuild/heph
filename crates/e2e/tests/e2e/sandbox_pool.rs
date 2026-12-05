@@ -293,7 +293,7 @@ fn sandboxes(engine: &Engine, pkg: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sandboxes_on_disk_never_exceed_the_sandbox_pool() -> anyhow::Result<()> {
     const SLOTS: usize = 2;
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     let names: Vec<String> = (0..20).map(|i| format!("s{i}")).collect();
     write_build(
@@ -344,7 +344,7 @@ async fn sandboxes_on_disk_never_exceed_the_sandbox_pool() -> anyhow::Result<()>
 /// this finish at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_sandbox_pool_drains() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     write_build(root, "p", &chain(10, |i| format!("echo {i} > $OUT")));
     let engine = engine(root, 1, Duration::from_millis(20))?;
@@ -360,7 +360,7 @@ async fn a_full_sandbox_pool_drains() -> anyhow::Result<()> {
 /// with the single slot still runs, and no sandbox is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_sandbox_pool_drains_after_a_failure() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     write_build(root, "p", &failing_chain());
     let engine = engine(root, 1, Duration::ZERO)?;
@@ -381,7 +381,7 @@ async fn a_full_sandbox_pool_drains_after_a_failure() -> anyhow::Result<()> {
 /// outside the bound, and its slot comes back at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_sandbox_pool_drains_after_a_kept_failure() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     write_build(root, "p", &failing_chain());
     let engine = engine_configured(
@@ -422,7 +422,7 @@ fn failing_chain() -> String {
 /// it; once the removal runs, the slot is back and the sandbox gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_sandbox_holds_its_slot_until_removed() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     let mut build_file = target("fail", "echo failing; exit 1", None);
     build_file.push_str(&target("after", "echo after > $OUT", None));
@@ -468,9 +468,9 @@ async fn a_failed_sandbox_holds_its_slot_until_removed() -> anyhow::Result<()> {
 /// with the slot in it, so it comes back, and a later build still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_sandbox_pool_drains_after_a_cancellation() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
-    let gates = tempfile::tempdir()?;
+    let gates = hcore::fsutil::tempdir()?;
     let started = gates.path().join("started");
     let gate = gates.path().join("never");
     let mut build_file = chain(10, |i| {
@@ -531,7 +531,7 @@ async fn a_full_sandbox_pool_drains_after_a_cancellation() -> anyhow::Result<()>
 /// the sandbox, so "it was a hit" is observed, not assumed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cache_hit_takes_no_sandbox_slot() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     let runs = tmp.path().join("runs");
     write_build(
@@ -589,7 +589,7 @@ async fn next(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sandbox_usage_held_until_removal() -> anyhow::Result<()> {
     use heph::engine::event::BuildEventKind;
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     write_build(root, "p", &target("t", "echo t > $OUT", None));
     let (engine, gate) = gated_engine(root, 4)?;
@@ -662,7 +662,7 @@ async fn sandbox_usage_held_until_removal() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_pool_report_follows_removals_after_the_request() -> anyhow::Result<()> {
     use heph::engine::event::BuildEventKind;
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     write_build(root, "p", &target("t", "echo t > $OUT", None));
     let (engine, gate) = gated_engine(root, 4)?;
@@ -704,7 +704,7 @@ async fn the_last_pool_report_follows_removals_after_the_request() -> anyhow::Re
 /// only slot is pending removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_non_managed_driver_takes_no_sandbox_slot() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     std::fs::create_dir_all(root.join("p"))?;
     std::fs::write(root.join("p/conf.j2"), "name: {{ name }}\n")?;
@@ -741,7 +741,7 @@ target(name = "conf", driver = "template", src = file("conf.j2"), out = "conf",
 /// pending removal behind a slow disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invocation_takes_no_sandbox_slot() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     let out = tmp.path().join("invoked");
     write_build(
@@ -794,7 +794,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_cancelled_while_queued_on_the_sandbox_pool_is_a_cancellation() -> anyhow::Result<()>
 {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     write_build(
         root,
@@ -864,7 +864,7 @@ async fn a_run_cancelled_while_queued_on_the_sandbox_pool_is_a_cancellation() ->
 /// overtaken as far as it may be on a pool that waiter takes from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cpu_only_run_passes_a_head_waiting_on_sandbox() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     std::fs::create_dir_all(root.join("p"))?;
     std::fs::write(root.join("p/conf.j2"), "name: {{ name }}\n")?;
@@ -925,7 +925,7 @@ target(name = "conf", driver = "template", src = file("conf.j2"), out = "conf",
 /// a non-managed target, which takes no slot, still builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zero_sandbox_pool_fails_a_managed_run_at_once() -> anyhow::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     std::fs::create_dir_all(root.join("p"))?;
     std::fs::write(root.join("p/conf.j2"), "name: {{ name }}\n")?;
@@ -970,7 +970,7 @@ target(name = "conf", driver = "template", src = file("conf.j2"), out = "conf",
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sandbox_wait_reports_the_removals_pending() -> anyhow::Result<()> {
     use heph::engine::event::{BuildEventKind, EventReceiver};
-    let tmp = tempfile::tempdir()?;
+    let tmp = hcore::fsutil::tempdir()?;
     let root = tmp.path();
     write_build(
         root,

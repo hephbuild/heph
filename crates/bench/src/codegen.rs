@@ -263,7 +263,7 @@ async fn status_miss(iters: usize, rounds: usize) -> Result<Check> {
     let mut dirs = Vec::with_capacity(STATUS_LINES.len());
     let mut snaps = Vec::with_capacity(STATUS_LINES.len());
     for lines in STATUS_LINES {
-        let dir = tempfile::tempdir().context("tempdir")?;
+        let dir = hcore::fsutil::tempdir().context("tempdir")?;
         std::fs::write(dir.path().join(".gitignore"), section_of(lines)?)
             .context("write .gitignore")?;
         crate::dist::write_codegen_config(dir.path())?;
@@ -391,7 +391,7 @@ mod tests {
     /// matches: a miss path is `Source`, a listed path is territory.
     #[tokio::test]
     async fn status_section_is_live() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join(".gitignore"),
             section_of(100).expect("section"),

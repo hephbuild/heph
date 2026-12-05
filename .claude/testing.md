@@ -94,15 +94,17 @@ Anything asserting behaviour rather than measuring it is a test and belongs abov
 
 Tests that touch the filesystem must use a unique temporary directory scoped to that test — never `/tmp` directly, and never a shared path that bleeds across parallel runs.
 
-Use `tempfile::TempDir` (already in workspace deps):
+Use `hcore::fsutil::tempdir()` (type `hcore::fsutil::TempDir`; `crate::fsutil::tempdir()` inside `crates/core`):
 
 ```rust
-let dir = tempfile::tempdir().expect("tempdir");
+let dir = hcore::fsutil::tempdir().expect("tempdir");
 let path = dir.path();
-// dir is dropped (and deleted) at end of scope
+// dir is dropped (and deleted, read-only trees included) at end of scope
 ```
 
-**A directory an engine, a stage or a cache writes into takes `hcore::fsutil::tempdir()`, not `tempfile::tempdir()`.** A run stages tools and dependencies read-only (`0555` dirs). `tempfile`'s drop cannot remove those and ignores the failure, so the test strands its whole directory in `$TMPDIR`. Before the fix this added up to 466 directories on one machine in one day, some of them holding a ~240 MB Go toolchain. `htestkit::Workspace` already uses the right type. `crates/e2e/tests/e2e/workspace_cleanup.rs` is the regression test.
+For a workspace with an engine, use `htestkit::WorkspaceBuilder`, or the e2e `common::Workspace` over it, rather than a tempdir plus a hand-built `Engine`.
+
+**Every temp directory is a `hcore::fsutil::TempDir`, never a `tempfile` one.** A run stages tools and dependencies read-only (`0555` dirs). `tempfile`'s drop cannot remove those and ignores the failure, so the test strands its whole directory in `$TMPDIR`. Before the fix this added up to 466 directories on one machine in one day, some of them holding a ~240 MB Go toolchain. A `tempfile::Builder` chain keeps its options and ends in `.map(hcore::fsutil::TempDir::from)`. `tests/root/tempdir_gate.rs` fails on `tempfile::tempdir()`, `tempfile::TempDir` or an unwrapped `Builder…tempdir()` anywhere in the workspace, outside its allowlist (`crates/bin-e2e`, which links no workspace crate). `crates/e2e/tests/e2e/workspace_cleanup.rs` is the regression test.
 
 Rules:
 - Never hardcode `/tmp/something` — parallel tests collide.

@@ -51,5 +51,4 @@ host = ["dep:hplugin", "dep:hcore", "dep:hdriver-support", "dep:hproc", "dep:hex
 
 [dev-dependencies]
 futures = "0.3.34"
-tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

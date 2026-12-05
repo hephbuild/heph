@@ -334,8 +334,8 @@ fn cache_runtime_liveness() {
     let rt = builder.build().expect("build runtime");
 
     rt.block_on(async move {
-        let root = tempfile::tempdir().expect("root tempdir");
-        let remote = tempfile::tempdir().expect("remote tempdir");
+        let root = hcore::fsutil::tempdir().expect("root tempdir");
+        let remote = hcore::fsutil::tempdir().expect("remote tempdir");
         let remote_uri = format!("file://{}", remote.path().display());
         let parallelism = (parallelism > 0).then_some(parallelism);
 

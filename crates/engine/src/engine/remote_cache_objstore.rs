@@ -1768,7 +1768,7 @@ mod tests {
     /// prefers is configured, is renewed by logging in again.
     #[test]
     fn gcloud_login_remedy_needs_the_gcloud_login_to_be_the_credential() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let gcloud = dir.path().join("application_default_credentials.json");
         std::fs::write(&gcloud, r#"{"type": "authorized_user"}"#).expect("write");
         let base = || GoogleCloudStorageBuilder::new().with_bucket_name("b");
@@ -1954,7 +1954,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_backend_streams() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let uri = format!("file://{}", dir.path().display());
         let backend =
             ObjStoreBackend::from_uri(&uri, 10, &StoreOptions::default()).expect("backend");
@@ -1970,7 +1970,7 @@ mod tests {
 
     #[test]
     fn read_adc_type_classifies_external_account() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         // Minified, single-line — the exact shape google-github-actions/auth
         // writes and that object_store fails to decode.
         let path = write_adc(
@@ -1982,7 +1982,7 @@ mod tests {
 
     #[test]
     fn read_adc_type_classifies_authorized_user() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = write_adc(
             dir.path(),
             r#"{"type": "authorized_user", "client_id": "x", "refresh_token": "y"}"#,
@@ -2262,7 +2262,7 @@ mod tests {
 
     #[test]
     fn read_adc_type_none_on_missing_or_garbage() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         assert_eq!(read_adc_type(&dir.path().join("nope.json")), None);
         let garbage = write_adc(dir.path(), "not json at all");
         assert_eq!(read_adc_type(&garbage), None);
@@ -2600,7 +2600,7 @@ mod tests {
     /// mint it from is the scoped one, never the ambient ADC.
     #[test]
     fn external_account_source_follows_the_scoped_namespace() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let federated = write_adc(dir.path(), r#"{"type": "external_account"}"#);
         let scoped = SchemeEnv::split::<GoogleConfigKey>(
             &[GCS_ENV_PREFIX],

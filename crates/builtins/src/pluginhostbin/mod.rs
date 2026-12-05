@@ -349,7 +349,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let request_id = "test".to_string();
         let hashin = String::new();
         let req = make_run_request(&parse_res.target_def, &request_id, tmp.path(), &hashin);
@@ -365,7 +365,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let request_id = "test".to_string();
         let hashin = String::new();
         let req = make_run_request(&parse_res.target_def, &request_id, tmp.path(), &hashin);
@@ -403,7 +403,7 @@ mod tests {
             .await
             .unwrap();
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let request_id = "test".to_string();
         let hashin = String::new();
 

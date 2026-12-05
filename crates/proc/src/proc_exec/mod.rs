@@ -602,7 +602,7 @@ mod tests {
     /// absorbs the whole 8 MiB while the consumer sleeps.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn streaming_drain_backpressures_a_stalled_consumer() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         // The child touches this only after the last byte is written, so its
         // absence is proof the child is still blocked rather than merely slow.
         let marker = dir.path().join("payload-written");
@@ -792,7 +792,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancel_kills_a_descendant_that_ignores_sigint() {
         let sleep = sleep_tool!();
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let pid_file = dir.path().join("pid");
         let script = format!("{} wait", sigint_ignoring_job(&sleep, &pid_file));
         let handle = spawn(sh_spec(Session::Own, &script)).expect("spawn");
@@ -817,7 +817,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_cancelled_wait_kills_the_childs_group() {
         let sleep = sleep_tool!();
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let pid_file = dir.path().join("pid");
         let script = format!(
             "trap '' INT; {} wait",

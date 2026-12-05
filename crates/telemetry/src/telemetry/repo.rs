@@ -466,8 +466,8 @@ mod tests {
 
     #[test]
     fn fingerprint_is_stable_and_hashed() {
-        let cfg = tempfile::tempdir().unwrap();
-        let repo = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let repo = hcore::fsutil::tempdir().unwrap();
         init_repo(repo.path(), 3);
 
         let fp = fingerprint_in(cfg.path(), repo.path(), no_gh, T0).expect("fingerprint");
@@ -483,12 +483,12 @@ mod tests {
     fn two_clones_share_a_fingerprint() {
         // The whole point: same root commit -> same fingerprint, independent of
         // path/name. Two independent clones must agree.
-        let cfg = tempfile::tempdir().unwrap();
-        let origin = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let origin = hcore::fsutil::tempdir().unwrap();
         init_repo(origin.path(), 2);
 
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
+        let a = hcore::fsutil::tempdir().unwrap();
+        let b = hcore::fsutil::tempdir().unwrap();
         run(
             a.path(),
             &["clone", "-q", origin.path().to_str().unwrap(), "."],
@@ -505,8 +505,8 @@ mod tests {
 
     #[test]
     fn cache_short_circuits_git() {
-        let cfg = tempfile::tempdir().unwrap();
-        let repo = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let repo = hcore::fsutil::tempdir().unwrap();
         init_repo(repo.path(), 1);
 
         let fp = fingerprint_in(cfg.path(), repo.path(), no_gh, T0).expect("fingerprint");
@@ -519,8 +519,8 @@ mod tests {
 
     #[test]
     fn non_repo_yields_none() {
-        let cfg = tempfile::tempdir().unwrap();
-        let plain = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let plain = hcore::fsutil::tempdir().unwrap();
         assert!(fingerprint_in(cfg.path(), plain.path(), no_gh, T0).is_none());
     }
 
@@ -529,11 +529,11 @@ mod tests {
         // A depth-1 clone (the GitHub Actions default) can't reach the root: the
         // grafted boundary commit must not be reported, and with no API fallback
         // there is nothing to report.
-        let cfg = tempfile::tempdir().unwrap();
-        let origin = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let origin = hcore::fsutil::tempdir().unwrap();
         init_repo(origin.path(), 5);
 
-        let shallow = tempfile::tempdir().unwrap();
+        let shallow = hcore::fsutil::tempdir().unwrap();
         // `--no-local` forces the real (graft-creating) shallow transport.
         run(
             shallow.path(),
@@ -555,8 +555,8 @@ mod tests {
     fn github_api_root_used_when_local_git_fails() {
         // No local root reachable -> the API fallback supplies the root SHA, and
         // it hashes into the *same namespace* as a local clone would.
-        let cfg = tempfile::tempdir().unwrap();
-        let plain = tempfile::tempdir().unwrap(); // not a repo
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let plain = hcore::fsutil::tempdir().unwrap(); // not a repo
         let api_sha = "e83c5163316f89bfbde7d9ab23ca2e25604af290";
 
         let fp = fingerprint_in(cfg.path(), plain.path(), || Some(api_sha.to_string()), T0)
@@ -567,8 +567,8 @@ mod tests {
     #[test]
     fn local_root_wins_and_skips_github() {
         // A real local root takes precedence; the API fallback must not run.
-        let cfg = tempfile::tempdir().unwrap();
-        let repo = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let repo = hcore::fsutil::tempdir().unwrap();
         init_repo(repo.path(), 1);
 
         let called = Cell::new(false);
@@ -588,8 +588,8 @@ mod tests {
 
     #[test]
     fn negative_cache_skips_then_expires() {
-        let cfg = tempfile::tempdir().unwrap();
-        let repo = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let repo = hcore::fsutil::tempdir().unwrap();
         init_repo(repo.path(), 1);
         let cache = cache_path_for(cfg.path(), repo.path());
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
@@ -608,8 +608,8 @@ mod tests {
     #[test]
     fn read_only_lookup_is_cold_until_warmed() {
         // The exit path (`cached`) only reads; computation happens in `prewarm`.
-        let cfg = tempfile::tempdir().unwrap();
-        let repo = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let repo = hcore::fsutil::tempdir().unwrap();
         init_repo(repo.path(), 1);
         let path = cache_path_for(cfg.path(), repo.path());
 
@@ -623,8 +623,8 @@ mod tests {
 
     #[test]
     fn failure_is_negatively_cached() {
-        let cfg = tempfile::tempdir().unwrap();
-        let plain = tempfile::tempdir().unwrap();
+        let cfg = hcore::fsutil::tempdir().unwrap();
+        let plain = hcore::fsutil::tempdir().unwrap();
         assert!(fingerprint_in(cfg.path(), plain.path(), no_gh, T0).is_none());
 
         // The miss is recorded so a giant repo that keeps timing out doesn't

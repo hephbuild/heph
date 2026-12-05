@@ -103,8 +103,8 @@ fn target_dir(root: &Path, cwd: &Path, args: &[&str]) -> String {
 
 #[test]
 fn target_dir_answers_for_the_shell_root_unless_given_a_dir() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let other = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
+    let other = hcore::fsutil::tempdir().expect("tempdir");
     let root = workspace(root.path());
     let worktree = workspace(other.path());
 

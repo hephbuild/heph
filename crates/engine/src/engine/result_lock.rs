@@ -773,7 +773,7 @@ mod tests {
         Addr::new(PkgBuf::from("pkg"), name.to_string(), BTreeMap::new())
     }
 
-    fn fs(dir: &tempfile::TempDir) -> ResultLock {
+    fn fs(dir: &hcore::fsutil::TempDir) -> ResultLock {
         ResultLock::new(LockBackend::Fs, dir.path().to_path_buf())
     }
 
@@ -782,7 +782,7 @@ mod tests {
     /// [`stamp_pid`]. That lets a test plant exact bytes in the gateway file and
     /// still have [`ResultLock::holder_pid`]'s liveness probe see a held lock, so
     /// the assertion is about the *parsing* and nothing else.
-    async fn hold_raw_gateway(dir: &tempfile::TempDir, a: &Addr) -> FWriteGuard {
+    async fn hold_raw_gateway(dir: &hcore::fsutil::TempDir, a: &Addr) -> FWriteGuard {
         FLock::new(outer_lock_path(dir.path(), a))
             .lock(&ct())
             .await
@@ -799,7 +799,7 @@ mod tests {
 
     #[tokio::test]
     async fn plain_reads_coexist_with_each_other_and_upgradable() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
 
         let _r1 = lock.read(&addr("a"), "h", &ct()).await.expect("r1");
@@ -813,7 +813,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn second_upgradable_blocks_until_first_drops() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = Arc::new(fs(&dir));
 
         let held = lock
@@ -846,7 +846,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn write_excludes_plain_reads() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = Arc::new(fs(&dir));
 
         let w = lock
@@ -881,7 +881,7 @@ mod tests {
         // The execute_and_cache conversion: write → downgrade → acquire a plain
         // read while holding the gateway → drop the gateway, leaving a shared
         // read. A fresh writer is then blocked until that read drains.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
 
         let w = lock.write(&addr("a"), "h", &ct()).await.expect("write");
@@ -906,7 +906,7 @@ mod tests {
 
     #[tokio::test]
     async fn try_write_none_while_held_then_some_after_release() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
 
         // Free → acquires.
@@ -936,7 +936,7 @@ mod tests {
 
     #[tokio::test]
     async fn try_write_none_while_plain_read_held() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let _r = lock.read(&addr("a"), "h", &ct()).await.expect("read");
         assert!(
@@ -949,7 +949,7 @@ mod tests {
 
     #[tokio::test]
     async fn distinct_addrs_independent() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let _w = lock.write(&addr("a"), "h", &ct()).await.expect("a");
         // A different addr is independent — it acquires without blocking on `a`.
@@ -969,7 +969,7 @@ mod tests {
     /// Both backends, so every revision-scope test below runs against the
     /// in-process one too: it is the backend where sharing the gateway instance
     /// across revisions is the *only* thing providing exclusion.
-    fn both(dir: &tempfile::TempDir) -> [ResultLock; 2] {
+    fn both(dir: &hcore::fsutil::TempDir) -> [ResultLock; 2] {
         [
             fs(dir),
             ResultLock::new(LockBackend::Mem, dir.path().to_path_buf()),
@@ -982,7 +982,7 @@ mod tests {
     /// revision of the same target. The two entries share no bytes.
     #[tokio::test]
     async fn a_reader_of_one_revision_does_not_block_a_build_of_another() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for lock in both(&dir) {
             let _riding = lock.read(&addr("a"), "old", &ct()).await.expect("read");
             let w = promptly(lock.write(&addr("a"), "new", &ct()))
@@ -1001,7 +1001,7 @@ mod tests {
     /// directory, so this is correctness, not only policy.
     #[tokio::test]
     async fn builds_of_two_revisions_of_one_target_still_serialize() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for lock in both(&dir) {
             let w = lock.write(&addr("a"), "h1", &ct()).await.expect("first");
             assert!(
@@ -1021,7 +1021,7 @@ mod tests {
     /// it rewrites the entry they are reading.
     #[tokio::test]
     async fn a_rebuild_of_the_same_revision_waits_for_its_readers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for lock in both(&dir) {
             let r = lock.read(&addr("a"), "h", &ct()).await.expect("read");
             assert!(lock.write(&addr("a"), "h", &cancelled_ct()).await.is_err());
@@ -1037,7 +1037,7 @@ mod tests {
     /// itself shuts out builds but not readers.
     #[tokio::test]
     async fn revision_writes_under_the_target_lock_skip_only_read_revisions() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for lock in both(&dir) {
             let _riding = lock.read(&addr("a"), "read", &ct()).await.expect("read");
             let target = lock.lock_target(&addr("a"), &ct()).await.expect("target");
@@ -1069,7 +1069,7 @@ mod tests {
         // `heph clean`'s shape: it holds (and stamped) the target lock, then
         // waits on one revision's readers. Two `ResultLock`s over one dir are
         // two processes as far as `flock` is concerned.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (cleaner, other) = (fs(&dir), fs(&dir));
         let _target = cleaner
             .lock_target(&addr("a"), &ct())
@@ -1086,7 +1086,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_holder_names_another_processs_gateway() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let a = addr("a");
         let held = hold_raw_gateway(&dir, &a).await;
@@ -1106,7 +1106,7 @@ mod tests {
     /// rebuild path) or the target lock (a build) without waiting on either.
     #[tokio::test]
     async fn the_execute_lock_serializes_runs_and_nothing_else() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for lock in both(&dir) {
             let _riding = lock.read(&addr("a"), "h", &ct()).await.expect("read");
             let _target = lock.lock_target(&addr("a"), &ct()).await.expect("target");
@@ -1136,7 +1136,7 @@ mod tests {
     /// sees shared holders, which [`FLock::is_path_held`] cannot.
     #[tokio::test]
     async fn revision_in_use_sees_a_reader_and_only_that_revision() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for lock in both(&dir) {
             assert!(!lock.revision_in_use(&addr("a"), "h"), "never locked");
             let r = lock.read(&addr("a"), "h", &ct()).await.expect("read");
@@ -1149,7 +1149,7 @@ mod tests {
 
     #[tokio::test]
     async fn fs_holder_pid_reports_stamped_pid() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
 
         // No holder yet → unknown.
@@ -1171,7 +1171,7 @@ mod tests {
     // live site would ship green.
     #[tokio::test]
     async fn fs_holder_pid_reports_the_pid_stamped_by_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
 
         assert_eq!(lock.holder_pid(&addr("a")), None, "no holder yet");
@@ -1187,7 +1187,7 @@ mod tests {
 
     #[tokio::test]
     async fn fs_holder_pid_reports_the_pid_stamped_by_try_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
 
         assert_eq!(lock.holder_pid(&addr("a")), None, "no holder yet");
@@ -1213,7 +1213,7 @@ mod tests {
     // the framing is the only thing that can decide the answer.
     #[tokio::test]
     async fn holder_pid_ignores_a_torn_stamp_rather_than_reporting_a_wrong_pid() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let a = addr("a");
 
@@ -1236,7 +1236,7 @@ mod tests {
         // The planted pid is this process's own and the gateway is held, so
         // neither the liveness probe nor a dead pid can account for the `None` —
         // only the missing frame can.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let a = addr("a");
 
@@ -1266,7 +1266,7 @@ mod tests {
         // The stamp planted here is *this* process's pid: live, well-framed, and
         // exactly what a `kill(pid, 0)` check would happily report. Only probing
         // the lock itself gets this right.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = fs(&dir);
         let a = addr("a");
 
@@ -1292,7 +1292,7 @@ mod tests {
     // acquire, so nothing but the blank itself can make it unreadable.
     #[tokio::test]
     async fn gateway_lock_blanks_a_stale_stamp_at_acquire() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("gateway.lock");
         std::fs::write(&path, format!("{}\n", std::process::id())).expect("stale stamp");
 
@@ -1324,7 +1324,7 @@ mod tests {
     // is held — so nothing but the blank can produce the `None`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn holder_pid_is_unknown_while_the_gateway_holder_waits_on_the_inner_lock() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let a = addr("a");
         let watcher = fs(&dir);
         let builder = Arc::new(fs(&dir));
@@ -1375,7 +1375,7 @@ mod tests {
     // be dropped from that arm and ship green.
     #[test]
     fn gateway_try_lock_blanks_a_stale_stamp_at_acquire() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("gateway.lock");
         std::fs::write(&path, format!("{}\n", std::process::id())).expect("stale stamp");
 
@@ -1398,7 +1398,7 @@ mod tests {
     // a number the user may act on.
     #[test]
     fn read_pid_accepts_only_a_framed_pid() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let cases: &[(&[u8], Option<u32>, &str)] = &[
             (b"", None, "fresh gateway file, not yet stamped"),
             (b"\n", None, "frame around an empty pid"),
@@ -1432,7 +1432,7 @@ mod tests {
     async fn stamp_pid_writes_through_the_held_fd_not_the_path() {
         use std::os::unix::fs::FileExt as _;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("gateway.lock");
         let gateway = FLock::new(&path);
         let held = gateway
@@ -1468,7 +1468,7 @@ mod tests {
 
     #[tokio::test]
     async fn mem_holder_pid_is_current_process() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let lock = ResultLock::new(LockBackend::Mem, dir.path().to_path_buf());
         assert_eq!(lock.holder_pid(&addr("a")), Some(std::process::id()));
     }

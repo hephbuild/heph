@@ -479,7 +479,7 @@ mod tests {
 
     #[test]
     fn material_with_no_expiry_is_never_written_to_disk() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let store = CredentialStore::new(dir.path());
         let now = SystemTime::now();
         let wrote = store
@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_bounded_entry_round_trips_and_is_dropped_once_expired() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let store = CredentialStore::new(dir.path());
         let now = SystemTime::now();
         assert!(
@@ -523,7 +523,7 @@ mod tests {
     /// same way.
     #[test]
     fn forget_drops_every_entry_for_one_address_and_no_other() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let store = CredentialStore::new(dir.path());
         // Nothing stored yet is not an error.
         store.forget("//auth:a").expect("forget on an empty store");
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn the_store_is_private_on_disk() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let store = CredentialStore::new(dir.path());
         let now = SystemTime::now();
         store
@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn a_truncated_entry_reads_as_absent_rather_than_failing_the_build() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let store = CredentialStore::new(dir.path());
         store.ensure_root().expect("root");
         std::fs::write(store.root().join("k.json"), b"{not json").expect("write");
@@ -594,7 +594,7 @@ mod tests {
     #[test]
     fn a_pre_existing_loose_directory_is_tightened() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = store_root(dir.path());
         std::fs::create_dir_all(&root).expect("mkdir");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("chmod");

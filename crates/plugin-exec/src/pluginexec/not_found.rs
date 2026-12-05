@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn spawn_enoent_cwd_exists() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (message, hint) = spawn("jq", dir.path(), &env());
         assert!(!message.contains("working directory"), "{message}");
         assert!(
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn spawn_enoent_cwd_missing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let gone = dir.path().join("gone");
         let (message, hint) = spawn("jq", &gone, &env());
         assert!(
@@ -263,7 +263,7 @@ mod tests {
     /// what failed to spawn: neither gets the PATH hint.
     #[test]
     fn spawn_enoent_of_a_path_or_a_runner_has_no_hint() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         assert!(spawn("./bin/tool", dir.path(), &env()).1.is_none());
         let runner = PathEnv {
             runner: Some("//t:r".to_owned()),
