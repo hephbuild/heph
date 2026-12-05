@@ -31,8 +31,14 @@ const FRAMES: &[&str] = &[
 /// The commands under test, text and `--json`. `tree_output_to(//)` selects
 /// targets in every package, so the selection resolves each of them.
 const CASES: &[&[&str]] = &[
-    &["run", "-e", "tree_output_to(//)", "--allow-all"],
-    &["run", "--json", "-e", "tree_output_to(//)", "--allow-all"],
+    &["run", "-e", "tree_output_to(//)", "--dangerously-allow-all"],
+    &[
+        "run",
+        "--json",
+        "-e",
+        "tree_output_to(//)",
+        "--dangerously-allow-all",
+    ],
     &["validate"],
     &["validate", "--json"],
 ];

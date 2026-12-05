@@ -715,20 +715,7 @@ pub async fn run<A: App + 'static>(
                         code: KeyCode::Char('q'),
                         kind: KeyEventKind::Press,
                         ..
-                    }))) if !view.is_searching() => {
-                        if end.holds(&view) {
-                            // The run ended under an open dashboard: `q`
-                            // leaves, from whichever screen is up, once
-                            // background work has drained.
-                            end.quit = true;
-                        } else if view.is_on_main_view() || view.quits_from_any_screen() {
-                            if !end.app_finished() {
-                                view.quit_while_running();
-                            }
-                        } else {
-                            view.back_to_main();
-                        }
-                    }
+                    }))) if !view.is_searching() => end.quit_key(&mut view),
                     // The approval view is the only place that decides:
                     // `y`/`n`/`Y`/`N` there, nowhere else (a `y` typed for
                     // something else never approves; `n` stays search's).
@@ -1346,6 +1333,26 @@ impl<R> RunEnd<R> {
         self.result = Some(result);
         self.at = Some(at);
         self.stopped = stopped;
+    }
+
+    /// `q`, outside a search.
+    fn quit_key(&mut self, view: &mut impl TUIAppView) {
+        if self.holds(view) {
+            // The run ended under an open dashboard: `q` leaves, from
+            // whichever screen is up, once background work has drained.
+            self.quit = true;
+        } else if view.is_on_main_view() || view.quits_from_any_screen() {
+            if !self.app_finished() {
+                view.quit_while_running();
+            }
+            // A viewer's `q` is a detach: it leaves, even when its feed has
+            // already seen the session end and would otherwise hold it.
+            if view.quits_from_any_screen() {
+                self.quit = true;
+            }
+        } else {
+            view.back_to_main();
+        }
     }
 
     /// Whether the app has finished: its result is in hand.
@@ -2236,6 +2243,35 @@ mod tests {
                 assert_eq!(run.exit(true, false, &view), Some(3), "q leaves");
             }
         }
+    }
+
+    /// `q` in a viewer whose session has already ended, pressed before the
+    /// viewer's own app has finished reading it (attaching to a session that
+    /// is over, on a slow machine): the viewer detaches and leaves at once.
+    /// Regression: the detach ended the app, the feed had seen the end, so the
+    /// viewer held "ended · q to quit" and waited for a second `q`.
+    #[test]
+    fn a_viewer_quit_before_its_app_finishes_leaves_although_it_saw_the_end() {
+        use crate::tui::progress::TuiProgressView;
+        use crate::tui::session::{EndKind, SessionEnd, SessionFeed, SessionId};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let feed = SessionFeed::default();
+        let detached = Arc::new(AtomicBool::new(false));
+        let mut view = TuiProgressView::new("run").attached(SessionId::new(1, 7), feed.clone(), {
+            let detached = Arc::clone(&detached);
+            move || detached.store(true, Ordering::Relaxed)
+        });
+        feed.set_ended(SessionEnd {
+            kind: EndKind::Exited(Some(0)),
+            at_ms: 1_000,
+        });
+        let mut run = RunEnd::new();
+        run.quit_key(&mut view);
+        assert!(detached.load(Ordering::Relaxed), "q detaches the viewer");
+        run.app_done(0, 2_000, false, &mut view);
+        assert_eq!(run.exit(true, false, &view), Some(0), "the one q leaves");
     }
 
     /// Regression: resizing the terminal broke inline-viewport rendering. The

@@ -123,6 +123,11 @@ pub fn package_matcher_or_all(input: Option<&str>) -> anyhow::Result<Matcher> {
     }
 }
 
+/// The last sentence of each refusal of a whole-package selection on `run`: the
+/// flag that lifts it, and why it is not the answer to reach for.
+pub const DANGEROUSLY_ALLOW_ALL_WARNING: &str = "--dangerously-allow-all runs them all anyway: \
+     it is dangerous and should be used very carefully";
+
 /// Resolve the target selection for the `run`/`query` commands. Exactly one of
 /// the query form (`-e '<expr>'`) or the positional form (`<addr>` /
 /// `<label> <package>`) must be supplied. Exclusion is expressed inside the
@@ -132,7 +137,7 @@ pub fn resolve_matcher(
     arg1: &Option<String>,
     arg2: &Option<String>,
     base_pkg: &PkgBuf,
-    allow_all: bool,
+    dangerously_allow_all: bool,
 ) -> anyhow::Result<Matcher> {
     if let Some(q) = query {
         if arg1.is_some() {
@@ -153,23 +158,24 @@ pub fn resolve_matcher(
     let arg1 = arg1.as_ref().ok_or_else(|| {
         anyhow::anyhow!("missing TARGET_ADDRESS/LABEL argument (or pass a query with -e '<expr>')")
     })?;
-    matcher_from_args(arg1, arg2, base_pkg, allow_all)
+    matcher_from_args(arg1, arg2, base_pkg, dangerously_allow_all)
 }
 
 pub fn matcher_from_args(
     arg1: &str,
     arg2: &Option<String>,
     base_pkg: &PkgBuf,
-    allow_all: bool,
+    dangerously_allow_all: bool,
 ) -> anyhow::Result<Matcher> {
     if let Some(package_matcher) = &arg2 {
         let label = arg1;
 
         if label == "all" {
-            if !allow_all {
+            if !dangerously_allow_all {
                 anyhow::bail!(
-                    "label `all` selects every target of `{package_matcher}`; \
-                     pass --allow-all to run them all"
+                    "label `all` selects every target of `{package_matcher}`, whatever each \
+                     one does, which is probably not what was intended. Name a label instead \
+                     to select fewer. {DANGEROUSLY_ALLOW_ALL_WARNING}"
                 )
             }
 
@@ -184,7 +190,9 @@ pub fn matcher_from_args(
     } else {
         let addr_str = arg1;
         let addr = htaddr::parse_addr_with_base(addr_str, base_pkg)
-            .map_err(|err| annotate_lone_package_matcher(err, addr_str, base_pkg, allow_all))
+            .map_err(|err| {
+                annotate_lone_package_matcher(err, addr_str, base_pkg, dangerously_allow_all)
+            })
             .with_context(|| format!("parse {}", addr_str))?;
         Ok(Matcher::Addr(addr))
     }
@@ -199,13 +207,14 @@ pub fn matcher_from_args(
 /// when the argument really is a well-formed package matcher; a genuine typo in
 /// an address keeps its own error.
 ///
-/// `allow_all` false is `run` without `--allow-all`, which refuses a bare
-/// package behind `-e` too, so the pointer carries the flag.
+/// `dangerously_allow_all` false is `run` without `--dangerously-allow-all`,
+/// which refuses a bare package behind `-e` too, so the pointer carries the
+/// flag.
 fn annotate_lone_package_matcher(
     err: anyhow::Error,
     input: &str,
     base_pkg: &PkgBuf,
-    allow_all: bool,
+    dangerously_allow_all: bool,
 ) -> anyhow::Error {
     // `htpkg::parse` takes anything after `//`, so `//pkg:abc:x` or a
     // trailing space would pass it (GRAPH-03): a package matcher has no
@@ -216,7 +225,11 @@ fn annotate_lone_package_matcher(
     if not_a_package || htpkg::parse(input, base_pkg).is_err() {
         return err;
     }
-    let flag = if allow_all { "" } else { " --allow-all" };
+    let flag = if dangerously_allow_all {
+        ""
+    } else {
+        " --dangerously-allow-all"
+    };
     err.context(format!(
         "`{input}` is a package matcher, not a target address — the single-argument \
          form takes one address (`//pkg:name`); to select a package use `-e '{input}'{flag}`, \
@@ -532,7 +545,7 @@ mod tests {
     }
 
     /// GRAPH-03: a malformed address was called "a package matcher" with an
-    /// `-e … --allow-all` that matches nothing. The hint is for real package
+    /// `-e … --dangerously-allow-all` that matches nothing. The hint is for real package
     /// matchers only, and a malformed address keeps the parser's column.
     #[test]
     fn package_matcher_hint_only_for_package_matchers() {
@@ -561,7 +574,8 @@ mod tests {
             .expect("a package is not an address");
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("`//pkg` is a package matcher") && chain.contains("--allow-all"),
+            chain.contains("`//pkg` is a package matcher")
+                && chain.contains("--dangerously-allow-all"),
             "{chain}"
         );
     }

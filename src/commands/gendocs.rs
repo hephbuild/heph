@@ -311,7 +311,7 @@ mod tests {
             if !ids.contains(&"arg1") && !ids.contains(&"expr") {
                 continue;
             }
-            // `run` refuses whole packages without `--allow-all`: hold its
+            // `run` refuses whole packages without `--dangerously-allow-all`: hold its
             // examples to the selection `execute` makes.
             if path == "heph run" {
                 use clap::FromArgMatches as _;

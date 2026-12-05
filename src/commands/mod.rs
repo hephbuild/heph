@@ -49,9 +49,11 @@ pub enum Commands {
     ///
     /// `heph run -e '//cmd/... && label(test)'` — run via a query expression
     ///
-    /// `heph run -e '//... && !//vendor/...' --allow-all` — run every target, excluding a subtree
+    /// `heph run -e '//... && !//vendor/...' --dangerously-allow-all` — run every target, excluding a subtree
     ///
-    /// A `-e` selection that takes whole packages needs `--allow-all`.
+    /// A `-e` selection that takes whole packages needs `--dangerously-allow-all`,
+    /// which is dangerous and should be used very carefully: it runs every
+    /// target the selection matches, which is probably not what was intended.
     #[command(visible_alias = "r")]
     Run(run::RunArgs),
     /// Inspect targets, packages, hashes, and deps

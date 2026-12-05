@@ -185,7 +185,7 @@ impl Matcher {
 
     /// Whether `self` can select every target of a package, whatever the
     /// targets are: some branch of it is bounded only by package paths. `heph
-    /// run` asks for `--allow-all` before running such a selection.
+    /// run` asks for `--dangerously-allow-all` before running such a selection.
     ///
     /// An address, a label, a driver and a codegen tree each name a deliberate
     /// set of targets, and an intersection with one of them is bounded by it
@@ -351,7 +351,7 @@ mod tests {
         assert!(!Matcher::Not(Box::new(root)).is_whole_graph());
     }
 
-    /// What `heph run` asks `--allow-all` for, over the expressions a user types:
+    /// What `heph run` asks `--dangerously-allow-all` for, over the expressions a user types:
     /// bounded by a package path alone, or by a negation, is whole packages;
     /// an address, label, driver or codegen tree anywhere in a conjunction
     /// bounds it.
