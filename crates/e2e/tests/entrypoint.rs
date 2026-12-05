@@ -2824,9 +2824,10 @@ async fn invocation_id_in_use() -> anyhow::Result<()> {
         let text = refused.to_string();
         assert!(text.contains("pick a fresh ID"), "{text}");
         assert!(
-            text.contains(&format!("pid {}", std::process::id())),
+            text.contains(&format!("or stop pid {}", std::process::id())),
             "{text}"
         );
+        assert!(text.contains("see `heph session show session-a`"), "{text}");
     }
     // The same ID of another target is its own.
     let req = named_request("//app:quick", ws.dir.path(), &out, "x")?;
@@ -2968,6 +2969,27 @@ async fn invocation_foreign_entry_refused() -> anyhow::Result<()> {
             .unwrap_or_else(|| panic!("{id}: expected ForeignEntry, got {err:#}"));
         assert_eq!(foreign.path, parent.join(format!("id-{id}")));
     }
+    // The ID's lock file itself: a symlink (never followed), a directory, a
+    // FIFO (whose open must not block). Each refused at once, typed.
+    std::os::unix::fs::symlink(victim.join("data"), parent.join(".id-lnk.lock"))?;
+    std::fs::create_dir_all(parent.join(".id-dir.lock"))?;
+    let fifo = std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(
+        parent.join(".id-fifo.lock").into_os_string(),
+    ))?;
+    // SAFETY: `fifo` is a valid NUL-terminated path for the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0, "mkfifo");
+    for id in ["lnk", "dir", "fifo"] {
+        let req = named_request("//app:quick", ws.dir.path(), &out, id)?;
+        let err = tokio::time::timeout(Duration::from_secs(30), invoke(&ws.engine, req))
+            .await
+            .with_context(|| format!("{id}: refused without blocking"))?;
+        let err = failed(err);
+        let foreign = err
+            .downcast_ref::<ForeignEntry>()
+            .unwrap_or_else(|| panic!("{id}: expected ForeignEntry, got {err:#}"));
+        assert_eq!(foreign.path, parent.join(format!(".id-{id}.lock")));
+    }
+    assert_eq!(read(&victim.join("data"))?, "mine", "never written through");
     assert!(std::fs::symlink_metadata(parent.join("id-link"))?.is_symlink());
     assert_eq!(read(&victim.join("data"))?, "mine");
     assert!(victim.join(".owner").exists());
@@ -2979,7 +3001,16 @@ async fn invocation_foreign_entry_refused() -> anyhow::Result<()> {
         .collect();
     assert_eq!(
         names,
-        ["id-bare", "id-file", "id-link"].map(String::from).into(),
+        [
+            ".id-dir.lock",
+            ".id-fifo.lock",
+            ".id-lnk.lock",
+            "id-bare",
+            "id-file",
+            "id-link"
+        ]
+        .map(String::from)
+        .into(),
         "nothing created or left beside them, the ID locks included"
     );
     Ok(())
@@ -3035,6 +3066,93 @@ async fn invocation_races() -> anyhow::Result<()> {
             "round {round}"
         );
         gc.await??;
+    }
+    Ok(())
+}
+
+/// An invocation never goes through FUSE, on any platform: with the engine
+/// mapping build sandboxes through (fake) FUSE roots, `--prepare`'s
+/// `sandbox_ws` and the run's `InvocationStart` sandbox are still the plain
+/// paths under `<home>/sandbox`, where the tool actually runs.
+#[tokio::test]
+async fn invocation_paths_never_go_through_fuse() -> anyhow::Result<()> {
+    let fake = tempfile::tempdir()?;
+    let (lower, upper) = (fake.path().join("lower"), fake.path().join("upper"));
+    let ws = WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
+        .with_engine({
+            let (lower, upper) = (lower.clone(), upper.clone());
+            move |e| e.set_fake_fuse_dirs(lower.clone(), upper.clone())
+        })
+        .build()?;
+    ws.write_build_file("app", NAMED_BUILD);
+    let plain = invoke_parent(&ws.engine, "quick").join("id-x");
+
+    let prepared = Arc::clone(&ws.engine)
+        .prepare_invocation(
+            ws.engine.new_state(),
+            heph::engine::PrepareRequest::new(
+                parse_addr("//app:quick")?,
+                Vec::new(),
+                Default::default(),
+                InvocationId::new("x")?,
+            ),
+        )
+        .await?;
+    assert_eq!(prepared.sandbox_ws, plain.join("ws"));
+    assert!(!prepared.sandbox_ws.starts_with(fake.path()));
+
+    let started: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+    let out = ws.dir.path().join("out");
+    let req = named_request("//app:quick", ws.dir.path(), &out, "x")?.with_on_start(
+        heph::engine::InvocationStartHook::new({
+            let started = Arc::clone(&started);
+            move |s| {
+                started
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(s.sandbox.clone())
+            }
+        }),
+    );
+    assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(0));
+    let started = started.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(started, [plain], "the start event names the plain path");
+    assert!(
+        !lower.exists() && !upper.exists(),
+        "nothing under FUSE's roots"
+    );
+    Ok(())
+}
+
+/// A `.id-<ID>.lock` a SIGKILLed owner left, free, is no obstacle whatever
+/// its stamp: the ID runs, and the stale file goes with the run (EP6).
+#[tokio::test]
+async fn invocation_stale_id_lock_acquirable() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("app", NAMED_BUILD);
+    let parent = invoke_parent(&ws.engine, "quick");
+    std::fs::create_dir_all(&parent)?;
+    let out = ws.dir.path().join("out");
+    for (id, stamp) in [
+        ("g", &b"\x00not json{"[..]),
+        ("s", br#"{"pid":4194304,"session":"gone"}"#),
+        ("e", b""),
+    ] {
+        std::fs::write(parent.join(format!(".id-{id}.lock")), stamp)?;
+        let req = named_request("//app:quick", ws.dir.path(), &out, id)?;
+        assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(0), "{id}");
+        assert!(
+            !parent.join(format!(".id-{id}.lock")).exists(),
+            "{id}: released like any other"
+        );
     }
     Ok(())
 }

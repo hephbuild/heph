@@ -682,7 +682,9 @@ impl Engine {
     /// itself and, when FUSE is mounted, the mount-side and backing-side
     /// directories the bridge redirects it to.
     pub(crate) fn sandbox_roots(&self, sandbox_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let paths = self.sandbox_paths(sandbox_dir);
+        let Some(paths) = self.fuse_sandbox_paths(sandbox_dir) else {
+            return vec![sandbox_dir.to_path_buf()];
+        };
         let mut roots = vec![paths.plain];
         if let Some(upper) = paths.upper {
             roots.push(paths.lower);
@@ -694,8 +696,9 @@ impl Engine {
     /// The backing-side directory a run in `sandbox_dir` wrote to, when FUSE
     /// is mounted: what the FUSE bridge's cleanup job removes after a passing
     /// run, and what a failed run's reclaim removes beside the plain one.
+    /// Allocates nothing when FUSE is off.
     pub(crate) fn fuse_upper(&self, sandbox_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-        self.sandbox_paths(sandbox_dir).upper
+        self.fuse_sandbox_paths(sandbox_dir)?.upper
     }
 
     /// Where a kept sandbox's files are on disk, for the failure box: the
@@ -706,25 +709,40 @@ impl Engine {
             .unwrap_or_else(|| sandbox_dir.to_path_buf())
     }
 
-    /// The plain, lower and upper paths of the sandbox leased at
+    /// The plain, lower and upper paths of a *build's* sandbox leased at
     /// `sandbox_dir`: the bridge's own mapping (ED17), redirected only when
-    /// FUSE is mounted.
-    pub(crate) fn sandbox_paths(
+    /// FUSE is mounted; `None` when it is not, before anything is allocated.
+    ///
+    /// Never an invocation's: an invocation never goes through FUSE, on any
+    /// platform (the bridge picks the OS runner for every entrypoint), so its
+    /// paths are the plain ones.
+    fn fuse_sandbox_paths(
         &self,
         sandbox_dir: &std::path::Path,
-    ) -> hdriver_bridge::sandbox_paths::SandboxPaths {
+    ) -> Option<hdriver_bridge::sandbox_paths::SandboxPaths> {
+        let (lower, upper) = self.fuse_dirs()?;
         let plain_root = self.home.join("sandbox");
-        hdriver_bridge::sandbox_paths::sandbox_paths(
+        Some(hdriver_bridge::sandbox_paths::sandbox_paths(
             sandbox_dir,
-            self.fuse
-                .mount
-                .as_ref()
-                .map(|_| hdriver_bridge::sandbox_paths::FuseDirs {
-                    plain_root: &plain_root,
-                    lower: &self.fuse.lower,
-                    upper: &self.fuse.upper,
-                }),
-        )
+            Some(hdriver_bridge::sandbox_paths::FuseDirs {
+                plain_root: &plain_root,
+                lower,
+                upper,
+            }),
+        ))
+    }
+
+    /// The FUSE mount's lower and upper roots, when it is mounted (or a test
+    /// stood fake ones in with [`set_fake_fuse_dirs`](Self::set_fake_fuse_dirs)).
+    fn fuse_dirs(&self) -> Option<(&std::path::Path, &std::path::Path)> {
+        if self.fuse.mount.is_some() {
+            return Some((&self.fuse.lower, &self.fuse.upper));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((lower, upper)) = &self.fake_fuse_dirs {
+            return Some((lower, upper));
+        }
+        None
     }
 
     /// The one sandbox block every run goes through, a build's

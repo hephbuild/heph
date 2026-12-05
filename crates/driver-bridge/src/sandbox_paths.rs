@@ -4,8 +4,11 @@
 //! and reports the run's paths). A third copy is how the two drift apart.
 //!
 //! * **plain**: `<home>/sandbox/<rel>`, the path the engine leases. Its lock
-//!   files (`.owner`, an invocation's `.id-<ID>.lock`) always live here, never
-//!   on the FUSE mount.
+//!   files always live here, never on the FUSE mount.
+//!
+//! A build's sandbox only: an entrypoint invocation never goes through FUSE
+//! (the bridge picks the OS runner for every entrypoint), so every path of an
+//! invocation is its plain one and never passes through this mapping.
 //! * **lower**: where the run reads and writes. The FUSE mount's
 //!   `<lower>/<rel>` when the bridge redirects the run, else the plain path.
 //!   A path printed for a client is this one.

@@ -112,8 +112,8 @@ pub struct InvocationStarted {
     pub endpoints: Vec<hcore::events::BoundEndpoint>,
     /// `--invocation`'s ID, when the client named the sandbox.
     pub invocation: Option<InvocationId>,
-    /// The invocation's sandbox as the tool sees it (FUSE's lower side when
-    /// FUSE is on).
+    /// The invocation's sandbox, `<home>/sandbox/…`: an invocation never goes
+    /// through FUSE, so this is where the tool runs, on every platform.
     pub sandbox: PathBuf,
 }
 
@@ -354,8 +354,9 @@ pub struct UndeclaredArgs {
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{addr}: the invocation ID `{invocation}` is in use by a live invocation{}; pick a fresh ID \
-     (a client uses a new one per session)",
-    holder_clause(*.holder_pid, .holder_session.as_deref())
+     (a client uses a new one per session){}",
+    holder_clause(*.holder_pid, .holder_session.as_deref()),
+    holder_hint(*.holder_pid, .holder_session.as_deref())
 )]
 pub struct InvocationInUse {
     pub addr: Addr,
@@ -371,6 +372,13 @@ fn holder_clause(pid: Option<u32>, session: Option<&str>) -> String {
         (None, Some(s)) => format!(" (session {s})"),
         (None, None) => String::new(),
     }
+}
+
+/// What else the user can do about the holder, from what it stamped.
+fn holder_hint(pid: Option<u32>, session: Option<&str>) -> String {
+    let stop = pid.map(|p| format!(", or stop pid {p}"));
+    let show = session.map(|s| format!("; see `heph session show {s}`"));
+    format!("{}{}", stop.unwrap_or_default(), show.unwrap_or_default())
 }
 
 /// The run's whole binding: the client's ports (`overrides`) over every
@@ -487,8 +495,8 @@ impl PrepareRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedInvocation {
     pub invocation: InvocationId,
-    /// The workspace dir inside the invocation's sandbox (FUSE's lower side
-    /// when FUSE is on): `<sandbox>/ws`.
+    /// The workspace dir inside the invocation's sandbox, `<sandbox>/ws`,
+    /// under `<home>/sandbox` (an invocation never goes through FUSE).
     pub sandbox_ws: PathBuf,
     /// Every declared endpoint, in name order.
     pub endpoints: Vec<PreparedEndpoint>,
@@ -604,7 +612,7 @@ impl Engine {
     /// nothing: no sandbox, no ID lock (EP6: a live holder of the ID does not
     /// refuse it), no scratch guard, no credential.
     ///
-    /// The paths are a function of the home, FUSE's layout, the address, the
+    /// The paths are a function of the home, the address, the
     /// ID and the `program` deps' declared outputs, through the same
     /// functions the run's sandbox and the bridge's staging use (ED17).
     pub async fn prepare_invocation(
@@ -629,8 +637,8 @@ impl Engine {
         )?;
         let inputs = self.build_closure(&rs, addr, &target).await?;
 
-        let plain = invoke_parent(&self.home, addr).join(req.invocation.dir_name());
-        let sandbox = self.sandbox_paths(&plain).lower;
+        // The plain path: an invocation never goes through FUSE.
+        let sandbox = invoke_parent(&self.home, addr).join(req.invocation.dir_name());
         let ws = hdriver_support::driver_managed::ws_dir(&sandbox);
         let declared = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
         let mut endpoints = Vec::with_capacity(declared.len());
@@ -865,9 +873,9 @@ impl Engine {
                 };
                 let acquired = hcore::blocking::run({
                     let (parent, id) = (parent.clone(), id.clone());
-                    move || anyhow::Ok(IdLock::acquire(&parent, &id, &holder))
+                    move || IdLock::acquire(&parent, &id, &holder)
                 })
-                .await?;
+                .await;
                 match acquired {
                     Ok(lock) => Some((id.clone(), lock)),
                     Err(IdLockError::Held(holder)) => {
@@ -879,6 +887,7 @@ impl Engine {
                         }
                         .into());
                     }
+                    Err(IdLockError::Foreign(e)) => return Err(e.into()),
                     Err(IdLockError::Io(e)) => {
                         return Err(anyhow::Error::new(e).context(format!(
                             "{addr}: take the lock of invocation ID `{id}` under {}",
@@ -936,22 +945,19 @@ impl Engine {
         // The invocation's own sandbox, created exclusively (under its ID's
         // name when the client gave one); then any sibling a crashed heph
         // left, swept off the request's path.
+        // Plain paths throughout: an invocation never goes through FUSE.
+        // A reclaim waiting on a sweeper stops when the request is cancelled.
         let pending = rs.bg_pending();
         let sandbox = hcore::blocking::run({
-            let (engine, parent, pending) =
-                (Arc::clone(self), parent.clone(), Arc::clone(&pending));
-            move || {
-                let upper_of = |plain: &std::path::Path| engine.sandbox_paths(plain).upper;
-                match id_lock {
-                    Some((id, lock)) => {
-                        InvokeSandbox::create_named(&parent, &id, lock, Some(pending), &upper_of)
-                    }
-                    None => {
-                        let mut sandbox = InvokeSandbox::create(&parent, Some(pending))?;
-                        sandbox.set_upper(upper_of(sandbox.dir()));
-                        Ok(sandbox)
-                    }
+            let (parent, pending, ctoken) =
+                (parent.clone(), Arc::clone(&pending), rs.ctoken().clone());
+            move || match id_lock {
+                Some((id, lock)) => {
+                    InvokeSandbox::create_named(&parent, &id, lock, Some(pending), &|| {
+                        ctoken.is_cancelled()
+                    })
                 }
+                None => InvokeSandbox::create(&parent, Some(pending)),
             }
         })
         .await?;
@@ -1023,7 +1029,7 @@ impl Engine {
         let started = InvocationStarted {
             endpoints: bound_endpoints(&endpoints, declared),
             invocation: req.invocation.clone(),
-            sandbox: self.sandbox_paths(sandbox.dir()).lower,
+            sandbox: sandbox.dir().to_path_buf(),
         };
         rs.emit(hcore::events::BuildEventKind::InvocationStart {
             addr: addr.format(),
@@ -1106,7 +1112,8 @@ impl Engine {
                 addr,
                 // An invocation has no revision: it is never hashed.
                 hashin: "",
-                roots: self.sandbox_roots(sandbox_dir),
+                // The plain tree only: an invocation never goes through FUSE.
+                roots: vec![sandbox_dir.to_path_buf()],
                 err: &err,
                 lines: 0,
                 material: false,

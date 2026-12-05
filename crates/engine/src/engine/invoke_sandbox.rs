@@ -38,14 +38,20 @@
 //!
 //! **Client-named sandboxes** (`heph run --invocation <ID>`, EP6) live at
 //! `<parent>/id-<ID>/`, guarded by a per-ID lock file `<parent>/.id-<ID>.lock`
-//! that only owners take and every sweep skips (a dot name, and a file). It is
-//! held from before the create until the tree is gone, a teardown queued by a
-//! dropped run included, so a second owner of a live ID is refused
-//! ([`IdLockError::Held`]). `id-<ID>` is only ever made by an exclusive rename
-//! of an already-claimed random-named sandbox, and renamed back to a random
-//! name before its removal, so a failed teardown leaves an ordinary leftover
-//! and never a jammed ID. Because that path is reused, a sweep checks, once it
-//! holds a lock, that the lock file is still the one at the path it opened.
+//! that only owners hold. It is held from before the create until the tree is
+//! gone, a teardown queued by a dropped run included, so a second owner of a
+//! live ID is refused ([`IdLockError::Held`]). A sweep only ever takes a free
+//! one whose `id-<ID>` is gone (what a SIGKILLed holder leaves), to unlink it
+//! while holding it. `id-<ID>` is only ever made by an exclusive rename of an
+//! already-claimed random-named sandbox, and renamed back to a random name
+//! (by its owner's teardown, a reclaim, or a sweep, each holding its
+//! `.owner`) before its removal, so `id-<ID>` never exists without its lock
+//! file, and a failed removal leaves an ordinary leftover, never a jammed ID.
+//! Because that path is reused, a sweep checks, once it holds a lock, that the
+//! lock file is still the one at the path it opened.
+//!
+//! An invocation never goes through FUSE, on any platform: every path here is
+//! the plain one under `<home>/sandbox`.
 //!
 //! No `sandbox_cleaner::generation` claim is taken: that registry orders the
 //! jobs of *one reused path* and is never pruned, so claiming a unique path per
@@ -113,9 +119,6 @@ pub(crate) struct InvokeSandbox {
     /// The `flock`ed `.owner`, held, never read; `None` once torn down.
     owner: Option<File>,
     pending: Option<crate::engine::sandbox_cleaner::PendingCounter>,
-    /// FUSE's upper dir for this slot, emptied by the teardown so the path
-    /// never shows a later run this one's writes.
-    upper: Option<PathBuf>,
     /// A client-named sandbox's per-ID lock (EP6), released only once the
     /// tree is gone.
     id_lock: Option<IdLock>,
@@ -193,7 +196,6 @@ impl InvokeSandbox {
                 dir,
                 owner: Some(owner),
                 pending: None,
-                upper: None,
                 id_lock: None,
                 hold: Default::default(),
             });
@@ -212,30 +214,32 @@ impl InvokeSandbox {
     /// refused ([`ForeignEntry`]), never entered. The sandbox is then created
     /// and claimed under a random name exactly as [`create`](Self::create)
     /// does, and only then renamed to `id-<ID>` with an exclusive rename, so
-    /// `id-<ID>` never exists without its `.owner`. `upper_of` maps a plain
-    /// sandbox path to FUSE's upper dir for it (ED17), emptied here and at
-    /// teardown so a reused ID starts empty.
+    /// `id-<ID>` never exists without its `.owner`. A reclaim waiting on a
+    /// sweeper that holds the leftover's lock stops once `cancelled` says so.
     pub(crate) fn create_named(
         parent: &Path,
         id: &InvocationId,
         id_lock: IdLock,
         pending: Option<crate::engine::sandbox_cleaner::PendingCounter>,
-        upper_of: &dyn Fn(&Path) -> Option<PathBuf>,
+        cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<Self> {
         let named = parent.join(id.dir_name());
-        reclaim_leftover(parent, &named, upper_of)?;
-        let named_upper = upper_of(&named);
-        if let Some(upper) = &named_upper {
-            remove_tree(upper)
-                .with_context(|| format!("empty the FUSE upper dir {}", upper.display()))?;
-        }
+        reclaim_leftover(parent, &named, cancelled)?;
         let mut sbx = Self::create_with_names(
             parent,
             std::iter::repeat_with(|| uuid::Uuid::new_v4().simple().to_string()),
         )?;
         if let Err(e) = rename_exclusive(&sbx.dir, &named) {
             // Torn down under its random name: the ID was never this one's.
-            drop(sbx.teardown());
+            // A removal that fails leaves a sweepable random-named leftover.
+            let dir = sbx.dir.clone();
+            if let Err(te) = sbx.teardown() {
+                tracing::debug!(
+                    error = %te,
+                    dir = %dir.display(),
+                    "invocation sandbox: tear down an unnamed sandbox",
+                );
+            }
             return Err(if e.kind() == io::ErrorKind::AlreadyExists {
                 ForeignEntry {
                     path: named,
@@ -250,15 +254,9 @@ impl InvokeSandbox {
             });
         }
         sbx.dir = named;
-        sbx.upper = named_upper;
         sbx.id_lock = Some(id_lock);
         sbx.pending = pending;
         Ok(sbx)
-    }
-
-    /// Set the FUSE upper dir the teardown empties beside the plain tree.
-    pub(crate) fn set_upper(&mut self, upper: Option<PathBuf>) {
-        self.upper = upper;
     }
 
     /// Hold this sandbox's teardown, queued or synchronous, at `hold` before
@@ -283,7 +281,6 @@ impl InvokeSandbox {
         let released = Released {
             dir: std::mem::take(&mut self.dir),
             owner: self.owner.take(),
-            upper: self.upper.take(),
             id_lock: self.id_lock.take(),
             hold: std::mem::take(&mut self.hold),
         };
@@ -302,7 +299,6 @@ impl Drop for InvokeSandbox {
         let released = Released {
             dir: std::mem::take(&mut self.dir),
             owner: Some(owner),
-            upper: self.upper.take(),
             id_lock: self.id_lock.take(),
             hold: std::mem::take(&mut self.hold),
         };
@@ -319,15 +315,14 @@ impl Drop for InvokeSandbox {
 }
 
 /// What a teardown releases, in order: a client-named sandbox is first
-/// renamed out of its ID, then FUSE's upper dir and the plain tree are
-/// removed, then `.owner` and the ID lock go. A removal that fails partway
-/// leaves today's random-named leftover, sweepable, and the ID free; a rename
-/// that fails leaves `id-<ID>` with its `.owner`, which the ID's next owner
-/// reclaims. Either way the ID is never jammed.
+/// renamed out of its ID, then the tree is removed, then `.owner` and the ID
+/// lock go. A removal that fails partway leaves today's random-named
+/// leftover, sweepable, and the ID free; a rename that fails leaves the
+/// removal in place, which keeps the lock file until the rest is gone, so
+/// what is left of `id-<ID>` is the ID's next owner's to reclaim.
 struct Released {
     dir: PathBuf,
     owner: Option<File>,
-    upper: Option<PathBuf>,
     id_lock: Option<IdLock>,
     hold: crate::engine::sandbox_cleaner::RemovalHold,
 }
@@ -343,7 +338,6 @@ impl Released {
         let Self {
             dir,
             owner,
-            upper,
             id_lock,
             hold,
         } = self;
@@ -362,11 +356,10 @@ impl Released {
             },
             _ => dir,
         };
-        let upper_res = upper.as_deref().map_or(Ok(()), remove_tree);
         let res = remove_with(&dir, remover);
         drop(owner);
         drop(id_lock);
-        res.and(upper_res)
+        res
     }
 }
 
@@ -388,15 +381,6 @@ fn remove_with(dir: &Path, remover: fn(&Path) -> io::Result<()>) -> io::Result<(
             hcore::fsutil::make_readwrite_tree(dir);
             remover(dir)
         }
-        other => other,
-    }
-}
-
-/// Remove a tree that has no lock file of its own (FUSE's upper dir), with an
-/// already-gone tree a success.
-fn remove_tree(dir: &Path) -> io::Result<()> {
-    match hcore::fsutil::remove_dir_all(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
 }
@@ -452,15 +436,21 @@ impl InvocationId {
 
     /// `id-<ID>`: the sandbox directory's name.
     pub(crate) fn dir_name(&self) -> String {
-        format!("id-{}", self.0)
+        format!("{ID_DIR_PREFIX}{}", self.0)
     }
 
     /// `.id-<ID>.lock`: the per-ID lock beside the sandboxes, a dot name and
-    /// a file, so no sweep ever looks at it.
+    /// a file, which a sweep only ever unlinks while holding it free.
     fn lock_name(&self) -> String {
-        format!(".id-{}.lock", self.0)
+        format!("{ID_LOCK_PREFIX}{}{ID_LOCK_SUFFIX}", self.0)
     }
 }
+
+/// A client-named sandbox's directory is `id-<ID>`.
+const ID_DIR_PREFIX: &str = "id-";
+/// Its lock beside it is `.id-<ID>.lock`.
+const ID_LOCK_PREFIX: &str = ".id-";
+const ID_LOCK_SUFFIX: &str = ".lock";
 
 impl std::str::FromStr for InvocationId {
     type Err = InvalidInvocationId;
@@ -490,22 +480,30 @@ pub struct InvocationHolder {
 /// between its open and its lock (a holder releasing). Each retry needs a
 /// whole release to land in that window.
 const ID_LOCK_ATTEMPTS: usize = 64;
+/// How many times, [`SWEEP_HOLD_POLL`] apart, [`IdLock::acquire`] tries a
+/// held lock file again before calling its holder live: long enough for a
+/// sweep's hold (a lock, two stats and an unlink), and a fraction of any
+/// real holder's run.
+const SWEEP_HOLD_POLLS: usize = 10;
+const SWEEP_HOLD_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// The held per-ID lock `<parent>/.id-<ID>.lock` (EP6). Taken only by an
-/// owner, never by a sweep. Released by unlinking the file while still
-/// holding it, so the file never outlives a clean release; an acquirer that
-/// opened the old file finds, once it locks it, that the path no longer
-/// names it, and retries.
+/// The held per-ID lock `<parent>/.id-<ID>.lock` (EP6). Held only by an
+/// owner; a sweep takes a free one only to unlink it ([`sweep_id_locks`]).
+/// Released by unlinking the file while still holding it, so the file never
+/// outlives a clean release; an acquirer that opened the old file finds, once
+/// it locks it, that the path no longer names it, and retries.
 #[derive(Debug)]
 pub(crate) struct IdLock {
     path: PathBuf,
     file: File,
 }
 
-/// [`IdLock::acquire`]'s refusal: a live owner holds the ID.
+/// [`IdLock::acquire`]'s refusals: a live owner holds the ID, or something
+/// heph did not make sits at the lock file's path.
 #[derive(Debug)]
 pub(crate) enum IdLockError {
     Held(InvocationHolder),
+    Foreign(ForeignEntry),
     Io(io::Error),
 }
 
@@ -521,17 +519,55 @@ impl IdLock {
         use std::os::unix::fs::MetadataExt as _;
         std::fs::create_dir_all(parent).map_err(IdLockError::Io)?;
         let path = parent.join(id.lock_name());
-        for _ in 0..ID_LOCK_ATTEMPTS {
-            let mut file = std::fs::OpenOptions::new()
+        let foreign = |what| {
+            IdLockError::Foreign(ForeignEntry {
+                path: path.clone(),
+                what,
+            })
+        };
+        'open: for _ in 0..ID_LOCK_ATTEMPTS {
+            // `O_NONBLOCK`: a FIFO planted at the path cannot block the open
+            // before the plain-file check below.
+            let opened = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .mode(0o644)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&path)
-                .map_err(IdLockError::Io)?;
-            if !try_lock_exclusive(&file).map_err(IdLockError::Io)? {
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&path);
+            let mut file = match opened {
+                Ok(f) => f,
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(foreign("the ID's lock file is a symlink"));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EISDIR) => {
+                    return Err(foreign("the ID's lock file is a directory"));
+                }
+                Err(e) => return Err(IdLockError::Io(e)),
+            };
+            let opened_meta = file.metadata().map_err(IdLockError::Io)?;
+            if !opened_meta.is_file() {
+                return Err(foreign("the ID's lock file is not a plain file"));
+            }
+            // A sweep takes a free lock file for the few syscalls it needs
+            // to unlink it (what a SIGKILLed holder left): wait that out, and
+            // retry if it went, rather than call the sweep a live holder. A
+            // live holder keeps it for its whole run.
+            let mut locked = false;
+            for _ in 0..SWEEP_HOLD_POLLS {
+                if try_lock_exclusive(&file).map_err(IdLockError::Io)? {
+                    locked = true;
+                    break;
+                }
+                let same = std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.dev() == opened_meta.dev() && m.ino() == opened_meta.ino());
+                if !same {
+                    continue 'open;
+                }
+                std::thread::sleep(SWEEP_HOLD_POLL);
+            }
+            if !locked {
                 // Best-effort: a holder that has not written yet reads as
                 // unknown, never as an error.
                 let mut text = String::new();
@@ -583,12 +619,12 @@ impl Drop for IdLock {
 }
 
 /// An `id-<ID>` heph did not make (a symlink, a file, or a directory with no
-/// `.owner` or `.owner-pending`): refused, never entered, followed or
-/// removed.
+/// `.owner` or `.owner-pending`), or a `.id-<ID>.lock` that is not a plain
+/// file: refused, never entered, followed or removed.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{} exists and is not an invocation sandbox heph made ({what}); heph leaves it alone. Remove \
-     it yourself, or pick another invocation ID",
+    "{} exists and is not what heph makes for an invocation ID ({what}); heph leaves it alone. \
+     Remove it yourself, or pick another invocation ID",
     .path.display()
 )]
 pub struct ForeignEntry {
@@ -599,21 +635,22 @@ pub struct ForeignEntry {
 /// How long a reclaim waits for a sweeper that holds a leftover's lock: the
 /// sweeper removes the tree, and a tree takes as long as it takes.
 const RECLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
-/// How many times (20ms apart) a reclaim looks again at an `id-<ID>` with no
-/// lock file in it before refusing it as foreign.
-const LOCKLESS_RECHECKS: usize = 25;
 
 /// Under the ID's lock: remove a leftover `named` heph made, or refuse
 /// anything else there. Nothing is followed through a symlink: the leftover
 /// is opened `O_NOFOLLOW | O_DIRECTORY` and its lock file `openat` it.
+///
+/// An `id-<ID>` with no lock file in it is foreign at once: whatever removes
+/// one heph made (a teardown, a reclaim, a sweep) first renames it out of the
+/// ID while holding its `.owner`, so no remover ever leaves `id-<ID>`
+/// without its lock file in passing.
 fn reclaim_leftover(
     parent: &Path,
     named: &Path,
-    upper_of: &dyn Fn(&Path) -> Option<PathBuf>,
+    cancelled: &dyn Fn() -> bool,
 ) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     let deadline = std::time::Instant::now() + RECLAIM_WAIT;
-    let mut lockless_seen = 0;
     loop {
         let meta = match std::fs::symlink_metadata(named) {
             Ok(m) => m,
@@ -643,13 +680,19 @@ fn reclaim_leftover(
             }
             Err(e) => return Err(e).with_context(|| format!("open {}", named.display())),
         };
-        let Some((lock_name, lock)) = open_lock_at(&dir)? else {
-            // A sweeper removing a leftover unlinks its lock files last and
-            // the directory right after: give that rmdir a moment before
-            // calling what is left foreign.
-            if lockless_seen < LOCKLESS_RECHECKS {
-                lockless_seen += 1;
-                std::thread::sleep(std::time::Duration::from_millis(20));
+        let dir_meta = dir
+            .metadata()
+            .with_context(|| format!("stat the opened {}", named.display()))?;
+        let still_named = || {
+            std::fs::symlink_metadata(named)
+                .is_ok_and(|m| m.dev() == dir_meta.dev() && m.ino() == dir_meta.ino())
+        };
+        let lock = open_lock_at(&dir)
+            .with_context(|| format!("open the lock file in {}", named.display()))?;
+        let Some((lock_name, lock)) = lock else {
+            // A sweeper renamed the tree we opened out of the ID and is
+            // removing it: look again.
+            if !still_named() {
                 continue;
             }
             return Err(ForeignEntry {
@@ -659,10 +702,22 @@ fn reclaim_leftover(
             .into());
         };
         // Only a sweeper (or a fork's fd copy, until its exec) can hold it:
-        // a live owner of this ID would hold the ID lock we hold. Wait.
+        // a live owner of this ID would hold the ID lock we hold. Wait,
+        // unless the request is cancelled.
+        let lock_path = || named.join(lock_name);
         loop {
-            if try_lock_exclusive(&lock)? {
+            if try_lock_exclusive(&lock)
+                .with_context(|| format!("lock {}", lock_path().display()))?
+            {
                 break;
+            }
+            if cancelled() {
+                return Err(
+                    anyhow::Error::new(hplugin::error::CancelledError).context(format!(
+                        "waiting for the leftover {} to be released",
+                        named.display()
+                    )),
+                );
             }
             anyhow::ensure!(
                 std::time::Instant::now() < deadline,
@@ -675,11 +730,11 @@ fn reclaim_leftover(
         }
         // Still the tree we opened, its lock file still the one we hold:
         // else a sweeper removed it while we waited, so look again.
-        let held = lock.metadata()?;
-        let dir_meta = dir.metadata()?;
-        let same = std::fs::symlink_metadata(named)
-            .is_ok_and(|m| m.dev() == dir_meta.dev() && m.ino() == dir_meta.ino())
-            && std::fs::symlink_metadata(named.join(lock_name))
+        let held = lock
+            .metadata()
+            .with_context(|| format!("stat the held {}", lock_path().display()))?;
+        let same = still_named()
+            && std::fs::symlink_metadata(lock_path())
                 .is_ok_and(|m| m.dev() == held.dev() && m.ino() == held.ino());
         if !same {
             continue;
@@ -694,10 +749,6 @@ fn reclaim_leftover(
                 dir = %moved.display(),
                 "could not remove a leftover invocation sandbox; the next sweep or `heph gc` does",
             );
-        }
-        if let Some(upper) = upper_of(named) {
-            remove_tree(&upper)
-                .with_context(|| format!("empty the FUSE upper dir {}", upper.display()))?;
         }
         drop(lock);
         return Ok(());
@@ -718,13 +769,17 @@ fn open_dir_nofollow(dir: &Path) -> io::Result<File> {
 }
 
 /// The lock file inside the directory `dir`, `.owner` first: opened relative
-/// to `dir`'s fd, never through a symlink, a plain file only.
+/// to `dir`'s fd, never through a symlink, a plain file only. `O_NONBLOCK`,
+/// so a FIFO planted under the name cannot block the open before the check.
 fn open_lock_at(dir: &File) -> io::Result<Option<(&'static str, File)>> {
     for name in [OWNER, OWNER_PENDING] {
         match rustix::fs::openat(
             dir,
             name,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NONBLOCK,
             rustix::fs::Mode::empty(),
         ) {
             Ok(fd) => {
@@ -757,6 +812,14 @@ fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(rustix::io::Errno::EXIST) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
         Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP) => {
+            // Check-then-rename: weaker than the flag, since an empty
+            // directory created at `to` between the check and the rename is
+            // replaced. Acceptable here: every renamer *into* an `id-<ID>`
+            // holds that ID's lock, so none races another, and a rename out
+            // goes to a fresh random name nobody else picks. What it cannot
+            // stop, a foreign empty directory planted in that window, is
+            // replaced rather than entered: nothing of it is followed or
+            // kept.
             match std::fs::symlink_metadata(to) {
                 Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(from, to),
@@ -865,13 +928,22 @@ pub(crate) fn sweep(parent: &Path) -> usize {
         }
     };
     let mut removed = 0;
+    let mut id_locks = Vec::new();
     for entry in entries.flatten() {
-        // `.owner-pending`-era names and anything hidden are never candidates.
-        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+        let name = entry.file_name();
+        // `file_type` is the entry's own type: a symlink is never followed.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if name.as_encoded_bytes().starts_with(b".") {
+            // A per-ID lock file is looked at once the leftovers are gone;
+            // anything else hidden is never a candidate.
+            if file_type.is_file() && id_of_lock_name(&name).is_some() {
+                id_locks.push(name);
+            }
             continue;
         }
-        // `file_type` is the entry's own type: a symlink is never followed.
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if !file_type.is_dir() {
             continue;
         }
         let dir = entry.path();
@@ -883,15 +955,74 @@ pub(crate) fn sweep(parent: &Path) -> usize {
             }
         }
     }
+    for name in id_locks {
+        if let Err(e) = sweep_id_lock(parent, &name) {
+            tracing::warn!(
+                error = %e,
+                dir = %parent.display(),
+                lock = ?name,
+                "invocation sweep: remove a stale ID lock",
+            );
+        }
+    }
     removed
 }
 
+/// The `<ID>` of a `.id-<ID>.lock` file name.
+fn id_of_lock_name(name: &std::ffi::OsStr) -> Option<&[u8]> {
+    name.as_encoded_bytes()
+        .strip_prefix(ID_LOCK_PREFIX.as_bytes())?
+        .strip_suffix(ID_LOCK_SUFFIX.as_bytes())
+        .filter(|id| !id.is_empty())
+}
+
+/// Unlink `parent/name`, a `.id-<ID>.lock` nobody holds whose `id-<ID>` is
+/// gone: what a SIGKILLed owner leaves once its tree is swept. Taken, checked
+/// still to be the file at the path, and unlinked while held, exactly as an
+/// owner releases it: an acquirer that opened it meanwhile finds, once it
+/// locks it, that the path no longer names it, and retries
+/// ([`IdLock::acquire`]). `Ok(false)` when it is held, replaced, or its
+/// sandbox exists.
+fn sweep_id_lock(parent: &Path, name: &std::ffi::OsStr) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(id) = id_of_lock_name(name) else {
+        return Ok(false);
+    };
+    let mut dir_name = std::ffi::OsString::from(ID_DIR_PREFIX);
+    dir_name.push(std::ffi::OsStr::from_bytes(id));
+    let named = parent.join(dir_name);
+    let sandbox_exists = || std::fs::symlink_metadata(&named).is_ok();
+    if sandbox_exists() {
+        return Ok(false);
+    }
+    let Some(lock) = open_lock(parent, name)? else {
+        return Ok(false);
+    };
+    if !try_lock_exclusive(&lock)? {
+        return Ok(false);
+    }
+    let path = parent.join(name);
+    let held = lock.metadata()?;
+    let ours = std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.dev() == held.dev() && m.ino() == held.ino());
+    // Under the lock no owner can rename a sandbox in: look once more.
+    if !ours || sandbox_exists() {
+        return Ok(false);
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Open `dir/name` as a lock file: `None` when it is absent or not a plain
-/// file (a symlink is never followed).
-fn open_lock(dir: &Path, name: &str) -> io::Result<Option<File>> {
+/// file (a symlink is never followed, a FIFO never blocks the open).
+fn open_lock(dir: &Path, name: impl AsRef<Path>) -> io::Result<Option<File>> {
     match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(dir.join(name))
     {
         Ok(f) if f.metadata()?.is_file() => Ok(Some(f)),
@@ -956,6 +1087,21 @@ fn sweep_locked(dir: &Path, name: &str, lock: &File) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound || is_not_a_dir(&e) => return Ok(false),
         Err(e) => return Err(e),
     }
+    // A client-named leftover goes out of its ID first, as a teardown's and
+    // a reclaim's do: `id-<ID>` never stands without its lock file, and a
+    // removal that fails partway leaves a random-named leftover, not a jammed
+    // ID.
+    let is_named = dir
+        .file_name()
+        .is_some_and(|n| n.as_encoded_bytes().starts_with(ID_DIR_PREFIX.as_bytes()));
+    let moved;
+    let dir = match dir.parent() {
+        Some(parent) if is_named => {
+            moved = rename_out(dir, parent)?;
+            moved.as_path()
+        }
+        _ => dir,
+    };
     // Held across the removal, as the owner's own teardown holds it.
     match remove(dir) {
         Ok(()) => Ok(true),
@@ -1067,10 +1213,10 @@ mod tests {
         }
     }
 
-    /// A client-named sandbox under `parent`, with no FUSE.
+    /// A client-named sandbox under `parent`.
     fn named(parent: &Path, x: &InvocationId) -> anyhow::Result<InvokeSandbox> {
         let lock = IdLock::acquire(parent, x, &holder()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        InvokeSandbox::create_named(parent, x, lock, None, &|_| None)
+        InvokeSandbox::create_named(parent, x, lock, None, &|| false)
     }
 
     /// A sweep that opened a leftover `id-x`'s `.owner` and locks it only
@@ -1118,7 +1264,6 @@ mod tests {
         let released = Released {
             dir: std::mem::take(&mut sbx.dir),
             owner: sbx.owner.take(),
-            upper: sbx.upper.take(),
             id_lock: sbx.id_lock.take(),
             hold: Default::default(),
         };
@@ -1156,39 +1301,65 @@ mod tests {
         Ok(())
     }
 
-    /// FUSE's upper dir for `id-x` (what a previous run in this process
-    /// wrote through the mount) is emptied before the ID's next run, and
-    /// removed with its teardown; no lock file is ever put there (ED17).
+    /// A SIGKILLed owner's `.id-x.lock` (free, its `id-x` swept) is unlinked
+    /// by the sweep; one that is held, or whose `id-x` still exists, is kept,
+    /// and so is anything else hidden.
     #[test]
-    fn named_sandbox_empties_its_upper_dir() -> anyhow::Result<()> {
+    fn sweep_unlinks_a_stale_id_lock() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
-        let plain_root = tmp.path().join("sandbox");
-        let parent = plain_root.join("p/__invoke/t");
-        let (lower, upper) = (tmp.path().join("lower"), tmp.path().join("upper"));
-        let upper_of = |plain: &Path| {
-            hdriver_bridge::sandbox_paths::sandbox_paths(
-                plain,
-                Some(hdriver_bridge::sandbox_paths::FuseDirs {
-                    plain_root: &plain_root,
-                    lower: &lower,
-                    upper: &upper,
-                }),
-            )
-            .upper
-        };
-        let x = id("x");
-        let slot = upper.join("p/__invoke/t/id-x");
-        std::fs::create_dir_all(slot.join("ws"))?;
-        std::fs::write(slot.join("ws/previous"), b"x")?;
-        let lock = IdLock::acquire(&parent, &x, &holder()).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let sbx = InvokeSandbox::create_named(&parent, &x, lock, None, &upper_of)?;
-        assert!(!slot.exists(), "a reused ID starts empty");
-        assert!(sbx.dir().join(OWNER).is_file() && parent.join(".id-x.lock").is_file());
-        std::fs::create_dir_all(slot.join("ws"))?;
-        std::fs::write(slot.join("ws/written"), b"x")?;
-        sbx.teardown()?;
-        assert!(!slot.exists(), "the teardown empties it");
-        assert!(!upper.join("p/__invoke/t/.id-x.lock").exists());
+        let parent = tmp.path().join("p");
+        // x: a dead owner's leftover tree and lock.
+        drop(named(&parent, &id("x"))?);
+        let x_lock = parent.join(".id-x.lock");
+        // A dropped IdLock unlinks its file; a SIGKILL does not: put one back.
+        std::fs::write(&x_lock, br#"{"pid":1}"#)?;
+        // y: a live owner.
+        let live = named(&parent, &id("y"))?;
+        // z: a free lock beside a tree nobody swept yet (a sibling's sweep
+        // runs first), and a hidden file that is not a lock.
+        std::fs::write(parent.join(".id-z.lock"), b"garbage")?;
+        std::fs::create_dir_all(parent.join("id-z"))?;
+        std::fs::write(parent.join(".other"), b"")?;
+
+        assert_eq!(sweep(&parent), 1, "the dead tree goes");
+        assert!(!x_lock.exists(), "and its stale lock after it");
+        assert!(parent.join(".id-y.lock").is_file(), "a held lock stays");
+        assert!(parent.join(".id-z.lock").is_file(), "its id-z exists");
+        assert!(parent.join(".other").is_file());
+        live.teardown()?;
+        Ok(())
+    }
+
+    /// A lockless `id-x` is foreign at once (no wait for a sweeper's rmdir:
+    /// every remover renames the tree out first), and a reclaim waiting on a
+    /// leftover's lock stops when cancelled.
+    #[test]
+    fn reclaim_refuses_lockless_at_once_and_stops_when_cancelled() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let parent = tmp.path().join("p");
+        std::fs::create_dir_all(parent.join("id-bare"))?;
+        let started = std::time::Instant::now();
+        let err = reclaim_leftover(&parent, &parent.join("id-bare"), &|| false)
+            .expect_err("lockless is foreign");
+        assert!(err.downcast_ref::<ForeignEntry>().is_some(), "{err:#}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "refused without waiting: {:?}",
+            started.elapsed()
+        );
+
+        // A leftover whose `.owner` another open file description holds (a
+        // sweeper, as far as the reclaim can tell).
+        drop(named(&parent, &id("x"))?);
+        let held = std::fs::File::open(parent.join("id-x").join(OWNER))?;
+        assert!(try_lock_exclusive(&held)?);
+        let err = reclaim_leftover(&parent, &parent.join("id-x"), &|| true).expect_err("cancelled");
+        assert!(
+            err.downcast_ref::<hplugin::error::CancelledError>()
+                .is_some(),
+            "{err:#}"
+        );
+        assert!(parent.join("id-x").join(OWNER).is_file(), "left alone");
         Ok(())
     }
 

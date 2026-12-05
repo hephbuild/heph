@@ -313,6 +313,11 @@ pub struct Engine {
     /// held ([`set_invocation_teardown_gate`](Self::set_invocation_teardown_gate)).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) invocation_teardown_hold: crate::engine::sandbox_cleaner::RemovalHold,
+    /// FUSE lower and upper roots the engine maps a build's sandbox paths
+    /// through as though a mount were up, without one
+    /// ([`set_fake_fuse_dirs`](Self::set_fake_fuse_dirs)).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fake_fuse_dirs: Option<(PathBuf, PathBuf)>,
     /// How wide the engine's own fan-outs run (top-level spawns, the gc and
     /// clean loops): `2 × parallelism`, independent of the `cpu` capacity, so
     /// `-j 1` does not serialise them.
@@ -853,6 +858,16 @@ impl Engine {
         self.invocation_teardown_hold.gate = Some(gate.state());
     }
 
+    /// Map build sandbox paths through FUSE roots `lower` and `upper` as
+    /// though a mount were up, without mounting anything: what a test needs
+    /// to tell whether a path went through the FUSE mapping on a host with
+    /// no FUSE. Nothing is redirected; only the engine's path arithmetic
+    /// sees them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_fake_fuse_dirs(&mut self, lower: PathBuf, upper: PathBuf) {
+        self.fake_fuse_dirs = Some((lower, upper));
+    }
+
     /// Announce each run's live log to `announcer` (the process's session)
     /// when the run's first byte creates it: addr, hashin and the file
     /// relative to the home. Diagnostics only: nothing announced reaches a
@@ -1042,6 +1057,8 @@ impl Engine {
             sandbox_removal_hold: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             invocation_teardown_hold: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            fake_fuse_dirs: None,
             fan_out,
             admission_notice: crate::engine::result::RESULT_LOCK_NOTICE,
             timeout_grace: crate::engine::run_timeout::GRACE,
