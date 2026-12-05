@@ -46,7 +46,9 @@
 //! already-claimed random-named sandbox, and renamed back to a random name
 //! (by its owner's teardown, a reclaim, or a sweep, each holding its
 //! `.owner`) before its removal, so `id-<ID>` never exists without its lock
-//! file, and a failed removal leaves an ordinary leftover, never a jammed ID.
+//! file, and a failed removal leaves an ordinary leftover, never a jammed ID
+//! (barring a failed rename-out followed by a failed in-place removal, the
+//! one path left that can leave a lockless `id-<ID>`).
 //! Because that path is reused, a sweep checks, once it holds a lock, that the
 //! lock file is still the one at the path it opened.
 //!
@@ -642,8 +644,10 @@ const RECLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 ///
 /// An `id-<ID>` with no lock file in it is foreign at once: whatever removes
 /// one heph made (a teardown, a reclaim, a sweep) first renames it out of the
-/// ID while holding its `.owner`, so no remover ever leaves `id-<ID>`
-/// without its lock file in passing.
+/// ID while holding its `.owner`, so no remover in this build ever leaves
+/// `id-<ID>` without its lock file in passing. An older heph sharing the home
+/// still sweeps in place; in its unlink-then-rmdir window a reclaim reports a
+/// spurious `ForeignEntry` once, and the ID is not jammed.
 fn reclaim_leftover(
     parent: &Path,
     named: &Path,

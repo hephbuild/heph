@@ -896,9 +896,10 @@ pub enum BuildEventKind {
         /// `heph run --invocation <ID>`'s ID; `None` for a random sandbox.
         #[serde(default)]
         invocation: Option<String>,
-        /// The invocation's sandbox directory as the tool sees it (under
-        /// FUSE's lower side when FUSE is on). Set for every invocation; only
-        /// with `invocation` is it known to a client before the run.
+        /// The invocation's sandbox directory, a plain `<home>/sandbox/…`
+        /// path: an invocation never goes through FUSE. Set for every
+        /// invocation; only with `invocation` is it known to a client before
+        /// the run.
         #[serde(default)]
         sandbox: Option<String>,
     },
