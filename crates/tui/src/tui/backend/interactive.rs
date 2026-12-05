@@ -2202,8 +2202,9 @@ mod tests {
     }
 
     /// `heph session attach`: a viewer that saw its session end stays up on
-    /// the line, where a run's own view would leave, until `q` or a Ctrl-C
-    /// (the stop under way); one that detached leaves at once.
+    /// the dashboard, where a run's own view would leave, until `q` or a
+    /// Ctrl-C (the stop under way); one that detached leaves at once, though
+    /// it is on the dashboard too.
     #[test]
     fn an_attached_view_holds_its_ended_session_until_quit() {
         use crate::tui::app::TUIAppView;
@@ -2223,7 +2224,7 @@ mod tests {
         let mut view = viewer(&feed);
         let mut run = RunEnd::new();
         run.app_done(3, 2_000, false, &mut view);
-        assert!(view.is_on_main_view());
+        assert!(view.full_screen(), "a viewer is the dashboard");
         assert_eq!(run.exit(true, false, &view), Some(3), "a detach leaves");
 
         for quit_by_stop in [false, true] {
@@ -2234,7 +2235,7 @@ mod tests {
             run.app_done(3, 2_000, false, &mut view);
             assert!(run.holds(&view), "q leaves from here");
             for _ in 0..3 {
-                assert_eq!(run.exit(true, false, &view), None, "held on the line");
+                assert_eq!(run.exit(true, false, &view), None, "held");
             }
             if quit_by_stop {
                 assert_eq!(run.exit(true, true, &view), Some(3), "ctrl-c leaves");

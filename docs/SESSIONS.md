@@ -32,7 +32,7 @@ prefix.
 | --- | --- | --- |
 | `list` | One row per session of this workspace (`--all`: every workspace; outside a workspace, every one, with a note on stderr), live first: ID, WORKTREE, COMMAND, STATE, EXIT, PROGRESS, NOW. Reads `meta.json` and `status.json` only. | 0 |
 | `show <id>` | The TUI's frame printed once as text, then a "Stuck on" block: lock waits naming the session that holds the lock (followed to the root of the chain, falling back to the pid), admission waits, targets running over 30s, and one `Next:` line. | 0 |
-| `attach <id>` | The interactive TUI on the session, following it live; `q` or Ctrl-C detaches and never cancels it. Once the session has ended (or if it was over when attached) the view stays up with a notice saying how it ended, until `q` or Ctrl-C. Without a terminal it follows in line form and exits at the end. | the session's end: 0, 1 or 130, on quit after the end; 0 on detach |
+| `attach <id>` | The interactive TUI on the session, following it live, on the dashboard: there is no line view and no `-D` (a `gc` session has no dashboard and shows the line); `q` or Ctrl-C detaches and never cancels it. Once the session has ended (or if it was over when attached) the view stays up with a notice saying how it ended, until `q` or Ctrl-C. Without a terminal it follows in line form and exits at the end. | the session's end: 0, 1 or 130, on quit after the end; 0 on detach |
 | `inflight <id>` | The session's in-flight report (what the `SIGQUIT` dump carries), asked for through the session directory; waits 5s. | 0 |
 
 Every error of `heph session` itself exits **1**, as every heph command's
@@ -420,6 +420,7 @@ the only things that differ between the two:
 
 | | Live (the run) | Attached (a viewer) |
 | --- | --- | --- |
+| Screen | the line; Tab opens the dashboard, Esc closes it (`-D`: open from the start) | the dashboard, whenever the header has one (`dashboard_up`); no line, Esc does not close it, no `-D` |
 | Approval queue | the engine's; `y`/`n`/Enter answer it | none: the keys are inert |
 | Approval banner | shared `approval_banner`, with the keys and the `enter view` preview | the same banner from the recorded `Approval`, with no keys and no preview |
 | Approval bell | each request that joins the queue rings the terminal twice, the first ring with a desktop notification naming it (`take_approval_bell`; dialects in `backend/notify.rs`) | never, live or replaying a session that is over: the run's terminal rang |
@@ -479,10 +480,12 @@ view holds):
 - `✗ session <id> ended without an exit code (killed by a signal, or it panicked) · ended 5s ago`
 - `✗ session <id> lost: its process died without recording its end · last event 5s ago`
 
-On the line the notice is a row of its own above it, ending
-` · q to quit · tab dashboard`; on the dashboard it leads the hint row,
-before `q quit`; on a target's screen it leads the hints. `q` or Ctrl-C
-quits (Esc on the dashboard only navigates back), and `attach` then exits
+A viewer is on the dashboard throughout. Only a session whose header has
+no dashboard (`gc`) shows the line, where the notice is a row of its own
+above it, ending ` · q to quit`. On the dashboard the notice leads the hint
+row, before `q quit`; on a target's screen it
+leads the hints. `q` or Ctrl-C
+quits (Esc only navigates back, from a target's screen to the list), and `attach` then exits
 with the code it always had: the session's end mirrored as 0, 1 or 130, or 1
 for a lost one. A
 session that was over when attached shows the same notice at once.

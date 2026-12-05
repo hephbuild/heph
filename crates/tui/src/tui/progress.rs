@@ -36,7 +36,13 @@ const FINISHED_DASHBOARD_HINTS: &str =
 /// The dashboard's key hints after an attached view's ended notice: the view
 /// holds the session's end on every screen, so `esc` goes back to the line
 /// and only `q` (or Ctrl-C) leaves.
-const ENDED_DASHBOARD_HINTS: &str = "q quit · ↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched · esc close dashboard";
+const ENDED_DASHBOARD_HINTS: &str =
+    "q quit · ↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched";
+
+/// An attached viewer's dashboard keys, before ` · q detach`: no Esc, since
+/// the viewer has no line to close to, and no stop, since it owns no build.
+const ATTACHED_DASHBOARD_HINTS: &str =
+    "↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched";
 
 /// After an attached view's ended notice on the line.
 const ENDED_LINE_KEYS: &str = "q to quit · tab dashboard";
@@ -1750,6 +1756,14 @@ impl TuiProgressView {
         self
     }
 
+    /// Whether the dashboard is up: opened, or an attached view, which has
+    /// no line (`heph session attach` is the dashboard; Esc does not leave
+    /// it). A header with no dashboard (`gc`) keeps the line.
+    fn dashboard_up(&self) -> bool {
+        self.dashboard_open
+            || (matches!(self.role, Role::Attached { .. }) && self.model.has_dashboard())
+    }
+
     /// The label on the bottom border: the header model's, or in an attached
     /// view the run's latest recorded one.
     fn label(&self) -> String {
@@ -2004,10 +2018,13 @@ impl TuiProgressView {
         Some(crate::tui::dashboard::Verdict { text, ok })
     }
 
-    /// Open the dashboard, as `Tab` from the line does.
+    /// Open the dashboard, as `Tab` from the line does; already up (an
+    /// attached view's always is), it stays on the list's tab.
     #[cfg(test)]
     pub(crate) fn open_dashboard(&mut self) {
-        self.tab(true);
+        if !self.dashboard_up() {
+            self.tab(true);
+        }
     }
 
     /// The instant the run's times are measured to: `now_ms` while it runs,
@@ -2069,7 +2086,7 @@ impl TuiProgressView {
             match &self.role {
                 // A viewer leaves with `q`, and stops nothing.
                 Role::Attached { .. } => {
-                    let keys = keys.trim_end_matches(" · ctrl-c stop");
+                    let keys = ATTACHED_DASHBOARD_HINTS;
                     if self.list.approvals().is_empty() {
                         format!("{keys} · q detach").into()
                     } else {
@@ -2343,7 +2360,7 @@ impl TUIAppView for TuiProgressView {
     }
 
     fn full_screen(&self) -> bool {
-        self.dashboard_open || self.approval.is_some()
+        self.dashboard_up() || self.approval.is_some()
     }
 
     fn render_full(&mut self, now_ms: u64, cols: u16, rows: u16) -> Vec<Line<'static>> {
@@ -2420,7 +2437,7 @@ impl TUIAppView for TuiProgressView {
         if let Some(a) = self.approval.as_mut() {
             return a.selection_doc(at);
         }
-        if !self.dashboard_open {
+        if !self.dashboard_up() {
             return None;
         }
         self.target.as_mut()?.selection_doc(at, &self.state.redact)
@@ -2429,8 +2446,11 @@ impl TUIAppView for TuiProgressView {
     fn selection_scrolled(&mut self, top: usize) {
         if let Some(a) = self.approval.as_mut() {
             a.scroll_to(top);
-        } else if let Some(t) = self.target.as_mut().filter(|_| self.dashboard_open) {
-            t.scroll_to(top);
+        } else {
+            let up = self.dashboard_up();
+            if let Some(t) = self.target.as_mut().filter(|_| up) {
+                t.scroll_to(top);
+            }
         }
     }
 
@@ -2451,7 +2471,7 @@ impl TUIAppView for TuiProgressView {
             }
             return;
         }
-        if !self.dashboard_open {
+        if !self.dashboard_up() {
             return;
         }
         self.sync_approvals(None);
@@ -2488,7 +2508,7 @@ impl TUIAppView for TuiProgressView {
             a.scroll(isize::try_from(delta).unwrap_or(0));
         } else if let Some(t) = self.target.as_mut() {
             t.scroll(isize::try_from(delta).unwrap_or(0));
-        } else if self.dashboard_open {
+        } else if self.dashboard_up() {
             let delta = isize::try_from(delta).unwrap_or(0);
             self.sync_approvals(None);
             self.list.select_move(&self.state.dash, delta);
@@ -2500,7 +2520,7 @@ impl TUIAppView for TuiProgressView {
             a.cycle_notice(forward);
         } else if let Some(t) = self.target.as_mut() {
             t.cycle_tab(forward);
-        } else if self.dashboard_open {
+        } else if self.dashboard_up() {
             self.sync_approvals(None);
             self.list.cycle_tab(forward);
         } else if self.model.has_dashboard() {
@@ -2513,7 +2533,7 @@ impl TUIAppView for TuiProgressView {
     fn toggle_scope(&mut self) {
         // The dashboard's list only: the line always counts the matched
         // targets.
-        if !self.dashboard_open || self.target.is_some() || self.approval.is_some() {
+        if !self.dashboard_up() || self.target.is_some() || self.approval.is_some() {
             return;
         }
         self.list.scope = match self.list.scope {
@@ -2549,7 +2569,7 @@ impl TUIAppView for TuiProgressView {
     }
 
     fn open_selected(&mut self, log: bool) {
-        if !self.dashboard_open || self.approval.is_some() {
+        if !self.dashboard_up() || self.approval.is_some() {
             return;
         }
         if let Some(t) = &mut self.target {
@@ -2670,7 +2690,7 @@ impl TUIAppView for TuiProgressView {
         }
         if let Some(t) = self.target.as_mut() {
             t.search_start();
-        } else if self.dashboard_open {
+        } else if self.dashboard_up() {
             self.list.filter_start();
         }
     }

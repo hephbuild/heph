@@ -1577,6 +1577,49 @@ async fn attach_mirrors_the_session_exit() {
     assert!(format!("{err:#}").contains("was lost"), "{err:#}");
 }
 
+/// An interactive attach is the dashboard: it opens there and Esc never
+/// reaches a line, while the session runs or after its end. A `gc`
+/// session's header has no dashboard, so it keeps the line.
+#[test]
+fn attach_is_the_dashboard() {
+    use crate::tui::{App as _, TUIAppView as _};
+    let id = SessionId::new(T0, 1);
+    let global = crate::commands::GlobalOptions::default();
+    let app = |header| {
+        let (_detach_tx, detach_rx) = tokio::sync::mpsc::unbounded_channel();
+        attach::AttachApp::new(
+            &global,
+            SessionMeta {
+                header,
+                ..meta(id, 1, &["heph", "run"])
+            },
+            true,
+            crate::tui::session::HolderNames::default(),
+            futures::stream::empty().boxed(),
+            detach_rx,
+            false,
+        )
+    };
+
+    let mut build = app(HeaderKind::Build);
+    let mut view = build.tui_view();
+    assert!(view.full_screen(), "a build session opened on the line");
+    view.back_to_main();
+    assert!(view.full_screen(), "Esc reached a line");
+    let _ = build.ended(Some(0), false, Some(T0 + 5));
+    view.back_to_main();
+    assert!(
+        view.full_screen(),
+        "Esc reached the line of an ended session"
+    );
+
+    let mut gc = app(HeaderKind::Gc);
+    let view = gc.tui_view();
+    assert!(!view.full_screen(), "a gc session has no dashboard to open");
+    let _ = gc.ended(Some(0), false, Some(T0 + 5));
+    assert!(!view.full_screen(), "an ended gc session lost its line");
+}
+
 /// The end the follow saw goes into the feed, so the interactive view holds
 /// it, with the exit code attach mirrors unchanged; a lost session is shown
 /// at its last record. A `q` or Ctrl-C that raced the end is a request to
@@ -2244,42 +2287,21 @@ struct TestCli {
     cmd: crate::commands::Commands,
 }
 
-/// `-D` belongs to `run`: on `session attach` it parses only to be refused
-/// with the reason, before anything is opened; elsewhere clap refuses it.
+/// `-D` belongs to `run`. `session attach` is the dashboard already and has
+/// no such flag, and `-D` is no global flag either.
 #[test]
-fn attach_refuses_dashboard() {
+fn only_run_takes_dashboard() {
     use clap::Parser as _;
-    let attach = |argv: &[&str]| -> AttachArgs {
-        let cli = TestCli::try_parse_from(argv).expect("parse");
-        match cli.cmd {
-            crate::commands::Commands::Session(SessionArgs {
-                command: SessionCommands::Attach(a),
-            }) => a,
-            _ => panic!("not `session attach`"),
-        }
-    };
+    TestCli::try_parse_from(["heph", "session", "attach", "02kf5"]).expect("attach parses");
     for argv in [
         &["heph", "session", "attach", "-D", "02kf5"][..],
         &["heph", "session", "attach", "02kf5", "--dashboard"],
-    ] {
-        let err = attach(argv)
-            .refuse_dashboard()
-            .expect_err("attach -D is refused");
-        assert!(
-            format!("{err:#}").contains("--dashboard does not apply to `session attach`"),
-            "{argv:?}: {err:#}"
-        );
-    }
-    attach(&["heph", "session", "attach", "02kf5"])
-        .refuse_dashboard()
-        .expect("attach without -D");
-    for argv in [
-        &["heph", "session", "list", "-D"][..],
+        &["heph", "session", "list", "-D"],
         &["heph", "-D", "run", "//p:t"],
     ] {
         assert!(
             TestCli::try_parse_from(argv).is_err(),
-            "{argv:?}: -D is no global flag"
+            "{argv:?}: -D parsed"
         );
     }
 }

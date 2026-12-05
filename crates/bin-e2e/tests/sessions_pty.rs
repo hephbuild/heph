@@ -115,15 +115,15 @@ fn wait_engaged(pty: &Pty, before: usize) {
     });
 }
 
-/// Attached, the full screens never stop the build: `q` on the dashboard
+/// Attached, the viewer opens on the dashboard with no key pressed, and the
+/// full screens never stop the build: `q` on the dashboard
 /// detaches with 0, and so does one ctrl-c (the attached clause of
 /// `tui_pty::ctrl_c_twice_on_full_screens`: there is no second press to
 /// arm, the viewer owns no build); the run goes on and succeeds. Attached
 /// at a failing build's end, with the dashboard open, the viewer holds with
 /// a notice saying the session failed until `q`, then exits with the
 /// build's code; attached to that session once it is over, it does the
-/// same. `-D` is refused at once, naming the flag: a viewer has no build to
-/// open the dashboard on.
+/// same, and Esc never takes it to a line.
 #[test]
 fn attach_detaches_without_stopping() {
     let dist = Dist::locate();
@@ -131,14 +131,6 @@ fn attach_detaches_without_stopping() {
     let home = ws.home().to_string_lossy().into_owned();
     let mut run = Bg::spawn(&ws, &dist, &["run", "//pkg:gated"]);
     run.wait_executing("//pkg:gated");
-
-    let refused = ws
-        .cmd(&dist, &["session", "attach", "-D", &run.id])
-        .output()
-        .expect("run attach -D");
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success(), "attach -D succeeded\n{stderr}");
-    assert!(stderr.contains("--dashboard"), "{stderr}");
 
     let script = format!(
         r#"
@@ -155,7 +147,6 @@ echo "after-ctrl-c=$?="; read -r _
     pty.send(b"\n");
     wait_engaged(&pty, 0);
     pty.wait_for("//pkg:gated", SHORT);
-    pty.send(b"\t");
     pty.wait_screen("the attached dashboard", SHORT, on_dashboard);
     pty.send(b"q");
     pty.wait_for("after-q=", SHORT);
@@ -169,7 +160,6 @@ echo "after-ctrl-c=$?="; read -r _
     let queries = pty.dsr_queries();
     pty.send(b"\n");
     wait_engaged(&pty, queries);
-    pty.send(b"\t");
     pty.wait_screen("the attached dashboard", SHORT, on_dashboard);
     pty.send(b"\x03");
     pty.wait_for("after-ctrl-c=", SHORT);
@@ -207,7 +197,6 @@ echo "after-over=$?="; read -r _
     pty.send(b"\n");
     wait_engaged(&pty, 0);
     pty.wait_for("//pkg:fails", SHORT);
-    pty.send(b"\t");
     pty.wait_screen("the attached dashboard", SHORT, on_dashboard);
     std::fs::write(&fail, b"").expect("open the failing gate");
     let status = run.wait();
@@ -243,10 +232,18 @@ echo "after-over=$?="; read -r _
     let queries = pty.dsr_queries();
     pty.send(b"\n");
     wait_engaged(&pty, queries);
-    pty.wait_screen("the ended notice on the line", SHORT, |s| {
-        common::pty::screen_rows(s).any(|r| r.contains(&failed) && r.contains("q to quit"))
+    pty.wait_screen("the ended notice on the dashboard", SHORT, |s| {
+        s.alternate_screen()
+            && common::pty::screen_rows(s).any(|r| r.contains(&failed) && r.contains("q quit"))
     });
+    // An ended session has no line: Esc stays on the dashboard.
+    pty.send(b"\x1b");
     std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        pty.alternate_screen() && pty.rows().iter().any(|r| r.contains(&failed)),
+        "Esc left the dashboard of an ended session\n{}",
+        pty.screen()
+    );
     assert!(
         !pty.seen().contains("after-over="),
         "attach to an ended session exited on its own\n{}",
