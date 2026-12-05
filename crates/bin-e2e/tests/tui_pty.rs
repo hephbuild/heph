@@ -2359,11 +2359,11 @@ fn approval_requests_ring_only_the_run_terminal() {
 
     // `exec` made the shell heph: the PTY's child is the run.
     let mut live = attach(&g, &home, &g.pty.pid().to_string());
-    live.wait_screen("the viewer's prompt", DEADLINE, |s| {
-        rows_of(s).any(|r| {
-            r.contains("approval required: //pkg:one")
-                && r.contains("decide in the terminal that runs it")
-        })
+    // The viewer is the dashboard: the request is a row, reviewed read-only.
+    live.wait_screen("the viewer's approval row", DEADLINE, |s| {
+        s.alternate_screen()
+            && rows_of(s).any(|r| r.contains("//pkg:one") && r.contains("awaits approval"))
+            && rows_of(s).any(|r| r.contains("v review approval") && r.contains("q detach"))
     });
     std::thread::sleep(BELL_SETTLE);
     assert_silent(&live, "the viewer");

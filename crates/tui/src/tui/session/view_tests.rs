@@ -287,7 +287,8 @@ fn squash(s: &str) -> String {
 
 /// `attached` is `live` with the seam applied: the banner without its keys,
 /// the title naming the session (while it fits), the help row ending in
-/// `q detach` instead of `ctrl-c stop`, cut where the terminal ends.
+/// `q detach` instead of `esc close dashboard · ctrl-c stop`, cut where the
+/// terminal ends.
 /// Everything else row for row.
 fn assert_same_but_the_seam(
     live: &[String],
@@ -317,9 +318,12 @@ fn assert_same_but_the_seam(
         }
     }
     if live_help.ends_with(" · ctrl-c stop") {
+        // No Esc either: a viewer has no line to close the dashboard to.
         let help = format!(
             "{} · q detach",
-            live_help.trim_end_matches(" · ctrl-c stop")
+            live_help
+                .trim_end_matches(" · ctrl-c stop")
+                .trim_end_matches(" · esc close dashboard")
         );
         let help: String = help.chars().take(usize::from(width)).collect();
         assert_eq!(*attached_help, help.trim_end(), "{at}: the help row");
@@ -388,13 +392,15 @@ fn draw_more(view: &mut TuiProgressView) -> [Vec<String>; 3] {
 
 /// The line, as the view shows it after `Esc` from the dashboard: one string
 /// per row that has anything on it. The view is left with the dashboard open.
+/// An attached view never shows its line (only a `gc` session's, which has
+/// no dashboard); drawn here, it is still held to the run's.
 fn draw_line(view: &mut TuiProgressView) -> Vec<String> {
     view.back_to_main();
     let rows = paint(view.render("⠋", NOW, WIDTH, HEIGHT), WIDTH)
         .into_iter()
         .filter(|r| !r.is_empty())
         .collect();
-    view.tab(true);
+    view.open_dashboard();
     rows
 }
 

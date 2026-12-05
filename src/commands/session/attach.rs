@@ -373,6 +373,7 @@ impl App for AttachApp {
 
     fn tui_view(&self) -> Self::TuiView {
         let quit = self.quit_tx.clone();
+        // Attached, the view is the dashboard: it has no line.
         let view = new_view(&self.meta).attached(self.id, self.feed.clone(), move || {
             // The app may already be gone; then there is nothing to detach.
             let _gone = quit.send(());
