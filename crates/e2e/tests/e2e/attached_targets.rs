@@ -491,6 +491,111 @@ async fn existing_def_hashes_unchanged() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The `${param:…}` form of [`FIXTURE`]'s `h`: the same download, with the
+/// platform a declared param rather than an arg the driver reads.
+const HTTP_FETCH_PARAM: &str = r#"
+target(name = "hp", driver = "http_fetch", url = "http://127.0.0.1:1/tool_${param:goos}.sh",
+    params = {"goos": heph.core.param()})
+"#;
+
+/// Moving an `http_fetch` from `{goos}` to a declared param keeps its def
+/// hash: the url renders to the same string either way, and the def hashes
+/// that string. What changes is what the address may carry.
+#[tokio::test]
+async fn http_fetch_param_form_keeps_the_def_hash() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", &format!("{FIXTURE}{HTTP_FETCH_PARAM}"));
+    let e = &ws.engine;
+    let legacy = HASHES_AT_5C8EC15EA
+        .iter()
+        .find_map(|(a, h)| (*a == "//p:h@goos=linux").then_some(*h))
+        .expect("the fixture pins //p:h");
+
+    let addr = parse_addr("//p:hp@goos=linux")?;
+    assert_eq!(def_hash(e, &addr).await?, legacy);
+    assert_eq!(
+        config_of(e, &addr, "url").await?,
+        Some(s("http://127.0.0.1:1/tool_linux.sh"))
+    );
+
+    // `{goos}` took any arg; the param form takes only the declared one.
+    let err = def_hash_of(e, "//p:hp@goarch=arm64,goos=linux")
+        .await
+        .expect_err("undeclared");
+    assert!(
+        matches!(param_error(&err), ParamError::UndeclaredArg { arg, .. } if arg == "goarch"),
+        "{err:#}"
+    );
+    // And without it, the target is a family rather than a url error.
+    let err = def_hash_of(e, "//p:hp").await.expect_err("family");
+    let f = heph::engine::refusal::<FamilyUnbound>(&err)
+        .unwrap_or_else(|| panic!("not FamilyUnbound: {err:#}"));
+    assert_eq!(
+        f.missing.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
+        ["goos"]
+    );
+    Ok(())
+}
+
+/// A workspace with the go provider and `http_fetch`, nothing else: what
+/// answers plugin-go's `heph-govet` download target.
+fn govet_workspace() -> anyhow::Result<htestkit::Workspace> {
+    htestkit::WorkspaceBuilder::new()?
+        .with_plugin("go", |init| {
+            let go =
+                hplugin_go::plugingo::Provider::new(init.root.to_path_buf(), init.runtime.clone())?;
+            Ok(heph::engine::PluginParts::default().with_provider(Box::new(go)))
+        })
+        .with_managed_driver(Box::new(heph::pluginhttp::Driver))
+        .build()
+}
+
+/// The heph-govet download for linux/amd64 in a release, as the go provider
+/// addresses it for a linux/amd64 host.
+const GOVET: &str = "//@heph/go/govet/v0.1.234:heph-govet@goarch=amd64,goos=linux";
+
+/// Its def hash, computed on 18e606f36 (where `http_fetch` rendered the url's
+/// `{goos}`/`{goarch}` from the address) with the same address and drivers.
+const GOVET_DEF_HASH_AT_18E606F36: &str = "3b67a61113355be";
+
+/// plugin-go's heph-govet download declares `goos` and `goarch` as params,
+/// and its url takes them through `${param:…}`: the driver no longer reads the
+/// address. The def is the one it had, an extra arg is refused, and the bare
+/// address is a family naming both.
+#[tokio::test]
+async fn govet_download_takes_its_platform_as_params() -> anyhow::Result<()> {
+    let ws = govet_workspace()?;
+    let e = &ws.engine;
+    let addr = parse_addr(GOVET)?;
+
+    assert_eq!(def_hash(e, &addr).await?, GOVET_DEF_HASH_AT_18E606F36);
+    assert_eq!(
+        config_of(e, &addr, "url").await?,
+        Some(s(
+            "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v0.1.234/heph-govet_linux_amd64"
+        ))
+    );
+
+    let err = def_hash_of(e, &format!("{GOVET},x=1"))
+        .await
+        .expect_err("undeclared");
+    assert!(
+        matches!(param_error(&err), ParamError::UndeclaredArg { arg, .. } if arg == "x"),
+        "{err:#}"
+    );
+
+    let err = def_hash_of(e, "//@heph/go/govet/v0.1.234:heph-govet")
+        .await
+        .expect_err("family");
+    let f = heph::engine::refusal::<FamilyUnbound>(&err)
+        .unwrap_or_else(|| panic!("not FamilyUnbound: {err:#}"));
+    assert_eq!(
+        f.missing.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
+        ["goarch", "goos"]
+    );
+    Ok(())
+}
+
 /// A family, a family with every param defaulted, a plain target, a non-family
 /// entrypoint, and a target that depends on the family.
 const FAMILIES: &str = r#"

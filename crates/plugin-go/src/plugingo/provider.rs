@@ -2098,9 +2098,10 @@ impl ProviderInner {
 
         // `heph-govet`, the analysis/format binary the lint and format targets
         // exec: `//@heph/go/govet/<tag>:heph-govet` is an `http_fetch` over the
-        // asset published in heph release `<tag>` (the URL templates over this
-        // addr's `goos`/`goarch` args). This is what the `govet` option defaults
-        // to; pointing it at a build target instead never reaches here.
+        // asset published in heph release `<tag>` (its URL takes the
+        // `goos`/`goarch` params the address binds). This is what the `govet`
+        // option defaults to; pointing it at a build target instead never
+        // reaches here.
         if addr.name == govet::GOVET_NAME
             && let Some(tag) = govet::tag_from_pkg(addr.package.as_str())
         {
@@ -2123,7 +2124,10 @@ impl ProviderInner {
             let (goos, goarch) = (current_goos(), current_goarch());
             let sha256 = govet::expected_sha256(&self.sdk_checksums, tag, &goos, &goarch);
             let spec = govet::build_spec(addr.clone(), tag, &sha256);
-            return Ok(GetResponse::new(spec));
+            return Ok(GetResponse {
+                target_spec: spec,
+                meta: govet::meta().map_err(GetError::Other)?,
+            });
         }
 
         // Standard library install: `@heph/go/std:install` builds all of std from
@@ -4907,8 +4911,8 @@ mod tests {
 
     /// The synthesized download target: `//@heph/go/govet/<tag>:heph-govet` is an
     /// `http_fetch` over the release asset. It resolves without a `go list` (it is
-    /// answered before package decoding, like the toolchain), and the URL templates
-    /// over the addr args so the driver fetches the host's asset.
+    /// answered before package decoding, like the toolchain), and its URL takes
+    /// the `goos`/`goarch` params it declares, which the host substitutes.
     #[tokio::test]
     async fn test_get_govet_download_target_is_an_http_fetch() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4919,8 +4923,14 @@ mod tests {
         assert_eq!(resp.target_spec.driver, "http_fetch");
         assert!(matches!(
             resp.target_spec.config.get("url"),
-            Some(Value::String(u)) if u.ends_with("/v0.1.234/heph-govet_{goos}_{goarch}")
+            Some(Value::String(u))
+                if u.ends_with("/v0.1.234/heph-govet_${param:goos}_${param:goarch}")
         ));
+        let meta = resp.meta.expect("declares params");
+        assert_eq!(
+            meta.params.keys().map(|n| n.as_str()).collect::<Vec<_>>(),
+            [govet::GOARCH_PARAM, govet::GOOS_PARAM]
+        );
         assert_eq!(
             resp.target_spec.config.get("executable"),
             Some(&Value::Bool(true))
