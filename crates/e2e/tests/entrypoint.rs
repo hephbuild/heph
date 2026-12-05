@@ -3070,15 +3070,11 @@ async fn invocation_races() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An invocation never goes through FUSE, on any platform: with the engine
-/// mapping build sandboxes through (fake) FUSE roots, `--prepare`'s
-/// `sandbox_ws` and the run's `InvocationStart` sandbox are still the plain
-/// paths under `<home>/sandbox`, where the tool actually runs.
-#[tokio::test]
-async fn invocation_paths_never_go_through_fuse() -> anyhow::Result<()> {
-    let fake = tempfile::tempdir()?;
-    let (lower, upper) = (fake.path().join("lower"), fake.path().join("upper"));
-    let ws = WorkspaceBuilder::new()?
+/// A workspace whose engine maps build sandboxes through fake FUSE roots
+/// `lower` and `upper` (nothing mounted, nothing redirected).
+fn fake_fuse_workspace(lower: &Path, upper: &Path) -> anyhow::Result<htestkit::Workspace> {
+    let (lower, upper) = (lower.to_path_buf(), upper.to_path_buf());
+    WorkspaceBuilder::new()?
         .with_provider(|init| {
             Box::new(pluginbuildfile::Provider::new(
                 init.root.to_path_buf(),
@@ -3087,11 +3083,19 @@ async fn invocation_paths_never_go_through_fuse() -> anyhow::Result<()> {
             ))
         })
         .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
-        .with_engine({
-            let (lower, upper) = (lower.clone(), upper.clone());
-            move |e| e.set_fake_fuse_dirs(lower.clone(), upper.clone())
-        })
-        .build()?;
+        .with_engine(move |e| e.set_fake_fuse_dirs(lower.clone(), upper.clone()))
+        .build()
+}
+
+/// An invocation never goes through FUSE, on any platform: with the engine
+/// mapping build sandboxes through (fake) FUSE roots, `--prepare`'s
+/// `sandbox_ws` and the run's `InvocationStart` sandbox are still the plain
+/// paths under `<home>/sandbox`, where the tool actually runs.
+#[tokio::test]
+async fn invocation_paths_never_go_through_fuse() -> anyhow::Result<()> {
+    let fake = tempfile::tempdir()?;
+    let (lower, upper) = (fake.path().join("lower"), fake.path().join("upper"));
+    let ws = fake_fuse_workspace(&lower, &upper)?;
     ws.write_build_file("app", NAMED_BUILD);
     let plain = invoke_parent(&ws.engine, "quick").join("id-x");
 
@@ -3125,6 +3129,140 @@ async fn invocation_paths_never_go_through_fuse() -> anyhow::Result<()> {
     assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(0));
     let started = started.lock().unwrap_or_else(|e| e.into_inner()).clone();
     assert_eq!(started, [plain], "the start event names the plain path");
+    assert!(
+        !lower.exists() && !upper.exists(),
+        "nothing under FUSE's roots"
+    );
+    Ok(())
+}
+
+/// The `InvocationStart` hook that records each run's sandbox into `into`.
+fn record_sandbox(into: &Arc<std::sync::Mutex<Vec<PathBuf>>>) -> heph::engine::InvocationStartHook {
+    let into = Arc::clone(into);
+    heph::engine::InvocationStartHook::new(move |s| {
+        into.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(s.sandbox.clone());
+    })
+}
+
+/// An entrypoint whose `debug` endpoint's `program` is `:bin`'s one output
+/// file; the tool writes its `$WORKSPACE_ROOT`, and whether the file at
+/// `$HEPH_TEST_PROG` exists while it runs.
+const PROGRAM_BUILD: &str = r#"
+target(name = "bin", driver = "bash", run = "echo bin > $OUT", out = "bin")
+target(name = "ep", driver = "bash", entrypoint = True, deps = [":bin"],
+    run = 'echo ${endpoint:debug} > /dev/null; printf "%s" "$WORKSPACE_ROOT" > "$HEPH_TEST_OUT"; if [ -f "$HEPH_TEST_PROG" ]; then echo yes; else echo no; fi > "$HEPH_TEST_OUT.prog"',
+    endpoints = {"debug": heph.core.endpoint(protocol = "gdb-remote", port = 2345, program = "//app:bin")})
+"#;
+
+/// Replaces the original spec row `prepare_paths_under_fuse` under amended
+/// ED17 (an invocation never goes through FUSE): with the engine mapping
+/// build sandboxes through (fake) FUSE roots, `--prepare`'s `sandbox_ws` is
+/// the workspace the run with the same ID actually runs in, its `program` is
+/// a file there while the tool runs, and nothing is made under FUSE's roots.
+#[tokio::test]
+async fn prepare_paths_under_fuse() -> anyhow::Result<()> {
+    let fake = tempfile::tempdir()?;
+    let (lower, upper) = (fake.path().join("lower"), fake.path().join("upper"));
+    let ws = fake_fuse_workspace(&lower, &upper)?;
+    ws.write_build_file("app", PROGRAM_BUILD);
+    let mut binding = hplugin::driver::EndpointBinding::default();
+    binding.insert(
+        hmodel::endpoint::EndpointName::new("debug")?,
+        std::num::NonZeroU16::new(41234).context("port")?,
+    );
+
+    let prepared = Arc::clone(&ws.engine)
+        .prepare_invocation(
+            ws.engine.new_state(),
+            heph::engine::PrepareRequest::new(
+                parse_addr("//app:ep")?,
+                Vec::new(),
+                binding.clone(),
+                InvocationId::new("x")?,
+            ),
+        )
+        .await?;
+    let [debug] = &prepared.endpoints[..] else {
+        panic!("one endpoint: {prepared:?}");
+    };
+    let program = debug.program.clone().context("debug's program")?;
+    assert!(
+        !program.starts_with(fake.path()) && !prepared.sandbox_ws.starts_with(fake.path()),
+        "{prepared:?} goes through FUSE's roots"
+    );
+
+    let started: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+    let out = ws.dir.path().join("out");
+    let mut env = caller_env(&out);
+    env.push(("HEPH_TEST_PROG".into(), program.clone().into_os_string()));
+    let req = InvokeRequest::new(parse_addr("//app:ep")?, ws.dir.path(), env)
+        .with_endpoints(binding)
+        .with_invocation(InvocationId::new("x")?, None)
+        .with_on_start(record_sandbox(&started));
+    assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(0));
+
+    let started = started.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let [sandbox] = &started[..] else {
+        panic!("one start event: {started:?}");
+    };
+    assert_eq!(sandbox.join("ws"), prepared.sandbox_ws, "the start event");
+    assert_eq!(
+        PathBuf::from(read(&out)?),
+        prepared.sandbox_ws,
+        "the tool's $WORKSPACE_ROOT"
+    );
+    assert_eq!(
+        read(&ws.dir.path().join("out.prog"))?,
+        "yes\n",
+        "the program was not at {program:?} during the run"
+    );
+    assert!(
+        !lower.exists() && !upper.exists(),
+        "nothing under FUSE's roots"
+    );
+    Ok(())
+}
+
+/// Each run writes a stray file into its sandbox's workspace, outside any
+/// output, after recording whether one was already there.
+const LITTER_BUILD: &str = r#"
+target(name = "litter", driver = "bash", entrypoint = True,
+    run = 'if [ -e "$WORKSPACE_ROOT/stray" ]; then echo present; else echo absent; fi > "$HEPH_TEST_OUT"; echo stray > "$WORKSPACE_ROOT/stray"')
+"#;
+
+/// Replaces the original spec row `invocation_reuse_under_fuse_starts_empty`
+/// under amended ED17 (an invocation never goes through FUSE): with the
+/// engine mapping build sandboxes through (fake) FUSE roots, a stray file a
+/// run of ID x leaves in its workspace is gone when ID x runs again, the
+/// tree is torn down after each run, and nothing is made under FUSE's roots.
+#[tokio::test]
+async fn invocation_reuse_under_fuse_starts_empty() -> anyhow::Result<()> {
+    let fake = tempfile::tempdir()?;
+    let (lower, upper) = (fake.path().join("lower"), fake.path().join("upper"));
+    let ws = fake_fuse_workspace(&lower, &upper)?;
+    ws.write_build_file("app", LITTER_BUILD);
+    let parent = invoke_parent(&ws.engine, "litter");
+    for run in ["first", "second"] {
+        let out = ws.dir.path().join(run);
+        let req = named_request("//app:litter", ws.dir.path(), &out, "x")?;
+        assert_eq!(
+            exited(invoke(&ws.engine, req).await),
+            Exit::Code(0),
+            "{run}"
+        );
+        assert_eq!(
+            read(&out)?,
+            "absent\n",
+            "{run}: the workspace started with a stray file"
+        );
+        let left: Vec<_> = std::fs::read_dir(&parent)?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(left.is_empty(), "{run}: left behind {left:?}");
+    }
     assert!(
         !lower.exists() && !upper.exists(),
         "nothing under FUSE's roots"
