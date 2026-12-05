@@ -18,7 +18,7 @@ use crate::plugingo::target_test::{TEST_BINARY, TestRunBase, Word};
 use anyhow::Context;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
-use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta, TargetSpec};
+use hplugin::provider::{AttachDecl, EndpointDecl, MetaDecl, TargetMeta, TargetSpec};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -47,15 +47,15 @@ pub(crate) const IDE_TARGET_NAMES: &[&str] = &[
     "xtest_debug",
 ];
 
-/// The debug families' param naming the port delve listens on.
-pub(crate) const PORT_PARAM: &str = "port";
+/// The endpoint the debug families declare, where delve listens.
+const DEBUG_ENDPOINT: &str = "debug";
 
 /// The port a CLI user gets: delve's own default. An editor picks a free one
-/// and passes `--param port=N`.
-const DEFAULT_DEBUG_PORT: &str = "2345";
+/// and passes `--endpoint debug=P`.
+const DEFAULT_DEBUG_PORT: i64 = 2345;
 
-/// The debug protocol the families declare: the editor attaches with its
-/// own mapping for it. heph carries it unread (I10).
+/// The debug endpoint's protocol: the editor attaches with its own mapping
+/// for it. heph carries it unread (EP3).
 const DEBUG_PROTOCOL: &str = "delve";
 
 /// Which of a package's two test binaries.
@@ -93,7 +93,8 @@ pub(crate) enum UseCase {
     Run,
     /// Every test function in the file: `{symbols}`, as `a|b|c`.
     File,
-    /// One test function under a headless delve: `{symbol}`, and a `port`.
+    /// One test function under a headless delve: `{symbol}`, and the `debug`
+    /// endpoint.
     Debug,
 }
 
@@ -111,8 +112,7 @@ impl UseCase {
     /// besides the listed ones.
     pub(crate) fn params(self) -> &'static [&'static str] {
         match self {
-            Self::Run | Self::File => &[TEST_PARAM],
-            Self::Debug => &[TEST_PARAM, PORT_PARAM],
+            Self::Run | Self::File | Self::Debug => &[TEST_PARAM],
         }
     }
 }
@@ -138,8 +138,8 @@ const TEST_FILTER: &str = "^(?:${param:test})$";
 /// ([`Word::Param`]).
 pub(crate) const TEST_FILTER_VAR: &str = "HEPH_GO_TEST_RUN";
 
-/// delve's listen flag: loopback only, on the `port` param.
-const DLV_LISTEN: &str = "--listen=127.0.0.1:${param:port}";
+/// delve's listen flag: the `debug` endpoint, loopback on the client's port.
+const DLV_LISTEN: &str = "--listen=${endpoint:debug}";
 
 /// Under bash, the environment variable [`DLV_LISTEN`] travels in.
 pub(crate) const DLV_LISTEN_VAR: &str = "HEPH_GO_DLV_LISTEN";
@@ -150,7 +150,7 @@ pub(crate) const DLV_LISTEN_VAR: &str = "HEPH_GO_DLV_LISTEN";
 /// quotes a value for a shell: under exec each param word is one argv
 /// element, under bash it is read from the environment ([`Word::Param`]).
 ///
-/// The debug run is `dlv exec --headless … --listen=127.0.0.1:<port>
+/// The debug run is `dlv exec --headless … --listen=${endpoint:debug}
 /// ./test_binary -- -test.run <filter>`, the caller's args after the filter,
 /// so they reach the test binary. delve is the pinned [`dlv::DLV_ADDR`],
 /// named as a `${src:…}` path: the edge is declared inline, so delve is
@@ -238,7 +238,7 @@ pub(crate) fn runner_meta(
             doc: Some(doc),
             params: Vec::new(),
             attach,
-            debug: None,
+            endpoints: Vec::new(),
             listed_args: listed_args(),
         },
         pkg,
@@ -247,7 +247,7 @@ pub(crate) fn runner_meta(
 }
 
 /// The meta of a family: its doc, the required `test` param (and the debug
-/// families' optional `port`), and the pattern entry over `files` that binds
+/// families' `debug` endpoint), and the pattern entry over `files` that binds
 /// `test`.
 pub(crate) fn entrypoint_meta(
     binary: TestBinary,
@@ -256,8 +256,8 @@ pub(crate) fn entrypoint_meta(
     files: &[String],
 ) -> anyhow::Result<Option<Arc<TargetMeta>>> {
     let ci = binary.runner_name();
-    let mut params = vec![(TEST_PARAM.to_string(), None)];
-    let mut debug = None;
+    let params = vec![(TEST_PARAM.to_string(), None)];
+    let mut endpoints = Vec::new();
     let (doc, bind) = match use_case {
         UseCase::Run => (
             format!(
@@ -275,13 +275,18 @@ pub(crate) fn entrypoint_meta(
             "{symbols}",
         ),
         UseCase::Debug => {
-            params.push((PORT_PARAM.to_string(), Some(DEFAULT_DEBUG_PORT.to_string())));
-            debug = Some((DEBUG_PROTOCOL.to_string(), PORT_PARAM.to_string()));
+            endpoints.push(EndpointDecl {
+                name: DEBUG_ENDPOINT.to_string(),
+                protocol: DEBUG_PROTOCOL.to_string(),
+                port: DEFAULT_DEBUG_PORT,
+                program: None,
+            });
             (
                 format!(
                     "Debug test\n\nRuns one test of //{pkg} under delve, headless, listening on \
-                     127.0.0.1:<port>\n({DEFAULT_DEBUG_PORT} by default). Attach with your \
-                     editor or `dlv connect 127.0.0.1:<port>`.\n\
+                     127.0.0.1:<port>\n({DEFAULT_DEBUG_PORT} by default; `--endpoint debug=P` \
+                     picks another). Attach with your editor or \
+                     `dlv connect 127.0.0.1:<port>`.\n\
                      On macOS delve uses Xcode's debugserver: `xcode-select --install`.\n\
                      Runs in your environment, uncached; CI runs `:{ci}`."
                 ),
@@ -295,7 +300,7 @@ pub(crate) fn entrypoint_meta(
             doc: Some(doc),
             params,
             attach,
-            debug,
+            endpoints,
             listed_args: listed_args(),
         },
         pkg,
@@ -832,7 +837,7 @@ mod tests {
 
     /// The debug family runs the same binary with the same deps and env as
     /// `:test`, under the pinned delve named as a `${src:…}` path: headless,
-    /// on loopback at `${param:port}`, the filter after `--` so it reaches
+    /// at `${endpoint:debug}`, the filter after `--` so it reaches
     /// the test binary, and the caller's args after it.
     #[test]
     fn debug_entrypoint_runs_the_binary_under_the_pinned_delve() {
@@ -866,7 +871,7 @@ mod tests {
                 "--headless",
                 "--api-version=2",
                 "--accept-multiclient",
-                "--listen=127.0.0.1:${param:port}",
+                "--listen=${endpoint:debug}",
                 "./test_binary",
                 "--",
                 "-test.run",
@@ -892,7 +897,7 @@ mod tests {
         let env = env_strings(&spec);
         assert_eq!(
             env.get(DLV_LISTEN_VAR).map(String::as_str),
-            Some("--listen=127.0.0.1:${param:port}")
+            Some("--listen=${endpoint:debug}")
         );
         assert_eq!(
             env.get(TEST_FILTER_VAR).map(String::as_str),
@@ -1005,29 +1010,34 @@ mod tests {
         }
     }
 
-    /// `debug` names the optional `port` param, whose default is delve's own
-    /// 2345; `test` stays required. The meta passes the one check, which
-    /// refuses a `debug.port` that is undeclared or required.
+    /// `plugin_go_debug_declares_delve_endpoint`: the debug families declare
+    /// one endpoint, `debug` = delve on 2345, and no `port` param (`test`
+    /// stays the one, required); delve listens at `${endpoint:debug}`. The
+    /// macOS launcher is pinned by
+    /// `macos_debug_entrypoint_starts_delve_under_the_debugserver_launcher`.
     #[test]
-    fn debug_meta_declares_delve_on_an_optional_port() {
+    fn plugin_go_debug_declares_delve_endpoint() {
         for binary in [TestBinary::Internal, TestBinary::External] {
             let meta = entrypoint_meta(binary, UseCase::Debug, "go/payments", &files())
                 .expect("checks")
                 .expect("declares");
-            let debug = meta.debug.as_ref().expect("debug");
+            let [debug] = &meta.endpoints[..] else {
+                panic!("one endpoint: {:?}", meta.endpoints)
+            };
+            assert_eq!(debug.name.as_str(), "debug");
             assert_eq!(&*debug.protocol, "delve");
-            assert_eq!(debug.port.as_str(), PORT_PARAM);
-            let port = meta
-                .params
-                .iter()
-                .find(|(name, _)| name.as_str() == PORT_PARAM)
-                .map(|(_, decl)| decl)
-                .expect("port is declared");
-            assert_eq!(
-                port.default.as_ref().map(|d| d.as_str()),
-                Some(DEFAULT_DEBUG_PORT)
-            );
+            assert_eq!(debug.port.get(), 2345);
+            assert_eq!(debug.program, None);
+            let params: Vec<&str> = meta.params.keys().map(|p| p.as_str()).collect();
+            assert_eq!(params, [TEST_PARAM], "no port param");
+            assert_eq!(UseCase::Debug.params(), [TEST_PARAM]);
+            assert_eq!(DLV_LISTEN, "--listen=${endpoint:debug}");
             let doc = meta.doc.as_ref().expect("doc");
+            assert!(
+                doc.body().contains("--endpoint debug=P"),
+                "{:?}",
+                doc.body()
+            );
             assert!(doc.body().contains("dlv connect"), "{:?}", doc.body());
             assert!(
                 doc.body().contains("xcode-select --install"),
@@ -1039,7 +1049,7 @@ mod tests {
             let meta = entrypoint_meta(TestBinary::Internal, use_case, "go/payments", &files())
                 .expect("checks")
                 .expect("declares");
-            assert!(meta.debug.is_none(), "{use_case:?}");
+            assert!(meta.endpoints.is_empty(), "{use_case:?}");
         }
     }
 }

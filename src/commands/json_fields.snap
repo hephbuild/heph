@@ -122,10 +122,11 @@ inspect file	rows[].at.line	number?	free	default
 inspect file	rows[].at.symbol	string?	free	default
 inspect file	rows[].cached	bool	free	default
 inspect file	rows[].cwd	string	free	default
-inspect file	rows[].debug	object?	free	default
-inspect file	rows[].debug.port_param	string	free	default
-inspect file	rows[].debug.protocol	string	free	default
 inspect file	rows[].doc	string?	free	default
+inspect file	rows[].endpoints	[object]	free	default
+inspect file	rows[].endpoints[].name	string	free	default
+inspect file	rows[].endpoints[].port	number	free	default
+inspect file	rows[].endpoints[].protocol	string	free	default
 inspect file	rows[].entrypoint	bool	free	default
 inspect file	rows[].target	object	free	default
 inspect file	rows[].target.args	{string}	free	default
@@ -177,14 +178,15 @@ query	attach[].bind	{string}	free	opt-in
 query	attach[].files	[string]	free	opt-in
 query	attach[].line	number?	free	opt-in
 query	attach[].pattern	string?	free	opt-in
-query	debug	object?	free	opt-in
-query	debug.port_param	string	free	opt-in
-query	debug.protocol	string	free	opt-in
 query	deps	[string]?	resolved	opt-in
 query	doc	object?	free	opt-in
 query	doc.body	string	free	opt-in
 query	doc.title	string	free	opt-in
 query	driver	string?	free	opt-in
+query	endpoints	[object]?	free	opt-in
+query	endpoints[].name	string	free	opt-in
+query	endpoints[].port	number	free	opt-in
+query	endpoints[].protocol	string	free	opt-in
 query	hashin	string?	built	opt-in
 query	labels	[string]?	free	default
 query	name	string	free	default

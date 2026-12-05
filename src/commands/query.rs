@@ -7,7 +7,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
-use crate::commands::meta_json::{self, AttachView, DebugView, DocView, ParamView};
+use crate::commands::meta_json::{self, AttachView, DocView, EndpointView, ParamView};
 use crate::commands::progress_app::run_engine_command_out;
 use crate::commands::run::QUERY_LANG_HELP;
 use crate::commands::utils::{require_named_targets, resolve_matcher};
@@ -91,10 +91,10 @@ pub struct QueryRow {
     /// Its attach entries, as declared; null under --candidates.
     #[record(opt_in)]
     attach: Option<Vec<AttachView>>,
-    /// What a debugger attaches with (`{protocol, port_param}`); null when it
-    /// declares none, and under --candidates.
+    /// What it serves for a client to connect to (`{name, protocol, port}`),
+    /// sorted by name; null under --candidates.
     #[record(opt_in)]
-    debug: Option<DebugView>,
+    endpoints: Option<Vec<EndpointView>>,
 }
 
 /// The fields of a [`QueryRow`] that cost something to fill in, decided once
@@ -112,7 +112,7 @@ struct Wants {
     doc: bool,
     params: bool,
     attach: bool,
-    debug: bool,
+    endpoints: bool,
 }
 
 impl Wants {
@@ -126,9 +126,9 @@ impl Wants {
         let doc = wants(QueryRow::DOC);
         let params = wants(QueryRow::PARAMS);
         let attach = wants(QueryRow::ATTACH);
-        let debug = wants(QueryRow::DEBUG);
+        let endpoints = wants(QueryRow::ENDPOINTS);
         Self {
-            spec: labels || driver || deps || hashin || doc || params || attach || debug,
+            spec: labels || driver || deps || hashin || doc || params || attach || endpoints,
             labels,
             driver,
             deps,
@@ -136,7 +136,7 @@ impl Wants {
             doc,
             params,
             attach,
-            debug,
+            endpoints,
         }
     }
 }
@@ -185,7 +185,7 @@ async fn query_row(
         doc: meta_field(wants.doc).and_then(meta_json::doc),
         params: meta_field(wants.params).map(meta_json::params),
         attach: meta_field(wants.attach).map(meta_json::attach),
-        debug: meta_field(wants.debug).and_then(meta_json::debug),
+        endpoints: meta_field(wants.endpoints).map(meta_json::endpoints),
         package: addr.package.as_str().to_owned(),
         name: addr.name.clone(),
         labels: spec
@@ -375,10 +375,11 @@ mod tests {
                 pattern: None,
                 bind: BTreeMap::new(),
             }]),
-            debug: Some(DebugView {
+            endpoints: Some(vec![EndpointView {
+                name: "debug".into(),
                 protocol: "delve".into(),
-                port_param: "port".into(),
-            }),
+                port: 2345,
+            }]),
             addr,
         })
         .unwrap();
@@ -392,12 +393,12 @@ mod tests {
         let w = Wants::new(&defaults, false);
         assert!(w.spec && w.labels);
         assert!(!w.driver && !w.deps && !w.hashin);
-        assert!(!w.doc && !w.params && !w.attach && !w.debug);
+        assert!(!w.doc && !w.params && !w.attach && !w.endpoints);
 
         let meta =
             output::JsonArgs::<QueryRow>::try_parse_from(["--fields", "addr,doc,params"]).unwrap();
         let w = Wants::new(&meta, false);
-        assert!(w.spec && w.doc && w.params && !w.attach && !w.debug);
+        assert!(w.spec && w.doc && w.params && !w.attach && !w.endpoints);
 
         let all = output::JsonArgs::<QueryRow>::try_parse_from(["--fields", "all"]).unwrap();
         let w = Wants::new(&all, false);

@@ -759,8 +759,8 @@ async fn lsp_codelens_matches_inspect() -> anyhow::Result<()> {
         &format!(
             r#"target(name = "t_run", driver = "bash", run = "echo ${{param:test}} > $OUT", out = "r",
     doc = "Run test\n\nOne test function, uncached.",
-    params = {{"test": heph.core.param(), "port": heph.core.param(default = "2345")}},
-    debug = {{"protocol": "delve", "port": "port"}},
+    params = {{"test": heph.core.param()}},
+    endpoints = {{"debug": heph.core.endpoint(protocol = "delve", port = 2345)}},
     attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])
 target(name = "suite", driver = "bash", run = "echo s > $OUT", out = "s", attach = ["*_test.go"])
 target(name = "bad", driver = "bash", run = "echo ${{param:flag}} > $OUT", out = "b",
@@ -804,7 +804,13 @@ target(name = "bad", driver = "bash", run = "echo ${{param:flag}} > $OUT", out =
         ["//p:suite", "//p:t_run@test=TestA", "//p:t_run@test=TestB"],
         "{cli:#}"
     );
-    assert_eq!(cli["rows"][1]["debug"]["port_param"], "port", "{cli:#}");
+    // `inspect_file_rows_carry_endpoints`: sorted by name, no `debug`.
+    assert_eq!(
+        cli["rows"][1]["endpoints"],
+        serde_json::json!([{"name": "debug", "protocol": "delve", "port": 2345}]),
+        "{cli:#}"
+    );
+    assert!(cli["rows"][1].get("debug").is_none(), "{cli:#}");
     assert_eq!(
         cli["skipped"][0]["reason"], "value_unaddressable",
         "{cli:#}"

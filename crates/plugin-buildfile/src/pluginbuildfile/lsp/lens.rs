@@ -520,7 +520,7 @@ mod tests {
                 cwd: self.root.clone(),
                 entrypoint: true,
                 cached: false,
-                debug: None,
+                endpoints: Vec::new(),
             };
             Ok(FileTargetsAnswer {
                 rows: vec![row],

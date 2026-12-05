@@ -518,7 +518,7 @@ mod tests {
             "DocView" => Derived(crate::commands::meta_json::DocView::__OUTPUT_SHAPE),
             "ParamView" => Derived(crate::commands::meta_json::ParamView::__OUTPUT_SHAPE),
             "AttachView" => Derived(crate::commands::meta_json::AttachView::__OUTPUT_SHAPE),
-            "DebugView" => Derived(hplugin::lsp::DebugView::__OUTPUT_SHAPE),
+            "EndpointView" => Derived(hplugin::lsp::EndpointView::__OUTPUT_SHAPE),
             "RowView" => Derived(hplugin::lsp::RowView::__OUTPUT_SHAPE),
             "RowTarget" => Derived(hplugin::lsp::RowTarget::__OUTPUT_SHAPE),
             "RowAt" => Derived(hplugin::lsp::RowAt::__OUTPUT_SHAPE),

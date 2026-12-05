@@ -18,7 +18,7 @@ const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - b
 
 /// The Go-shaped fixture of examples 1 and 6: a cached package target on
 /// every test file, three entrypoint families bound by a symbol pattern
-/// (one of them with a debug port), a fixed line, a glob that matches no
+/// (one of them with a debug endpoint), a fixed line, a glob that matches no
 /// test file, an uncached target, and a target with no attach entries.
 const BUILD: &str = r#"
 TEST = r"^func (Test\w*)\("
@@ -30,10 +30,10 @@ target(name = "run", driver = "bash", entrypoint = True, run = "echo ${param:tes
 target(name = "file", driver = "bash", entrypoint = True, run = "echo ${param:test}",
     doc = "Run this file's tests", params = {"test": heph.core.param()},
     attach = [heph.core.attach("*_test.go", pattern = TEST, bind = {"test": "{symbols}"})])
-target(name = "dbg", driver = "bash", entrypoint = True, run = "echo ${param:test} ${param:port}",
+target(name = "dbg", driver = "bash", entrypoint = True, run = "echo ${param:test} ${endpoint:debug}",
     doc = "Debug test",
-    params = {"test": heph.core.param(), "port": heph.core.param(default = "2345")},
-    debug = {"protocol": "delve", "port": "port"},
+    params = {"test": heph.core.param()},
+    endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 2345)},
     attach = [heph.core.attach("*_test.go", pattern = TEST, bind = {"test": "{symbol}"})])
 target(name = "seed", driver = "bash", run = "echo > $OUT", out = "s",
     attach = [heph.core.attach("fixtures.yaml", line = 2)])
@@ -175,7 +175,7 @@ fn inspect_file_text_and_json() {
     );
     assert!(
         text.contains(
-            "  3     Debug test              heph run //p:dbg@test=TestA    (delve on port 2345)\n"
+            "  3     Debug test              heph run //p:dbg@test=TestA    (debug: delve on port 2345)\n"
         ),
         "{what}"
     );
@@ -220,7 +220,7 @@ fn inspect_file_text_and_json() {
         file_row["at"],
         serde_json::json!({"kind": "file", "line": null, "end_line": null, "symbol": null})
     );
-    assert!(file_row["debug"].is_null());
+    assert_eq!(file_row["endpoints"], serde_json::json!([]));
     // `doc` is the body, the lines after the title.
     assert_eq!(file_row["title"], "Test package");
     assert_eq!(file_row["doc"], "Every test, cached.");
@@ -237,9 +237,10 @@ fn inspect_file_text_and_json() {
         serde_json::json!({"kind": "symbol", "line": 3, "end_line": 5, "symbol": "TestA"})
     );
     assert_eq!(
-        rows[2]["debug"],
-        serde_json::json!({"protocol": "delve", "port_param": "port"})
+        rows[2]["endpoints"],
+        serde_json::json!([{"name": "debug", "protocol": "delve", "port": 2345}])
     );
+    assert!(rows[2].get("debug").is_none(), "{}", rows[2]);
     assert_eq!(rows[4]["at"]["end_line"], 8);
 
     // `:line` keeps the rows whose range holds it, and drops the header.
@@ -708,11 +709,11 @@ fn inspect_file_rows_mark_entrypoints() {
     }
 }
 
-/// `doc`, `params`, `attach` and `debug` are opt-in `query` fields: absent
+/// `doc`, `params`, `attach` and `endpoints` are opt-in `query` fields: absent
 /// from the default document, typed when named, null or empty when the
 /// target declares none.
 #[test]
-fn query_fields_doc_params_attach_debug() {
+fn query_fields_doc_params_attach_endpoints() {
     let ws = workspace();
     let root = ws.path();
     let doc = json(
@@ -721,7 +722,7 @@ fn query_fields_doc_params_attach_debug() {
         &[
             "query",
             "--fields",
-            "addr,doc,params,attach,debug",
+            "addr,doc,params,attach,endpoints",
             "-e",
             "//p:dbg || //p:seed || //p:none",
         ],
@@ -739,10 +740,10 @@ fn query_fields_doc_params_attach_debug() {
         serde_json::json!({
             "addr": "//p:dbg",
             "doc": {"title": "Debug test", "body": ""},
-            "params": {"port": {"default": "2345"}, "test": {"default": null}},
+            "params": {"test": {"default": null}},
             "attach": [{"files": ["*_test.go"], "line": null,
                         "pattern": "^func (Test\\w*)\\(", "bind": {"test": "{symbol}"}}],
-            "debug": {"protocol": "delve", "port_param": "port"},
+            "endpoints": [{"name": "debug", "protocol": "delve", "port": 2345}],
         })
     );
     assert_eq!(
@@ -750,19 +751,19 @@ fn query_fields_doc_params_attach_debug() {
         serde_json::json!({
             "addr": "//p:seed", "doc": null, "params": {},
             "attach": [{"files": ["fixtures.yaml"], "line": 2, "pattern": null, "bind": {}}],
-            "debug": null,
+            "endpoints": [],
         })
     );
     assert_eq!(
         by_addr("//p:none"),
         serde_json::json!({
             "addr": "//p:none", "doc": {"title": "Nothing", "body": ""}, "params": {},
-            "attach": [], "debug": null,
+            "attach": [], "endpoints": [],
         })
     );
 
     let doc = json(root, &[], &["query", "--json", "//p:dbg"]);
-    for field in ["doc", "params", "attach", "debug"] {
+    for field in ["doc", "params", "attach", "endpoints"] {
         assert!(doc[0].get(field).is_none(), "{field} by default: {doc}");
     }
 }

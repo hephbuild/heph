@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
-use crate::commands::meta_json::{self, AttachView, DebugView, DocView, ParamView};
+use crate::commands::meta_json::{self, AttachView, DocView, EndpointView, ParamView};
 use crate::commands::progress_app::run_engine_command_out;
 use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::spec::EngineTargetSpec;
@@ -18,7 +18,7 @@ use crate::tui::LogSink;
 
 /// What `inspect spec` prints: the engine's spec (`spec`, `provider`) and,
 /// beside it, the meta its provider returned (`doc`, `params`, `attach`,
-/// `debug`), in the shape `heph query --json` gives those fields. The meta
+/// `endpoints`), in the shape `heph query --json` gives those fields. The meta
 /// is never part of `spec`: a driver does not see it (I1).
 #[derive(Serialize)]
 struct SpecView<'a> {
@@ -27,7 +27,7 @@ struct SpecView<'a> {
     doc: Option<DocView>,
     params: BTreeMap<String, ParamView>,
     attach: Vec<AttachView>,
-    debug: Option<DebugView>,
+    endpoints: Vec<EndpointView>,
 }
 
 impl<'a> SpecView<'a> {
@@ -38,7 +38,7 @@ impl<'a> SpecView<'a> {
             doc: meta_json::doc(meta),
             params: meta_json::params(meta),
             attach: meta_json::attach(meta),
-            debug: meta_json::debug(meta),
+            endpoints: meta_json::endpoints(meta),
         }
     }
 }

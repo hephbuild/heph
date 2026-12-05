@@ -709,7 +709,7 @@ fn row(addr: &str, at: At) -> Row {
         cwd: PathBuf::new(),
         entrypoint: true,
         cached: false,
-        debug: None,
+        endpoints: Vec::new(),
     }
 }
 

@@ -26,12 +26,12 @@ pub struct ListRequest {
     /// pass [`NoopExecutor`].
     pub executor: Arc<dyn ProviderExecutor>,
 }
-/// A target's `doc`, `params`, `attach` and `debug`, carried beside its spec
+/// A target's `doc`, `params`, `attach` and `endpoints`, carried beside its spec
 /// in [`GetResponse::meta`] and never in a [`ParseRequest`](crate::driver::ParseRequest) (I1).
 /// [`TargetMeta::check`] is the one check every provider's meta goes through (I11).
 pub use hattach::{
-    AttachDecl, AttachEntry, Checked as CheckedMeta, DebugSpec, DocWarning, EntryKind, META_KEYS,
-    MetaDecl, MetaError, ParamDecl, TargetMeta,
+    AttachDecl, AttachEntry, Checked as CheckedMeta, DocWarning, EndpointDecl, EndpointName,
+    EndpointSpec, EntryKind, META_KEYS, MetaDecl, MetaError, ParamDecl, TargetMeta,
 };
 pub use hmodel::htmatcher::ListedFacts;
 

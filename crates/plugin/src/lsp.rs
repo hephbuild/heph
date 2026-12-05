@@ -7,7 +7,7 @@ use crate::config::Options;
 use crate::driver::{DriverSchema, DriverSchemas};
 use crate::function::FunctionRegistry;
 use crate::provider::{StateSchema, TargetMeta};
-use hattach::DebugSpec;
+use hattach::EndpointSpec;
 pub use hattach::{At, Row};
 use hmodel::htaddr::Addr;
 use serde::Serialize;
@@ -186,8 +186,9 @@ pub struct RowView {
     entrypoint: bool,
     /// Whether a run can be a cache hit; `argv` carries `--force` when it can.
     cached: bool,
-    /// What a debugger attaches with, or null.
-    debug: Option<DebugView>,
+    /// What the target serves for a client to connect to (a debugger),
+    /// sorted by name; empty when it serves nothing.
+    endpoints: Vec<EndpointView>,
 }
 
 /// [`RowView::target`]: the row's address split up.
@@ -220,22 +221,25 @@ pub enum AtKind {
     Symbol,
 }
 
-/// `debug = {...}`: what a client attaches with, and the param naming the
-/// port. Also `heph query --json`'s `debug` field.
+/// One of `endpoints = {...}`: what a client connects to. Also an entry of
+/// `heph query --json`'s `endpoints` field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, output_derive::Shape)]
-pub struct DebugView {
-    /// Opaque to heph (I10): the client maps it to an attach configuration.
+pub struct EndpointView {
+    /// What `--endpoint <name>=<port>` and `${endpoint:<name>}` name.
+    pub name: String,
+    /// Opaque to heph (EP3): the client maps it to an attach configuration.
     pub protocol: String,
-    /// The optional param that sets the port; a debug lens adds
-    /// `--param <port_param>=N`.
-    pub port_param: String,
+    /// The port a run binds when the client names none; a client picks its
+    /// own with `--endpoint <name>=<port>`.
+    pub port: u16,
 }
 
-impl From<&DebugSpec> for DebugView {
-    fn from(d: &DebugSpec) -> Self {
+impl From<&EndpointSpec> for EndpointView {
+    fn from(e: &EndpointSpec) -> Self {
         Self {
-            protocol: d.protocol.to_string(),
-            port_param: d.port.as_str().to_owned(),
+            name: e.name.as_str().to_owned(),
+            protocol: e.protocol.to_string(),
+            port: e.port.get(),
         }
     }
 }
@@ -280,7 +284,7 @@ impl From<&Row> for RowView {
             cwd: row.cwd.to_string_lossy().into_owned(),
             entrypoint: row.entrypoint,
             cached: row.cached,
-            debug: row.debug.as_ref().map(DebugView::from),
+            endpoints: row.endpoints.iter().map(EndpointView::from).collect(),
         }
     }
 }

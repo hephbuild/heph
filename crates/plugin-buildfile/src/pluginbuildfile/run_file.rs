@@ -559,7 +559,14 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                         doc: dt.doc,
                         params: dt.params,
                         attach: dt.attach,
-                        debug: dt.debug,
+                        endpoints: dt
+                            .endpoints
+                            .into_iter()
+                            .map(|mut e| {
+                                e.program = e.program.map(|p| meta::resolve_program(&p, extra.pkg));
+                                e
+                            })
+                            .collect(),
                     },
                 )?;
                 Ok(OnTargetPayload {
@@ -900,14 +907,14 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         doc: doc_a,
         params: params_a,
         attach: attach_a,
-        debug: debug_a,
+        endpoints: endpoints_a,
         listed_args: _,
     } = meta_a.as_deref().unwrap_or(&empty);
     let TargetMeta {
         doc: doc_b,
         params: params_b,
         attach: attach_b,
-        debug: debug_b,
+        endpoints: endpoints_b,
         listed_args: _,
     } = meta_b.as_deref().unwrap_or(&empty);
     if doc_a != doc_b {
@@ -919,8 +926,8 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
     if attach_a != attach_b {
         out.push("attach".to_string());
     }
-    if debug_a != debug_b {
-        out.push("debug".to_string());
+    if endpoints_a != endpoints_b {
+        out.push("endpoints".to_string());
     }
     out
 }
@@ -1504,13 +1511,16 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
             false,
         ),
         f(
-            "debug",
-            ParamType::strukt(vec![
+            "endpoints",
+            ParamType::map(ParamType::strukt(vec![
                 ("protocol", ParamType::String),
-                ("port", ParamType::String),
-            ]),
-            "`{\"protocol\": …, \"port\": <param>}`: the target serves a debugger; `port` names \
-             an optional param whose default is the port.",
+                ("port", ParamType::Int),
+                ("program", ParamType::String),
+            ])),
+            "What the target serves for a client to connect to (a debugger), name to \
+             `heph.core.endpoint(protocol = …, port = N, program = …)`. `${endpoint:<name>}` \
+             in a driver option is `127.0.0.1:<port>`, the port `--endpoint <name>=P` names \
+             or the default.",
             false,
         ),
     ]
@@ -1598,14 +1608,14 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
                 "doc" => meta_values[0] = Some(*value),
                 "params" => meta_values[1] = Some(*value),
                 "attach" => meta_values[2] = Some(*value),
-                "debug" => meta_values[3] = Some(*value),
+                "endpoints" => meta_values[3] = Some(*value),
                 key => {
                     config.insert(key.to_string(), starlark_to_rust(value)?);
                 }
             }
         }
 
-        let raw_meta = meta::RawMeta::from_values(meta_values)
+        let raw_meta = meta::RawMeta::from_values(meta_values, extra.pkg)
             .with_context(|| format!("target {name:?}"))
             .map_err(starlark::Error::new_other)?;
         meta::check_param_refs(&name, &labels, &transitive_raw, !raw_meta.params.is_empty())
@@ -1929,6 +1939,25 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] line: Option<i32>,
     ) -> starlark::Result<meta::Attach> {
         meta::attach_from(files, pattern, bind, line).map_err(starlark::Error::new_other)
+    }
+
+    /// One of a target's `endpoints`: what it serves for a client to connect
+    /// to, e.g. `endpoints = {"debug": heph.core.endpoint(protocol = "delve",
+    /// port = 2345)}`. `protocol` is a label heph never reads, which tells a
+    /// client how to attach; `port` the default a run binds when the client
+    /// names none (`--endpoint debug=P`); `program` a dep whose single output
+    /// is the program a client debugs. `${endpoint:debug}` in a driver option
+    /// is `127.0.0.1:<port>`.
+    fn endpoint(
+        #[starlark(require = named)] protocol: &str,
+        #[starlark(require = named)] port: i32,
+        #[starlark(require = named)] program: Option<&str>,
+    ) -> starlark::Result<meta::Endpoint> {
+        Ok(meta::Endpoint {
+            protocol: protocol.to_owned(),
+            port: i64::from(port),
+            program: program.map(str::to_owned),
+        })
     }
 
     /// The number of CPUs available to the process, falling back to 1 when the
@@ -6521,9 +6550,9 @@ target(name = "use", driver = "d", dep = a)"#,
                 "attach",
             ),
             (
-                "params = {\"p\": heph.core.param(default = \"1\")}, debug = {\"protocol\": \"dap\", \"port\": \"p\"}",
-                "params = {\"p\": heph.core.param(default = \"1\")}, debug = {\"protocol\": \"gdb\", \"port\": \"p\"}",
-                "debug",
+                "endpoints = {\"debug\": heph.core.endpoint(protocol = \"delve\", port = 1)}",
+                "endpoints = {\"debug\": heph.core.endpoint(protocol = \"delve\", port = 2)}",
+                "endpoints",
             ),
         ] {
             let e = err(&format!(
@@ -7078,7 +7107,9 @@ target(name = "t", driver = "d", entrypoint = True,
 
     One test, uncached.""",
     params = {"test": heph.core.param(), "port": heph.core.param(default = "5678")},
-    debug = {"protocol": "debugpy", "port": "port"},
+    endpoints = {
+        "debug": heph.core.endpoint(protocol = "debugpy", port = 5678, program = ":bin"),
+    },
     attach = [
         "migrations/*.sql",
         heph.core.attach("fixtures.yaml", line = 1),
@@ -7094,7 +7125,7 @@ target(name = "t", driver = "d", entrypoint = True,
         assert!(plain.meta.is_none(), "nothing declared costs one None");
 
         let t = ok.target("t").expect("t");
-        for k in ["doc", "params", "attach", "debug"] {
+        for k in ["doc", "params", "attach", "endpoints"] {
             assert!(!t.config.contains_key(k), "{k} is not driver config");
         }
         assert!(t.config.contains_key("entrypoint"));
@@ -7110,9 +7141,17 @@ target(name = "t", driver = "d", entrypoint = True,
             .collect();
         assert_eq!(params, [("port", Some("5678")), ("test", None)]);
         assert!(meta.is_family());
-        let debug = meta.debug.as_ref().expect("debug");
+        let [debug] = &meta.endpoints[..] else {
+            panic!("one endpoint: {:?}", meta.endpoints)
+        };
+        assert_eq!(debug.name.as_str(), "debug");
         assert_eq!(debug.protocol.as_ref(), "debugpy");
-        assert_eq!(debug.port.as_str(), "port");
+        assert_eq!(debug.port.get(), 5678);
+        // A relative program resolves against the package, as a dep does.
+        assert_eq!(
+            debug.program.as_ref().map(|a| a.format()).as_deref(),
+            Some("//mypkg:bin")
+        );
         let kinds: Vec<&EntryKind> = meta.attach.iter().map(|e| e.kind()).collect();
         assert!(matches!(kinds[..], [
             EntryKind::File,
@@ -7131,7 +7170,7 @@ target(name = "t", driver = "d", entrypoint = True,
 
         // `None` is each keyword left out, as for `labels`.
         let ok = run_declaring(
-            "target(name = \"t\", driver = \"d\", doc = None, params = None, attach = None, debug = None)\n",
+            "target(name = \"t\", driver = \"d\", doc = None, params = None, attach = None, endpoints = None)\n",
             no_declarations,
         )
         .expect("evaluates");
@@ -7145,11 +7184,51 @@ target(name = "t", driver = "d", entrypoint = True,
         assert!(ok.target("t").expect("t").meta.is_none());
     }
 
+    /// `endpoint_has_no_dial` (ED20): `heph.core.endpoint` takes `protocol`,
+    /// `port` and `program` only; `dial` is an unknown argument.
+    #[test]
+    fn endpoint_has_no_dial() {
+        let err = run_declaring(
+            "target(name = \"t\", driver = \"d\", endpoints = {\"debug\": \
+             heph.core.endpoint(protocol = \"delve\", port = 2345, dial = True)})\n",
+            no_declarations,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("dial is refused"));
+        let chain = format!("{err:#}");
+        assert!(chain.contains("dial"), "{chain}");
+    }
+
+    /// `endpoint_builder_typed`, the evaluation half: `endpoints = {}` is
+    /// none declared, as `params = {}` is; a bool or a string port is refused
+    /// by the builder's `port: int` before any check.
+    #[test]
+    fn endpoint_builder_typed() {
+        let ok = run_declaring(
+            "target(name = \"t\", driver = \"d\", endpoints = {})\n",
+            no_declarations,
+        )
+        .expect("evaluates");
+        assert!(ok.target("t").expect("t").meta.is_none());
+        for port in ["True", "\"2345\"", "2345.0"] {
+            let build = format!(
+                "target(name = \"t\", driver = \"d\", endpoints = {{\"debug\": \
+                 heph.core.endpoint(protocol = \"delve\", port = {port})}})\n"
+            );
+            let chain = format!(
+                "{:#}",
+                run_declaring(&build, no_declarations)
+                    .err()
+                    .unwrap_or_else(|| panic!("port = {port} evaluates"))
+            );
+            assert!(chain.contains("port"), "{port}: {chain}");
+        }
+    }
+
     /// Each keyword and builder refuses what the one check refuses, with an
     /// error naming the target.
     #[test]
     fn target_metadata_refused() {
-        let p = r#"params = {"p": heph.core.param(default = "1")}"#;
         for (args, want) in [
             ("doc = 1".to_string(), "doc must be a string"),
             (r#"params = ["x"]"#.to_string(), "params must be a dict"),
@@ -7202,25 +7281,36 @@ target(name = "t", driver = "d", entrypoint = True,
                 "bind",
             ),
             (
-                r#"debug = {"protocol": "dap"}"#.to_string(),
-                "`port` is required",
+                r#"endpoints = {"debug": {"protocol": "delve", "port": 1}}"#.to_string(),
+                "must be `heph.core.endpoint(",
             ),
             (
-                format!(r#"{p}, debug = {{"protocol": "dap", "port": "p", "x": "y"}}"#),
-                "unknown key `x`",
+                r#"endpoints = [heph.core.endpoint(protocol = "delve", port = 1)]"#.to_string(),
+                "endpoints must be a dict",
             ),
             (
-                format!(r#"{p}, debug = {{"protocol": "DAP!", "port": "p"}}"#),
+                r#"endpoints = {"debug": heph.core.endpoint(protocol = "delve")}"#.to_string(),
+                "port",
+            ),
+            (
+                r#"endpoints = {"debug": heph.core.endpoint(protocol = "DAP!", port = 1)}"#
+                    .to_string(),
                 "protocol",
             ),
             (
-                r#"debug = {"protocol": "dap", "port": "p"}"#.to_string(),
-                "port `p` is not a declared param",
+                r#"endpoints = {"Debug": heph.core.endpoint(protocol = "delve", port = 1)}"#
+                    .to_string(),
+                "`Debug` is not an endpoint name",
             ),
             (
-                r#"params = {"p": heph.core.param()}, debug = {"protocol": "dap", "port": "p"}"#
+                r#"endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 0)}"#
                     .to_string(),
-                "port `p` is a required param",
+                "port 0 is not a port",
+            ),
+            (
+                r#"endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 1, program = "a b")}"#
+                    .to_string(),
+                "is not a target address",
             ),
         ] {
             let build = format!("target(name = \"t\", driver = \"d\", {args})\n");
@@ -7283,13 +7373,18 @@ target(name = "t", driver = "d", entrypoint = True,
                 (|| {
                     declared(
                         vec![DeclaredTarget {
-                            debug: Some(("dap".to_string(), "port".to_string())),
+                            endpoints: vec![hplugin::provider::EndpointDecl {
+                                name: "debug".to_string(),
+                                protocol: "delve".to_string(),
+                                port: 70000,
+                                program: None,
+                            }],
                             ..exec_target("x")
                         }],
                         vec![],
                     )
                 }) as fn() -> FnOutcome,
-                "port `port` is not a declared param",
+                "port 70000 is not a port",
             ),
             (
                 || {

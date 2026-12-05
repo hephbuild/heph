@@ -260,7 +260,10 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
             "{name}: {doc:?}"
         );
         assert!(!meta.is_family(), "{name}");
-        assert!(meta.params.is_empty() && meta.debug.is_none(), "{name}");
+        assert!(
+            meta.params.is_empty() && meta.endpoints.is_empty(),
+            "{name}"
+        );
         assert_eq!(files(meta), [[file]], "{name}");
         assert!(
             matches!(meta.attach[0].kind(), EntryKind::File),
@@ -345,14 +348,15 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
         );
         assert!(doc.body().ends_with(&ci_line), "{family}: {doc:?}");
         if family.ends_with("_debug") {
-            let port = meta.params.get("port").expect("a port param");
-            assert_eq!(port.default.as_ref().map(|v| v.as_str()), Some("2345"));
-            let debug = meta.debug.as_ref().expect("debug");
+            let [debug] = &meta.endpoints[..] else {
+                panic!("{family}: one endpoint: {:?}", meta.endpoints)
+            };
+            assert_eq!(debug.name.as_str(), "debug");
             assert_eq!(&*debug.protocol, "delve");
-            assert_eq!(debug.port.as_str(), "port");
-            assert_eq!(meta.params.len(), 2, "{family}");
+            assert_eq!(debug.port.get(), 2345);
+            assert_eq!(meta.params.len(), 1, "{family}");
         } else {
-            assert!(meta.debug.is_none(), "{family}");
+            assert!(meta.endpoints.is_empty(), "{family}");
             assert_eq!(meta.params.len(), 1, "{family}");
         }
         let file = if family.starts_with("xtest") {

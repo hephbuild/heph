@@ -537,7 +537,7 @@ impl Engine {
                     cwd: self.cfg.root.clone(),
                     entrypoint: flags.entrypoint,
                     cached: flags.cached,
-                    debug: meta.debug.clone(),
+                    endpoints: meta.endpoints.clone(),
                 });
             }
         }

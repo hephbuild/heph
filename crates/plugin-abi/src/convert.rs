@@ -36,7 +36,7 @@ use hplugin::driver::{
 use hplugin::error::Exit;
 use hplugin::function::{DeclaredState, DeclaredTarget, FnArgs, FnOutcome};
 use hplugin::provider::{
-    Approval, AttachDecl, MetaDecl, SpecSource, State, TargetMeta, TargetSpec,
+    Approval, AttachDecl, EndpointDecl, MetaDecl, SpecSource, State, TargetMeta, TargetSpec,
 };
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
@@ -962,22 +962,29 @@ fn attach_decl_from_pb(a: pb::AttachDecl) -> AttachDecl {
     }
 }
 
-fn debug_decl_to_pb(d: Option<&(String, String)>) -> Option<pb::DebugDecl> {
-    d.map(|(protocol, port)| pb::DebugDecl {
-        protocol: Some(protocol.clone()),
-        port: Some(port.clone()),
+fn endpoint_decl_to_pb(e: &EndpointDecl) -> pb::EndpointDecl {
+    pb::EndpointDecl {
+        name: Some(e.name.clone()),
+        protocol: Some(e.protocol.clone()),
+        port: Some(e.port),
+        program: e.program.clone(),
         ..Default::default()
-    })
+    }
 }
 
-fn debug_decl_from_pb(d: Option<pb::DebugDecl>) -> anyhow::Result<Option<(String, String)>> {
-    d.map(|d| {
-        Ok((
-            required(d.protocol, "DebugDecl.protocol")?,
-            required(d.port, "DebugDecl.port")?,
-        ))
-    })
-    .transpose()
+/// Raw, as declared: [`TargetMeta::check`] runs on the result, here or when
+/// the host merges a declared target (I11).
+fn endpoint_decls_from_pb(es: Vec<pb::EndpointDecl>) -> anyhow::Result<Vec<EndpointDecl>> {
+    es.into_iter()
+        .map(|e| {
+            Ok(EndpointDecl {
+                name: required(e.name, "EndpointDecl.name")?,
+                protocol: required(e.protocol, "EndpointDecl.protocol")?,
+                port: required(e.port, "EndpointDecl.port")?,
+                program: e.program,
+            })
+        })
+        .collect()
 }
 
 /// A checked meta as the declaration that checks back into it
@@ -988,7 +995,7 @@ pub fn target_meta_to_pb(m: &TargetMeta) -> pb::TargetMeta {
         doc: decl.doc,
         params: meta_params_to_pb(&decl.params),
         attach: decl.attach.iter().map(attach_decl_to_pb).collect(),
-        debug: debug_decl_to_pb(decl.debug.as_ref()).into(),
+        endpoints: decl.endpoints.iter().map(endpoint_decl_to_pb).collect(),
         listed_args: decl.listed_args,
         ..Default::default()
     }
@@ -1012,7 +1019,7 @@ pub fn target_meta_from_pb(
             doc: m.doc,
             params: meta_params_from_pb(m.params)?,
             attach: m.attach.into_iter().map(attach_decl_from_pb).collect(),
-            debug: debug_decl_from_pb(m.debug.into_option())?,
+            endpoints: endpoint_decls_from_pb(m.endpoints)?,
             listed_args: m.listed_args,
         })
     })()
@@ -1036,7 +1043,7 @@ pub fn declared_target_to_pb(t: &DeclaredTarget) -> pb::DeclaredTarget {
         doc: t.doc.clone(),
         params: meta_params_to_pb(&t.params),
         attach: t.attach.iter().map(attach_decl_to_pb).collect(),
-        debug: debug_decl_to_pb(t.debug.as_ref()).into(),
+        endpoints: t.endpoints.iter().map(endpoint_decl_to_pb).collect(),
         ..Default::default()
     }
 }
@@ -1069,7 +1076,7 @@ pub fn declared_target_from_pb(t: pb::DeclaredTarget) -> anyhow::Result<Declared
             doc: t.doc,
             params: meta_params_from_pb(t.params)?,
             attach: t.attach.into_iter().map(attach_decl_from_pb).collect(),
-            debug: debug_decl_from_pb(t.debug.into_option())?,
+            endpoints: endpoint_decls_from_pb(t.endpoints)?,
         })
     })();
     decl.with_context(|| format!("decoding declared target {name:?}"))
@@ -4460,6 +4467,23 @@ mod tests {
         assert_eq!(roundtrip(&family), family);
     }
 
+    fn rich_endpoints() -> Vec<EndpointDecl> {
+        vec![
+            EndpointDecl {
+                name: "debug".into(),
+                protocol: "gdb-remote".into(),
+                port: 1234,
+                program: Some("//parser:test_bin".into()),
+            },
+            EndpointDecl {
+                name: "inspect".into(),
+                protocol: "v8-inspector".into(),
+                port: 9229,
+                program: None,
+            },
+        ]
+    }
+
     fn rich_meta() -> TargetMeta {
         let decl = MetaDecl {
             doc: Some("Run one test\n\nUncached, in your terminal.".into()),
@@ -4478,7 +4502,7 @@ mod tests {
                     ..AttachDecl::default()
                 },
             ],
-            debug: Some(("dap".into(), "port".into())),
+            endpoints: rich_endpoints(),
             listed_args: vec!["v".into()],
         };
         TargetMeta::check(&decl)
@@ -4519,7 +4543,7 @@ mod tests {
         let addr = hmodel::htaddr::parse_addr("//pkg:test_run").expect("addr");
         let base = target_meta_to_pb(&rich_meta());
         type Break = fn(&mut pb::TargetMeta);
-        let cases: [(&str, Break); 6] = [
+        let cases: [(&str, Break); 9] = [
             ("pattern", |m| {
                 m.attach[2].pattern = Some("(unclosed".into())
             }),
@@ -4531,10 +4555,13 @@ mod tests {
                     .into_iter()
                     .collect();
             }),
-            ("debug", |m| {
-                if let Some(d) = m.debug.as_option_mut() {
-                    d.port = Some("test".into());
-                }
+            ("endpoint port", |m| m.endpoints[0].port = Some(0)),
+            ("endpoint protocol", |m| {
+                m.endpoints[0].protocol = Some("GDB".into())
+            }),
+            ("endpoint shared port", |m| m.endpoints[1].port = Some(1234)),
+            ("endpoint program", |m| {
+                m.endpoints[0].program = Some("test_bin".into())
             }),
         ];
         for (what, break_it) in cases {
@@ -4570,7 +4597,7 @@ mod tests {
             doc: Some("Run one test".into()),
             params: vec![("test".into(), None), ("port".into(), Some("1".into()))],
             attach: rich_meta().to_decl().attach,
-            debug: Some(("dap".into(), "port".into())),
+            endpoints: rich_endpoints(),
             ..DeclaredTarget::default()
         };
         let wire = declared_target_to_pb(&t).encode_to_vec();
@@ -4578,6 +4605,85 @@ mod tests {
             declared_target_from_pb(pb::DeclaredTarget::decode_from_slice(&wire).expect("decode"))
                 .expect("decode");
         assert_eq!(back, t);
+    }
+
+    /// `abi_round_trips_endpoints` (I11, ED18): `TargetMeta.endpoints`
+    /// crosses on its own tag (6; `DeclaredTarget.endpoints` on 11), never on
+    /// `debug`'s reserved 4 (10), and decode runs the BUILD file's check on
+    /// it.
+    #[test]
+    fn abi_round_trips_endpoints() {
+        let addr = hmodel::htaddr::parse_addr("//parser:test_debug").expect("addr");
+        let meta = TargetMeta::check(&MetaDecl {
+            endpoints: rich_endpoints(),
+            ..MetaDecl::default()
+        })
+        .expect("valid")
+        .meta
+        .expect("declares endpoints");
+        let pbm = target_meta_to_pb(&meta);
+        let wire = pbm.encode_to_vec();
+        // Field 6, length-delimited: the first byte of the only field set.
+        assert_eq!(wire.first(), Some(&((6 << 3) | 2)), "{wire:?}");
+        let back = target_meta_from_pb(
+            Some(pb::TargetMeta::decode_from_slice(&wire).expect("decode")),
+            &addr,
+        )
+        .expect("valid")
+        .expect("declares endpoints");
+        assert_eq!(*back, meta);
+        let names: Vec<&str> = back.endpoints.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["debug", "inspect"]);
+
+        let dt = declared_target_to_pb(&DeclaredTarget {
+            name: "t".into(),
+            endpoints: rich_endpoints(),
+            ..DeclaredTarget::default()
+        });
+        let only_endpoints = pb::DeclaredTarget {
+            endpoints: dt.endpoints,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(only_endpoints.first(), Some(&((11 << 3) | 2)));
+
+        // Decode runs the check: each shape rule refuses with a typed error.
+        type Break = fn(&mut pb::TargetMeta);
+        let cases: [(&str, Break); 6] = [
+            ("port 0", |m| m.endpoints[0].port = Some(0)),
+            ("port 65536", |m| m.endpoints[0].port = Some(65536)),
+            ("negative port", |m| m.endpoints[0].port = Some(-1)),
+            ("name", |m| m.endpoints[0].name = Some("Debug".into())),
+            ("duplicate", |m| m.endpoints[1].name = Some("debug".into())),
+            ("too many", |m| {
+                m.endpoints = (0..9_i64)
+                    .map(|i| pb::EndpointDecl {
+                        name: Some(format!("e{i}")),
+                        protocol: Some("delve".into()),
+                        port: Some(2000 + i),
+                        ..Default::default()
+                    })
+                    .collect();
+            }),
+        ];
+        for (what, break_it) in cases {
+            let mut m = pbm.clone();
+            break_it(&mut m);
+            let err = target_meta_from_pb(Some(m), &addr).expect_err(what);
+            assert!(
+                err.chain()
+                    .any(|c| c.downcast_ref::<hplugin::provider::MetaError>().is_some()),
+                "{what}: {err:#}"
+            );
+        }
+        // A missing required field is a decode error naming it.
+        let mut m = pbm.clone();
+        m.endpoints[0].port = None;
+        let msg = format!(
+            "{:#}",
+            target_meta_from_pb(Some(m), &addr).expect_err("no port")
+        );
+        assert!(msg.contains("EndpointDecl.port"), "{msg}");
     }
 
     /// `DriverField.deferred` crosses; absent (an older plugin) is `false`,

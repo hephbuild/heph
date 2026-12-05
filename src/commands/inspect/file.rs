@@ -15,10 +15,8 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::progress_app::run_engine_command_out;
 use crate::engine::file_view::{failure_names_target, failure_text};
-use crate::engine::request_state::RequestState;
 use crate::engine::{
-    Engine, Explain, ExplainReason, FileTargets, FileTargetsRefused, FileView, Skipped, get_cwp,
-    get_root,
+    Explain, ExplainReason, FileTargets, FileTargetsRefused, FileView, Skipped, get_cwp, get_root,
 };
 use crate::tui::LogSink;
 
@@ -170,22 +168,6 @@ fn shell_word(arg: &str, out: &mut String) {
     out.push('\'');
 }
 
-/// What a row's debug port is when the address does not bind it: the
-/// param's default, read from the address's meta.
-async fn debug_port(engine: &Arc<Engine>, rs: &Arc<RequestState>, row: &Row) -> Option<String> {
-    let debug = row.debug.as_ref()?;
-    if let Some(v) = row.addr.args.get(debug.port.as_str()) {
-        return Some(v.clone());
-    }
-    let spec = Arc::clone(engine)
-        .get_spec(rs.clone(), &row.addr)
-        .await
-        .ok()?;
-    let meta = spec.meta.as_ref()?;
-    let default = meta.params.get(debug.port.as_str())?.default.as_ref()?;
-    Some(default.as_str().to_owned())
-}
-
 /// The package spelled as an address (`//a/b`; `//` at the root).
 fn pkg_label(pkg: &str) -> String {
     format!("//{pkg}")
@@ -193,7 +175,7 @@ fn pkg_label(pkg: &str) -> String {
 
 /// The text form: a header (without a line), one row per line, and a hint
 /// when there is none.
-fn render_text(ft: &FileTargets, ports: &[Option<String>]) -> Result<String, std::fmt::Error> {
+fn render_text(ft: &FileTargets) -> Result<String, std::fmt::Error> {
     let mut out = String::new();
     let n = ft.rows.len();
     if ft.line.is_none() {
@@ -224,7 +206,7 @@ fn render_text(ft: &FileTargets, ports: &[Option<String>]) -> Result<String, std
         .max()
         .unwrap_or(0)
         .max(24);
-    for (row, port) in ft.rows.iter().zip(ports) {
+    for row in &ft.rows {
         write!(
             out,
             "  {:<at_w$}{:<title_w$}{}",
@@ -232,11 +214,8 @@ fn render_text(ft: &FileTargets, ports: &[Option<String>]) -> Result<String, std
             row.title,
             shell_command(&row.argv)
         )?;
-        if let Some(debug) = &row.debug {
-            match port {
-                Some(port) => write!(out, "    ({} on port {port})", debug.protocol)?,
-                None => write!(out, "    ({})", debug.protocol)?,
-            }
+        for e in &row.endpoints {
+            write!(out, "    ({}: {} on port {})", e.name, e.protocol, e.port)?;
         }
         out.push('\n');
     }
@@ -366,19 +345,9 @@ async fn execute_async(
             let cancelled = || rs.ctoken().is_cancelled();
             let res = async {
                 let file = file?;
-                let ft = Arc::clone(&engine)
+                Arc::clone(&engine)
                     .file_targets(rs.clone(), &file, None, line, explain)
-                    .await?;
-                let ports = if json.enabled() {
-                    Vec::new()
-                } else {
-                    let mut ports = Vec::with_capacity(ft.rows.len());
-                    for row in &ft.rows {
-                        ports.push(debug_port(&engine, &rs, row).await);
-                    }
-                    ports
-                };
-                anyhow::Ok((ft, ports))
+                    .await
             }
             .await;
             if json.enabled()
@@ -387,11 +356,11 @@ async fn execute_async(
             {
                 crate::tui::paused!(ctx, { json.null(&cancelled) })?;
             }
-            crate::commands::errors::finalize(&ctx, &rs, res, None, |(ft, ports)| {
+            crate::commands::errors::finalize(&ctx, &rs, res, None, |ft| {
                 if json.enabled() {
                     return json.record(&FileView::from(&ft), &cancelled);
                 }
-                let mut text = render_text(&ft, &ports).context("formatting the rows")?;
+                let mut text = render_text(&ft).context("formatting the rows")?;
                 if let Some(e) = &ft.explain {
                     text.push_str(&render_explain(&ft, e).context("formatting --explain")?);
                 }

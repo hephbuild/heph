@@ -1987,13 +1987,13 @@ mod tests {
         }
 
         /// A driver option named like a target's metadata (`doc`, `params`,
-        /// `attach`, `debug`) would never reach the driver: the provider
+        /// `attach`, `endpoints`) would never reach the driver: the provider
         /// carries those beside the spec (I1). Registering such a driver
         /// fails, typed, naming the driver and the option, and registers
         /// nothing (board r1 compatibility MAJOR).
         #[tokio::test]
         async fn a_driver_option_named_like_target_metadata_is_refused() {
-            for option in ["doc", "params", "attach", "debug"] {
+            for option in ["doc", "params", "attach", "endpoints"] {
                 let (_root, mut e) = engine();
                 let err = e
                     .register_plugin("mine", |_| {

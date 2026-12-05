@@ -78,7 +78,7 @@ pub struct DeclaredTarget {
     pub transitive: Value,
     pub approval: Approval,
     /// Driver options. The keys `target()` consumes itself (`name`, `driver`,
-    /// `labels`, `transitive`, `approval`, `doc`, `params`, `attach`, `debug`)
+    /// `labels`, `transitive`, `approval`, `doc`, `params`, `attach`, `endpoints`)
     /// are rejected here — they have fields.
     pub config: HashMap<String, Value>,
     /// `target(doc = …)`, raw. This field and the three below are the
@@ -91,8 +91,9 @@ pub struct DeclaredTarget {
     pub params: Vec<(String, Option<String>)>,
     /// `target(attach = [...])`.
     pub attach: Vec<crate::provider::AttachDecl>,
-    /// `target(debug = {"protocol": …, "port": …})`, as `(protocol, port)`.
-    pub debug: Option<(String, String)>,
+    /// `target(endpoints = {name: heph.core.endpoint(…)})`, in declaration
+    /// order.
+    pub endpoints: Vec<crate::provider::EndpointDecl>,
 }
 
 impl Default for DeclaredTarget {
@@ -107,7 +108,7 @@ impl Default for DeclaredTarget {
             doc: None,
             params: Vec::new(),
             attach: Vec::new(),
-            debug: None,
+            endpoints: Vec::new(),
         }
     }
 }

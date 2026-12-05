@@ -96,7 +96,7 @@ message GetRequest {
 }
 message GetResponse {
   TargetSpec target_spec = 1;
-  // The target's `doc`, `params`, `attach` and `debug` (since 0.24.0), beside
+  // The target's `doc`, `params`, `attach` and `endpoints` (since 0.24.0), beside
   // the spec and never in it: no driver receives it (`ParseRequest` carries the
   // spec only), so none of it reaches a hash. Absent = the target declares
   // none. The host checks it at decode with the check BUILD evaluation runs,
@@ -113,10 +113,14 @@ message TargetMeta {
   // In declaration order.
   repeated MetaParam params = 2;
   repeated AttachDecl attach = 3;
-  // Absent = no debug.
-  DebugDecl debug = 4;
+  // `debug` before endpoints replaced it; never reuse, so a stale build's
+  // field is never read as an endpoint.
+  reserved 4;
+  reserved debug;
   // The address args the provider lists the target with (plugin-go's `v`).
   repeated string listed_args = 5;
+  // In declaration order; empty = none.
+  repeated EndpointDecl endpoints = 6;
 }
 
 // One declared param. `name` is required; an absent `default` makes the
@@ -139,10 +143,15 @@ message AttachDecl {
   map<string, string> bind = 4;
 }
 
-// `debug = {"protocol": …, "port": …}`. Both required.
-message DebugDecl {
-  string protocol = 1;
-  string port = 2;
+// One `endpoints` entry, `name: heph.core.endpoint(protocol, port, program =
+// ?)`. Mirrors attach::EndpointDecl. `name`, `protocol` and `port` are
+// required; `port` is signed so the host's check sees and refuses a negative
+// one. Absent `program` = none.
+message EndpointDecl {
+  string name = 1;
+  string protocol = 2;
+  int64 port = 3;
+  string program = 4;
 }
 // Mirrors provider::GetError { NotFound, Other(_) } (a oneof since 0.22.0,
 // which replaced `kind`, `message`, `diagnostic`, `path` and `context` with

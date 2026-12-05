@@ -7,7 +7,7 @@
 use crate::entry::{AttachEntry, EntryKind};
 use crate::scan::{FileSkip, PatternFailure, Scan};
 use crate::template::BindInput;
-use crate::{AttachPattern, DebugSpec};
+use crate::{AttachPattern, EndpointSpec};
 use hmodel::htaddr::{Addr, ParamValue, ParamValueRule};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -64,7 +64,8 @@ pub struct Row {
     pub cwd: PathBuf,
     pub entrypoint: bool,
     pub cached: bool,
-    pub debug: Option<DebugSpec>,
+    /// What the target serves for a client to connect to, sorted by name.
+    pub endpoints: Vec<EndpointSpec>,
 }
 
 /// Sorts rows by `(line, addr)`, file rows first, and drops later rows with

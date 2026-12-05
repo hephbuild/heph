@@ -1197,9 +1197,9 @@ fn degraded_entry(explained: &Value, name: &str) -> Value {
 const TARGET_KEYS: [&str; 9] = [
     "approval",
     "attach",
-    "debug",
     "doc",
     "driver",
+    "endpoints",
     "labels",
     "name",
     "params",
@@ -1212,8 +1212,8 @@ const EXEC_MISSING_KEYS: [&str; 10] = [
     "approval",
     "attach",
     "cmd",
-    "debug",
     "doc",
+    "endpoints",
     "env",
     "labels",
     "params",
@@ -4942,7 +4942,7 @@ fn row(lsp: &Lsp, addr: &str, title: &str, at: At) -> Row {
         cwd: lsp.root(),
         entrypoint: true,
         cached: false,
-        debug: None,
+        endpoints: Vec::new(),
     }
 }
 
@@ -4959,10 +4959,28 @@ fn test_rows(lsp: &Lsp) -> Vec<Row> {
             symbol: Arc::from("TestCharge"),
         },
     );
-    one.debug = Some(hplugin::provider::DebugSpec {
-        protocol: Arc::from("dap"),
-        port: hmodel::htaddr::ParamName::new("port").expect("param name"),
-    });
+    // Declared out of name order: rows carry them sorted, as the meta does.
+    let checked = hplugin::provider::TargetMeta::check(&hplugin::provider::MetaDecl {
+        endpoints: vec![
+            hplugin::provider::EndpointDecl {
+                name: "inspect".into(),
+                protocol: "v8-inspector".into(),
+                port: 9229,
+                program: None,
+            },
+            hplugin::provider::EndpointDecl {
+                name: "debug".into(),
+                protocol: "delve".into(),
+                port: 2345,
+                program: None,
+            },
+        ],
+        ..Default::default()
+    })
+    .expect("valid")
+    .meta
+    .expect("declares endpoints");
+    one.endpoints = checked.endpoints;
     vec![
         row(lsp, "//go/pay:test_file", "Test this file", At::File),
         one,
@@ -5069,10 +5087,16 @@ fn lsp_codelens_matches_inspect() {
         rows[1]["at"],
         json!({"kind": "symbol", "line": 3, "end_line": 3, "symbol": "TestCharge"})
     );
+    // `lsp_rows_carry_endpoints`: sorted by name, no `debug` (I8).
     assert_eq!(
-        rows[1]["debug"],
-        json!({"protocol": "dap", "port_param": "port"})
+        rows[1]["endpoints"],
+        json!([
+            {"name": "debug", "protocol": "delve", "port": 2345},
+            {"name": "inspect", "protocol": "v8-inspector", "port": 9229},
+        ])
     );
+    assert_eq!(rows[0]["endpoints"], json!([]));
+    assert!(rows[1].get("debug").is_none(), "{}", rows[1]);
     assert_eq!(
         rows[0]["argv"],
         json!(["/opt/heph/bin/heph", "run", "//go/pay:test_file"])

@@ -2810,7 +2810,12 @@ mod tests {
                 bind: [("test".to_owned(), "^{symbol}$".to_owned())].into(),
                 ..AttachDecl::default()
             }],
-            debug: Some(("dap".into(), "port".into())),
+            endpoints: vec![hplugin::provider::EndpointDecl {
+                name: "debug".into(),
+                protocol: "delve".into(),
+                port: 2345,
+                program: None,
+            }],
             listed_args: vec!["v".into()],
         })
         .expect("valid")
@@ -3472,6 +3477,15 @@ mod tests {
         assert_cycle_crossed(&err, "call_function", &cycle_path());
     }
 
+    fn gen_endpoint() -> hplugin::provider::EndpointDecl {
+        hplugin::provider::EndpointDecl {
+            name: "debug".into(),
+            protocol: "gdb-remote".into(),
+            port: 41234,
+            program: Some("//gen:bin".into()),
+        }
+    }
+
     struct EchoFn;
     #[async_trait::async_trait]
     impl PluginFn for EchoFn {
@@ -3509,7 +3523,7 @@ mod tests {
                     doc: Some("Generate\n\nThe codegen step.".into()),
                     params: vec![("port".into(), Some("41234".into()))],
                     attach: vec![hplugin::provider::AttachDecl::file("gen.go")],
-                    debug: Some(("dap".into(), "port".into())),
+                    endpoints: vec![gen_endpoint()],
                 })
                 .declare_state(DeclaredState {
                     provider: "codegen".into(),
@@ -4354,7 +4368,7 @@ mod tests {
         assert_eq!(t.doc.as_deref(), Some("Generate\n\nThe codegen step."));
         assert_eq!(t.params, [("port".to_owned(), Some("41234".to_owned()))]);
         assert_eq!(t.attach, [hplugin::provider::AttachDecl::file("gen.go")]);
-        assert_eq!(t.debug, Some(("dap".to_owned(), "port".to_owned())));
+        assert_eq!(t.endpoints, [gen_endpoint()]);
         // `transitive` crosses unparsed — the host parses it as it parses the
         // `target()` argument, so a declaration can't carry a sandbox a BUILD
         // file could not.

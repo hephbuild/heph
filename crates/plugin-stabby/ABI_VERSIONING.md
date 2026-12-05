@@ -243,14 +243,20 @@ skipped in silence.
 
 - **0.24.0** (break, wire) — attached targets. `GetResponse.meta` (2, a
   `TargetMeta`: doc, params with optional defaults, attach entries as
-  declared, debug, listed args), `ListedFacts.attach_hint` (4) and `family`
-  (5), `DeclaredTarget`'s `doc`/`params`/`attach`/`debug` (7–10) and
+  declared, listed args, and `endpoints` (6, `EndpointDecl`: name,
+  protocol, port, program)), `ListedFacts.attach_hint` (4) and `family`
+  (5), `DeclaredTarget`'s `doc`/`params`/`attach` (7–9) and `endpoints`
+  (11), and
   `SchemaField.deferred` (5), and the sync metadatum
   `PROVIDER_METHOD_ADDRESS_ARGS` (10, a `StringSet`: the provider's address
   args, which the host reads once at load and checks every address against
   at `get`; empty = none). The host rebuilds a plugin's meta as its
   declaration and checks it at decode with the check BUILD evaluation runs;
-  an invalid one fails the `get` naming the target. A break rather than a
+  an invalid one fails the `get` naming the target. `TargetMeta` field 4 and
+  `DeclaredTarget` field 10 (the pre-release `debug`, which `endpoints`
+  replaced) are reserved, never reused. `endpoint` joins the deferred kinds
+  a cdylib's decoder knows: `${endpoint:<name>}` is claimed in a deferrable
+  field and rendered at run from `RunRequest.endpoints`. A break rather than a
   patch: an old host would skip `meta` and run a family as an ordinary
   target. `MIN_PLUGIN_ABI` rises to 0.24.0 and every plugin is rebuilt —
   BREAKING for third-party plugins.

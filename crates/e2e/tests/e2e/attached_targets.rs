@@ -4,7 +4,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! Attached targets: a target's `doc`, `params`, `attach` and `debug`, over the
+//! Attached targets: a target's `doc`, `params`, `attach` and `endpoints`, over the
 //! real engine and BUILD files.
 //!
 //! What the engine does with params after `get` (I4): an address takes only
@@ -440,7 +440,7 @@ async fn outcome(e: &Arc<Engine>, addr: &str) -> anyhow::Result<CacheOutcomeKind
         .ok_or_else(|| anyhow::anyhow!("no cache outcome for {addr}"))
 }
 
-/// Editing a doc, an attach, a debug lens with its port param, or an unused
+/// Editing a doc, an attach, an endpoint, or an unused
 /// param declaration moves neither the def hash nor the cache hit (I1).
 #[tokio::test]
 async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
@@ -460,7 +460,7 @@ async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
     for extra in [
         r#", doc = "Second\n\nA body.""#,
         r#", attach = ["x.txt", heph.core.attach("x.txt", line = 1)]"#,
-        r#", params = {"port": heph.core.param(default = "2345")}, debug = {"protocol": "dap", "port": "port"}"#,
+        r#", endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 2345)}"#,
         r#", params = {"unused": heph.core.param(default = "u")}"#,
     ] {
         ws.write_build_file("p", &build(extra));
@@ -1353,7 +1353,12 @@ async fn parse_request_never_carries_meta() -> anyhow::Result<()> {
         doc: Some("Run it\n\nWith a body.".to_owned()),
         params: vec![("port".to_owned(), Some("2345".to_owned()))],
         attach: vec![hplugin::provider::AttachDecl::file("x.txt")],
-        debug: Some(("dap".to_owned(), "port".to_owned())),
+        endpoints: vec![hplugin::provider::EndpointDecl {
+            name: "debug".to_owned(),
+            protocol: "delve".to_owned(),
+            port: 2345,
+            program: None,
+        }],
         ..MetaDecl::default()
     })?
     .meta
@@ -1385,7 +1390,7 @@ async fn parse_request_never_carries_meta() -> anyhow::Result<()> {
         .map_err(|_poisoned| anyhow::anyhow!("recording lock poisoned"))?;
     assert_eq!(seen.len(), 1, "one parse");
     let target_spec = &seen[0];
-    for key in ["doc", "params", "attach", "debug"] {
+    for key in ["doc", "params", "attach", "endpoints"] {
         assert!(
             !target_spec.config.contains_key(key),
             "the driver saw `{key}` in its spec"

@@ -1,5 +1,5 @@
 //! The JSON form of a target's [`TargetMeta`] (`doc`, `params`, `attach`,
-//! `debug`), shared by `query --json`'s opt-in fields and `inspect file`'s
+//! `endpoints`), shared by `query --json`'s opt-in fields and `inspect file`'s
 //! rows, so the two print one shape (docs/ATTACH.md).
 
 use hattach::{Doc, TargetMeta};
@@ -45,8 +45,8 @@ pub struct AttachView {
     pub bind: BTreeMap<String, String>,
 }
 
-/// `debug = {...}`: the rendering `inspect file`'s rows use too.
-pub use hplugin::lsp::DebugView;
+/// One of `endpoints = {...}`: the rendering `inspect file`'s rows use too.
+pub use hplugin::lsp::EndpointView;
 
 /// `meta`'s doc, or null.
 pub fn doc(meta: Option<&TargetMeta>) -> Option<DocView> {
@@ -90,7 +90,8 @@ pub fn attach(meta: Option<&TargetMeta>) -> Vec<AttachView> {
     .unwrap_or_default()
 }
 
-/// `meta`'s debug spec, or null.
-pub fn debug(meta: Option<&TargetMeta>) -> Option<DebugView> {
-    meta.and_then(|m| m.debug.as_ref()).map(DebugView::from)
+/// `meta`'s endpoints, sorted by name; empty when it declares none.
+pub fn endpoints(meta: Option<&TargetMeta>) -> Vec<EndpointView> {
+    meta.map(|m| m.endpoints.iter().map(EndpointView::from).collect())
+        .unwrap_or_default()
 }

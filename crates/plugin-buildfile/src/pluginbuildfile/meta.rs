@@ -1,5 +1,6 @@
-//! A target's `doc`, `params`, `attach` and `debug`, as a BUILD file writes
-//! them: the `heph.core.param()` / `heph.core.attach()` values, the parsing of
+//! A target's `doc`, `params`, `attach` and `endpoints`, as a BUILD file
+//! writes them: the `heph.core.param()` / `heph.core.attach()` /
+//! `heph.core.endpoint()` values, the parsing of
 //! the four `target()` keywords into a [`MetaDecl`], and the one check every
 //! provider's metadata goes through ([`TargetMeta::check`], I11).
 //!
@@ -9,7 +10,7 @@
 use allocative::Allocative;
 use anyhow::Context;
 use hcore::htvalue;
-use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta};
+use hplugin::provider::{AttachDecl, EndpointDecl, MetaDecl, TargetMeta};
 use starlark::any::ProvidesStaticType;
 use starlark::values::dict::DictRef;
 use starlark::values::list::{ListRef, UnpackList};
@@ -194,22 +195,74 @@ pub(crate) fn attach_entries_from(v: Value<'_>) -> anyhow::Result<Vec<AttachDecl
         .collect()
 }
 
-/// `debug = {"protocol": "…", "port": "<param>"}`.
-pub(crate) fn debug_from(v: Value<'_>) -> anyhow::Result<Option<(String, String)>> {
+/// `heph.core.endpoint(protocol, port, program = ?)`: one endpoint, the
+/// value of an `endpoints` dict entry. No `dial` (ED20).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub(crate) struct Endpoint {
+    pub(crate) protocol: String,
+    pub(crate) port: i64,
+    pub(crate) program: Option<String>,
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "heph.core.endpoint(protocol = {:?}, port = {}",
+            self.protocol, self.port
+        )?;
+        if let Some(p) = &self.program {
+            write!(f, ", program = {p:?}")?;
+        }
+        f.write_str(")")
+    }
+}
+
+starlark::starlark_simple_value!(Endpoint);
+
+#[starlark_value(type = "Endpoint")]
+impl<'v> StarlarkValue<'v> for Endpoint {}
+
+/// `endpoints = {"name": heph.core.endpoint(…)}`, in declaration order; only
+/// `heph.core.endpoint` values. A relative `program` (`:bin`) is resolved
+/// against `pkg`, as a dep is.
+pub(crate) fn endpoints_from(v: Value<'_>, pkg: &str) -> anyhow::Result<Vec<EndpointDecl>> {
     if v.is_none() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let mut d = string_dict(v).context("debug must be {\"protocol\": str, \"port\": str}")?;
-    let protocol = d.remove("protocol");
-    let port = d.remove("port");
-    if let Some(k) = d.keys().next() {
-        anyhow::bail!("debug: unknown key `{k}`; the keys are `protocol` and `port`");
-    }
-    match (protocol, port) {
-        (Some(protocol), Some(port)) => Ok(Some((protocol, port))),
-        (None, _) => anyhow::bail!("debug: `protocol` is required"),
-        (_, None) => anyhow::bail!("debug: `port` is required, naming an optional param"),
-    }
+    let d = DictRef::from_value(v).ok_or_else(|| {
+        anyhow::anyhow!(
+            "endpoints must be a dict of name to `heph.core.endpoint(...)`, not {} `{v}`",
+            v.get_type()
+        )
+    })?;
+    d.iter()
+        .map(|(k, val)| {
+            let name = k
+                .unpack_str()
+                .ok_or_else(|| anyhow::anyhow!("endpoints: key `{k}` must be a string"))?;
+            let e = val.downcast_ref::<Endpoint>().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "endpoints: `{name}` must be `heph.core.endpoint(protocol = …, port = …)`, \
+                     not {} `{val}`",
+                    val.get_type()
+                )
+            })?;
+            Ok(EndpointDecl {
+                name: name.to_owned(),
+                protocol: e.protocol.clone(),
+                port: e.port,
+                program: e.program.as_deref().map(|p| resolve_program(p, pkg)),
+            })
+        })
+        .collect()
+}
+
+/// `p` made absolute against `pkg` when it parses as an address there; left
+/// as written otherwise, for the check to refuse naming it.
+pub(crate) fn resolve_program(p: &str, pkg: &str) -> String {
+    hmodel::htaddr::parse_addr_with_base(p, &hmodel::htpkg::PkgBuf::from(pkg))
+        .map_or_else(|_| p.to_owned(), |a| a.format())
 }
 
 /// The four keywords of one declaration, raw.
@@ -218,14 +271,15 @@ pub(crate) struct RawMeta {
     pub doc: Option<String>,
     pub params: Vec<(String, Option<String>)>,
     pub attach: Vec<AttachDecl>,
-    pub debug: Option<(String, String)>,
+    pub endpoints: Vec<EndpointDecl>,
 }
 
 impl RawMeta {
-    /// `target()`'s `doc`, `params`, `attach` and `debug` arguments, in that
-    /// order, each `None` when left out.
+    /// `target()`'s `doc`, `params`, `attach` and `endpoints` arguments, in
+    /// that order, each `None` when left out.
     pub(crate) fn from_values(
-        [doc, params, attach, debug]: [Option<Value<'_>>; 4],
+        [doc, params, attach, endpoints]: [Option<Value<'_>>; 4],
+        pkg: &str,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             doc: doc.map(doc_from).transpose()?.flatten(),
@@ -234,7 +288,10 @@ impl RawMeta {
                 .map(attach_entries_from)
                 .transpose()?
                 .unwrap_or_default(),
-            debug: debug.map(debug_from).transpose()?.flatten(),
+            endpoints: endpoints
+                .map(|v| endpoints_from(v, pkg))
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -250,13 +307,13 @@ pub(crate) fn check(
         doc,
         params,
         attach,
-        debug,
+        endpoints,
     } = raw;
     let decl = MetaDecl {
         doc,
         params,
         attach,
-        debug,
+        endpoints,
         // A BUILD target is listed with no args.
         listed_args: Vec::new(),
     };

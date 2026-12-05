@@ -231,7 +231,7 @@ fn inspect_spec_prints_meta() {
         serde_json::json!(["a_test.go"]),
         "{what}"
     );
-    assert_eq!(doc["debug"], serde_json::Value::Null, "{what}");
+    assert_eq!(doc["endpoints"], serde_json::json!([]), "{what}");
     assert_eq!(doc["provider"], "buildfile", "{what}");
     assert_eq!(doc["spec"]["driver"], "bash", "{what}");
     let spec = doc["spec"].to_string();

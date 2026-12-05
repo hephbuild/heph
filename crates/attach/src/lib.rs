@@ -1,4 +1,4 @@
-//! A target's metadata: `doc`, `params`, `attach` and `debug`.
+//! A target's metadata: `doc`, `params`, `attach` and `endpoints`.
 //!
 //! [`TargetMeta`] travels beside a target's spec (`GetResponse.meta`), never
 //! in it, so no driver receives it and nothing of it reaches a hash (I1). A
@@ -13,6 +13,7 @@
 //! too, owned by whoever constructs the scanner (the engine).
 
 mod doc;
+mod endpoint;
 mod entry;
 mod path;
 mod pattern;
@@ -23,7 +24,9 @@ mod scan_tests;
 mod template;
 
 pub use doc::{Doc, DocWarning, MAX_DOC_BYTES, MAX_TITLE_CHARS};
+pub use endpoint::{EndpointDecl, EndpointSpec, MAX_ENDPOINTS, MAX_PROTOCOL_LEN, is_protocol};
 pub use entry::{AttachDecl, AttachEntry, EntryKind, EntryRule, InvalidAttachEntry};
+pub use hmodel::endpoint::{EndpointName, InvalidEndpointName};
 pub use path::{AttachGlob, InvalidAttachPath, PathRule};
 pub use pattern::{AttachPattern, InvalidAttachPattern, MAX_PATTERN_LEN, PatternRule};
 pub use rows::{
@@ -37,22 +40,20 @@ pub use scan::{
 pub use template::{BindInput, BindTemplate, InvalidBindTemplate, Part, TemplateRule};
 
 use hmodel::htaddr::{
-    Addr, InvalidParamName, InvalidParamValue, MAX_PARAMS, ParamName, ParamValue,
+    Addr, InvalidParamName, InvalidParamValue, MAX_PARAMS, ParamName, ParamValue, parse_addr,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 /// The declaration keywords that are a target's metadata: carried beside
 /// its spec and never handed to a driver (I1). No driver may declare an
 /// option by one of these names, since it would never receive it; the engine
 /// refuses such a driver when its plugin registers.
-pub const META_KEYS: [&str; 4] = ["doc", "params", "attach", "debug"];
+pub const META_KEYS: [&str; 4] = ["doc", "params", "attach", "endpoints"];
 
 /// The most `attach` entries one target may declare.
 pub const MAX_ATTACH_ENTRIES: usize = 32;
-
-/// The longest `debug.protocol`: `[a-z0-9-]{1,32}`.
-pub const MAX_PROTOCOL_LEN: usize = 32;
 
 /// A declared param.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -68,16 +69,6 @@ impl ParamDecl {
     }
 }
 
-/// `debug = {"protocol": …, "port": …}`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct DebugSpec {
-    /// Carried unread (I10): the client maps it to an attach configuration.
-    pub protocol: Arc<str>,
-    /// The optional param that sets the port; its default is the port a CLI
-    /// user gets.
-    pub port: ParamName,
-}
-
 /// What a target declares, as declared, before any check.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetaDecl {
@@ -85,8 +76,8 @@ pub struct MetaDecl {
     /// Name to default, in declaration order.
     pub params: Vec<(String, Option<String>)>,
     pub attach: Vec<AttachDecl>,
-    /// `(protocol, port)`.
-    pub debug: Option<(String, String)>,
+    /// In declaration order. Empty is none declared, as for `params`.
+    pub endpoints: Vec<EndpointDecl>,
     /// The address args the provider lists the target with (plugin-go's `v`).
     /// A param may not share a name with one (I3).
     pub listed_args: Vec<String>,
@@ -98,7 +89,8 @@ pub struct TargetMeta {
     pub doc: Option<Doc>,
     pub params: BTreeMap<ParamName, ParamDecl>,
     pub attach: Vec<AttachEntry>,
-    pub debug: Option<DebugSpec>,
+    /// Sorted by name, names and default ports distinct.
+    pub endpoints: Vec<EndpointSpec>,
     /// The address args the provider lists the target with, disjoint from
     /// `params`.
     pub listed_args: BTreeSet<Arc<str>>,
@@ -135,18 +127,34 @@ pub enum MetaError {
     BindUndeclared { key: String },
     #[error("attach: bind `{key}` is an arg the target is listed with, which a bind cannot set")]
     BindListedArg { key: String },
+    #[error("endpoints: {0}")]
+    EndpointName(InvalidEndpointName),
+    #[error("{0} endpoints declared; at most {MAX_ENDPOINTS} are allowed")]
+    TooManyEndpoints(usize),
+    #[error("endpoint `{0}` is declared twice")]
+    DuplicateEndpoint(String),
     #[error(
-        "debug: protocol `{}` must be 1 to {MAX_PROTOCOL_LEN} lowercase letters, digits or `-`",
-        .0.escape_debug()
+        "endpoint `{name}`: protocol `{}` must be 1 to {MAX_PROTOCOL_LEN} lowercase letters, \
+         digits or `-`",
+        .protocol.escape_debug()
     )]
-    DebugProtocol(String),
-    #[error("debug: port `{0}` is not a declared param")]
-    DebugPortUndeclared(String),
+    EndpointProtocol { name: String, protocol: String },
+    #[error("endpoint `{name}`: port {port} is not a port; it must be 1 to 65535")]
+    EndpointPort { name: String, port: i64 },
     #[error(
-        "debug: port `{0}` is a required param; it must have a default, which is the port a \
-         CLI user gets"
+        "endpoints `{first}` and `{second}` both default to port {port}; each endpoint needs its \
+         own, or two of them would bind the same one"
     )]
-    DebugPortRequired(String),
+    EndpointPortShared {
+        first: String,
+        second: String,
+        port: u16,
+    },
+    #[error(
+        "endpoint `{name}`: program `{}` is not a target address, e.g. `//pkg:bin`",
+        .program.escape_debug()
+    )]
+    EndpointProgram { name: String, program: String },
 }
 
 // By hand, not `#[from]`: that would also make the inner error the source.
@@ -162,11 +170,51 @@ impl From<InvalidAttachEntry> for MetaError {
     }
 }
 
+impl From<InvalidEndpointName> for MetaError {
+    fn from(e: InvalidEndpointName) -> Self {
+        Self::EndpointName(e)
+    }
+}
+
+/// One endpoint's own checks: its name, protocol, port and program.
+fn check_endpoint(decl: &EndpointDecl) -> Result<EndpointSpec, MetaError> {
+    let name = EndpointName::new(&decl.name)?;
+    if !is_protocol(&decl.protocol) {
+        return Err(MetaError::EndpointProtocol {
+            name: decl.name.clone(),
+            protocol: decl.protocol.clone(),
+        });
+    }
+    let port = u16::try_from(decl.port)
+        .ok()
+        .and_then(NonZeroU16::new)
+        .ok_or_else(|| MetaError::EndpointPort {
+            name: decl.name.clone(),
+            port: decl.port,
+        })?;
+    let program = decl
+        .program
+        .as_deref()
+        .map(|p| {
+            parse_addr(p).map_err(|_not_an_addr| MetaError::EndpointProgram {
+                name: decl.name.clone(),
+                program: p.to_owned(),
+            })
+        })
+        .transpose()?;
+    Ok(EndpointSpec {
+        name,
+        protocol: decl.protocol.as_str().into(),
+        port,
+        program,
+    })
+}
+
 /// A checked declaration and what normalizing its doc changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Checked {
     /// `None` when nothing is declared: no doc, no params, no attach, no
-    /// debug. The common target carries no metadata and costs one `None`.
+    /// endpoints. The common target carries no metadata and costs one `None`.
     pub meta: Option<TargetMeta>,
     pub warnings: Vec<DocWarning>,
 }
@@ -181,7 +229,10 @@ impl TargetMeta {
             .doc
             .as_deref()
             .and_then(|d| Doc::normalize(d, &mut warnings));
-        if doc.is_none() && decl.params.is_empty() && decl.attach.is_empty() && decl.debug.is_none()
+        if doc.is_none()
+            && decl.params.is_empty()
+            && decl.attach.is_empty()
+            && decl.endpoints.is_empty()
         {
             return Ok(Checked {
                 meta: None,
@@ -214,31 +265,20 @@ impl TargetMeta {
             .iter()
             .map(AttachEntry::new)
             .collect::<Result<Vec<_>, _>>()?;
-        let debug = decl
-            .debug
-            .as_ref()
-            .map(|(protocol, port)| -> Result<DebugSpec, MetaError> {
-                if protocol.is_empty()
-                    || protocol.len() > MAX_PROTOCOL_LEN
-                    || !protocol
-                        .bytes()
-                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-                {
-                    return Err(MetaError::DebugProtocol(protocol.clone()));
-                }
-                let port = ParamName::new(port)
-                    .map_err(|_not_a_name| MetaError::DebugPortUndeclared(port.clone()))?;
-                Ok(DebugSpec {
-                    protocol: protocol.as_str().into(),
-                    port,
-                })
-            })
-            .transpose()?;
+        if decl.endpoints.len() > MAX_ENDPOINTS {
+            return Err(MetaError::TooManyEndpoints(decl.endpoints.len()));
+        }
+        let mut endpoints = decl
+            .endpoints
+            .iter()
+            .map(check_endpoint)
+            .collect::<Result<Vec<_>, _>>()?;
+        endpoints.sort_by(|a, b| a.name.cmp(&b.name));
         let meta = TargetMeta {
             doc,
             params,
             attach,
-            debug,
+            endpoints,
             listed_args: decl.listed_args.iter().map(|a| a.as_str().into()).collect(),
         };
         meta.validate()?;
@@ -249,7 +289,7 @@ impl TargetMeta {
     }
 
     /// The checks across fields: params disjoint from the listed args, every
-    /// bind key a declared param, `debug.port` a declared optional param.
+    /// bind key a declared param, endpoint names and default ports distinct.
     pub fn validate(&self) -> Result<(), MetaError> {
         if self.params.len() > MAX_PARAMS {
             return Err(MetaError::TooManyParams(self.params.len()));
@@ -276,17 +316,25 @@ impl TargetMeta {
                 });
             }
         }
-        if let Some(debug) = &self.debug {
-            match self.params.get(&debug.port) {
-                None => {
-                    return Err(MetaError::DebugPortUndeclared(
-                        debug.port.as_str().to_owned(),
-                    ));
-                }
-                Some(p) if p.is_required() => {
-                    return Err(MetaError::DebugPortRequired(debug.port.as_str().to_owned()));
-                }
-                Some(_) => {}
+        if self.endpoints.len() > MAX_ENDPOINTS {
+            return Err(MetaError::TooManyEndpoints(self.endpoints.len()));
+        }
+        // Sorted by name: a duplicate is adjacent.
+        if let Some([a, _]) = self
+            .endpoints
+            .windows(2)
+            .find(|w| matches!(w, [a, b] if a.name == b.name))
+        {
+            return Err(MetaError::DuplicateEndpoint(a.name.as_str().to_owned()));
+        }
+        // At most 8: the pairs are cheaper than a set.
+        for (i, a) in self.endpoints.iter().enumerate() {
+            if let Some(b) = self.endpoints.iter().skip(i + 1).find(|b| b.port == a.port) {
+                return Err(MetaError::EndpointPortShared {
+                    first: a.name.as_str().to_owned(),
+                    second: b.name.as_str().to_owned(),
+                    port: a.port.get(),
+                });
             }
         }
         Ok(())
@@ -338,10 +386,7 @@ impl TargetMeta {
                 })
                 .collect(),
             attach: self.attach.iter().map(AttachEntry::to_decl).collect(),
-            debug: self
-                .debug
-                .as_ref()
-                .map(|d| (d.protocol.to_string(), d.port.as_str().to_owned())),
+            endpoints: self.endpoints.iter().map(EndpointSpec::to_decl).collect(),
             listed_args: self.listed_args.iter().map(|a| a.to_string()).collect(),
         }
     }
@@ -395,38 +440,135 @@ mod tests {
         TargetMeta::check(&decl).map(|c| c.meta.expect("declares something"))
     }
 
-    /// `debug_port_must_be_optional_param`.
-    #[test]
-    fn debug_port_must_be_optional_param() {
-        let d = |port: &str| MetaDecl {
-            params: params(&[("test", None), ("port", Some("2345"))]),
-            debug: Some(("delve".into(), port.into())),
-            ..MetaDecl::default()
-        };
-        let ok = meta(d("port")).expect("an optional port");
-        assert_eq!(
-            ok.debug.map(|d| d.port.as_str().to_owned()),
-            Some("port".into())
-        );
-        assert_eq!(
-            meta(d("test")),
-            Err(MetaError::DebugPortRequired("test".into()))
-        );
-        assert_eq!(
-            meta(d("nope")),
-            Err(MetaError::DebugPortUndeclared("nope".into()))
-        );
-        assert_eq!(
-            meta(d("Not-A-Name")),
-            Err(MetaError::DebugPortUndeclared("Not-A-Name".into()))
-        );
-        for bad in ["", "Delve", "dl ve", &"a".repeat(33)] {
-            let decl = MetaDecl {
-                debug: Some((bad.into(), "port".into())),
-                ..d("port")
-            };
-            assert_eq!(meta(decl), Err(MetaError::DebugProtocol(bad.into())));
+    fn endpoint(name: &str, protocol: &str, port: i64) -> EndpointDecl {
+        EndpointDecl {
+            name: name.into(),
+            protocol: protocol.into(),
+            port,
+            program: None,
         }
+    }
+
+    fn endpoints(e: Vec<EndpointDecl>) -> Result<TargetMeta, MetaError> {
+        meta(MetaDecl {
+            endpoints: e,
+            ..MetaDecl::default()
+        })
+    }
+
+    /// `endpoint_meta_checked`: every shape check on an endpoint, the one
+    /// BUILD evaluation and ABI decode both run (I11).
+    #[test]
+    fn endpoint_meta_checked() {
+        let one = |e: EndpointDecl| endpoints(vec![e]);
+
+        // Protocol: 1 to 32 of `[a-z0-9-]`.
+        for ok in ["d", "gdb-remote", "v8-inspector", &"a".repeat(32)] {
+            one(endpoint("debug", ok, 2345)).expect(ok);
+        }
+        for bad in ["", &"a".repeat(33), "Delve", "gdb_remote", "dl ve", "dé"] {
+            assert_eq!(
+                one(endpoint("debug", bad, 2345)),
+                Err(MetaError::EndpointProtocol {
+                    name: "debug".into(),
+                    protocol: bad.into()
+                }),
+                "{bad:?}"
+            );
+        }
+
+        // Name: `[a-z][a-z0-9_]{0,31}`.
+        for ok in ["d", &format!("d{}", "_".repeat(31))] {
+            one(endpoint(ok, "delve", 2345)).expect(ok);
+        }
+        for bad in ["", "Debug", "1d", "_d", "de-bug", &"d".repeat(33)] {
+            assert_eq!(
+                one(endpoint(bad, "delve", 2345)),
+                Err(MetaError::EndpointName(InvalidEndpointName {
+                    name: bad.into()
+                })),
+                "{bad:?}"
+            );
+        }
+
+        // Port: 1 to 65535. (A bool or a string never reaches a decl: the
+        // builder's `port: int` refuses it, `endpoint_builder_typed`.)
+        for ok in [1, 2345, 65535] {
+            let m = one(endpoint("debug", "delve", ok)).expect("a port");
+            assert_eq!(i64::from(m.endpoints[0].port.get()), ok);
+        }
+        for bad in [0, 65536, -1, i64::MIN, i64::MAX] {
+            assert_eq!(
+                one(endpoint("debug", "delve", bad)),
+                Err(MetaError::EndpointPort {
+                    name: "debug".into(),
+                    port: bad
+                }),
+                "{bad}"
+            );
+        }
+
+        // Count: 8, not 9.
+        let n = |count: i64| -> Vec<EndpointDecl> {
+            (0..count)
+                .map(|i| endpoint(&format!("e{i}"), "delve", 2000 + i))
+                .collect()
+        };
+        assert_eq!(endpoints(n(8)).expect("8").endpoints.len(), MAX_ENDPOINTS);
+        assert_eq!(endpoints(n(9)), Err(MetaError::TooManyEndpoints(9)));
+
+        // Distinct names and distinct default ports; sorted by name.
+        assert_eq!(
+            endpoints(vec![
+                endpoint("debug", "delve", 1),
+                endpoint("debug", "gdb-remote", 2)
+            ]),
+            Err(MetaError::DuplicateEndpoint("debug".into()))
+        );
+        assert_eq!(
+            endpoints(vec![
+                endpoint("zz", "delve", 1234),
+                endpoint("aa", "gdb-remote", 1234)
+            ]),
+            Err(MetaError::EndpointPortShared {
+                first: "aa".into(),
+                second: "zz".into(),
+                port: 1234
+            })
+        );
+        let sorted =
+            endpoints(vec![endpoint("zz", "delve", 1), endpoint("aa", "delve", 2)]).expect("ok");
+        let names: Vec<&str> = sorted.endpoints.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["aa", "zz"]);
+
+        // Program: an absolute target address.
+        let with_program = |p: &str| {
+            one(EndpointDecl {
+                program: Some(p.into()),
+                ..endpoint("debug", "gdb-remote", 1234)
+            })
+        };
+        let m = with_program("//parser:test_bin").expect("an address");
+        assert_eq!(
+            m.endpoints[0].program.as_ref().map(Addr::format).as_deref(),
+            Some("//parser:test_bin")
+        );
+        for bad in ["", "parser/test_bin", "//parser:", "not an address"] {
+            assert_eq!(
+                with_program(bad),
+                Err(MetaError::EndpointProgram {
+                    name: "debug".into(),
+                    program: bad.into()
+                }),
+                "{bad:?}"
+            );
+        }
+
+        // `endpoints = {}` is none declared, as `params = {}` is.
+        assert_eq!(
+            TargetMeta::check(&MetaDecl::default()).expect("ok").meta,
+            None
+        );
     }
 
     /// The validation half of `bind_templates` that needs the target: a key
@@ -598,7 +740,13 @@ mod tests {
                     ..AttachDecl::default()
                 },
             ],
-            debug: Some(("dap".into(), "port".into())),
+            endpoints: vec![
+                EndpointDecl {
+                    program: Some("//parser:test_bin".into()),
+                    ..endpoint("debug", "gdb-remote", 1234)
+                },
+                endpoint("inspect", "v8-inspector", 9229),
+            ],
             listed_args: vec!["v".into()],
         })
         .expect("ok");
