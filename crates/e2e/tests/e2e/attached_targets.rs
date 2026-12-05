@@ -482,10 +482,11 @@ async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
 
 /// The fixture's def hashes, computed on origin/master 5c8ec15ea (before
 /// attached targets) with the same BUILD file, engine and drivers, less `h`'s
-/// `params`. Equal means the per-field schema flag, the params walk and the
-/// metadata moved no def hash of a target that declares no params, and that
-/// declaring the param an address arg now needs (`h`'s `goos`, which its url
-/// renders from the address) moved none either.
+/// `params` and with its url then written `…/tool_{goos}.sh` (the `{arg}`
+/// form `http_fetch` rendered from the address). Equal means the per-field
+/// schema flag, the params walk and the metadata moved no def hash of a
+/// target that declares no params, and that moving `h` onto a declared
+/// `goos` param read as `${param:goos}` moved none either.
 const FIXTURE: &str = r#"
 target(name = "b", driver = "bash", run = "echo a > $OUT", out = "o.txt")
 target(
@@ -496,7 +497,7 @@ target(
     env = {"A": "b"},
 )
 target(name = "d", driver = "bash", run = "cat $SRC > $OUT", deps = [":b"], out = "d.txt")
-target(name = "h", driver = "http_fetch", url = "http://127.0.0.1:1/tool_{goos}.sh",
+target(name = "h", driver = "http_fetch", url = "http://127.0.0.1:1/tool_${param:goos}.sh",
     params = {"goos": heph.core.param()})
 "#;
 
@@ -526,16 +527,17 @@ async fn existing_def_hashes_unchanged() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `${param:…}` form of [`FIXTURE`]'s `h`: the same download, with the
-/// platform a declared param rather than an arg the driver reads.
+/// [`FIXTURE`]'s `h` under another name: a download whose platform is a
+/// declared param.
 const HTTP_FETCH_PARAM: &str = r#"
 target(name = "hp", driver = "http_fetch", url = "http://127.0.0.1:1/tool_${param:goos}.sh",
     params = {"goos": heph.core.param()})
 "#;
 
-/// Moving an `http_fetch` from `{goos}` to a declared param keeps its def
-/// hash: the url renders to the same string either way, and the def hashes
-/// that string. What changes is what the address may carry.
+/// An `http_fetch` that took its platform as `{goos}` (pinned at 5c8ec15ea)
+/// keeps its def hash on `${param:goos}`: the host substitutes the bound value
+/// into the same url the driver once rendered, and the def hashes that
+/// string. What changes is what the address may carry.
 #[tokio::test]
 async fn http_fetch_param_form_keeps_the_def_hash() -> anyhow::Result<()> {
     let ws = Workspace::new();

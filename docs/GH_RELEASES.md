@@ -75,8 +75,8 @@ heph inspect spec //third_party/gh:gh_archive      # one target's driver and con
 
 The URL is `{server_url}/{repo}/releases/download/{tag}/{asset}`. The tag is
 percent-encoded per `/`-separated segment, keeping its `/`s (GitHub's own
-download URLs do); the asset is one encoded segment. Braces are escaped, so
-`http_fetch` does not read them as `{arg}` placeholders.
+download URLs do); the asset is one encoded segment. `http_fetch` takes the
+URL as written.
 
 Fetching, verification and caching are `http_fetch`'s (see its driver docs).
 The extracted tree's cache key comes from the archive's content through the
@@ -229,9 +229,8 @@ call fails, with a message listing the cells (leave `default` out to evaluate
 the file anywhere). A consumer of `TOOL.default` has this machine's address in
 its config, so its cache key moves with the machine.
 
-The asset name is not templated: a `${param:goos}` in an `http_fetch` url (or
-the older `{goos}` placeholder) takes one `sha256` for every platform, so it
-cannot pin a per-platform asset.
+The asset name is not templated: a `${param:goos}` in an `http_fetch` url
+takes one `sha256` for every platform, so it cannot pin a per-platform asset.
 
 ## Troubleshooting
 

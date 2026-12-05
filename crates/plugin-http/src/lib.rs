@@ -3,7 +3,6 @@
 #![cfg_attr(
     test,
     expect(
-        clippy::assertions_on_result_states,
         clippy::let_underscore_must_use,
         reason = "restriction/style lints scoped to production code; tests are exempt"
     )
