@@ -682,10 +682,11 @@ impl Engine {
     /// itself and, when FUSE is mounted, the mount-side and backing-side
     /// directories the bridge redirects it to.
     pub(crate) fn sandbox_roots(&self, sandbox_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut roots = vec![sandbox_dir.to_path_buf()];
-        if let Some(rel) = self.fuse_rel(sandbox_dir) {
-            roots.push(self.fuse.lower.join(rel));
-            roots.push(self.fuse.upper.join(rel));
+        let paths = self.sandbox_paths(sandbox_dir);
+        let mut roots = vec![paths.plain];
+        if let Some(upper) = paths.upper {
+            roots.push(paths.lower);
+            roots.push(upper);
         }
         roots
     }
@@ -694,8 +695,7 @@ impl Engine {
     /// is mounted: what the FUSE bridge's cleanup job removes after a passing
     /// run, and what a failed run's reclaim removes beside the plain one.
     pub(crate) fn fuse_upper(&self, sandbox_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-        self.fuse_rel(sandbox_dir)
-            .map(|rel| self.fuse.upper.join(rel))
+        self.sandbox_paths(sandbox_dir).upper
     }
 
     /// Where a kept sandbox's files are on disk, for the failure box: the
@@ -706,11 +706,25 @@ impl Engine {
             .unwrap_or_else(|| sandbox_dir.to_path_buf())
     }
 
-    /// `sandbox_dir` relative to the plain sandbox root, when FUSE is mounted
-    /// and the bridge redirects the run.
-    fn fuse_rel<'a>(&self, sandbox_dir: &'a std::path::Path) -> Option<&'a std::path::Path> {
-        self.fuse.mount.as_ref()?;
-        sandbox_dir.strip_prefix(self.home.join("sandbox")).ok()
+    /// The plain, lower and upper paths of the sandbox leased at
+    /// `sandbox_dir`: the bridge's own mapping (ED17), redirected only when
+    /// FUSE is mounted.
+    pub(crate) fn sandbox_paths(
+        &self,
+        sandbox_dir: &std::path::Path,
+    ) -> hdriver_bridge::sandbox_paths::SandboxPaths {
+        let plain_root = self.home.join("sandbox");
+        hdriver_bridge::sandbox_paths::sandbox_paths(
+            sandbox_dir,
+            self.fuse
+                .mount
+                .as_ref()
+                .map(|_| hdriver_bridge::sandbox_paths::FuseDirs {
+                    plain_root: &plain_root,
+                    lower: &self.fuse.lower,
+                    upper: &self.fuse.upper,
+                }),
+        )
     }
 
     /// The one sandbox block every run goes through, a build's
