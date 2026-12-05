@@ -139,6 +139,11 @@ pub struct RunArgs {
     /// The path is then known before the run (a debugger's client names the ID). An ID a live run of the same target holds is refused (exit 1): pick a fresh one. See docs/ENTRYPOINTS.md.
     #[arg(long = "invocation", value_name = "ID")]
     pub invocation: Option<crate::engine::InvocationId>,
+    /// Bind an endpoint of the one entrypoint being run to a port (repeatable): `--endpoint debug=41234`
+    ///
+    /// What `${endpoint:<name>}` renders, as `127.0.0.1:<port>`; an endpoint not named keeps its declared default. The port is ASCII decimal, 1 to 65535, with no sign or leading zero. See docs/ENTRYPOINTS.md.
+    #[arg(long = "endpoint", value_name = "NAME=PORT")]
+    pub endpoint: Vec<EndpointPort>,
     /// Force execution, ignoring any cached result
     ///
     /// Every target the selector matches, wherever the run reaches it; other dependencies still come from cache.
@@ -315,6 +320,17 @@ pub(crate) fn selection(
             crate::htquery::format(&m)
         );
     }
+    if let Some(first) = args.endpoint.first() {
+        if !matches!(m, Matcher::Addr(_)) {
+            anyhow::bail!(
+                "--endpoint {} binds an endpoint of the one entrypoint being run, and `{}` is a \
+                 selection; name one address",
+                first.name,
+                crate::htquery::format(&m)
+            );
+        }
+        endpoint_overrides(&args.endpoint)?;
+    }
     if args.param.is_empty() {
         return Ok((shell, m));
     }
@@ -332,6 +348,65 @@ pub(crate) fn selection(
         other => other,
     };
     Ok((shell, Matcher::Addr(bound)))
+}
+
+/// One `--endpoint <name>=<port>`: a well-formed endpoint name and a port
+/// in strict ASCII decimal, 1..=65535, with no sign, space, separator or
+/// leading zero. Checked as the flag parses, so clap refuses a malformed one
+/// before anything resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointPort {
+    pub name: hmodel::endpoint::EndpointName,
+    pub port: std::num::NonZeroU16,
+}
+
+impl std::str::FromStr for EndpointPort {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some((name, port)) = s.split_once('=') else {
+            return Err(format!(
+                "`{}` is not NAME=PORT (`--endpoint debug=41234`)",
+                s.escape_debug()
+            ));
+        };
+        let name = hmodel::endpoint::EndpointName::new(name).map_err(|e| e.to_string())?;
+        let port = parse_port(port).ok_or_else(|| {
+            format!(
+                "`{}` is not a port: a port is ASCII decimal from 1 to 65535, with no sign, \
+                 space, separator or leading zero",
+                port.escape_debug()
+            )
+        })?;
+        Ok(Self { name, port })
+    }
+}
+
+/// `s` as a port, read strictly: `[1-9][0-9]{0,4}` and at most 65535. `u16`'s
+/// own parse takes a leading `+` and zeros, which a port written by a client
+/// never has.
+fn parse_port(s: &str) -> Option<std::num::NonZeroU16> {
+    let b = s.as_bytes();
+    if !(1..=5).contains(&b.len()) || b.first() == Some(&b'0') || !b.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    s.parse::<u16>().ok().and_then(std::num::NonZeroU16::new)
+}
+
+/// The ports `--endpoint` names, refusing a name given twice: neither is
+/// chosen over the other.
+fn endpoint_overrides(flags: &[EndpointPort]) -> anyhow::Result<hplugin::driver::EndpointBinding> {
+    let mut binding = hplugin::driver::EndpointBinding::default();
+    for EndpointPort { name, port } in flags {
+        if let Some(first) = binding.insert(name.clone(), *port) {
+            anyhow::bail!(
+                "--endpoint {name} is given twice ({first} and {port}): give each endpoint one \
+                 port"
+            );
+        }
+    }
+    Ok(binding)
 }
 
 /// A `--param` whose key the address already binds to another value (D13):
@@ -470,6 +545,20 @@ fn announce_mode(mode: TerminalMode, reason: ModeReason) {
         tracing::warn!(
             "the driver of this entrypoint offers no PTY; it runs on heph's own fds instead"
         );
+    }
+}
+
+/// What an entrypoint's run bound, said as it starts: one line per endpoint
+/// and, with `--invocation`, where the invocation's sandbox is. The lines are
+/// for people and for checking a `--prepare` prediction, **not a parsing
+/// contract** (EP8): a client knows the ports and the ID because it chose
+/// them, and reads paths from `--prepare --json`.
+fn announce_start(started: &crate::engine::InvocationStarted) {
+    for e in &started.endpoints {
+        tracing::info!("endpoint {} ({}) at {}", e.name, e.protocol, e.address);
+    }
+    if let Some(id) = &started.invocation {
+        tracing::info!("invocation {id} in {}", started.sandbox.display());
     }
 }
 
@@ -950,6 +1039,22 @@ impl RunApp {
             // session, when another terminal could find it.
             req = req.with_invocation(id, ctx.session().public_id());
         }
+        // Refused at `selection` when a name repeats, so this cannot fail.
+        req = req.with_endpoints(endpoint_overrides(&self.args.endpoint)?);
+        // What the run bound, handed over by the engine as the target starts
+        // and printed by the wrapper below once the TUI is down, so the lines
+        // never draw over it. Not under `--raw`, which promises the target's
+        // output and nothing else.
+        let started: Arc<std::sync::Mutex<Option<crate::engine::InvocationStarted>>> =
+            Arc::default();
+        if !raw {
+            req = req.with_on_start(crate::engine::InvocationStartHook::new({
+                let started = Arc::clone(&started);
+                move |s: &crate::engine::InvocationStarted| {
+                    *started.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+                }
+            }));
+        }
         let mut req = req
             .with_args(self.args.args)
             .with_shell(shell)
@@ -1001,11 +1106,16 @@ impl RunApp {
         let pause: InteractiveWrapper = Arc::new(move |inner| {
             let pauser = pauser.clone();
             let session = Arc::clone(&session);
+            let started = Arc::clone(&started);
             Box::pin(async move {
                 let guard = match &pauser {
                     Some(p) => Some(p.pause_for(tui::PauseFor::Output).await),
                     None => None,
                 };
+                let started = started.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(started) = started {
+                    announce_start(&started);
+                }
                 let _quiet = hengine::engine::diag::global().suppress_stall();
                 // The tool holds the fds itself and is never logged (R22):
                 // there is no tail for a box to leave out.
@@ -1333,6 +1443,14 @@ impl App for RunApp {
             anyhow::bail!(
                 "--invocation {id} names the sandbox of an entrypoint's run (`entrypoint = \
                  True`), and {} is not one: drop --invocation",
+                self.selection(),
+            );
+        }
+        if let Some(first) = self.args.endpoint.first() {
+            anyhow::bail!(
+                "--endpoint {} binds an endpoint of an entrypoint's run (`entrypoint = True`), \
+                 and {} is not one: drop --endpoint",
+                first.name,
                 self.selection(),
             );
         }
@@ -1838,6 +1956,69 @@ mod tests {
         let args = try_parse(&["//p:t", "--", "--invocation", "x"]).expect("parse");
         assert!(args.invocation.is_none());
         assert_eq!(args.args, ["--invocation", "x"]);
+    }
+
+    /// `--endpoint NAME=PORT` parses strictly (EP8): the port is ASCII
+    /// decimal 1..=65535 with no sign, space, separator or leading zero, the
+    /// name an endpoint name, and exactly one `=` between them. A name given
+    /// twice, or the flag with a selection, is refused before anything
+    /// resolves.
+    #[test]
+    fn run_endpoint_flag() {
+        let try_parse = |argv: &[&str]| {
+            Cli::try_parse_from(std::iter::once("run").chain(argv.iter().copied())).map(|c| c.run)
+        };
+        for (ok, port) in [("debug=1", 1), ("debug=65535", 65535), ("a_1=41234", 41234)] {
+            let args = try_parse(&["//p:t", "--endpoint", ok])
+                .unwrap_or_else(|e| panic!("{ok:?} refused: {e}"));
+            let [EndpointPort { port: got, .. }] = &args.endpoint[..] else {
+                panic!("{ok:?}: {:?}", args.endpoint);
+            };
+            assert_eq!(got.get(), port, "{ok:?}");
+        }
+        for bad in [
+            "debug=0",
+            "debug=65536",
+            "debug=99999999999999999999",
+            "debug=+1",
+            "debug=-1",
+            "debug=01",
+            "debug= 1",
+            "debug=1 ",
+            "debug=0x10",
+            "debug=1_000",
+            "debug=1,000",
+            "debug=١٢٣",
+            "debug=",
+            "=1",
+            "debug=1=2",
+            "debug",
+            "Debug=1",
+            "1debug=1",
+            "",
+        ] {
+            assert!(
+                try_parse(&["//p:t", "--endpoint", bad]).is_err(),
+                "{bad:?} accepted by the flag"
+            );
+        }
+        let base = PkgBuf::from("");
+        let twice = try_parse(&["//p:t", "--endpoint", "a=1", "--endpoint", "a=2"]).expect("parse");
+        let err = format!("{:#}", selection(&twice, &base).expect_err("twice"));
+        assert!(
+            err.contains("--endpoint a is given twice (1 and 2)"),
+            "{err}"
+        );
+        let two = try_parse(&["//p:t", "--endpoint", "a=1", "--endpoint", "b=2"]).expect("parse");
+        selection(&two, &base).expect("two names");
+        for sel in [["-e", "//p:a || //p:b"], ["-e", "//p/..."]] {
+            let mut argv = sel.to_vec();
+            argv.extend(["--endpoint", "a=1", "--dangerously-allow-all"]);
+            let args = try_parse(&argv).expect("parse");
+            let err = format!("{:#}", selection(&args, &base).expect_err("selection"));
+            assert!(err.contains("--endpoint a binds an endpoint"), "{err}");
+            assert!(err.contains("is a selection; name one address"), "{err}");
+        }
     }
 
     /// `--shell`, `--cat-out`, `--list-out` and `--raw` want stdout or the

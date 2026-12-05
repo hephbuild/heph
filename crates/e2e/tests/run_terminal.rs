@@ -153,6 +153,7 @@ fn raw_refused_with_shell() {
         dangerously_allow_all: false,
         param: Vec::new(),
         invocation: None,
+        endpoint: Vec::new(),
         force: false,
         shell: Some(String::new()),
         cat_out: false,
