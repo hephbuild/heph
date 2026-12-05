@@ -9,21 +9,24 @@
 //! referenced, `${endpoint:…}` reaches no field that shapes the graph, and
 //! `program` is a single-output dep. At run (EP1, EP5, EP8): what
 //! `--endpoint` binds reaches the target and nothing else, and the run says
-//! what it bound as it starts.
+//! what it bound as it starts. Prepare (ED14, ED17): builds the closure,
+//! takes no lock and creates no sandbox, and predicts the paths the run with
+//! the same ID uses, live run or not.
 
 use crate::common::Workspace;
 use anyhow::Context as _;
-use hcore::events::{BoundEndpoint, BuildEventKind};
+use hcore::events::{BoundEndpoint, BuildEventKind, CacheOutcomeKind};
 use hcore::process::Exit;
 use heph::engine::{
     Engine, InvocationId, InvocationStartHook, InvocationStarted, InvokeOutcome, InvokeRequest,
+    PrepareRequest, PreparedInvocation,
 };
 use heph::htaddr::parse_addr;
 use hmodel::endpoint::EndpointName;
 use hplugin::driver::EndpointBinding;
 use std::ffi::OsString;
 use std::num::NonZeroU16;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn read(path: &Path) -> anyhow::Result<String> {
@@ -714,5 +717,156 @@ target(name = "ep", driver = "bash", entrypoint = True,
             None => assert_eq!(started.sandbox.parent(), Some(&*parent)),
         }
     }
+    Ok(())
+}
+
+/// `ep` serves `debug`, whose program is `:bin`, and `aux`, with none. The
+/// tool copies the program at `$HEPH_TEST_PROG` into `$HEPH_TEST_OUT`, after
+/// waiting for the file `$HEPH_TEST_GO` to exist.
+const PREPARED: &str = r#"
+target(name = "bin", driver = "bash", run = "echo bin > $OUT", out = "bin")
+target(name = "ep", driver = "bash", entrypoint = True, deps = [":bin"],
+    run = 'touch "$HEPH_TEST_OUT.started"; while [ ! -f "$HEPH_TEST_GO" ]; do sleep 0.05; done; echo ${endpoint:debug} ${endpoint:aux} > /dev/null; cat "$HEPH_TEST_PROG" > "$HEPH_TEST_OUT"',
+    endpoints = {"debug": heph.core.endpoint(protocol = "gdb-remote", port = 2345, program = "//p:bin"),
+                 "aux": heph.core.endpoint(protocol = "dap-x", port = 4711)})
+"#;
+
+async fn prepare(
+    e: &Arc<Engine>,
+    id: &str,
+    ports: &Ports<'_>,
+) -> anyhow::Result<PreparedInvocation> {
+    Arc::clone(e)
+        .prepare_invocation(
+            e.new_state(),
+            PrepareRequest::new(
+                parse_addr("//p:ep")?,
+                Vec::new(),
+                binding(ports)?,
+                InvocationId::new(id)?,
+            ),
+        )
+        .await
+}
+
+/// The program `prepared` predicts for `debug`, after checking `aux` has
+/// none and both carry their bound addresses.
+fn debug_program(prepared: &PreparedInvocation) -> PathBuf {
+    let [aux, debug] = &prepared.endpoints[..] else {
+        panic!("two endpoints: {prepared:?}");
+    };
+    assert_eq!(
+        (&*aux.bound.name, &*aux.bound.address, &aux.program),
+        ("aux", "127.0.0.1:4711", &None)
+    );
+    assert_eq!(
+        (&*debug.bound.name, &*debug.bound.address),
+        ("debug", "127.0.0.1:41234")
+    );
+    debug.program.clone().expect("debug's program")
+}
+
+/// `prepare_json`'s engine half: prepare builds the closure and invokes
+/// nothing (no `id-<ID>`, no `.id-<ID>.lock`, the tool never ran); the run
+/// with the same ID then finds `:bin` cached, starts in the sandbox prepare
+/// named, and the program is at the path prepare printed while it runs.
+#[tokio::test]
+async fn prepare_then_invoke() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", PREPARED);
+    let (root, out) = (ws.dir.path(), ws.dir.path().join("out"));
+    let e = &ws.engine;
+    let prepared = prepare(e, "vsc-7f3a", &[("debug", 41234)]).await?;
+    let program = debug_program(&prepared);
+    let parent = ws.engine.home.join("sandbox/p/__invoke/ep");
+    assert_eq!(prepared.sandbox_ws, parent.join("id-vsc-7f3a/ws"));
+    assert_eq!(program, prepared.sandbox_ws.join("p/bin"));
+    assert!(
+        !parent.join("id-vsc-7f3a").exists(),
+        "prepare made a sandbox"
+    );
+    assert!(!parent.join(".id-vsc-7f3a.lock").exists(), "prepare locked");
+    assert!(!out.exists(), "the tool ran");
+
+    // Already there: the tool does not wait.
+    let go = root.join("go");
+    std::fs::write(&go, "")?;
+    let mut env = caller_env(&out);
+    env.push(("HEPH_TEST_PROG".into(), program.clone().into_os_string()));
+    env.push(("HEPH_TEST_GO".into(), go.into_os_string()));
+    let req = InvokeRequest::new(parse_addr("//p:ep")?, root, env)
+        .with_endpoints(binding(&[("debug", 41234)])?)
+        .with_invocation(InvocationId::new("vsc-7f3a")?, None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(false, Some(tx));
+    let outcome = Arc::clone(&ws.engine).invoke(rs, req).await?;
+    assert!(
+        matches!(outcome, InvokeOutcome::Exited(Exit::Code(0))),
+        "{outcome:?}"
+    );
+    assert_eq!(read(&out)?, "bin\n", "the program was not at {program:?}");
+    let (mut sandbox, mut bin) = (None, Vec::new());
+    while let Ok(ev) = rx.try_recv() {
+        match ev.kind {
+            BuildEventKind::InvocationStart { sandbox: s, .. } => sandbox = s,
+            BuildEventKind::CacheOutcome { addr, outcome, .. } if addr == "//p:bin" => {
+                bin.push(outcome);
+            }
+            _ => {}
+        }
+    }
+    let sandbox = PathBuf::from(sandbox.context("no start event")?);
+    assert_eq!(sandbox.join("ws"), prepared.sandbox_ws);
+    assert_eq!(bin, [CacheOutcomeKind::LocalHit], "prepare built :bin");
+    Ok(())
+}
+
+/// `--prepare` with the ID of a live run is not refused (it takes no lock)
+/// and predicts the paths that run is using.
+#[tokio::test]
+async fn prepare_during_live_run() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", PREPARED);
+    let (root, out) = (ws.dir.path(), ws.dir.path().join("out"));
+    let go = root.join("go");
+    let first = prepare(&ws.engine, "live", &[("debug", 41234)]).await?;
+    let program = debug_program(&first);
+
+    let mut env = caller_env(&out);
+    env.push(("HEPH_TEST_PROG".into(), program.clone().into_os_string()));
+    env.push(("HEPH_TEST_GO".into(), go.clone().into_os_string()));
+    let req = InvokeRequest::new(parse_addr("//p:ep")?, root, env)
+        .with_endpoints(binding(&[("debug", 41234)])?)
+        .with_invocation(InvocationId::new("live")?, None);
+    let e = Arc::clone(&ws.engine);
+    let rs = e.new_state();
+    let run = tokio::spawn(async move { e.invoke(rs, req).await });
+    let started = root.join("out.started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool never started"
+        );
+        assert!(!run.is_finished(), "the run ended before its tool started");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let parent = ws.engine.home.join("sandbox/p/__invoke/ep");
+    assert!(
+        parent.join(".id-live.lock").exists(),
+        "the run holds the ID"
+    );
+
+    let during = prepare(&ws.engine, "live", &[("debug", 41234)]).await?;
+    assert_eq!(during, first);
+    assert!(program.is_file(), "{program:?} is not staged");
+
+    std::fs::write(&go, "")?;
+    let outcome = run.await??;
+    assert!(
+        matches!(outcome, InvokeOutcome::Exited(Exit::Code(0))),
+        "{outcome:?}"
+    );
+    assert_eq!(read(&out)?, "bin\n");
     Ok(())
 }

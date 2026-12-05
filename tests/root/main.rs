@@ -47,6 +47,7 @@ mod log_cmd;
 mod lsp_lifecycle;
 mod missing_target_cli;
 mod plugin_agnostic_gate;
+mod prepare_cli;
 mod resources_gate;
 mod run_outputs_cli;
 mod runtime_read_inspect_cli;

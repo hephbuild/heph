@@ -218,41 +218,67 @@ fn run_says_what_it_bound() {
 /// argument, untouched (EP8). Each row is a flag, and what heph's taking it
 /// shows on stdout or stderr: that text appears only when the flag comes
 /// before `--`, and after it the target prints the flag as its arguments.
+/// A row's `lead` is heph's flags in both places (`--prepare` needs
+/// `--invocation`), and a flag that runs nothing (`--prepare`) leaves the
+/// target silent when heph takes it.
 #[test]
 fn run_flags_before_double_dash() {
     struct Row {
+        lead: &'static [&'static str],
         flag: &'static [&'static str],
         /// Output (stdout or stderr) only heph's taking the flag produces.
         taken: &'static str,
+        /// Whether the target runs when heph takes the flag.
+        runs: bool,
     }
     let rows = [
         Row {
+            lead: &[],
             flag: &["--endpoint", "debug=41235"],
             taken: "127.0.0.1:41235",
+            runs: true,
         },
         Row {
+            lead: &[],
             flag: &["--invocation", "x"],
             taken: "invocation x in ",
+            runs: true,
         },
-        // `--prepare` gets its row here.
+        Row {
+            lead: &["--invocation", "x"],
+            flag: &["--prepare"],
+            taken: "sandbox: ",
+            runs: false,
+        },
     ];
     let ws = workspace();
     for row in &rows {
-        let before: Vec<&str> = ["run", "//p:ep"].iter().chain(row.flag).copied().collect();
+        let before: Vec<&str> = ["run", "//p:ep"]
+            .iter()
+            .chain(row.lead)
+            .chain(row.flag)
+            .copied()
+            .collect();
         let out = run(ws.path(), &before);
         let what = describe(&before, &out);
         assert_eq!(out.status.code(), Some(0), "{what}");
-        assert!(
-            stdout(&out).starts_with("<>\n"),
-            "the target got args: {what}"
-        );
+        if row.runs {
+            assert!(
+                stdout(&out).starts_with("<>\n"),
+                "the target got args: {what}"
+            );
+        } else {
+            assert!(!stdout(&out).contains('<'), "the target ran: {what}");
+        }
         assert!(
             format!("{}{}", stdout(&out), stderr(&out)).contains(row.taken),
             "heph did not take it: {what}"
         );
 
-        let after: Vec<&str> = ["run", "//p:ep", "--"]
+        let after: Vec<&str> = ["run", "//p:ep"]
             .iter()
+            .chain(row.lead)
+            .chain(&["--"])
             .chain(row.flag)
             .copied()
             .collect();
