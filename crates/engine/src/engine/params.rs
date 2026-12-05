@@ -37,16 +37,23 @@ use std::fmt;
 /// never by text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParamError {
-    /// The address binds an arg that is neither a declared param nor an arg
-    /// the provider lists the target with.
+    /// The address binds an arg that is neither a declared param nor one of
+    /// the provider's args for the target.
     #[error(
-        "{addr}: `{arg}` is not a param of this target; it declares {}",
-        Names(declared)
+        "{addr}: `{arg}` is not an arg of this target; {}",
+        Accepts { params: declared, provider: provider_args }
     )]
     UndeclaredArg {
         addr: Addr,
         arg: String,
+        /// The params the target declares, sorted.
         declared: Vec<ParamName>,
+        /// The args its provider gives it, sorted: the provider's address
+        /// args ([`Provider::address_args`]) and those the target is listed
+        /// with, less any that is also a param.
+        ///
+        /// [`Provider::address_args`]: hplugin::provider::Provider::address_args
+        provider_args: Vec<String>,
         /// The required params (no default) `addr` leaves unbound, sorted:
         /// what a command that runs the target still has to bind.
         required: Vec<ParamName>,
@@ -110,6 +117,43 @@ pub enum ParamError {
     Malformed { addr: Addr, field: String },
 }
 
+/// What a target takes, for [`ParamError::UndeclaredArg`].
+struct Accepts<'a> {
+    params: &'a [ParamName],
+    provider: &'a [String],
+}
+
+impl fmt::Display for Accepts<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn list<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {
+            for (i, n) in items.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                write!(f, "`{n}`")?;
+            }
+            Ok(())
+        }
+        match (self.params.is_empty(), self.provider.is_empty()) {
+            (true, true) => f.write_str("it takes no args"),
+            (false, true) => {
+                f.write_str("it takes only its params ")?;
+                list(f, self.params)
+            }
+            (true, false) => {
+                f.write_str("it takes only its provider's args ")?;
+                list(f, self.provider)
+            }
+            (false, false) => {
+                f.write_str("it takes only its params ")?;
+                list(f, self.params)?;
+                f.write_str(" and its provider's args ")?;
+                list(f, self.provider)
+            }
+        }
+    }
+}
+
 /// `` `a`, `b` `` for a list of names, or "no params".
 struct Names<'a>(&'a [ParamName]);
 
@@ -128,21 +172,23 @@ impl fmt::Display for Names<'_> {
     }
 }
 
-/// Check `spec.addr`'s args against `meta`'s params, and substitute
-/// `${param:…}` into the config. `schema` is asked for the driver's schema
-/// only once a reference has been found.
+/// Check `spec.addr`'s args against `meta`'s params and the provider's
+/// `address_args` (sorted), and substitute `${param:…}` into the config.
+/// `schema` is asked for the driver's schema only once a reference has been
+/// found.
 ///
 /// Returns `spec` itself, untouched and uncopied, when `meta` declares no
 /// params.
 pub(crate) fn apply(
     mut spec: TargetSpec,
     meta: Option<&TargetMeta>,
+    address_args: &[Box<str>],
     schema: impl FnOnce(&str) -> Option<DriverSchema>,
 ) -> Result<TargetSpec, ParamError> {
     let Some(meta) = meta.filter(|m| !m.params.is_empty()) else {
         return Ok(spec);
     };
-    check_args(&spec.addr, meta)?;
+    check_args(&spec.addr, Some(meta), address_args)?;
     if !spec
         .config
         .iter()
@@ -195,10 +241,15 @@ pub(crate) fn apply(
     Ok(spec)
 }
 
-/// Every arg is a declared param with a valid value, or a listed arg.
-fn check_args(addr: &Addr, meta: &TargetMeta) -> Result<(), ParamError> {
+/// Every arg is a declared param with a valid value, one of the provider's
+/// `address_args` (sorted), or an arg the target is listed with.
+fn check_args(
+    addr: &Addr,
+    meta: Option<&TargetMeta>,
+    address_args: &[Box<str>],
+) -> Result<(), ParamError> {
     for (k, v) in &addr.args {
-        if let Some((name, _)) = meta.params.get_key_value(k.as_str()) {
+        if let Some((name, _)) = meta.and_then(|m| m.params.get_key_value(k.as_str())) {
             ParamValue::check(v).map_err(|rule| ParamError::InvalidValue {
                 addr: addr.clone(),
                 param: name.clone(),
@@ -207,16 +258,46 @@ fn check_args(addr: &Addr, meta: &TargetMeta) -> Result<(), ParamError> {
                     rule,
                 },
             })?;
-        } else if !meta.listed_args.contains(k.as_str()) {
-            return Err(ParamError::UndeclaredArg {
-                addr: addr.clone(),
-                arg: k.clone(),
-                declared: meta.params.keys().cloned().collect(),
-                required: meta.unbound_params(addr),
-            });
+        } else if address_args
+            .binary_search_by(|a| (**a).cmp(k.as_str()))
+            .is_err()
+            && !meta.is_some_and(|m| m.listed_args.contains(k.as_str()))
+        {
+            return Err(undeclared_arg(addr, k, meta, address_args));
         }
     }
     Ok(())
+}
+
+/// The refusal of `arg`, naming everything `addr`'s target takes.
+fn undeclared_arg(
+    addr: &Addr,
+    arg: &str,
+    meta: Option<&TargetMeta>,
+    address_args: &[Box<str>],
+) -> ParamError {
+    let declared: Vec<ParamName> = meta
+        .map(|m| m.params.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut provider_args: Vec<String> = address_args
+        .iter()
+        .map(|a| &**a)
+        .chain(
+            meta.into_iter()
+                .flat_map(|m| m.listed_args.iter().map(|a| &**a)),
+        )
+        .filter(|a| !meta.is_some_and(|m| m.params.contains_key(*a)))
+        .map(str::to_owned)
+        .collect();
+    provider_args.sort_unstable();
+    provider_args.dedup();
+    ParamError::UndeclaredArg {
+        addr: addr.clone(),
+        arg: arg.to_owned(),
+        declared,
+        provider_args,
+        required: meta.map(|m| m.unbound_params(addr)).unwrap_or_default(),
+    }
 }
 
 struct Ctx<'a> {
@@ -402,18 +483,21 @@ impl ParamError {
             ParamError::UndeclaredArg {
                 addr,
                 arg,
-                declared,
                 required,
-            } => {
-                if declared.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Hint::new(
-                        HintKind::Other,
-                        undeclared_arg_hint(addr, arg, required, form),
-                    )]
-                }
-            }
+                ..
+            } => vec![
+                Hint::new(
+                    HintKind::Other,
+                    undeclared_arg_hint(addr, arg, required, form),
+                ),
+                Hint::new(
+                    HintKind::Other,
+                    format!(
+                        "for the target to take `{arg}`, declare it in its `params` and read it \
+                         as `${{param:{arg}}}`"
+                    ),
+                ),
+            ],
             ParamError::InvalidValue { .. } => vec![Hint::new(
                 HintKind::ValidValues,
                 "a param value is 1 to 65,536 bytes of UTF-8 with no `\"`, no control or format \
@@ -474,7 +558,7 @@ fn undeclared_arg_hint(addr: &Addr, arg: &str, required: &[ParamName], form: Bin
     args.remove(arg);
     let bare = Addr::new(addr.package.clone(), addr.name.clone(), args);
     let formatted = bare.format();
-    let mut out = String::from("a target that declares params takes only those; ");
+    let mut out = String::from("without it, ");
     match form {
         BindForm::Address => {
             out.push_str("address it as: ");
@@ -571,6 +655,15 @@ mod tests {
     use hplugin::driver::DriverField;
     use hplugin::provider::MetaDecl;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// [`super::apply`] for a provider with no address args.
+    fn apply(
+        spec: TargetSpec,
+        meta: Option<&TargetMeta>,
+        schema: impl FnOnce(&str) -> Option<DriverSchema>,
+    ) -> Result<TargetSpec, ParamError> {
+        super::apply(spec, meta, &[], schema)
+    }
 
     fn s(v: &str) -> Value {
         Value::String(v.to_owned())
@@ -740,6 +833,45 @@ mod tests {
         apply(spec("//p:t@v=x", &[]), Some(&listed), schema).expect("a listed arg");
     }
 
+    /// An arg the provider declares as its own is accepted on any of its
+    /// targets; any other is refused, and the refusal names both kinds.
+    #[test]
+    fn provider_address_args_accepted() {
+        let provider: &[Box<str>] = &["f".into(), "v".into()];
+        let listed = TargetMeta::check(&MetaDecl {
+            params: vec![("port".to_owned(), Some("1".to_owned()))],
+            listed_args: vec!["vp".to_owned()],
+            ..MetaDecl::default()
+        })
+        .expect("valid")
+        .meta
+        .expect("params");
+        for addr in ["//p:t@f=x", "//p:t@v=x,vp=y", "//p:t@f=a,port=2"] {
+            super::apply(spec(addr, &[]), Some(&listed), provider, schema).expect(addr);
+        }
+        let err = super::apply(spec("//p:t@x=1", &[]), Some(&listed), provider, schema)
+            .err()
+            .expect("undeclared");
+        match &err {
+            ParamError::UndeclaredArg {
+                arg,
+                declared,
+                provider_args,
+                ..
+            } => {
+                assert_eq!(arg, "x");
+                assert!(declared.iter().map(ParamName::as_str).eq(["port"]));
+                assert_eq!(provider_args, &["f", "v", "vp"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            err.to_string(),
+            "//p:t@x=1: `x` is not an arg of this target; it takes only its params `port` \
+             and its provider's args `f`, `v`, `vp`"
+        );
+    }
+
     /// The spec's adversarial table, through an address arg.
     #[test]
     fn param_value_rules_refused_at_get() {
@@ -864,7 +996,7 @@ mod tests {
             // The diagnostic carries the address form.
             d.hints
                 .iter()
-                .any(|h| h.text.ends_with("; address it as: //p:t")),
+                .any(|h| h.text.ends_with("without it, address it as: //p:t")),
             "{:?}",
             d.hints
         );

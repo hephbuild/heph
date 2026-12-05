@@ -29,6 +29,10 @@ enum ProviderMethod {
   PROVIDER_METHOD_PROBE = 4;
   PROVIDER_METHOD_STATE_SCHEMA = 7;
   PROVIDER_METHOD_CONFIG = 9; // sync metadata (StableMeta::meta)
+  // Sync metadata (since 0.24.0): a `StringSet` of the provider's address
+  // args (`Provider::address_args`). Empty bytes = none, which is also what a
+  // plugin that does not know the id answers.
+  PROVIDER_METHOD_ADDRESS_ARGS = 10;
 }
 
 // Every request's `request_id` (what a cancel names) and addressing fields

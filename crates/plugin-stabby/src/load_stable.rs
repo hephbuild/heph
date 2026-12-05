@@ -681,6 +681,8 @@ pub struct StableRemoteProvider {
     /// Decoded once, at load: `state_schema` has no error channel, and the
     /// plugin's answer never changes.
     state_schema: Option<Arc<StateSchema>>,
+    /// Decoded once, at load, for the same reason.
+    address_args: Vec<String>,
 }
 
 impl StableRemoteProvider {
@@ -696,10 +698,14 @@ impl StableRemoteProvider {
             decode_state_schema(&inner.meta(pb::ProviderMethod::StateSchema as u32)[..])
                 .with_context(|| format!("decoding the state schema of provider {name:?}"))?
                 .map(Arc::new);
+        let address_args =
+            decode_address_args(&inner.meta(pb::ProviderMethod::AddressArgs as u32)[..])
+                .with_context(|| format!("decoding the address args of provider {name:?}"))?;
         Ok(Self {
             inner: Arc::new(inner),
             name,
             state_schema,
+            address_args,
         })
     }
 
@@ -859,6 +865,10 @@ impl Provider for StableRemoteProvider {
     fn state_schema(&self) -> Option<StateSchema> {
         self.state_schema.as_deref().cloned()
     }
+
+    fn address_args(&self) -> Vec<String> {
+        self.address_args.clone()
+    }
 }
 
 /// Proxy handler for a cdylib plugin function: each call encodes its args and
@@ -970,6 +980,15 @@ fn decode_state_schema(bytes: &[u8]) -> anyhow::Result<Option<StateSchema>> {
         return Ok(None);
     }
     convert::state_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?).map(Some)
+}
+
+/// A provider's `AddressArgs` meta answer: a `StringSet`, or empty bytes for
+/// none.
+fn decode_address_args(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(plugin_abi::decode::<pb::StringSet>(bytes)?.values)
 }
 
 /// The `ParseRequest` a cdylib driver gets, **without** `TargetSpec.source`.

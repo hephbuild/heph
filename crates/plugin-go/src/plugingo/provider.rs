@@ -581,7 +581,34 @@ impl ProviderTrait for Provider {
     fn state_schema(&self) -> Option<hplugin::provider::StateSchema> {
         self.go_state_schema()
     }
+
+    fn address_args(&self) -> Vec<String> {
+        ADDRESS_ARGS.iter().map(|a| (*a).to_owned()).collect()
+    }
 }
+
+/// Every arg the provider's addresses carry, which the engine accepts on any
+/// of its targets. Which target takes which is `handle_get`'s to decide: an
+/// arg a target does not read makes the address not found.
+///
+/// - `v`, `vp`, `race`, `debug`: a package target's variant
+///   ([`VariantRef::to_args`]).
+/// - `os`, `arch`: the toolchain download ([`toolchain`]).
+/// - `go`, `goos`, `goarch`, `mod`, `var`: the shared build cache
+///   ([`gocache`]). heph-govet's `goos`/`goarch` are params of its own.
+const ADDRESS_ARGS: &[&str] = &[
+    "v",
+    "vp",
+    factors::RACE_ARG,
+    factors::DEBUG_ARG,
+    "os",
+    "arch",
+    "go",
+    "goos",
+    "goarch",
+    "mod",
+    "var",
+];
 
 impl Provider {
     /// The go plugin's BUILD-file functions, `heph.go.*`. Built from the same

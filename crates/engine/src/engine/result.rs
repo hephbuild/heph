@@ -8193,13 +8193,18 @@ impl Engine {
             // With no driver by that name no option is deferrable, so any
             // refusal past the lookup is the unknown driver's, said as such.
             let mut no_driver = None;
-            let spec = crate::engine::params::apply(spec, meta.as_deref(), |driver| {
-                let schema = self.drivers_by_name.get(driver).map(|d| d.driver.schema());
-                if schema.is_none() {
-                    no_driver = Some(driver.to_owned());
-                }
-                schema
-            })
+            let spec = crate::engine::params::apply(
+                spec,
+                meta.as_deref(),
+                &provider.address_args,
+                |driver| {
+                    let schema = self.drivers_by_name.get(driver).map(|d| d.driver.schema());
+                    if schema.is_none() {
+                        no_driver = Some(driver.to_owned());
+                    }
+                    schema
+                },
+            )
             .map_err(|e| match no_driver.take() {
                 Some(driver) => self.driver_not_found(&driver),
                 None => crate::engine::params::refused(e),
@@ -8255,9 +8260,17 @@ fn rewrite_query_inputs(
             // the def hash.
             let origin = origin.get_or_insert_with(|| dest.frozen_hash_str());
             let mut args = r.args.clone();
-            args.insert("_origin".to_string(), origin.clone());
-            if !dest_provider.is_empty() && !args.contains_key("exclude_provider") {
-                args.insert("exclude_provider".to_string(), dest_provider.to_string());
+            args.insert(
+                hplugin_query::pluginquery::ORIGIN_ARG.to_string(),
+                origin.clone(),
+            );
+            if !dest_provider.is_empty()
+                && !args.contains_key(hplugin_query::pluginquery::EXCLUDE_PROVIDER_ARG)
+            {
+                args.insert(
+                    hplugin_query::pluginquery::EXCLUDE_PROVIDER_ARG.to_string(),
+                    dest_provider.to_string(),
+                );
             }
             input.r#ref.r#ref = Addr::new(r.package.clone(), r.name.clone(), args);
         }

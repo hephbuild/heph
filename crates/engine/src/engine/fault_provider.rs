@@ -272,6 +272,10 @@ impl Provider for FaultProvider {
         })
     }
 
+    fn address_args(&self) -> Vec<String> {
+        self.inner.address_args()
+    }
+
     fn list<'a>(
         &'a self,
         req: ListRequest,

@@ -245,7 +245,10 @@ skipped in silence.
   `TargetMeta`: doc, params with optional defaults, attach entries as
   declared, debug, listed args), `ListedFacts.attach_hint` (4) and `family`
   (5), `DeclaredTarget`'s `doc`/`params`/`attach`/`debug` (7–10) and
-  `SchemaField.deferred` (5). The host rebuilds a plugin's meta as its
+  `SchemaField.deferred` (5), and the sync metadatum
+  `PROVIDER_METHOD_ADDRESS_ARGS` (10, a `StringSet`: the provider's address
+  args, which the host reads once at load and checks every address against
+  at `get`; empty = none). The host rebuilds a plugin's meta as its
   declaration and checks it at decode with the check BUILD evaluation runs;
   an invalid one fails the `get` naming the target. A break rather than a
   patch: an old host would skip `meta` and run a family as an ordinary
