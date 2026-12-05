@@ -291,6 +291,11 @@ your environment). `test_debug` runs it under a delve heph pins and builds
 with the workspace's Go toolchain (`//@heph/go/dlv/v1.27.2:dlv`), headless on
 `127.0.0.1:<port>`; attach with your editor or `dlv connect`.
 
+**A test binary keeps its debug info.** Every Go test link takes the
+variant's `ldflags` less `-s` and `-w` (bare, or set to true), the flags that
+remove DWARF, so `test_debug` can run the same binary as `:test` under a
+variant that strips what it ships. A binary's link (`:build`) keeps them.
+
 **A filter that matches no test fails.** The testmain heph generates exits 1
 with `heph: -test.run matched no test in <import path>` when `-test.run`
 matches none of its tests, so a stale lens, a renamed test or a lens the

@@ -204,7 +204,20 @@ pub fn build_test_spec(
     // build on linux already had it forced to `exe` at variant resolution
     // (`BuildMode::for_race`). `-race` links the TSan runtime out of
     // `runtime/race.a`, which the caller put in `all_libs`. The test link
-    // takes the variant's ldflags only: `link` state is a binary's.
+    // takes the variant's ldflags only: `link` state is a binary's. Less the
+    // ones that remove DWARF ([`ldflags_keeping_dwarf`]): a test binary is
+    // never shipped, and `test_debug` runs this same binary under delve.
+    let keeping_dwarf;
+    let factors = match ldflags_keeping_dwarf(&factors.ldflags) {
+        Some(ldflags) => {
+            keeping_dwarf = Factors {
+                ldflags,
+                ..factors.clone()
+            };
+            &keeping_dwarf
+        }
+        None => factors,
+    };
     build_link_spec(LinkParams {
         addr,
         factors,
@@ -216,6 +229,92 @@ pub fn build_test_spec(
         link_flags: &[],
         link_deps: &BTreeMap::new(),
     })
+}
+
+/// `go tool link`'s flags that take no separate value argument: its bools, and
+/// the `flag.Value`s that say they are bool (`-w`, `-v`, `-V`). Every other
+/// flag written without `=` takes the next argument as its value, whatever
+/// that argument looks like (`-X main.v=-s`, `-extldflags -w`).
+/// From cmd/link/internal/ld/main.go.
+const LINK_BOOL_FLAGS: &[&str] = &[
+    "8",
+    "a",
+    "asan",
+    "aslr",
+    "bindnow",
+    "c",
+    "checklinkname",
+    "compressdwarf",
+    "d",
+    "debugnosplit",
+    "dumpdep",
+    "e",
+    "f",
+    "g",
+    "h",
+    "linkshared",
+    "msan",
+    "n",
+    "pruneweakmap",
+    "race",
+    "s",
+    "v",
+    "V",
+    "w",
+];
+
+/// `ldflags` without the flags that remove DWARF from the binary, `-s` (which
+/// implies `-w`) and `-w`, or `None` when it has none of them, so the caller
+/// keeps the variant's list as it is.
+///
+/// Read as Go's `flag` package reads the linker's arguments: one or two
+/// dashes, a name, an optional `=value`; a flag outside [`LINK_BOOL_FLAGS`]
+/// without `=` takes the next argument as its value; parsing stops at `--` or
+/// at the first argument that is not a flag. A `-s`/`-w` is dropped when it
+/// turns the flag on: bare, or with a value `strconv.ParseBool` reads as true.
+/// One that turns it off is kept; one whose value is not a bool is kept too,
+/// and the linker refuses it as it would on any other link.
+pub(crate) fn ldflags_keeping_dwarf(ldflags: &[String]) -> Option<Vec<String>> {
+    let mut drop = Vec::new();
+    let mut args = ldflags.iter().enumerate();
+    while let Some((i, arg)) = args.next() {
+        let Some(flag) = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .filter(|f| !f.is_empty() && !f.starts_with('-') && !f.starts_with('='))
+        else {
+            // `--`, `-`, or a non-flag: the flag package stops here.
+            break;
+        };
+        let (name, value) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag, None),
+        };
+        if matches!(name, "s" | "w") {
+            let on = match value {
+                None => true,
+                Some("1" | "t" | "T" | "true" | "TRUE" | "True") => true,
+                Some(_) => false,
+            };
+            if on {
+                drop.push(i);
+            }
+        } else if value.is_none() && !LINK_BOOL_FLAGS.contains(&name) {
+            // Its value is the next argument.
+            args.next();
+        }
+    }
+    if drop.is_empty() {
+        return None;
+    }
+    Some(
+        ldflags
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !drop.contains(i))
+            .map(|(_, f)| f.clone())
+            .collect(),
+    )
 }
 
 /// The `test` target: runs the linked test binary, over a [`TestRunBase`] the
@@ -810,6 +909,89 @@ mod tests {
         );
         assert!(cfg_bool(&spec, "test_binary"));
         assert_eq!(cfg_strs(&spec, "flags"), ["-X", "main.v=1"]);
+    }
+
+    /// The flags a test link gets from a variant whose ldflags are `ldflags`.
+    fn test_link_flags(ldflags: &[&str]) -> Vec<String> {
+        let spec = build_test_spec(
+            mk_addr("pkg", "build_test"),
+            &Factors {
+                ldflags: ldflags.iter().map(|f| f.to_string()).collect(),
+                ..test_factors()
+            },
+            &mk_addr("pkg", "build_testmain_lib"),
+            &[],
+            V,
+        );
+        cfg_strs(&spec, "flags")
+    }
+
+    // A variant that strips its binaries (`ldflags = ["-s", "-w"]`) used to
+    // strip the test binary too, so delve found no DWARF in it and printed "no
+    // debug info found" under `test_debug`. A test binary is never shipped, so
+    // its link drops the flags that remove DWARF and keeps every other one.
+    // `-s=false` / `-w=false` remove nothing and are kept as written.
+    #[test]
+    fn test_build_test_spec_link_keeps_dwarf_under_a_stripping_variant() {
+        #[rustfmt::skip]
+        let cases: &[(&[&str], &[&str])] = &[
+            // The user's variant.
+            (&["-s", "-w"], &[]),
+            (&["-s"], &[]),
+            (&["-w"], &[]),
+            (&["--s", "--w"], &[]),
+            // Every spelling Go's flag package reads as true.
+            (&["-s=true", "-w=1", "-s=t", "-w=T", "-s=TRUE", "-w=True"], &[]),
+            // Off already: nothing to drop.
+            (&["-s=false", "-w=0"], &["-s=false", "-w=0"]),
+            // Not a bool the flag package reads: the linker refuses it, and
+            // the test link says so as the cached link of a binary would.
+            (&["-s=yes"], &["-s=yes"]),
+            // The other flags stay, in order, around the dropped ones.
+            (&["-X", "main.v=1", "-s", "-buildid=x", "-w"], &["-X", "main.v=1", "-buildid=x"]),
+            // A value that only looks like the flag is the value of the flag
+            // before it, whether it takes it as the next argument or after `=`.
+            (&["-X", "main.v=-s"], &["-X", "main.v=-s"]),
+            (&["-X", "-s"], &["-X", "-s"]),
+            (&["-extldflags", "-w"], &["-extldflags", "-w"]),
+            (&["-extldflags=-s", "-w"], &["-extldflags=-s"]),
+            // A bool flag takes no next argument, so the `-s` after it is a flag.
+            (&["-race", "-s"], &["-race"]),
+            // Not the flags: a longer name, or a flag and its value written
+            // as one entry, which the linker refuses as one unknown flag.
+            (&["-strictdups=2", "-sw"], &["-strictdups=2", "-sw"]),
+            (&["-s -w"], &["-s -w"]),
+            // After a non-flag argument or `--` the flag package stops: the
+            // rest are not flags, and the link fails on them either way.
+            (&["--", "-s"], &["--", "-s"]),
+            (&["x", "-s"], &["x", "-s"]),
+            (&["-X", "main.v=${read://pkg:v}", "-w"], &["-X", "main.v=${read://pkg:v}"]),
+        ];
+        for (ldflags, want) in cases {
+            assert_eq!(test_link_flags(ldflags), *want, "ldflags {ldflags:?}");
+        }
+    }
+
+    // Only the test link keeps DWARF: a binary's link strips as the variant
+    // says, since that binary is what ships.
+    #[test]
+    fn test_binary_link_still_strips() {
+        let spec = build_link_spec(LinkParams {
+            addr: mk_addr("cmd", "build"),
+            factors: &Factors {
+                ldflags: vec!["-s".to_string(), "-w".to_string()],
+                ..test_factors()
+            },
+            go_version: V,
+            main: LinkMain::Binary {
+                import_path: "example.com/cmd",
+                binary_name: "cmd".to_string(),
+            },
+            libs: &[],
+            link_flags: &["-X".to_string(), "main.v=1".to_string()],
+            link_deps: &BTreeMap::new(),
+        });
+        assert_eq!(cfg_strs(&spec, "flags"), ["-s", "-w", "-X", "main.v=1"]);
     }
 
     #[test]
