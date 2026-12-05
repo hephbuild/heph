@@ -27,7 +27,9 @@ use heph::engine::event::{BuildEvent, BuildEventKind};
 use heph::engine::listed::ListedFactMismatch;
 use heph::engine::request_state::RequestState;
 use heph::engine::spec::EngineTargetSpec;
-use heph::engine::{Discovery, InvokeOutcome, InvokeRequest, OutputMatcher, ResultOptions};
+use heph::engine::{
+    Discovery, InvocationId, InvokeOutcome, InvokeRequest, OutputMatcher, ResultOptions,
+};
 use heph::htaddr::{Addr, parse_addr};
 use heph::htmatcher::Matcher;
 use heph::htpkg::PkgBuf;
@@ -198,17 +200,20 @@ async fn invoke_in(
         addr,
         env,
         hplugin::driver::EndpointBinding::default(),
+        None,
     )
     .await
 }
 
-/// [`invoke_in`] with the ports `heph run --endpoint` binds.
+/// [`invoke_in`] with the ports `heph run --endpoint` binds and, when given,
+/// the ID `heph run --invocation` names the run's sandbox by.
 async fn invoke_bound(
     ws: &htestkit::Workspace,
     rs: Arc<RequestState>,
     addr: Addr,
     env: &[(&str, &Path)],
     endpoints: hplugin::driver::EndpointBinding,
+    invocation: Option<InvocationId>,
 ) -> anyhow::Result<Exit> {
     let mut caller: Vec<(OsString, OsString)> = vec![("PATH".into(), "/usr/bin:/bin".into())];
     caller.extend(
@@ -216,7 +221,10 @@ async fn invoke_bound(
             .map(|(k, v)| (OsString::from(k), v.as_os_str().to_owned())),
     );
     let shown = addr.format();
-    let req = InvokeRequest::new(addr, ws.dir.path(), caller).with_endpoints(endpoints);
+    let mut req = InvokeRequest::new(addr, ws.dir.path(), caller).with_endpoints(endpoints);
+    if let Some(id) = invocation {
+        req = req.with_invocation(id, None);
+    }
     match Arc::clone(&ws.engine)
         .invoke(rs, req)
         .await
@@ -867,6 +875,14 @@ fn drain_events(
     (started, outcomes)
 }
 
+/// `--endpoint debug=<port>`: the client's port, not the declared default.
+fn bind_debug(port: u16) -> anyhow::Result<hplugin::driver::EndpointBinding> {
+    Ok(hplugin::driver::EndpointBinding::new([(
+        hplugin::provider::EndpointName::new("debug")?,
+        std::num::NonZeroU16::new(port).context("a bound port is never 0")?,
+    )]))
+}
+
 /// A free loopback port for delve to listen on.
 fn free_port() -> anyhow::Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind a loopback port")?;
@@ -1026,21 +1042,169 @@ async fn dlv_dependency_frame(
     Ok(())
 }
 
+/// A connection to the headless delve on `port`, retried until it accepts:
+/// delve is built first, and delve may be probed (ED21), so connecting is
+/// the readiness check. The caller bounds the wait, and races it against the
+/// run, which ending first means delve never listened.
+async fn dlv_connect(port: u16) -> tokio::io::BufStream<tokio::net::TcpStream> {
+    loop {
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(stream) => break tokio::io::BufStream::new(stream),
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// The fixture's `two` test file, whose `TestA` the breakpoint test stops in.
+const TWO_TEST_GO: &str = include_str!("../testdata/attached/two/two_test.go");
+
+/// Attach to the headless delve on `port` as an editor opened on `ws_root`
+/// would, with the `relative` source-map entry (`""` to the workspace root,
+/// EP9) as a substitute-path rule, and break on `rel:line` by its absolute
+/// path under `ws_root`: what the editor knows the file as. Continues to the
+/// breakpoint, which must be hit at that file and line, then runs the test
+/// process to its exit and detaches. Returns the process's exit status.
+///
+/// delve's JSON-RPC server applies the rule itself: `CreateBreakpoint` takes
+/// `SubstitutePathRules`, pairs of (prefix in the binary, prefix on the
+/// client), the same direction as the terminal's `config substitute-path`.
+/// An empty first prefix matches every relative path the binary names, which
+/// is what `-trimpath=<sandbox ws>` leaves. So the client sends the editor's
+/// path and the rule, and translates nothing itself.
+async fn dlv_breakpoint_session(
+    port: u16,
+    ws_root: &Path,
+    rel: &str,
+    line: usize,
+) -> anyhow::Result<i64> {
+    let mut conn = dlv_connect(port).await;
+    let abs = ws_root.join(rel);
+    let abs = abs.to_str().context("the workspace path is not UTF-8")?;
+    let loc = format!("{abs}:{line}");
+    // Not vacuous: without the rule, delve cannot find the editor's absolute
+    // path, because the binary names the file relative to the workspace.
+    // delve then refuses the breakpoint or keeps it pending: no address, no
+    // file. A pending one is cleared, so it cannot be what is hit below.
+    match dlv_call(
+        &mut conn,
+        1,
+        "RPCServer.CreateBreakpoint",
+        serde_json::json!({"Breakpoint": {}, "LocExpr": loc}),
+    )
+    .await
+    {
+        Err(refused) => eprintln!("without the rule, delve refuses {loc}: {refused:#}"),
+        Ok(pending) => {
+            let bp = pending
+                .get("Breakpoint")
+                .with_context(|| format!("no breakpoint in {pending}"))?;
+            anyhow::ensure!(
+                bp.get("addrs")
+                    .and_then(serde_json::Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                    && bp.get("file").and_then(serde_json::Value::as_str) == Some(""),
+                "{loc} bound without a substitute-path rule, so the binary names files by \
+                 absolute path: {pending}"
+            );
+            let id = bp
+                .get("id")
+                .and_then(serde_json::Value::as_i64)
+                .with_context(|| format!("no breakpoint id in {pending}"))?;
+            dlv_call(
+                &mut conn,
+                10,
+                "RPCServer.ClearBreakpoint",
+                serde_json::json!({"Id": id}),
+            )
+            .await?;
+        }
+    }
+    let ws = ws_root
+        .to_str()
+        .context("the workspace path is not UTF-8")?;
+    let bp = dlv_call(
+        &mut conn,
+        2,
+        "RPCServer.CreateBreakpoint",
+        serde_json::json!({
+            "Breakpoint": {},
+            "LocExpr": loc,
+            "SubstitutePathRules": [["", ws]],
+        }),
+    )
+    .await
+    .context("delve refused the empty-prefix substitute-path rule (EO7)")?;
+    let bp_id = bp
+        .pointer("/Breakpoint/id")
+        .and_then(serde_json::Value::as_i64)
+        .with_context(|| format!("no breakpoint id in {bp}"))?;
+    // delve reports the file as the binary names it: workspace-relative.
+    anyhow::ensure!(
+        bp.pointer("/Breakpoint/addrs")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+            && bp
+                .pointer("/Breakpoint/file")
+                .and_then(serde_json::Value::as_str)
+                == Some(rel)
+            && bp
+                .pointer("/Breakpoint/line")
+                .and_then(serde_json::Value::as_i64)
+                == i64::try_from(line).ok(),
+        "the breakpoint bound somewhere other than {rel}:{line}: {bp}"
+    );
+    let state = dlv_call(
+        &mut conn,
+        3,
+        "RPCServer.Command",
+        serde_json::json!({"name": "continue"}),
+    )
+    .await?;
+    let thread = state
+        .pointer("/State/currentThread")
+        .with_context(|| format!("continue stopped nowhere: {state}"))?;
+    anyhow::ensure!(
+        thread
+            .pointer("/breakPoint/id")
+            .and_then(serde_json::Value::as_i64)
+            == Some(bp_id)
+            && thread.get("file").and_then(serde_json::Value::as_str) == Some(rel)
+            && thread.get("line").and_then(serde_json::Value::as_i64) == i64::try_from(line).ok(),
+        "continue did not stop at {rel}:{line}: {state}"
+    );
+    let state = dlv_call(
+        &mut conn,
+        4,
+        "RPCServer.Command",
+        serde_json::json!({"name": "continue"}),
+    )
+    .await?;
+    anyhow::ensure!(
+        state.pointer("/State/exited") == Some(&serde_json::Value::Bool(true)),
+        "continue did not run the test process to its exit: {state}"
+    );
+    let status = state
+        .pointer("/State/exitStatus")
+        .and_then(serde_json::Value::as_i64)
+        .with_context(|| format!("no exit status in {state}"))?;
+    // See `dlv_session`: delve may close before it replies to the detach.
+    let _detached = dlv_call(
+        &mut conn,
+        5,
+        "RPCServer.Detach",
+        serde_json::json!({"Kill": true}),
+    )
+    .await;
+    Ok(status)
+}
+
 /// Attach to the headless delve on `port` as an editor would, once it
 /// listens: break on the test function `func` (`<import path>.<name>`),
 /// continue to it, check the stack trace has it on top with its source line,
 /// continue the test process until it exits, then detach, which ends delve.
 /// Returns the process's exit status.
 async fn dlv_session(port: u16, func: &str) -> anyhow::Result<i64> {
-    // delve is built first, so retry the connect until it listens; the
-    // caller's timeout bounds the wait.
-    let stream = loop {
-        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
-            Ok(stream) => break stream,
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
-        }
-    };
-    let mut conn = tokio::io::BufStream::new(stream);
+    let mut conn = dlv_connect(port).await;
     // Not vacuous: delve answers, and holds the process at its entry.
     let state = dlv_call(&mut conn, 1, "RPCServer.State", serde_json::json!({})).await?;
     anyhow::ensure!(
@@ -1185,14 +1349,17 @@ fn debugserver_unusable() -> Option<String> {
     }
 }
 
-// delve is built when `:test_debug` runs, and not before: listing the
-// workspace, resolving the family, running `:test` and invoking `:test_run`
-// never ask for it. Then `:test_debug`, bound to `TestA` on a free port,
-// builds it from the pinned module and runs the test binary under it: an
-// editor attaching and continuing runs `TestA` alone, and detaching ends the
-// run with exit 0.
+// `heph run :test_debug --endpoint debug=P --invocation x`: delve listens on
+// the client's port P, not the declared 2345, an editor attaching and
+// continuing runs `TestA` alone, and detaching ends the run with exit 0.
+//
+// It is also where delve's laziness is pinned (this test was
+// `go_test_debug_builds_dlv_lazily`; one delve session serves both): delve is
+// built when `:test_debug` runs, and not before. Listing the workspace,
+// resolving the family, running `:test` and invoking `:test_run` never ask
+// for it.
 #[tokio::test(flavor = "multi_thread")]
-async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
+async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
     require_go!();
     let ws = make_workspace(fixture("attached")?)?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1306,13 +1473,11 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
     let out = out_dir(tmp.path(), "debug")?;
     let rs = ws.engine.new_state_with_events(true, Some(tx));
     let target = addr("two", "test_debug", &[("test", "TestA"), ("v", "host")]);
-    let binding = hplugin::driver::EndpointBinding::new([(
-        hplugin::provider::EndpointName::new("debug")?,
-        std::num::NonZeroU16::new(port).context("a bound port is never 0")?,
-    )]);
+    let binding = bind_debug(port)?;
     let env = [(TEST_OUT, out.as_path())];
+    let invocation = InvocationId::new("x")?;
     let attach = async {
-        let session = invoke_bound(&ws, rs, target, &env, binding);
+        let session = invoke_bound(&ws, rs, target, &env, binding, Some(invocation));
         tokio::pin!(session);
         let status = tokio::select! {
             exit = &mut session => anyhow::bail!("test_debug ended before delve listened: {exit:?}"),
@@ -1338,5 +1503,134 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
             .any(|(a, o)| is_dlv(a) && *o == hcore::events::CacheOutcomeKind::Miss),
         "delve was built by this run: {outcomes:?}"
     );
+    Ok(())
+}
+
+/// A test the workspace's copy of `two` gains: it writes its own stack trace
+/// where `$HEPH_TEST_OUT` names, then fails. `debug.Stack` is the runtime's
+/// traceback of the calling goroutine, the one a panic prints, rendered from
+/// the binary's line table: its file names are the ones the compile wrote.
+const STACK_TEST_GO: &str = r#"package two
+
+import (
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"testing"
+)
+
+func TestStack(t *testing.T) {
+	stack := filepath.Join(os.Getenv("HEPH_TEST_OUT"), "stack")
+	if err := os.WriteFile(stack, debug.Stack(), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	t.Fatal("fails on purpose")
+}
+"#;
+
+// EP9: a failing test's stack trace names its file relative to the
+// workspace, `two/stack_test.go`, and names no sandbox path: plugin-go
+// compiles with `-trimpath=<sandbox ws>`, so a binary from the cache reads the
+// same on every host and an editor maps it with the `relative` entry alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_debug_info_is_workspace_relative() -> anyhow::Result<()> {
+    require_go!();
+    let dir = fixture("attached")?;
+    let test_file = dir.path().join("two/stack_test.go");
+    std::fs::write(&test_file, STACK_TEST_GO)
+        .with_context(|| format!("write {}", test_file.display()))?;
+    let ws = make_workspace(dir)?;
+    let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
+    let out = out_dir(tmp.path(), "stack")?;
+    let exit = invoke(
+        &ws,
+        addr("two", "test_run", &[("test", "TestStack"), ("v", "host")]),
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(1), "TestStack fails");
+    let stack = std::fs::read_to_string(out.join("stack")).context("TestStack's stack")?;
+    // A frame's location line is `\t<file>:<line> +0x<pc>`.
+    let frames: Vec<&str> = stack
+        .lines()
+        .filter(|l| l.contains("stack_test.go:"))
+        .collect();
+    assert!(
+        !frames.is_empty(),
+        "not vacuous: the trace has the test's frame:\n{stack}"
+    );
+    for frame in &frames {
+        assert!(
+            frame.starts_with("\ttwo/stack_test.go:"),
+            "the test's frame is not workspace-relative: {frame:?}\n{stack}"
+        );
+    }
+    // No frame, the test's or another's, names a path under the workspace or
+    // the home where its sandboxes live.
+    let home = ws.engine.home.as_path();
+    for root in [ws.dir.path(), home] {
+        let canonical = std::fs::canonicalize(root)
+            .with_context(|| format!("canonicalize {}", root.display()))?;
+        for root in [root, canonical.as_path()] {
+            let root = root.to_str().context("a root is not UTF-8")?;
+            assert!(
+                !stack.contains(root),
+                "the trace names a path under {root}:\n{stack}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// What an editor's attach does with `--prepare`'s `relative` source-map
+// entry: over delve's JSON-RPC, a breakpoint on `two/two_test.go` by its
+// absolute path in the editor's workspace, with the rule `""` to the
+// workspace root, binds at the workspace-relative file the binary names and
+// is hit (EO7: delve takes the empty prefix). Without the rule the same path
+// does not bind. Then the test process runs to its exit 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_debug_breakpoint_binds_workspace_file() -> anyhow::Result<()> {
+    require_go!();
+    // As in `go_debug_run_listens_on_client_port` (D18): a Mac whose
+    // debugserver cannot run would hang on a prompt; linux CI runs it.
+    #[cfg(target_os = "macos")]
+    if let Some(why) = debugserver_unusable() {
+        eprintln!("skipping the delve session: {why}");
+        return Ok(());
+    }
+    let ws = make_workspace(fixture("attached")?)?;
+    let line = TWO_TEST_GO
+        .lines()
+        .position(|l| l.contains(r#"record(t, "TestA")"#))
+        .context("two_test.go has no `record(t, \"TestA\")`")?
+        + 1;
+    let port = free_port()?;
+    let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
+    let out = out_dir(tmp.path(), "debug")?;
+    let target = addr("two", "test_debug", &[("test", "TestA"), ("v", "host")]);
+    let env = [(TEST_OUT, out.as_path())];
+    let attach = async {
+        let session = invoke_bound(
+            &ws,
+            ws.engine.new_state(),
+            target,
+            &env,
+            bind_debug(port)?,
+            None,
+        );
+        tokio::pin!(session);
+        let status = tokio::select! {
+            exit = &mut session => anyhow::bail!("test_debug ended before delve listened: {exit:?}"),
+            status = dlv_breakpoint_session(port, ws.dir.path(), "two/two_test.go", line) => status?,
+        };
+        anyhow::Ok((status, session.await?))
+    };
+    // Under nextest's 10-minute kill: building delve fetches its modules.
+    let (status, exit) = tokio::time::timeout(std::time::Duration::from_secs(480), attach)
+        .await
+        .context("the delve session hung")??;
+    assert_eq!(status, 0, "the test process under delve");
+    assert_eq!(exit, Exit::Code(0), "delve's own exit");
+    assert_eq!(ran(&out), ["TestA"]);
     Ok(())
 }
