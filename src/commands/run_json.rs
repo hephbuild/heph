@@ -27,7 +27,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -235,6 +235,117 @@ pub struct FamilyUnboundJson {
     /// The paths and globs its `attach` entries name, sorted: the files to
     /// ask `heph inspect file` for its values.
     pub attach: Vec<String>,
+}
+
+/// `heph run <addr> --invocation <ID> --prepare --json`: what a client needs
+/// to attach to the run with the same ID, printed once its closure is built.
+/// The paths are predictions: they exist once that run has staged its
+/// inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Record)]
+pub struct PrepareEntry {
+    /// The target's address, with the params it was bound with.
+    pub addr: Addr,
+    /// The `--invocation` ID.
+    pub invocation: String,
+    /// The workspace directory the run will use inside the invocation
+    /// sandbox; under FUSE, the lower path.
+    pub sandbox: PathBuf,
+    /// One entry per declared endpoint, sorted by name.
+    pub endpoints: Vec<PrepareEndpoint>,
+}
+
+/// One endpoint of a [`PrepareEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct PrepareEndpoint {
+    /// The endpoint's name, as declared.
+    pub name: String,
+    /// Its protocol label, as declared: what a client acts on.
+    pub protocol: String,
+    /// `127.0.0.1:<port>`: what the target's `${endpoint:<name>}` renders.
+    pub address: String,
+    /// Always two entries, `relative` then `invocation`.
+    pub source_map: Vec<SourceMapEntry>,
+    /// The staged path of the endpoint's `program` dep inside the sandbox;
+    /// null when it names none.
+    pub program: Option<PathBuf>,
+}
+
+/// One entry of [`PrepareEndpoint::source_map`]: a path prefix `from` a
+/// debuggee reports, and the host path `to` it stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct SourceMapEntry {
+    /// Which paths it maps.
+    pub origin: SourceOrigin,
+    /// The prefix the debuggee reports.
+    pub from: PathBuf,
+    /// The workspace root on this host.
+    pub to: PathBuf,
+}
+
+/// What a [`SourceMapEntry`] maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceOrigin {
+    /// The workspace-relative paths a compiled output's debug info carries.
+    Relative,
+    /// The absolute paths an interpreter running in the sandbox reports.
+    Invocation,
+}
+
+impl PrepareEntry {
+    /// The record of `prepared`, for the workspace at `root`.
+    pub fn new(addr: Addr, prepared: crate::engine::PreparedInvocation, root: &Path) -> Self {
+        let crate::engine::PreparedInvocation {
+            invocation,
+            sandbox_ws,
+            endpoints,
+            ..
+        } = prepared;
+        let endpoints = endpoints
+            .into_iter()
+            .map(|e| PrepareEndpoint {
+                name: e.bound.name,
+                protocol: e.bound.protocol,
+                address: e.bound.address,
+                source_map: vec![
+                    SourceMapEntry {
+                        origin: SourceOrigin::Relative,
+                        from: PathBuf::new(),
+                        to: root.to_path_buf(),
+                    },
+                    SourceMapEntry {
+                        origin: SourceOrigin::Invocation,
+                        from: sandbox_ws.clone(),
+                        to: root.to_path_buf(),
+                    },
+                ],
+                program: e.program,
+            })
+            .collect();
+        Self {
+            addr,
+            invocation: invocation.to_string(),
+            sandbox: sandbox_ws,
+            endpoints,
+        }
+    }
+
+    /// The `key: value` block `--prepare` prints without `--json`: for
+    /// people, not a contract.
+    pub fn text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        _ = writeln!(out, "addr: {}", self.addr.format());
+        _ = writeln!(out, "invocation: {}", self.invocation);
+        _ = writeln!(out, "sandbox: {}", self.sandbox.display());
+        for e in &self.endpoints {
+            _ = writeln!(out, "endpoint {}: {} {}", e.name, e.protocol, e.address);
+            if let Some(p) = &e.program {
+                _ = writeln!(out, "endpoint {} program: {}", e.name, p.display());
+            }
+        }
+        out
+    }
 }
 
 /// A credential none of whose sources applies here: its chain, one step per

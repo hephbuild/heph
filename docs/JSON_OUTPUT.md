@@ -473,7 +473,9 @@ error, exit 2, like the flags refused at parse time. The one exception is
 `heph run <addr> --invocation <ID> --prepare --json` of an entrypoint builds
 what the run needs, invokes nothing, and prints one `PrepareEntry` record
 (`docs/ENTRYPOINTS.md`). Without `--json`, `--prepare` prints a short
-`key: value` block, which is not a contract.
+`key: value` block, which is not a contract. Every field is printed:
+`--fields` names `run`'s own fields, so it is refused with `--prepare`
+(exit 2); `--jq` filters the record as usual.
 
 ```json
 {"addr": "//parser:parser_test_debug@test=parses_empty", "invocation": "vsc-7f3a",

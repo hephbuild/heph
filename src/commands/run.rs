@@ -136,14 +136,23 @@ pub struct RunArgs {
     pub param: Vec<String>,
     /// Run the one entrypoint in the sandbox `id-<ID>` instead of a random one: `[a-z0-9_-]{1,64}`
     ///
-    /// The path is then known before the run (a debugger's client names the ID). An ID a live run of the same target holds is refused (exit 1): pick a fresh one. See docs/ENTRYPOINTS.md.
+    /// A debugger's client names it to know the path before the run. An ID a live run holds is refused (exit 1). See docs/ENTRYPOINTS.md.
     #[arg(long = "invocation", value_name = "ID")]
     pub invocation: Option<crate::engine::InvocationId>,
     /// Bind an endpoint of the one entrypoint being run to a port (repeatable): `--endpoint debug=41234`
     ///
-    /// What `${endpoint:<name>}` renders, as `127.0.0.1:<port>`; an endpoint not named keeps its declared default. The port is ASCII decimal, 1 to 65535, with no sign or leading zero. See docs/ENTRYPOINTS.md.
+    /// `${endpoint:<name>}` renders `127.0.0.1:<port>`; an endpoint not named keeps its default. Port: 1 to 65535, no sign or leading zero. See docs/ENTRYPOINTS.md.
     #[arg(long = "endpoint", value_name = "NAME=PORT")]
     pub endpoint: Vec<EndpointPort>,
+    /// Build what the entrypoint's run needs, print where the run with this `--invocation` will put things, and run nothing
+    ///
+    /// `--json` prints one `PrepareEntry` record; without it, a `key: value` block that is not a contract. See docs/ENTRYPOINTS.md.
+    #[arg(
+        long = "prepare",
+        requires = "invocation",
+        conflicts_with_all = ["copy_out", "shell", "cat_out", "list_out", "fields"]
+    )]
+    pub prepare: bool,
     /// Force execution, ignoring any cached result
     ///
     /// Every target the selector matches, wherever the run reaches it; other dependencies still come from cache.
@@ -988,6 +997,52 @@ impl RunApp {
     /// finishing (uploads), silently, and the exit status stays as the tool
     /// ended. An INT, TERM or HUP heph received while the tool ran is a
     /// cancel ([`bootstrap::cancel_requested`]).
+    /// `--prepare`: build the entrypoint's closure through the engine's
+    /// [`prepare_invocation`](crate::engine::Engine::prepare_invocation),
+    /// then print where the run with this `--invocation` will put things.
+    /// A failed build is rendered and exits as a run's does.
+    async fn prepare(
+        self,
+        ctx: &AppContext,
+        rs: Arc<crate::engine::request_state::RequestState>,
+        addr: crate::htaddr::Addr,
+    ) -> anyhow::Result<Option<hcore::process::Exit>> {
+        self.label.set(format!("Preparing {}", addr.format()));
+        // `requires = "invocation"` at parse time.
+        let id = self
+            .args
+            .invocation
+            .clone()
+            .context("--prepare requires --invocation")?;
+        let req = crate::engine::PrepareRequest::new(
+            addr.clone(),
+            self.args.args.clone(),
+            // Refused at `selection` when a name repeats, so this cannot fail.
+            endpoint_overrides(&self.args.endpoint)?,
+            id,
+        );
+        let res = Arc::clone(&self.engine)
+            .prepare_invocation(Arc::clone(&rs), req)
+            .await;
+        let root = self.engine.root().to_path_buf();
+        let out = &self.args.out;
+        crate::commands::errors::finalize(ctx, &rs, res, None, |prepared| {
+            let entry = run_json::PrepareEntry::new(addr, prepared, &root);
+            if out.enabled() {
+                out.record_of(&entry, &output::never_cancelled)
+            } else {
+                use std::io::Write as _;
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(entry.text().as_bytes())
+                    .and_then(|()| stdout.flush())
+                    .context("printing --prepare's paths")
+            }
+        })
+        .await
+        .map(|()| None)
+    }
+
     async fn invoke(
         self,
         ctx: AppContext,
@@ -1363,7 +1418,9 @@ impl App for RunApp {
             ))
         };
         let json = self.args.out.enabled();
-        let (events, json_events) = request_events(json, ctx.event_sender());
+        // `--prepare`'s document is one record printed once the build is
+        // done, not a fold of the events: they go to the display (stderr).
+        let (events, json_events) = request_events(json && !self.args.prepare, ctx.event_sender());
         // The shell target is fixed when the request is built: no frame may
         // resolve before it is known (see `ShellTarget`).
         let rs = self.engine.new_state_with_shell(
@@ -1397,6 +1454,13 @@ impl App for RunApp {
         // rather than saying a target nobody could read is not an entrypoint.
         if let Matcher::Addr(addr) = &self.matcher {
             match self.engine.is_entrypoint(&rs, addr).await {
+                // Builds the closure and prints where the run will put
+                // things; invokes nothing. Its own `--json` record, so before
+                // the refusal below.
+                Ok(true) if self.args.prepare => {
+                    let addr = addr.clone();
+                    return self.prepare(&ctx, rs, addr).await;
+                }
                 // Only known once the matcher resolved, but before anything
                 // executes: an entrypoint runs a program on the terminal, and
                 // has no entry to report. A usage error (exit 2), as clap's
@@ -1424,7 +1488,10 @@ impl App for RunApp {
                     }
                     return outcome;
                 }
-                Err(e) if !self.args.args.is_empty() => {
+                // With args or `--prepare` nothing builds below: report why
+                // the address did not resolve (an unbound family's params,
+                // say) rather than that it is not an entrypoint.
+                Err(e) if !self.args.args.is_empty() || self.args.prepare => {
                     let res: anyhow::Result<()> = Err(e);
                     crate::commands::errors::finalize(&ctx, &rs, res, None, |_| Ok(())).await?;
                     return Ok(None);
@@ -1436,6 +1503,13 @@ impl App for RunApp {
             anyhow::bail!(
                 "arguments after `--` are taken only by a single entrypoint target \
                  (`entrypoint = True`) that declares `args = True`; {} is not one",
+                self.selection(),
+            );
+        }
+        if self.args.prepare {
+            anyhow::bail!(
+                "--prepare prepares an entrypoint's run (`entrypoint = True`), and {} is not \
+                 one: drop --prepare",
                 self.selection(),
             );
         }

@@ -242,6 +242,23 @@ impl<R: Record + 'static> JsonArgs<R> {
         self.printer().record(value, cancelled)
     }
 
+    /// Print `value`, a record of another type than `R`, on stdout with
+    /// every one of its fields, through `--jq`: the document of a mode of
+    /// the command that does not print `R` (`run --prepare`). `--fields`
+    /// indexes `R`'s table, so the command refuses it in that mode.
+    pub fn record_of<P>(&self, value: &P, cancelled: Cancelled<'_>) -> anyhow::Result<()>
+    where
+        P: Record + Serialize,
+    {
+        Printer::<P, _>::new(
+            BufWriter::new(std::io::stdout()),
+            Style::for_stdout(),
+            Selection::all(P::FIELDS),
+            self.jq.as_ref(),
+        )
+        .record(value, cancelled)
+    }
+
     /// [`Printer::null`] on stdout.
     pub fn null(&self, cancelled: Cancelled<'_>) -> anyhow::Result<()> {
         self.printer().null(cancelled)

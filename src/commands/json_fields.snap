@@ -275,6 +275,20 @@ run	stage	string?	free	default
 run	streamed	bool	free	default
 run	timed_out	bool	free	default
 run	truncated	bool	free	default
+run --prepare	addr	string	free	default
+run --prepare	endpoints	[object]	free	default
+run --prepare	endpoints[].address	string	free	default
+run --prepare	endpoints[].name	string	free	default
+run --prepare	endpoints[].program	string?	free	default
+run --prepare	endpoints[].protocol	string	free	default
+run --prepare	endpoints[].source_map	[object]	free	default
+run --prepare	endpoints[].source_map[].from	string	free	default
+run --prepare	endpoints[].source_map[].origin	"invocation"	free	default
+run --prepare	endpoints[].source_map[].origin	"relative"	free	default
+run --prepare	endpoints[].source_map[].origin	string	free	default
+run --prepare	endpoints[].source_map[].to	string	free	default
+run --prepare	invocation	string	free	default
+run --prepare	sandbox	string	free	default
 session inflight	id	string	free	default
 session inflight	report	string	free	default
 session list	argv	[string]	free	default

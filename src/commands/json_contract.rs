@@ -504,6 +504,11 @@ mod tests {
             "CacheTier" => Derived(crate::commands::run_json::CacheTier::__OUTPUT_SHAPE),
             "RunFailure" => Derived(crate::commands::run_json::RunFailure::__OUTPUT_SHAPE),
             "CredentialWalk" => Derived(crate::commands::run_json::CredentialWalk::__OUTPUT_SHAPE),
+            "PrepareEndpoint" => {
+                Derived(crate::commands::run_json::PrepareEndpoint::__OUTPUT_SHAPE)
+            }
+            "SourceMapEntry" => Derived(crate::commands::run_json::SourceMapEntry::__OUTPUT_SHAPE),
+            "SourceOrigin" => Derived(crate::commands::run_json::SourceOrigin::__OUTPUT_SHAPE),
             "FamilyUnboundJson" => {
                 Derived(crate::commands::run_json::FamilyUnboundJson::__OUTPUT_SHAPE)
             }
@@ -676,10 +681,16 @@ mod tests {
     fn field_lines() -> (BTreeSet<String>, BTreeSet<String>) {
         let mut lines = BTreeSet::new();
         let mut unknown = BTreeSet::new();
-        for (path, leaf) in leaves(&cli_command()) {
-            let Some(fields) = field_table(&leaf) else {
-                continue;
-            };
+        let tables = leaves(&cli_command())
+            .into_iter()
+            .filter_map(|(path, leaf)| Some((path, field_table(&leaf)?)))
+            // A mode whose record is not its command's `--fields` table:
+            // every field is printed.
+            .chain([(
+                "run --prepare".to_string(),
+                <crate::commands::run_json::PrepareEntry as output::Record>::FIELDS,
+            )]);
+        for (path, fields) in tables {
             for f in fields {
                 let mut paths = Vec::new();
                 expand(f.name, f.kind, 0, &mut paths, &mut unknown);
