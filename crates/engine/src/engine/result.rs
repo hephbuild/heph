@@ -11,7 +11,7 @@ use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
     TargetSpec,
 };
-use crate::engine::query::{Candidate, reconcile_by_name};
+use crate::engine::query::{Candidate, FamilyListing, names_outright, reconcile_by_name};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::spec::EngineTargetSpec;
 use async_recursion::async_recursion;
@@ -516,7 +516,17 @@ impl ProviderExecutor for EngineProviderExecutor {
             // provider-minor, in list order, duplicates included, because that
             // sequence is folded in order into the consumer's def hash. No trust
             // marker joins the hash — the dep list already is in it.
-            let trusted = rs.listed_facts_trust().trusts() && m.reads_listed_facts();
+            //
+            // A family (I2) the matcher does not name outright is no dep: it
+            // is skipped as every multi-target selection skips one, on its
+            // listed `family` fact when that is trusted and known, else on its
+            // spec's meta. Like a listed No, a listed `family: true` only
+            // removes from the dep set; a wrong `false` keeps a family, whose
+            // build then refuses with `FamilyUnbound`. Listings are reconciled
+            // for that fact only in a package where one says `true`
+            // ([`FamilyListing`]).
+            let trusts = rs.listed_facts_trust().trusts();
+            let trusted = trusts && m.reads_listed_facts();
             let mut result = Vec::new();
             loop {
                 let mut candidates = match per_pkg.next().await {
@@ -533,7 +543,14 @@ impl ProviderExecutor for EngineProviderExecutor {
                         return Err(e);
                     }
                 };
-                if trusted {
+                let family_listing = if trusts && !trusted {
+                    FamilyListing::of(&candidates)
+                } else {
+                    FamilyListing::Unknown
+                };
+                let reconciled = trusted || family_listing == FamilyListing::Reconcile;
+                if reconciled {
+                    engine.count_listing_merge();
                     reconcile_by_name(&mut candidates);
                 }
                 for Candidate { addr, facts, .. } in candidates {
@@ -544,7 +561,25 @@ impl ProviderExecutor for EngineProviderExecutor {
                     };
                     match verdict {
                         MatchResult::MatchYes if by_addr == MatchResult::MatchYes => {
-                            result.push(addr)
+                            let listed_family = if reconciled {
+                                facts.family()
+                            } else {
+                                family_listing.unreconciled()
+                            };
+                            let family =
+                                names_outright(m, &addr).then_some(false).or(listed_family);
+                            let family = match family {
+                                Some(family) => family,
+                                None => spec_is_family(&engine, &rs, &addr).await,
+                            };
+                            if family {
+                                tracing::debug!(
+                                    addr = %addr.format(),
+                                    "a family: skipped by a query target"
+                                );
+                            } else {
+                                result.push(addr);
+                            }
                         }
                         MatchResult::MatchNo => {}
                         // A listed Yes or a shrug: resolve.
@@ -572,8 +607,8 @@ impl ProviderExecutor for EngineProviderExecutor {
 
 /// Whether a query-target candidate that neither its addr nor a listed No
 /// decided matches `m`: by its resolved spec, then by its def if the spec
-/// shrugs. `Ok(false)` for a candidate that was never there or that cycles
-/// back to the query's caller.
+/// shrugs. `Ok(false)` for a candidate that was never there (not found, or
+/// its target refuses its args) or that cycles back to the query's caller.
 ///
 /// Resolving here is a speculative inspection, not a dependency: a
 /// speculative rs means a rejected candidate leaves no edge in the shared dep
@@ -589,14 +624,28 @@ async fn resolved_match(
     let spec = match Arc::clone(engine).get_spec(spec_rs.clone(), addr).await {
         Ok(spec) => spec,
         Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => return Ok(false),
+        // Its target refuses its args: never there either (`skip_unresolvable`).
+        Err(e) if crate::engine::params::refused_arg(addr, &e).is_some() => return Ok(false),
         // Cycle means this target depends (transitively) on the current query
         // caller. It cannot be a dep of the caller — skip it rather than error.
         Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
         Err(e) => return Err(e),
     };
+    let family = spec
+        .meta
+        .as_deref()
+        .is_some_and(hplugin::provider::TargetMeta::is_family);
+    // A family the matcher does not name outright is no dep (I2), whatever
+    // its spec matches.
+    if family && !names_outright(m, addr) {
+        tracing::debug!(addr = %addr.format(), "a family: skipped by a query target");
+        return Ok(false);
+    }
     match crate::engine::matcher_spec::match_spec(m, &spec) {
         MatchResult::MatchYes => Ok(true),
         MatchResult::MatchNo => Ok(false),
+        // A family has no def to decide on (I2), as in `Engine::query`.
+        MatchResult::MatchShrug if family => Ok(false),
         MatchResult::MatchShrug => {
             let def = match Arc::clone(engine).get_def(spec_rs, addr).await {
                 Ok(def) => def,
@@ -608,6 +657,29 @@ async fn resolved_match(
                 crate::engine::matcher_target::match_target(m, &spec, &def.target_def)
                     == MatchResult::MatchYes,
             )
+        }
+    }
+}
+
+/// Whether a query-target candidate its addr selected is a family, when no
+/// listed fact said: its spec's meta, resolved speculatively as
+/// [`resolved_match`] does. A candidate that does not resolve here (one
+/// never there, a cycle back to the caller, any failure) is no family: it
+/// stays in the dep set as it did before families, and its build reports
+/// whatever is wrong with it.
+async fn spec_is_family(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) -> bool {
+    match Arc::clone(engine).get_spec(rs.speculative(), addr).await {
+        Ok(spec) => spec
+            .meta
+            .as_deref()
+            .is_some_and(hplugin::provider::TargetMeta::is_family),
+        Err(e) => {
+            tracing::debug!(
+                addr = %addr.format(),
+                error = %e,
+                "query target candidate did not resolve; kept, not a family"
+            );
+            false
         }
     }
 }
@@ -637,6 +709,18 @@ pub struct ExtendedTargetDef {
 pub struct BatchResult {
     pub ok: Vec<Arc<EResult>>,
     pub errors: Vec<(Addr, anyhow::Error)>,
+    /// The families the selection skipped (I2): matched, but not built.
+    pub families_skipped: usize,
+    /// The least of those, by package, name and args: the one an empty
+    /// selection names when it says how to run a family. `None` when none
+    /// was skipped.
+    pub first_family: Option<Addr>,
+}
+
+/// Whether `a` sorts before `b`: by package, name, then args. Stable across
+/// runs, unlike the order a concurrent walk finds them in.
+fn addr_before(a: &Addr, b: &Addr) -> bool {
+    (a.package.as_str(), a.name.as_str(), &a.args) < (b.package.as_str(), b.name.as_str(), &b.args)
 }
 
 // `EResult` + `ArtifactMeta` now live in the `heph-plugin` contract crate (the
@@ -2553,6 +2637,25 @@ fn culprit_record(
     if let Culprit::Target(c) = culprit {
         record = crate::engine::not_found::suggest(rs, record, c, e, &scrub);
     }
+    // An address `heph run` requested itself, refused for its params (a
+    // family left unbound, an undeclared arg), is told to bind with
+    // `--param`; a dependency keeps the address form its dependent can
+    // write. Requested itself: its path from a requested target is itself
+    // alone (`culprit_path`); `entry` is where the failure was met, which
+    // for a dependency on a family is the family too.
+    if rs.run_param() && culprit.target() == Some(entry) && path == std::slice::from_ref(entry) {
+        use crate::engine::params::{ParamError, refusal};
+        use hplugin::error::{BindForm, FamilyUnbound};
+        if let Some(f) = refusal::<FamilyUnbound>(e)
+            && f.addr == *entry
+        {
+            record.diagnostic.hints = f.hints(BindForm::RunParam);
+        } else if let Some(p) = refusal::<ParamError>(e)
+            && p.addr() == entry
+        {
+            record.diagnostic.hints = p.hints(BindForm::RunParam);
+        }
+    }
     record.path = path.iter().map(Addr::format).collect();
     if record.diagnostic.location.is_none()
         && let Culprit::Target(c) = culprit
@@ -2738,7 +2841,8 @@ fn record_culprit_ref(
                 .with_sandbox(sandbox)
                 .with_streamed(streamed)
                 .with_wrote_nothing(wrote_nothing)
-                .with_revision_changed(revision_changed(e)),
+                .with_revision_changed(revision_changed(e))
+                .with_refusal(crate::engine::params::kept_refusal(e)),
         ),
     );
     if fresh && let Some(claim) = claim {
@@ -4136,8 +4240,11 @@ impl Engine {
         // spec/def resolutions), and without the parent frame those calls get no
         // wait-for edge — a cycle running through them would hang instead of
         // reporting `MemoizerCycleError`.
+        // The families the walk skipped (I2). Read once the walk has ended.
+        let families_skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_family: Arc<parking_lot::Mutex<Option<Addr>>> = Arc::default();
         let walk = hcore::hmemoizer::spawn_with_cycle_ctx(
-            enclose!((self => engine, rs, owns_matched) {
+            enclose!((self => engine, rs, owns_matched, families_skipped, first_family) {
                 let matcher = matcher.clone();
                 let discovery = opts.discovery.clone();
                 let confirm_limit = Self::top_level_spawn_limit(engine.fan_out);
@@ -4162,6 +4269,9 @@ impl Engine {
                     // (`FuturesOrdered`), so the admission order is still the
                     // walk's order.
                     //
+                    // A family is skipped here, before the entrypoint check
+                    // (I2), and counted for the summary.
+                    //
                     // A confirmation is a provider `get`, which can build (go's
                     // runs `go list`), so it is drained like a spawned target:
                     // however the walk stops, the confirmations already in
@@ -4171,8 +4281,12 @@ impl Engine {
                     // never be told to stop, and its child process would skip
                     // `interrupt_child`'s SIGINT/grace.
                     // Boxed so `drop(addrs)` below really drops the walk.
-                    let mut addrs =
-                        Box::pin(Arc::clone(&engine).query(rs.clone(), &matcher, discovery));
+                    let mut addrs = Box::pin(Arc::clone(&engine).query_families(
+                        rs.clone(),
+                        &matcher,
+                        discovery,
+                        true,
+                    ));
                     let mut confirming = futures::stream::FuturesOrdered::new();
                     let mut addrs_done = false;
                     loop {
@@ -4186,9 +4300,10 @@ impl Engine {
                             // evaluating packages.
                             () = matched_tx.closed() => break,
                             Some(confirmed) = confirming.next(), if !confirming.is_empty() => {
-                                let confirmed: anyhow::Result<Option<Addr>> = confirmed;
+                                let confirmed: anyhow::Result<crate::engine::query::Confirmed> =
+                                    confirmed;
                                 match confirmed {
-                                    Ok(Some(addr)) => {
+                                    Ok(crate::engine::query::Confirmed::Selected(addr)) => {
                                         // Announce each match as it resolves so the
                                         // client can render a provisional "done X /
                                         // ~N" that grows while the matcher streams.
@@ -4204,7 +4319,19 @@ impl Engine {
                                             break;
                                         }
                                     }
-                                    Ok(None) => {}
+                                    Ok(crate::engine::query::Confirmed::Dropped) => {}
+                                    Ok(crate::engine::query::Confirmed::Family(addr)) => {
+                                        tracing::debug!(
+                                            addr = %addr.format(),
+                                            "a family: skipped by the selection"
+                                        );
+                                        families_skipped
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        let mut first = first_family.lock();
+                                        if first.as_ref().is_none_or(|f| addr_before(&addr, f)) {
+                                            *first = Some(addr);
+                                        }
+                                    }
                                     Err(e) => {
                                         drop(matched_tx.send(Err(e)).await);
                                         break;
@@ -4213,12 +4340,13 @@ impl Engine {
                             }
                             next = addrs.next(), if !addrs_done && confirming.len() < confirm_limit => {
                                 match next {
-                                    Some(Ok(addr)) => confirming.push_back(
+                                    Some(Ok((addr, family))) => confirming.push_back(
                                         Arc::clone(&engine).confirm_match(
                                             rs.clone(),
                                             gaps.clone(),
                                             &matcher,
                                             addr,
+                                            family,
                                         ),
                                     ),
                                     Some(Err(e)) => {
@@ -4403,6 +4531,13 @@ impl Engine {
                 complete: true,
             });
         }
+        // The walk task has been joined: nothing adds to it now.
+        let families_skipped = families_skipped.load(std::sync::atomic::Ordering::Relaxed);
+        if owns_matched && families_skipped > 0 {
+            rs.emit(crate::engine::event::BuildEventKind::FamiliesSkipped {
+                count: families_skipped,
+            });
+        }
 
         while let Some(joined) = set.join_next().await {
             Self::classify_joined(joined, fail_fast, &rs, &mut ok, &mut errors, &mut fatal);
@@ -4427,7 +4562,12 @@ impl Engine {
             return Err(CancelledError.into());
         }
 
-        Ok(BatchResult { ok, errors })
+        Ok(BatchResult {
+            ok,
+            errors,
+            families_skipped,
+            first_family: first_family.lock().take(),
+        })
     }
 
     /// Keep-going's counterpart of [`blame_walk_failure`] (U2, D5).
@@ -7514,6 +7654,13 @@ impl Engine {
             .get_spec_no_track(rs.clone(), addr)
             .await?;
 
+        // A family has no def until its required params are bound (I2): here,
+        // so every way to a def (`result`, `invoke`, a dep, `${src://…}`)
+        // refuses it before the driver sees its unsubstituted config.
+        if let Some(refused) = crate::engine::params::family_unbound(addr, spec.meta.as_deref()) {
+            return Err(refused);
+        }
+
         let driver = match self.drivers_by_name.get(&spec.driver) {
             Some(driver) => driver,
             None => {
@@ -7804,9 +7951,10 @@ impl Engine {
                     };
 
                     if let Some(transitive) = transitive {
-                        // `hash_str` digests the whole addr and formats it, so build
-                        // the id only once something will actually merge under it.
-                        let hash = spec.addr.hash_str();
+                        // `frozen_hash_str` digests the whole addr and formats it, so
+                        // build the id only once something will actually merge under
+                        // it. Frozen: the id reaches the consumer's def hash.
+                        let hash = spec.addr.frozen_hash_str();
                         let id = crate::engine::expand::transitive_id(&hash, i);
                         anyhow::Ok(Some((id, transitive, spec, group)))
                     } else {
@@ -7991,7 +8139,7 @@ impl Engine {
                 Arc::clone(provider),
             ));
 
-            let spec = match provider
+            let (spec, meta) = match provider
                 .provider
                 .get(
                     GetRequest {
@@ -8008,7 +8156,7 @@ impl Engine {
                 )
                 .await
             {
-                Ok(GetResponse { target_spec }) => target_spec,
+                Ok(GetResponse { target_spec, meta }) => (target_spec, meta),
                 Err(GetError::NotFound) => continue,
                 // Return e directly (not bail!(e)) to preserve typed-error downcast
                 // through the anyhow::Error chain — required for CycleError handling.
@@ -8041,9 +8189,34 @@ impl Engine {
                     target: Some(addr.clone()),
                 }));
             }
+            // Every target's args checked against its params and its
+            // provider's address args; for one that declares params,
+            // `${param:…}` substituted (I4). One without is moved through
+            // untouched.
+            // The schema lookup is the deferred walk's (`deferred_refs`).
+            // With no driver by that name no option is deferrable, so any
+            // refusal past the lookup is the unknown driver's, said as such.
+            let mut no_driver = None;
+            let spec = crate::engine::params::apply(
+                spec,
+                meta.as_deref(),
+                &provider.address_args,
+                |driver| {
+                    let schema = self.drivers_by_name.get(driver).map(|d| d.driver.schema());
+                    if schema.is_none() {
+                        no_driver = Some(driver.to_owned());
+                    }
+                    schema
+                },
+            )
+            .map_err(|e| match no_driver.take() {
+                Some(driver) => self.driver_not_found(&driver),
+                None => crate::engine::params::refused(e),
+            })?;
 
             return anyhow::Ok(Arc::new(EngineTargetSpec {
                 spec: Arc::new(spec),
+                meta,
                 provider: provider.name.clone(),
             }));
         }
@@ -8057,7 +8230,7 @@ impl Engine {
     }
 }
 
-/// Stamp `_origin = dest.hash_str()` (and, when known, `exclude_provider =
+/// Stamp `_origin = dest.frozen_hash_str()` (and, when known, `exclude_provider =
 /// dest_provider`) onto any input whose ref points at a query target.
 ///
 /// `_origin` makes each requesting target get its own per-dest variant of the
@@ -8087,11 +8260,21 @@ fn rewrite_query_inputs(
     for input in &mut def.inputs {
         let r = &input.r#ref.r#ref;
         if r.package.as_str() == hplugin_query::pluginquery::PACKAGE {
-            let origin = origin.get_or_insert_with(|| dest.hash_str());
+            // Frozen: `_origin` is an arg of a dep's address, which reaches
+            // the def hash.
+            let origin = origin.get_or_insert_with(|| dest.frozen_hash_str());
             let mut args = r.args.clone();
-            args.insert("_origin".to_string(), origin.clone());
-            if !dest_provider.is_empty() && !args.contains_key("exclude_provider") {
-                args.insert("exclude_provider".to_string(), dest_provider.to_string());
+            args.insert(
+                hplugin_query::pluginquery::ORIGIN_ARG.to_string(),
+                origin.clone(),
+            );
+            if !dest_provider.is_empty()
+                && !args.contains_key(hplugin_query::pluginquery::EXCLUDE_PROVIDER_ARG)
+            {
+                args.insert(
+                    hplugin_query::pluginquery::EXCLUDE_PROVIDER_ARG.to_string(),
+                    dest_provider.to_string(),
+                );
             }
             input.r#ref.r#ref = Addr::new(r.package.clone(), r.name.clone(), args);
         }
@@ -11492,7 +11675,7 @@ mod tests {
             .args
             .get("_origin")
             .expect("query input must be annotated with _origin");
-        assert_eq!(*origin, addr_a.hash_str());
+        assert_eq!(*origin, addr_a.frozen_hash_str());
         Ok(())
     }
 
@@ -12417,6 +12600,7 @@ mod tests {
                     .await
                     .map_err(|e| GetError::Other(anyhow::Error::new(e)))?;
                 Ok(GetResponse {
+                    meta: None,
                     target_spec: TargetSpec {
                         addr,
                         driver: "exec".to_string(),
@@ -14963,7 +15147,7 @@ mod tests {
             let spec = self.spec.clone();
             Box::pin(async move {
                 if req.addr == spec.addr {
-                    Ok(GetResponse { target_spec: spec })
+                    Ok(GetResponse::new(spec))
                 } else {
                     Err(GetError::NotFound)
                 }
@@ -14976,6 +15160,102 @@ mod tests {
         ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
             Box::pin(async { Ok(ProbeResponse { states: vec![] }) })
         }
+    }
+
+    /// [`OneTargetProvider`] whose `get` also answers `meta`.
+    struct MetaTargetProvider {
+        inner: OneTargetProvider,
+        meta: Option<SArc<hplugin::provider::TargetMeta>>,
+    }
+
+    impl crate::engine::provider::Provider for MetaTargetProvider {
+        fn config(&self, req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+            self.inner.config(req)
+        }
+        fn list<'a>(
+            &'a self,
+            req: ListRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>,
+        > {
+            self.inner.list(req, ctoken)
+        }
+        fn list_packages<'a>(
+            &'a self,
+            req: ListPackagesRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<
+            'a,
+            anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListPackageResponse>> + Send>>,
+        > {
+            self.inner.list_packages(req, ctoken)
+        }
+        fn get<'a>(
+            &'a self,
+            req: GetRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
+            let meta = self.meta.clone();
+            let inner = self.inner.get(req, ctoken);
+            Box::pin(async move {
+                let mut res = inner.await?;
+                res.meta = meta;
+                Ok(res)
+            })
+        }
+        fn probe<'a>(
+            &'a self,
+            req: ProbeRequest,
+            ctoken: &'a (dyn Cancellable + Send + Sync),
+        ) -> BoxFuture<'a, anyhow::Result<ProbeResponse>> {
+            self.inner.probe(req, ctoken)
+        }
+    }
+
+    async fn spec_meta_of(
+        meta: Option<SArc<hplugin::provider::TargetMeta>>,
+    ) -> anyhow::Result<Option<SArc<hplugin::provider::TargetMeta>>> {
+        let dir = tempdir()?;
+        let mut engine = Engine::new(Config::for_tests(dir.path()))?;
+        let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+        let spec = TargetSpec {
+            addr: addr.clone(),
+            driver: "blocking".to_string(),
+            ..Default::default()
+        };
+        engine.register_provider(move |_| {
+            Box::new(MetaTargetProvider {
+                inner: OneTargetProvider { spec },
+                meta,
+            })
+        })?;
+        let engine = Arc::new(engine);
+        let spec = engine.clone().get_spec(engine.new_state(), &addr).await?;
+        Ok(spec.meta.clone())
+    }
+
+    /// The engine memoizes the provider's own `Arc` beside the spec, and a
+    /// target with no meta stays a bare `None`: nothing is allocated for it.
+    #[tokio::test]
+    async fn get_without_meta_allocates_nothing() -> anyhow::Result<()> {
+        assert!(spec_meta_of(None).await?.is_none());
+
+        let decl = hplugin::provider::MetaDecl {
+            doc: Some("Run it".to_string()),
+            ..Default::default()
+        };
+        let meta = SArc::new(
+            hplugin::provider::TargetMeta::check(&decl)?
+                .meta
+                .context("a doc is meta")?,
+        );
+        let got = spec_meta_of(Some(SArc::clone(&meta)))
+            .await?
+            .context("meta dropped on the way to the engine spec")?;
+        assert!(SArc::ptr_eq(&got, &meta), "the provider's Arc, not a copy");
+        Ok(())
     }
 
     /// Engine with the `blocking` driver + a single cacheable target `//pkg:a`.
@@ -18802,7 +19082,7 @@ mod tests {
             let found = self.targets.iter().find(|t| t.addr == req.addr).cloned();
             Box::pin(async move {
                 match found {
-                    Some(target_spec) => Ok(GetResponse { target_spec }),
+                    Some(target_spec) => Ok(GetResponse::new(target_spec)),
                     None => Err(GetError::NotFound),
                 }
             })

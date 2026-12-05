@@ -129,6 +129,11 @@ pub struct RunArgs {
     /// Not needed once an address, label(), driver() or tree_output() is joined with `&&`; see below.
     #[arg(long)]
     pub dangerously_allow_all: bool,
+    /// Bind a param of the one address being run (repeatable): `--param test=TestA //pkg:t`
+    ///
+    /// The same as `//pkg:t@test=TestA`, without quoting the address. Not with a selection; a key the address already binds to another value is refused.
+    #[arg(long = "param", value_name = "KEY=VALUE")]
+    pub param: Vec<String>,
     /// Force execution, ignoring any cached result
     ///
     /// Every target the selector matches, wherever the run reaches it; other dependencies still come from cache.
@@ -296,7 +301,90 @@ pub(crate) fn selection(
     if let Some(expr) = &args.expr {
         refuse_whole_packages(&m, expr, args.dangerously_allow_all)?;
     }
-    Ok((shell, m))
+    if args.param.is_empty() {
+        return Ok((shell, m));
+    }
+    let Matcher::Addr(addr) = &m else {
+        anyhow::bail!(
+            "--param binds the one address being run, and `{}` is a selection; \
+             name one address, or put the value in it (`//pkg:t@key=value`)",
+            crate::htquery::format(&m)
+        );
+    };
+    let bound = bind_params(addr, &args.param)?;
+    // `--shell=ADDR` naming the selected address enters it as bound.
+    let shell = match shell {
+        ShellFlag::Target(s) if s == *addr => ShellFlag::Target(bound.clone()),
+        other => other,
+    };
+    Ok((shell, Matcher::Addr(bound)))
+}
+
+/// A `--param` whose key the address already binds to another value (D13):
+/// neither is chosen over the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamConflict {
+    pub name: crate::htaddr::ParamName,
+    /// The value the address binds.
+    pub in_address: String,
+    /// The value `--param` gives.
+    pub in_flag: crate::htaddr::ParamValue,
+}
+
+impl std::fmt::Display for ParamConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "param `{}` is `{}` in the address and `{}` in --param: drop one, or give both \
+             the same value",
+            self.name, self.in_address, self.in_flag
+        )
+    }
+}
+
+impl std::error::Error for ParamConflict {}
+
+/// `addr` with each `--param KEY=VALUE` merged into its args (D13). Key and
+/// value obey the same rules as an address's; a key given twice is refused,
+/// and so is one the address binds to a different value ([`ParamConflict`]).
+/// The same value twice, once in each place, is the same address.
+pub fn bind_params(
+    addr: &crate::htaddr::Addr,
+    params: &[String],
+) -> anyhow::Result<crate::htaddr::Addr> {
+    use crate::htaddr::{ParamName, ParamValue};
+    let mut args = addr.args.clone();
+    let mut given = std::collections::BTreeSet::new();
+    for p in params {
+        let (k, v) = p
+            .split_once('=')
+            .with_context(|| format!("--param {p}: expected KEY=VALUE"))?;
+        let name = ParamName::new(k).with_context(|| format!("--param {p}"))?;
+        let value = ParamValue::new(v).with_context(|| format!("--param {p}"))?;
+        anyhow::ensure!(
+            given.insert(name.clone()),
+            "--param {name} is given twice; give each param once"
+        );
+        match args.get(name.as_str()) {
+            Some(bound) if bound != value.as_str() => {
+                return Err(ParamConflict {
+                    in_address: bound.clone(),
+                    name,
+                    in_flag: value,
+                }
+                .into());
+            }
+            Some(_) => {}
+            None => {
+                args.insert(name.as_str().to_owned(), value.as_str().to_owned());
+            }
+        }
+    }
+    Ok(crate::htaddr::Addr::new(
+        addr.package.clone(),
+        addr.name.clone(),
+        args,
+    ))
 }
 
 /// A `-e` selection that takes whole packages
@@ -1159,6 +1247,9 @@ impl App for RunApp {
                 terminal: shell_terminal,
             }),
         );
+        // This command binds params with `--param`: a family it requested is
+        // told so, before anything resolves.
+        rs.offer_run_param();
         // The request's first event, before anything resolves: the clock
         // counts from it, and the lookups below can take as long as a
         // provider does to evaluate its source (STAGE-18).
@@ -1411,20 +1502,33 @@ pub async fn build(
                 .await
                 .map(|r| vec![r])
         }
-        m => engine
-            .result(rs, &m, outputs, opts)
-            .await
-            // NOT `.map(|batch| batch.ok)`: keep-going failures ride
-            // inside the Ok and must fold into `res`, or an error the
-            // registry didn't record exits 0 in silence. See `fold_batch`.
-            .and_then(crate::commands::errors::fold_batch)
+        m => {
+            let batch = Arc::clone(&engine)
+                .result(Arc::clone(&rs), &m, outputs, opts)
+                .await?;
+            let (families, first_family) = (batch.families_skipped, batch.first_family.clone());
+            // NOT `batch.ok`: keep-going failures ride inside the Ok and
+            // must fold into `res`, or an error the registry didn't record
+            // exits 0 in silence. See `fold_batch`.
+            let results = crate::commands::errors::fold_batch(batch)?;
+            // A selection that matched only families ran nothing, and says
+            // how to run one (I2), not "check your selector".
+            if results.is_empty()
+                && gaps.is_empty()
+                && let Some(family) = first_family
+            {
+                return Err(
+                    crate::commands::errors::only_families(&engine, rs, family, families)
+                        .await
+                        .into(),
+                );
+            }
             // A selector that chose nothing is a failed run, not a
             // successful empty one — see `require_non_empty`. Unless the
             // walk skipped something: then the skips are the answer, not
             // "check your selector".
-            .and_then(|results| {
-                crate::commands::errors::require_non_empty_unless_incomplete(results, gaps)
-            }),
+            crate::commands::errors::require_non_empty_unless_incomplete(results, gaps)
+        }
     }
 }
 
@@ -1439,6 +1543,13 @@ impl RunArgs {
         use clap::FromArgMatches as _;
         let cmd = Self::augment_args(clap::Command::new("run").no_binary_name(true));
         Self::from_arg_matches(&cmd.try_get_matches_from(args)?)
+    }
+
+    /// The matcher `heph run` selects with these arguments from `base_pkg`,
+    /// `--param` bound into its address: what [`execute`] runs, refused
+    /// before anything builds.
+    pub fn matcher(&self, base_pkg: &crate::htpkg::PkgBuf) -> anyhow::Result<Matcher> {
+        selection(self, base_pkg).map(|(_, m)| m)
     }
 
     /// Whether the run reads the selected targets' outputs.
@@ -2349,6 +2460,22 @@ mod tests {
             &["-e", "//p:fast || //p:slow"],
         ] {
             select(argv).unwrap_or_else(|e| panic!("{argv:?}: {e:#}"));
+        }
+    }
+
+    /// `--shell=ADDR` naming the address `--param` binds enters it bound:
+    /// the shell's target and the selection stay one address.
+    #[test]
+    fn param_binds_the_shell_target_it_names() {
+        let bound = crate::htaddr::parse_addr("//p:t@test=A").expect("addr");
+        for argv in [
+            &["--shell=//p:t", "--param", "test=A"][..],
+            &["--shell=//p:t", "--param", "test=A", "//p:t"],
+        ] {
+            let (shell, m) = selection(&parse(argv), &PkgBuf::from(""))
+                .unwrap_or_else(|e| panic!("{argv:?}: {e:#}"));
+            assert_eq!(shell, ShellFlag::Target(bound.clone()), "{argv:?}");
+            assert_eq!(m, Matcher::Addr(bound.clone()), "{argv:?}");
         }
     }
 

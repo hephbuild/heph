@@ -25,9 +25,12 @@ use hplugin::driver::{DriverField, DriverSchema};
 use hplugin::function::{
     FnArgs, FnCallContext, FnOutcome, FunctionRegistry, PluginFn, PluginFnDef,
 };
-use hplugin::lsp::LspEngine;
+use hplugin::lsp::{
+    At, FileTargetsAnswer, FileTargetsError, FileTargetsQuery, ListedTarget, LspEngine, Row,
+    row_json,
+};
 use hplugin::provider::Provider as _;
-use hplugin::provider::{StateField, StateSchema};
+use hplugin::provider::{MetaDecl, StateField, StateSchema, TargetMeta};
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -59,6 +62,13 @@ impl Gate {
         *self.open.lock().expect("gate lock") = true;
         self.cv.notify_all();
     }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().expect("gate lock");
+        while !*open {
+            open = self.cv.wait(open).expect("gate wait");
+        }
+    }
 }
 
 struct FakeEngine {
@@ -70,6 +80,100 @@ struct FakeEngine {
     /// What the engine lists besides the BUILD files, and how often it was
     /// asked.
     listed: Arc<Listed>,
+    /// What the engine resolves as a file's attached targets and lists as
+    /// metas, and what it was asked.
+    attached: Arc<Attached>,
+}
+
+/// The fake's attached targets: canned resolver rows per file, canned metas
+/// per listed target, and a log of every call that reached it.
+#[derive(Default)]
+struct Attached {
+    /// Root-relative file → the rows `file_targets` answers for it.
+    rows: Mutex<std::collections::BTreeMap<String, Vec<Row>>>,
+    /// Every `file_targets` query, in order: what text reached the resolver.
+    queries: Mutex<Vec<FileTargetsQuery>>,
+    /// While set and closed, `file_targets` blocks on it (a cold listing).
+    gate: Mutex<Option<Arc<Gate>>>,
+    /// Answer every `file_targets` with this failure instead.
+    fail: Mutex<Option<Fail>>,
+    /// Package → target name → the meta `list_targets_meta` gives it.
+    metas: Mutex<
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, Arc<TargetMeta>>>,
+    >,
+    /// Every `invalidate_changed` argument, in order.
+    invalidated: Mutex<Vec<String>>,
+    /// How many `invalidate_all_packages` calls reached it.
+    invalidated_all: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone, Copy)]
+enum Fail {
+    /// A bug in the resolver: the thread answering dies.
+    Panic,
+    /// The request's fault: `InvalidParams`.
+    Refused,
+    /// The engine's: `RequestFailed`.
+    Failed,
+}
+
+impl Attached {
+    fn set_rows(&self, file: &str, rows: Vec<Row>) {
+        self.rows
+            .lock()
+            .expect("attached lock")
+            .insert(file.to_string(), rows);
+    }
+
+    fn set_meta(&self, package: &str, name: &str, meta: Arc<TargetMeta>) {
+        self.metas
+            .lock()
+            .expect("attached lock")
+            .entry(package.to_string())
+            .or_default()
+            .insert(name.to_string(), meta);
+    }
+
+    fn set_fail(&self, fail: Option<Fail>) {
+        *self.fail.lock().expect("attached lock") = fail;
+    }
+
+    /// Block `file_targets` until the returned gate is released.
+    fn gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.gate.lock().expect("attached lock") = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn queries(&self) -> Vec<FileTargetsQuery> {
+        self.queries.lock().expect("attached lock").clone()
+    }
+
+    fn invalidated(&self) -> Vec<String> {
+        self.invalidated.lock().expect("attached lock").clone()
+    }
+
+    fn invalidated_all(&self) -> usize {
+        self.invalidated_all
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait (bounded) until `n` queries reached the resolver.
+    fn wait_queries(&self, n: usize) -> Vec<FileTargetsQuery> {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let queries = self.queries();
+            if queries.len() >= n {
+                return queries;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{n} file_targets queries expected, {} arrived",
+                queries.len()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// The fake's listing: the BUILD files under the root, as a real buildfile
@@ -142,10 +246,7 @@ impl FakeEngine {
 
     fn wait_for_gate(&self) {
         if let Some(gate) = &self.gate {
-            let mut open = gate.open.lock().expect("gate lock");
-            while !*open {
-                open = gate.cv.wait(open).expect("gate wait");
-            }
+            gate.wait();
         }
     }
 }
@@ -197,6 +298,7 @@ fn field(name: &str, ty: ParamType, doc: &str, required: bool) -> DriverField {
         ty,
         doc: doc.to_string(),
         required,
+        deferred: false,
     }
 }
 
@@ -327,6 +429,91 @@ impl LspEngine for FakeEngine {
         names.dedup();
         Ok(names)
     }
+    fn list_targets_meta(&self, package: &str) -> anyhow::Result<Vec<ListedTarget>> {
+        let metas = self
+            .attached
+            .metas
+            .lock()
+            .expect("attached lock")
+            .get(package)
+            .cloned()
+            .unwrap_or_default();
+        Ok(self
+            .list_targets(package)?
+            .into_iter()
+            .map(|name| ListedTarget {
+                meta: metas.get(&name).cloned(),
+                name,
+            })
+            .collect())
+    }
+    /// The canned rows of the query's file, as the engine's resolver would
+    /// answer them for `heph inspect file --json`: every row through
+    /// [`row_json`], the one rendering the lens arguments share.
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "`Fail::Panic` stands in for a resolver that panics"
+    )]
+    fn file_targets(&self, query: FileTargetsQuery) -> Result<FileTargetsAnswer, FileTargetsError> {
+        self.attached
+            .queries
+            .lock()
+            .expect("attached lock")
+            .push(query.clone());
+        let gate = self.attached.gate.lock().expect("attached lock").clone();
+        if let Some(gate) = gate {
+            gate.wait();
+        }
+        let fail = *self.attached.fail.lock().expect("attached lock");
+        match fail {
+            Some(Fail::Panic) => panic!("the resolver panicked (on purpose)"),
+            Some(Fail::Refused) => {
+                return Err(FileTargetsError::Refused(format!(
+                    "`{}` is a directory, not a file",
+                    query.file
+                )));
+            }
+            Some(Fail::Failed) => {
+                return Err(FileTargetsError::Failed(anyhow::anyhow!(
+                    "provider `go` failed to list //{}",
+                    query.file
+                )));
+            }
+            None => {}
+        }
+        let rows: Vec<Row> = self
+            .attached
+            .rows
+            .lock()
+            .expect("attached lock")
+            .get(&query.file)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| query.line.is_none_or(|l| r.at.holds(l)))
+            .collect();
+        let json = json!({
+            "file": query.file,
+            "line": query.line,
+            "rows": rows.iter().map(|r| row_json(r).expect("row json")).collect::<Vec<_>>(),
+            "skipped": [],
+            "with_entries": !rows.is_empty(),
+            "explain": query.explain.then(|| json!({"owners": [], "targets": [], "patterns": []})),
+        });
+        Ok(FileTargetsAnswer { rows, json })
+    }
+    fn invalidate_changed(&self, rel: &str) {
+        self.attached
+            .invalidated
+            .lock()
+            .expect("attached lock")
+            .push(rel.to_string());
+    }
+    fn invalidate_all_packages(&self) {
+        self.attached
+            .invalidated_all
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +638,8 @@ struct Lsp {
     server_requests: Vec<Request>,
     /// The fake engine's listing.
     listed: Arc<Listed>,
+    /// The fake engine's attached targets and metas.
+    attached: Arc<Attached>,
     /// The position encoding the server chose at `initialize`.
     encoding: String,
 }
@@ -512,12 +701,14 @@ impl Lsp {
             .build()
             .expect("runtime");
         let listed = Arc::new(Listed::default());
+        let attached = Arc::new(Attached::default());
         let engine: Arc<dyn LspEngine> = Arc::new(FakeEngine {
             root,
             registry: registry(),
             gate: gate.clone(),
             buildfile,
             listed: Arc::clone(&listed),
+            attached: Arc::clone(&attached),
         });
         let (client, server_end) = Connection::memory();
         let handle = rt.handle().clone();
@@ -537,8 +728,21 @@ impl Lsp {
             progress: Vec::new(),
             server_requests: Vec::new(),
             listed,
+            attached,
             encoding: "utf-16".to_string(),
         }
+    }
+
+    /// A server whose `textDocument/codeLens` waits `lens_wait` for its rows;
+    /// not yet initialized.
+    fn with_lens_wait(lens_wait: Duration) -> Lsp {
+        Lsp::with(
+            None,
+            plugin_buildfile::pluginbuildfile::LspRunOptions {
+                lens_wait,
+                ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
+            },
+        )
     }
 
     /// A server, initialized with default client capabilities.
@@ -610,16 +814,49 @@ impl Lsp {
                 .expect("no response within the timeout: the server hangs");
             match msg {
                 Message::Response(resp) if &resp.id == id => return resp,
-                Message::Response(_) => {}
-                Message::Request(req) => self.server_requests.push(req),
-                Message::Notification(n) => match n.method.as_str() {
-                    "textDocument/publishDiagnostics" => self.diagnostics.push(n.params),
-                    "window/showMessage" => self.messages.push(n.params),
-                    "$/progress" => self.progress.push(n.params),
-                    _ => {}
-                },
+                other => self.collect(other),
             }
         }
+    }
+
+    /// Keep a message that answers no request of the client's.
+    fn collect(&mut self, msg: Message) {
+        match msg {
+            Message::Response(_) => {}
+            Message::Request(req) => self.server_requests.push(req),
+            Message::Notification(n) => match n.method.as_str() {
+                "textDocument/publishDiagnostics" => self.diagnostics.push(n.params),
+                "window/showMessage" => self.messages.push(n.params),
+                "$/progress" => self.progress.push(n.params),
+                _ => {}
+            },
+        }
+    }
+
+    /// Take the first request the server sent with `method`, waiting
+    /// (bounded) for one when none has arrived yet.
+    fn next_server_request(&mut self, method: &str) -> Request {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            if let Some(i) = self.server_requests.iter().position(|r| r.method == method) {
+                return self.server_requests.remove(i);
+            }
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                panic!("no `{method}` request within {TIMEOUT:?}");
+            };
+            match self.client.receiver.recv_timeout(left) {
+                Ok(msg) => self.collect(msg),
+                Err(e) => panic!("no `{method}` request: {e}"),
+            }
+        }
+    }
+
+    /// The requests with `method` the server sent so far, collected.
+    fn server_requests_of(&self, method: &str) -> usize {
+        self.server_requests
+            .iter()
+            .filter(|r| r.method == method)
+            .count()
     }
 
     /// Send a request and return its `result`, failing on an error response.
@@ -631,6 +868,12 @@ impl Lsp {
     }
 
     fn initialize_with(&mut self, capabilities: Value) -> Value {
+        self.initialize_with_options(capabilities, Value::Null)
+    }
+
+    /// [`Lsp::initialize_with`], sending `options` as the
+    /// `initializationOptions`.
+    fn initialize_with_options(&mut self, capabilities: Value, options: Value) -> Value {
         let root = self.root();
         let result = self.request(
             "initialize",
@@ -639,6 +882,7 @@ impl Lsp {
                 "rootUri": file_uri(&root),
                 "workspaceFolders": [{"uri": file_uri(&root), "name": "ws"}],
                 "capabilities": capabilities,
+                "initializationOptions": options,
             }),
         );
         self.notify("initialized", json!({}));
@@ -803,6 +1047,10 @@ impl Drop for Lsp {
         if let Some(gate) = &self.gate {
             gate.release();
         }
+        let attached_gate = self.attached.gate.lock().ok().and_then(|g| g.clone());
+        if let Some(gate) = attached_gate {
+            gate.release();
+        }
         // Best effort: ask the server to shut down, then hang up. Neither may
         // block a failing test, so nothing here waits on the server.
         self.next_id += 1;
@@ -946,7 +1194,32 @@ fn degraded_entry(explained: &Value, name: &str) -> Value {
 }
 
 /// The base `target(` keys.
-const TARGET_KEYS: [&str; 5] = ["approval", "driver", "labels", "name", "transitive"];
+const TARGET_KEYS: [&str; 9] = [
+    "approval",
+    "attach",
+    "debug",
+    "doc",
+    "driver",
+    "labels",
+    "name",
+    "params",
+    "transitive",
+];
+
+/// The keys left in `target(name = "x", driver = "exec", │)`: `target`'s own
+/// and the `exec` driver's.
+const EXEC_MISSING_KEYS: [&str; 10] = [
+    "approval",
+    "attach",
+    "cmd",
+    "debug",
+    "doc",
+    "env",
+    "labels",
+    "params",
+    "transitive",
+    "workdir",
+];
 
 // ---------------------------------------------------------------------------
 // Per site kind.
@@ -1050,7 +1323,7 @@ fn completion_in_target_call_offers_only_missing_keys() {
     let result = lsp.completion(&doc);
     assert_eq!(
         labels(&result),
-        vec!["approval", "cmd", "env", "labels", "transitive", "workdir"],
+        EXEC_MISSING_KEYS,
         "only the missing heph keys"
     );
 
@@ -1241,7 +1514,7 @@ fn completion_in_target_call_is_unaffected_by_loaded_functions() {
     let result = lsp.completion(&doc);
     assert_eq!(
         labels(&result),
-        vec!["approval", "cmd", "env", "labels", "transitive", "workdir"],
+        EXEC_MISSING_KEYS,
         "only the missing heph keys"
     );
     assert_eq!(kind(&lsp.explain(&doc)), "target_key");
@@ -4470,4 +4743,735 @@ fn lsp_session_poller_death_ends_progress() {
     // The server outlives its poller.
     assert_eq!(lsp.request("heph/sessions", Value::Null), json!([]));
     lsp.shutdown_and_exit().expect("clean exit");
+}
+
+// ---------------------------------------------------------------------------
+// Lenses, `heph/fileTargets` and target docs (`docs/LSP.md`, "Lenses").
+// ---------------------------------------------------------------------------
+
+/// The source file the lens tests resolve.
+const TEST_FILE: &str = "go/pay/charge_test.go";
+/// [`TEST_FILE`] on disk.
+const TEST_DISK: &str = "package pay\n";
+/// [`TEST_FILE`] as the editor holds it, unsaved.
+const TEST_BUFFER: &str = "package pay\n\nfunc TestCharge(t *testing.T) {}\n";
+
+/// A client that takes `workspace/codeLens/refresh` and registers file
+/// watchers dynamically.
+fn lens_caps() -> Value {
+    json!({"workspace": {
+        "codeLens": {"refreshSupport": true},
+        "didChangeWatchedFiles": {"dynamicRegistration": true},
+    }})
+}
+
+/// The opt-in: the client runs `heph.run`.
+fn run_command() -> Value {
+    json!({"runCommand": true})
+}
+
+/// One resolver row for `addr`, as the engine builds it.
+fn row(lsp: &Lsp, addr: &str, title: &str, at: At) -> Row {
+    Row {
+        addr: hmodel::htaddr::parse_addr(addr).expect("addr"),
+        title: Arc::from(title),
+        doc: Arc::from(format!("{title}\n\nIn your terminal.").as_str()),
+        at,
+        argv: vec![
+            "/opt/heph/bin/heph".to_string(),
+            "run".to_string(),
+            addr.to_string(),
+        ],
+        cwd: lsp.root(),
+        entrypoint: true,
+        cached: false,
+        debug: None,
+    }
+}
+
+/// [`TEST_FILE`]'s rows: the file's own target, then one test function's,
+/// debuggable, on line 3.
+fn test_rows(lsp: &Lsp) -> Vec<Row> {
+    let mut one = row(
+        lsp,
+        "//go/pay:test_run@test=TestCharge",
+        "Run test",
+        At::Symbol {
+            line: 3,
+            end_line: 3,
+            symbol: Arc::from("TestCharge"),
+        },
+    );
+    one.debug = Some(hplugin::provider::DebugSpec {
+        protocol: Arc::from("dap"),
+        port: hmodel::htaddr::ParamName::new("port").expect("param name"),
+    });
+    vec![
+        row(lsp, "//go/pay:test_file", "Test this file", At::File),
+        one,
+    ]
+}
+
+/// A checked meta with `doc` and `params`, as a provider's `get` returns it.
+fn meta(doc: &str, params: &[(&str, Option<&str>)]) -> Arc<TargetMeta> {
+    let decl = MetaDecl {
+        doc: Some(doc.to_string()),
+        params: params
+            .iter()
+            .map(|(n, d)| (n.to_string(), d.map(str::to_string)))
+            .collect(),
+        ..MetaDecl::default()
+    };
+    let checked = TargetMeta::check(&decl).expect("a valid meta");
+    Arc::new(checked.meta.expect("a declared meta"))
+}
+
+/// Open [`TEST_FILE`] with [`TEST_DISK`] on disk and [`TEST_BUFFER`] in the
+/// editor, unsaved.
+fn open_test_file(lsp: &mut Lsp) -> Doc {
+    let doc = lsp.open(TEST_FILE, TEST_DISK);
+    lsp.change(&doc, TEST_BUFFER)
+}
+
+fn code_lens(lsp: &mut Lsp, uri: &str) -> Vec<Value> {
+    let result = lsp.request(
+        "textDocument/codeLens",
+        json!({"textDocument": {"uri": uri}}),
+    );
+    result
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("codeLens answered {result}"))
+}
+
+fn lens_titles(lenses: &[Value]) -> Vec<String> {
+    lenses
+        .iter()
+        .map(|l| l["command"]["title"].as_str().expect("title").to_string())
+        .collect()
+}
+
+const CREATED: u8 = 1;
+const CHANGED: u8 = 2;
+const DELETED: u8 = 3;
+
+/// `workspace/didChangeWatchedFiles` for root-relative `(file, type)` pairs.
+fn files_changed(lsp: &Lsp, changes: &[(&str, u8)]) {
+    let changes: Vec<Value> = changes
+        .iter()
+        .map(|(rel, typ)| json!({"uri": lsp.uri(rel), "type": typ}))
+        .collect();
+    lsp.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": changes}),
+    );
+}
+
+/// For the same unsaved buffer, each lens carries exactly the row
+/// `heph/fileTargets` returns (the JSON `heph inspect file --json` prints),
+/// at that row's line and titled with its title; and the buffer, not the
+/// disk, reaches the resolver, edits included (I8).
+///
+/// Deviation from the spec's row: plugin-buildfile cannot link the engine,
+/// so the lenses are compared with `heph/fileTargets` over the fake
+/// resolver, which renders rows through the same `row_json` as the engine's
+/// `heph inspect file`. The comparison with the real engine belongs in a
+/// `crates/e2e` test.
+#[test]
+fn lsp_codelens_matches_inspect() {
+    // This test is about what a lens carries, not when: wait for the rows.
+    let mut lsp = Lsp::with_lens_wait(TIMEOUT);
+    lsp.initialize_with_options(lens_caps(), run_command());
+    lsp.attached.set_rows(TEST_FILE, test_rows(&lsp));
+    let doc = open_test_file(&mut lsp);
+
+    let lenses = code_lens(&mut lsp, &doc.uri);
+    let inspect = lsp.request("heph/fileTargets", json!({"uri": doc.uri}));
+    let rows = inspect["rows"].as_array().expect("rows").clone();
+    assert_eq!(rows.len(), 2, "{inspect}");
+    let carried: Vec<Value> = lenses
+        .iter()
+        .map(|l| l["command"]["arguments"][0].clone())
+        .collect();
+    assert_eq!(carried, rows, "a lens carries its `heph/fileTargets` row");
+    for (lens, row) in lenses.iter().zip(&rows) {
+        assert_eq!(lens["command"]["command"], "heph.run", "{lens}");
+        assert_eq!(lens["command"]["title"], row["title"], "{lens}");
+        assert_eq!(
+            lens["command"]["arguments"].as_array().map(Vec::len),
+            Some(1)
+        );
+        // The row's line is 1-based, the lens's 0-based; a file row sits at
+        // the top.
+        let line = row["at"]["line"].as_u64().map_or(0, |l| l - 1);
+        let at = json!({"line": line, "character": 0});
+        assert_eq!(lens["range"], json!({"start": at, "end": at}), "{lens}");
+    }
+    // The argument contract a client reads.
+    assert_eq!(
+        rows[1]["at"],
+        json!({"kind": "symbol", "line": 3, "end_line": 3, "symbol": "TestCharge"})
+    );
+    assert_eq!(
+        rows[1]["debug"],
+        json!({"protocol": "dap", "port_param": "port"})
+    );
+    assert_eq!(
+        rows[0]["argv"],
+        json!(["/opt/heph/bin/heph", "run", "//go/pay:test_file"])
+    );
+    assert_eq!(rows[0]["cwd"], json!(lsp.root().to_string_lossy()));
+
+    // Both resolved the unsaved buffer.
+    let queries = lsp.attached.queries();
+    assert_eq!(queries.len(), 2);
+    for q in &queries {
+        assert_eq!(q.file, TEST_FILE);
+        assert_eq!(q.text.as_deref(), Some(TEST_BUFFER.as_bytes()));
+    }
+
+    // An unsaved edit reaches the next lens.
+    let edited = lsp.change(&doc, "package pay\n\n\nfunc TestCharge(t *testing.T) {}\n");
+    code_lens(&mut lsp, &edited.uri);
+    let queries = lsp.attached.queries();
+    assert_eq!(queries.len(), 3, "the edit resolved again");
+    assert_eq!(queries[2].text.as_deref(), Some(edited.text.as_bytes()));
+}
+
+/// A lens runs `heph.run`, a client command. A client that did not say it
+/// runs it gets no lens provider, no lens and no file watcher, and its
+/// codeLens never reaches the resolver; `heph/fileTargets` is not gated.
+#[test]
+fn lsp_codelens_opt_in() {
+    for options in [
+        Value::Null,
+        json!({}),
+        json!({"runCommand": false}),
+        json!({"runCommand": "true"}),
+    ] {
+        let mut lsp = Lsp::new();
+        let init = lsp.initialize_with_options(lens_caps(), options.clone());
+        assert!(
+            init["capabilities"]
+                .get("codeLensProvider")
+                .is_none_or(Value::is_null),
+            "{options}: {init}"
+        );
+        lsp.attached.set_rows(TEST_FILE, test_rows(&lsp));
+        let doc = open_test_file(&mut lsp);
+        assert_eq!(
+            code_lens(&mut lsp, &doc.uri),
+            Vec::<Value>::new(),
+            "{options}"
+        );
+        assert!(
+            lsp.attached.queries().is_empty(),
+            "{options}: the codeLens reached the resolver"
+        );
+        let found = lsp.request("heph/fileTargets", json!({"uri": doc.uri}));
+        assert_eq!(found["rows"].as_array().map(Vec::len), Some(2), "{options}");
+        assert_eq!(
+            lsp.server_requests_of("client/registerCapability"),
+            0,
+            "{options}: a watcher for no lenses"
+        );
+    }
+
+    let mut lsp = Lsp::with_lens_wait(TIMEOUT);
+    let init = lsp.initialize_with_options(lens_caps(), run_command());
+    assert_eq!(
+        init["capabilities"]["codeLensProvider"],
+        json!({"resolveProvider": false})
+    );
+    lsp.attached.set_rows(TEST_FILE, test_rows(&lsp));
+    let doc = open_test_file(&mut lsp);
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file", "Run test"]
+    );
+    let watch = lsp.next_server_request("client/registerCapability");
+    assert_eq!(
+        watch.params["registrations"][0]["method"],
+        "workspace/didChangeWatchedFiles"
+    );
+    assert_eq!(
+        watch.params["registrations"][0]["registerOptions"],
+        json!({"watchers": [{"globPattern": "**/*"}]})
+    );
+}
+
+/// A cold resolution never holds the loop: the codeLens answers what is
+/// cached (nothing yet) once the wait is over, other requests are answered
+/// while the resolver is still blocked, and when the rows land the client
+/// is sent `workspace/codeLens/refresh` and the next codeLens has them.
+#[test]
+fn lens_cold_does_not_block_loop() {
+    let mut lsp = Lsp::with_lens_wait(Duration::from_millis(50));
+    lsp.initialize_with_options(lens_caps(), run_command());
+    lsp.attached.set_rows(TEST_FILE, test_rows(&lsp));
+    let gate = lsp.attached.gate();
+    let doc = open_test_file(&mut lsp);
+
+    let started = std::time::Instant::now();
+    assert_eq!(code_lens(&mut lsp, &doc.uri), Vec::<Value>::new());
+    // The resolver never returns while gated: the answer came from the
+    // wait running out, long before the harness's own timeout.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the codeLens waited {:?}",
+        started.elapsed()
+    );
+    lsp.attached.wait_queries(1);
+
+    // The loop is free while the resolver is blocked.
+    let build = lsp.open(
+        "go/pay/BUILD",
+        "target(name = \"te│st_run\", driver = \"exec\", doc = \"Run test\")\n",
+    );
+    assert!(
+        hover_text(&lsp.hover(&build)).contains("**Run test**"),
+        "a hover while the lenses resolve"
+    );
+    assert_eq!(code_lens(&mut lsp, &doc.uri), Vec::<Value>::new());
+    assert_eq!(
+        lsp.server_requests_of("workspace/codeLens/refresh"),
+        0,
+        "a refresh before anything landed"
+    );
+
+    gate.release();
+    lsp.next_server_request("workspace/codeLens/refresh");
+    // The refresh is sent once the worker has nothing left to resolve: the
+    // second codeLens, on the text already in flight, queued nothing.
+    assert_eq!(
+        lsp.attached.queries().len(),
+        1,
+        "the text in flight was resolved again"
+    );
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file", "Run test"]
+    );
+}
+
+/// What can change a listing (a file created or deleted in a package, a
+/// BUILD, `.star` or config file) reaches the engine's `invalidate_changed`,
+/// and the open file's lenses resolve again and are refreshed. A source
+/// edit, saved or seen by the watcher, needs neither, and nothing under a
+/// hidden directory counts.
+#[test]
+fn lsp_listing_invalidation() {
+    let mut lsp = Lsp::with_lens_wait(TIMEOUT);
+    lsp.initialize_with_options(lens_caps(), run_command());
+    let rows = test_rows(&lsp);
+    lsp.attached.set_rows(TEST_FILE, rows[..1].to_vec());
+    let doc = open_test_file(&mut lsp);
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file"]
+    );
+    assert_eq!(lsp.attached.queries().len(), 1);
+
+    // A source edit changes no listing.
+    lsp.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": doc.uri}}),
+    );
+    files_changed(&lsp, &[(TEST_FILE, CHANGED)]);
+    // A build writes thousands of files under hidden directories.
+    files_changed(
+        &lsp,
+        &[
+            (".git/index.lock", CREATED),
+            ("go/.cache/x_test.go", CREATED),
+            (".heph/cache/a/b", DELETED),
+        ],
+    );
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file"]
+    );
+    assert_eq!(lsp.attached.queries().len(), 1, "the lens was reused");
+    assert_eq!(lsp.attached.invalidated(), Vec::<String>::new());
+    assert_eq!(lsp.server_requests_of("workspace/codeLens/refresh"), 0);
+
+    // A new test file in the package: the lenses resolve again (the engine
+    // now lists a second target) and the client is told.
+    lsp.attached.set_rows(TEST_FILE, rows);
+    files_changed(&lsp, &[("go/pay/refund_test.go", CREATED)]);
+    lsp.next_server_request("workspace/codeLens/refresh");
+    assert_eq!(lsp.attached.queries().len(), 2);
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file", "Run test"]
+    );
+    assert_eq!(lsp.attached.queries().len(), 2, "served what landed");
+
+    // Each other change that can change a listing: a save (`None`), or a
+    // watcher event. A `.star` module or the config file can change every
+    // package: the LSP drops every package's cache itself, since the engine
+    // names no plugin's files.
+    assert_eq!(lsp.attached.invalidated_all(), 0);
+    let changes = [
+        ("go/pay/BUILD", None),
+        ("go/pay/BUILD", Some(CHANGED)),
+        ("tools/defs.star", None),
+        ("tools/defs.star", Some(CHANGED)),
+        (".hephconfig", Some(CHANGED)),
+        ("go/pay/refund_test.go", Some(DELETED)),
+    ];
+    for (i, (rel, event)) in changes.iter().enumerate() {
+        let all_before = lsp.attached.invalidated_all();
+        match event {
+            None => lsp.notify(
+                "textDocument/didSave",
+                json!({"textDocument": {"uri": lsp.uri(rel)}}),
+            ),
+            Some(typ) => files_changed(&lsp, &[(rel, *typ)]),
+        }
+        lsp.next_server_request("workspace/codeLens/refresh");
+        assert_eq!(
+            lsp.attached.invalidated().last().map(String::as_str),
+            Some(*rel)
+        );
+        assert_eq!(lsp.attached.queries().len(), 3 + i, "{rel}: resolved again");
+        let every_package = rel.ends_with(".star") || *rel == ".hephconfig";
+        assert_eq!(
+            lsp.attached.invalidated_all() - all_before,
+            usize::from(every_package),
+            "{rel}: every package"
+        );
+    }
+    assert_eq!(lsp.attached.invalidated().len(), 1 + changes.len());
+}
+
+/// An unchanged buffer reaches the resolver as one allocation, the open
+/// document's own, whatever asks for it: a lens, `heph/fileTargets`, or a
+/// lens resolved again after an invalidation. No request copies the text.
+#[test]
+fn lsp_unchanged_buffer_is_never_copied() {
+    let mut lsp = Lsp::with_lens_wait(TIMEOUT);
+    lsp.initialize_with_options(lens_caps(), run_command());
+    lsp.attached.set_rows(TEST_FILE, test_rows(&lsp));
+    let doc = open_test_file(&mut lsp);
+    code_lens(&mut lsp, &doc.uri);
+    lsp.request("heph/fileTargets", json!({"uri": doc.uri}));
+    lsp.request("heph/fileTargets", json!({"uri": doc.uri, "line": 3}));
+    files_changed(&lsp, &[("go/pay/refund_test.go", CREATED)]);
+    lsp.next_server_request("workspace/codeLens/refresh");
+    code_lens(&mut lsp, &doc.uri);
+
+    let texts: Vec<Arc<[u8]>> = lsp
+        .attached
+        .queries()
+        .into_iter()
+        .map(|q| q.text.expect("the open buffer"))
+        .collect();
+    assert_eq!(texts.len(), 4, "lens, two fileTargets, lens again");
+    assert_eq!(&*texts[0], TEST_BUFFER.as_bytes());
+    for (i, t) in texts.iter().enumerate() {
+        assert!(Arc::ptr_eq(&texts[0], t), "query {i} copied the buffer");
+    }
+}
+
+/// A change resolves again only the open files under the directory it was
+/// in, whose owners are the packages it can change: a file created in
+/// another directory, a sibling sharing a name prefix, or a subdirectory
+/// reaches the engine but leaves the open file's lens as it was. A change in
+/// a parent directory, whose package also owns the file, resolves it again.
+#[test]
+fn lsp_lens_invalidation_is_scoped() {
+    let mut lsp = Lsp::with_lens_wait(TIMEOUT);
+    lsp.initialize_with_options(lens_caps(), run_command());
+    let rows = test_rows(&lsp);
+    lsp.attached.set_rows(TEST_FILE, rows[..1].to_vec());
+    let doc = open_test_file(&mut lsp);
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file"]
+    );
+    assert_eq!(lsp.attached.queries().len(), 1);
+
+    let elsewhere = [
+        "docs/x_test.go",
+        "go/payments/x_test.go",
+        "go/pay/sub/y_test.go",
+    ];
+    for rel in elsewhere {
+        files_changed(&lsp, &[(rel, CREATED)]);
+    }
+    // Waits for a resolution, if any started: none did.
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file"]
+    );
+    assert_eq!(lsp.attached.queries().len(), 1, "the lens was reused");
+    assert_eq!(lsp.attached.invalidated(), elsewhere, "the engine was told");
+
+    lsp.attached.set_rows(TEST_FILE, rows);
+    files_changed(&lsp, &[("go/x_test.go", CREATED)]);
+    lsp.next_server_request("workspace/codeLens/refresh");
+    assert_eq!(lsp.server_requests_of("workspace/codeLens/refresh"), 0);
+    assert_eq!(lsp.attached.queries().len(), 2);
+    assert_eq!(
+        lens_titles(&code_lens(&mut lsp, &doc.uri)),
+        ["Test this file", "Run test"]
+    );
+}
+
+/// `heph/fileTargets {uri, line?, explain?}`: the line is 1-based and passes
+/// to the resolver as is, `explain` too; an open file resolves its buffer,
+/// a closed one the disk. A bad request is `InvalidParams` before the
+/// resolver; the resolver's refusal is `InvalidParams` and its failure
+/// `RequestFailed`. No opt-in needed.
+#[test]
+fn lsp_file_targets_contract() {
+    let mut lsp = Lsp::start();
+    lsp.attached.set_rows(TEST_FILE, test_rows(&lsp));
+    lsp.write(TEST_FILE, TEST_DISK);
+    let uri = lsp.uri(TEST_FILE);
+    let last_query = |lsp: &Lsp| lsp.attached.queries().pop().expect("a query");
+
+    let found = lsp.request(
+        "heph/fileTargets",
+        json!({"uri": uri, "line": 3, "explain": true}),
+    );
+    let q = last_query(&lsp);
+    assert_eq!(
+        (q.file.as_str(), q.text.is_none(), q.line, q.explain),
+        (TEST_FILE, true, Some(3), true)
+    );
+    let expected: Vec<Value> = test_rows(&lsp)
+        .iter()
+        .map(|r| row_json(r).expect("row json"))
+        .collect();
+    assert_eq!(found["rows"], json!(expected), "{found}");
+    assert_eq!(found["line"], 3);
+    assert_eq!(found["rows"][1]["at"]["line"], 3, "1-based");
+    assert!(found["explain"].is_object(), "{found}");
+
+    let found = lsp.request("heph/fileTargets", json!({"uri": uri}));
+    let q = last_query(&lsp);
+    assert_eq!((q.line, q.explain), (None, false));
+    assert!(found["explain"].is_null(), "{found}");
+
+    let doc = open_test_file(&mut lsp);
+    lsp.request("heph/fileTargets", json!({"uri": doc.uri}));
+    assert_eq!(
+        last_query(&lsp).text.as_deref(),
+        Some(TEST_BUFFER.as_bytes()),
+        "the open buffer, unsaved"
+    );
+
+    let asked = lsp.attached.queries().len();
+    for params in [
+        json!({"uri": uri, "line": 0}),
+        json!({"uri": "untitled:Untitled-1"}),
+        json!({"uri": "file:///nonexistent-heph-root/x_test.go"}),
+        json!({"line": 3}),
+    ] {
+        assert_eq!(
+            lsp.error_code("heph/fileTargets", params.clone()),
+            Some(INVALID_PARAMS),
+            "{params}"
+        );
+    }
+    assert_eq!(
+        lsp.attached.queries().len(),
+        asked,
+        "a bad request reached the resolver"
+    );
+
+    lsp.attached.set_fail(Some(Fail::Refused));
+    let err = lsp
+        .request_raw("heph/fileTargets", json!({"uri": uri}))
+        .response_result
+        .expect_err("refused");
+    assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
+    assert!(err.message.contains("is a directory"), "{err:?}");
+
+    lsp.attached.set_fail(Some(Fail::Failed));
+    let err = lsp
+        .request_raw("heph/fileTargets", json!({"uri": uri}))
+        .response_result
+        .expect_err("failed");
+    assert_eq!(err.code, REQUEST_FAILED, "{err:?}");
+    assert!(err.message.contains("failed to list"), "{err:?}");
+
+    // A resolver that panics still answers: the client never waits forever.
+    lsp.attached.set_fail(Some(Fail::Panic));
+    let err = lsp
+        .request_raw("heph/fileTargets", json!({"uri": uri}))
+        .response_result
+        .expect_err("panicked");
+    assert_eq!(err.code, REQUEST_FAILED, "{err:?}");
+    assert!(err.message.contains("panicked"), "{err:?}");
+}
+
+/// `go/pay/BUILD` for the doc surfaces: a family with a doc, a param and an
+/// attach entry; a target with no meta; addresses naming them and `lib`'s.
+const DOC_BUILD: &str = "target(\n    \
+    name = \"test_run\",\n    \
+    driver = \"exec\",\n    \
+    doc = \"Run test\\n\\nOne test function, uncached.\",\n    \
+    params = {\"test\": heph.core.param()},\n    \
+    attach = [\"*_test.go\"],\n\
+    )\n\
+    target(name = \"plain\", driver = \"exec\")\n\
+    x = [\"//go/pay:test_run\", \"//lib:util\", \"//lib:plain\"]\n";
+
+/// `text` with the cursor placed right after the first `after`.
+fn cursor_after(text: &str, after: &str) -> String {
+    assert!(text.contains(after), "{after:?} not in the fixture");
+    text.replacen(after, &format!("{after}{CURSOR}"), 1)
+}
+
+/// The hover on a target's name or on an address renders its doc, then its
+/// params and attach entries. The buffer's own targets read the buffer,
+/// unsaved, ahead of the listing; another package's read the listing.
+#[test]
+fn lsp_hover_doc() {
+    let mut lsp = Lsp::start();
+    lsp.write(
+        "lib/BUILD",
+        "target(name = \"util\", driver = \"exec\")\ntarget(name = \"plain\", driver = \"exec\")\n",
+    );
+    lsp.attached.set_meta(
+        "lib",
+        "util",
+        meta("Util\n\nShared helpers.", &[("mode", Some("fast"))]),
+    );
+    // What the listing (the disk) says; the buffer says otherwise.
+    lsp.attached
+        .set_meta("go/pay", "test_run", meta("Stale title", &[]));
+    let test_run = "**Run test**  ·  `//go/pay:test_run`\n\n\
+                    One test function, uncached.\n\n\
+                    ---\n\n\
+                    params: `test` (required)  \n\
+                    attach: `*_test.go`";
+
+    let doc = lsp.open("go/pay/BUILD", &cursor_after(DOC_BUILD, "\"test_r"));
+    assert_eq!(hover_text(&lsp.hover(&doc)), test_run, "on the name");
+    let doc = lsp.change(&doc, &cursor_after(DOC_BUILD, "\"//go/pay:te"));
+    assert_eq!(hover_text(&lsp.hover(&doc)), test_run, "on the address");
+    let doc = lsp.change(&doc, &cursor_after(DOC_BUILD, "\"//lib:ut"));
+    assert_eq!(
+        hover_text(&lsp.hover(&doc)),
+        "**Util**  ·  `//lib:util`\n\nShared helpers.\n\n---\n\nparams: `mode` (default `fast`)"
+    );
+    let doc = lsp.change(&doc, &cursor_after(DOC_BUILD, "\"//lib:pl"));
+    assert_eq!(lsp.hover(&doc), Value::Null, "a target with no meta");
+
+    // An unsaved edit of the doc shows at once.
+    let edited = DOC_BUILD.replace("Run test", "Run one test");
+    let doc = lsp.change(&doc, &cursor_after(&edited, "\"//go/pay:te"));
+    assert!(
+        hover_text(&lsp.hover(&doc)).starts_with("**Run one test**  ·  `//go/pay:test_run`"),
+        "{}",
+        hover_text(&lsp.hover(&doc))
+    );
+}
+
+/// `(name, detail)` of every symbol, children after their parent.
+fn symbol_details(result: &Value) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for s in result.as_array().expect("symbols") {
+        out.push((
+            s["name"].as_str().expect("name").to_string(),
+            s["detail"].as_str().map(str::to_string),
+        ));
+        for c in s["children"].as_array().into_iter().flatten() {
+            out.push((
+                c["name"].as_str().expect("name").to_string(),
+                c["detail"].as_str().map(str::to_string),
+            ));
+        }
+    }
+    out
+}
+
+/// A document symbol's `detail` is its target's doc title, for a call
+/// declaring one target, for each target of a call declaring several, and
+/// for a listed target the buffer does not declare; a target with no doc
+/// keeps what it had.
+#[test]
+fn lsp_symbol_detail() {
+    let mut lsp = Lsp::start();
+    lsp.listed.add("go/pay", &["gen_x", "gen_y"]);
+    lsp.attached
+        .set_meta("go/pay", "gen_x", meta("Generated thing", &[]));
+    let build = "target(name = \"test_run\", driver = \"exec\", doc = \"Run test\\n\\nbody\")\n\
+                 target(name = \"plain\", driver = \"exec\")\n\
+                 for n in [\"a\", \"b\"]:\n    \
+                     target(name = n, driver = \"exec\", doc = \"Check \" + n)\n";
+    let doc = lsp.open("go/pay/BUILD", build);
+    let some = |s: &str| Some(s.to_string());
+    let pairs = |v: Vec<(&str, Option<String>)>| -> Vec<(String, Option<String>)> {
+        v.into_iter().map(|(n, d)| (n.to_string(), d)).collect()
+    };
+    assert_eq!(
+        symbol_details(&lsp.document_symbols(&doc.uri)),
+        pairs(vec![
+            ("Listed targets", some("2 targets")),
+            ("//go/pay:gen_x", some("Generated thing")),
+            ("//go/pay:gen_y", None),
+            ("//go/pay:test_run", some("Run test")),
+            (
+                "//go/pay:plain",
+                some("target(name = \"plain\", driver = \"exec\")")
+            ),
+            (
+                "target(name = n, driver = \"exec\", doc = \"Check \" + n)",
+                some("2 targets")
+            ),
+            ("//go/pay:a", some("Check a")),
+            ("//go/pay:b", some("Check b")),
+        ])
+    );
+
+    // The buffer's doc, unsaved.
+    let doc = lsp.change(&doc, &build.replace("Run test", "Run one test"));
+    let details = symbol_details(&lsp.document_symbols(&doc.uri));
+    assert!(
+        details.contains(&("//go/pay:test_run".to_string(), some("Run one test"))),
+        "{details:?}"
+    );
+}
+
+/// The documentation of a completion item, as Markdown.
+fn item_doc(item: &Value) -> String {
+    match &item["documentation"] {
+        Value::String(s) => s.clone(),
+        other => other["value"].as_str().unwrap_or_default().to_string(),
+    }
+}
+
+/// Address completion shows a target's doc title as the item's detail and
+/// its whole doc as the documentation: another package's from the listing,
+/// this buffer's own from the buffer. A target with no doc keeps `target`.
+#[test]
+fn lsp_completion_doc() {
+    let mut lsp = Lsp::start();
+    lsp.write(
+        "lib/BUILD",
+        "target(name = \"util\", driver = \"exec\")\ntarget(name = \"plain\", driver = \"exec\")\n",
+    );
+    lsp.attached
+        .set_meta("lib", "util", meta("Util\n\nShared helpers.", &[]));
+    let doc = lsp.open("BUILD", "x = [\"//lib:│\"]\n");
+    let result = lsp.completion(&doc);
+    let util = item(&result, "//lib:util");
+    assert_eq!(util["detail"], "Util", "{util}");
+    assert_eq!(item_doc(&util), "**Util**\n\nShared helpers.");
+    let plain = item(&result, "//lib:plain");
+    assert_eq!(plain["detail"], "target", "{plain}");
+    assert_eq!(item_doc(&plain), "Target `//lib:plain`.");
+
+    let doc = lsp.open(
+        "app/BUILD",
+        "target(name = \"x\", driver = \"exec\", doc = \"X marks\\n\\nthe spot.\")\ny = [\":│\"]\n",
+    );
+    let x = item(&lsp.completion(&doc), ":x");
+    assert_eq!(x["detail"], "X marks", "{x}");
+    assert_eq!(item_doc(&x), "**X marks**\n\nthe spot.");
 }

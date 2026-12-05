@@ -5,12 +5,14 @@
 //! and the first of those takes `self: Arc<Self>` while the trait hands out
 //! `&self`. The wrapper holds the `Arc`.
 
-use crate::engine::{Discovery, Engine, Gaps};
+use crate::engine::{Discovery, Engine, FileTargets, FileTargetsRefused, FileView, Gaps};
 use anyhow::Context as _;
 use futures::TryStreamExt as _;
+use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
 use hmodel::htpkg::PkgBuf;
 use hplugin::function::FunctionRegistry;
+use hplugin::lsp::{FileTargetsAnswer, FileTargetsError, FileTargetsQuery, ListedTarget};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -86,17 +88,47 @@ impl hplugin::lsp::LspEngine for EngineLsp {
     /// targets are still worth offering. The skips are logged, since they are
     /// the only explanation for a short list.
     fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .list_targets_meta(package)?
+            .into_iter()
+            .map(|t| t.name)
+            .collect())
+    }
+
+    /// [`Self::list_targets`], each target with the meta of the spec the
+    /// listing resolved (the same request, so the spec is not resolved
+    /// again).
+    fn list_targets_meta(&self, package: &str) -> anyhow::Result<Vec<ListedTarget>> {
         let m = Matcher::Package(PkgBuf::from(package));
         let gaps = Gaps::new(format!("//{package}"));
         let rs = self.engine.new_state();
         let walk = Arc::clone(&self.engine).query_existing(
-            rs,
+            Arc::clone(&rs),
             &m,
             Discovery::KeepGoing(Arc::clone(&gaps)),
         );
-        let mut names: Vec<String> =
-            futures::executor::block_on(walk.map_ok(|addr| addr.name.clone()).try_collect())
-                .with_context(|| format!("listing the targets of //{package}"))?;
+        let listed = futures::executor::block_on(async {
+            let addrs: Vec<Addr> = walk.try_collect().await?;
+            let specs = futures::future::join_all(
+                addrs
+                    .iter()
+                    .map(|addr| Arc::clone(&self.engine).get_spec(Arc::clone(&rs), addr)),
+            )
+            .await;
+            anyhow::Ok(
+                addrs
+                    .into_iter()
+                    .zip(specs)
+                    .map(|(addr, spec)| ListedTarget {
+                        // It resolved in the walk: a failure now only costs
+                        // its doc.
+                        meta: spec.ok().and_then(|s| s.meta.clone()),
+                        name: addr.name.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .with_context(|| format!("listing the targets of //{package}"))?;
         if !gaps.is_empty() {
             tracing::warn!(
                 package,
@@ -104,8 +136,50 @@ impl hplugin::lsp::LspEngine for EngineLsp {
                 "lsp: listing skipped a provider or a target that failed to resolve"
             );
         }
-        names.sort_unstable();
-        names.dedup();
-        Ok(names)
+        let mut listed = listed;
+        listed.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        listed.dedup_by(|a, b| a.name == b.name);
+        Ok(listed)
     }
+
+    /// [`Engine::file_targets`] on a request of its own. A path the resolver
+    /// refuses ([`FileTargetsRefused`], read typed from the chain) is the
+    /// request's fault; anything else is the engine's.
+    fn file_targets(&self, query: FileTargetsQuery) -> Result<FileTargetsAnswer, FileTargetsError> {
+        let rs = self.engine.new_state();
+        let found = futures::executor::block_on(Arc::clone(&self.engine).file_targets(
+            rs,
+            &query.file,
+            query.text,
+            query.line,
+            query.explain,
+        ));
+        match found {
+            Ok(found) => Ok(FileTargetsAnswer {
+                json: file_targets_json(&found)
+                    .context("rendering the attached targets")
+                    .map_err(FileTargetsError::Failed)?,
+                rows: found.rows,
+            }),
+            Err(e) => match e.downcast_ref::<FileTargetsRefused>() {
+                Some(refused) => Err(FileTargetsError::Refused(refused.to_string())),
+                None => Err(FileTargetsError::Failed(e)),
+            },
+        }
+    }
+
+    fn invalidate_changed(&self, rel: &str) {
+        self.engine.invalidate_changed(rel);
+    }
+
+    fn invalidate_all_packages(&self) {
+        self.engine.invalidate_all_packages();
+    }
+}
+
+/// `heph inspect file --json` and `heph/fileTargets`: [`FileTargets`] through
+/// [`FileView`], the one rendering, so the CLI and the editor return the same
+/// document for the same bytes (I8).
+pub fn file_targets_json(found: &FileTargets) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(FileView::from(found))
 }

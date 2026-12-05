@@ -236,6 +236,10 @@ pub struct Engine {
     /// [`set_codegen_written_hook`](Self::set_codegen_written_hook).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) codegen_written_hook: Option<CodegenWrittenHook>,
+    /// Test-only: package listings reconciled by walks
+    /// ([`listing_merges`](Self::listing_merges)).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) listing_merges: std::sync::atomic::AtomicU64,
     /// Shared cross-run filesystem-walk cache (separate `fswalk.db`), handed to
     /// tree-walking plugins via [`PluginInit`].
     pub(crate) walker: Arc<hwalk::CachedWalker>,
@@ -397,6 +401,18 @@ pub struct Engine {
     /// dead-process ones swept) on first use. Lazy, so an ordinary build never
     /// creates it.
     pub(crate) scratch_audit_ready: tokio::sync::OnceCell<PathBuf>,
+
+    /// The one attach scanner (`Engine::file_targets`, I5): its compiled
+    /// patterns, pattern sets and scans, bounded and in memory. Its counters
+    /// are the witness that nothing else scans.
+    pub(crate) scanner: hattach::Scanner,
+    /// Each owner package's listing, metas and entrypoint flags for
+    /// [`Engine::file_targets`], until [`Engine::invalidate_package`].
+    pub(crate) file_targets_cache: crate::engine::file_targets::FileTargetsCache,
+    /// The heph executable a row's `argv[0]` names, resolved once when the
+    /// engine is built (D24): after a self-update on Linux, `current_exe()`
+    /// reads `… (deleted)`.
+    pub(crate) heph_exe: PathBuf,
 }
 
 /// Per-process FUSE sandbox state. Owns the `<home>/sandboxfuse<pid>/`
@@ -708,6 +724,9 @@ fn sweep_stale_sandboxfuse_dirs(home: &Path) {
 pub struct Provider {
     pub name: String,
     pub provider: Box<dyn SDKProvider>,
+    /// [`SDKProvider::address_args`], read once at registration: sorted and
+    /// deduplicated. `get` refuses any other arg a target does not declare.
+    pub address_args: Box<[Box<str>]>,
 }
 
 pub struct Driver {
@@ -960,6 +979,8 @@ impl Engine {
             sqlite_writer_gate,
             #[cfg(any(test, feature = "test-support"))]
             codegen_written_hook: None,
+            #[cfg(any(test, feature = "test-support"))]
+            listing_merges: std::sync::atomic::AtomicU64::new(0),
             walker,
             codegen_index,
             codegen_index_opened: tokio::sync::OnceCell::new(),
@@ -1023,6 +1044,9 @@ impl Engine {
             driver_schema_slot: hplugin::driver::DriverSchemaSlot::new(),
             remote_tmp_ready: tokio::sync::OnceCell::new(),
             scratch_audit_ready: tokio::sync::OnceCell::new(),
+            scanner: hattach::Scanner::default(),
+            file_targets_cache: crate::engine::file_targets::FileTargetsCache::default(),
+            heph_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("heph")),
         };
         // Ended hephs' run logs, off the hot path: never awaited by a build.
         engine.run_logs.start_sweep(&engine.runtime);
@@ -1358,9 +1382,17 @@ impl Engine {
                     .config(provider::ConfigRequest {})
                     .with_context(|| format!("reading the provider config of plugin {name:?}"))?
                     .name;
+                let mut address_args: Vec<Box<str>> = provider
+                    .address_args()
+                    .into_iter()
+                    .map(String::into_boxed_str)
+                    .collect();
+                address_args.sort_unstable();
+                address_args.dedup();
                 Some(Arc::new(Provider {
                     name: resolve_component_name(name, &local, "provider")?,
                     provider,
+                    address_args: address_args.into_boxed_slice(),
                 }))
             }
             None => None,
@@ -1377,6 +1409,20 @@ impl Engine {
                 .with_context(|| format!("reading a driver config of plugin {name:?}"))?
                 .name;
             let full = resolve_component_name(name, &local, "driver")?;
+            // Every driver registers here, a cdylib's included: an option
+            // named like a target's metadata could never be set (I1).
+            if let Some(field) = driver
+                .schema()
+                .fields
+                .into_iter()
+                .find(|f| hplugin::provider::META_KEYS.contains(&f.name.as_str()))
+            {
+                return Err(hplugin::error::ReservedDriverOption {
+                    driver: full,
+                    option: field.name,
+                }
+                .into());
+            }
             if resolved.iter().any(|d| d.name == full) {
                 anyhow::bail!(
                     "plugin {name:?} has two drivers named {full:?}; give each driver of one \
@@ -1887,6 +1933,84 @@ mod tests {
             let mut v: Vec<String> = names.collect();
             v.sort();
             v
+        }
+
+        /// A driver whose schema declares one option.
+        struct OptionDriver(&'static str);
+
+        #[async_trait::async_trait]
+        impl SDKDriver for OptionDriver {
+            fn config(&self, _req: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+                Ok(ConfigResponse {
+                    name: String::new(),
+                })
+            }
+            fn schema(&self) -> DriverSchema {
+                DriverSchema {
+                    fields: vec![crate::engine::driver::DriverField::new(
+                        self.0,
+                        hcore::htvalue::signature::ParamType::String,
+                        "",
+                        false,
+                    )],
+                    ..DriverSchema::default()
+                }
+            }
+            async fn parse(
+                &self,
+                _req: ParseRequest,
+                _ctoken: &(dyn Cancellable + Send + Sync),
+            ) -> anyhow::Result<ParseResponse> {
+                anyhow::bail!("not under test")
+            }
+            async fn apply_transitive(
+                &self,
+                _req: ApplyTransitiveRequest,
+                _ctoken: &(dyn Cancellable + Send + Sync),
+            ) -> anyhow::Result<ApplyTransitiveResponse> {
+                anyhow::bail!("not under test")
+            }
+            async fn run<'a, 'io>(
+                &self,
+                _req: RunRequest<'a, 'io>,
+                _ctoken: &(dyn Cancellable + Send + Sync),
+            ) -> anyhow::Result<RunResponse> {
+                anyhow::bail!("not under test")
+            }
+            async fn run_shell<'a, 'io>(
+                &self,
+                _req: RunRequest<'a, 'io>,
+                _ctoken: &(dyn Cancellable + Send + Sync),
+            ) -> anyhow::Result<RunResponse> {
+                anyhow::bail!("not under test")
+            }
+        }
+
+        /// A driver option named like a target's metadata (`doc`, `params`,
+        /// `attach`, `debug`) would never reach the driver: the provider
+        /// carries those beside the spec (I1). Registering such a driver
+        /// fails, typed, naming the driver and the option, and registers
+        /// nothing (board r1 compatibility MAJOR).
+        #[tokio::test]
+        async fn a_driver_option_named_like_target_metadata_is_refused() {
+            for option in ["doc", "params", "attach", "debug"] {
+                let (_root, mut e) = engine();
+                let err = e
+                    .register_plugin("mine", |_| {
+                        Ok(PluginParts::default().with_driver(Box::new(OptionDriver(option))))
+                    })
+                    .expect_err(option);
+                let refused = hcore::hmemoizer::find::<hplugin::error::ReservedDriverOption>(&err)
+                    .unwrap_or_else(|| panic!("{option}: not typed: {err:#}"));
+                assert_eq!(refused.driver, "mine", "{option}");
+                assert_eq!(refused.option, option);
+                assert!(!e.drivers_by_name.contains_key("mine"), "{option}");
+            }
+            let (_root, mut e) = engine();
+            e.register_plugin("mine", |_| {
+                Ok(PluginParts::default().with_driver(Box::new(OptionDriver("docs"))))
+            })
+            .expect("a near name is the driver's own");
         }
 
         #[tokio::test]

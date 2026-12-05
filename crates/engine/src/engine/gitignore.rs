@@ -17,7 +17,6 @@ use crate::engine::discovery::{Discovery, Gaps};
 use crate::engine::driver::targetdef::TargetDef;
 use crate::engine::driver::targetdef::path::{CodegenMode, Content};
 use crate::engine::error::MultiError;
-use crate::engine::query::skip_unresolvable;
 use crate::engine::request_state::RequestState;
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::{MatchResult, Matcher};
@@ -122,8 +121,9 @@ impl Engine {
                 // `//pkg:build` for a non-main package, resolved only as an
                 // in-context dep) emits no codegen-copy output. The helper rather
                 // than a `query_*` stream: the fan-out below reports *every*
-                // failure, and a stream stops at the first.
-                let def = match skip_unresolvable(&addr, engine.get_def(rs, &addr).await) {
+                // failure, and a stream stops at the first. A family has no
+                // def, so no output either.
+                let def = match engine.walk_def(rs, &addr).await {
                     Ok(Some(def)) => def,
                     Ok(None) => return Ok(None),
                     Err(e) if keep_going => return Ok(Some(Err((addr, e)))),

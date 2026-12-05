@@ -1,0 +1,1045 @@
+//! What plugin-go attaches to a package's test files: a `doc` and the files
+//! on the cached `test` / `xtest`, and two uncached entrypoint families per
+//! test binary, one per use case, that an editor offers on a test function or
+//! a test file.
+//!
+//! The families take their driver, deps and env from the same
+//! [`TestRunBase`] as the cached runner of their binary, so a lens cannot
+//! drift from what CI runs except in the ways E3 names: an entrypoint runs in
+//! the caller's environment, uncached, and its doc says so.
+//!
+//! The provider opens no source file here. The test name arrives in the
+//! address (`@test=…`), the files come from `go list`, and the pattern that
+//! finds test functions travels in the meta for heph to run.
+
+use crate::plugingo::dlv::{self, DebugHost};
+use crate::plugingo::listed;
+use crate::plugingo::target_test::{TEST_BINARY, TestRunBase, Word};
+use anyhow::Context;
+use hcore::htvalue::Value;
+use hmodel::htaddr::Addr;
+use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta, TargetSpec};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// The Go test functions `-test.run` can select: `Test*` and `Fuzz*` taking a
+/// `*testing.T` / `*testing.F`, the name captured. Benchmarks are left out,
+/// since `-test.run` does not run them (O11), and `TestMain(m *testing.M)`
+/// does not match. An approximation of `gen_testmain`'s scanner; where they
+/// differ, the generated testmain fails the run rather than passing it (D16).
+pub(crate) const GO_TEST_PATTERN: &str =
+    r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
+
+/// The one param of every family: the test name, or an alternation of them.
+pub(crate) const TEST_PARAM: &str = "test";
+
+/// The address args every Go run target is listed with: its variant, and the
+/// package that declares it (`VariantRef::to_args`).
+const LISTED_ARGS: &[&str] = &["v", "vp"];
+
+/// The family names, in the order `list` pushes them.
+pub(crate) const IDE_TARGET_NAMES: &[&str] = &[
+    "test_run",
+    "test_file",
+    "test_debug",
+    "xtest_run",
+    "xtest_file",
+    "xtest_debug",
+];
+
+/// The debug families' param naming the port delve listens on.
+pub(crate) const PORT_PARAM: &str = "port";
+
+/// The port a CLI user gets: delve's own default. An editor picks a free one
+/// and passes `--param port=N`.
+const DEFAULT_DEBUG_PORT: &str = "2345";
+
+/// The debug protocol the families declare: the editor attaches with its
+/// own mapping for it. heph carries it unread (I10).
+const DEBUG_PROTOCOL: &str = "delve";
+
+/// Which of a package's two test binaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestBinary {
+    /// The package's own tests, `TestGoFiles`: `build_test`, run by `test`.
+    Internal,
+    /// The external test package, `XTestGoFiles`: `build_xtest`, run by
+    /// `xtest`.
+    External,
+}
+
+impl TestBinary {
+    /// The cached runner of this binary: what CI runs.
+    pub(crate) fn runner_name(self) -> &'static str {
+        match self {
+            Self::Internal => "test",
+            Self::External => "xtest",
+        }
+    }
+
+    /// The target that links this binary.
+    pub(crate) fn build_name(self) -> &'static str {
+        match self {
+            Self::Internal => "build_test",
+            Self::External => "build_xtest",
+        }
+    }
+}
+
+/// What an editor runs from a test file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UseCase {
+    /// One test function: `{symbol}`.
+    Run,
+    /// Every test function in the file: `{symbols}`, as `a|b|c`.
+    File,
+    /// One test function under a headless delve: `{symbol}`, and a `port`.
+    Debug,
+}
+
+impl UseCase {
+    /// The family name's suffix after the binary's runner name.
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::File => "file",
+            Self::Debug => "debug",
+        }
+    }
+
+    /// The params the family declares, so the only args its address takes
+    /// besides the listed ones.
+    pub(crate) fn params(self) -> &'static [&'static str] {
+        match self {
+            Self::Run | Self::File => &[TEST_PARAM],
+            Self::Debug => &[TEST_PARAM, PORT_PARAM],
+        }
+    }
+}
+
+/// The binary and use case of a family name, or `None` for any other name.
+pub(crate) fn ide_target(name: &str) -> Option<(TestBinary, UseCase)> {
+    Some(match name {
+        "test_run" => (TestBinary::Internal, UseCase::Run),
+        "test_file" => (TestBinary::Internal, UseCase::File),
+        "test_debug" => (TestBinary::Internal, UseCase::Debug),
+        "xtest_run" => (TestBinary::External, UseCase::Run),
+        "xtest_file" => (TestBinary::External, UseCase::File),
+        "xtest_debug" => (TestBinary::External, UseCase::Debug),
+        _ => return None,
+    })
+}
+
+/// The `-test.run` value of every family: the tests `${param:test}` names,
+/// anchored, so the `{symbols}` alternation `a|b` works unchanged.
+const TEST_FILTER: &str = "^(?:${param:test})$";
+
+/// Under bash, the environment variable the filter travels in
+/// ([`Word::Param`]).
+pub(crate) const TEST_FILTER_VAR: &str = "HEPH_GO_TEST_RUN";
+
+/// delve's listen flag: loopback only, on the `port` param.
+const DLV_LISTEN: &str = "--listen=127.0.0.1:${param:port}";
+
+/// Under bash, the environment variable [`DLV_LISTEN`] travels in.
+pub(crate) const DLV_LISTEN_VAR: &str = "HEPH_GO_DLV_LISTEN";
+
+/// The entrypoint over `base`'s binary that runs the tests `${param:test}`
+/// names, under delve for [`UseCase::Debug`]. `run` and `env` are
+/// deferrable, so the engine substitutes the params. The provider never
+/// quotes a value for a shell: under exec each param word is one argv
+/// element, under bash it is read from the environment ([`Word::Param`]).
+///
+/// The debug run is `dlv exec --headless … --listen=127.0.0.1:<port>
+/// ./test_binary -- -test.run <filter>`, the caller's args after the filter,
+/// so they reach the test binary. delve is the pinned [`dlv::DLV_ADDR`],
+/// named as a `${src:…}` path: the edge is declared inline, so delve is
+/// built when a debug family runs, never by `:test`, a listing or a query
+/// (`docs/DEFERRED_VALUES.md`). On macOS delve debugs through Xcode's
+/// `debugserver`, a host tool heph does not pin (D18), so on a
+/// [`DebugHost::MacOs`] delve starts under its [`DebugHost::launcher`], which
+/// finds it when the entrypoint runs. Nothing of it reaches a hash: the
+/// entrypoint is uncached.
+pub(crate) fn entrypoint_spec(
+    addr: Addr,
+    base: &TestRunBase<'_>,
+    use_case: UseCase,
+    host: DebugHost,
+) -> TargetSpec {
+    let filter = Word::Param {
+        var: TEST_FILTER_VAR,
+        text: TEST_FILTER,
+    };
+    let dlv_path = format!("${{src:{}}}", dlv::DLV_ADDR);
+    let words: Vec<Word<'_>> = match use_case {
+        UseCase::Run | UseCase::File => {
+            vec![Word::Fixed(TEST_BINARY), Word::Fixed("-test.run"), filter]
+        }
+        UseCase::Debug => host
+            .launcher()
+            .iter()
+            .copied()
+            .map(Word::Fixed)
+            .chain([
+                Word::Fixed(&dlv_path),
+                Word::Fixed("exec"),
+                Word::Fixed("--headless"),
+                Word::Fixed("--api-version=2"),
+                Word::Fixed("--accept-multiclient"),
+                Word::Param {
+                    var: DLV_LISTEN_VAR,
+                    text: DLV_LISTEN,
+                },
+                Word::Fixed(TEST_BINARY),
+                Word::Fixed("--"),
+                Word::Fixed("-test.run"),
+                filter,
+            ])
+            .collect(),
+    };
+    let (run, command_env) = base.command(&words, true);
+    let mut config: HashMap<String, Value> = HashMap::from([
+        ("entrypoint".to_string(), Value::Bool(true)),
+        ("args".to_string(), Value::Bool(true)),
+        ("workdir".to_string(), Value::String("sandbox".to_string())),
+        ("run".to_string(), run),
+        ("deps".to_string(), base.deps()),
+    ]);
+    base.insert_entrypoint_env(&mut config, command_env);
+    TargetSpec {
+        addr,
+        driver: base.driver().to_string(),
+        config,
+        labels: listed::owned(listed::IDE),
+        ..Default::default()
+    }
+}
+
+/// The `doc` and file list the cached `test` / `xtest` carry: `files` as one
+/// plain entry, so a test file gets the `▶ Test package` lens.
+pub(crate) fn runner_meta(
+    binary: TestBinary,
+    pkg: &str,
+    files: &[String],
+) -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    let scope = match binary {
+        TestBinary::Internal => format!("Every test in //{pkg}"),
+        TestBinary::External => format!("Every test in //{pkg}'s external test package"),
+    };
+    let doc = format!(
+        "Test package\n\n{scope}, cached. This is what CI runs; a click re-runs it with \
+         --force so you always see a real run."
+    );
+    let attach = attach_entry(files, None)
+        .into_iter()
+        .collect::<Vec<AttachDecl>>();
+    checked(
+        MetaDecl {
+            doc: Some(doc),
+            params: Vec::new(),
+            attach,
+            debug: None,
+            listed_args: listed_args(),
+        },
+        pkg,
+        binary.runner_name(),
+    )
+}
+
+/// The meta of a family: its doc, the required `test` param (and the debug
+/// families' optional `port`), and the pattern entry over `files` that binds
+/// `test`.
+pub(crate) fn entrypoint_meta(
+    binary: TestBinary,
+    use_case: UseCase,
+    pkg: &str,
+    files: &[String],
+) -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    let ci = binary.runner_name();
+    let mut params = vec![(TEST_PARAM.to_string(), None)];
+    let mut debug = None;
+    let (doc, bind) = match use_case {
+        UseCase::Run => (
+            format!(
+                "Run test\n\nOne test function of //{pkg}, uncached, in your terminal.\n\
+                 Extra flags go after `--`: `-- -test.v -test.count=3`.\n\
+                 Runs in your environment, uncached; CI runs `:{ci}`."
+            ),
+            "{symbol}",
+        ),
+        UseCase::File => (
+            format!(
+                "Run this file's tests\n\nEvery test function declared in the file, uncached, \
+                 in your terminal.\nRuns in your environment, uncached; CI runs `:{ci}`."
+            ),
+            "{symbols}",
+        ),
+        UseCase::Debug => {
+            params.push((PORT_PARAM.to_string(), Some(DEFAULT_DEBUG_PORT.to_string())));
+            debug = Some((DEBUG_PROTOCOL.to_string(), PORT_PARAM.to_string()));
+            (
+                format!(
+                    "Debug test\n\nRuns one test of //{pkg} under delve, headless, listening on \
+                     127.0.0.1:<port>\n({DEFAULT_DEBUG_PORT} by default). Attach with your \
+                     editor or `dlv connect 127.0.0.1:<port>`.\n\
+                     On macOS delve uses Xcode's debugserver: `xcode-select --install`.\n\
+                     Runs in your environment, uncached; CI runs `:{ci}`."
+                ),
+                "{symbol}",
+            )
+        }
+    };
+    let attach = attach_entry(files, Some(bind)).into_iter().collect();
+    checked(
+        MetaDecl {
+            doc: Some(doc),
+            params,
+            attach,
+            debug,
+            listed_args: listed_args(),
+        },
+        pkg,
+        &format!("{ci}_{}", use_case.suffix()),
+    )
+}
+
+/// One entry over the `files` an attach entry accepts as a single file name,
+/// with the test pattern and `bind` when given. `None` when no file is left:
+/// an entry needs one. A name the check would refuse (a `:` wax reserves) or
+/// read as a glob (`[`) is left out rather than failing the target.
+fn attach_entry(files: &[String], bind: Option<&str>) -> Option<AttachDecl> {
+    let files: Vec<String> = files
+        .iter()
+        .filter_map(|f| hattach::AttachGlob::new(f).ok())
+        .filter(hattach::AttachGlob::is_literal)
+        .map(|g| g.as_str().to_owned())
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    Some(match bind {
+        None => AttachDecl {
+            files,
+            ..AttachDecl::default()
+        },
+        Some(template) => AttachDecl {
+            files,
+            line: None,
+            pattern: Some(GO_TEST_PATTERN.to_string()),
+            bind: BTreeMap::from([(TEST_PARAM.to_string(), template.to_string())]),
+        },
+    })
+}
+
+fn listed_args() -> Vec<String> {
+    LISTED_ARGS.iter().map(|a| (*a).to_string()).collect()
+}
+
+/// `decl` through the one check every provider's meta goes through (I11).
+fn checked(decl: MetaDecl, pkg: &str, name: &str) -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    let checked = TargetMeta::check(&decl)
+        .with_context(|| format!("go provider: the meta of //{pkg}:{name}"))?;
+    Ok(checked.meta.map(Arc::new))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugingo::target_test::{TestEnv, test_spec_from};
+    use hplugin::provider::EntryKind;
+
+    fn addr(name: &str, args: &[(&str, &str)]) -> Addr {
+        Addr::new(
+            hmodel::htpkg::PkgBuf::from("go/payments"),
+            name.to_string(),
+            args.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    }
+
+    fn files() -> Vec<String> {
+        vec!["charge_test.go".to_string(), "refund_test.go".to_string()]
+    }
+
+    fn env_with_every_knob() -> TestEnv {
+        TestEnv {
+            env: BTreeMap::from([
+                ("A".to_string(), "env".to_string()),
+                ("B".to_string(), "env".to_string()),
+            ]),
+            runtime_env: BTreeMap::from([
+                ("B".to_string(), "runtime".to_string()),
+                ("C".to_string(), "runtime".to_string()),
+            ]),
+            pass_env: vec!["HOME".to_string()],
+            runtime_pass_env: vec!["PATH".to_string()],
+            pre_run: Vec::new(),
+            runner: None,
+            resources: Some(Value::Map(HashMap::from([(
+                "cpu".to_string(),
+                Value::Int(2),
+            )]))),
+        }
+    }
+
+    fn str_map(pairs: &[(&str, &str)]) -> Value {
+        Value::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), Value::String((*v).to_string())))
+                .collect(),
+        )
+    }
+
+    /// The entrypoint runs the same binary with the same data deps as `:test`,
+    /// in the caller's environment: `env` with `runtime_env` laid over it, and
+    /// nothing exec refuses on an entrypoint.
+    #[test]
+    fn entrypoint_matches_test_but_its_environment() {
+        let query = addr("_data", &[]);
+        let test_env = env_with_every_knob();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let cached = test_spec_from(addr("test", &[("v", "host")]), &base, false);
+        let spec = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
+
+        assert_eq!(spec.driver, "exec");
+        assert_eq!(spec.driver, cached.driver);
+        assert_eq!(spec.config.get("deps"), cached.config.get("deps"));
+        assert_eq!(
+            spec.config.get("env"),
+            Some(&str_map(&[
+                ("A", "env"),
+                ("B", "runtime"),
+                ("C", "runtime")
+            ])),
+        );
+        for refused in [
+            "pass_env",
+            "runtime_pass_env",
+            "runtime_env",
+            "runner",
+            "resources",
+            "out",
+            "cache",
+        ] {
+            assert!(
+                !spec.config.contains_key(refused),
+                "{refused} on an entrypoint"
+            );
+        }
+        assert_eq!(spec.config.get("entrypoint"), Some(&Value::Bool(true)));
+        assert_eq!(spec.config.get("args"), Some(&Value::Bool(true)));
+        assert_eq!(
+            spec.config.get("workdir"),
+            Some(&Value::String("sandbox".to_string()))
+        );
+        assert_eq!(
+            spec.config.get("run"),
+            Some(&Value::List(
+                ["./test_binary", "-test.run", "^(?:${param:test})$"]
+                    .into_iter()
+                    .map(|s| Value::String(s.to_string()))
+                    .collect()
+            )),
+        );
+        assert_eq!(spec.labels, vec!["ide".to_string()]);
+    }
+
+    #[test]
+    fn entrypoint_without_env_has_no_env() {
+        let query = addr("_data", &[]);
+        let test_env = TestEnv::default();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let spec = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
+        assert!(!spec.config.contains_key("env"));
+    }
+
+    fn run_lines(spec: &TargetSpec) -> Vec<String> {
+        let Some(Value::List(lines)) = spec.config.get("run") else {
+            panic!("run is a list: {:?}", spec.config.get("run"));
+        };
+        lines
+            .iter()
+            .map(|l| match l {
+                Value::String(s) => s.clone(),
+                other => panic!("run line {other:?}"),
+            })
+            .collect()
+    }
+
+    fn env_strings(spec: &TargetSpec) -> BTreeMap<String, String> {
+        match spec.config.get("env") {
+            Some(Value::Map(m)) => m
+                .iter()
+                .map(|(k, v)| match v {
+                    Value::String(s) => (k.clone(), s.clone()),
+                    other => panic!("env value {other:?}"),
+                })
+                .collect(),
+            other => panic!("env is a map: {other:?}"),
+        }
+    }
+
+    fn pre_run_env() -> TestEnv {
+        TestEnv {
+            pre_run: vec!["export X=1".to_string()],
+            env: BTreeMap::from([(TEST_FILTER_VAR.to_string(), "package's".to_string())]),
+            ..TestEnv::default()
+        }
+    }
+
+    /// Under a `pre_run`, the entrypoint is bash like `:test`: the package's
+    /// lines, then the binary with the filter read from the environment and
+    /// the caller's args. The filter is the reference itself, laid over a
+    /// package env of the same name.
+    #[test]
+    fn entrypoint_with_pre_run_is_bash() {
+        let query = addr("_data", &[]);
+        let test_env = pre_run_env();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let cached = test_spec_from(addr("test", &[("v", "host")]), &base, false);
+        let spec = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
+        assert_eq!(spec.driver, "bash");
+        assert_eq!(spec.driver, cached.driver);
+        assert_eq!(
+            run_lines(&spec),
+            [
+                "export X=1",
+                r#"./test_binary -test.run "$HEPH_GO_TEST_RUN" "$@""#
+            ]
+        );
+        assert_eq!(
+            env_strings(&spec).get(TEST_FILTER_VAR).map(String::as_str),
+            Some("^(?:${param:test})$")
+        );
+        assert!(TEST_FILTER.contains(&format!("${{param:{TEST_PARAM}}}")));
+    }
+
+    /// Values a `ParamValue` accepts that a shell would read: under bash, the
+    /// test binary still gets each as exactly the filter it names, and the
+    /// shell runs nothing of it. The engine's substitution is a plain
+    /// replacement of the reference, done here the same way.
+    #[test]
+    fn bash_entrypoint_never_lets_a_shell_read_the_value() {
+        let query = addr("_data", &[]);
+        let test_env = pre_run_env();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let spec = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
+        let script = run_lines(&spec).join("\n");
+        let env = env_strings(&spec);
+        let reference = format!("${{param:{TEST_PARAM}}}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("test_binary");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n",
+        )
+        .expect("write the fake binary");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        for value in [
+            "a'b",
+            "'; touch pwned; '",
+            "$(touch pwned)",
+            "`touch pwned`",
+            "x;touch pwned",
+            "$HOME",
+            "a b|c\\d",
+            "*",
+        ] {
+            hmodel::htaddr::ParamValue::new(value).expect("a value the engine accepts");
+            let substituted: BTreeMap<String, String> = env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.replace(&reference, value)))
+                .collect();
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .arg("bash")
+                .arg("-test.v")
+                .current_dir(dir.path())
+                .env_clear()
+                .envs(&substituted)
+                .output()
+                .expect("run bash");
+            assert!(out.status.success(), "{value}: {out:?}");
+            let args = String::from_utf8(out.stdout).expect("utf-8");
+            assert_eq!(
+                args.lines().collect::<Vec<_>>(),
+                ["-test.run", &format!("^(?:{value})$"), "-test.v"],
+                "{value}"
+            );
+            assert!(!dir.path().join("pwned").exists(), "{value} ran");
+        }
+    }
+
+    fn entry_bind(meta: &TargetMeta) -> Vec<(String, String)> {
+        meta.attach[0]
+            .bind()
+            .iter()
+            .map(|(k, t)| (k.to_string(), t.source().to_string()))
+            .collect()
+    }
+
+    /// Each family is a family over `test`, attached by the test pattern to
+    /// the binary's files, with the doc that names what CI runs instead.
+    #[test]
+    fn entrypoint_meta_per_use_case() {
+        for (binary, use_case, bind, title, ci) in [
+            (
+                TestBinary::Internal,
+                UseCase::Run,
+                "{symbol}",
+                "Run test",
+                ":test",
+            ),
+            (
+                TestBinary::Internal,
+                UseCase::File,
+                "{symbols}",
+                "Run this file's tests",
+                ":test",
+            ),
+            (
+                TestBinary::External,
+                UseCase::Run,
+                "{symbol}",
+                "Run test",
+                ":xtest",
+            ),
+            (
+                TestBinary::External,
+                UseCase::File,
+                "{symbols}",
+                "Run this file's tests",
+                ":xtest",
+            ),
+            (
+                TestBinary::Internal,
+                UseCase::Debug,
+                "{symbol}",
+                "Debug test",
+                ":test",
+            ),
+            (
+                TestBinary::External,
+                UseCase::Debug,
+                "{symbol}",
+                "Debug test",
+                ":xtest",
+            ),
+        ] {
+            let meta = entrypoint_meta(binary, use_case, "go/payments", &files())
+                .expect("checks")
+                .expect("declares");
+            assert!(meta.is_family(), "{binary:?} {use_case:?}");
+            let mut params: Vec<&str> = meta.params.keys().map(|p| p.as_str()).collect();
+            params.sort_unstable();
+            let mut want = use_case.params().to_vec();
+            want.sort_unstable();
+            assert_eq!(params, want);
+            // `test` is the one param without a default: what makes a family.
+            let unbound = meta.unbound_params(&addr(&format!("{}_x", binary.runner_name()), &[]));
+            assert_eq!(
+                unbound.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                ["test"]
+            );
+            assert_eq!(
+                meta.listed_args.iter().map(|a| &**a).collect::<Vec<_>>(),
+                ["v", "vp"]
+            );
+            let doc = meta.doc.as_ref().expect("doc");
+            assert_eq!(&**doc.title(), title);
+            assert!(
+                doc.body().ends_with(&format!(
+                    "Runs in your environment, uncached; CI runs `{ci}`."
+                )),
+                "{:?}",
+                doc.body()
+            );
+            assert_eq!(meta.attach.len(), 1);
+            assert!(matches!(meta.attach[0].kind(), EntryKind::Pattern(_)));
+            assert_eq!(
+                meta.attach[0].pattern().map(|p| &**p.source()),
+                Some(GO_TEST_PATTERN)
+            );
+            assert_eq!(entry_bind(&meta), [("test".to_string(), bind.to_string())]);
+            assert_eq!(meta.attach_hint(), files());
+            // What `list` says of the name covers what `get` attaches, so
+            // `heph validate` stays quiet.
+            let name = format!("{}_{}", binary.runner_name(), use_case.suffix());
+            let listed = listed::facts(
+                &name,
+                false,
+                listed::ListContext {
+                    stdlib: false,
+                    test_driver: Some("exec"),
+                    ide_entrypoints: true,
+                },
+            );
+            assert_eq!(listed.family(), Some(true));
+            assert!(hattach::hint_covers(
+                listed.attach_hint().expect("hint"),
+                &meta.attach
+            ));
+        }
+    }
+
+    /// The docs are written so the check never has to cut or strip them.
+    #[test]
+    fn docs_need_no_normalizing() {
+        let pkg = "go/a/rather/deep/package/path/under/the/workspace/root";
+        for (binary, use_case) in [
+            (TestBinary::Internal, UseCase::Run),
+            (TestBinary::External, UseCase::File),
+            (TestBinary::External, UseCase::Debug),
+        ] {
+            let decl = |meta: Arc<TargetMeta>| meta.to_decl();
+            let meta = entrypoint_meta(binary, use_case, pkg, &files())
+                .expect("checks")
+                .expect("declares");
+            let checked = TargetMeta::check(&decl(meta)).expect("checks");
+            assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+        }
+        let meta = runner_meta(TestBinary::External, pkg, &files())
+            .expect("checks")
+            .expect("declares");
+        assert!(
+            TargetMeta::check(&meta.to_decl())
+                .expect("checks")
+                .warnings
+                .is_empty()
+        );
+    }
+
+    /// `:test` and `:xtest` carry a doc and their files as one plain entry,
+    /// and stay ordinary targets.
+    #[test]
+    fn runner_meta_attaches_the_files() {
+        for (binary, scope) in [
+            (TestBinary::Internal, "Every test in //go/payments, cached."),
+            (
+                TestBinary::External,
+                "Every test in //go/payments's external test package, cached.",
+            ),
+        ] {
+            let meta = runner_meta(binary, "go/payments", &files())
+                .expect("checks")
+                .expect("declares");
+            assert!(!meta.is_family());
+            assert!(meta.params.is_empty());
+            let doc = meta.doc.as_ref().expect("doc");
+            assert_eq!(&**doc.title(), "Test package");
+            assert!(doc.body().starts_with(scope), "{:?}", doc.body());
+            assert_eq!(meta.attach.len(), 1);
+            assert!(matches!(meta.attach[0].kind(), EntryKind::File));
+            assert!(meta.attach[0].bind().is_empty());
+            assert_eq!(meta.attach_hint(), files());
+        }
+    }
+
+    /// A file name the attach check refuses, or would read as a glob, is left
+    /// out; with none left there is no entry, which the check would refuse
+    /// for having no files.
+    #[test]
+    fn attach_keeps_only_literal_file_names() {
+        let mixed = vec![
+            "a_test.go".to_string(),
+            "b[1]_test.go".to_string(),
+            "c:d_test.go".to_string(),
+            "e*_test.go".to_string(),
+        ];
+        let meta = entrypoint_meta(TestBinary::Internal, UseCase::Run, "p", &mixed)
+            .expect("checks")
+            .expect("declares");
+        assert_eq!(meta.attach_hint(), ["a_test.go"]);
+
+        let none = vec!["b[1]_test.go".to_string()];
+        let meta = entrypoint_meta(TestBinary::Internal, UseCase::Run, "p", &none)
+            .expect("checks")
+            .expect("declares");
+        assert!(meta.attach.is_empty());
+        assert!(meta.is_family(), "still a family without an entry");
+        let meta = runner_meta(TestBinary::Internal, "p", &none)
+            .expect("checks")
+            .expect("declares: the doc");
+        assert!(meta.attach.is_empty());
+    }
+
+    #[test]
+    fn ide_target_names_round_trip() {
+        let mut seen = Vec::new();
+        for name in IDE_TARGET_NAMES {
+            let (binary, use_case) = ide_target(name).expect("a family name");
+            assert_eq!(
+                *name,
+                format!("{}_{}", binary.runner_name(), use_case.suffix())
+            );
+            seen.push((binary, use_case));
+        }
+        for binary in [TestBinary::Internal, TestBinary::External] {
+            for use_case in [UseCase::Run, UseCase::File, UseCase::Debug] {
+                assert!(
+                    seen.contains(&(binary, use_case)),
+                    "{binary:?} {use_case:?}"
+                );
+            }
+        }
+        assert_eq!(UseCase::Debug.suffix(), "debug");
+        assert_eq!(ide_target("test"), None);
+        assert_eq!(ide_target("test_race"), None);
+    }
+
+    /// The debug family runs the same binary with the same deps and env as
+    /// `:test`, under the pinned delve named as a `${src:…}` path: headless,
+    /// on loopback at `${param:port}`, the filter after `--` so it reaches
+    /// the test binary, and the caller's args after it.
+    #[test]
+    fn debug_entrypoint_runs_the_binary_under_the_pinned_delve() {
+        let query = addr("_data", &[]);
+        let test_env = env_with_every_knob();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let run = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
+        let spec = debug_spec(&base, DebugHost::Linux);
+        assert_eq!(spec.driver, "exec");
+        assert_eq!(spec.config.get("deps"), run.config.get("deps"));
+        assert_eq!(spec.config.get("env"), run.config.get("env"));
+        for key in ["entrypoint", "args", "workdir"] {
+            assert_eq!(spec.config.get(key), run.config.get(key), "{key}");
+        }
+        assert_eq!(spec.labels, run.labels);
+        assert_eq!(
+            run_lines(&spec),
+            [
+                // A literal: `${src:` takes the whole address, its `//` too.
+                "${src://@heph/go/dlv/v1.27.2:dlv}",
+                "exec",
+                "--headless",
+                "--api-version=2",
+                "--accept-multiclient",
+                "--listen=127.0.0.1:${param:port}",
+                "./test_binary",
+                "--",
+                "-test.run",
+                "^(?:${param:test})$",
+            ]
+        );
+    }
+
+    /// Under a `pre_run` the debug family is bash, and both params travel in
+    /// the environment, never in the shell line.
+    #[test]
+    fn debug_entrypoint_with_pre_run_reads_params_from_the_environment() {
+        let query = addr("_data", &[]);
+        let test_env = pre_run_env();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let spec = debug_spec(&base, DebugHost::Linux);
+        assert_eq!(spec.driver, "bash");
+        assert_eq!(run_lines(&spec), ["export X=1", PRE_RUN_DLV_LINE]);
+        let env = env_strings(&spec);
+        assert_eq!(
+            env.get(DLV_LISTEN_VAR).map(String::as_str),
+            Some("--listen=127.0.0.1:${param:port}")
+        );
+        assert_eq!(
+            env.get(TEST_FILTER_VAR).map(String::as_str),
+            Some("^(?:${param:test})$")
+        );
+    }
+
+    /// The delve line of [`debug_entrypoint_with_pre_run_reads_params_from_the_environment`].
+    const PRE_RUN_DLV_LINE: &str = "'${src://@heph/go/dlv/v1.27.2:dlv}' exec --headless \
+        --api-version=2 --accept-multiclient \"$HEPH_GO_DLV_LISTEN\" ./test_binary -- \
+        -test.run \"$HEPH_GO_TEST_RUN\" \"$@\"";
+
+    fn debug_spec(base: &TestRunBase<'_>, host: DebugHost) -> TargetSpec {
+        entrypoint_spec(
+            addr("test_debug", &[("v", "host")]),
+            base,
+            UseCase::Debug,
+            host,
+        )
+    }
+
+    /// On macOS delve starts under the launcher that finds Apple's
+    /// `debugserver` when the run starts (D18), and nothing else differs from
+    /// Linux: same driver, deps, env (no `DEVELOPER_DIR`, no
+    /// `DELVE_DEBUGSERVER_PATH` decided at parse time), the same delve argv
+    /// after the launcher. Linux gets no launcher.
+    #[test]
+    fn macos_debug_entrypoint_starts_delve_under_the_debugserver_launcher() {
+        let query = addr("_data", &[]);
+        let test_env = env_with_every_knob();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let linux = debug_spec(&base, DebugHost::Linux);
+        let mac = debug_spec(&base, DebugHost::MacOs);
+        assert_eq!(mac.driver, linux.driver);
+        assert_eq!(mac.labels, linux.labels);
+        let mut mac_rest = mac.config.clone();
+        let mut linux_rest = linux.config.clone();
+        mac_rest.remove("run");
+        linux_rest.remove("run");
+        assert_eq!(mac_rest, linux_rest, "only `run` differs");
+        let env = env_strings(&mac);
+        assert!(!env.contains_key("DEVELOPER_DIR"), "{env:?}");
+        assert!(!env.contains_key("DELVE_DEBUGSERVER_PATH"), "{env:?}");
+
+        let linux_argv = run_lines(&linux);
+        assert!(
+            !linux_argv
+                .iter()
+                .any(|w| w.contains("debugserver") || w == "/bin/sh"),
+            "{linux_argv:?}"
+        );
+        let mac_argv = run_lines(&mac);
+        assert_eq!(
+            mac_argv[..4],
+            ["/bin/sh", "-c", dlv::DEBUGSERVER_LAUNCHER, "sh"]
+        );
+        assert_eq!(mac_argv[4..], linux_argv[..]);
+    }
+
+    /// Under a `pre_run`, the macOS launcher leads the delve line as one
+    /// quoted word, and the params still travel in the environment.
+    #[test]
+    fn macos_debug_entrypoint_with_pre_run_quotes_the_launcher() {
+        let query = addr("_data", &[]);
+        let test_env = pre_run_env();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let mac = debug_spec(&base, DebugHost::MacOs);
+        assert_eq!(mac.driver, "bash");
+        let quoted = dlv::DEBUGSERVER_LAUNCHER.replace('\'', "'\\''");
+        assert_eq!(
+            run_lines(&mac),
+            [
+                "export X=1".to_string(),
+                format!("/bin/sh -c '{quoted}' sh {PRE_RUN_DLV_LINE}")
+            ]
+        );
+        assert_eq!(
+            mac.config.get("env"),
+            debug_spec(&base, DebugHost::Linux).config.get("env")
+        );
+    }
+
+    /// The run and file families never start delve, so the host changes
+    /// nothing about them.
+    #[test]
+    fn macos_run_entrypoints_are_the_linux_ones() {
+        let query = addr("_data", &[]);
+        for test_env in [env_with_every_knob(), pre_run_env()] {
+            let base = TestRunBase {
+                build_test_addr: addr("build_test", &[("v", "host")]),
+                data_query_addr: &query,
+                test_env: &test_env,
+            };
+            for use_case in [UseCase::Run, UseCase::File] {
+                let spec = |host| {
+                    entrypoint_spec(addr("test_run", &[("v", "host")]), &base, use_case, host)
+                };
+                let (mac, linux) = (spec(DebugHost::MacOs), spec(DebugHost::Linux));
+                assert_eq!(mac.driver, linux.driver);
+                assert_eq!(mac.config, linux.config, "{use_case:?}");
+            }
+        }
+    }
+
+    /// `debug` names the optional `port` param, whose default is delve's own
+    /// 2345; `test` stays required. The meta passes the one check, which
+    /// refuses a `debug.port` that is undeclared or required.
+    #[test]
+    fn debug_meta_declares_delve_on_an_optional_port() {
+        for binary in [TestBinary::Internal, TestBinary::External] {
+            let meta = entrypoint_meta(binary, UseCase::Debug, "go/payments", &files())
+                .expect("checks")
+                .expect("declares");
+            let debug = meta.debug.as_ref().expect("debug");
+            assert_eq!(&*debug.protocol, "delve");
+            assert_eq!(debug.port.as_str(), PORT_PARAM);
+            let port = meta
+                .params
+                .iter()
+                .find(|(name, _)| name.as_str() == PORT_PARAM)
+                .map(|(_, decl)| decl)
+                .expect("port is declared");
+            assert_eq!(
+                port.default.as_ref().map(|d| d.as_str()),
+                Some(DEFAULT_DEBUG_PORT)
+            );
+            let doc = meta.doc.as_ref().expect("doc");
+            assert!(doc.body().contains("dlv connect"), "{:?}", doc.body());
+            assert!(
+                doc.body().contains("xcode-select --install"),
+                "{:?}",
+                doc.body()
+            );
+        }
+        for use_case in [UseCase::Run, UseCase::File] {
+            let meta = entrypoint_meta(TestBinary::Internal, use_case, "go/payments", &files())
+                .expect("checks")
+                .expect("declares");
+            assert!(meta.debug.is_none(), "{use_case:?}");
+        }
+    }
+}

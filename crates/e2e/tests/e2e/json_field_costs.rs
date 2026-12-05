@@ -13,15 +13,18 @@
 //! | resolved | — | > 0 | 0 |
 //! | built | — | — | > 0 |
 
+use anyhow::Context as _;
 use futures::StreamExt;
 use heph::commands::query::{QueryRow, push_json_rows, select};
 use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use heph::engine::fault_provider::{FaultProvider, Faults, GetLog};
 use heph::engine::{Discovery, Gaps};
+use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use heph::htpkg::PkgBuf;
 use heph::pluginexec;
 use heph::pluginstatictarget::Target;
+use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -96,9 +99,29 @@ struct Cost {
 /// `heph query //p --json --fields <field>` on a fresh engine: its rows and
 /// what it cost.
 async fn query_cost(field: &str) -> anyhow::Result<(Vec<serde_json::Value>, Cost)> {
+    // Every target declares each meta field, so `doc` and `debug` (null
+    // for a target that declares none) are computed too. The params all
+    // have defaults: neither target is a family.
+    let meta = Arc::new(
+        TargetMeta::check(&MetaDecl {
+            doc: Some("A target\n\nWith a body.".to_owned()),
+            params: vec![("port".to_owned(), Some("2345".to_owned()))],
+            attach: vec![AttachDecl::file("f.txt")],
+            debug: Some(("dap".to_owned(), "port".to_owned())),
+            ..MetaDecl::default()
+        })?
+        .meta
+        .context("declares meta")?,
+    );
     let provider = FaultProvider::new(
         vec![target("//p:dep", &[]), target("//p:top", &["//p:dep"])],
-        Faults::default(),
+        Faults {
+            meta: vec![
+                (parse_addr("//p:dep")?, Arc::clone(&meta)),
+                (parse_addr("//p:top")?, meta),
+            ],
+            ..Faults::default()
+        },
     )?;
     let gets: Arc<GetLog> = provider.gets();
     let parses = Arc::new(AtomicUsize::new(0));

@@ -348,6 +348,21 @@ not the codegen mode, not the bytes a failure keeps — and `in_place` now write
 back after an exit code from 1 to 127, so an `in_place` transform must be
 idempotent.
 
+### Attached targets
+
+A target's `doc`, `params` (`heph.core.param()`), `attach`
+(`heph.core.attach(...)`) and `debug` say what it is for and where it sits in
+a file; a required param makes it a family that selections skip. `heph
+inspect file <path>[:line]` and the editor's lenses list the targets attached
+to a file and the command each runs; plugin-go declares Go's.
+
+Read `docs/ATTACH.md` before touching it. The one thing to know going in:
+**nothing of `doc`/`params`/`attach`/`debug` reaches any hash** — they ride
+beside the spec as `TargetMeta`, which no driver receives (only a bound
+param's *value* is substituted into the config) — and **only
+`Engine::file_targets` scans files**: `heph inspect file` and the LSP are its
+only callers, so the CLI and the editor cannot disagree.
+
 ### Sessions
 
 Every heph process running under `tui::run_app` records itself to

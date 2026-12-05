@@ -94,8 +94,8 @@ Fields of `heph query --json` (* = printed by default):
 * name     free      Its name within the package.
 * labels   free      The labels the target declares; null under --candidates.
   driver   free      The driver that runs it; null under --candidates.
-  deps     resolved  Its declared inputs (`//pkg:name`, with an output group or filters when it names any), in the order the def declares them; null under --candidates.
-  hashin   built     Its input hash, the key of its cache entry; null under --candidates.
+  deps     resolved  Its declared inputs (`//pkg:name`, with an output group or filters when it names any), in the order the def declares them; null under --candidates and for a family the address leaves unbound.
+  hashin   built     Its input hash, the key of its cache entry; null under --candidates and for a family the address leaves unbound.
 ```
 
 | Value | Selects |
@@ -220,14 +220,14 @@ meant to branch on, which each command's doc names.
 | Shape | Commands |
 |---|---|
 | list | `query`; `run` (below); `inspect packages`, `labels`, `hashout`, `deps`, `revdeps`, `path`, `states`, `functions`; `auth status`; `session list`; `tool plugins`, `tool cache measure-latency`, `tool scratch ls`, `push`, `pull` |
-| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none); `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
+| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file`; `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
 | always JSON, unstable | `inspect spec`, `inspect def` |
 | always JSON | `tool config-schema` |
 
 The fields of each are in its `--help` and `--fields help`. Some docs say more
 about one command's document: `docs/CODEGEN.md`, `docs/SESSIONS.md`,
 `docs/CREDENTIALS.md`, `docs/FAILURE_OUTPUTS.md`, `docs/TELEMETRY.md`,
-`docs/LSP.md`.
+`docs/LSP.md`, `docs/ATTACH.md`.
 
 ### `heph run`
 
@@ -522,6 +522,27 @@ culprits only: for a target skipped because a dependency failed it prints
 `null` (exit 0), as for one that never failed. The run's own `--json` carries
 the skipped target's `root` and `path`. For a target that does not exist it
 prints `null` and exits 1 (see "An address that does not exist").
+
+### `heph inspect file`
+
+`heph inspect file <path>[:<line>] --json` prints one record, `{file, line,
+rows, skipped, with_entries, explain}`: the targets attached to the file, each
+row's `argv` ready to exec and its `cwd`, why rows are missing (`skipped`,
+each with a typed `reason`), and with `--explain` why each nearby target did
+or did not attach, and the names in the file's directory that are not UTF-8
+(`explain.non_utf8_names`, each invalid byte written `\xNN`; nothing attaches
+to them). Every optional field is present, `null` when unset. No row
+is `rows: []` and exit 0; a path outside the workspace, a directory or a
+missing file prints `null` and exits 1. `docs/ATTACH.md` has every field and
+code.
+
+`heph query` has the same declarations as opt-in fields, outside its default
+set: `doc` (`{title, body}`), `params` (`{name: {default}}`), `attach` (the
+entries as declared) and `debug` (`{protocol, port_param}`):
+
+```
+heph query --fields addr,doc,params -e 'label(ide)'
+```
 
 ### `heph query` on a broken source file
 

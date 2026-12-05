@@ -16,6 +16,7 @@ hcore = { package = "core", path = "../core" }
 hfetch = { package = "fetch", path = "../fetch" }
 hconfig = { package = "config", path = "../config" }
 hmodel = { package = "model", path = "../model" }
+hattach = { package = "attach", path = "../attach" }
 hwalk = { package = "walk", path = "../walk" }
 hsqlite = { package = "sqlite", path = "../sqlite" }
 hproc = { package = "proc", path = "../proc" }
@@ -31,6 +32,9 @@ hplugin-query = { package = "plugin-query", path = "../plugin-query" }
 hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
 hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = ["convert"] }
 htelemetry = { package = "telemetry", path = "../telemetry" }
+# `derive(Record)` on `file_view::FileView`, the one `inspect file` document.
+# Named `output`, unaliased: the derive emits `::output::…` paths.
+output = { path = "../output" }
 anyhow = "1.0.104"
 async-recursion = "1"
 async-stream = "0.3"

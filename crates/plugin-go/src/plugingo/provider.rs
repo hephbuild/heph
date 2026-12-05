@@ -3,6 +3,7 @@ use crate::plugingo::addr_util::{
     encode_thirdparty_download,
 };
 use crate::plugingo::cc_toolchain;
+use crate::plugingo::dlv;
 use crate::plugingo::driver_link;
 use crate::plugingo::errors::NoGoFilesError;
 use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, current_goos};
@@ -16,6 +17,7 @@ use crate::plugingo::pkg_analysis::{
 };
 use crate::plugingo::target_bin;
 use crate::plugingo::target_golist;
+use crate::plugingo::target_ide::{self, TestBinary, UseCase};
 use crate::plugingo::target_lib;
 use crate::plugingo::target_modfiles;
 use crate::plugingo::target_std;
@@ -579,7 +581,34 @@ impl ProviderTrait for Provider {
     fn state_schema(&self) -> Option<hplugin::provider::StateSchema> {
         self.go_state_schema()
     }
+
+    fn address_args(&self) -> Vec<String> {
+        ADDRESS_ARGS.iter().map(|a| (*a).to_owned()).collect()
+    }
 }
+
+/// Every arg the provider's addresses carry, which the engine accepts on any
+/// of its targets. Which target takes which is `handle_get`'s to decide: an
+/// arg a target does not read makes the address not found.
+///
+/// - `v`, `vp`, `race`, `debug`: a package target's variant
+///   ([`VariantRef::to_args`]).
+/// - `os`, `arch`: the toolchain download ([`toolchain`]).
+/// - `go`, `goos`, `goarch`, `mod`, `var`: the shared build cache
+///   ([`gocache`]). heph-govet's `goos`/`goarch` are params of its own.
+const ADDRESS_ARGS: &[&str] = &[
+    "v",
+    "vp",
+    factors::RACE_ARG,
+    factors::DEBUG_ARG,
+    "os",
+    "arch",
+    "go",
+    "goos",
+    "goarch",
+    "mod",
+    "var",
+];
 
 impl Provider {
     /// The go plugin's BUILD-file functions, `heph.go.*`. Built from the same
@@ -891,6 +920,9 @@ impl PluginFn for GocacheAddrFn {
             ldflags: Self::list_named(&args, "ldflags")?,
             buildmode: Default::default(),
             race,
+            // The debug tree's cache is reached only by `test_debug`'s own
+            // archives, never named from a BUILD file.
+            debug: false,
         };
         let key = crate::plugingo::gocache::GocacheKey {
             // The workspace root from the call context, not the provider's: a
@@ -980,6 +1012,12 @@ impl ProviderInner {
                 Some(k) => k,
                 None => return empty(),
             };
+            let cx = list_context(
+                &kind,
+                &req.states,
+                req.package.as_str(),
+                self.runner.is_some(),
+            );
 
             // A first-party package inside a skipped subtree lists nothing —
             // mirroring what the package walk (`collect_go_packages`) prunes.
@@ -1136,6 +1174,12 @@ impl ProviderInner {
                                 "xtest_race",
                             ],
                         );
+                        // The IDE entrypoint families, host variants only
+                        // like the runners they stand beside. Only where an
+                        // entrypoint can run: no runner on the tests.
+                        if cx.ide_entrypoints {
+                            push_names(&mut addrs, target_ide::IDE_TARGET_NAMES);
+                        }
                     }
                 }
             }
@@ -1144,7 +1188,6 @@ impl ProviderInner {
             // selector decides from here without a `_golist` per candidate. A
             // handful of distinct (name, bare) pairs across every variant:
             // build each once and share its `Arc`s.
-            let cx = list_context(&kind, &req.states, req.package.as_str());
             let mut known: Vec<((String, bool), ListedFacts)> = Vec::new();
             let responses: Vec<anyhow::Result<ListResponse>> = addrs
                 .into_iter()
@@ -1257,6 +1300,13 @@ const TEST_TARGET_NAMES: &[&str] = &[
     "xtest",
     "test_race",
     "xtest_race",
+    // The IDE entrypoint families (`target_ide::IDE_TARGET_NAMES`).
+    "test_run",
+    "test_file",
+    "test_debug",
+    "xtest_run",
+    "xtest_file",
+    "xtest_debug",
     "build_test",
     "build_xtest",
     "build_test_lib",
@@ -1339,9 +1389,11 @@ fn is_entry_target_name(name: &str) -> bool {
 /// **Runnable** test target names — the ones that execute the built test binary
 /// (as opposed to `build_test`/`build_xtest`, which only cross-compile it). Only
 /// these are gated to the host `goos`/`goarch` in `list`, since a test binary
-/// built for another platform can't run here.
+/// built for another platform can't run here. The IDE entrypoints run the
+/// same binary, so they are gated the same way.
 fn is_run_test_target_name(name: &str) -> bool {
     matches!(name, "test" | "xtest" | "test_race" | "xtest_race")
+        || target_ide::ide_target(name).is_some()
 }
 
 /// Workspace-relative go.mod directory of a decoded package (`""` for a root
@@ -1606,13 +1658,22 @@ fn applicable_states<'a>(states: &'a [State], addr_pkg: &str, key: &str) -> Vec<
 /// What `list` knows about a package's names before `_golist`. The test driver
 /// follows the chain's `pre_run`, read the way `get` reads it; a chain whose
 /// `test` state does not parse leaves it unknown, so `get` reports that error
-/// rather than `list`.
-fn list_context(kind: &GoPackageKind, states: &[State], pkg: &str) -> listed::ListContext {
+/// rather than `list`. The IDE entrypoints list only when the chain parses
+/// and no runner applies to the package's tests: neither the chain's nor the
+/// plugin's (`provider_runner`), which `apply_runner` would put on them.
+fn list_context(
+    kind: &GoPackageKind,
+    states: &[State],
+    pkg: &str,
+    provider_runner: bool,
+) -> listed::ListContext {
+    let test_env = pick_test_env(states, pkg).ok();
     listed::ListContext {
         stdlib: matches!(kind, GoPackageKind::Stdlib { .. }),
-        test_driver: pick_test_env(states, pkg)
-            .ok()
+        test_driver: test_env
+            .as_ref()
             .map(|env| listed::test_driver(!env.pre_run.is_empty())),
+        ide_entrypoints: !provider_runner && test_env.is_some_and(|env| env.runner.is_none()),
     }
 }
 
@@ -2018,7 +2079,28 @@ impl ProviderInner {
                 .map(String::as_str)
                 .unwrap_or("");
             let spec = toolchain::build_spec(addr.clone(), version, &goos, &goarch, sha256);
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
+        }
+
+        // Delve, for `test_debug` / `xtest_debug`: `//@heph/go/dlv/<version>:dlv`
+        // builds the pinned delve module with this provider's toolchain. Only
+        // the pinned version exists: the embedded module graph is that
+        // version's, so another version in the address would build the same
+        // bytes under a misleading name.
+        if addr.name == dlv::DLV_NAME
+            && let Some(version) = dlv::version_from_pkg(addr.package.as_str())
+        {
+            if version != dlv::DLV_VERSION {
+                return Err(GetError::Other(anyhow::anyhow!(
+                    "go provider: delve is pinned to {}; {} names {version}",
+                    dlv::DLV_VERSION,
+                    addr.format()
+                )));
+            }
+            return Ok(GetResponse::new(dlv::build_spec(
+                addr.clone(),
+                &self.go_version,
+            )));
         }
 
         // The shared Go build cache: `//@heph/go/gocache:cache@<factors>` is a
@@ -2029,11 +2111,13 @@ impl ProviderInner {
         if gocache::is_gocache_pkg(addr.package.as_str()) {
             if addr.name == gocache::GOCACHE_NAME {
                 return Ok(GetResponse {
+                    meta: None,
                     target_spec: gocache::build_spec(addr.clone()),
                 });
             }
             if addr.name == gocache::GOMODCACHE_NAME {
                 return Ok(GetResponse {
+                    meta: None,
                     target_spec: gocache::build_modcache_spec(addr.clone()),
                 });
             }
@@ -2041,9 +2125,10 @@ impl ProviderInner {
 
         // `heph-govet`, the analysis/format binary the lint and format targets
         // exec: `//@heph/go/govet/<tag>:heph-govet` is an `http_fetch` over the
-        // asset published in heph release `<tag>` (the URL templates over this
-        // addr's `goos`/`goarch` args). This is what the `govet` option defaults
-        // to; pointing it at a build target instead never reaches here.
+        // asset published in heph release `<tag>` (its URL takes the
+        // `goos`/`goarch` params the address binds). This is what the `govet`
+        // option defaults to; pointing it at a build target instead never
+        // reaches here.
         if addr.name == govet::GOVET_NAME
             && let Some(tag) = govet::tag_from_pkg(addr.package.as_str())
         {
@@ -2066,7 +2151,10 @@ impl ProviderInner {
             let (goos, goarch) = (current_goos(), current_goarch());
             let sha256 = govet::expected_sha256(&self.sdk_checksums, tag, &goos, &goarch);
             let spec = govet::build_spec(addr.clone(), tag, &sha256);
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse {
+                target_spec: spec,
+                meta: govet::meta().map_err(GetError::Other)?,
+            });
         }
 
         // Standard library install: `@heph/go/std:install` builds all of std from
@@ -2086,7 +2174,7 @@ impl ProviderInner {
                     .map_err(GetError::Other)?;
             let spec =
                 target_std::install_spec(addr.clone(), &factors, &self.go_version, &self.cctool);
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
         }
 
         let kind = match self.pkgs.decode(&addr.package) {
@@ -2131,7 +2219,7 @@ impl ProviderInner {
                 return Err(GetError::NotFound);
             }
             let spec = target_modfiles::build_spec(addr.clone(), &mod_files);
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
         }
 
         // download — module-root only, variant-independent (module bytes don't
@@ -2156,7 +2244,7 @@ impl ProviderInner {
                     version,
                     &self.go_version,
                 );
-                return Ok(GetResponse { target_spec: spec });
+                return Ok(GetResponse::new(spec));
             }
             return Err(GetError::NotFound);
         }
@@ -2262,29 +2350,36 @@ impl ProviderInner {
                 BTreeMap::from([("v".to_string(), vref.name.clone())]),
             );
             return Ok(GetResponse {
+                meta: None,
                 target_spec: magic_build_group_spec(addr.clone(), &target),
             });
         }
 
         // Strict addr args: every variant-parameterized go target accepts only `v`
-        // (entry), `vp` (library/dep pin) and `race` (race-detector build, threaded
-        // down from a `*_race` entry target). Anything else — notably a legacy
+        // (entry), `vp` (library/dep pin), `race` (race-detector build, threaded
+        // down from a `*_race` entry target) and `debug` (the debug tree,
+        // threaded down from a `*_debug` entrypoint). Anything else — notably a legacy
         // `goos`/`goarch` from before variants — names no target, so it is
         // `NotFound` rather than resolving to the wrong thing. Not-found and not
         // an error: such addrs live on in caches written before the change, and
         // `heph tool gc` reclaims an entry only when its addr is not found — an
         // error makes it skip the entry, keeping it forever. (The host-keyed
         // toolchain/govet targets, which do carry `goos`/`goarch`, are handled
-        // earlier and never reach here.)
-        if let Some(bad) = addr
-            .args
-            .keys()
-            .find(|k| !matches!(k.as_str(), "v" | "vp" | factors::RACE_ARG))
-        {
+        // earlier and never reach here.) An IDE entrypoint also takes its
+        // params (`test`, and `port` on a debug family), which the engine
+        // checks and substitutes after `get`.
+        let family_params =
+            target_ide::ide_target(&addr.name).map_or(&[][..], |(_, use_case)| use_case.params());
+        if let Some(bad) = addr.args.keys().find(|k| {
+            !(matches!(
+                k.as_str(),
+                "v" | "vp" | factors::RACE_ARG | factors::DEBUG_ARG
+            ) || family_params.contains(&k.as_str()))
+        }) {
             tracing::debug!(
                 addr = %addr.format(),
                 arg = %bad,
-                "go target rejects addr arg (allowed: v, vp, race; select a build \
+                "go target rejects addr arg (allowed: v, vp, race, debug; select a build \
                  variant with `@v=NAME`): not found",
             );
             return Err(GetError::NotFound);
@@ -2372,7 +2467,8 @@ impl ProviderInner {
         // `NoGoFilesError` (raised by `read_golist_package` when `go list -e`
         // reports the package has no buildable Go files) maps uniformly to
         // `NotFound` for every variant — no per-arm duck-typed check needed.
-        let golist_addr = self.make_addr_with_name(&addr.package, "_golist", &vref);
+        // The debug tree reads the ordinary tree's listing (`VariantRef::listing`).
+        let golist_addr = self.make_addr_with_name(&addr.package, "_golist", &vref.listing());
         let pkg = match self
             .read_golist_package(Arc::clone(&req.executor), &golist_addr)
             .await
@@ -2476,7 +2572,7 @@ impl ProviderInner {
                         )
                     }
                 };
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Analyze unit: runs heph-govet, produces `lint.facts` (consumed by
             // dependents) + `lint-report.json` (consumed by the gate).
@@ -2562,7 +2658,7 @@ impl ProviderInner {
                         config_addr: config_addr.as_ref(),
                     },
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             "build" => {
                 if pkg.name.as_deref() != Some("main") {
@@ -2596,7 +2692,7 @@ impl ProviderInner {
                     &link,
                     &self.go_version,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Generates testmain.go for the INTERNAL test bin (only `_test` imports).
             // Internal and external (xtest) testmains are emitted separately so each
@@ -2612,6 +2708,7 @@ impl ProviderInner {
                     .await
                     .map_err(GetError::Other)?;
                 Ok(GetResponse {
+                    meta: None,
                     target_spec: build_testmain_spec(
                         addr.clone(),
                         &golist_addr,
@@ -2631,6 +2728,7 @@ impl ProviderInner {
                     .await
                     .map_err(GetError::Other)?;
                 Ok(GetResponse {
+                    meta: None,
                     target_spec: build_testmain_spec(
                         addr.clone(),
                         &golist_addr,
@@ -2701,7 +2799,7 @@ impl ProviderInner {
                     &self.go_version,
                     &module_rel,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Intermediate test target: compile XTestGoFiles.
             "build_xtest_lib" => {
@@ -2781,7 +2879,7 @@ impl ProviderInner {
                     &self.go_version,
                     &module_rel,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Compile the INTERNAL testmain.go (imports `_test "P"` only).
             // Direct imports: testmain stdlib + P (via test_lib).
@@ -2815,7 +2913,7 @@ impl ProviderInner {
                     &self.go_version,
                     &module_rel,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Compile the EXTERNAL (xtest) testmain.go (imports `_xtest "P_test"` only).
             // Direct imports: testmain stdlib + P_test (via xtest_lib).
@@ -2852,7 +2950,7 @@ impl ProviderInner {
                     &self.go_version,
                     &module_rel,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Link the INTERNAL test bin.
             // importcfg: P=build_test_lib, transitive(P.imports ∪ P.test_imports)=build_lib.
@@ -2903,7 +3001,7 @@ impl ProviderInner {
                     &all_libs,
                     &self.go_version,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             // Link the EXTERNAL (xtest) test bin.
             // importcfg: P=build_lib (NORMAL — xtest_lib was compiled against
@@ -2973,52 +3071,78 @@ impl ProviderInner {
                     &all_libs,
                     &self.go_version,
                 );
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
-            // Run the INTERNAL test bin.
-            "test" => {
-                if pkg.test_go_files.is_empty() {
+            // Run the INTERNAL (test) or EXTERNAL (xtest) test bin: the cached
+            // runner CI runs, and the IDE entrypoint families over the same
+            // binary, all from one `TestRunBase` (E3).
+            name => {
+                let (binary, use_case) = match (name, target_ide::ide_target(name)) {
+                    ("test", _) => (TestBinary::Internal, None),
+                    ("xtest", _) => (TestBinary::External, None),
+                    (_, Some((binary, use_case))) => (binary, Some(use_case)),
+                    // `embed` / `embed_test` / `embed_xtest` targets are gone —
+                    // the `go_compile` driver resolves the embedcfg in-process.
+                    // They are also out of `is_known_go_target_name`, so those
+                    // names now decline before the `_golist` resolve rather
+                    // than paying for one to land here.
+                    _ => return Err(GetError::NotFound),
+                };
+                let files = match binary {
+                    TestBinary::Internal => &pkg.test_go_files,
+                    TestBinary::External => &pkg.xtest_go_files,
+                };
+                if files.is_empty() {
                     return Err(GetError::NotFound);
                 }
-                let build_test_addr = self.make_addr_with_name(&addr.package, "build_test", &vref);
-                let data_query_addr = go_test_data_query_addr(addr.package.as_str());
-                let test_env =
-                    pick_test_env(&req.states, addr.package.as_str()).map_err(GetError::Other)?;
-                check_test_resources(&test_env, addr).map_err(GetError::Other)?;
-                let spec = target_test::test_spec(
-                    addr.clone(),
-                    build_test_addr,
-                    &data_query_addr,
-                    &test_env,
-                    factors.race,
-                );
-                Ok(GetResponse { target_spec: spec })
-            }
-            // Run the EXTERNAL (xtest) test bin.
-            "xtest" => {
-                if pkg.xtest_go_files.is_empty() {
+                let pkg_path = addr.package.as_str();
+                let test_env = pick_test_env(&req.states, pkg_path).map_err(GetError::Other)?;
+                let data_query_addr = go_test_data_query_addr(pkg_path);
+                // A debug family runs the variant's debug tree: the binary
+                // `dlv test` would build, every package at `-N -l`. Its
+                // `debug=1` threads onto every archive beneath it, so the tree
+                // is built only when a debug family runs, apart from `:test`'s,
+                // and shared by every debug family of the variant.
+                let binary_vref = vref
+                    .clone()
+                    .with_debug(vref.debug || use_case == Some(UseCase::Debug));
+                let base = target_test::TestRunBase {
+                    build_test_addr: self.make_addr_with_name(
+                        &addr.package,
+                        binary.build_name(),
+                        &binary_vref,
+                    ),
+                    data_query_addr: &data_query_addr,
+                    test_env: &test_env,
+                };
+                let Some(use_case) = use_case else {
+                    check_test_resources(&test_env, addr).map_err(GetError::Other)?;
+                    let spec = target_test::test_spec_from(addr.clone(), &base, factors.race);
+                    // A race run carries no meta: the lenses run the ordinary
+                    // binary, and `▶ Test package` is the ordinary suite.
+                    let meta = if factors.race {
+                        None
+                    } else {
+                        target_ide::runner_meta(binary, pkg_path, files).map_err(GetError::Other)?
+                    };
+                    return Ok(GetResponse::with_meta(spec, meta));
+                };
+                // An entrypoint refuses `runner`, so under one (the package's
+                // or the plugin's) the package has only the cached runner
+                // (example 8). `list` does not list these either.
+                if test_env.runner.is_some() || self.runner.is_some() {
                     return Err(GetError::NotFound);
                 }
-                let build_xtest_addr =
-                    self.make_addr_with_name(&addr.package, "build_xtest", &vref);
-                let data_query_addr = go_test_data_query_addr(addr.package.as_str());
-                let test_env =
-                    pick_test_env(&req.states, addr.package.as_str()).map_err(GetError::Other)?;
-                check_test_resources(&test_env, addr).map_err(GetError::Other)?;
-                let spec = target_test::test_spec(
+                let spec = target_ide::entrypoint_spec(
                     addr.clone(),
-                    build_xtest_addr,
-                    &data_query_addr,
-                    &test_env,
-                    factors.race,
+                    &base,
+                    use_case,
+                    dlv::DebugHost::CURRENT,
                 );
-                Ok(GetResponse { target_spec: spec })
+                let meta = target_ide::entrypoint_meta(binary, use_case, pkg_path, files)
+                    .map_err(GetError::Other)?;
+                Ok(GetResponse::with_meta(spec, meta))
             }
-            // `embed` / `embed_test` / `embed_xtest` targets are gone — the
-            // `go_compile` driver resolves the embedcfg in-process. They are also
-            // out of `is_known_go_target_name`, so those names now decline before
-            // the `_golist` resolve rather than paying for one to land here.
-            _ => Err(GetError::NotFound),
         }
     }
 
@@ -3111,7 +3235,7 @@ impl ProviderInner {
                 target_golist::build_spec_stdlib(addr, import_path, factors, &self.go_version)?
             }
         };
-        Ok(GetResponse { target_spec: spec })
+        Ok(GetResponse::new(spec))
     }
 
     fn get_stdlib(
@@ -3124,7 +3248,7 @@ impl ProviderInner {
         match addr.name.as_str() {
             "build_lib" => {
                 let spec = target_std::build_spec(addr, import_path, factors, vref);
-                Ok(GetResponse { target_spec: spec })
+                Ok(GetResponse::new(spec))
             }
             _ => Err(GetError::NotFound),
         }
@@ -3341,7 +3465,7 @@ impl ProviderInner {
         } else {
             crate::plugingo::driver_format::build_format_check_spec(params)
         };
-        Ok(Some(GetResponse { target_spec }))
+        Ok(Some(GetResponse::new(target_spec)))
     }
 
     /// Whether the package directory holds any `_test.go` file, read through the
@@ -3499,7 +3623,7 @@ impl ProviderInner {
                 &analyze_addrs,
                 Some(&config_addr),
             );
-            return Ok(GetResponse { target_spec: spec });
+            return Ok(GetResponse::new(spec));
         }
 
         // The fixer additionally stages the sources it rewrites. Union them
@@ -3534,7 +3658,7 @@ impl ProviderInner {
             &go_files,
             Some(&config_addr),
         );
-        Ok(GetResponse { target_spec: spec })
+        Ok(GetResponse::new(spec))
     }
 
     /// The addr of the module's golangci-lint config, if the module root (the
@@ -3896,7 +4020,7 @@ impl ProviderInner {
             let golist_addr = Addr::new(
                 hmodel::htpkg::PkgBuf::from(format!("@heph/go/std/{}", import_path)),
                 "_golist".to_string(),
-                vref.to_args(),
+                vref.listing().to_args(),
             );
             // Propagate golist errors instead of swallowing them: a missing or
             // partial closure here turns into a broken link step downstream
@@ -3921,11 +4045,11 @@ impl ProviderInner {
             None => return Ok((import_path.to_string(), None, vec![])),
         };
 
-        let golist_addr = Addr::new(
-            dep_addr.package.clone(),
-            "_golist".to_string(),
-            dep_addr.args.clone(),
-        );
+        // The dep's `_golist`, in the ordinary tree for a debug build
+        // (`VariantRef::listing`).
+        let mut golist_args = dep_addr.args.clone();
+        golist_args.remove(factors::DEBUG_ARG);
+        let golist_addr = Addr::new(dep_addr.package.clone(), "_golist".to_string(), golist_args);
 
         let sub_imports = match self.read_golist_package(executor, &golist_addr).await {
             Ok(p) => p.imports.clone(),
@@ -4509,6 +4633,14 @@ mod tests {
                         addr.format()
                     );
                 }
+                // The debug tree lists through the ordinary `_golist` targets
+                // (`VariantRef::listing`); one asked for in it is a second
+                // `go list` of every package the debug build reaches.
+                anyhow::ensure!(
+                    !addr.args.contains_key(factors::DEBUG_ARG),
+                    "GoListTestExecutor: a `_golist` in the debug tree: {}",
+                    addr.format()
+                );
 
                 // Resolve the addr's variant against the declared states so the
                 // mocked `go list` runs with that variant's `GOOS`/`GOARCH` —
@@ -4806,8 +4938,8 @@ mod tests {
 
     /// The synthesized download target: `//@heph/go/govet/<tag>:heph-govet` is an
     /// `http_fetch` over the release asset. It resolves without a `go list` (it is
-    /// answered before package decoding, like the toolchain), and the URL templates
-    /// over the addr args so the driver fetches the host's asset.
+    /// answered before package decoding, like the toolchain), and its URL takes
+    /// the `goos`/`goarch` params it declares, which the host substitutes.
     #[tokio::test]
     async fn test_get_govet_download_target_is_an_http_fetch() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4818,12 +4950,53 @@ mod tests {
         assert_eq!(resp.target_spec.driver, "http_fetch");
         assert!(matches!(
             resp.target_spec.config.get("url"),
-            Some(Value::String(u)) if u.ends_with("/v0.1.234/heph-govet_{goos}_{goarch}")
+            Some(Value::String(u))
+                if u.ends_with("/v0.1.234/heph-govet_${param:goos}_${param:goarch}")
         ));
+        let meta = resp.meta.expect("declares params");
+        assert_eq!(
+            meta.params.keys().map(|n| n.as_str()).collect::<Vec<_>>(),
+            [govet::GOARCH_PARAM, govet::GOOS_PARAM]
+        );
         assert_eq!(
             resp.target_spec.config.get("executable"),
             Some(&Value::Bool(true))
         );
+    }
+
+    /// `get` answers the debug families' delve address with the pinned build,
+    /// before any package decoding: the workspace has no such directory.
+    #[tokio::test]
+    async fn test_get_routes_the_pinned_dlv_address() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
+        let addr = hmodel::htaddr::parse_addr(dlv::DLV_ADDR).expect("parse DLV_ADDR");
+        let resp = provider_get(&p, addr.clone())
+            .await
+            .expect("the dlv address resolves");
+        assert!(resp.meta.is_none());
+        let spec = resp.target_spec;
+        let expected = dlv::build_spec(addr.clone(), &p.inner.go_version);
+        assert_eq!(spec.addr, addr);
+        assert_eq!(spec.driver, expected.driver);
+        assert_eq!(spec.labels, expected.labels);
+        assert_eq!(spec.config, expected.config);
+    }
+
+    /// Only the pinned version exists: another would build the same bytes under
+    /// another name.
+    #[tokio::test]
+    async fn test_get_refuses_an_unpinned_dlv_version() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
+        let addr = hmodel::htaddr::parse_addr("//@heph/go/dlv/v1.0.0:dlv").expect("parse");
+        let err = match provider_get(&p, addr).await {
+            Err(GetError::Other(e)) => e,
+            Err(other) => panic!("expected an error naming the pin, got {other:?}"),
+            Ok(_) => panic!("an unpinned delve version must not resolve"),
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains(dlv::DLV_VERSION), "got: {msg}");
     }
 
     /// An explicit `checksums` entry pins the binary of a tag this build knows
@@ -6626,6 +6799,297 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
+    // ---- debug tree ----
+
+    /// `addr` in `variant`'s debug tree.
+    fn debug_addr(package: &str, name: &str) -> Addr {
+        Addr::new(
+            PkgBuf::from(package),
+            name.to_string(),
+            VariantRef::new("host", "").with_debug(true).to_args(),
+        )
+    }
+
+    /// A string list in a spec's config, `[]` when the key is absent.
+    fn config_strs(spec: &hplugin::provider::TargetSpec, key: &str) -> Vec<String> {
+        match spec.config.get(key) {
+            None => vec![],
+            Some(Value::List(v)) => v
+                .iter()
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    other => panic!("{key} entry not a string: {other:?}"),
+                })
+                .collect(),
+            Some(other) => panic!("{key} not a list: {other:?}"),
+        }
+    }
+
+    /// Every address a spec's deps name, but the Go SDK's.
+    fn dep_addrs(spec: &hplugin::provider::TargetSpec) -> Vec<String> {
+        let Some(Value::Map(deps)) = spec.config.get("deps") else {
+            panic!("deps not a map: {:?}", spec.config.get("deps"));
+        };
+        deps.iter()
+            .filter(|(group, _)| group.as_str() != crate::plugingo::addr_util::GO_SDK_DEP_GROUP)
+            .flat_map(|(_, v)| match v {
+                Value::List(l) => l.clone(),
+                other => vec![other.clone()],
+            })
+            .map(|v| match v {
+                Value::String(s) => s,
+                other => panic!("dep entry not a string: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// `test_debug` runs the debug tree's binary, not `:test`'s: its `bin` dep
+    /// is `build_test` with `debug=1`, while `:test`'s carries no `debug`.
+    #[tokio::test]
+    async fn test_debug_runs_the_debug_tree_binary() {
+        require_go!();
+        let sandbox = copy_fixture("with_test");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        for (name, binary) in [("test_debug", "build_test"), ("test", "build_test")] {
+            let resp = provider_get(&p, make_addr("pkg", name)).await.unwrap();
+            let bin = dep_group(&resp.target_spec, "bin");
+            assert_eq!(bin.len(), 1, "{bin:?}");
+            assert!(bin[0].contains(&format!(":{binary}@")), "{name}: {bin:?}");
+            assert_eq!(
+                bin[0].contains("debug=1"),
+                name == "test_debug",
+                "{name} runs the wrong binary: {bin:?}"
+            );
+        }
+    }
+
+    /// The debug link stages only debug archives, the standard library's
+    /// included: a dependency an editor steps into is never the optimized one.
+    /// It also lists through the ordinary `_golist` targets
+    /// ([`GoListTestExecutor`] refuses a debug one), and keeps DWARF.
+    #[tokio::test]
+    async fn debug_build_test_links_only_debug_archives() {
+        require_go!();
+        let sandbox = copy_fixture("with_test");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let resp = provider_get(&p, debug_addr("pkg", "build_test"))
+            .await
+            .unwrap();
+        let deps = dep_addrs(&resp.target_spec);
+        assert!(
+            deps.iter()
+                .any(|d| d.starts_with("//@heph/go/std/testing:")),
+            "{deps:?}"
+        );
+        for dep in &deps {
+            assert!(dep.contains("debug=1"), "not a debug archive: {dep}");
+        }
+    }
+
+    /// The debug tree compiles a first-party dependency with `-N -l`; the
+    /// ordinary tree compiles it as the variant says.
+    #[tokio::test]
+    async fn debug_compile_of_a_dependency_carries_n_l() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let debug = provider_get(&p, debug_addr("lib", "build_lib"))
+            .await
+            .unwrap();
+        assert_eq!(config_strs(&debug.target_spec, "gcflags"), ["-N", "-l"]);
+        assert!(
+            dep_addrs(&debug.target_spec)
+                .iter()
+                .filter(|d| d.contains("@heph/go/std/"))
+                .all(|d| d.contains("debug=1")),
+            "{:?}",
+            dep_addrs(&debug.target_spec)
+        );
+        let plain = provider_get(&p, make_addr("lib", "build_lib"))
+            .await
+            .unwrap();
+        assert!(config_strs(&plain.target_spec, "gcflags").is_empty());
+    }
+
+    /// The standard library is compiled with `-N -l` in the debug tree only:
+    /// a std archive's `install` dep is the debug one, and that install passes
+    /// `-gcflags=all=-N -l` to `go install std`.
+    #[tokio::test]
+    async fn debug_std_is_compiled_with_n_l() {
+        require_go!();
+        let sandbox = copy_fixture("with_test");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let lib = provider_get(&p, debug_addr("@heph/go/std/fmt", "build_lib"))
+            .await
+            .unwrap();
+        let install = dep_group(&lib.target_spec, target_std::STD_INSTALL_DEP_GROUP);
+        assert_eq!(install.len(), 1, "{install:?}");
+        assert!(install[0].contains("debug=1"), "{install:?}");
+
+        let run_of = |spec: &hplugin::provider::TargetSpec| format!("{:?}", spec.config.get("run"));
+        let debug = provider_get(&p, debug_addr(target_std::STD_PKG, "install"))
+            .await
+            .unwrap();
+        assert!(
+            run_of(&debug.target_spec).contains("-gcflags=all=-N -l"),
+            "{}",
+            run_of(&debug.target_spec)
+        );
+        let plain = provider_get(&p, make_addr(target_std::STD_PKG, "install"))
+            .await
+            .unwrap();
+        assert!(
+            !run_of(&plain.target_spec).contains("-gcflags"),
+            "{}",
+            run_of(&plain.target_spec)
+        );
+    }
+
+    /// The host variant with `gcflags`.
+    fn host_state_with_gcflags(gcflags: &[&str]) -> State {
+        let variant = Value::Map(HashMap::from([
+            ("goos".to_string(), Value::String(current_goos())),
+            ("goarch".to_string(), Value::String(current_goarch())),
+            (
+                "gcflags".to_string(),
+                Value::List(
+                    gcflags
+                        .iter()
+                        .map(|f| Value::String((*f).to_string()))
+                        .collect(),
+                ),
+            ),
+        ]));
+        State {
+            package: PkgBuf::from(""),
+            provider: "go".to_string(),
+            state: HashMap::from([(
+                "variants".to_string(),
+                Value::Map(HashMap::from([("host".to_string(), variant)])),
+            )]),
+        }
+    }
+
+    /// The debug tree is the declared variant plus `-N -l`: a variant's own
+    /// gcflags stay, and a variant that already sets `-N -l` gets them once.
+    #[tokio::test]
+    async fn debug_compile_keeps_the_variants_gcflags_without_duplicates() {
+        require_go!();
+        let sandbox = copy_fixture("with_dep");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        for (variant, plain_want, debug_want) in [
+            (&["-B"][..], &["-B"][..], &["-B", "-N", "-l"][..]),
+            (&["-N", "-l"], &["-N", "-l"], &["-N", "-l"]),
+        ] {
+            let states = vec![host_state_with_gcflags(variant)];
+            let debug =
+                provider_get_with_states(&p, debug_addr("lib", "build_lib"), states.clone())
+                    .await
+                    .unwrap();
+            assert_eq!(config_strs(&debug.target_spec, "gcflags"), debug_want);
+            let plain = provider_get_with_states(&p, make_addr("lib", "build_lib"), states)
+                .await
+                .unwrap();
+            assert_eq!(config_strs(&plain.target_spec, "gcflags"), plain_want);
+        }
+    }
+
+    /// A spec as stable text: map keys sorted, the host's goos/goarch and the
+    /// pinned Go release replaced, so the text is the same on every machine
+    /// and across a Go bump.
+    fn canonical_spec(spec: &hplugin::provider::TargetSpec) -> String {
+        fn value(v: &Value, out: &mut String) {
+            match v {
+                Value::String(s) => out.push_str(&format!("{s:?}")),
+                Value::Bool(b) => out.push_str(&b.to_string()),
+                Value::Int(i) => out.push_str(&i.to_string()),
+                Value::Uint(u) => out.push_str(&u.to_string()),
+                Value::Float(f) => out.push_str(&f.to_string()),
+                Value::Null() => out.push_str("null"),
+                Value::List(l) => {
+                    out.push('[');
+                    for x in l {
+                        value(x, out);
+                        out.push(',');
+                    }
+                    out.push(']');
+                }
+                Value::Map(m) => {
+                    let mut keys: Vec<&String> = m.keys().collect();
+                    keys.sort();
+                    out.push('{');
+                    for k in keys {
+                        out.push_str(&format!("{k:?}:"));
+                        value(&m[k], out);
+                        out.push(',');
+                    }
+                    out.push('}');
+                }
+            }
+        }
+        let mut out = format!("{} {} {:?} ", spec.addr.format(), spec.driver, spec.labels);
+        value(&Value::Map(spec.config.clone()), &mut out);
+        let (goos, goarch) = (current_goos(), current_goarch());
+        out.replace(&format!("{goos}_{goarch}"), "GOOS_GOARCH")
+            .replace(&format!("arch={goarch},os={goos}"), "arch=GOARCH,os=GOOS")
+            .replace(&format!("{goos:?}"), "\"GOOS\"")
+            .replace(&format!("{goarch:?}"), "\"GOARCH\"")
+            .replace(toolchain::DEFAULT_GO_VERSION, "GOVERSION")
+    }
+
+    /// `:test` and the ordinary tree under it are byte for byte what they were
+    /// before the debug tree existed. The digest was taken on the code before
+    /// the change; a debug tree that leaked into an ordinary spec (an arg, a
+    /// gcflag, a config key) moves it. The test link's std closure differs
+    /// between Go releases, so it is checked by address instead: no ordinary
+    /// dep names the debug tree.
+    #[tokio::test]
+    async fn the_ordinary_test_tree_is_unchanged_by_the_debug_tree() {
+        require_go!();
+        let sandbox = copy_fixture("with_test");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let mut text = String::new();
+        for (package, name) in [
+            ("pkg", "test"),
+            ("pkg", "build_lib"),
+            ("pkg", "_golist"),
+            ("@heph/go/std/fmt", "build_lib"),
+            (target_std::STD_PKG, "install"),
+        ] {
+            let resp = provider_get(&p, make_addr(package, name)).await.unwrap();
+            text.push_str(&canonical_spec(&resp.target_spec));
+            text.push('\n');
+        }
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
+        assert_eq!(
+            digest, "88abb60c2f5c7f4215bd0c14a1ce9e59a1e31d9ffa5741e77f165cfaf1e292a5",
+            "the ordinary tree changed:\n{text}"
+        );
+
+        let link = provider_get(&p, make_addr("pkg", "build_test"))
+            .await
+            .unwrap();
+        for dep in dep_addrs(&link.target_spec) {
+            assert!(!dep.contains("debug=1"), "{dep}");
+        }
+    }
+
+    /// A `debug` value other than `1` is an error, not an ordinary build.
+    #[tokio::test]
+    async fn bogus_debug_arg_is_rejected() {
+        require_go!();
+        let sandbox = copy_fixture("with_test");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let mut args = VariantRef::new("host", "").to_args();
+        args.insert(factors::DEBUG_ARG.to_string(), "true".to_string());
+        let addr = Addr::new(PkgBuf::from("pkg"), "build_test".to_string(), args);
+        match provider_get(&p, addr).await {
+            Err(GetError::Other(e)) => assert!(format!("{e:#}").contains("debug"), "{e:#}"),
+            Err(GetError::NotFound) => panic!("expected an error for `debug=true`, got NotFound"),
+            Ok(_) => panic!("expected an error for `debug=true`, got a spec"),
+        }
+    }
+
     // ---- with_test_cycle ----
     // pkgb has internal _test.go (no cycle: internal tests can't import pkga
     // because pkga imports pkgb — Go rejects). pkgb also has xtest
@@ -7862,8 +8326,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "foo",
             vec![("skip", Value::Bool(true))],
         )];
-        let cx = list_context(&kind, &bad, "foo");
+        let cx = list_context(&kind, &bad, "foo", false);
         assert_eq!(cx.test_driver, None);
+        assert!(!cx.ide_entrypoints, "a chain get rejects lists no family");
         assert_eq!(listed::facts("test", false, cx).driver(), None);
         // The labels are still known: only the driver depended on the state.
         assert_eq!(
@@ -7879,10 +8344,34 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             )],
         )];
         assert_eq!(
-            list_context(&kind, &pre_run, "foo").test_driver,
+            list_context(&kind, &pre_run, "foo", false).test_driver,
             Some("bash")
         );
-        assert_eq!(list_context(&kind, &[], "foo").test_driver, Some("exec"));
+        assert!(list_context(&kind, &pre_run, "foo", false).ide_entrypoints);
+        assert_eq!(
+            list_context(&kind, &[], "foo", false).test_driver,
+            Some("exec")
+        );
+    }
+
+    /// Example 8: a runner on the package's tests, the chain's or the
+    /// plugin's, lists no IDE entrypoint, since an entrypoint refuses
+    /// `runner`.
+    #[test]
+    fn a_test_runner_lists_no_ide_entrypoints() {
+        let kind = GoPackageKind::FirstParty {
+            module_root: PathBuf::from("m"),
+            module_path: "example.com/m".to_string(),
+            import_path: "example.com/m/foo".to_string(),
+            src_dir: PathBuf::from("m/foo"),
+        };
+        let runner = vec![state_with_test_map(
+            "foo",
+            vec![("runner", Value::String("//tools:env".to_string()))],
+        )];
+        assert!(!list_context(&kind, &runner, "foo", false).ide_entrypoints);
+        assert!(!list_context(&kind, &[], "foo", true).ide_entrypoints);
+        assert!(list_context(&kind, &[], "foo", false).ide_entrypoints);
     }
 
     #[test]
@@ -9000,7 +9489,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         assert_eq!(
             compute_pkg_src_addrs("lib[x]", &[]).unwrap(),
             [
-                r#"//@heph/fs:glob@e="**/*.go,**/go.mod,**/go.sum",p=lib\[x\]/**/*"#,
+                r#"//@heph/fs:glob@e="**/*.go,**/go.mod,**/go.sum",p="lib\\[x\\]/**/*""#,
                 r#"//@heph/query:query@exclude_provider=go,expr="//lib[x]/... && label(go_src) && tree_output(lib[x])""#,
             ]
         );
@@ -9014,7 +9503,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         );
         assert_eq!(
             pkg_static_embed_glob_addr("lib[x]"),
-            r"//@heph/fs:glob@e=**/*.go,p=lib\[x\]/**/*"
+            // `[`/`]` are quoted since param values round-trip every address
+            // parser, so a package path holding them prints once differently.
+            r#"//@heph/fs:glob@e=**/*.go,p="lib\\[x\\]/**/*""#
         );
     }
 

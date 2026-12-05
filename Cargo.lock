@@ -345,6 +345,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "attach"
+version = "0.1.0"
+dependencies = [
+ "core",
+ "model",
+ "quick_cache",
+ "regex",
+ "regex-syntax",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wax",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1770,6 +1786,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "attach",
  "buffa",
  "builtins",
  "core",
@@ -1871,6 +1888,7 @@ dependencies = [
  "async-recursion",
  "async-stream",
  "async-trait",
+ "attach",
  "borsh",
  "builtins",
  "chrono",
@@ -1892,6 +1910,7 @@ dependencies = [
  "lock",
  "model",
  "object_store",
+ "output",
  "parking_lot 0.13.0",
  "plugin",
  "plugin-abi",
@@ -2751,6 +2770,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "attach",
  "builtins",
  "chrono",
  "clap",
@@ -5223,6 +5243,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "attach",
  "config",
  "core",
  "erased-serde 0.4.11",
@@ -5231,6 +5252,7 @@ dependencies = [
  "htspec-derive",
  "itertools 0.15.0",
  "model",
+ "output-derive",
  "serde",
  "serde_json",
  "smart-default",
@@ -5431,6 +5453,7 @@ dependencies = [
  "anyhow",
  "async-recursion",
  "async-trait",
+ "attach",
  "borsh",
  "builtins",
  "core",
@@ -5448,6 +5471,7 @@ dependencies = [
  "plugin-exec",
  "plugin-query",
  "proc",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5640,6 +5664,7 @@ dependencies = [
  "plugin",
  "plugin-devenv",
  "plugin-go",
+ "serde_json",
  "tempfile",
  "testkit",
  "tokio",

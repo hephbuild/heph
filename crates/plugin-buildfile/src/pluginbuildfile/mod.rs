@@ -2,6 +2,7 @@ mod ast;
 mod checks;
 mod lsp;
 mod matrix;
+mod meta;
 mod provider;
 mod run_file;
 mod source_index;

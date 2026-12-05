@@ -1,6 +1,7 @@
 mod addr_util;
 mod cc_toolchain;
 mod deps;
+mod dlv;
 mod driver_compile;
 mod driver_download;
 mod driver_format;
@@ -23,6 +24,7 @@ mod pkg_analysis;
 mod provider;
 mod target_bin;
 mod target_golist;
+mod target_ide;
 mod target_lib;
 mod target_modfiles;
 mod target_std;

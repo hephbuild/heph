@@ -2,7 +2,7 @@ use crate::plugingo::addr_util::{
     go_run_prelude, go_sdk_dep, insert_toolchain_config, to_run_value,
 };
 use crate::plugingo::cc_toolchain;
-use crate::plugingo::factors::{Factors, VariantRef};
+use crate::plugingo::factors::{DEBUG_GCFLAGS, Factors, VariantRef};
 use crate::plugingo::listed;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
@@ -98,8 +98,15 @@ pub fn install_spec(
         // A throwaway module keeps `go` from reading the workspace go.mod.
         "echo 'module heph_std' > go.mod".to_string(),
         format!(
-            "\"$GOROOT/bin/go\" install --trimpath{} std",
-            if factors.race { " -race" } else { "" }
+            "\"$GOROOT/bin/go\" install --trimpath{}{} std",
+            if factors.race { " -race" } else { "" },
+            // The debug tree compiles std as `dlv test` does. The variant's
+            // own gcflags never reach std, so only `-N -l` is added.
+            if factors.debug {
+                format!(" '-gcflags=all={}'", DEBUG_GCFLAGS.join(" "))
+            } else {
+                String::new()
+            }
         ),
         format!(
             "\"$GOROOT/bin/go\" list{} -json std > \"{subdir}/list.json\"",

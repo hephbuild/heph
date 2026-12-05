@@ -110,7 +110,7 @@ fn plugin_abi_version(lib: &libloading::Library) -> Option<String> {
 }
 
 /// The plugin ABI versions this host loads: `^MIN_PLUGIN_ABI`. Pre-1.0 that is
-/// one minor's lane (`^0.22.0` = `>=0.22.0, <0.23.0`): a patch is additive, so
+/// one minor's lane (`^0.24.0` = `>=0.24.0, <0.25.0`): a patch is additive, so
 /// a plugin a few patches newer or older than the host loads; a minor is a
 /// break, which raises `MIN_PLUGIN_ABI` to the new `x.y.0`.
 pub fn accepted_plugin_abi() -> anyhow::Result<semver::VersionReq> {
@@ -681,6 +681,8 @@ pub struct StableRemoteProvider {
     /// Decoded once, at load: `state_schema` has no error channel, and the
     /// plugin's answer never changes.
     state_schema: Option<Arc<StateSchema>>,
+    /// Decoded once, at load, for the same reason.
+    address_args: Vec<String>,
 }
 
 impl StableRemoteProvider {
@@ -696,10 +698,14 @@ impl StableRemoteProvider {
             decode_state_schema(&inner.meta(pb::ProviderMethod::StateSchema as u32)[..])
                 .with_context(|| format!("decoding the state schema of provider {name:?}"))?
                 .map(Arc::new);
+        let address_args =
+            decode_address_args(&inner.meta(pb::ProviderMethod::AddressArgs as u32)[..])
+                .with_context(|| format!("decoding the address args of provider {name:?}"))?;
         Ok(Self {
             inner: Arc::new(inner),
             name,
             state_schema,
+            address_args,
         })
     }
 
@@ -805,6 +811,10 @@ impl Provider for StableRemoteProvider {
             let body = decode_unary(&bytes).map_err(GetError::Other)?;
             match body {
                 Body::GetResp(gr) => Ok(GetResponse {
+                    // Checked here, with BUILD evaluation's own check (I11):
+                    // an invalid meta fails the `get`, naming the target.
+                    meta: convert::target_meta_from_pb(gr.meta.into_option(), &req.addr)
+                        .map_err(GetError::Other)?,
                     target_spec: required_msg(gr.target_spec, "GetResponse.target_spec")
                         .and_then(convert::target_spec_from_pb)
                         .map_err(GetError::Other)?,
@@ -854,6 +864,10 @@ impl Provider for StableRemoteProvider {
 
     fn state_schema(&self) -> Option<StateSchema> {
         self.state_schema.as_deref().cloned()
+    }
+
+    fn address_args(&self) -> Vec<String> {
+        self.address_args.clone()
     }
 }
 
@@ -966,6 +980,15 @@ fn decode_state_schema(bytes: &[u8]) -> anyhow::Result<Option<StateSchema>> {
         return Ok(None);
     }
     convert::state_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?).map(Some)
+}
+
+/// A provider's `AddressArgs` meta answer: a `StringSet`, or empty bytes for
+/// none.
+fn decode_address_args(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(plugin_abi::decode::<pb::StringSet>(bytes)?.values)
 }
 
 /// The `ParseRequest` a cdylib driver gets, **without** `TargetSpec.source`.
@@ -1582,7 +1605,8 @@ mod tests {
     /// cdylib compiled in its own list of the kinds heph resolves, without
     /// `runtime_read`, so its spec decoder would let the reference through a
     /// plain `String` field as literal text and its managed run would leave it
-    /// unsubstituted. The 0.23 minimum refuses every 0.22 patch at load.
+    /// unsubstituted. The 0.23 minimum (raised since) refuses every 0.22 patch
+    /// at load.
     #[test]
     fn abi_minor_bump_refuses_an_old_cdylib() {
         for old in ["0.22.0", "0.22.1", "0.22.9"] {
@@ -1596,7 +1620,30 @@ mod tests {
                 "{msg}"
             );
         }
-        assert_eq!(plugin_abi::MIN_PLUGIN_ABI, "0.23.0");
+        let min = semver::Version::parse(plugin_abi::MIN_PLUGIN_ABI).expect("MIN_PLUGIN_ABI");
+        assert!(min >= semver::Version::new(0, 23, 0), "{min}");
+    }
+
+    /// `abi_lane_0_24`: this host loads the 0.24 lane (attached targets) and
+    /// nothing else. A 0.23 plugin cannot answer a target's metadata, and a
+    /// 0.25 one is a break this host cannot know. And the other way: a 0.23
+    /// host's lane refuses this ABI, so an old heph never runs a 0.24
+    /// plugin's family as an ordinary target.
+    #[test]
+    fn abi_lane_0_24() {
+        let path = std::path::Path::new("/p/libok.so");
+        for ok in ["0.24.0", "0.24.1", "0.24.9"] {
+            check_plugin_abi(path, Some(ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
+        for refused in ["0.22.1", "0.23.0", "0.23.1", "0.25.0"] {
+            assert!(
+                check_plugin_abi(path, Some(refused)).is_err(),
+                "{refused} must be refused"
+            );
+        }
+        let old_host = semver::VersionReq::parse("^0.23.0").expect("req");
+        let this = semver::Version::parse(plugin_abi::ABI_SEMVER).expect("ABI_SEMVER");
+        assert!(!old_host.matches(&this), "a 0.23 host refuses {this}");
     }
 
     /// A later minor is a break: refused, as newer than this heph.
@@ -1883,6 +1930,43 @@ mod tests {
             encode_svec(&at(9)).as_slice(),
             "a moved declaration sends the same bytes"
         );
+    }
+
+    /// `parse_request_never_carries_meta` (I1), the wire half: the parse
+    /// request a cdylib driver gets has the request id, the spec and the
+    /// driver's name, and no field for the metadata. Both destructurings are
+    /// exhaustive, so a field added to either `ParseRequest` stops this
+    /// compiling. The spec it carries has no metadata either: `TargetMeta`
+    /// travels on `GetResponse`, which only a provider answers.
+    #[test]
+    fn parse_request_never_carries_meta() {
+        let spec = Arc::new(hplugin::provider::TargetSpec {
+            addr: hmodel::htaddr::Addr::new(PkgBuf::from("p"), "t".into(), Default::default()),
+            driver: "exec".into(),
+            ..Default::default()
+        });
+        let req = ParseRequest {
+            request_id: "r".to_string(),
+            target_spec: Arc::clone(&spec),
+        };
+        let ParseRequest {
+            request_id: _,
+            target_spec: _,
+        } = &req;
+        let wire = parse_request_to_pb(req, "exec");
+        let pb::ParseRequest {
+            request_id: _,
+            target_spec,
+            driver: _,
+            __buffa_unknown_fields: _,
+        } = &wire;
+        assert!(target_spec.as_option().is_some(), "the spec crosses");
+        // Nothing else on the wire: no unknown field a newer host could have
+        // slipped the metadata into.
+        let back =
+            plugin_abi::decode::<pb::ParseRequest>(encode_svec(&wire).as_slice()).expect("decode");
+        assert!(back.__buffa_unknown_fields.is_empty());
+        drop(spec);
     }
 
     fn addr() -> pb::Addr {

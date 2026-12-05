@@ -99,12 +99,20 @@ pub struct Faults {
     /// The [`SpecSource`] `get` reports for each of these addrs; every other
     /// spec has none, as the static provider reports.
     pub sources: Vec<(Addr, SpecSource)>,
+    /// The `meta` `get` answers beside the spec for each of these addrs;
+    /// every other target has none, as the static provider answers.
+    pub meta: Vec<(Addr, Arc<hplugin::provider::TargetMeta>)>,
     /// What [`Provider::source_index`] answers for a file; `None` keeps the
     /// trait's default (no index), as a cdylib provider does.
     pub source_index: Option<SourceIndexFn>,
     /// `list` reads `states_under` its package through the executor first,
     /// failing if that does: go gathering a module's variants.
     pub list_reads_states_under: bool,
+    /// The provider's address args; `None` keeps the static provider's,
+    /// every arg its targets' addresses carry. `Some(vec![])` makes `get`
+    /// refuse an arg its target declares no param for: a target listed
+    /// under args nobody accepts.
+    pub address_args: Option<Vec<String>>,
 }
 
 /// [`Faults::source_index`]: the index of a file, called as the engine
@@ -269,6 +277,13 @@ impl Provider for FaultProvider {
         })
     }
 
+    fn address_args(&self) -> Vec<String> {
+        match &self.faults.address_args {
+            Some(args) => args.clone(),
+            None => self.inner.address_args(),
+        }
+    }
+
     fn list<'a>(
         &'a self,
         req: ListRequest,
@@ -342,13 +357,24 @@ impl Provider for FaultProvider {
                 .filter(|res| !matches!(res, Ok(t) if self.faults.unlisted.contains(&t.addr)))
                 .map(|res| {
                     res.map(|t| {
-                        match self.faults.listed_labels.iter().find(|(a, _)| *a == t.addr) {
+                        let t = match self.faults.listed_labels.iter().find(|(a, _)| *a == t.addr) {
                             Some((_, lie)) => ListResponse::with_facts(
                                 t.addr,
                                 t.facts.with_labels(lie.iter().cloned()),
                             ),
                             None if self.faults.facts_unknown => ListResponse::addr_only(t.addr),
                             None => t,
+                        };
+                        // The static provider lists "no meta"; a target this
+                        // provider answers meta for is listed as it resolves.
+                        match self.faults.meta.iter().find(|(a, _)| *a == t.addr) {
+                            Some((_, meta)) if !t.facts.is_unknown() => ListResponse::with_facts(
+                                t.addr,
+                                t.facts
+                                    .with_attach_hint(meta.attach_hint())
+                                    .with_family(meta.is_family()),
+                            ),
+                            _ => t,
                         }
                     })
                 })
@@ -456,6 +482,9 @@ impl Provider for FaultProvider {
             let mut res = self.inner.get(req, ctoken).await?;
             if let Some((_, source)) = self.faults.sources.iter().find(|(a, _)| *a == addr) {
                 res.target_spec.source = Some(source.clone());
+            }
+            if let Some((_, meta)) = self.faults.meta.iter().find(|(a, _)| *a == addr) {
+                res.meta = Some(Arc::clone(meta));
             }
             Ok(res)
         })

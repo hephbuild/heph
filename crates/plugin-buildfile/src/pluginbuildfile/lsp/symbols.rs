@@ -2,8 +2,9 @@
 //! the evaluation's [`DocIndex::declaring_calls`].
 //!
 //! A top-level call that declared one target is one symbol: its name is the
-//! address, its detail the call. A call that declared several (a macro, a
-//! loop) is a symbol named by the call, with one child per target. Every
+//! address, its detail the target's doc title (the buffer's), else the call.
+//! A call that declared several (a macro, a loop) is a symbol named by the
+//! call, with one child per target, each detailed with its title. Every
 //! range is the declaring call's span, so a child always lies inside its
 //! parent.
 //!
@@ -15,8 +16,11 @@
 //! in its package that no call in it declared.
 
 use super::index::{DocIndex, Span};
+use super::listing::Metas;
 use super::position::{self, Encoding};
+use hplugin::provider::TargetMeta;
 use lsp_types::{DocumentSymbol, Position, Range, SymbolKind};
+use std::sync::Arc;
 
 /// Longest call label, in characters, before it is cut with `…`.
 const LABEL_MAX: usize = 60;
@@ -31,11 +35,20 @@ pub(crate) fn document_symbols(index: &DocIndex, enc: Encoding) -> Vec<DocumentS
             let range = range_of(text, call.span, enc);
             let label = call_label(text, call.span);
             match call.addrs.as_slice() {
-                [addr] => symbol(addr.clone(), Some(label), SymbolKind::OBJECT, range, None),
+                [addr] => symbol(
+                    addr.clone(),
+                    Some(title(index.metas.get(addr), addr).unwrap_or(label)),
+                    SymbolKind::OBJECT,
+                    range,
+                    None,
+                ),
                 addrs => {
                     let children = addrs
                         .iter()
-                        .map(|addr| symbol(addr.clone(), None, SymbolKind::OBJECT, range, None))
+                        .map(|addr| {
+                            let detail = title(index.metas.get(addr), addr);
+                            symbol(addr.clone(), detail, SymbolKind::OBJECT, range, None)
+                        })
                         .collect();
                     let detail = format!("{} targets", addrs.len());
                     symbol(
@@ -65,6 +78,7 @@ pub(crate) fn listed_container(
     index: &DocIndex,
     pkg: &str,
     listed: &[String],
+    metas: &Metas,
 ) -> Option<DocumentSymbol> {
     let declared: std::collections::HashSet<&str> = index
         .declaring_calls
@@ -74,9 +88,12 @@ pub(crate) fn listed_container(
     let range = Range::default();
     let mut children: Vec<DocumentSymbol> = listed
         .iter()
-        .map(|name| format!("//{pkg}:{name}"))
-        .filter(|addr| !declared.contains(addr.as_str()))
-        .map(|addr| symbol(addr, None, SymbolKind::OBJECT, range, None))
+        .map(|name| (format!("//{pkg}:{name}"), name))
+        .filter(|(addr, _)| !declared.contains(addr.as_str()))
+        .map(|(addr, name)| {
+            let detail = title(metas.get(name), name);
+            symbol(addr, detail, SymbolKind::OBJECT, range, None)
+        })
         .collect();
     if children.is_empty() {
         return None;
@@ -91,6 +108,14 @@ pub(crate) fn listed_container(
         range,
         Some(children),
     ))
+}
+
+/// A target's doc title, when it has a doc: its symbol's `detail`. `name`
+/// is what the title falls back to when the doc's first line is empty.
+fn title(meta: Option<&Arc<TargetMeta>>, name: &str) -> Option<String> {
+    let meta = meta?;
+    let name = name.rsplit_once(':').map_or(name, |(_, n)| n);
+    super::handlers::doc_title(meta, name).map(str::to_string)
 }
 
 fn symbol(

@@ -26,8 +26,11 @@
 //! **same `variants` map** and override selected fields (list fields replace, not
 //! append). `goos`/`goarch` may be omitted when inherited. Cycles are rejected.
 
-use crate::plugingo::factors::{BuildMode, Factors, VariantRef, race_from_args};
+use crate::plugingo::factors::{
+    BuildMode, Factors, VariantRef, debug_from_args, debug_gcflags, race_from_args,
+};
 use crate::plugingo::pkg_analysis::path_in_prefix;
+use crate::plugingo::target_test::ldflags_keeping_dwarf;
 use anyhow::{Context, bail};
 use hcore::htvalue::{Value, parse_strings};
 use hmodel::htaddr::Addr;
@@ -394,7 +397,20 @@ pub async fn resolve(
     // Race is orthogonal to the variant: it comes off the addr, not the
     // `variants` declaration, and overlays whichever factor set resolves below.
     let race = race_from_args(&addr.args)?;
-    let apply_race = |(mut f, v): (Factors, VariantRef)| -> (Factors, VariantRef) {
+    // So is the debug tree: the same variant, with every compile at `-N -l`
+    // and every link keeping DWARF (`Factors::debug`). Folded into
+    // `gcflags`/`ldflags` here, once, so no spec builder needs to know about
+    // it and the def hash of each archive carries the flags it was built with.
+    let debug = debug_from_args(&addr.args)?;
+    let apply_coordinate = |(mut f, v): (Factors, VariantRef)| -> (Factors, VariantRef) {
+        if debug {
+            f.debug = true;
+            f.gcflags = debug_gcflags(&f.gcflags);
+            if let Some(ldflags) = ldflags_keeping_dwarf(&f.ldflags) {
+                f.ldflags = ldflags;
+            }
+        }
+        let v = v.with_debug(debug);
         f.race = race;
         // Resolve the effective buildmode once, here, rather than at each of the
         // places that consume it: a linux race build cannot be PIE (see
@@ -423,7 +439,7 @@ pub async fn resolve(
                 .find_map(|s| variant_in_state(s, name).transpose())
                 .transpose()?
             {
-                return Ok(apply_race((f, vref)));
+                return Ok(apply_coordinate((f, vref)));
             }
             // Otherwise fetch `vp`'s own declaration directly. `states_under(vp)`
             // includes `vp`'s package (siblings of the target are reachable this
@@ -434,10 +450,10 @@ pub async fn resolve(
                 .with_context(|| format!("fetching variant declaration at `{vp}`"))?;
             let universe = build_universe(&vp_states)?;
             let f = resolve_in_universe(&vref, &universe)?;
-            Ok(apply_race((f, vref)))
+            Ok(apply_coordinate((f, vref)))
         }
         // No `vp`, or a `vp` outside this module: resolve by module-bounded ancestry.
-        _ => resolve_ancestry(name, req_states, module_root).map(apply_race),
+        _ => resolve_ancestry(name, req_states, module_root).map(apply_coordinate),
     }
 }
 

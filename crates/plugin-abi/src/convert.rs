@@ -35,7 +35,9 @@ use hplugin::driver::{
 };
 use hplugin::error::Exit;
 use hplugin::function::{DeclaredState, DeclaredTarget, FnArgs, FnOutcome};
-use hplugin::provider::{Approval, SpecSource, State, TargetSpec};
+use hplugin::provider::{
+    Approval, AttachDecl, MetaDecl, SpecSource, State, TargetMeta, TargetSpec,
+};
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd as _;
 use std::sync::Arc;
@@ -396,7 +398,10 @@ pub fn driver_schema_to_pb(s: &DriverSchema) -> pb::Schema {
         fields: s
             .fields
             .iter()
-            .map(|f| schema_field_to_pb(&f.name, &f.ty, &f.doc, f.required))
+            .map(|f| pb::SchemaField {
+                deferred: Some(f.deferred),
+                ..schema_field_to_pb(&f.name, &f.ty, &f.doc, f.required)
+            })
             .collect(),
         ..Default::default()
     }
@@ -412,12 +417,16 @@ pub fn driver_schema_from_pb(s: pb::Schema) -> anyhow::Result<DriverSchema> {
             .fields
             .into_iter()
             .map(|f| {
+                // Absent is `false`: the field takes no `${param:…}`, which
+                // fails safe (the host refuses one there).
+                let deferred = f.deferred.unwrap_or(false);
                 let (name, ty, doc, required) = schema_field_from_pb(f)?;
                 Ok(DriverField {
                     name,
                     ty,
                     doc,
                     required,
+                    deferred,
                 })
             })
             .collect::<anyhow::Result<_>>()?,
@@ -907,6 +916,112 @@ fn approval_from_pb(a: pb::Approval) -> anyhow::Result<Approval> {
 // builtin's argument, so a declaration cannot carry a sandbox a BUILD file
 // could not express. `Value::Null()` is "none", and crosses as an absent field.
 
+// ---- Target metadata (since 0.24.0) ----
+//
+// The metadata crosses as its declaration (`MetaDecl`), never as a checked
+// `TargetMeta`: the host rebuilds the declaration and runs the one check BUILD
+// evaluation runs (I11), so a plugin cannot hand the engine a pattern, path or
+// value a BUILD file could not declare. The check never compiles a regex.
+
+fn meta_params_to_pb(params: &[(String, Option<String>)]) -> Vec<pb::MetaParam> {
+    params
+        .iter()
+        .map(|(name, default)| pb::MetaParam {
+            name: Some(name.clone()),
+            default: default.clone(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn meta_params_from_pb(
+    params: Vec<pb::MetaParam>,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    params
+        .into_iter()
+        .map(|p| Ok((required(p.name, "MetaParam.name")?, p.default)))
+        .collect()
+}
+
+fn attach_decl_to_pb(a: &AttachDecl) -> pb::AttachDecl {
+    pb::AttachDecl {
+        files: a.files.clone(),
+        line: a.line,
+        pattern: a.pattern.clone(),
+        bind: a.bind.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ..Default::default()
+    }
+}
+
+fn attach_decl_from_pb(a: pb::AttachDecl) -> AttachDecl {
+    AttachDecl {
+        files: a.files,
+        line: a.line,
+        pattern: a.pattern,
+        bind: a.bind.into_iter().collect(),
+    }
+}
+
+fn debug_decl_to_pb(d: Option<&(String, String)>) -> Option<pb::DebugDecl> {
+    d.map(|(protocol, port)| pb::DebugDecl {
+        protocol: Some(protocol.clone()),
+        port: Some(port.clone()),
+        ..Default::default()
+    })
+}
+
+fn debug_decl_from_pb(d: Option<pb::DebugDecl>) -> anyhow::Result<Option<(String, String)>> {
+    d.map(|d| {
+        Ok((
+            required(d.protocol, "DebugDecl.protocol")?,
+            required(d.port, "DebugDecl.port")?,
+        ))
+    })
+    .transpose()
+}
+
+/// A checked meta as the declaration that checks back into it
+/// ([`TargetMeta::to_decl`]).
+pub fn target_meta_to_pb(m: &TargetMeta) -> pb::TargetMeta {
+    let decl = m.to_decl();
+    pb::TargetMeta {
+        doc: decl.doc,
+        params: meta_params_to_pb(&decl.params),
+        attach: decl.attach.iter().map(attach_decl_to_pb).collect(),
+        debug: debug_decl_to_pb(decl.debug.as_ref()).into(),
+        listed_args: decl.listed_args,
+        ..Default::default()
+    }
+}
+
+/// A plugin's `GetResponse.meta`, rebuilt as its declaration and checked by
+/// [`TargetMeta::check`], the check BUILD evaluation runs (I11). Absent, or a
+/// declaration of nothing, is `None`. An invalid one fails the `get` with
+/// `addr`; the [`MetaError`](hplugin::provider::MetaError) stays typed in the
+/// chain. The doc's normalization warnings are the plugin's own, already
+/// reported where it checked its meta, and are not repeated here.
+pub fn target_meta_from_pb(
+    m: Option<pb::TargetMeta>,
+    addr: &Addr,
+) -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    let Some(m) = m else {
+        return Ok(None);
+    };
+    let decl = (|| -> anyhow::Result<MetaDecl> {
+        Ok(MetaDecl {
+            doc: m.doc,
+            params: meta_params_from_pb(m.params)?,
+            attach: m.attach.into_iter().map(attach_decl_from_pb).collect(),
+            debug: debug_decl_from_pb(m.debug.into_option())?,
+            listed_args: m.listed_args,
+        })
+    })()
+    .with_context(|| format!("decoding the metadata of {addr}"))?;
+    let checked = TargetMeta::check(&decl)
+        .with_context(|| format!("target {addr} declares invalid metadata"))?;
+    Ok(checked.meta.map(Arc::new))
+}
+
 pub fn declared_target_to_pb(t: &DeclaredTarget) -> pb::DeclaredTarget {
     pb::DeclaredTarget {
         name: Some(t.name.clone()),
@@ -918,6 +1033,10 @@ pub fn declared_target_to_pb(t: &DeclaredTarget) -> pb::DeclaredTarget {
         },
         approval: approval_to_pb(&t.approval).into(),
         config: values_to_pb(&t.config),
+        doc: t.doc.clone(),
+        params: meta_params_to_pb(&t.params),
+        attach: t.attach.iter().map(attach_decl_to_pb).collect(),
+        debug: debug_decl_to_pb(t.debug.as_ref()).into(),
         ..Default::default()
     }
 }
@@ -945,6 +1064,12 @@ pub fn declared_target_from_pb(t: pb::DeclaredTarget) -> anyhow::Result<Declared
                 .unwrap_or_default(),
             config: values_from_pb(t.config, "DeclaredTarget.config")?,
             name: name.clone(),
+            // Raw, as `target()` takes them: the host checks them with the
+            // BUILD file's own code when it merges the declaration (I11).
+            doc: t.doc,
+            params: meta_params_from_pb(t.params)?,
+            attach: t.attach.into_iter().map(attach_decl_from_pb).collect(),
+            debug: debug_decl_from_pb(t.debug.into_option())?,
         })
     })();
     decl.with_context(|| format!("decoding declared target {name:?}"))
@@ -1111,6 +1236,14 @@ pub fn listed_facts_to_pb(f: &ListedFacts) -> Option<pb::ListedFacts> {
             .into(),
         driver: f.driver().map(str::to_string),
         has_codegen: f.has_codegen(),
+        attach_hint: f
+            .attach_hint()
+            .map(|h| pb::StringSet {
+                values: h.to_vec(),
+                ..Default::default()
+            })
+            .into(),
+        family: f.family(),
         ..Default::default()
     })
 }
@@ -1135,6 +1268,12 @@ pub fn listed_facts_from_pb(
     }
     if let Some(c) = f.has_codegen {
         out = out.with_has_codegen(c);
+    }
+    if let Some(hint) = f.attach_hint.into_option() {
+        out = out.with_attach_hint(hint.values);
+    }
+    if let Some(family) = f.family {
+        out = out.with_family(family);
     }
     Ok(out)
 }
@@ -3157,6 +3296,7 @@ mod tests {
                 ("n".to_string(), Value::Uint(7)),
             ]
             .into(),
+            ..Default::default()
         };
         let state = || DeclaredState {
             provider: "codegen".to_string(),
@@ -4303,6 +4443,168 @@ mod tests {
             .with_has_codegen(false);
         assert_eq!(roundtrip(&full), full);
         assert!(listed_facts_to_pb(&ListedFacts::default()).is_none());
+
+        // 0.24.0: attach_hint and family keep unknown apart from empty/false.
+        let none = ListedFacts::default()
+            .with_attach_hint(Vec::<String>::new())
+            .with_family(false);
+        assert_eq!(roundtrip(&none).attach_hint(), Some(&[][..]));
+        assert_eq!(roundtrip(&none).family(), Some(false));
+        let unknown = roundtrip(&ListedFacts::default().with_has_codegen(false));
+        assert_eq!(unknown.attach_hint(), None);
+        assert_eq!(unknown.family(), None);
+        let family = full
+            .clone()
+            .with_attach_hint(["*_test.go", "a_test.go"])
+            .with_family(true);
+        assert_eq!(roundtrip(&family), family);
+    }
+
+    fn rich_meta() -> TargetMeta {
+        let decl = MetaDecl {
+            doc: Some("Run one test\n\nUncached, in your terminal.".into()),
+            params: vec![("test".into(), None), ("port".into(), Some("41234".into()))],
+            attach: vec![
+                AttachDecl::file("main.go"),
+                AttachDecl {
+                    files: vec!["db/seed.sql".into()],
+                    line: Some(3),
+                    ..AttachDecl::default()
+                },
+                AttachDecl {
+                    files: vec!["*_test.go".into()],
+                    pattern: Some(r"^func (Test\w*)\(".into()),
+                    bind: [("test".to_owned(), "^{symbol}$".to_owned())].into(),
+                    ..AttachDecl::default()
+                },
+            ],
+            debug: Some(("dap".into(), "port".into())),
+            listed_args: vec!["v".into()],
+        };
+        TargetMeta::check(&decl)
+            .expect("valid")
+            .meta
+            .expect("declares something")
+    }
+
+    /// `abi_meta_roundtrip`, the wire half: a checked meta crosses as its
+    /// declaration and decodes, through the check, into the same meta; an
+    /// absent one is none.
+    #[test]
+    fn target_meta_crosses_as_its_declaration() {
+        let addr = hmodel::htaddr::parse_addr("//p:t").expect("addr");
+        let meta = rich_meta();
+        let wire = pb::GetResponse {
+            meta: Some(target_meta_to_pb(&meta)).into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let gr = pb::GetResponse::decode_from_slice(&wire).expect("decode");
+        let back = target_meta_from_pb(gr.meta.into_option(), &addr).expect("valid");
+        assert_eq!(back.as_deref(), Some(&meta));
+        assert_eq!(target_meta_from_pb(None, &addr).expect("absent"), None);
+        // A declaration of nothing is none, like a BUILD file's.
+        let empty = target_meta_from_pb(Some(pb::TargetMeta::default()), &addr).expect("ok");
+        assert_eq!(empty, None);
+    }
+
+    /// `abi_invalid_meta_refused` (I11): a plugin's meta goes through the
+    /// check BUILD evaluation runs, at decode. An invalid pattern, path or
+    /// value is refused, naming the target, with the typed `MetaError` in the
+    /// chain; a valid one is not compiled (a regex the `regex` crate would
+    /// reject for size is not the decode's business).
+    #[test]
+    fn abi_invalid_meta_refused() {
+        use hplugin::provider::MetaError;
+        let addr = hmodel::htaddr::parse_addr("//pkg:test_run").expect("addr");
+        let base = target_meta_to_pb(&rich_meta());
+        type Break = fn(&mut pb::TargetMeta);
+        let cases: [(&str, Break); 6] = [
+            ("pattern", |m| {
+                m.attach[2].pattern = Some("(unclosed".into())
+            }),
+            ("path", |m| m.attach[0].files = vec!["../escape.go".into()]),
+            ("value", |m| m.params[1].default = Some("-rf".into())),
+            ("name", |m| m.params[0].name = Some("Bad-Name".into())),
+            ("bind", |m| {
+                m.attach[2].bind = [("nope".to_owned(), "{symbol}".to_owned())]
+                    .into_iter()
+                    .collect();
+            }),
+            ("debug", |m| {
+                if let Some(d) = m.debug.as_option_mut() {
+                    d.port = Some("test".into());
+                }
+            }),
+        ];
+        for (what, break_it) in cases {
+            let mut m = base.clone();
+            break_it(&mut m);
+            let err = target_meta_from_pb(Some(m), &addr).expect_err(what);
+            let msg = format!("{err:#}");
+            assert!(msg.contains("//pkg:test_run"), "{what}: {msg}");
+            assert!(
+                err.chain().any(|c| c.downcast_ref::<MetaError>().is_some()),
+                "{what}: the refusal stays typed: {msg}"
+            );
+        }
+        // A required field missing on the wire is a decode error, with the addr.
+        let mut m = base.clone();
+        m.params[0].name = None;
+        let msg = format!(
+            "{:#}",
+            target_meta_from_pb(Some(m), &addr).expect_err("no name")
+        );
+        assert!(
+            msg.contains("MetaParam.name") && msg.contains("//pkg:test_run"),
+            "{msg}"
+        );
+    }
+
+    /// A plugin function's declared target keeps its raw metadata across the
+    /// seam, for the host to check with the BUILD file's own code.
+    #[test]
+    fn declared_target_metadata_crosses() {
+        let t = DeclaredTarget {
+            name: "test_run".into(),
+            doc: Some("Run one test".into()),
+            params: vec![("test".into(), None), ("port".into(), Some("1".into()))],
+            attach: rich_meta().to_decl().attach,
+            debug: Some(("dap".into(), "port".into())),
+            ..DeclaredTarget::default()
+        };
+        let wire = declared_target_to_pb(&t).encode_to_vec();
+        let back =
+            declared_target_from_pb(pb::DeclaredTarget::decode_from_slice(&wire).expect("decode"))
+                .expect("decode");
+        assert_eq!(back, t);
+    }
+
+    /// `DriverField.deferred` crosses; absent (an older plugin) is `false`,
+    /// which refuses `${param:…}` in the field.
+    #[test]
+    fn a_driver_field_carries_deferred() {
+        let field = |deferred| DriverField {
+            name: "run".into(),
+            ty: ParamType::String,
+            doc: String::new(),
+            required: false,
+            deferred,
+        };
+        for deferred in [true, false] {
+            let s = DriverSchema {
+                fields: vec![field(deferred)],
+                ..DriverSchema::default()
+            };
+            let back = driver_schema_from_pb(driver_schema_to_pb(&s)).expect("decode");
+            assert_eq!(back.fields[0].deferred, deferred);
+        }
+        let mut old = driver_schema_to_pb(&DriverSchema {
+            fields: vec![field(true)],
+            ..DriverSchema::default()
+        });
+        old.fields[0].deferred = None;
+        assert!(!driver_schema_from_pb(old).expect("decode").fields[0].deferred);
     }
 
     /// Rule 1 for the fields whose in-process type still spells "none" as `""`:

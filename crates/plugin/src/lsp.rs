@@ -6,7 +6,12 @@
 use crate::config::Options;
 use crate::driver::{DriverSchema, DriverSchemas};
 use crate::function::FunctionRegistry;
-use crate::provider::StateSchema;
+use crate::provider::{StateSchema, TargetMeta};
+use hattach::DebugSpec;
+pub use hattach::{At, Row};
+use hmodel::htaddr::Addr;
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -61,4 +66,226 @@ pub trait LspEngine: Send + Sync {
     /// spec resolution per listed target. Reads the files on disk. Same
     /// blocking contract as [`Self::list_packages`].
     fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>>;
+    /// [`Self::list_targets`] with each target's [`TargetMeta`], the one its
+    /// provider returned beside the spec (for the doc on hover, completion
+    /// and the document symbols). Same cost and blocking contract: the spec
+    /// it reads the meta from is the one the listing already resolved.
+    ///
+    /// The default has no metas: an engine that serves no docs.
+    fn list_targets_meta(&self, package: &str) -> anyhow::Result<Vec<ListedTarget>> {
+        Ok(self
+            .list_targets(package)?
+            .into_iter()
+            .map(|name| ListedTarget { name, meta: None })
+            .collect())
+    }
+    /// The targets attached to one file: `heph inspect file`'s resolver
+    /// (I8), so a lens and the CLI cannot disagree on the same bytes. Blocks
+    /// like [`Self::list_targets`], and can take as long as a cold listing
+    /// of the file's directory and every ancestor: the LSP calls it off its
+    /// loop.
+    ///
+    /// The default resolves nothing.
+    fn file_targets(&self, query: FileTargetsQuery) -> Result<FileTargetsAnswer, FileTargetsError> {
+        let _unused = query;
+        Err(FileTargetsError::Failed(anyhow::anyhow!(
+            "this engine resolves no attached targets"
+        )))
+    }
+    /// The root-relative file `rel` was created, deleted, or (for a BUILD,
+    /// `.star` or config file) changed: drop what [`Self::file_targets`]
+    /// cached about its package (every package for the config file). A
+    /// caller that knows the file can change every package (a loaded
+    /// module) calls [`Self::invalidate_all_packages`] too.
+    fn invalidate_changed(&self, rel: &str) {
+        let _unused = rel;
+    }
+    /// Drop everything [`Self::file_targets`] cached.
+    fn invalidate_all_packages(&self) {}
+}
+
+/// One target [`LspEngine::list_targets_meta`] resolved.
+#[derive(Debug, Clone)]
+pub struct ListedTarget {
+    pub name: String,
+    /// `None` when the target declares no `doc`, `params`, `attach` or
+    /// `debug`.
+    pub meta: Option<Arc<TargetMeta>>,
+}
+
+/// What [`LspEngine::file_targets`] resolves.
+#[derive(Debug, Clone)]
+pub struct FileTargetsQuery {
+    /// Relative to the root, `/`-separated.
+    pub file: String,
+    /// The unsaved buffer, read instead of the file on disk.
+    pub text: Option<Arc<[u8]>>,
+    /// 1-based: keep the rows this line selects (display only, I9).
+    pub line: Option<u32>,
+    /// Say why each target did or did not attach.
+    pub explain: bool,
+}
+
+/// [`LspEngine::file_targets`]'s answer.
+#[derive(Debug, Clone)]
+pub struct FileTargetsAnswer {
+    /// Sorted by `(line, addr)`; each renders with [`row_json`].
+    pub rows: Vec<Row>,
+    /// The whole answer as `heph inspect file --json` prints it: what
+    /// `heph/fileTargets` returns.
+    pub json: serde_json::Value,
+}
+
+/// Why [`LspEngine::file_targets`] answered nothing.
+#[derive(Debug)]
+pub enum FileTargetsError {
+    /// The path is outside the root, a directory, or missing with no buffer
+    /// given: the request's fault (`InvalidParams`).
+    Refused(String),
+    /// The engine failed (`RequestFailed`).
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for FileTargetsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) => f.write_str(why),
+            Self::Failed(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for FileTargetsError {}
+
+/// One row as `heph inspect file --json`, `heph/fileTargets` and a lens's
+/// `heph.run` argument carry it: the one rendering, so the three cannot
+/// differ (I8). Lines are 1-based; an optional field is always present, as
+/// `null` when unset. Add fields; never change one (`inspect file`'s field
+/// snapshot pins them).
+#[derive(Debug, Clone, Serialize, output_derive::Shape)]
+pub struct RowView {
+    /// The address the row runs: the listed one, with what the row binds.
+    addr: Addr,
+    /// The address split up.
+    target: RowTarget,
+    /// The doc's title, or the target's name when it has no doc.
+    title: String,
+    /// The doc's body: the lines after its title (which is
+    /// [`title`](Self::title)); null when it has none, a one-line doc
+    /// included.
+    doc: Option<String>,
+    /// Where in the file the row sits. Display only: the address alone
+    /// decides what runs (I9).
+    at: RowAt,
+    /// The command to run, ready to exec: `argv[0]` is the heph that answered.
+    argv: Vec<String>,
+    /// The directory to run it in: the workspace root.
+    cwd: String,
+    /// Whether the target is an entrypoint: it runs in the caller's
+    /// environment, so its pass is not what CI runs (E3).
+    entrypoint: bool,
+    /// Whether a run can be a cache hit; `argv` carries `--force` when it can.
+    cached: bool,
+    /// What a debugger attaches with, or null.
+    debug: Option<DebugView>,
+}
+
+/// [`RowView::target`]: the row's address split up.
+#[derive(Debug, Clone, Serialize, output_derive::Shape)]
+pub struct RowTarget {
+    package: String,
+    name: String,
+    args: BTreeMap<String, String>,
+}
+
+/// [`RowView::at`]: where the row sits in the file.
+#[derive(Debug, Clone, Serialize, output_derive::Shape)]
+pub struct RowAt {
+    kind: AtKind,
+    /// 1-based; null for a file row.
+    line: Option<u32>,
+    /// The last line of a symbol row's range (approximate: up to the line
+    /// before the entry's next match); null otherwise.
+    end_line: Option<u32>,
+    /// What the pattern captured; null unless a symbol row.
+    symbol: Option<String>,
+}
+
+/// Where a row sits: closed set, additive only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output_derive::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum AtKind {
+    File,
+    Line,
+    Symbol,
+}
+
+/// `debug = {...}`: what a client attaches with, and the param naming the
+/// port. Also `heph query --json`'s `debug` field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output_derive::Shape)]
+pub struct DebugView {
+    /// Opaque to heph (I10): the client maps it to an attach configuration.
+    pub protocol: String,
+    /// The optional param that sets the port; a debug lens adds
+    /// `--param <port_param>=N`.
+    pub port_param: String,
+}
+
+impl From<&DebugSpec> for DebugView {
+    fn from(d: &DebugSpec) -> Self {
+        Self {
+            protocol: d.protocol.to_string(),
+            port_param: d.port.as_str().to_owned(),
+        }
+    }
+}
+
+impl From<&Row> for RowView {
+    fn from(row: &Row) -> Self {
+        let at = match &row.at {
+            At::File => RowAt {
+                kind: AtKind::File,
+                line: None,
+                end_line: None,
+                symbol: None,
+            },
+            At::Line { line } => RowAt {
+                kind: AtKind::Line,
+                line: Some(*line),
+                end_line: None,
+                symbol: None,
+            },
+            At::Symbol {
+                line,
+                end_line,
+                symbol,
+            } => RowAt {
+                kind: AtKind::Symbol,
+                line: Some(*line),
+                end_line: Some(*end_line),
+                symbol: Some(symbol.to_string()),
+            },
+        };
+        Self {
+            target: RowTarget {
+                package: row.addr.package.as_str().to_owned(),
+                name: row.addr.name.clone(),
+                args: row.addr.args.clone(),
+            },
+            addr: row.addr.clone(),
+            title: row.title.to_string(),
+            doc: (!row.doc.is_empty()).then(|| row.doc.to_string()),
+            at,
+            argv: row.argv.clone(),
+            cwd: row.cwd.to_string_lossy().into_owned(),
+            entrypoint: row.entrypoint,
+            cached: row.cached,
+            debug: row.debug.as_ref().map(DebugView::from),
+        }
+    }
+}
+
+/// `row` as JSON, through [`RowView`]: a lens's `heph.run` argument.
+pub fn row_json(row: &Row) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(RowView::from(row))
 }

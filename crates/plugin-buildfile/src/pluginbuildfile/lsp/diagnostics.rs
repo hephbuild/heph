@@ -388,18 +388,21 @@ mod tests {
                             ty: ParamType::String,
                             doc: String::new(),
                             required: true,
+                            deferred: false,
                         },
                         DriverField {
                             name: "verbose".to_string(),
                             ty: ParamType::Bool,
                             doc: String::new(),
                             required: false,
+                            deferred: false,
                         },
                         DriverField {
                             name: "workdir".to_string(),
                             ty: ParamType::one_of(["caller", "tree_root"]),
                             doc: String::new(),
                             required: false,
+                            deferred: false,
                         },
                         // A closed set nested in a dict of structs, like go's
                         // `variants`.
@@ -411,6 +414,7 @@ mod tests {
                             )])),
                             doc: String::new(),
                             required: false,
+                            deferred: false,
                         },
                     ],
                 }),
@@ -424,6 +428,7 @@ mod tests {
                         ty: ParamType::Int,
                         doc: String::new(),
                         required: true,
+                        deferred: false,
                     }],
                 }),
                 _ => None,

@@ -4,6 +4,7 @@ use crate::engine::discovery::{
 };
 use crate::engine::error::{CancelledError, CycleError, TargetNotFoundError};
 use crate::engine::packages::merge_packages;
+use crate::engine::params::refused_arg;
 use crate::engine::provider::ListRequest;
 use crate::engine::request_state::RequestState;
 use crate::engine::spec::EngineTargetSpec;
@@ -14,6 +15,7 @@ use hmodel::htaddr::Addr;
 use hmodel::htmatcher;
 use hmodel::htmatcher::{ListedFacts, MatchResult};
 use hmodel::htpkg::PkgBuf;
+use hplugin::provider::TargetMeta;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -44,6 +46,15 @@ impl PackageScan {
             gaps.record(rs, skip.stage, &skip.provider, skip.scope, skip.error);
         }
         any
+    }
+
+    /// The scan's skips as `(provider, error)`, taken out of it: for a
+    /// caller that reports them itself rather than into a walk's [`Gaps`].
+    pub(super) fn take_skips(&mut self) -> Vec<(String, anyhow::Error)> {
+        self.skipped
+            .drain(..)
+            .map(|s| (s.provider, s.error))
+            .collect()
     }
 }
 
@@ -158,6 +169,49 @@ struct ListerView<'a> {
     whole: ListedFacts,
 }
 
+/// What one package's listings say about families, for a walk that skips
+/// them (I2) but reads no other fact: whether [`reconcile_by_name`] is worth
+/// its cost there. Allocation-free, one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FamilyListing {
+    /// Some listing says `family: true`: reconcile to know which addrs it
+    /// covers.
+    Reconcile,
+    /// Every listing says `family: false`, so every reconciled answer would
+    /// too: no candidate here is a family, and nothing needs reconciling.
+    NoFamily,
+    /// No listing says `true`, but one does not say: reconciling could only
+    /// turn some answers into `false`, so each candidate's is unknown and
+    /// the walk asks its spec where it must.
+    Unknown,
+}
+
+impl FamilyListing {
+    pub(crate) fn of(candidates: &[Candidate]) -> Self {
+        let mut all_false = true;
+        for c in candidates {
+            match c.facts.family() {
+                Some(true) => return Self::Reconcile,
+                Some(false) => {}
+                None => all_false = false,
+            }
+        }
+        if all_false {
+            Self::NoFamily
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// The `family` answer for an unreconciled candidate of this package.
+    pub(crate) fn unreconciled(self) -> Option<bool> {
+        match self {
+            Self::NoFamily => Some(false),
+            Self::Reconcile | Self::Unknown => None,
+        }
+    }
+}
+
 /// The selection walk's view of one package's listings: [`reconcile_by_name`],
 /// then one candidate per addr, in first-listed order.
 pub(crate) fn merge_listings(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
@@ -179,7 +233,9 @@ fn warn_listed_mismatch(
     if facts.is_unknown() {
         return;
     }
-    for (field, listed, resolved) in crate::engine::listed::listed_differences(facts, spec, def) {
+    for (field, listed, resolved) in
+        crate::engine::listed::listed_differences(facts, spec, spec.meta.as_deref(), def)
+    {
         tracing::warn!(
             addr = %addr.format(),
             provider = %spec.provider,
@@ -227,16 +283,38 @@ impl Engine {
     /// the spec, then the def, to decide, as before. Under KeepGoing, a
     /// package whose listings are incomplete decides nothing from facts.
     /// `heph validate` holds every listed fact to its target.
+    ///
+    /// A family (I2) is yielded like any target: `heph query` lists it. A
+    /// match only its def decides is not, since a family has no def.
     pub fn query<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         m: &'a htmatcher::Matcher,
         discovery: Discovery,
     ) -> impl Stream<Item = anyhow::Result<Addr>> + 'a {
+        self.query_families(rs, m, discovery, false)
+            .map_ok(|(addr, _)| addr)
+    }
+
+    /// [`Engine::query`], with whether each match is a family when the walk
+    /// knows it: from its resolved meta, or from its listed `family` fact.
+    /// `family_facts` reconciles the listings for that fact even when the
+    /// matcher reads none, as a selection that skips families wants.
+    pub(crate) fn query_families<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        m: &'a htmatcher::Matcher,
+        discovery: Discovery,
+        family_facts: bool,
+    ) -> impl Stream<Item = anyhow::Result<(Addr, Option<bool>)>> + 'a {
         // Merging costs a few map entries and a facts clone (reference-count
         // bumps) per candidate, plus an `Addr` clone per candidate for the
-        // selection dedup: only worth it for a walk that will read a fact.
-        let uses_facts = rs.listed_facts_trust().trusts() && m.reads_listed_facts();
+        // selection dedup: only worth it for a walk that will read a fact. A
+        // walk that reads only `family` pays it only in a package where some
+        // listing says `family: true` ([`FamilyListing`]).
+        let trusts = rs.listed_facts_trust().trusts();
+        let reads_facts = trusts && m.reads_listed_facts();
+        let family_facts = trusts && family_facts;
         // A whole-graph selector (`//...` — a `PackagePrefix` rooted at the empty
         // package) enumerates every target, so its final match count is the total
         // graph size. Recorded for telemetry only when the stream is driven to
@@ -346,8 +424,16 @@ impl Engine {
                 // Every provider's listing of a package is in this one scan, so
                 // this is where they are reconciled. Not worth an `Addr` clone
                 // per candidate when the matcher never reads a fact.
-                let facts_usable = uses_facts && !packages_gap && !scan.listing_gap;
+                let complete = !packages_gap && !scan.listing_gap;
+                let family_listing = if complete && family_facts && !reads_facts {
+                    FamilyListing::of(&scan.candidates)
+                } else {
+                    FamilyListing::Unknown
+                };
+                let facts_usable = complete
+                    && (reads_facts || family_listing == FamilyListing::Reconcile);
                 let candidates = if facts_usable {
+                    self.count_listing_merge();
                     merge_listings(scan.candidates)
                 } else {
                     scan.candidates
@@ -357,7 +443,12 @@ impl Engine {
                     let verdict = m.matches_listed(&addr, facts);
                     match verdict {
                         MatchResult::MatchYes => {
-                            if seen.insert(addr.clone()) { yield addr; }
+                            let family = if facts_usable {
+                                facts.family()
+                            } else {
+                                family_listing.unreconciled()
+                            };
+                            if seen.insert(addr.clone()) { yield (addr, family); }
                         }
                         MatchResult::MatchNo => {}
                         MatchResult::MatchShrug => {
@@ -374,6 +465,9 @@ impl Engine {
                                 // the chain reads as this one: `get_spec_no_track`
                                 // rewrites it to the candidate's own addr.)
                                 Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => continue,
+                                // A target that refuses the candidate's args
+                                // (see `skip_unresolvable`).
+                                Err(e) if refused_arg(&addr, &e).is_some() => continue,
                                 Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => continue,
                                 Err(e) => match &gaps {
                                     Some(gaps) if !is_cancellation(&rs, &e) => {
@@ -390,11 +484,14 @@ impl Engine {
                             if by_spec != MatchResult::MatchShrug {
                                 warn_listed_mismatch(&addr, facts, &spec, None);
                             }
+                            let family = spec.meta.as_deref().is_some_and(TargetMeta::is_family);
                             match by_spec {
                                 MatchResult::MatchYes => {
-                                    if seen.insert(addr.clone()) { yield addr; }
+                                    if seen.insert(addr.clone()) { yield (addr, Some(family)); }
                                 }
                                 MatchResult::MatchNo => {}
+                                // A family has no def to decide on (I2).
+                                MatchResult::MatchShrug if family => {}
                                 MatchResult::MatchShrug => {
                                     let def = match Arc::clone(&self).get_def(spec_rs.clone(), &addr).await {
                                         Ok(def) => def,
@@ -419,7 +516,7 @@ impl Engine {
                                     ) == MatchResult::MatchYes
                                         && seen.insert(addr.clone())
                                     {
-                                        yield addr;
+                                        yield (addr, Some(false));
                                     }
                                 }
                             }
@@ -875,31 +972,62 @@ impl Engine {
     /// selected on what its spec says drops what the walk's serial arm drops
     /// for the same candidate — a cycle back through it, and under
     /// [`Discovery::KeepGoing`] a spec failure, recorded as a skip.
+    ///
+    /// A family (I2) the matcher does not name outright is skipped, before
+    /// anything asks whether it is an entrypoint: on its listed `family`
+    /// fact (`listed_family`, from [`Engine::query_families`]) when known,
+    /// else on its spec's meta. A family named outright (`//p:t`, or one of
+    /// `//a //b`) is kept, and its build refuses it with `FamilyUnbound`. A
+    /// spec that does not resolve while only the family question asked for
+    /// it is kept too: its build reports the failure, as before.
     pub(crate) async fn confirm_match(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         gaps: Option<Arc<Gaps>>,
         m: &htmatcher::Matcher,
         addr: Addr,
-    ) -> anyhow::Result<Option<Addr>> {
+        listed_family: Option<bool>,
+    ) -> anyhow::Result<Confirmed> {
+        let skips_families = !names_outright(m, &addr);
+        if skips_families && listed_family == Some(true) {
+            return Ok(Confirmed::Family(addr));
+        }
+        let family_of = |spec: &EngineTargetSpec| {
+            skips_families && spec.meta.as_deref().is_some_and(TargetMeta::is_family)
+        };
         if m.names_addr(&addr) {
-            return Ok(Some(addr));
+            // Named, so never dropped: only the family question (an `and`
+            // naming it, which does not name it outright) can need its spec.
+            if !skips_families || listed_family.is_some() {
+                return Ok(Confirmed::Selected(addr));
+            }
+            return Ok(match self.get_spec(rs, &addr).await {
+                Ok(spec) if family_of(&spec) => Confirmed::Family(addr),
+                Ok(_) | Err(_) => Confirmed::Selected(addr),
+            });
         }
         if m.matches_addr(&addr) != MatchResult::MatchYes {
-            return self.confirm_exists(rs, gaps, addr).await;
+            return Ok(match self.resolve_existing(rs, gaps, &addr).await? {
+                Some(spec) if family_of(&spec) => Confirmed::Family(addr),
+                Some(_) => Confirmed::Selected(addr),
+                None => Confirmed::Dropped,
+            });
         }
         // Selected by its addr, so selected whatever its spec says: the only
         // question is whether it exists. Any other failure is the target's own
         // and its build reports it (per target, under `--no-fail-fast`), as it
         // did before this check; the spec is memoized, so it is not resolved
         // twice.
-        match skip_unresolvable(&addr, self.get_spec(rs, &addr).await) {
-            Ok(None) => {
-                dropped_unresolved(&addr);
-                Ok(None)
-            }
-            Ok(Some(_)) | Err(_) => Ok(Some(addr)),
-        }
+        Ok(
+            match skip_unresolvable(&addr, self.get_spec(rs, &addr).await) {
+                Ok(None) => {
+                    dropped_unresolved(&addr);
+                    Confirmed::Dropped
+                }
+                Ok(Some(spec)) if family_of(&spec) => Confirmed::Family(addr),
+                Ok(Some(_)) | Err(_) => Confirmed::Selected(addr),
+            },
+        )
     }
 
     /// [`Engine::confirm_match`] without the addr shortcut: every addr is
@@ -910,8 +1038,41 @@ impl Engine {
         gaps: Option<Arc<Gaps>>,
         addr: Addr,
     ) -> anyhow::Result<Option<Addr>> {
+        Ok(self.resolve_existing(rs, gaps, &addr).await?.map(|_| addr))
+    }
+
+    /// A def walk's `get_def`: `None` for a candidate that does not resolve
+    /// standalone ([`skip_unresolvable`]) and for a family (I2), which has no
+    /// def to walk — `get_def` would refuse it with `FamilyUnbound`, and a
+    /// walk over a selection is no request to bind one. `heph validate`'s
+    /// link check and the codegen walks resolve defs through this.
+    ///
+    /// A spec that fails to resolve is left to `get_def`, so the error a
+    /// walk reports is the one it reported before families existed.
+    pub async fn walk_def(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<Option<Arc<crate::engine::result::ExtendedTargetDef>>> {
+        if let Ok(spec) = Arc::clone(&self).get_spec(Arc::clone(&rs), addr).await
+            && spec.meta.as_deref().is_some_and(TargetMeta::is_family)
+        {
+            tracing::debug!(addr = %addr.format(), "family skipped by a def walk");
+            return Ok(None);
+        }
+        skip_unresolvable(addr, self.get_def(rs, addr).await)
+    }
+
+    /// [`Engine::confirm_exists`], with the spec it resolved.
+    async fn resolve_existing(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        gaps: Option<Arc<Gaps>>,
+        addr: &Addr,
+    ) -> anyhow::Result<Option<Arc<EngineTargetSpec>>> {
+        let addr = addr.clone();
         match skip_unresolvable(&addr, self.get_spec(rs.clone(), &addr).await) {
-            Ok(Some(_)) => Ok(Some(addr)),
+            Ok(Some(spec)) => Ok(Some(spec)),
             Ok(None) => {
                 dropped_unresolved(&addr);
                 Ok(None)
@@ -935,12 +1096,55 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// Record one package's listings reconciled by a walk: the witness a
+    /// test reads through [`Engine::listing_merges`]. Nothing outside the
+    /// test build.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(clippy::unused_self, reason = "counts only in the test build")
+    )]
+    pub(crate) fn count_listing_merge(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.listing_merges
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test-only: how many package listings this engine's walks have
+    /// reconciled ([`reconcile_by_name`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn listing_merges(&self) -> u64 {
+        self.listing_merges
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Silent to the user by design; here for "why wasn't X selected?".
 fn dropped_unresolved(addr: &Addr) {
     tracing::debug!(
         addr = %addr.format(),
         "selected candidate did not resolve; dropped from the selection"
     );
+}
+
+/// What [`Engine::confirm_match`] made of a match.
+#[derive(Debug)]
+pub(crate) enum Confirmed {
+    /// Built by the selection.
+    Selected(Addr),
+    /// Never there: dropped silently.
+    Dropped,
+    /// A family the selection skips (I2), counted in its summary.
+    Family(Addr),
+}
+
+/// Whether `m` names `addr` outright: an address, or an `or` of them.
+pub(crate) fn names_outright(m: &htmatcher::Matcher, addr: &Addr) -> bool {
+    match m {
+        htmatcher::Matcher::Addr(a) => a == addr,
+        htmatcher::Matcher::Or(ms) => ms.iter().any(|m| names_outright(m, addr)),
+        _ => false,
+    }
 }
 
 /// Drop a [`Engine::query`] candidate that cannot be resolved standalone.
@@ -956,6 +1160,15 @@ fn dropped_unresolved(addr: &Addr) {
 /// *different* addr came from resolving a dependency of this target — a real
 /// missing dependency, which still propagates.
 ///
+/// So does a refusal of **this same addr's** args
+/// ([`ParamError::UndeclaredArg`](crate::engine::params::ParamError::UndeclaredArg)):
+/// the target that answers the name takes no such arg, so the address is
+/// not a target either. That is a provider listing a name under args (go's
+/// `build@v=…`) that another provider's target answers first. Named outright
+/// it is never dropped here ([`Engine::confirm_match`]), and its build
+/// reports the refusal; `heph validate` reports the listing
+/// ([`ListedFactMismatch::ArgsRefused`](crate::engine::listed::ListedFactMismatch::ArgsRefused)).
+///
 /// [`Engine::query_spec`] applies this already; call it directly only where the
 /// resolution isn't stream-shaped (a `join_all_failable` fan-out that must
 /// report every failure, or a def-tier walk):
@@ -969,7 +1182,8 @@ pub fn skip_unresolvable<T>(addr: &Addr, res: anyhow::Result<T>) -> anyhow::Resu
     match res {
         Ok(v) => Ok(Some(v)),
         Err(e)
-            if downcast_chain_ref::<TargetNotFoundError>(&e).is_some_and(|nf| nf.addr == *addr) =>
+            if downcast_chain_ref::<TargetNotFoundError>(&e).is_some_and(|nf| nf.addr == *addr)
+                || refused_arg(addr, &e).is_some() =>
         {
             Ok(None)
         }
@@ -2663,5 +2877,114 @@ mod tests {
             );
             Ok(())
         }
+    }
+
+    /// A listed candidate whose target refuses its args (a target that
+    /// declares no params, under a name another provider lists with args) is
+    /// skipped by every selection, as one nobody answers is: on the listed
+    /// facts (the static provider's), on the spec (a provider listing none),
+    /// and by `query_spec`. Named outright, it is selected, and resolving it
+    /// is the refusal. `heph validate` reports the listing that had facts.
+    #[tokio::test]
+    async fn listed_candidate_refused_by_args_is_skipped() -> anyhow::Result<()> {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use crate::engine::listed::ListedFactMismatch;
+        use crate::engine::params::ParamError;
+        use anyhow::Context as _;
+
+        let refused = hmodel::htaddr::parse_addr("//p:t@v=x")?;
+        // The provider declares no address args, so `get` refuses `v`.
+        let engine = |facts_unknown: bool| -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+            let root = tempdir()?;
+            let mut engine = Engine::new(Config {
+                parallelism: None,
+                ..Config::for_tests(root.path())
+            })?;
+            let provider = FaultProvider::new(
+                vec![target("p", "t@v=x", &["ci"]), target("p", "ok", &["ci"])],
+                Faults {
+                    facts_unknown,
+                    address_args: Some(vec![]),
+                    ..Default::default()
+                },
+            )?;
+            engine.register_provider(move |_| Box::new(provider))?;
+            Ok((Arc::new(engine), root))
+        };
+        let (listed, _root) = engine(false)?;
+        let (unlisted, _root2) = engine(true)?;
+
+        for engine in [&listed, &unlisted] {
+            for m in [
+                Matcher::Label("ci".to_owned()),
+                Matcher::PackagePrefix(PkgBuf::from("p")),
+            ] {
+                let existing: Vec<String> = Arc::clone(engine)
+                    .query_existing(engine.new_state(), &m, Discovery::Complete)
+                    .map_ok(|a| a.format())
+                    .try_collect()
+                    .await?;
+                assert_eq!(existing, ["//p:ok"], "{m:?}");
+                let specs: Vec<String> = Arc::clone(engine)
+                    .query_spec(engine.new_state(), &m, Discovery::Complete)
+                    .map_ok(|s| s.addr.format())
+                    .try_collect()
+                    .await?;
+                assert_eq!(specs, ["//p:ok"], "{m:?}");
+            }
+
+            // `heph validate` reports a listing with facts it skips.
+            let mismatches = Arc::clone(engine)
+                .listed_fact_mismatches(
+                    engine.new_state(),
+                    &Matcher::PackagePrefix(PkgBuf::from("")),
+                    Discovery::Complete,
+                )
+                .await?;
+            let reported: Vec<_> = mismatches
+                .iter()
+                .map(|m| match m {
+                    ListedFactMismatch::ArgsRefused {
+                        addr,
+                        provider,
+                        arg,
+                    } => (addr.format(), provider.as_str(), arg.as_str()),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            if Arc::ptr_eq(engine, &listed) {
+                assert_eq!(reported, [("//p:t@v=x".to_owned(), "faulty", "v")]);
+            } else {
+                assert!(reported.is_empty(), "no facts, nothing to check");
+            }
+
+            let named = Matcher::Addr(refused.clone());
+            let rs = engine.new_state();
+            let got: Vec<Addr> = Arc::clone(engine)
+                .query(rs.clone(), &named, Discovery::Complete)
+                .try_collect()
+                .await?;
+            assert_eq!(got, std::slice::from_ref(&refused));
+            assert!(matches!(
+                Arc::clone(engine)
+                    .confirm_match(rs.clone(), None, &named, refused.clone(), None)
+                    .await?,
+                Confirmed::Selected(a) if a == refused
+            ));
+            let err = Arc::clone(engine)
+                .get_spec(rs, &refused)
+                .await
+                .err()
+                .context("a named address whose target refuses its args")?;
+            assert!(
+                matches!(
+                    downcast_chain_ref::<ParamError>(&err),
+                    Some(ParamError::UndeclaredArg { addr, arg, .. })
+                        if *addr == refused && arg == "v"
+                ),
+                "{err:#}"
+            );
+        }
+        Ok(())
     }
 }

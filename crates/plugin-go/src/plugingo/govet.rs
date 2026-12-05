@@ -18,9 +18,12 @@
 //!   and dev builds use — `v0.0.0-dev` has no release to download from). Any addr
 //!   producing a single executable works.
 //!
-//! The URL is templated over the addr's args (`heph-govet_{goos}_{goarch}`), so
-//! one target definition serves every host platform and each renders to its own
-//! cache entry — see `hplugin_http::pluginhttp`.
+//! The target declares `goos` and `goarch` as required params ([`meta`]), and
+//! its URL takes them through `${param:goos}`/`${param:goarch}`, which the host
+//! substitutes after `get` (`docs/ATTACH.md`). One target definition serves
+//! every host platform, each address renders its own URL and so its own cache
+//! entry, and `http_fetch` never reads the address. An address with any other
+//! arg is refused; one without the two is a family.
 //!
 //! Integrity: the expected SHA-256 of each published asset is **baked into this
 //! plugin at compile time** (`HEPH_GOVET_SHA256_<OS>_<ARCH>`, set by CI from the
@@ -30,10 +33,12 @@
 //! unverified (the driver warns) unless a `checksums` entry supplies one (see
 //! [`checksum_key`]).
 
+use anyhow::Context;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
-use hplugin::provider::TargetSpec;
+use hplugin::provider::{MetaDecl, TargetMeta, TargetSpec};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // Only the test-only `govet_addr` builds an addr from scratch; production resolves
 // it from the `govet` option instead (see `ProviderInner::govet_tool_addr`).
@@ -91,14 +96,41 @@ pub fn asset_name(goos: &str, goarch: &str) -> String {
     format!("{GOVET_NAME}_{goos}_{goarch}")
 }
 
+/// The params the download target declares: the platform whose asset it
+/// fetches. Named like the go factor args the rest of the plugin addresses
+/// with, so `ProviderInner::govet_tool_addr` binds them as it always has.
+pub const GOOS_PARAM: &str = "goos";
+/// See [`GOOS_PARAM`].
+pub const GOARCH_PARAM: &str = "goarch";
+
 /// Download URL *template* of the `heph-govet` binary published in release `tag`.
-/// `{goos}` / `{goarch}` are rendered by the `http_fetch` driver from the target
-/// addr's args, so one target serves every host platform.
+/// `${param:goos}` / `${param:goarch}` are substituted by the host from the
+/// address before `http_fetch` parses it (`url` takes deferred values), so one
+/// target serves every host platform.
 pub fn url_template(tag: &str) -> String {
     format!(
         "{ARTIFACTS_BASE}/{tag}/{}",
-        asset_name("{goos}", "{goarch}")
+        asset_name(
+            &format!("${{param:{GOOS_PARAM}}}"),
+            &format!("${{param:{GOARCH_PARAM}}}")
+        )
     )
+}
+
+/// The download target's meta: `goos` and `goarch`, both required. Required,
+/// not defaulted to the host: the provider binds them in every address it
+/// makes, and a default would give the bare address a URL the go plugin never
+/// asks for.
+pub fn meta() -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    let decl = MetaDecl {
+        params: vec![
+            (GOOS_PARAM.to_string(), None),
+            (GOARCH_PARAM.to_string(), None),
+        ],
+        ..Default::default()
+    };
+    let checked = TargetMeta::check(&decl).context("go provider: the meta of heph-govet")?;
+    Ok(checked.meta.map(Arc::new))
 }
 
 /// Lookup key for a `heph-govet` binary SHA-256 in the provider's `checksums`
@@ -161,7 +193,7 @@ pub fn tag_from_pkg(pkg: &str) -> Option<&str> {
 /// runs on (and is keyed by) the *host*: it analyzes code for any GOOS/GOARCH but
 /// always executes natively, so the analyzed target's factors never enter here.
 /// Args are the go factor args (`goos`/`goarch`) the rest of the plugin uses —
-/// the URL template renders from them.
+/// they bind the target's two params.
 ///
 /// Production resolves the tool through the `govet` option instead (an addr
 /// string, host factors added by `ProviderInner::govet_tool_addr`); this is the
@@ -204,13 +236,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_url_template_renders_platform_from_addr_args() {
-        // The driver substitutes {goos}/{goarch} from the addr args — one target
-        // definition, one asset per host.
+    fn test_url_template_takes_the_platform_params() {
+        // The host substitutes the params from the address — one target
+        // definition, one asset per host — and `http_fetch` reads no arg.
         assert_eq!(
             url_template("v0.1.234"),
-            "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v0.1.234/heph-govet_{goos}_{goarch}"
+            "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v0.1.234/heph-govet_${param:goos}_${param:goarch}"
         );
+    }
+
+    #[test]
+    fn test_meta_declares_the_platform_params_required() {
+        let meta = meta().expect("checks").expect("declares params");
+        let params: Vec<(&str, bool)> = meta
+            .params
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.is_required()))
+            .collect();
+        assert_eq!(params, [(GOARCH_PARAM, true), (GOOS_PARAM, true)]);
+        // Its family test: an address the provider makes is bound, a bare
+        // one is not.
+        assert!(meta.unbound_params(&govet_addr("v1.0.0")).is_empty());
+        let bare = Addr::new(
+            PkgBuf::from(govet_pkg("v1.0.0")),
+            GOVET_NAME.to_string(),
+            std::collections::BTreeMap::new(),
+        );
+        assert_eq!(meta.unbound_params(&bare).len(), 2);
     }
 
     #[test]
@@ -254,7 +306,7 @@ mod tests {
         assert_eq!(addr.package.as_str(), "@heph/go/govet/v0.1.234");
         assert_eq!(addr.name, GOVET_NAME);
         // Go factor args, so host injection is uniform with the source-build addr
-        // — and they are what the URL template renders from.
+        // — and they bind the target's params.
         assert_eq!(addr.args.get("goos"), Some(&current_goos()));
         assert_eq!(addr.args.get("goarch"), Some(&current_goarch()));
     }
@@ -280,7 +332,7 @@ mod tests {
         assert_eq!(spec.driver, "http_fetch");
         assert!(matches!(
             spec.config.get("url"),
-            Some(Value::String(u)) if u.contains("/v1.0.0/heph-govet_{goos}_{goarch}")
+            Some(Value::String(u)) if u.contains("/v1.0.0/heph-govet_${param:goos}_${param:goarch}")
         ));
         assert!(matches!(
             spec.config.get("sha256"),

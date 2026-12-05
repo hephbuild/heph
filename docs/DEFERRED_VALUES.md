@@ -441,12 +441,11 @@ consumers: the label fields listed under
 
 `http_fetch`'s `url` takes `${read:}` only: `${src:}` names no URL and
 `${resource:}` would make what is fetched depend on the allotment, so both are
-refused at parse. A url with a reference is not an `{arg}` template, so any other
-`{`/`}` in it is refused rather than read either way; it needs `out`, since there
-is no URL to name the file after at parse; and the resolved value gets at run the
-checks a literal url gets at parse (an absolute `http`/`https` URL, and with
-`credentials` the https and no-userinfo rules). A url with no reference renders
-and hashes exactly as before. `heph.gh.release_asset` uses it to fetch a private
+refused at parse, as is any other `${…}` beside the reference (text around it,
+braces included, is text). It needs `out`, since there is no URL to name the
+file after at parse; and the resolved value gets at run the checks a literal url
+gets at parse (an absolute `http`/`https` URL, and with `credentials` the https
+and no-userinfo rules). A url with no reference hashes exactly as before. `heph.gh.release_asset` uses it to fetch a private
 release asset from the API URL a release lookup resolved
 ([GH_RELEASES.md](GH_RELEASES.md)).
 

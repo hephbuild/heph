@@ -34,7 +34,17 @@ pub mod credential_store;
 mod cwd;
 pub mod deferred;
 pub mod discovery;
+pub mod file_targets;
+pub mod file_view;
+pub use file_targets::{
+    Explain, ExplainReason, ExplainTarget, FileTargets, FileTargetsRefused, MAX_ROWS, PatternCount,
+    Skipped,
+};
+pub use file_view::FileView;
+pub mod params;
 pub use discovery::{Discovery, Gaps};
+pub use hplugin::error::FamilyUnbound;
+pub use params::{ParamError, refusal};
 pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]

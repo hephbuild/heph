@@ -86,6 +86,7 @@ impl EProvider for Provider {
             }
 
             Ok(GetResponse {
+                meta: None,
                 target_spec: TargetSpec {
                     addr: req.addr,
                     driver: PLUGIN_NAME.to_string(),

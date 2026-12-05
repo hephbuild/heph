@@ -85,6 +85,9 @@ impl CheckKind {
             .with_labels(self.labels().iter().copied())
             .with_driver(self.driver())
             .with_has_codegen(self.has_codegen())
+            // A check's `get` never answers meta.
+            .with_attach_hint(std::iter::empty::<String>())
+            .with_family(false)
     }
 }
 

@@ -47,17 +47,30 @@ pub fn build_engine_with_remote(root: &std::path::Path, remote_uri: Option<&str>
         ..Config::for_tests(root)
     })
     .expect("engine");
-    e.register_provider(|init| {
-        Box::new(pluginbuildfile::Provider::new(
-            init.root.to_path_buf(),
-            init.runtime.clone(),
-            std::sync::Arc::clone(&init.functions),
-        ))
-    })
-    .expect("register buildfile provider");
+    e.register_provider(|init| buildfile_provider(init.root.to_path_buf(), init))
+        .expect("register buildfile provider");
     e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))
         .expect("register bash driver");
     Arc::new(e)
+}
+
+/// The buildfile provider at `root`, wired to the engine's function registry
+/// and driver schemas as the plugin's own factory wires it: `heph.types`'
+/// driver `Kwargs` and `target()`'s deferrable-field check read the schemas.
+pub fn buildfile_provider(
+    root: std::path::PathBuf,
+    init: &heph::engine::PluginInit,
+) -> Box<pluginbuildfile::Provider> {
+    Box::new(
+        pluginbuildfile::Provider::new(
+            root,
+            init.runtime.clone(),
+            std::sync::Arc::clone(&init.functions),
+        )
+        .with_drivers(pluginbuildfile::DriverSource::engine(
+            std::sync::Arc::clone(&init.drivers),
+        )),
+    )
 }
 
 /// A recorded failure as its record says it: the diagnostic's message, then
@@ -231,13 +244,7 @@ impl Workspace {
     fn build(p: Option<usize>, keep_failed_sandboxes: bool) -> Self {
         let builder = WorkspaceBuilder::new()
             .expect("workspace tempdir")
-            .with_provider(|init| {
-                Box::new(pluginbuildfile::Provider::new(
-                    init.root.to_path_buf(),
-                    init.runtime.clone(),
-                    std::sync::Arc::clone(&init.functions),
-                ))
-            })
+            .with_provider(|init| buildfile_provider(init.root.to_path_buf(), init))
             .with_managed_driver(Box::new(pluginexec::Driver::new_exec().with_host_path()))
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .with_managed_driver(Box::new(pluginhttp::Driver))
@@ -299,13 +306,7 @@ impl Workspace {
         })
         .context("reopen: build engine over the existing workspace root")?;
         engine
-            .register_provider(move |init| {
-                Box::new(pluginbuildfile::Provider::new(
-                    root,
-                    init.runtime.clone(),
-                    std::sync::Arc::clone(&init.functions),
-                ))
-            })
+            .register_provider(move |init| buildfile_provider(root, init))
             .context("reopen: register buildfile provider")?;
         engine
             .register_managed_driver(|_| Box::new(pluginexec::Driver::new_exec().with_host_path()))

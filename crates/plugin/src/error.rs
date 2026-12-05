@@ -209,6 +209,134 @@ impl fmt::Display for RevisionChangedError {
 
 impl std::error::Error for RevisionChangedError {}
 
+/// A family requested without a value for each of its required params (I2):
+/// it has no def, so nothing of it resolves, builds or runs. Raised by the
+/// engine for `get_def`, and so for `result`, `invoke`, a dep and
+/// `${src://…}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyUnbound {
+    /// The address as requested.
+    pub addr: Addr,
+    /// The required params it binds no value for, in name order; never empty.
+    pub missing: Vec<hmodel::htaddr::ParamName>,
+    /// The paths and globs its `attach` entries name, relative to the
+    /// workspace root (as `heph inspect file` takes them), sorted: where its
+    /// values come from.
+    pub attach: Vec<String>,
+    /// One of [`attach`](Self::attach) that names a single file rather than
+    /// a glob, for the `heph inspect file` hint; `None` when every entry is
+    /// a glob.
+    pub example: Option<String>,
+}
+
+/// How a [`FamilyUnbound`] hint tells its reader to bind a param.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindForm {
+    /// In the address, `//p:fam@test=<value>`: what any reader can use — a
+    /// dependent's `deps`, `heph inspect`, a `--json` consumer.
+    Address,
+    /// With `heph run --param test=<value> //p:fam`: for the address a
+    /// `heph run` itself requested, the one command with `--param`.
+    RunParam,
+}
+
+impl FamilyUnbound {
+    /// The hints a refusal of this family carries, in `form`: how to bind
+    /// its missing params, then where their values come from. A pure
+    /// function of the refusal, so a reader that knows more of its context
+    /// (`heph run`, for the address it requested) replaces the whole list
+    /// with [`BindForm::RunParam`]'s.
+    pub fn hints(&self, form: BindForm) -> Vec<crate::diagnostic::Hint> {
+        use crate::diagnostic::{Hint, HintKind};
+        let addr = self.addr.format();
+        let mut bind = String::from("give it one: ");
+        match form {
+            BindForm::Address => {
+                bind.push_str(&addr);
+                for (i, name) in self.missing.iter().enumerate() {
+                    let sep = if i == 0 && self.addr.args.is_empty() {
+                        '@'
+                    } else {
+                        ','
+                    };
+                    bind.push(sep);
+                    bind.push_str(name.as_str());
+                    bind.push_str("=<value>");
+                }
+            }
+            BindForm::RunParam => {
+                bind.push_str("heph run");
+                for name in &self.missing {
+                    bind.push_str(" --param ");
+                    bind.push_str(name.as_str());
+                    bind.push_str("=<value>");
+                }
+                bind.push(' ');
+                bind.push_str(&addr);
+            }
+        }
+        let mut hints = vec![Hint::new(HintKind::Other, bind)];
+        if !self.attach.is_empty() {
+            let file = self.example.as_deref().unwrap_or("<file>");
+            hints.push(Hint::new(
+                HintKind::Other,
+                format!(
+                    "its values come from {} (heph inspect file {file} lists them)",
+                    self.attach.join(", ")
+                ),
+            ));
+        }
+        hints
+    }
+}
+
+impl fmt::Display for FamilyUnbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} is a family: ", self.addr.format())?;
+        if let [one] = self.missing.as_slice() {
+            return write!(f, "param `{one}` has no value");
+        }
+        f.write_str("params ")?;
+        for (i, n) in self.missing.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "`{n}`")?;
+        }
+        f.write_str(" have no value")
+    }
+}
+
+impl std::error::Error for FamilyUnbound {}
+
+/// A driver's schema declares an option named like a target's metadata
+/// ([`META_KEYS`](crate::provider::META_KEYS): `doc`, `params`, `attach`,
+/// `debug`). A provider carries those beside the spec and never hands them to
+/// a driver (I1), so the option could never be set: the engine refuses the
+/// driver when its plugin registers, rather than drop the value silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservedDriverOption {
+    /// The driver's full name (`<plugin>` or `<plugin>.<local>`).
+    pub driver: String,
+    /// The option its schema declares.
+    pub option: String,
+}
+
+impl fmt::Display for ReservedDriverOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "driver {:?} declares an option `{}`, which every target reserves for its own \
+             metadata ({}) and never passes to a driver; rename the option",
+            self.driver,
+            self.option,
+            crate::provider::META_KEYS.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ReservedDriverOption {}
+
 /// How many group members the `--shell` diagnostic lists before eliding.
 const SHELL_MEMBERS_SHOWN: usize = 5;
 
@@ -1218,6 +1346,12 @@ pub struct TargetFailure {
     /// because the chain it was read from is not (D7b); it holds an address
     /// and a hash, no text a scrub would have to see.
     pub revision_changed: Option<RevisionChangedError>,
+    /// The typed refusal the failure was, when it was one a caller matches
+    /// on (a [`FamilyUnbound`], a target's param refusal): kept beside the
+    /// record for the same reason as
+    /// [`revision_changed`](Self::revision_changed), and read with
+    /// [`refusal`](Self::refusal). Never rendered: the record says it.
+    refusal: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
     /// [`record`](Self::record) was set by [`with_record`](Self::with_record):
     /// the failure's own compacted record, not the placeholder `new` makes.
     compacted: bool,
@@ -1356,6 +1490,7 @@ impl TargetFailure {
             wrote_nothing: false,
             record: std::sync::Arc::new(record),
             revision_changed: None,
+            refusal: None,
             compacted: false,
         }
     }
@@ -1365,6 +1500,25 @@ impl TargetFailure {
     pub fn with_revision_changed(mut self, changed: Option<RevisionChangedError>) -> Self {
         self.revision_changed = changed;
         self
+    }
+
+    /// The same failure, keeping the typed refusal it was.
+    pub fn with_refusal(
+        mut self,
+        refusal: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        self.refusal = refusal;
+        self
+    }
+
+    /// The typed refusal this failure was, as a `T`.
+    pub fn refusal<T: std::error::Error + 'static>(&self) -> Option<&T> {
+        self.refusal.as_deref()?.downcast_ref::<T>()
+    }
+
+    /// The kept refusal itself, to carry onto another failure.
+    pub fn refusal_arc(&self) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
+        self.refusal.clone()
     }
 
     /// The same failure with its compacted record.

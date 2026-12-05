@@ -620,6 +620,8 @@ impl Tally {
             // The command prints its own "incomplete selection" block; the
             // job summary does not render it yet.
             BuildEventKind::SelectionIncomplete { .. } => {}
+            // The job summary does not count skipped families yet.
+            BuildEventKind::FamiliesSkipped { .. } => {}
 
             // Codegen index diagnostics reach the user as log lines; the job
             // summary does not tally them.
