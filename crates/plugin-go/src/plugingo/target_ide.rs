@@ -12,7 +12,7 @@
 //! address (`@test=…`), the files come from `go list`, and the pattern that
 //! finds test functions travels in the meta for heph to run.
 
-use crate::plugingo::dlv;
+use crate::plugingo::dlv::{self, DebugHost};
 use crate::plugingo::listed;
 use crate::plugingo::target_test::{TEST_BINARY, TestRunBase, Word};
 use anyhow::Context;
@@ -156,8 +156,16 @@ pub(crate) const DLV_LISTEN_VAR: &str = "HEPH_GO_DLV_LISTEN";
 /// named as a `${src:…}` path: the edge is declared inline, so delve is
 /// built when a debug family runs, never by `:test`, a listing or a query
 /// (`docs/DEFERRED_VALUES.md`). On macOS delve debugs through Xcode's
-/// `debugserver`, a host tool heph does not pin (D18).
-pub(crate) fn entrypoint_spec(addr: Addr, base: &TestRunBase<'_>, use_case: UseCase) -> TargetSpec {
+/// `debugserver`, a host tool heph does not pin (D18), so on a
+/// [`DebugHost::MacOs`] delve starts under its [`DebugHost::launcher`], which
+/// finds it when the entrypoint runs. Nothing of it reaches a hash: the
+/// entrypoint is uncached.
+pub(crate) fn entrypoint_spec(
+    addr: Addr,
+    base: &TestRunBase<'_>,
+    use_case: UseCase,
+    host: DebugHost,
+) -> TargetSpec {
     let filter = Word::Param {
         var: TEST_FILTER_VAR,
         text: TEST_FILTER,
@@ -167,21 +175,27 @@ pub(crate) fn entrypoint_spec(addr: Addr, base: &TestRunBase<'_>, use_case: UseC
         UseCase::Run | UseCase::File => {
             vec![Word::Fixed(TEST_BINARY), Word::Fixed("-test.run"), filter]
         }
-        UseCase::Debug => vec![
-            Word::Fixed(&dlv_path),
-            Word::Fixed("exec"),
-            Word::Fixed("--headless"),
-            Word::Fixed("--api-version=2"),
-            Word::Fixed("--accept-multiclient"),
-            Word::Param {
-                var: DLV_LISTEN_VAR,
-                text: DLV_LISTEN,
-            },
-            Word::Fixed(TEST_BINARY),
-            Word::Fixed("--"),
-            Word::Fixed("-test.run"),
-            filter,
-        ],
+        UseCase::Debug => host
+            .launcher()
+            .iter()
+            .copied()
+            .map(Word::Fixed)
+            .chain([
+                Word::Fixed(&dlv_path),
+                Word::Fixed("exec"),
+                Word::Fixed("--headless"),
+                Word::Fixed("--api-version=2"),
+                Word::Fixed("--accept-multiclient"),
+                Word::Param {
+                    var: DLV_LISTEN_VAR,
+                    text: DLV_LISTEN,
+                },
+                Word::Fixed(TEST_BINARY),
+                Word::Fixed("--"),
+                Word::Fixed("-test.run"),
+                filter,
+            ])
+            .collect(),
     };
     let (run, command_env) = base.command(&words, true);
     let mut config: HashMap<String, Value> = HashMap::from([
@@ -391,7 +405,12 @@ mod tests {
             test_env: &test_env,
         };
         let cached = test_spec_from(addr("test", &[("v", "host")]), &base, false);
-        let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base, UseCase::Run);
+        let spec = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
 
         assert_eq!(spec.driver, "exec");
         assert_eq!(spec.driver, cached.driver);
@@ -445,7 +464,12 @@ mod tests {
             data_query_addr: &query,
             test_env: &test_env,
         };
-        let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base, UseCase::Run);
+        let spec = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
         assert!(!spec.config.contains_key("env"));
     }
 
@@ -497,7 +521,12 @@ mod tests {
             test_env: &test_env,
         };
         let cached = test_spec_from(addr("test", &[("v", "host")]), &base, false);
-        let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base, UseCase::Run);
+        let spec = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
         assert_eq!(spec.driver, "bash");
         assert_eq!(spec.driver, cached.driver);
         assert_eq!(
@@ -527,7 +556,12 @@ mod tests {
             data_query_addr: &query,
             test_env: &test_env,
         };
-        let spec = entrypoint_spec(addr("test_run", &[("v", "host")]), &base, UseCase::Run);
+        let spec = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
         let script = run_lines(&spec).join("\n");
         let env = env_strings(&spec);
         let reference = format!("${{param:{TEST_PARAM}}}");
@@ -809,8 +843,13 @@ mod tests {
             data_query_addr: &query,
             test_env: &test_env,
         };
-        let run = entrypoint_spec(addr("test_run", &[("v", "host")]), &base, UseCase::Run);
-        let spec = entrypoint_spec(addr("test_debug", &[("v", "host")]), &base, UseCase::Debug);
+        let run = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
+        let spec = debug_spec(&base, DebugHost::Linux);
         assert_eq!(spec.driver, "exec");
         assert_eq!(spec.config.get("deps"), run.config.get("deps"));
         assert_eq!(spec.config.get("env"), run.config.get("env"));
@@ -847,17 +886,9 @@ mod tests {
             data_query_addr: &query,
             test_env: &test_env,
         };
-        let spec = entrypoint_spec(addr("test_debug", &[("v", "host")]), &base, UseCase::Debug);
+        let spec = debug_spec(&base, DebugHost::Linux);
         assert_eq!(spec.driver, "bash");
-        assert_eq!(
-            run_lines(&spec),
-            [
-                "export X=1",
-                "'${src://@heph/go/dlv/v1.27.2:dlv}' exec --headless --api-version=2 \
-                 --accept-multiclient \"$HEPH_GO_DLV_LISTEN\" ./test_binary -- -test.run \
-                 \"$HEPH_GO_TEST_RUN\" \"$@\""
-            ]
-        );
+        assert_eq!(run_lines(&spec), ["export X=1", PRE_RUN_DLV_LINE]);
         let env = env_strings(&spec);
         assert_eq!(
             env.get(DLV_LISTEN_VAR).map(String::as_str),
@@ -867,6 +898,111 @@ mod tests {
             env.get(TEST_FILTER_VAR).map(String::as_str),
             Some("^(?:${param:test})$")
         );
+    }
+
+    /// The delve line of [`debug_entrypoint_with_pre_run_reads_params_from_the_environment`].
+    const PRE_RUN_DLV_LINE: &str = "'${src://@heph/go/dlv/v1.27.2:dlv}' exec --headless \
+        --api-version=2 --accept-multiclient \"$HEPH_GO_DLV_LISTEN\" ./test_binary -- \
+        -test.run \"$HEPH_GO_TEST_RUN\" \"$@\"";
+
+    fn debug_spec(base: &TestRunBase<'_>, host: DebugHost) -> TargetSpec {
+        entrypoint_spec(
+            addr("test_debug", &[("v", "host")]),
+            base,
+            UseCase::Debug,
+            host,
+        )
+    }
+
+    /// On macOS delve starts under the launcher that finds Apple's
+    /// `debugserver` when the run starts (D18), and nothing else differs from
+    /// Linux: same driver, deps, env (no `DEVELOPER_DIR`, no
+    /// `DELVE_DEBUGSERVER_PATH` decided at parse time), the same delve argv
+    /// after the launcher. Linux gets no launcher.
+    #[test]
+    fn macos_debug_entrypoint_starts_delve_under_the_debugserver_launcher() {
+        let query = addr("_data", &[]);
+        let test_env = env_with_every_knob();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let linux = debug_spec(&base, DebugHost::Linux);
+        let mac = debug_spec(&base, DebugHost::MacOs);
+        assert_eq!(mac.driver, linux.driver);
+        assert_eq!(mac.labels, linux.labels);
+        let mut mac_rest = mac.config.clone();
+        let mut linux_rest = linux.config.clone();
+        mac_rest.remove("run");
+        linux_rest.remove("run");
+        assert_eq!(mac_rest, linux_rest, "only `run` differs");
+        let env = env_strings(&mac);
+        assert!(!env.contains_key("DEVELOPER_DIR"), "{env:?}");
+        assert!(!env.contains_key("DELVE_DEBUGSERVER_PATH"), "{env:?}");
+
+        let linux_argv = run_lines(&linux);
+        assert!(
+            !linux_argv
+                .iter()
+                .any(|w| w.contains("debugserver") || w == "/bin/sh"),
+            "{linux_argv:?}"
+        );
+        let mac_argv = run_lines(&mac);
+        assert_eq!(
+            mac_argv[..4],
+            ["/bin/sh", "-c", dlv::DEBUGSERVER_LAUNCHER, "sh"]
+        );
+        assert_eq!(mac_argv[4..], linux_argv[..]);
+    }
+
+    /// Under a `pre_run`, the macOS launcher leads the delve line as one
+    /// quoted word, and the params still travel in the environment.
+    #[test]
+    fn macos_debug_entrypoint_with_pre_run_quotes_the_launcher() {
+        let query = addr("_data", &[]);
+        let test_env = pre_run_env();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let mac = debug_spec(&base, DebugHost::MacOs);
+        assert_eq!(mac.driver, "bash");
+        let quoted = dlv::DEBUGSERVER_LAUNCHER.replace('\'', "'\\''");
+        assert_eq!(
+            run_lines(&mac),
+            [
+                "export X=1".to_string(),
+                format!("/bin/sh -c '{quoted}' sh {PRE_RUN_DLV_LINE}")
+            ]
+        );
+        assert_eq!(
+            mac.config.get("env"),
+            debug_spec(&base, DebugHost::Linux).config.get("env")
+        );
+    }
+
+    /// The run and file families never start delve, so the host changes
+    /// nothing about them.
+    #[test]
+    fn macos_run_entrypoints_are_the_linux_ones() {
+        let query = addr("_data", &[]);
+        for test_env in [env_with_every_knob(), pre_run_env()] {
+            let base = TestRunBase {
+                build_test_addr: addr("build_test", &[("v", "host")]),
+                data_query_addr: &query,
+                test_env: &test_env,
+            };
+            for use_case in [UseCase::Run, UseCase::File] {
+                let spec = |host| {
+                    entrypoint_spec(addr("test_run", &[("v", "host")]), &base, use_case, host)
+                };
+                let (mac, linux) = (spec(DebugHost::MacOs), spec(DebugHost::Linux));
+                assert_eq!(mac.driver, linux.driver);
+                assert_eq!(mac.config, linux.config, "{use_case:?}");
+            }
+        }
     }
 
     /// `debug` names the optional `port` param, whose default is delve's own

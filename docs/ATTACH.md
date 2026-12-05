@@ -328,7 +328,13 @@ differ:
 - **macOS.** delve debugs through Apple's `debugserver`, from the Xcode
   Command Line Tools, a host tool heph does not pin. Without it,
   `test_debug` fails; install it with `xcode-select --install`. On Linux the
-  pinned delve is enough.
+  pinned delve is enough. When the debug run starts, a launcher finds the
+  `debugserver` and hands it to delve as `DELVE_DEBUGSERVER_PATH` (one you
+  set yourself wins). It asks `xcode-select -p` with `DEVELOPER_DIR` removed,
+  then tries the Command Line Tools: a devenv (nix) shell points
+  `DEVELOPER_DIR` at nix's Apple SDK, which has no `debugserver`, and delve
+  would fall back to nix's `lldb-server`, which cannot attach. Only delve's
+  lookup ignores `DEVELOPER_DIR`; delve and the test binary still see it.
 - **A killed debug run.** An entrypoint with `workdir = "sandbox"` (every Go
   family) runs in an invocation sandbox heph removes when it exits. A heph
   killed with SIGKILL cannot, and the sandbox stays until the same address
