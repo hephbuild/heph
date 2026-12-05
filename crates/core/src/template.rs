@@ -70,12 +70,25 @@ const DOLLAR: &str = "$";
 ///
 /// `read` is a producer's *contents*; `runtime_read` is the same contents kept
 /// out of the consumer's cache key; `src` is the sandbox *path* of its
-/// artifact; `resource` is a share of the run's allotment. There is
+/// artifact; `resource` is a share of the run's allotment; `endpoint` is the
+/// address an invocation's client bound for a declared endpoint. There is
 /// deliberately no `env`: `${env:NAME}` is legal bash (`${var:offset}`) and a
 /// template form several tools use, and the value it would have carried
 /// composes from a `pass_env` producer plus `${read:}` with better provenance.
 /// See `docs/DEFERRED_VALUES.md`.
-pub const DEFERRED_KINDS: &[&str] = &[READ_KIND, RUNTIME_READ_KIND, SRC_KIND, RESOURCE_KIND];
+pub const DEFERRED_KINDS: &[&str] = &[
+    READ_KIND,
+    RUNTIME_READ_KIND,
+    SRC_KIND,
+    RESOURCE_KIND,
+    ENDPOINT_KIND,
+];
+
+/// The kinds whose value is known only to the run itself — what it was
+/// granted, what its client bound — and names no target: no edge, nothing
+/// hashed, substituted by the one runtime resolver on either side of the
+/// plugin seam.
+pub const RUNTIME_KINDS: &[&str] = &[RESOURCE_KIND, ENDPOINT_KIND];
 
 /// The kinds whose value is a producer's **contents**: what the host reads
 /// before the run and substitutes as text.
@@ -117,6 +130,50 @@ pub const SRC_KIND: &str = "src";
 /// refused too). `${resources:…}` and a bare `${resource}` are left alone.
 pub const RESOURCE_KIND: &str = "resource";
 
+/// The address an invocation's client bound for a declared endpoint:
+/// `${endpoint:<name>}`, rendered `127.0.0.1:<port>` (`docs/ATTACH.md`).
+///
+/// Like [`RESOURCE_KIND`] it names no target, so [`claims`] decides by the
+/// argument: a well-formed [`EndpointName`] is claimed, and so is a spelling
+/// only a mistyped name takes — empty (`${endpoint:}`, a bash error anyway),
+/// over the length cap, or name-shaped with a non-ASCII character — so that it
+/// is refused ([`endpoint_name`]) rather than run as text. Every other spelling
+/// — `${endpoint:-x}`, `${endpoint:2}`, `${endpoint:0:3}`, `${endpoint:Debug}`,
+/// `${endpoint:debug.port}` — is the shell's and passes through untouched.
+pub const ENDPOINT_KIND: &str = "endpoint";
+
+pub use hmodel::endpoint::EndpointName;
+
+/// Whether a `${endpoint:<arg>}` is heph's: see [`ENDPOINT_KIND`].
+fn claims_endpoint(arg: &str) -> bool {
+    if EndpointName::is_valid(arg) || arg.is_empty() {
+        return true;
+    }
+    // Name-shaped apart from a character no name holds: a typo heph refuses,
+    // never shell text (bash reads `${v:<word>}` as an arithmetic offset and
+    // fails on every one of these).
+    let mut chars = arg.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || !c.is_ascii())
+        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_') || !c.is_ascii())
+}
+
+/// The endpoint a claimed `${endpoint:…}` names, or why it names none.
+///
+/// The one check, shared by the engine's walk (which refuses the def) and the
+/// runtime resolver: a claimed spelling that is no name (`${endpoint:}`,
+/// `${endpoint:dëbug}`) is refused here rather than run as text.
+pub fn endpoint_name(r: &Ref<'_>) -> anyhow::Result<EndpointName> {
+    EndpointName::new(r.arg).map_err(|e| anyhow::anyhow!("`{}`: {e}", r.raw))
+}
+
+/// Whether `kind`'s argument is a target address. Every kind heph resolves
+/// but the [`RUNTIME_KINDS`] names one.
+fn names_target(kind: &str) -> bool {
+    !RUNTIME_KINDS.contains(&kind)
+}
+
 /// Whether a `${kind:arg}` whose kind heph owns is *this* `${…}`.
 ///
 /// The kind name alone is not enough, because the shells and tools whose syntax
@@ -142,16 +199,18 @@ pub const RESOURCE_KIND: &str = "resource";
 /// that fills them in. Two answers to "is this heph's?" is the silent
 /// misclassification this module exists to prevent.
 ///
-/// [`RESOURCE_KIND`] is the exception: it names no target, so its discriminator
-/// is the pool-name syntax, and nothing else is claimed.
+/// The [`RUNTIME_KINDS`] are the exception: they name no target, so the
+/// discriminator is the name syntax — the pool name for [`RESOURCE_KIND`],
+/// the endpoint name (plus its refused near-misses) for [`ENDPOINT_KIND`].
 pub fn claims(kind: Option<&str>, arg: &str, kinds: &[&str]) -> bool {
     let Some(k) = kind.filter(|k| kinds.contains(k)) else {
         return false;
     };
-    if k == RESOURCE_KIND {
-        return crate::capacity::is_pool_name(arg);
+    match k {
+        RESOURCE_KIND => crate::capacity::is_pool_name(arg),
+        ENDPOINT_KIND => claims_endpoint(arg),
+        _ => arg.starts_with("//"),
     }
-    arg.starts_with("//")
 }
 
 /// The first `${kind:…}` in `s` whose kind is in `kinds`.
@@ -259,15 +318,12 @@ fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
     // A reference naming an address (`${src://p:t@test="a}b"}`) may carry a
     // quoted arg value, whose `}` and `{` are the value's: skipped as the
     // address parser reads them (`"` after `=`, `\"` and `\\` escaped).
-    // Every kind heph resolves names an address but `resource`.
-    let names_addr = DEFERRED_KINDS
-        .iter()
-        .filter(|k| **k != RESOURCE_KIND)
-        .any(|k| {
-            s.get(open + 2..)
-                .and_then(|b| b.strip_prefix(k))
-                .is_some_and(|b| b.starts_with("://"))
-        });
+    // Every kind heph resolves names an address but the runtime ones.
+    let names_addr = DEFERRED_KINDS.iter().filter(|k| names_target(k)).any(|k| {
+        s.get(open + 2..)
+            .and_then(|b| b.strip_prefix(k))
+            .is_some_and(|b| b.starts_with("://"))
+    });
     let mut j = open + 2;
     while let Some(&b) = bytes.get(j) {
         if names_addr && stack.len() == 1 && b == b'"' && bytes.get(j - 1) == Some(&b'=') {
@@ -704,6 +760,124 @@ mod tests {
             first("ü${resource:cpu}ß").as_deref(),
             Some("${resource:cpu}")
         );
+    }
+
+    /// `${endpoint:…}` is claimed for a well-formed name, refused for a
+    /// spelling only a mistyped name takes, and every bash form is the
+    /// shell's, reproduced byte for byte.
+    #[test]
+    fn endpoint_template_forms() {
+        let claimed_raws = |s: &str| -> Vec<String> {
+            parse(s)
+                .expect(s)
+                .into_iter()
+                .filter_map(|p| match p {
+                    Piece::Ref(r) if claims(r.kind, r.arg, DEFERRED_KINDS) => {
+                        Some(r.raw.to_string())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let sub = |s: &str| {
+            substitute(s, DEFERRED_KINDS, |r| {
+                assert_eq!(r.kind, Some(ENDPOINT_KIND), "{s}");
+                let name = endpoint_name(r).expect("a claimed name");
+                Ok(format!("127.0.0.1:{}", name.as_str().len()))
+            })
+            .expect(s)
+        };
+
+        // Claimed: alone, repeated in one string, inside quotes, in an env
+        // value, beside another kind.
+        assert!(has_deferred_ref("${endpoint:debug}"));
+        assert_eq!(
+            first_deferred_ref("${endpoint:debug}").map(|r| r.raw),
+            Some("${endpoint:debug}")
+        );
+        assert_eq!(
+            claimed_raws("--listen=${endpoint:debug} --also ${endpoint:debug}"),
+            ["${endpoint:debug}", "${endpoint:debug}"]
+        );
+        assert_eq!(
+            sub("--listen=${endpoint:debug} --also ${endpoint:debug}"),
+            "--listen=127.0.0.1:5 --also 127.0.0.1:5"
+        );
+        assert_eq!(
+            sub("gdbserver \"${endpoint:debug}\" '${endpoint:a_2}'"),
+            "gdbserver \"127.0.0.1:5\" '127.0.0.1:3'"
+        );
+        assert_eq!(
+            sub("DEBUG_ADDR=${endpoint:debug}"),
+            "DEBUG_ADDR=127.0.0.1:5"
+        );
+        assert_eq!(
+            claimed_raws("${endpoint:debug} -j${resource:cpu} ${src://a:b}"),
+            ["${endpoint:debug}", "${resource:cpu}", "${src://a:b}"]
+        );
+        let max = format!("${{endpoint:a{}}}", "b".repeat(31));
+        assert!(has_deferred_ref(&max), "{max}");
+
+        // Not claimed: the shell's, reproduced verbatim even beside a claimed
+        // one.
+        for shell in [
+            "${endpoint:-x}",
+            "${endpoint:2}",
+            "${endpoint:0:3}",
+            "${endpoint:Debug}",
+            "${endpoint: debug}",
+            "${endpoint:debug.port}",
+            "${endpoint:debug:-x}",
+            "${endpoint}",
+            "${endpoints:debug}",
+            "${Endpoint:debug}",
+            "$${endpoint:debug}",
+            "${A:-${endpoint:Debug}}",
+        ] {
+            assert!(!has_deferred_ref(shell), "{shell}");
+            assert!(first_deferred_ref(shell).is_none(), "{shell}");
+            let mixed = format!("{shell} ${{endpoint:debug}}");
+            assert_eq!(sub(&mixed), format!("{shell} 127.0.0.1:5"), "{mixed}");
+        }
+        // `$${endpoint:debug}` is reproduced for the shell, byte for byte.
+        assert_eq!(
+            substitute("echo $${endpoint:debug}", DEFERRED_KINDS, |_| {
+                panic!("an escaped reference is text")
+            })
+            .unwrap(),
+            "echo $${endpoint:debug}"
+        );
+
+        // Refused: claimed, so never run as text, and no name.
+        let over = format!("${{endpoint:a{}}}", "b".repeat(32));
+        for typo in [
+            "${endpoint:}",
+            "${endpoint:dëbug}",
+            "${endpoint:ü}",
+            "${endpoint:debug_ß}",
+            over.as_str(),
+        ] {
+            let r = first_deferred_ref(typo).unwrap_or_else(|| panic!("{typo} is claimed"));
+            let msg = format!("{:#}", endpoint_name(&r).expect_err(typo));
+            assert!(msg.contains("is not an endpoint name"), "{typo}: {msg}");
+            assert!(msg.contains(typo), "names the reference: {msg}");
+        }
+        // Unterminated and nested are tokenizer errors, as for every kind.
+        for broken in ["--listen=${endpoint:debug", "${endpoint:"] {
+            let msg = format!("{:#}", parse(broken).expect_err(broken));
+            assert!(msg.contains("unterminated"), "{broken}: {msg}");
+            assert!(first_deferred_ref(broken).is_none(), "{broken}");
+        }
+        for nested in [
+            "${endpoint:${endpoint:debug}}",
+            "${FOO:-${endpoint:debug}}",
+            "${endpoint:-${endpoint:debug}}",
+        ] {
+            let msg = format!("{:#}", parse(nested).expect_err(nested));
+            assert!(msg.contains("nested"), "{nested}: {msg}");
+        }
+        // Non-ASCII around a reference is just text.
+        assert_eq!(sub("ü${endpoint:debug}ß"), "ü127.0.0.1:5ß");
     }
 
     /// `${runtime_read:…}` is claimed exactly where `${read:…}` is — an absolute

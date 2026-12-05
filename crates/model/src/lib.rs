@@ -13,6 +13,7 @@
     )
 )]
 
+pub mod endpoint;
 pub mod htaddr;
 pub mod htlabel;
 pub mod htmatcher;
