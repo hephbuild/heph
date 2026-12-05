@@ -199,7 +199,8 @@ on a terminal as well.
 With no TUI, an `approval`-gated target in the closure is refused unless you pass
 `--auto-approve`. An entrypoint has no `--json` form: `heph run --json` of
 one is refused before it runs, since its output is the program's (see
-`docs/JSON_OUTPUT.md`).
+`docs/JSON_OUTPUT.md`). The exception is `--prepare`, which runs nothing and
+has a record of its own (below).
 
 ### Giving a param: `--param`
 
@@ -262,6 +263,60 @@ starts. Anything else at that path, such as a symlink, a file or a directory
 heph did not make, is refused, never entered or removed: remove it yourself, or
 pick another ID. The per-ID lock file `.id-<ID>.lock` sits beside the
 sandboxes; `heph gc` and the sweeps leave it alone.
+
+### Giving an endpoint a port: `--endpoint`
+
+An entrypoint can declare **endpoints**: a port the program serves a debugger
+on (see [`ATTACH.md`](ATTACH.md#endpoints)). The command reads it as
+`${endpoint:<name>}`, which renders `127.0.0.1:<port>` when the run starts.
+Without a flag the port is the endpoint's declared default. A client gives
+its own with `--endpoint NAME=PORT`, once per endpoint:
+
+```sh
+heph run //parser:parser_test_debug --param test=parses_empty --endpoint debug=41234 --invocation vsc-7f3a
+```
+
+`--endpoint` is refused with a multi-target selection, with a name the target
+does not declare (the error lists the names it does), with a name given twice,
+and when two endpoints would end up on one port, by override or by default.
+The port is plain ASCII decimal, 1 to 65535: no sign, no space, no separator,
+no leading zero. Like `--param`, it goes before `--`.
+
+heph does not bind, probe or proxy the port. The program binds it, and a port
+already in use fails at the program's own bind. When the target starts, heph
+prints one line per endpoint and one for the invocation on stderr:
+
+```text
+endpoint debug (gdb-remote) at 127.0.0.1:41234
+invocation vsc-7f3a in /home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a
+```
+
+These lines are for people, and for checking what `--prepare` predicted. Do
+not parse them.
+
+### Learning the paths before the run: `--prepare`
+
+A debugger client needs the sandbox path and the program's path before the
+debugger listens. `--prepare` builds everything the run needs, prints them, and
+runs nothing:
+
+```sh
+heph run //parser:parser_test_debug --param test=parses_empty --endpoint debug=41234 --invocation vsc-7f3a --prepare --json
+```
+
+It builds as `heph run` does before it starts the command, so a failed build
+shows here, before any debug session. Then it exits. It creates no invocation
+sandbox, takes no invocation lock, and reads no credential. Progress goes to
+stderr, and the exit codes are `run`'s (0, 1, 130).
+
+`--prepare` requires `--invocation`. It is refused with a multi-target
+selection, with an unbound family, and with `--copy-out`. With `--json`, stdout
+holds one `PrepareEntry` record (see [`JSON_OUTPUT.md`](JSON_OUTPUT.md#heph-run---prepare)).
+Without it, stdout holds a short `key: value` block that is not a contract.
+The paths are predictions: they exist once the run has staged its inputs, which
+is before the debugger listens. Run the same command without `--prepare`
+afterwards; every build step is then a cache hit and the program starts at
+once.
 
 ### `heph run` of a build target
 

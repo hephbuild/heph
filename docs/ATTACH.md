@@ -1,4 +1,4 @@
-# Attached targets: `doc`, `params`, `attach` and `debug`
+# Attached targets: `doc`, `params`, `attach` and `endpoints`
 
 A target can say what it is for and where it belongs, so an editor can put a
 **Run** or **Debug** lens on the right line and an agent can ask "how do I
@@ -9,26 +9,28 @@ test this file?" and get a command back:
   no default makes the target a **family**, one target per value;
 - `attach`: the files, lines and pattern matches the target sits on, and
   which param values a match binds;
-- `debug`: the protocol a debugger attaches with and the param that sets its
-  port.
+- `endpoints`: the named ports an entrypoint serves a debugger on, each with a
+  protocol label a client acts on.
 
 `heph inspect file` and the editor's lenses (`heph tool build-lsp`, see
 [`LSP.md`](LSP.md)) both answer from one resolver, `Engine::file_targets`, so
 the two cannot disagree on the same file. A target's four fields are also
-`heph query --fields addr,doc,params,attach,debug`'s opt-in fields, and
+`heph query --fields addr,doc,params,attach,endpoints`'s opt-in fields, and
 `heph inspect spec` prints them beside `spec` (as top-level `doc`, `params`,
-`attach`, `debug`), in the same shape.
+`attach`, `endpoints`), in the same shape.
 
 **None of these four reaches any hash.** They are carried beside the target's
 spec, never in it, so no driver receives them and no def hash, input hash or
-cache key moves when a doc, an attach entry or a debug port changes. A param's
+cache key moves when a doc, an attach entry or an endpoint changes. A param's
 *value* does reach the def hash: it is substituted into the config before the
 driver parses it, and `//p:t@test=A` and `//p:t@test=B` are two targets.
 The exception is the `exec`/`bash` driver's `runtime_env`: a param is
 substituted there too, but `runtime_env` is kept out of the def hash under
 its own contract, that it must not affect the target's output. A param used
-only in `runtime_env` (a debug port, say) does not move the hash, so
-changing its default keeps the bare address's hash, and the cache entry.
+only in `runtime_env` does not move the hash, so changing its default keeps
+the bare address's hash, and the cache entry. An endpoint's port is never a
+param: the def hash covers the literal `${endpoint:<name>}` text, and the port
+is known only when the run starts.
 
 ## In a BUILD file
 
@@ -62,7 +64,7 @@ target(name = "dev", driver = "exec", entrypoint = True, args = True,
 | `doc` | string | Dedented like Python's `inspect.cleandoc`. The title is the first non-empty line, the body what follows it. Normalized with a warning, never refused: a leading Markdown heading marker is stripped, the title is cut at 120 chars, the whole doc at 16 KiB. With no `doc`, the title is the target's name. |
 | `params` | `dict[str, heph.core.param()]` | Names are `[a-z][a-z0-9_]{0,31}`, at most 8 per target. `heph.core.param()` is required; `heph.core.param(default = "…")` is optional. A name may not be an argument the target's provider lists it with (plugin-go's `v`). |
 | `attach` | list of strings and `heph.core.attach(...)` | At most 32 entries. See below. |
-| `debug` | `{"protocol": str, "port": str}` | `protocol` is `[a-z0-9-]{1,32}`, opaque to heph: the editor maps it to an attach configuration. `port` names an optional param, whose default is the port a CLI user gets. |
+| `endpoints` | `dict[str, heph.core.endpoint(protocol, port, program = None)]` | Only on an entrypoint. See below. |
 
 The four are reserved keywords: no driver option may use these names.
 
@@ -163,19 +165,165 @@ template:
 
 There is no `{line}`: a line number never reaches an address or a hash.
 
-### `debug`
+### Endpoints
+
+An entrypoint that serves a debugger declares a named **endpoint** for it.
+The client picks the port. heph puts the address into the command, and stays
+out of the connection.
 
 ```python
-target(name = "test_debug", ...,
-    params = {"test": heph.core.param(), "port": heph.core.param(default = "2345")},
-    debug = {"protocol": "delve", "port": "port"},
-    run = ["${src://tools:dlv}", "exec", "--headless", "--listen=127.0.0.1:${param:port}", ...])
+target(name = "parser_test_debug", driver = "bash", entrypoint = True,
+    deps = {"test_bin": "//parser:test_bin"},
+    params = {"test": heph.core.param()},
+    endpoints = {
+        "debug": heph.core.endpoint(
+            protocol = "gdb-remote",        # [a-z0-9-]{1,32}, never read by heph
+            port = 1234,                    # the default when the client gives none
+            program = "//parser:test_bin",  # optional: a dep with one output file
+        ),
+    },
+    run = 'gdbserver ${endpoint:debug} "$SRC_test_bin" --exact ${param:test}')
 ```
 
-A debug lens picks a free port N, runs the row's command with `--param
-port=N` added, waits for the port to accept, then attaches with its own
-mapping for the protocol. From a terminal, the default port applies:
-`heph inspect file` prints `(delve on port 2345)` after the command.
+| Part | Rule |
+| --- | --- |
+| name | `[a-z][a-z0-9_]{0,31}`. At most 8 endpoints per target, with distinct default ports. A client acts on the protocol, never on the name: `debug` is a convention. |
+| `protocol` | `[a-z0-9-]{1,32}`. heph checks its shape and nothing else; its meaning is the label table below. |
+| `port` | The default, 1 to 65535. A client or `heph run --endpoint <name>=<port>` overrides it for one run. |
+| `program` | Optional: a dep of the target with a single output file. `--prepare` reports its staged path in the invocation's sandbox. |
+| `${endpoint:<name>}` | Renders `127.0.0.1:<port>` when the run starts. Only in the fields that take deferred values (`run` and `env` of `exec`/`bash`). Claimed only when the argument is a well-formed endpoint name: `${endpoint:-x}` and `${endpoint:0:3}` stay shell text. |
+
+Four rules, each refused when the target is read:
+
+- Only an entrypoint declares endpoints.
+- Every declared endpoint is referenced by a `${endpoint:<name>}` in the
+  command, and every reference names a declared endpoint.
+- `${endpoint:…}` is refused in a non-entrypoint's config, template `vars`
+  and doc-like strings included. There is no escape: a `bash` script that
+  means the shell's `${endpoint:…}` substring expansion renames its variable.
+- `${endpoint:…}` is refused in a credential declaration.
+
+**What heph never does.** It never binds, probes or proxies the port. The
+target binds it, and a port already in use fails at the debugger's own bind.
+Whether the debugger is ready is the client's to find out. A probe from heph
+could use up the single session some servers accept.
+
+**What a client does** on a **Debug test** row:
+
+1. It picks a free port for **every** endpoint on the row, not only the one it
+   attaches to, so two runs at once never fall back to the same default. When
+   the row has more than one label the client knows, it offers a picker. It
+   picks a fresh invocation ID.
+2. It runs the row's `argv` plus `--endpoint <name>=<port>` for each endpoint
+   and `--invocation <ID> --prepare --json`, all before any `--`. The build's
+   progress and failures show here, before a debug session starts. The answer
+   is a `PrepareEntry` ([`JSON_OUTPUT.md`](JSON_OUTPUT.md#heph-run---prepare)).
+3. It runs the same argv without `--prepare`, in a terminal. Every build step
+   is a cache hit, so the target starts at once.
+4. It looks up the endpoint's protocol in its own table and waits for the port
+   by the label's probe rule (below). Then it fills in the attach
+   configuration from step 2 (address, `source_map`, `program`) and attaches.
+   It stops waiting when the run from step 3 exits: a run that ends before the
+   port is ready means the port was taken or the debugger failed to start, and
+   the client picks again.
+
+From a terminal or an agent, the default port or any port of your own works:
+`--endpoint` is optional, and `heph inspect file` prints `(debug: delve on port 2345)`
+after the command. A client that does not know a label shows the plain address
+and no Debug button.
+
+### Protocol labels
+
+The label is a vocabulary shared by whoever declares an endpoint (plugin-go, a
+BUILD file) and whoever connects (an editor extension, a person, an agent).
+heph core never reads it. **A label's rules never change in place; a changed
+rule is a new label.** A label names one debugger's attach, so there is no
+generic `dap`: a DAP server that wants its own arguments gets its own label.
+
+| Label | Server the target starts | What it speaks | May a client probe? |
+| --- | --- | --- | --- |
+| `delve` | `dlv --headless --accept-multiclient` | delve's JSON-RPC, and DAP on the same listener | Yes, as a rule of the label: the server must run with `--accept-multiclient`, which plugin-go passes |
+| `v8-inspector` | `node --inspect-brk`, `deno --inspect-brk` | Chrome DevTools Protocol over WebSocket | Yes |
+| `bun-inspector` | `bun --inspect-wait` | WebKit Inspector Protocol over WebSocket | Yes |
+| `gdb-remote` | `gdbserver`; Apple's `debugserver` on macOS | GDB Remote Serial Protocol | No |
+| `debugpy` | `python -m debugpy --listen` | DAP | Yes |
+
+A probe is a connect and close, to learn the port is ready. `gdbserver` and
+`debugserver` serve one session, and a probe uses it up. A client of a
+`gdb-remote` endpoint checks that the port is listening without connecting to
+it, for example with `lsof` or `/proc/net/tcp`.
+
+Rules per label:
+
+- **`delve`** (Go). The test does not start until a client attaches: dlv halts
+  it at entry. VS Code's Go extension attaches with
+  `{"type": "go", "request": "attach", "mode": "remote", "host": "127.0.0.1", "port": P}`,
+  GoLand with a *Go Remote* configuration, a terminal with `dlv connect
+  127.0.0.1:P`.
+- **`v8-inspector`** (JavaScript and TypeScript on Node or Deno). Run it as
+  `node --inspect-brk=${endpoint:debug} dist/server.js`; `--inspect-brk` holds
+  the first line until a client attaches. VS Code's js-debug attaches with
+  `{"type": "node", "request": "attach", "address": "127.0.0.1", "port": P}`; a
+  terminal with `node inspect 127.0.0.1:P`.
+- **`bun-inspector`** (Bun). Bun picks a random WebSocket path unless one is
+  given, and a client cannot guess it. So the label fixes the path to
+  `/heph`: run `bun --inspect-wait=${endpoint:debug}/heph test api.test.ts`,
+  and the client connects to `ws://127.0.0.1:P/heph`. There is no
+  command-line client (EO5).
+- **`gdb-remote`** (Rust, C, C++, Zig). gdbserver halts the program at entry
+  and serves one session. On macOS the server is Apple's `debugserver
+  127.0.0.1:P <binary>`, since gdbserver does not run there and `lldb-server`
+  has no gdbserver mode on macOS. The label and every client stay the same.
+  `debugserver` needs Developer Mode, or `DevToolsSecurity -enable`, once per
+  machine. Clients: CodeLLDB (`"request": "custom"` with `gdb-remote
+  127.0.0.1:P` in `processCreateCommands`), `lldb-dap`, the C/C++ extension
+  (`miDebuggerServerAddress`), RustRover and CLion (*Remote Debug*), or
+  `gdb -ex 'target remote 127.0.0.1:P'` and `lldb -o 'gdb-remote
+  127.0.0.1:P'` from a terminal.
+- **`debugpy`** (Python). Run it as `python -m debugpy --listen
+  ${endpoint:debug} --wait-for-client -m pytest …`. VS Code's Python Debugger
+  attaches with `{"type": "debugpy", "request": "attach", "connect": {"host":
+  "127.0.0.1", "port": P}}`. debugpy has no command-line client (EO5): an
+  agent needs a DAP client of its own. PyCharm cannot attach to it, since
+  PyCharm listens and the program dials it; that direction is not in v1.
+
+No label dials out: the target always listens, and the client connects.
+
+### Source maps
+
+`--prepare` gives each endpoint a `source_map` of always two entries, in this
+order:
+
+| Origin | `from` → `to` | Use |
+| --- | --- | --- |
+| `relative` | `""` → the workspace root | the workspace-relative paths a compiled output's debug info carries |
+| `invocation` | the invocation's sandbox workspace → the workspace root | the absolute paths an interpreter running in the sandbox reports |
+
+Each client spells them its own way:
+
+| Label | Spelling |
+| --- | --- |
+| `delve` | the Go extension's `substitutePath`, or delve's `substitute-path` |
+| `gdb-remote` | lldb's `target.source-map`; gdb's `directory` and `set substitute-path` |
+| `v8-inspector`, `bun-inspector` | js-debug's `localRoot` and `remoteRoot` |
+| `debugpy` | `pathMappings` |
+
+**A compiled output names its files relative to the workspace.** The build
+rule strips its sandbox prefix: Go's `-trimpath`, rustc's
+`--remap-path-prefix=<sandbox ws>=`, cc's `-ffile-prefix-map=<sandbox ws>=.`.
+plugin-go does this for its own. The prefix is taken at run time from the path
+the run's sandbox actually has, and never written into config: a host path in
+config is a host path in the def hash, and two machines would get two keys for
+one target. This is the reproducibility rule heph already has, and it is what
+makes a binary from the remote cache debuggable on any host. heph does not
+check it; a violation shows as unmapped frames, never as a wrong build.
+
+**A file that exists only in the invocation sandbox shows unmapped.** A
+generated file that was never written back maps to a path that does not exist
+in your workspace.
+
+**A debug server orphaned by a killed heph keeps its port** until it exits.
+The next run on that port fails at its own bind, and the client picks another.
 
 ## What a row means
 
@@ -209,9 +357,9 @@ go/payments/charge_test.go — 6 targets
   file  Test package            heph run --force //go/payments:test@v=host
   file  Run this file's tests   heph run '//go/payments:test_file@test="TestCharge|TestChargeDeclined",v=host'
   12    Run test                heph run //go/payments:test_run@test=TestCharge,v=host
-  12    Debug test              heph run //go/payments:test_debug@test=TestCharge,v=host    (delve on port 2345)
+  12    Debug test              heph run //go/payments:test_debug@test=TestCharge,v=host    (debug: delve on port 2345)
   31    Run test                heph run //go/payments:test_run@test=TestChargeDeclined,v=host
-  31    Debug test              heph run //go/payments:test_debug@test=TestChargeDeclined,v=host    (delve on port 2345)
+  31    Debug test              heph run //go/payments:test_debug@test=TestChargeDeclined,v=host    (debug: delve on port 2345)
 ```
 
 - The path is relative to the current directory, or absolute; it must be a
@@ -278,8 +426,8 @@ explain}`. A refused path prints `null` and exits 1.
 Each row has `addr`, `target` (`{package, name, args}`), `title`, `doc`,
 `at` (`{kind, line, end_line, symbol}`, `kind` one of `file`, `line`,
 `symbol`), `argv` (ready to exec: `argv[0]` is the heph that answered), `cwd`
-(the workspace root), `entrypoint`, `cached` and `debug` (`{protocol,
-port_param}`); that is every field a row has, and the same row is
+(the workspace root), `entrypoint`, `cached` and `endpoints` (`[{name,
+protocol, port}]`, sorted by name; `port` is the declared default); that is every field a row has, and the same row is
 `heph/fileTargets`' and a lens's argument ([`LSP.md`](LSP.md)). Lines are
 1-based, and an unset field is `null`, never missing.
 
@@ -287,15 +435,14 @@ A row flattens the target's `doc`: `title` is its first line (the target's
 name when it has no doc), and the row's `doc` is the **body** alone, the
 lines after the title, `null` when there are none (a one-line doc
 included). `heph query` and `heph inspect spec` carry the same doc as
-`{title, body}`. `debug.port_param` is the param the BUILD file's
-`debug.port` names.
+`{title, body}`.
 
 `heph query` carries the same declarations as opt-in fields, outside its
 default set:
 
 ```sh
 heph query --fields addr,doc,params -e 'label(ide)'
-heph query --fields addr,attach,debug //go/payments:test_debug@v=host
+heph query --fields addr,attach,endpoints //go/payments:test_debug@v=host
 ```
 
 **What a long-lived process keeps.** The LSP and every other caller share
@@ -318,15 +465,17 @@ with tests:
 | `test` | cached: what CI runs | "Test package" on every file in `TestGoFiles` |
 | `test_run` | family, entrypoint | "Run test" on each test function: `@test=<name>` |
 | `test_file` | family, entrypoint | "Run this file's tests" on the file: `@test=<a\|b\|c>` |
-| `test_debug` | family, entrypoint, `debug = delve` | "Debug test" on each test function, delve on port 2345 by default |
+| `test_debug` | family, entrypoint, endpoint `debug` (`delve`) | "Debug test" on each test function, delve on port 2345 by default |
 | `xtest`, `xtest_run`, `xtest_file`, `xtest_debug` | the same | the same, over `XTestGoFiles` (the external `_test` package) |
 
 The families carry the `ide` label and run the package's test binary with
 `-test.run '^(?:<test>)$'`, taking their deps and env from the same place as
 `:test` (with `runtime_env` merged in, `pass_env` dropped: an entrypoint has
 your environment). `test_debug` runs it under a delve heph pins and builds
-with the workspace's Go toolchain (`//@heph/go/dlv/v1.27.2:dlv`), headless on
-`127.0.0.1:<port>`; attach with your editor or `dlv connect`.
+with the workspace's Go toolchain (`//@heph/go/dlv/v1.27.2:dlv`), headless with
+`--listen=${endpoint:debug}`; attach with your editor or `dlv connect`. A Go
+binary is built with `-trimpath`, so the `relative` source-map entry maps its
+files (see "Source maps").
 
 **A test binary keeps its debug info.** Every Go test link takes the
 variant's `ldflags` less `-s` and `-w` (bare, or set to true), the flags that
@@ -372,7 +521,9 @@ differ:
   `DEVELOPER_DIR` at nix's Apple SDK, which has no `debugserver`, and delve
   would fall back to nix's `lldb-server`, which cannot attach. Only delve's
   lookup ignores `DEVELOPER_DIR`; delve and the test binary still see it.
-- **A killed debug run.** An entrypoint with `workdir = "sandbox"` (every Go
+- **A killed debug run.** A delve orphaned by a killed heph keeps its port
+  until it exits; the next run on that port fails at its own bind (see
+  "Source maps"). An entrypoint with `workdir = "sandbox"` (every Go
   family) runs in an invocation sandbox heph removes when it exits. A heph
   killed with SIGKILL cannot, and the sandbox stays until the same address
   runs again or `heph tool gc` sweeps it.

@@ -241,8 +241,11 @@ server (`documentSelector: [{scheme: "file"}]`), not only BUILD files.
   sits on line 0), its title the row's doc title, its command `heph.run`, and
   its one argument the row, exactly as `heph/fileTargets` returns it (below).
   The extension runs the row's `argv` in a terminal from its `cwd`. For a row
-  with `debug` it adds `--param <port_param>=N`, waits for the port and
-  attaches with `protocol`. The server never spawns a run.
+  with `endpoints` it picks a free port for every endpoint, adds `--endpoint
+  <name>=<port>`, `--invocation <ID>` and `--prepare --json` (before any
+  `--`), then runs the same argv without `--prepare`, waits for the port and
+  attaches by the endpoint's `protocol` (`docs/ATTACH.md`). The server never
+  spawns a run.
 - **Answered without blocking.** A codeLens waits at most 50 ms
   (`RunOptions.lens_wait`) for its rows. Past that it answers the last rows
   this file had (none, the first time), a worker thread finishes the
@@ -386,11 +389,11 @@ Test Explorer tree, a QuickPick) without parsing lenses. Not gated by
 - **A row** (also a lens's `heph.run` argument): `addr`, `target`
   (`package`, `name`, `args`), `title`, `doc`, `at` (`kind`: `file`, `line` or
   `symbol`; `line`, `end_line`, `symbol`), `argv` (`argv[0]` the heph
-  executable), `cwd`, `entrypoint`, `cached`, `debug` (`protocol`,
-  `port_param`). Every field is present, `null` when unset. `title` is the
+  executable), `cwd`, `entrypoint`, `cached`, `endpoints` (`[{name,
+  protocol, port}]`, sorted by name, `[]` when none). Every field is present, `null` when unset. `title` is the
   doc's first line (the target's name without a doc), and `doc` is the body
-  alone, the lines after it: `null` when there are none. `port_param` is
-  the param the BUILD file's `debug.port` names. **Add-only:** a field may
+  alone, the lines after it: `null` when there are none. An endpoint's `port` is
+  its declared default. **Add-only:** a field may
   be added, never renamed or removed, and a reader ignores one it does not
   know.
 - **Errors:**

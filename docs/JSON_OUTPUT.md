@@ -465,7 +465,39 @@ terminal, so with `--json`, `--fields` or `--jq` they exit 2 at parse time.
 (`entrypoint = True`) runs a program on your terminal instead of building, so
 it has no entry to report: `heph run <entrypoint> --json` is refused once the
 selector resolves, before anything runs, naming the target. It is a usage
-error, exit 2, like the flags refused at parse time.
+error, exit 2, like the flags refused at parse time. The one exception is
+`--prepare`, below.
+
+### `heph run --prepare`
+
+`heph run <addr> --invocation <ID> --prepare --json` of an entrypoint builds
+what the run needs, invokes nothing, and prints one `PrepareEntry` record
+(`docs/ENTRYPOINTS.md`). Without `--json`, `--prepare` prints a short
+`key: value` block, which is not a contract.
+
+```json
+{"addr": "//parser:parser_test_debug@test=parses_empty", "invocation": "vsc-7f3a",
+ "sandbox": "/home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a/ws",
+ "endpoints": [{"name": "debug", "protocol": "gdb-remote", "address": "127.0.0.1:41234",
+   "source_map": [{"origin": "relative", "from": "", "to": "/home/me/repo"},
+                  {"origin": "invocation", "from": "/home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a/ws", "to": "/home/me/repo"}],
+   "program": "/home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a/ws/parser/test_bin"}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `addr` | the target's address, with the params it was bound with |
+| `invocation` | the `--invocation` ID |
+| `sandbox` | the workspace directory the run will use inside the invocation sandbox. Under FUSE, the lower path |
+| `endpoints` | one entry per declared endpoint, sorted by name |
+| `endpoints[].name`, `protocol` | as declared. `protocol` is the label a client acts on |
+| `endpoints[].address` | `127.0.0.1:<port>`: the port from `--endpoint`, else the declared default. What the target's `${endpoint:<name>}` renders |
+| `endpoints[].source_map` | always two entries, in this order: `{origin: "relative", from, to}` maps the workspace-relative paths a compiled output carries, and `{origin: "invocation", from, to}` maps the absolute paths an interpreter in the sandbox reports. `to` is the workspace root on this host |
+| `endpoints[].program` | the staged path of the endpoint's `program` dep inside the sandbox; null when the endpoint names none |
+
+The paths are predictions: they exist once the run has staged its inputs,
+which is before the debugger listens. The record is add-only like any other.
+A failed `--prepare` exits 1, as a failed run does.
 
 ### `heph validate`
 
@@ -538,7 +570,8 @@ code.
 
 `heph query` has the same declarations as opt-in fields, outside its default
 set: `doc` (`{title, body}`), `params` (`{name: {default}}`), `attach` (the
-entries as declared) and `debug` (`{protocol, port_param}`):
+entries as declared) and `endpoints` (`[{name, protocol, port}]`, sorted by
+name):
 
 ```
 heph query --fields addr,doc,params -e 'label(ide)'
