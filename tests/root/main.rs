@@ -32,6 +32,7 @@ mod config_schema_cli;
 mod coreutils_cli;
 mod darwin_linker;
 mod dev_debuginfo;
+mod endpoint_cli;
 mod execrunner_gate;
 mod family_cli;
 mod feature_unification;
