@@ -388,6 +388,9 @@ enum Step<'a> {
     Settle,
     /// Open the gate the build's dependency waits on: the build may finish.
     OpenGate,
+    /// Block until the gate's target is running and ignoring a stop: before
+    /// that, a stop kills it (or it never spawns) and the run ends at once.
+    GateHeld,
     /// Keep the rows on screen now, under this name.
     Snapshot(&'a str),
     /// Anything else the test does between two steps.
@@ -408,22 +411,30 @@ const TARGET_OUT: &str = "tty-target-out";
 
 /// A build that waits for the test: `//pkg:gate` loops until its file exists
 /// (ignoring the INT and TERM a stop sends, so the hard abort has something to
-/// abort), and `//pkg:ok`, the named target, holds the terminal for a second —
-/// so every run here also pauses the TUI for a target and resumes it.
-/// `//pkg:bad` fails, once the gate is open.
+/// abort; it creates [`gate_held`] once it ignores them), and `//pkg:ok`, the
+/// named target, holds the terminal for a second — so every run here also
+/// pauses the TUI for a target and resumes it. `//pkg:bad` fails, once the
+/// gate is open.
 fn gated_build(gate: &std::path::Path) -> String {
     format!(
         concat!(
             "target(name = \"gate\", driver = \"bash\", cache = False,",
-            " run = [\"trap '' INT TERM\", \"while [ ! -e {gate} ]; do sleep 0.1; done\"])\n",
+            " run = [\"trap '' INT TERM\", \": > {held}\",",
+            " \"while [ ! -e {gate} ]; do sleep 0.1; done\"])\n",
             "target(name = \"ok\", driver = \"bash\", cache = False,",
             " run = [\"echo {out}\", \"sleep 1\"], deps = {{\"gate\": [\"//pkg:gate\"]}})\n",
             "target(name = \"bad\", driver = \"bash\", cache = False,",
             " run = [\"exit 3\"], deps = {{\"gate\": [\"//pkg:gate\"]}})\n",
         ),
         gate = gate.display(),
+        held = gate_held(gate).display(),
         out = TARGET_OUT,
     )
+}
+
+/// The file `//pkg:gate` creates once it ignores INT and TERM, beside `gate`.
+fn gate_held(gate: &std::path::Path) -> std::path::PathBuf {
+    gate.with_file_name("gate-held")
 }
 
 /// A terminal with a gated build in it.
@@ -482,6 +493,18 @@ impl Gated {
                 Step::Resize(rows, cols) => self.pty.resize(*rows, *cols),
                 Step::Settle => std::thread::sleep(Duration::from_millis(400)),
                 Step::OpenGate => std::fs::write(&self.gate, b"").expect("open the gate"),
+                Step::GateHeld => {
+                    let held = gate_held(&self.gate);
+                    let started = Instant::now();
+                    while !held.exists() {
+                        assert!(
+                            started.elapsed() < DEADLINE,
+                            "//pkg:gate never ignored the stop within {DEADLINE:?}\n{}",
+                            self.pty.seen()
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
                 Step::Snapshot(name) => snapshots.push((*name, self.pty.rows())),
                 Step::Do(f) => f(),
             }
@@ -1385,8 +1408,11 @@ fn terminal_restored_on_every_exit() {
         Case {
             name: "hard abort (ctrl-c past the stop)",
             env: &[],
-            // Arm, stop, then one press past the stop: it goes direct.
+            // Arm, stop, then one press past the stop: it goes direct. Only
+            // once the gate ignores the stop: a stop that comes first ends
+            // the run, and the third press finds nothing to abort.
             steps: &[
+                Step::GateHeld,
                 Step::Keys(CTRL_C),
                 Step::Keys(CTRL_C),
                 Step::Settle,
