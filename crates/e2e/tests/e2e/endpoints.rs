@@ -186,18 +186,41 @@ async fn endpoint_ref_refused_outside_run_fields() -> anyhow::Result<()> {
     // takes the whole package down.
     ws.write_build_file("l", &ep("labels", r#"labels = ["${endpoint:debug}"]"#));
     let e = &ws.engine;
-    for (t, needle) in [
-        ("//p:deps", "${endpoint:debug}"),
-        ("//p:runner", "${endpoint:debug}"),
-        ("//l:labels", "${endpoint:debug}"),
+    // Each needle is the refusal's reason, not the reference text: a field
+    // that took the reference as a plain string would fail on it too (an
+    // address `${endpoint:debug}`), for the wrong reason.
+    let deferred = "`${endpoint:debug}` is a deferred value reference, and this field does not \
+                    accept one";
+    let field = |f: &str| format!("{f}: {deferred}");
+    for (t, needles) in [
+        ("//p:deps", vec![field("parse `deps`")]),
+        ("//p:runner", vec![field("parse `runner`")]),
+        (
+            "//l:labels",
+            vec![r#"invalid label "${endpoint:debug}""#.to_owned()],
+        ),
         // The credential plugin refuses the kind at parse; the host's own
         // `refuse_in_credential` holds every other plugin to it.
-        ("//p:cred", "//auth:c"),
-        ("//p:inherits", "${endpoint:debug}"),
-        ("//p:outs", "${endpoint:debug}"),
-        ("//p:tpl", "${endpoint:debug}"),
+        (
+            "//p:cred",
+            vec![
+                "references credential //auth:c".to_owned(),
+                r#"parse `present`: unknown template kind "endpoint" in `C`"#.to_owned(),
+            ],
+        ),
+        ("//p:inherits", vec![field("transitive `env.R`")]),
+        ("//p:outs", vec![field("parse `out`")]),
+        (
+            "//p:tpl",
+            vec![
+                "`vars.addr` reads ${endpoint:debug}, but only an entrypoint (`entrypoint = True`) \
+                 has endpoints"
+                    .to_owned(),
+            ],
+        ),
     ] {
-        assert_has(t, &def_error(e, t).await?, &[needle]);
+        let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+        assert_has(t, &def_error(e, t).await?, &needles);
     }
     Ok(())
 }
@@ -229,7 +252,11 @@ target(name = "v", driver = "bash", entrypoint = True, run = "echo ${{param:x}} 
         .err()
         .map(|e| format!("{e:#}"))
         .expect("a value holding ${endpoint:debug} is refused");
-    assert!(err.contains("${"), "{err}");
+    assert_has(
+        "value",
+        &err,
+        &["param `x`: `${endpoint:debug}` is not a param value: it contains `${`"],
+    );
 
     ws.write_build_file(
         "q",
@@ -241,7 +268,11 @@ target(name = "d", driver = "bash", entrypoint = True, run = "echo ${{param:x}} 
         ),
     );
     let e = ws.reopen()?;
-    assert_has("default", &def_error(&e, "//q:d").await?, &["${"]);
+    assert_has(
+        "default",
+        &def_error(&e, "//q:d").await?,
+        &["param `x` default: `${endpoint:debug}` is not a param value"],
+    );
     Ok(())
 }
 
@@ -868,5 +899,85 @@ async fn prepare_during_live_run() -> anyhow::Result<()> {
         "{outcome:?}"
     );
     assert_eq!(read(&out)?, "bin\n");
+    Ok(())
+}
+
+/// How many entries `dir` holds; 0 when it does not exist.
+fn entries(dir: &Path) -> anyhow::Result<usize> {
+    match std::fs::read_dir(dir) {
+        Ok(it) => Ok(it.count()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e).with_context(|| format!("listing {}", dir.display())),
+    }
+}
+
+/// `prepare_json`'s "leaves no scratch guard or credential acquisition
+/// behind": preparing an entrypoint that declares a credential and a scratch
+/// runs neither the credential's source (which leaves a marker) nor makes
+/// the scratch's directory; the run with the same ID then acquires both,
+/// which proves the two observations can see an acquisition.
+#[tokio::test]
+async fn prepare_acquires_no_credential_or_scratch() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let (root, out) = (ws.dir.path(), ws.dir.path().join("out"));
+    let marker = root.join("acquired");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "touch '{}'; printf '{{\"token\":\"tok\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"env": {{"TOKEN": "${{token}}"}}}})"#,
+            marker.display()
+        ),
+    );
+    ws.write_build_file(
+        "build",
+        r#"target(name = "s", driver = "scratch", env = "MYCACHE")"#,
+    );
+    ws.write_build_file(
+        "p",
+        &format!(
+            r#"target(name = "ep", driver = "bash", entrypoint = True,
+    credentials = ["//auth:c"], scratch = ["//build:s"], workdir = "sandbox",
+    run = 'echo "$TOKEN ${{endpoint:debug}} $MYCACHE" > "$HEPH_TEST_OUT"', {DEBUG})"#
+        ),
+    );
+    let e = &ws.engine;
+    let scratch = e.home.join("scratch");
+    Arc::clone(e)
+        .prepare_invocation(
+            e.new_state(),
+            PrepareRequest::new(
+                parse_addr("//p:ep")?,
+                Vec::new(),
+                binding(&[])?,
+                InvocationId::new("prep")?,
+            ),
+        )
+        .await?;
+    assert!(!marker.exists(), "prepare acquired the credential");
+    assert_eq!(entries(&scratch)?, 0, "prepare made a scratch directory");
+    assert!(!out.exists(), "the tool ran");
+
+    let exit = invoke(e, request(root, "//p:ep", &out, &[], Some("prep"))?).await;
+    assert!(matches!(exit, Ok(Exit::Code(0))), "{exit:?}");
+    let seen = read(&out)?;
+    let mut words = seen.split_whitespace();
+    assert_eq!(
+        (words.next(), words.next()),
+        (Some("tok"), Some("127.0.0.1:2345")),
+        "{seen}"
+    );
+    let cache = PathBuf::from(words.next().context("no MYCACHE")?);
+    assert!(marker.exists(), "the run did not acquire the credential");
+    assert!(
+        cache.starts_with(&scratch),
+        "{cache:?} not under {scratch:?}"
+    );
+    assert!(
+        cache.is_dir(),
+        "the run made no scratch directory: {cache:?}"
+    );
     Ok(())
 }
