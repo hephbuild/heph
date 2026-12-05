@@ -125,7 +125,9 @@ pub mod output_listing;
 pub use output_listing::{FailureOutputs, ListedFile, ListedGroup, ListedKind, OutputListing};
 pub(crate) mod run_log;
 pub mod run_timeout;
-pub use invoke::{InvocationInUse, InvokeOutcome, InvokeRequest};
+pub use invoke::{
+    InvocationInUse, InvocationStartHook, InvocationStarted, InvokeOutcome, InvokeRequest,
+};
 pub(crate) mod invoke_sandbox;
 pub use invoke_sandbox::{ForeignEntry, InvalidInvocationId, InvocationHolder, InvocationId};
 mod keyed_file_lock;

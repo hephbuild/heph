@@ -880,6 +880,28 @@ pub enum BuildEventKind {
         #[serde(default)]
         skipped: usize,
     },
+    /// An entrypoint's run is about to start its tool: what it bound for the
+    /// client. Emitted once per invocation, after its closure is built and
+    /// its sandbox created, right before the driver runs. For people and for
+    /// the session's record, never a parsing contract (EP8). Nothing here
+    /// reaches a hash or the target (EP1). An older consumer reads it as
+    /// [`BuildEventKind::Unknown`].
+    InvocationStart {
+        #[serde(default)]
+        addr: String,
+        /// Every endpoint the target declares, in name order, at the port
+        /// this run bound it to: `--endpoint`'s, else the declared default.
+        #[serde(default)]
+        endpoints: Vec<BoundEndpoint>,
+        /// `heph run --invocation <ID>`'s ID; `None` for a random sandbox.
+        #[serde(default)]
+        invocation: Option<String>,
+        /// The invocation's sandbox directory as the tool sees it (under
+        /// FUSE's lower side when FUSE is on). Set for every invocation; only
+        /// with `invocation` is it known to a client before the run.
+        #[serde(default)]
+        sandbox: Option<String>,
+    },
     /// An event kind this build of the consumer does not know.
     ///
     /// **Load-bearing for cross-version safety, not a placeholder.** Events ride
@@ -898,6 +920,19 @@ pub enum BuildEventKind {
     /// so consumers skip it and keep receiving everything after it.
     #[serde(other)]
     Unknown,
+}
+
+/// One endpoint of [`BuildEventKind::InvocationStart`]: its name, the
+/// protocol label it declares (carried unread), and the address
+/// `${endpoint:<name>}` rendered in this run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoundEndpoint {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub address: String,
 }
 
 /// One group of [`BuildEventKind::SelectionIncomplete`]: what one stage of the

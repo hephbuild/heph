@@ -1797,6 +1797,7 @@ dependencies = [
  "hex",
  "libc",
  "lzma-rust2",
+ "model",
  "output",
  "plugin",
  "plugin-abi",

@@ -844,6 +844,9 @@ impl BuildState {
             }
             // Codegen index diagnostics are log lines, not build counters.
             BuildEventKind::CodegenExcluded { .. } | BuildEventKind::CodegenImported { .. } => {}
+            // The command prints what the invocation bound once the TUI is
+            // down; it is not a build counter.
+            BuildEventKind::InvocationStart { .. } => {}
             // Folded by `dash`: the gauges are the pool's own report.
             BuildEventKind::PoolUsage { .. } => {}
             // The Outputs tab's groups; nothing draws the tab yet.

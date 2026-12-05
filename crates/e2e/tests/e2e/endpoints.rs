@@ -7,12 +7,28 @@
 //! Endpoints at `get_def` (EP2, EP9): only an entrypoint declares them,
 //! every reference names a declared one and every declared one is
 //! referenced, `${endpoint:…}` reaches no field that shapes the graph, and
-//! `program` is a single-output dep.
+//! `program` is a single-output dep. At run (EP1, EP5, EP8): what
+//! `--endpoint` binds reaches the target and nothing else, and the run says
+//! what it bound as it starts.
 
 use crate::common::Workspace;
-use heph::engine::Engine;
+use anyhow::Context as _;
+use hcore::events::{BoundEndpoint, BuildEventKind};
+use hcore::process::Exit;
+use heph::engine::{
+    Engine, InvocationId, InvocationStartHook, InvocationStarted, InvokeOutcome, InvokeRequest,
+};
 use heph::htaddr::parse_addr;
+use hmodel::endpoint::EndpointName;
+use hplugin::driver::EndpointBinding;
+use std::ffi::OsString;
+use std::num::NonZeroU16;
+use std::path::Path;
 use std::sync::Arc;
+
+fn read(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
+}
 
 /// `addr`'s `get_def` error, flattened; panics when it resolves.
 async fn def_error(e: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
@@ -270,6 +286,433 @@ async fn program_must_be_single_output_dep() -> anyhow::Result<()> {
         ("//p:family", "//p:fam"),
     ] {
         assert_has(t, &def_error(e, t).await?, &[t, needle]);
+    }
+    Ok(())
+}
+
+/// The caller's environment for an invocation: a `PATH`, and the file the
+/// tool writes what it saw to.
+fn caller_env(out: &Path) -> Vec<(OsString, OsString)> {
+    vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HEPH_TEST_OUT".into(), out.as_os_str().to_owned()),
+    ]
+}
+
+/// What `--endpoint` gives: `(name, port)` pairs.
+type Ports<'a> = [(&'a str, u16)];
+
+fn binding(ports: &Ports) -> anyhow::Result<EndpointBinding> {
+    let mut b = EndpointBinding::default();
+    for (name, port) in ports {
+        b.insert(
+            EndpointName::new(name)?,
+            NonZeroU16::new(*port).context("port 0")?,
+        );
+    }
+    Ok(b)
+}
+
+/// An invocation of `addr` in `ws` with `ports` from `--endpoint` and,
+/// optionally, an invocation ID.
+fn request(
+    ws: &Path,
+    addr: &str,
+    out: &Path,
+    ports: &[(&str, u16)],
+    id: Option<&str>,
+) -> anyhow::Result<InvokeRequest> {
+    let mut req =
+        InvokeRequest::new(parse_addr(addr)?, ws, caller_env(out)).with_endpoints(binding(ports)?);
+    if let Some(id) = id {
+        req = req.with_invocation(InvocationId::new(id)?, None);
+    }
+    Ok(req)
+}
+
+/// The tool's exit, or heph's failure flattened.
+async fn invoke(e: &Arc<Engine>, req: InvokeRequest) -> Result<Exit, String> {
+    match Arc::clone(e).invoke(e.new_state(), req).await {
+        Ok(InvokeOutcome::Exited(exit)) => Ok(exit),
+        Ok(InvokeOutcome::Failed(err)) | Err(err) => Err(format!("{err:#}")),
+        Ok(other) => Err(format!("{other:?}")),
+    }
+}
+
+/// `--endpoint debug=P` gives the target `127.0.0.1:P`; without it, the
+/// declared default. An endpoint the client did not name keeps its default
+/// beside one it did: the binding covers every declared endpoint.
+#[tokio::test]
+async fn endpoint_renders_client_port() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "ep", driver = "bash", entrypoint = True,
+    run = 'echo "${endpoint:debug} ${endpoint:dap}" > "$HEPH_TEST_OUT"',
+    endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 2345),
+                 "dap": heph.core.endpoint(protocol = "dap-x", port = 4711)})
+"#,
+    );
+    let (root, out) = (ws.dir.path(), ws.dir.path().join("out"));
+    let e = &ws.engine;
+    let req = request(root, "//p:ep", &out, &[("debug", 41234)], None)?;
+    assert_eq!(invoke(e, req).await, Ok(Exit::Code(0)));
+    assert_eq!(read(&out)?, "127.0.0.1:41234 127.0.0.1:4711\n");
+    let req = request(root, "//p:ep", &out, &[], None)?;
+    assert_eq!(invoke(e, req).await, Ok(Exit::Code(0)));
+    assert_eq!(read(&out)?, "127.0.0.1:2345 127.0.0.1:4711\n");
+    Ok(())
+}
+
+/// The engine refuses what `--endpoint` cannot bind, before anything builds:
+/// a name the target does not declare (listing the ones it does), and two
+/// endpoints ending on one port, override against another's default and
+/// override against override. Swapping two defaults is no collision.
+#[tokio::test]
+async fn endpoint_binding_refusals() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "dep_marker", driver = "bash", run = "echo d > $OUT", out = "d")
+target(name = "ep", driver = "bash", entrypoint = True, deps = [":dep_marker"],
+    run = 'echo ${endpoint:a} ${endpoint:b} > "$HEPH_TEST_OUT"',
+    endpoints = {"a": heph.core.endpoint(protocol = "x", port = 1234),
+                 "b": heph.core.endpoint(protocol = "y", port = 1235)})
+"#,
+    );
+    let (root, out) = (ws.dir.path(), ws.dir.path().join("out"));
+    let e = &ws.engine;
+    let cases: [(&Ports, &[&str]); 3] = [
+        (
+            &[("nope", 1)],
+            &["//p:ep", "--endpoint nope=1", "only `a`, `b`"],
+        ),
+        (
+            &[("a", 1235)],
+            &["`a` (by --endpoint) and `b` (by default)", "port 1235"],
+        ),
+        (
+            &[("a", 7), ("b", 7)],
+            &["`a` (by --endpoint) and `b` (by --endpoint)", "port 7"],
+        ),
+    ];
+    for (ports, needles) in cases {
+        let err = invoke(e, request(root, "//p:ep", &out, ports, None)?)
+            .await
+            .expect_err("refused");
+        assert_has(&format!("{ports:?}"), &err, needles);
+    }
+    assert!(!out.exists(), "nothing ran");
+    let built = |cache: &[u8]| cache.windows(10).any(|w| w == b"dep_marker");
+    let cache = ws.engine.home.join("cache");
+    assert!(!built(&haystack(&cache)?), "nothing built");
+    let req = request(root, "//p:ep", &out, &[("a", 1235), ("b", 1234)], None)?;
+    assert_eq!(invoke(e, req).await, Ok(Exit::Code(0)));
+    assert_eq!(read(&out)?, "127.0.0.1:1235 127.0.0.1:1234\n");
+    assert!(
+        built(&haystack(&cache)?),
+        "the scan sees the dep once built"
+    );
+    Ok(())
+}
+
+/// A field holding both `${endpoint:debug}` and `${src://…}` is finished by
+/// the managed layer once the artifact is staged, with the address from the
+/// run's own binding (ED15).
+#[tokio::test]
+async fn endpoint_mixed_with_src_completes() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "cfg", driver = "bash", run = "echo c > $OUT", out = "cfg.txt")
+target(name = "ep", driver = "bash", entrypoint = True,
+    env = {"X": "${src://p:cfg}|${endpoint:debug}"},
+    run = 'test -f "${X%|*}" && echo "${X##*|}" > "$HEPH_TEST_OUT"',
+    endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 2345)})
+"#,
+    );
+    let (root, out) = (ws.dir.path(), ws.dir.path().join("out"));
+    let req = request(root, "//p:ep", &out, &[("debug", 41234)], None)?;
+    assert_eq!(invoke(&ws.engine, req).await, Ok(Exit::Code(0)));
+    assert_eq!(read(&out)?, "127.0.0.1:41234\n");
+    Ok(())
+}
+
+/// Every run request the recording driver received: the address and the
+/// endpoint binding on it.
+type SeenBindings = Arc<std::sync::Mutex<Vec<(String, EndpointBinding)>>>;
+
+/// A build driver that records the endpoint binding of every run request.
+struct RecordingDep {
+    seen: SeenBindings,
+}
+
+#[async_trait::async_trait]
+impl hplugin::driver::Driver for RecordingDep {
+    fn config(
+        &self,
+        _req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        Ok(hplugin::driver::ConfigResponse {
+            name: "recording".to_string(),
+        })
+    }
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        hplugin::driver::DriverSchema::default()
+    }
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        Ok(hplugin::driver::ParseResponse {
+            target_def: hplugin::driver::targetdef::TargetDef {
+                addr: req.target_spec.addr.clone(),
+                hash: b"recording".to_vec(),
+                ..Default::default()
+            },
+        })
+    }
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        Ok(hplugin::driver::ApplyTransitiveResponse {
+            target_def: req.target_def,
+        })
+    }
+    async fn run<'a, 'io>(
+        &self,
+        req: hplugin::driver::RunRequest<'a, 'io>,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::RunResponse> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((req.target.addr.format(), req.endpoints.clone()));
+        Ok(hplugin::driver::RunResponse::default())
+    }
+    async fn run_shell<'a, 'io>(
+        &self,
+        _req: hplugin::driver::RunRequest<'a, 'io>,
+        _ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::RunResponse> {
+        anyhow::bail!("not a shell test")
+    }
+}
+
+/// Every path under `dir` and every file's bytes, as one haystack.
+fn haystack(dir: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            out.extend_from_slice(p.to_string_lossy().as_bytes());
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                out.extend(std::fs::read(&p)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn def_hash(e: &Arc<Engine>, addr: &str) -> anyhow::Result<Vec<u8>> {
+    Ok(Arc::clone(e)
+        .get_def(e.new_state(), &parse_addr(addr)?)
+        .await?
+        .target_def
+        .hash
+        .clone())
+}
+
+/// Nothing about an endpoint reaches a hash (EP1, EP5): the def hash is the
+/// same across ports, invocation IDs and an edited default port or
+/// protocol; nothing of the entrypoint is cached; and the dep built for the
+/// invocation gets a run request with no binding.
+#[tokio::test]
+async fn endpoint_never_hashed() -> anyhow::Result<()> {
+    const BUILD: &str = r#"
+target(name = "dep", driver = "recording")
+target(name = "cached_dep", driver = "bash", run = "echo d > $OUT", out = "d.txt")
+target(name = "entry_unique_name", driver = "bash", entrypoint = True,
+    deps = [":dep", ":cached_dep"],
+    run = 'echo ${endpoint:debug} > "$HEPH_TEST_OUT"',
+    endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 2345)})
+"#;
+    let seen: SeenBindings = Arc::default();
+    let build = |seen: &SeenBindings| {
+        let seen = Arc::clone(seen);
+        htestkit::WorkspaceBuilder::new()?
+            .with_provider(|init| {
+                Box::new(heph::pluginbuildfile::Provider::new(
+                    init.root.to_path_buf(),
+                    init.runtime.clone(),
+                    Arc::clone(&init.functions),
+                ))
+            })
+            .with_managed_driver(Box::new(
+                heph::pluginexec::Driver::new_bash().with_host_path(),
+            ))
+            .with_plugin("recording", move |_| {
+                Ok(
+                    heph::engine::PluginParts::default().with_driver(Box::new(RecordingDep {
+                        seen: Arc::clone(&seen),
+                    })),
+                )
+            })
+            .build()
+    };
+    let ws = build(&seen)?;
+    ws.write_build_file("p", BUILD);
+    let addr = "//p:entry_unique_name";
+    let before = def_hash(&ws.engine, addr).await?;
+    let (root, out) = (ws.dir.path(), ws.dir.path().join("out"));
+    let runs: [(&Ports, Option<&str>); 3] = [
+        (&[], None),
+        (&[("debug", 41234)], Some("a")),
+        (&[("debug", 41235)], Some("b")),
+    ];
+    for (ports, id) in runs {
+        let req = request(root, addr, &out, ports, id)?;
+        assert_eq!(
+            invoke(&ws.engine, req).await,
+            Ok(Exit::Code(0)),
+            "{ports:?} {id:?}"
+        );
+    }
+    assert_eq!(read(&out)?, "127.0.0.1:41235\n");
+    assert_eq!(def_hash(&ws.engine, addr).await?, before, "ports and IDs");
+
+    let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert!(!seen.is_empty(), "the dep ran");
+    for (who, b) in &seen {
+        assert_eq!(who, "//p:dep");
+        assert!(b.is_empty(), "the dep's run carries no binding: {b:?}");
+    }
+
+    let cache = haystack(&ws.engine.home.join("cache"))?;
+    let contains = |needle: &str| cache.windows(needle.len()).any(|w| w == needle.as_bytes());
+    assert!(contains("cached_dep"), "the scan sees cached addresses");
+    assert!(
+        !contains("entry_unique_name"),
+        "nothing of the entrypoint is cached"
+    );
+
+    // An edited default port and protocol, read by a fresh engine over the
+    // same root: the def hash does not move.
+    let edited = BUILD.replace(
+        r#"protocol = "delve", port = 2345"#,
+        r#"protocol = "gdb-remote", port = 2346"#,
+    );
+    assert_ne!(edited, BUILD);
+    let ws2 = build(&Arc::default())?;
+    ws2.write_build_file("p", BUILD);
+    assert_eq!(def_hash(&ws2.engine, addr).await?, before, "a fresh engine");
+    let ws3 = build(&Arc::default())?;
+    ws3.write_build_file("p", &edited);
+    assert_eq!(def_hash(&ws3.engine, addr).await?, before, "edited default");
+    Ok(())
+}
+
+/// As the tool starts, the run says what it bound (EP8): one
+/// `InvocationStart` event and the caller's start hook, carrying every
+/// endpoint in name order with its protocol and address, the invocation ID
+/// and its sandbox; without an ID, the random sandbox and no ID.
+#[tokio::test]
+async fn endpoint_start_line() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "ep", driver = "bash", entrypoint = True,
+    run = 'echo "${endpoint:debug} ${endpoint:dap}" > "$HEPH_TEST_OUT"',
+    endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 2345),
+                 "dap": heph.core.endpoint(protocol = "dap-x", port = 4711)})
+"#,
+    );
+    let (root, out) = (ws.dir.path(), ws.dir.path().join("out"));
+    let expected = vec![
+        BoundEndpoint {
+            name: "dap".into(),
+            protocol: "dap-x".into(),
+            address: "127.0.0.1:4711".into(),
+        },
+        BoundEndpoint {
+            name: "debug".into(),
+            protocol: "delve".into(),
+            address: "127.0.0.1:41234".into(),
+        },
+    ];
+    for id in [Some("vsc-7f3a"), None] {
+        let hooked: Arc<std::sync::Mutex<Vec<InvocationStarted>>> = Arc::default();
+        let req = request(root, "//p:ep", &out, &[("debug", 41234)], id)?.with_on_start(
+            InvocationStartHook::new({
+                let hooked = Arc::clone(&hooked);
+                move |s| {
+                    hooked
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(s.clone())
+                }
+            }),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let rs = ws.engine.new_state_with_events(false, Some(tx));
+        let outcome = Arc::clone(&ws.engine).invoke(rs, req).await?;
+        assert!(
+            matches!(outcome, InvokeOutcome::Exited(Exit::Code(0))),
+            "{outcome:?}"
+        );
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let BuildEventKind::InvocationStart {
+                addr,
+                endpoints,
+                invocation,
+                sandbox,
+            } = ev.kind
+            {
+                events.push((addr, endpoints, invocation, sandbox));
+            }
+        }
+        let hooked = hooked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let [started] = &hooked[..] else {
+            panic!("{id:?}: one start hook call, got {hooked:?}");
+        };
+        let [(addr, endpoints, invocation, sandbox)] = &events[..] else {
+            panic!("{id:?}: one start event, got {events:?}");
+        };
+        assert_eq!(addr, "//p:ep");
+        assert_eq!(endpoints, &expected);
+        assert_eq!(started.endpoints, expected);
+        assert_eq!(invocation.as_deref(), id);
+        assert_eq!(
+            started
+                .invocation
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            id
+        );
+        assert_eq!(
+            sandbox.as_deref(),
+            Some(&*started.sandbox.to_string_lossy())
+        );
+        let parent = ws.engine.home.join("sandbox/p/__invoke/ep");
+        match id {
+            Some(id) => assert_eq!(started.sandbox, parent.join(format!("id-{id}"))),
+            None => assert_eq!(started.sandbox.parent(), Some(&*parent)),
+        }
     }
     Ok(())
 }

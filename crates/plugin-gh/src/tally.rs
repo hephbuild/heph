@@ -627,6 +627,9 @@ impl Tally {
             // summary does not tally them.
             BuildEventKind::CodegenExcluded { .. } | BuildEventKind::CodegenImported { .. } => {}
 
+            // An entrypoint's start: CI's job summary covers builds.
+            BuildEventKind::InvocationStart { .. } => {}
+
             // A live gauge's sample; the summary is written once, at the end.
             BuildEventKind::PoolUsage { .. } => {}
 

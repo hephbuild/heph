@@ -96,6 +96,40 @@ pub struct InvokeRequest {
     /// This process's session, written into the ID's lock file for a
     /// refused second owner to name. Never reaches the tool.
     pub holder_session: Option<String>,
+    /// Told what the run bound right before the driver runs, beside the
+    /// [`InvocationStart`](hcore::events::BuildEventKind::InvocationStart)
+    /// event: where the CLI takes the lines it prints once its TUI is down.
+    pub on_start: Option<InvocationStartHook>,
+}
+
+/// What an invocation bound, as its tool is about to start: the typed form
+/// of the [`InvocationStart`](hcore::events::BuildEventKind::InvocationStart)
+/// event. Runtime-only (EP1): none of it reaches a hash or the target's
+/// identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvocationStarted {
+    /// Every declared endpoint, in name order, at the port this run bound.
+    pub endpoints: Vec<hcore::events::BoundEndpoint>,
+    /// `--invocation`'s ID, when the client named the sandbox.
+    pub invocation: Option<InvocationId>,
+    /// The invocation's sandbox as the tool sees it (FUSE's lower side when
+    /// FUSE is on).
+    pub sandbox: PathBuf,
+}
+
+/// [`InvokeRequest::on_start`]: called once, with what the run bound.
+pub struct InvocationStartHook(Box<dyn FnOnce(&InvocationStarted) + Send>);
+
+impl InvocationStartHook {
+    pub fn new(f: impl FnOnce(&InvocationStarted) + Send + 'static) -> Self {
+        Self(Box::new(f))
+    }
+}
+
+impl std::fmt::Debug for InvocationStartHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InvocationStartHook")
+    }
 }
 
 impl InvokeRequest {
@@ -119,11 +153,19 @@ impl InvokeRequest {
             endpoints: hplugin::driver::EndpointBinding::default(),
             invocation: None,
             holder_session: None,
+            on_start: None,
         }
     }
 
+    /// The ports the client chose (`--endpoint`). Every name must be
+    /// declared; an endpoint left out binds its declared default.
     pub fn with_endpoints(mut self, endpoints: hplugin::driver::EndpointBinding) -> Self {
         self.endpoints = endpoints;
+        self
+    }
+
+    pub fn with_on_start(mut self, on_start: InvocationStartHook) -> Self {
+        self.on_start = Some(on_start);
         self
     }
 
@@ -198,6 +240,8 @@ impl std::fmt::Debug for InvokeRequest {
             .field("handover", &self.handover.is_some())
             .field("on_exit", &self.on_exit.is_some())
             .field("invocation", &self.invocation)
+            .field("endpoints", &self.endpoints)
+            .field("on_start", &self.on_start.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -329,6 +373,49 @@ fn holder_clause(pid: Option<u32>, session: Option<&str>) -> String {
     }
 }
 
+/// The run's whole binding: the client's ports (`overrides`) over every
+/// declared endpoint's default. Refuses an override naming an endpoint the
+/// target does not declare (listing the ones it does), and two endpoints
+/// ending on one port, whether each got it by override or by default: one
+/// of the two binds would fail inside the target, after the build.
+fn bind_endpoints(
+    addr: &Addr,
+    overrides: &hplugin::driver::EndpointBinding,
+    declared: &[hplugin::provider::EndpointSpec],
+) -> anyhow::Result<hplugin::driver::EndpointBinding> {
+    for (name, port) in overrides.iter() {
+        if !declared.iter().any(|e| e.name == *name) {
+            anyhow::bail!(
+                "{addr}: --endpoint {name}={port} names an endpoint the target does not declare; \
+                 it declares {}",
+                crate::engine::result::declared_names(declared)
+            );
+        }
+    }
+    let binding = hplugin::driver::EndpointBinding::new(declared.iter().map(|e| {
+        (
+            e.name.clone(),
+            overrides.port(e.name.as_str()).unwrap_or(e.port),
+        )
+    }));
+    let how = |name: &str| match overrides.port(name) {
+        Some(_) => "by --endpoint",
+        None => "by default",
+    };
+    let mut by_port = std::collections::BTreeMap::new();
+    for (name, port) in binding.iter() {
+        if let Some(first) = by_port.insert(port, name) {
+            anyhow::bail!(
+                "{addr}: endpoints `{first}` ({}) and `{name}` ({}) would both bind port {port}; \
+                 give one of them another port with --endpoint <name>=<port>",
+                how(first.as_str()),
+                how(name.as_str()),
+            );
+        }
+    }
+    Ok(binding)
+}
+
 impl Engine {
     /// Whether `addr` is an entrypoint: its def's attribute. Resolves (parses)
     /// its def, which builds nothing.
@@ -428,6 +515,10 @@ impl Engine {
             }
             .into());
         }
+        // Before any dep builds: a mistyped `--endpoint` name or a port two
+        // endpoints would share is the caller's to fix, not a run's to fail.
+        let declared = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
+        let endpoints = bind_endpoints(addr, &req.endpoints, declared)?;
         // `<pkg>/__invoke/__target_x/` is also where the build sandbox of
         // `//<pkg>/__invoke:x` lives: an invocation must never land in it.
         if addr.name.starts_with(BUILD_SANDBOX_PREFIX) {
@@ -562,7 +653,7 @@ impl Engine {
                 &deferred_refs,
                 hplugin::driver::RuntimeValues {
                     allotment: Some(&allotment),
-                    endpoints: &req.endpoints,
+                    endpoints: &endpoints,
                 },
             )
             .await
@@ -670,6 +761,36 @@ impl Engine {
         // Before the run, as a build's is cleared when its next run starts.
         rs.clear_failure(&self.failure_slots, addr).await;
 
+        // What the run bound, said once before the driver runs (EP8): on the
+        // event stream for the session's record, and to the caller's hook for
+        // the lines it prints once its TUI is down.
+        let started = InvocationStarted {
+            // The binding's name order; it covers every declared endpoint.
+            endpoints: endpoints
+                .iter()
+                .map(|(name, port)| hcore::events::BoundEndpoint {
+                    name: name.to_string(),
+                    protocol: declared
+                        .iter()
+                        .find(|e| e.name == *name)
+                        .map(|e| e.protocol.to_string())
+                        .unwrap_or_default(),
+                    address: hplugin::driver::EndpointBinding::address(port),
+                })
+                .collect(),
+            invocation: req.invocation.clone(),
+            sandbox: self.sandbox_paths(sandbox.dir()).lower,
+        };
+        rs.emit(hcore::events::BuildEventKind::InvocationStart {
+            addr: addr.format(),
+            endpoints: started.endpoints.clone(),
+            invocation: started.invocation.as_ref().map(ToString::to_string),
+            sandbox: Some(started.sandbox.display().to_string()),
+        });
+        if let Some(on_start) = req.on_start {
+            (on_start.0)(&started);
+        }
+
         let ran = self
             .run_in_sandbox(
                 rs,
@@ -687,7 +808,7 @@ impl Engine {
                     shell: req.shell,
                     options,
                     allotment: Some(allotment),
-                    endpoints: req.endpoints,
+                    endpoints,
                     // An entrypoint's run is never logged (R22).
                     log: None,
                 },
