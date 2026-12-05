@@ -146,11 +146,16 @@ impl Engine {
         // Counted once the reservation is actually in hand.
         let _running = crate::engine::diag::RunningPermit::new();
         let allotment = allotment_of(&reservation, |pool| self.pools.unit(pool));
+        let no_endpoints = hplugin::driver::EndpointBinding::default();
         let deferred = Self::render_deferred(
             &def.target,
             &deferred_refs,
             &deferred_reads,
-            Some(&allotment),
+            hplugin::driver::RuntimeValues {
+                allotment: Some(&allotment),
+                // A build binds no endpoint (EP5).
+                endpoints: &no_endpoints,
+            },
         )
         .stage(Boundary::ResolveDeferred, addr)?;
 
@@ -288,6 +293,8 @@ impl Engine {
                             shell,
                             options: crate::engine::driver::RunOptions::default(),
                             allotment: Some(allotment),
+                            // A build binds no endpoint (EP5).
+                            endpoints: hplugin::driver::EndpointBinding::default(),
                             log: live.as_ref().map(|(log, _)| Arc::clone(log)),
                         },
                     )
@@ -744,6 +751,7 @@ impl Engine {
             shell,
             options,
             allotment,
+            endpoints,
             log,
         } = run;
         // N6/N9: only an entrypoint's run is ever sent anything but the
@@ -857,6 +865,7 @@ impl Engine {
                     req.deferred = deferred;
                     req.options = options;
                     req.allotment = allotment;
+                    req.endpoints = endpoints;
                     // A plain driver spawns straight from `run`; a managed
                     // one materializes first and its layer fires it.
                     if !driver.managed {
@@ -1348,6 +1357,10 @@ pub(crate) struct SandboxRun {
     /// What the run is told it may use (`RunRequest.allotment`): a build's
     /// reservation, an invocation's full cpu capacity.
     pub allotment: Option<hplugin::driver::Allotment>,
+    /// The ports the client bound for the target's endpoints
+    /// (`RunRequest.endpoints`): an invocation's alone, empty for every build
+    /// (EP5). Never hashed, never kept past the run.
+    pub endpoints: hplugin::driver::EndpointBinding,
     /// The run's live log, for a captured build run: its writers go into
     /// `RunRequest.stdout` / `stderr`, teed with the wrapper's sinks, and the
     /// driver is told `log_capture`. `None` for an invocation, a `--shell`
@@ -1931,6 +1944,7 @@ mod tests {
                 shell: false,
                 options: crate::engine::driver::RunOptions::default(),
                 allotment: None,
+                endpoints: hplugin::driver::EndpointBinding::default(),
                 log: None,
             };
             let _ran = engine

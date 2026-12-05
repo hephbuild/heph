@@ -82,6 +82,11 @@ pub struct InvokeRequest {
     /// wait was cancelled) is marked exited by the caller once `invoke`
     /// returns.
     pub on_exit: Option<ToolExited>,
+    /// The ports bound for the target's endpoints, by name: what
+    /// `${endpoint:<name>}` renders in this run. Rides on this run's
+    /// `RunRequest` alone (EP5), never on the request's shared state, so no
+    /// dep sees it.
+    pub endpoints: hplugin::driver::EndpointBinding,
 }
 
 impl InvokeRequest {
@@ -102,7 +107,13 @@ impl InvokeRequest {
             wrapper: None,
             handover: None,
             on_exit: None,
+            endpoints: hplugin::driver::EndpointBinding::default(),
         }
+    }
+
+    pub fn with_endpoints(mut self, endpoints: hplugin::driver::EndpointBinding) -> Self {
+        self.endpoints = endpoints;
+        self
     }
 
     pub fn with_on_exit(mut self, on_exit: ToolExited) -> Self {
@@ -462,7 +473,15 @@ impl Engine {
         );
         let deferred_refs = self.deferred_refs(&spec.spec, &spec.driver)?;
         let deferred = self
-            .resolve_deferred(rs, &target, &deferred_refs, Some(&allotment))
+            .resolve_deferred(
+                rs,
+                &target,
+                &deferred_refs,
+                hplugin::driver::RuntimeValues {
+                    allotment: Some(&allotment),
+                    endpoints: &req.endpoints,
+                },
+            )
             .await
             .stage(Boundary::ResolveDeferred, addr)?;
         let resolved_scratch = self
@@ -572,6 +591,7 @@ impl Engine {
                     shell: req.shell,
                     options,
                     allotment: Some(allotment),
+                    endpoints: req.endpoints,
                     // An entrypoint's run is never logged (R22).
                     log: None,
                 },

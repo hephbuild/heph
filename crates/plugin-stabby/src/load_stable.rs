@@ -1189,6 +1189,9 @@ impl StableRemoteManagedDriver {
                 .as_ref()
                 .map(convert::allotment_to_pb)
                 .unwrap_or_default(),
+            // `req.request.endpoints` is deliberately not sent (EP5, ED15):
+            // the host's managed layer completed every `${endpoint:…}` before
+            // this, so the plugin reads only finished values.
             cancel_key: Some(cancel_key.clone()),
             // Only when set: absent reads as `false` on the plugin's side.
             log_capture: req.request.log_capture.then_some(true),

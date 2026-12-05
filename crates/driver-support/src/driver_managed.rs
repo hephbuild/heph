@@ -425,7 +425,10 @@ fn complete_deferred(
     req: &mut RunRequest<'_, '_>,
     inputs: &[ManagedRunInput],
 ) -> anyhow::Result<()> {
-    let allotment = req.allotment.as_ref();
+    let runtime = hplugin::driver::RuntimeValues {
+        allotment: req.allotment.as_ref(),
+        endpoints: &req.endpoints,
+    };
     let addr = &req.target.addr;
     for (raw, slot) in req.deferred.iter_mut() {
         let DeferredValue::NeedsSandbox { reads, srcs } = slot else {
@@ -435,10 +438,11 @@ fn complete_deferred(
             raw,
             hcore::template::DEFERRED_KINDS,
             |r| -> anyhow::Result<String> {
-                // Not an address: this run's allotment, the same one the host
-                // substitutes into a field that needs no sandbox.
-                if r.kind == Some(hcore::template::RESOURCE_KIND) {
-                    return hplugin::driver::Allotment::reference(allotment, r, addr);
+                // Not an address: this run's allotment or endpoint binding,
+                // through the one resolver the host substitutes a field that
+                // needs no sandbox with (ED15).
+                if let Some(v) = runtime.resolve(r, addr)? {
+                    return Ok(v);
                 }
                 // The host keyed both maps by the address exactly as the author
                 // wrote it, so no re-parse and no normalization happens here.
@@ -2261,6 +2265,52 @@ mod source_map_tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// ED15, the driver side of `endpoint_mixed_with_src_completes`: a field
+    /// naming both a `${src:}` and a `${endpoint:}` is finished here, from the
+    /// binding on the run's own request; with no port bound, it fails naming
+    /// the endpoint rather than leaving the reference as text.
+    #[test]
+    fn endpoint_mixed_with_src_completes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = listed_input(dir.path(), "option|src|run", "//t:tool", "/ws/t/tool\n");
+        let target = hplugin::driver::targetdef::TargetDef::default();
+        let id = "t".to_string();
+        let raw = "${src://t:tool} --listen=${endpoint:debug} ${endpoint:debug:-x}";
+        let pending = || DeferredValue::NeedsSandbox {
+            reads: BTreeMap::new(),
+            srcs: BTreeMap::from([("//t:tool".to_string(), "option|src|run".to_string())]),
+        };
+        let name = hmodel::endpoint::EndpointName::new("debug").expect("name");
+        let port = std::num::NonZeroU16::new(41234).expect("port");
+
+        let mut req = RunRequest::new(&id, &target, dir.path());
+        req.allotment = Some(hplugin::driver::Allotment::default());
+        req.endpoints = hplugin::driver::EndpointBinding::new([(name, port)]);
+        req.deferred.insert(raw.to_string(), pending());
+        complete_deferred(&mut req, std::slice::from_ref(&tool)).expect("complete");
+        match req.deferred.get(raw) {
+            Some(DeferredValue::Ready(v)) => {
+                assert_eq!(
+                    v,
+                    "/ws/t/tool --listen=127.0.0.1:41234 ${endpoint:debug:-x}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let mut unbound = RunRequest::new(&id, &target, dir.path());
+        unbound.allotment = Some(hplugin::driver::Allotment::default());
+        unbound.deferred.insert(raw.to_string(), pending());
+        let err = format!(
+            "{:#}",
+            complete_deferred(&mut unbound, &[tool]).expect_err("no binding")
+        );
+        assert!(
+            err.contains("${endpoint:debug}") && err.contains("bound no port"),
+            "{err}"
+        );
     }
 
     /// `single_dep_file` finds the Dep input of its origin only, and the one

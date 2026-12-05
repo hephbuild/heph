@@ -117,6 +117,16 @@ pub use hcore::template::SRC_KIND as SRC;
 /// run from the allotment of the run that reads it.
 pub use hcore::template::RESOURCE_KIND as RESOURCE;
 
+/// The address an invocation's client bound for a declared endpoint
+/// (`${endpoint:debug}` = `127.0.0.1:<port>`).
+///
+/// Like [`RESOURCE`], names no producer, so no edge and nothing in `hashin`:
+/// the def hash covers the reference text, never the port (EP1). Substituted
+/// at run from the run's own [`EndpointBinding`](hplugin::driver::EndpointBinding).
+pub use hcore::template::ENDPOINT_KIND as ENDPOINT;
+
+pub use hplugin::driver::RuntimeRef;
+
 /// The largest a deferred value may be.
 ///
 /// A value is one line — a role ARN, an image tag, a registry host. The cap is
@@ -160,6 +170,9 @@ pub struct DeferredRef {
     pub raw: String,
     /// The producers this text names, in order of appearance.
     pub producers: Vec<Producer>,
+    /// The runtime values this text names (`${resource:…}`, `${endpoint:…}`),
+    /// typed, in order of appearance: what the link-time checks read (ED16).
+    pub runtime: Vec<RuntimeRef>,
     /// Where in the config it was found, e.g. `sources[0].present.env.AWS_ROLE_ARN`.
     /// Diagnostics only: it is what makes `heph inspect deps` able to say *which
     /// field* wanted an edge.
@@ -182,13 +195,32 @@ pub fn has_runtime_read(refs: &[DeferredRef]) -> bool {
         .any(|p| p.kind == RUNTIME_READ)
 }
 
-/// Refuse a `${runtime_read://…}` among a credential declaration's references.
+/// Refuse what a credential declaration may not reference: a
+/// `${runtime_read://…}` or a `${endpoint:…}`.
 ///
 /// What a credential presents selects what its consumer may reach, and a
 /// runtime read is kept out of the cache key: a label, never a selector. The
 /// credential plugin refuses one in a presentation at parse; this is the
 /// host's own check, so a declaration from any plugin is held to it.
-pub fn refuse_runtime_read_in_credential(refs: &[DeferredRef], cred: &Addr) -> anyhow::Result<()> {
+///
+/// An endpoint (EP2) is bound for one invocation of the target that declares
+/// it, and a credential is acquired for whoever consumes it.
+pub fn refuse_in_credential(refs: &[DeferredRef], cred: &Addr) -> anyhow::Result<()> {
+    if let Some((r, name)) = refs.iter().find_map(|r| {
+        r.runtime.iter().find_map(|rr| match rr {
+            RuntimeRef::Endpoint(name) => Some((r, name)),
+            RuntimeRef::Resource(_) => None,
+        })
+    }) {
+        anyhow::bail!(
+            "credential {cred}: `{}` in `{}` — a credential refuses `${{endpoint:{name}}}`. An \
+             endpoint is bound for one invocation of the target that declares it, and a \
+             credential is acquired for whoever consumes it: move the reference into the \
+             entrypoint's own config",
+            r.raw,
+            r.path
+        );
+    }
     if let Some(r) = refs
         .iter()
         .find(|r| r.producers.iter().any(|p| p.kind == RUNTIME_READ))
@@ -302,7 +334,7 @@ fn parse_refs(s: &str, pkg: &PkgBuf, path: &str) -> anyhow::Result<Option<Deferr
         return Ok(None);
     }
     let mut producers = Vec::new();
-    let mut names_resource = false;
+    let mut runtime = Vec::new();
     for piece in hcore::template::parse(s).with_context(|| format!("in `{path}`"))? {
         let hcore::template::Piece::Ref(r) = piece else {
             continue;
@@ -313,18 +345,20 @@ fn parse_refs(s: &str, pkg: &PkgBuf, path: &str) -> anyhow::Result<Option<Deferr
         if !hcore::template::claims(r.kind, r.arg, hcore::template::DEFERRED_KINDS) {
             continue;
         }
+        // A value only the run knows — its allotment, its endpoint binding:
+        // no producer, so no edge. Accepted in every deferrable field and
+        // recorded typed, so the link-time checks read one list: whether a
+        // `${resource:…}` names a pool the target reserves
+        // (`validate_resource_refs`), whether a `${endpoint:…}` names a
+        // declared endpoint. A claimed `${endpoint:}` that is no name is
+        // refused here.
+        if let Some(rr) = RuntimeRef::parse(&r).with_context(|| format!("in `{path}`"))? {
+            runtime.push(rr);
+            continue;
+        }
         let kind = match r.kind {
             Some(SRC) => SRC,
             Some(RUNTIME_READ) => RUNTIME_READ,
-            // The run's allotment: no producer, so no edge. Accepted in every
-            // deferrable field; whether it names a pool the target reserves is
-            // checked at link against the engine's pools
-            // (`validate_resource_refs`), and a name that is no pool is left
-            // as written at run.
-            Some(RESOURCE) => {
-                names_resource = true;
-                continue;
-            }
             _ => READ,
         };
         // `TargetAddr::parse`, not a bare address parse: `|group` and `[filters]`
@@ -338,12 +372,13 @@ fn parse_refs(s: &str, pkg: &PkgBuf, path: &str) -> anyhow::Result<Option<Deferr
         })?;
         producers.push(Producer { kind, addr });
     }
-    if producers.is_empty() && !names_resource {
+    if producers.is_empty() && runtime.is_empty() {
         return Ok(None);
     }
     Ok(Some(DeferredRef {
         raw: s.to_string(),
         producers,
+        runtime,
         path: path.to_string(),
     }))
 }
@@ -506,10 +541,10 @@ impl Engine {
         rs: &Arc<RequestState>,
         def: &TargetDef,
         refs: &[DeferredRef],
-        allotment: Option<&hplugin::driver::Allotment>,
+        runtime: hplugin::driver::RuntimeValues<'_>,
     ) -> anyhow::Result<BTreeMap<String, DeferredValue>> {
         let by_addr = self.read_deferred(rs, def, refs).await?;
-        Self::render_deferred(def, refs, &by_addr, allotment)
+        Self::render_deferred(def, refs, &by_addr, runtime)
     }
 
     /// The bytes every `${read://…}` on a def names, keyed by address.
@@ -532,13 +567,16 @@ impl Engine {
     ///
     /// The half of resolution that needs the run's allotment, so `execute`
     /// calls it once the reservation is in hand. One pass per field over the
-    /// author's text: a field mixing `${read://…}` and `${resource:…}` is
-    /// substituted at once, and a producer's bytes are never re-scanned.
+    /// author's text: a field mixing `${read://…}`, `${resource:…}` and
+    /// `${endpoint:…}` is substituted at once, and a producer's bytes are
+    /// never re-scanned. The runtime kinds go through the one resolver
+    /// ([`RuntimeValues`](hplugin::driver::RuntimeValues)), the same the
+    /// managed layer finishes a `${src:}` field with.
     pub(crate) fn render_deferred(
         def: &TargetDef,
         refs: &[DeferredRef],
         by_addr: &BTreeMap<String, String>,
-        allotment: Option<&hplugin::driver::Allotment>,
+        runtime: hplugin::driver::RuntimeValues<'_>,
     ) -> anyhow::Result<BTreeMap<String, DeferredValue>> {
         let mut values: BTreeMap<String, DeferredValue> = BTreeMap::new();
         for r in refs {
@@ -589,9 +627,11 @@ impl Engine {
             // point — a field naming one took the branch above.
             let rendered =
                 hcore::template::substitute(&r.raw, hcore::template::DEFERRED_KINDS, |t| {
-                    if t.kind == Some(RESOURCE) {
-                        return hplugin::driver::Allotment::reference(allotment, t, &def.addr)
-                            .with_context(|| format!("`{}` in `{}`", r.raw, r.path));
+                    if let Some(v) = runtime
+                        .resolve(t, &def.addr)
+                        .with_context(|| format!("`{}` in `{}`", r.raw, r.path))?
+                    {
+                        return Ok(v);
                     }
                     let addr = TargetAddr::parse(t.arg, &def.addr.package)?;
                     by_addr
@@ -1235,7 +1275,7 @@ mod tests {
             ("//c:cfg".to_string(), "on".to_string()),
         ]);
         let cpu = Allotment::new([("cpu".to_string(), "4".to_string())]);
-        let out = Engine::render_deferred(&def, &refs, &by_addr, Some(&cpu)).expect("render");
+        let out = Engine::render_deferred(&def, &refs, &by_addr, rt(Some(&cpu))).expect("render");
 
         match out.get(no_src) {
             Some(DeferredValue::Ready(v)) => assert_eq!(v, "1.2.3 on -j4"),
@@ -1467,7 +1507,7 @@ mod tests {
             ("cpu".to_string(), "3".to_string()),
             ("memory".to_string(), "4096".to_string()),
         ]);
-        let out = Engine::render_deferred(&def, &refs, &by_addr, Some(&three)).expect("render");
+        let out = Engine::render_deferred(&def, &refs, &by_addr, rt(Some(&three))).expect("render");
         let ready = |k: &str| match out.get(k) {
             Some(DeferredValue::Ready(v)) => v.clone(),
             other => panic!("{k}: {other:?}"),
@@ -1483,13 +1523,94 @@ mod tests {
         // A pool the run was granted none of is left as written (the link
         // check refuses it for a known pool before any run).
         let no_mem = Allotment::new([("cpu".to_string(), "1".to_string())]);
-        let out = Engine::render_deferred(&def, &refs, &by_addr, Some(&no_mem)).expect("render");
+        let out =
+            Engine::render_deferred(&def, &refs, &by_addr, rt(Some(&no_mem))).expect("render");
         assert!(
             matches!(out.get("${resource:memory}"), Some(DeferredValue::Ready(v)) if v == "${resource:memory}")
         );
 
         // No allotment at all: heph's bug, said so.
-        let err = Engine::render_deferred(&def, &refs, &by_addr, None).expect_err("no allotment");
+        let err =
+            Engine::render_deferred(&def, &refs, &by_addr, rt(None)).expect_err("no allotment");
         assert!(format!("{err:#}").contains("bug in heph"), "{err:#}");
+    }
+
+    static NO_ENDPOINTS: std::sync::LazyLock<hplugin::driver::EndpointBinding> =
+        std::sync::LazyLock::new(Default::default);
+
+    fn rt(allotment: Option<&hplugin::driver::Allotment>) -> hplugin::driver::RuntimeValues<'_> {
+        hplugin::driver::RuntimeValues {
+            allotment,
+            endpoints: &NO_ENDPOINTS,
+        }
+    }
+
+    /// `${endpoint:…}` is a typed runtime ref with no edge, rendered from the
+    /// run's own binding as `127.0.0.1:<port>`; a field that also names a
+    /// `${src:}` is handed on whole; with no port bound the render fails
+    /// naming the endpoint; a claimed spelling that is no name is refused by
+    /// the walk.
+    #[test]
+    fn an_endpoint_reference_is_typed_and_renders_from_the_binding() {
+        use hplugin::driver::{Allotment, EndpointBinding, RuntimeValues};
+        let def = TargetDef {
+            addr: hmodel::htaddr::parse_addr("//p:t").expect("addr"),
+            ..Default::default()
+        };
+        let run = "dlv --listen=${endpoint:debug} -j${resource:cpu} ${endpoint:x:-1}";
+        let mixed = "${src://t:tool} ${endpoint:debug}";
+        let refs = collect(&cfg(&[("a", s(run)), ("b", s(mixed))]), &pkg()).expect("collect");
+        let debug = hmodel::endpoint::EndpointName::new("debug").expect("name");
+        let by_raw = |raw: &str| refs.iter().find(|r| r.raw == raw).expect(raw);
+        assert_eq!(
+            by_raw(run).runtime,
+            [
+                RuntimeRef::Endpoint(debug.clone()),
+                RuntimeRef::Resource(hplugin::provider::PoolName::cpu()),
+            ]
+        );
+        assert!(by_raw(run).producers.is_empty());
+        assert_eq!(inputs_for(&refs).len(), 1, "only the ${{src:}} is an edge");
+
+        let cpu = Allotment::new([("cpu".to_string(), "2".to_string())]);
+        let ports =
+            EndpointBinding::new([(debug, std::num::NonZeroU16::new(41234).expect("port"))]);
+        let runtime = RuntimeValues {
+            allotment: Some(&cpu),
+            endpoints: &ports,
+        };
+        let out = Engine::render_deferred(&def, &refs, &BTreeMap::new(), runtime).expect("render");
+        assert!(
+            matches!(out.get(run), Some(DeferredValue::Ready(v))
+                if v == "dlv --listen=127.0.0.1:41234 -j2 ${endpoint:x:-1}"),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out.get(mixed), Some(DeferredValue::NeedsSandbox { .. })),
+            "{out:?}"
+        );
+
+        let err = Engine::render_deferred(&def, &refs, &BTreeMap::new(), rt(Some(&cpu)))
+            .expect_err("unbound");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("`${endpoint:debug}`") && msg.contains("bound no port"),
+            "{msg}"
+        );
+
+        for typo in ["${endpoint:}", "--listen=${endpoint:dëbug}"] {
+            let err = collect(&cfg(&[("a", s(typo))]), &pkg()).expect_err(typo);
+            assert!(
+                format!("{err:#}").contains("is not an endpoint name"),
+                "{typo}: {err:#}"
+            );
+        }
+        // A credential declaration refuses one (EP2).
+        let cred = hmodel::htaddr::parse_addr("//auth:c").expect("addr");
+        let err = refuse_in_credential(&refs, &cred).expect_err("credential");
+        assert!(
+            format!("{err:#}").contains("refuses `${endpoint:debug}`"),
+            "{err:#}"
+        );
     }
 }

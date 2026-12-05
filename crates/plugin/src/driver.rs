@@ -2214,6 +2214,144 @@ impl Allotment {
     }
 }
 
+/// The ports an invocation's client bound for the target's endpoints, by
+/// name: what `${endpoint:<name>}` renders, as `127.0.0.1:<port>`.
+///
+/// Lives for one run of one target (EP5): it rides on that run's
+/// [`RunRequest::endpoints`] and nowhere else — never on a request's shared
+/// state, so a dep never inherits it; never persisted, cached or hashed. A
+/// build's run carries an empty one. The host completes every reference to it
+/// (the engine's config pass, the managed layer's `${src:}` pass), so it never
+/// crosses the plugin seam.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointBinding(
+    std::collections::BTreeMap<hmodel::endpoint::EndpointName, std::num::NonZeroU16>,
+);
+
+impl EndpointBinding {
+    /// From `(name, port)` pairs; a later pair for one name replaces an
+    /// earlier one.
+    pub fn new(
+        ports: impl IntoIterator<Item = (hmodel::endpoint::EndpointName, std::num::NonZeroU16)>,
+    ) -> Self {
+        Self(ports.into_iter().collect())
+    }
+
+    /// Bind `name` to `port`, returning the port it was bound to before.
+    pub fn insert(
+        &mut self,
+        name: hmodel::endpoint::EndpointName,
+        port: std::num::NonZeroU16,
+    ) -> Option<std::num::NonZeroU16> {
+        self.0.insert(name, port)
+    }
+
+    /// The port bound for `name`, `None` when none is.
+    pub fn port(&self, name: &str) -> Option<std::num::NonZeroU16> {
+        self.0.get(name).copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every bound endpoint and its port, in name order.
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = (&hmodel::endpoint::EndpointName, std::num::NonZeroU16)> {
+        self.0.iter().map(|(k, v)| (k, *v))
+    }
+
+    /// What `${endpoint:<name>}` renders for `port` (ED10): IPv4 loopback,
+    /// the one address form.
+    pub fn address(port: std::num::NonZeroU16) -> String {
+        format!("127.0.0.1:{port}")
+    }
+}
+
+/// A claimed reference whose value only the run knows, typed: what the
+/// engine's walk records on a def and what the runtime resolver matches on.
+/// Every match on it is exhaustive, so a kind added here is handled by every
+/// site that reads one, or the build breaks.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuntimeRef {
+    /// `${resource:<pool>}`: a share of the run's [`Allotment`].
+    Resource(crate::provider::PoolName),
+    /// `${endpoint:<name>}`: the address the run's client bound
+    /// ([`EndpointBinding`]).
+    Endpoint(hmodel::endpoint::EndpointName),
+}
+
+impl RuntimeRef {
+    /// The runtime reference `r` is, `None` when it names a target (or is not
+    /// heph's at all). A claimed `${endpoint:…}` that is no name
+    /// (`${endpoint:}`) is an error here, so it is refused rather than run as
+    /// text.
+    pub fn parse(r: &hcore::template::Ref<'_>) -> anyhow::Result<Option<Self>> {
+        use hcore::template::{ENDPOINT_KIND, RESOURCE_KIND, RUNTIME_KINDS, claims};
+        if !claims(r.kind, r.arg, RUNTIME_KINDS) {
+            return Ok(None);
+        }
+        Ok(Some(match r.kind {
+            Some(RESOURCE_KIND) => Self::Resource(crate::provider::PoolName::try_from(r.arg)?),
+            Some(ENDPOINT_KIND) => Self::Endpoint(hcore::template::endpoint_name(r)?),
+            other => anyhow::bail!(
+                "`{}`: the runtime kind {other:?} has no typed form — a bug in heph",
+                r.raw
+            ),
+        }))
+    }
+}
+
+/// What one run substitutes its [`RuntimeRef`]s from: its allotment and its
+/// endpoint binding.
+///
+/// The one runtime resolver (ED15), for every site that substitutes a
+/// runtime reference: the engine's config pass for a field it can finish, and
+/// the managed layer's pass for a field that also names a `${src:…}`. Two
+/// resolvers would be two answers to what `${endpoint:debug}` means.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeValues<'a> {
+    /// `None`: the run was told no allotment, which only a heph bug produces.
+    pub allotment: Option<&'a Allotment>,
+    pub endpoints: &'a EndpointBinding,
+}
+
+impl<'a> RuntimeValues<'a> {
+    /// The values `req` carries.
+    pub fn of(req: &'a RunRequest<'_, '_>) -> Self {
+        Self {
+            allotment: req.allotment.as_ref(),
+            endpoints: &req.endpoints,
+        }
+    }
+
+    /// The value of `r` for the run `target`, `None` when `r` is no runtime
+    /// reference (it names a target, which the caller resolves).
+    pub fn resolve(
+        &self,
+        r: &hcore::template::Ref<'_>,
+        target: &impl std::fmt::Display,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(rr) = RuntimeRef::parse(r)? else {
+            return Ok(None);
+        };
+        Ok(Some(match rr {
+            RuntimeRef::Resource(_) => Allotment::reference(self.allotment, r, target)?,
+            RuntimeRef::Endpoint(name) => match self.endpoints.port(name.as_str()) {
+                Some(port) => EndpointBinding::address(port),
+                None => anyhow::bail!(
+                    "{target}: `{}` names the endpoint `{name}`, and this run bound no port for \
+                     it. An endpoint is bound only for an invocation of a target that declares \
+                     it (`endpoints = {{\"{name}\": heph.core.endpoint(...)}}`, then `heph run \
+                     --endpoint {name}=<port>`); a build has none",
+                    r.raw
+                ),
+            },
+        }))
+    }
+}
+
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
@@ -2635,6 +2773,12 @@ pub struct RunRequest<'a, 'io> {
     /// Crosses the plugin seam as
     /// `ManagedRunRequest.allotment` (since 0.17.4).
     pub allotment: Option<Allotment>,
+    /// The ports this run's client bound for the target's endpoints
+    /// (`${endpoint:<name>}`). Empty on every build; set only for an
+    /// entrypoint's invocation (EP5). Never hashed. In-process only: the host
+    /// completes every reference to it before the run crosses the plugin
+    /// seam, so it is never sent.
+    pub endpoints: EndpointBinding,
     /// The clock the target's `timeout` runs on, for a driver that
     /// [arms it](Driver::arms_run_clock). Inert (the default) for every other
     /// run: a target with no timeout, a `--shell`, a driver that does not arm
@@ -3146,6 +3290,7 @@ impl<'a, 'io> RunRequest<'a, 'io> {
             options: RunOptions::default(),
             winsize: None,
             allotment: None,
+            endpoints: EndpointBinding::default(),
             clock: RunClock::default(),
             log_capture: false,
         }
@@ -3175,6 +3320,7 @@ impl<'a, 'io> RunRequest<'a, 'io> {
             options: self.options,
             winsize: self.winsize,
             allotment: self.allotment,
+            endpoints: self.endpoints,
             clock: self.clock,
             log_capture: self.log_capture,
         }

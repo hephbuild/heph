@@ -4962,29 +4962,26 @@ impl Engine {
     /// a miss; here it fails on every path, a cache hit and `heph validate`
     /// included.
     ///
-    /// `refs` are `(path, text)` pairs: the config's references
-    /// ([`deferred_refs`](Self::deferred_refs)). A dependency's transitive env
-    /// takes no reference at all; the driver refuses one in `apply_transitive`.
-    pub(crate) fn validate_resource_refs<'a>(
+    /// `refs` are the config's references
+    /// ([`deferred_refs`](Self::deferred_refs)), whose typed runtime refs this
+    /// reads. A dependency's transitive env takes no reference at all; the
+    /// driver refuses one in `apply_transitive`.
+    pub(crate) fn validate_resource_refs(
         &self,
         addr: &Addr,
-        refs: impl IntoIterator<Item = (&'a str, &'a str)>,
+        refs: &[crate::engine::deferred::DeferredRef],
         demand: &hplugin::driver::Demand,
     ) -> anyhow::Result<()> {
-        for (path, raw) in refs {
-            // Already tokenized once by the collector; a parse failure here
-            // cannot happen for a config ref.
-            let Ok(pieces) = hcore::template::parse(raw) else {
-                continue;
-            };
-            for p in &pieces {
-                let hcore::template::Piece::Ref(t) = p else {
-                    continue;
+        use crate::engine::deferred::RuntimeRef;
+        for r in refs {
+            let path = r.path.as_str();
+            for rr in &r.runtime {
+                let pool = match rr {
+                    RuntimeRef::Resource(pool) => pool.as_str(),
+                    // Checked against the target's declared endpoints, not
+                    // its pools.
+                    RuntimeRef::Endpoint(_) => continue,
                 };
-                if !hcore::template::claims(t.kind, t.arg, &[crate::engine::deferred::RESOURCE]) {
-                    continue;
-                }
-                let pool = t.arg;
                 if crate::engine::resource_pool::is_engine_owned(pool) {
                     anyhow::bail!(
                         "{addr}: `{path}` reads ${{resource:{pool}}}, but a target cannot read \
@@ -7855,13 +7852,7 @@ impl Engine {
         // Same seam for `resources`: a pool the engine does not have fails at
         // definition time, on every path, and so in `heph validate`.
         def.demand = self.validate_resources(addr, &def.resources)?;
-        self.validate_resource_refs(
-            addr,
-            deferred_refs
-                .iter()
-                .map(|r| (r.path.as_str(), r.raw.as_str())),
-            &def.demand,
-        )?;
+        self.validate_resource_refs(addr, &deferred_refs, &def.demand)?;
 
         Ok(Arc::new(ExtendedTargetDef {
             target_def: Arc::new(def),

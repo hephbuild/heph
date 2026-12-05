@@ -822,7 +822,7 @@ impl Engine {
             let def = parse_declaration(&spec)
                 .with_context(|| format!("{consumer} references credential {addr}"))?;
             let deferred = self.deferred_refs(&spec, &spec.driver)?;
-            crate::engine::deferred::refuse_runtime_read_in_credential(&deferred, &addr)?;
+            crate::engine::deferred::refuse_in_credential(&deferred, &addr)?;
             resolved.push(ResolvedCredential {
                 addr,
                 def,
@@ -1641,7 +1641,7 @@ impl Engine {
             let dir = presented.add_under(self.credential_store().root())?;
             // A source credential's own declaration may name deferred values too.
             let cred_refs = self.deferred_refs(&cred_spec, &cred_spec.driver)?;
-            crate::engine::deferred::refuse_runtime_read_in_credential(&cred_refs, &cred_addr)?;
+            crate::engine::deferred::refuse_in_credential(&cred_refs, &cred_addr)?;
             let values = self.deferred_values(rs, &cred_refs, &cred_addr).await?;
             source_mounts.push(
                 self.present_material(&cred_addr, present, &acquired, &dir, &values)
