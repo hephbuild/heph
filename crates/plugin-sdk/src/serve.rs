@@ -901,6 +901,23 @@ fn provider_state_schema(label: &SeamLabel, provider: &Arc<dyn Provider>) -> SVe
     }
 }
 
+fn provider_address_args(label: &SeamLabel, provider: &Arc<dyn Provider>) -> SVec<u8> {
+    // Empty SVec == none. A panic answers none too, after logging it: every
+    // address arg of the provider's targets is then refused at `get`, which
+    // says what was refused.
+    match seam_panic::catch(|| provider.address_args()) {
+        Ok(args) if args.is_empty() => SVec::new(),
+        Ok(args) => encode_svec(&pb::StringSet {
+            values: args,
+            ..Default::default()
+        }),
+        Err(msg) => {
+            log_meta_panic(label, "address_args", &msg);
+            SVec::new()
+        }
+    }
+}
+
 /// A plugin's functions as the ABI carries them: one [`NamedFunction`] per
 /// function (its metadata as protobuf `pb::FunctionDef` bytes) and the one
 /// [`DynPluginFunctions`] handle they are all called through — `None` when the
@@ -1009,6 +1026,9 @@ impl StableMeta for StableProviderImpl {
             Some(pb::ProviderMethod::Config) => provider_config(&self.label, &self.provider),
             Some(pb::ProviderMethod::StateSchema) => {
                 provider_state_schema(&self.label, &self.provider)
+            }
+            Some(pb::ProviderMethod::AddressArgs) => {
+                provider_address_args(&self.label, &self.provider)
             }
             // Unknown sync metadatum: empty == "none", never a hard failure.
             _ => SVec::new(),
@@ -3561,6 +3581,28 @@ mod tests {
                 }],
             })
         }
+        fn address_args(&self) -> Vec<String> {
+            vec!["v".into(), "f".into()]
+        }
+    }
+
+    /// A provider's address args reach the host as it declared them, and a
+    /// provider that declares none answers none.
+    #[test]
+    fn address_args_cross_the_seam() {
+        use hplugin_stabby::load_stable::StableRemoteProvider;
+        let host = StableRemoteProvider::new(
+            make_dyn_plugin_provider("args", Arc::new(FnProvider)),
+            "args",
+        )
+        .expect("load");
+        assert_eq!(host.address_args(), ["v", "f"]);
+        let none = StableRemoteProvider::new(
+            make_dyn_plugin_provider("none", Arc::new(CycleProvider)),
+            "none",
+        )
+        .expect("load");
+        assert!(none.address_args().is_empty());
     }
 
     // The additive-compat contract: a dispatch method id this plugin does not

@@ -26,6 +26,11 @@ pub const BASE_ARG: &str = "_base";
 /// Addr arg naming providers to skip when resolving the query (`;`-separated).
 pub const EXCLUDE_PROVIDER_ARG: &str = "exclude_provider";
 
+/// Addr arg the engine stamps on a query input: the dependent's frozen hash,
+/// so each dependent gets its own query address. Identity only; `get` never
+/// reads it.
+pub const ORIGIN_ARG: &str = "_origin";
+
 /// `exclude_provider` sentinel that opts OUT of the engine's automatic
 /// exclusion of the requesting target's own provider, letting a query enumerate
 /// sibling targets from that same provider — e.g. a BUILD-file `query()` that
@@ -106,6 +111,14 @@ impl EProvider for Provider {
         Ok(ConfigResponse {
             name: "query".to_string(),
         })
+    }
+
+    /// [`query_addr`]'s args, and `_origin`, which the engine stamps on a
+    /// query input so each dependent resolves its own query.
+    fn address_args(&self) -> Vec<String> {
+        [EXPR_ARG, BASE_ARG, EXCLUDE_PROVIDER_ARG, ORIGIN_ARG]
+            .map(str::to_owned)
+            .into()
     }
 
     fn list<'a>(

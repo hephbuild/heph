@@ -105,6 +105,19 @@ impl EProvider for Provider {
         })
     }
 
+    /// Every arg its targets' addresses carry: each is an address this
+    /// provider lists as its own.
+    fn address_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = self
+            .targets
+            .iter()
+            .flat_map(|t| t.addr.args.keys().cloned())
+            .collect();
+        args.sort_unstable();
+        args.dedup();
+        args
+    }
+
     fn list<'a>(
         &'a self,
         req: ListRequest,

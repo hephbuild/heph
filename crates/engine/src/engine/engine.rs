@@ -724,6 +724,9 @@ fn sweep_stale_sandboxfuse_dirs(home: &Path) {
 pub struct Provider {
     pub name: String,
     pub provider: Box<dyn SDKProvider>,
+    /// [`SDKProvider::address_args`], read once at registration: sorted and
+    /// deduplicated. `get` refuses any other arg a target does not declare.
+    pub address_args: Box<[Box<str>]>,
 }
 
 pub struct Driver {
@@ -1379,9 +1382,17 @@ impl Engine {
                     .config(provider::ConfigRequest {})
                     .with_context(|| format!("reading the provider config of plugin {name:?}"))?
                     .name;
+                let mut address_args: Vec<Box<str>> = provider
+                    .address_args()
+                    .into_iter()
+                    .map(String::into_boxed_str)
+                    .collect();
+                address_args.sort_unstable();
+                address_args.dedup();
                 Some(Arc::new(Provider {
                     name: resolve_component_name(name, &local, "provider")?,
                     provider,
+                    address_args: address_args.into_boxed_slice(),
                 }))
             }
             None => None,

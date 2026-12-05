@@ -146,6 +146,11 @@ impl EProvider for Provider {
         })
     }
 
+    /// The probe's `builder`, naming the buildx builder it asks.
+    fn address_args(&self) -> Vec<String> {
+        vec![BUILDER_ARG.to_owned()]
+    }
+
     fn list<'a>(
         &'a self,
         _req: ListRequest,

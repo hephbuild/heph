@@ -604,6 +604,21 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The address args this provider gives its own targets: the keys that
+    /// name *which* of its targets an address means (plugin-go's `v`, fs's
+    /// `f`), read by its `get` rather than bound by a caller. Read once, when
+    /// the provider is registered.
+    ///
+    /// The engine checks every address against it at `get`, for every
+    /// provider: an arg is accepted only when it is one of these, an arg the
+    /// target is listed with ([`TargetMeta::listed_args`]), or a param the
+    /// target declares. Anything else is refused, typed, naming what is
+    /// accepted. Default: none, so a provider's targets take only their
+    /// params.
+    fn address_args(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Optional, on the error path only: an index of the workspace-relative
     /// source `file` that finds an option inside a call this provider
     /// reported as a [`SpecSource`] ([`SourceIndex::locate`]). The engine
