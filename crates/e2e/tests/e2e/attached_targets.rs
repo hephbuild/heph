@@ -440,8 +440,9 @@ async fn outcome(e: &Arc<Engine>, addr: &str) -> anyhow::Result<CacheOutcomeKind
         .ok_or_else(|| anyhow::anyhow!("no cache outcome for {addr}"))
 }
 
-/// Editing a doc, an attach, an endpoint, or an unused
-/// param declaration moves neither the def hash nor the cache hit (I1).
+/// Editing a doc, an attach, or an unused param declaration moves neither
+/// the def hash nor the cache hit (I1). Endpoints are an entrypoint's alone,
+/// never cached: `endpoint_never_hashed` covers them.
 #[tokio::test]
 async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -460,7 +461,6 @@ async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
     for extra in [
         r#", doc = "Second\n\nA body.""#,
         r#", attach = ["x.txt", heph.core.attach("x.txt", line = 1)]"#,
-        r#", endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 2345)}"#,
         r#", params = {"unused": heph.core.param(default = "u")}"#,
     ] {
         ws.write_build_file("p", &build(extra));

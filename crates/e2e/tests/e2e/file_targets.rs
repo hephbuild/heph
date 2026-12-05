@@ -757,10 +757,11 @@ async fn lsp_codelens_matches_inspect() -> anyhow::Result<()> {
     ws.write_build_file(
         "p",
         &format!(
-            r#"target(name = "t_run", driver = "bash", run = "echo ${{param:test}} > $OUT", out = "r",
+            r#"target(name = "t_run", driver = "bash", entrypoint = True,
+    run = "echo ${{param:test}} ${{endpoint:debug}}",
     doc = "Run test\n\nOne test function, uncached.",
     params = {{"test": heph.core.param()}},
-    endpoints = {{"debug": heph.core.endpoint(protocol = "delve", port = 2345)}},
+    endpoints ={{"debug": heph.core.endpoint(protocol = "delve", port = 2345)}},
     attach = [heph.core.attach("*_test.go", pattern = r"{PAT}", bind = {{"test": "{{symbol}}"}})])
 target(name = "suite", driver = "bash", run = "echo s > $OUT", out = "s", attach = ["*_test.go"])
 target(name = "bad", driver = "bash", run = "echo ${{param:flag}} > $OUT", out = "b",

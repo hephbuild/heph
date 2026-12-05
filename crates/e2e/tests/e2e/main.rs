@@ -40,6 +40,7 @@ mod decl_site_hashin;
 mod deps;
 mod devenv_runner;
 mod discovery;
+mod endpoints;
 mod engine_core;
 mod engine_sanity;
 mod execrunner;

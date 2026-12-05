@@ -192,13 +192,31 @@ async fn invoke_in(
     addr: Addr,
     env: &[(&str, &Path)],
 ) -> anyhow::Result<Exit> {
+    invoke_bound(
+        ws,
+        rs,
+        addr,
+        env,
+        hplugin::driver::EndpointBinding::default(),
+    )
+    .await
+}
+
+/// [`invoke_in`] with the ports `heph run --endpoint` binds.
+async fn invoke_bound(
+    ws: &htestkit::Workspace,
+    rs: Arc<RequestState>,
+    addr: Addr,
+    env: &[(&str, &Path)],
+    endpoints: hplugin::driver::EndpointBinding,
+) -> anyhow::Result<Exit> {
     let mut caller: Vec<(OsString, OsString)> = vec![("PATH".into(), "/usr/bin:/bin".into())];
     caller.extend(
         env.iter()
             .map(|(k, v)| (OsString::from(k), v.as_os_str().to_owned())),
     );
     let shown = addr.format();
-    let req = InvokeRequest::new(addr, ws.dir.path(), caller);
+    let req = InvokeRequest::new(addr, ws.dir.path(), caller).with_endpoints(endpoints);
     match Arc::clone(&ws.engine)
         .invoke(rs, req)
         .await
@@ -616,11 +634,7 @@ fn resolved(spec: &EngineTargetSpec) -> Resolved {
 
 /// The bound address of `family` this test resolves.
 fn bound(family: &str) -> Addr {
-    let mut args = vec![("test", "TestA"), ("v", "host")];
-    if family.ends_with("_debug") {
-        args.push(("port", "41234"));
-    }
-    addr("two", family, &args)
+    addr("two", family, &[("test", "TestA"), ("v", "host")])
 }
 
 // I5: `get` of a bound family opens no `_test.go`. The test name comes from
@@ -1287,18 +1301,18 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let port = free_port()?.to_string();
+    // `--endpoint debug=<port>`: the client's port, not the default.
+    let port = free_port()?;
     let out = out_dir(tmp.path(), "debug")?;
     let rs = ws.engine.new_state_with_events(true, Some(tx));
-    let target = addr(
-        "two",
-        "test_debug",
-        &[("test", "TestA"), ("port", &port), ("v", "host")],
-    );
-    let port: u16 = port.parse().context("the port")?;
+    let target = addr("two", "test_debug", &[("test", "TestA"), ("v", "host")]);
+    let binding = hplugin::driver::EndpointBinding::new([(
+        hplugin::provider::EndpointName::new("debug")?,
+        std::num::NonZeroU16::new(port).context("a bound port is never 0")?,
+    )]);
     let env = [(TEST_OUT, out.as_path())];
     let attach = async {
-        let session = invoke_in(&ws, rs, target, &env);
+        let session = invoke_bound(&ws, rs, target, &env, binding);
         tokio::pin!(session);
         let status = tokio::select! {
             exit = &mut session => anyhow::bail!("test_debug ended before delve listened: {exit:?}"),

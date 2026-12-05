@@ -667,6 +667,16 @@ async fn resolved_match(
 /// never there, a cycle back to the caller, any failure) is no family: it
 /// stays in the dep set as it did before families, and its build reports
 /// whatever is wrong with it.
+/// The declared endpoints' names for an error: `` `a`, `b` ``, or "no
+/// endpoints".
+pub(crate) fn declared_names(declared: &[hplugin::provider::EndpointSpec]) -> String {
+    if declared.is_empty() {
+        return "no endpoints".to_owned();
+    }
+    let names: Vec<String> = declared.iter().map(|e| format!("`{}`", e.name)).collect();
+    format!("only {}", names.join(", "))
+}
+
 async fn spec_is_family(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) -> bool {
     match Arc::clone(engine).get_spec(rs.speculative(), addr).await {
         Ok(spec) => spec
@@ -5015,6 +5025,140 @@ impl Engine {
         Ok(())
     }
 
+    /// EP2: refuse, naming the target, a non-entrypoint that declares
+    /// `endpoints` or whose config holds a claimed `${endpoint:…}` (ED19:
+    /// any field, a template's vars included, since the walk covers the whole
+    /// config); a `${endpoint:x}` with no `x` declared; and a declared
+    /// endpoint no field references (ED9).
+    ///
+    /// `refs` are the config's references
+    /// ([`deferred_refs`](Self::deferred_refs)); a credential declaration's
+    /// are refused on their own ([`refuse_in_credential`]).
+    ///
+    /// [`refuse_in_credential`]: crate::engine::deferred::refuse_in_credential
+    pub(crate) fn validate_endpoint_refs(
+        addr: &Addr,
+        refs: &[crate::engine::deferred::DeferredRef],
+        declared: &[hplugin::provider::EndpointSpec],
+        entrypoint: bool,
+    ) -> anyhow::Result<()> {
+        use crate::engine::deferred::RuntimeRef;
+        let mut used = std::collections::BTreeSet::new();
+        for r in refs {
+            for rr in &r.runtime {
+                let name = match rr {
+                    RuntimeRef::Endpoint(name) => name,
+                    RuntimeRef::Resource(_) => continue,
+                };
+                if !entrypoint {
+                    anyhow::bail!(
+                        "{addr}: `{}` reads ${{endpoint:{name}}}, but only an entrypoint \
+                         (`entrypoint = True`) has endpoints: a build target is never bound to a \
+                         client. Remove the reference; a shell variable that means bash's \
+                         `${{endpoint:…}}` substring needs another name",
+                        r.path
+                    );
+                }
+                if !declared.iter().any(|e| e.name == *name) {
+                    anyhow::bail!(
+                        "{addr}: `{}` reads ${{endpoint:{name}}}, but the target declares {}: \
+                         add endpoints = {{\"{name}\": heph.core.endpoint(protocol = …, port = \
+                         …)}}",
+                        r.path,
+                        declared_names(declared)
+                    );
+                }
+                used.insert(name.as_str());
+            }
+        }
+        if !entrypoint && !declared.is_empty() {
+            anyhow::bail!(
+                "{addr} declares endpoints ({}), but only an entrypoint (`entrypoint = True`) has \
+                 endpoints: a build target is never bound to a client",
+                declared_names(declared)
+            );
+        }
+        if let Some(unused) = declared.iter().find(|e| !used.contains(e.name.as_str())) {
+            let name = &unused.name;
+            anyhow::bail!(
+                "{addr} declares the endpoint `{name}`, but no field references \
+                 ${{endpoint:{name}}}: put it where the program takes its listen address \
+                 (e.g. `--listen=${{endpoint:{name}}}`), or drop the endpoint"
+            );
+        }
+        Ok(())
+    }
+
+    /// EP9's one engine check: an endpoint's `program` is one of the
+    /// target's `deps`, not the target itself, not a family, and has a
+    /// single output, a file.
+    async fn validate_endpoint_programs(
+        self: Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &TargetDef,
+        declared: &[hplugin::provider::EndpointSpec],
+    ) -> anyhow::Result<()> {
+        use hplugin::driver::targetdef::{InputOrigin, path::Content};
+        for e in declared {
+            let Some(program) = &e.program else {
+                continue;
+            };
+            let name = &e.name;
+            let refuse = |why: &str| {
+                anyhow::anyhow!(
+                    "{addr}: endpoint `{name}`'s program {program} {why}; `program` names a dep \
+                     whose single output is the program a client debugs"
+                )
+            };
+            if program == addr {
+                return Err(refuse("is the target itself"));
+            }
+            let Some(dep) = def
+                .inputs
+                .iter()
+                .find(|i| i.origin == InputOrigin::Deps && i.r#ref.r#ref == *program)
+            else {
+                return Err(refuse("is not one of its deps: add it to `deps`"));
+            };
+            let spec = Arc::clone(&self)
+                .get_spec(rs.clone(), program)
+                .await
+                .with_context(|| format!("{addr}: endpoint `{name}`'s program"))?;
+            if spec
+                .meta
+                .as_deref()
+                .is_some_and(hplugin::provider::TargetMeta::is_family)
+            {
+                return Err(refuse(
+                    "is a family (a required param is unbound): bind it in the address",
+                ));
+            }
+            let pdef = Arc::clone(&self)
+                .get_def(rs.clone(), program)
+                .await
+                .with_context(|| format!("{addr}: endpoint `{name}`'s program"))?;
+            let paths: Vec<&Content> = pdef
+                .target_def
+                .outputs
+                .iter()
+                .filter(|o| dep.r#ref.output.as_ref().is_none_or(|g| *g == o.group))
+                .flat_map(|o| o.paths.iter().map(|p| &p.content))
+                .collect();
+            match paths[..] {
+                [Content::FilePath(_)] => {}
+                [_] => return Err(refuse("declares an output that is not a single file")),
+                _ => {
+                    return Err(refuse(&format!(
+                        "declares {} outputs, not one file",
+                        paths.len()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Thin per-`(outputs, is_top)` wrapper over [`resolve_locked`]. The lock
     /// dance runs at most once per addr per request (single-flighted in
     /// `resolve_locked`), producing one shared riding read.
@@ -7853,6 +7997,16 @@ impl Engine {
         // definition time, on every path, and so in `heph validate`.
         def.demand = self.validate_resources(addr, &def.resources)?;
         self.validate_resource_refs(addr, &deferred_refs, &def.demand)?;
+        // EP2, after cache is forced off above: endpoints are an entrypoint's
+        // alone, every reference names a declared one and every declared one
+        // is referenced. Read from the one walk's typed refs.
+        let endpoints = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
+        Self::validate_endpoint_refs(addr, &deferred_refs, endpoints, def.entrypoint.is_some())?;
+        if endpoints.iter().any(|e| e.program.is_some()) {
+            Arc::clone(&self)
+                .validate_endpoint_programs(&rs, addr, &def, endpoints)
+                .await?;
+        }
 
         Ok(Arc::new(ExtendedTargetDef {
             target_def: Arc::new(def),
