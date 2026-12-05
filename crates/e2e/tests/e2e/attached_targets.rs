@@ -1345,8 +1345,13 @@ async fn parse_request_never_carries_meta() -> anyhow::Result<()> {
     let target = heph::pluginstatictarget::Target {
         addr: "//p:t".to_owned(),
         driver: "recparse".to_owned(),
-        run: Some("echo ok > $OUT".to_owned()),
-        out: std::collections::HashMap::from([(String::new(), vec!["o.txt".to_owned()])]),
+        // An entrypoint that reads its endpoint: only an entrypoint may
+        // declare one (EP2), so this is the shape that reaches `parse`.
+        run: Some("echo ${endpoint:debug}".to_owned()),
+        raw_config: std::collections::HashMap::from([(
+            "entrypoint".to_owned(),
+            heph::htvalue::Value::Bool(true),
+        )]),
         ..Default::default()
     };
     let meta = TargetMeta::check(&MetaDecl {

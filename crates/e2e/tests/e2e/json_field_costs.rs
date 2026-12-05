@@ -99,20 +99,15 @@ struct Cost {
 /// `heph query //p --json --fields <field>` on a fresh engine: its rows and
 /// what it cost.
 async fn query_cost(field: &str) -> anyhow::Result<(Vec<serde_json::Value>, Cost)> {
-    // Every target declares each meta field, so `doc` (null for a target
-    // that declares none) and `endpoints` are computed too. The params all
-    // have defaults: neither target is a family.
+    // Every target declares meta, so `doc` (null for a target that declares
+    // none) is computed too, and `endpoints` is computed as `[]`: only an
+    // entrypoint may declare one (EP2), and these are a dep and its user.
+    // The params all have defaults: neither target is a family.
     let meta = Arc::new(
         TargetMeta::check(&MetaDecl {
             doc: Some("A target\n\nWith a body.".to_owned()),
             params: vec![("port".to_owned(), Some("2345".to_owned()))],
             attach: vec![AttachDecl::file("f.txt")],
-            endpoints: vec![hplugin::provider::EndpointDecl {
-                name: "debug".to_owned(),
-                protocol: "delve".to_owned(),
-                port: 2345,
-                program: None,
-            }],
             ..MetaDecl::default()
         })?
         .meta
