@@ -119,6 +119,13 @@ pub(crate) struct InvokeSandbox {
     /// A client-named sandbox's per-ID lock (EP6), released only once the
     /// tree is gone.
     id_lock: Option<IdLock>,
+    /// What the teardown waits for before it removes anything, with every
+    /// lock still held: a test's gate
+    /// ([`Engine::set_invocation_teardown_gate`]). Empty, and a no-op,
+    /// outside tests.
+    ///
+    /// [`Engine::set_invocation_teardown_gate`]: crate::engine::Engine::set_invocation_teardown_gate
+    hold: crate::engine::sandbox_cleaner::RemovalHold,
 }
 
 impl InvokeSandbox {
@@ -188,6 +195,7 @@ impl InvokeSandbox {
                 pending: None,
                 upper: None,
                 id_lock: None,
+                hold: Default::default(),
             });
         }
         anyhow::bail!(
@@ -253,6 +261,17 @@ impl InvokeSandbox {
         self.upper = upper;
     }
 
+    /// Hold this sandbox's teardown, queued or synchronous, at `hold` before
+    /// it removes anything.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_teardown_hold(
+        mut self,
+        hold: crate::engine::sandbox_cleaner::RemovalHold,
+    ) -> Self {
+        self.hold = hold;
+        self
+    }
+
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
@@ -266,6 +285,7 @@ impl InvokeSandbox {
             owner: self.owner.take(),
             upper: self.upper.take(),
             id_lock: self.id_lock.take(),
+            hold: std::mem::take(&mut self.hold),
         };
         released.run()
     }
@@ -284,6 +304,7 @@ impl Drop for InvokeSandbox {
             owner: Some(owner),
             upper: self.upper.take(),
             id_lock: self.id_lock.take(),
+            hold: std::mem::take(&mut self.hold),
         };
         crate::engine::sandbox_cleaner::enqueue(
             crate::engine::sandbox_cleaner::Lane::Reclaim,
@@ -308,6 +329,7 @@ struct Released {
     owner: Option<File>,
     upper: Option<PathBuf>,
     id_lock: Option<IdLock>,
+    hold: crate::engine::sandbox_cleaner::RemovalHold,
 }
 
 impl Released {
@@ -323,7 +345,9 @@ impl Released {
             owner,
             upper,
             id_lock,
+            hold,
         } = self;
+        hold.wait();
         let dir = match (&id_lock, dir.parent()) {
             (Some(_), Some(parent)) => match rename_out(&dir, parent) {
                 Ok(moved) => moved,
@@ -1096,6 +1120,7 @@ mod tests {
             owner: sbx.owner.take(),
             upper: sbx.upper.take(),
             id_lock: sbx.id_lock.take(),
+            hold: Default::default(),
         };
         drop(sbx);
         // Removes the tool's files, then fails before the lock file goes.

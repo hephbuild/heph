@@ -106,6 +106,16 @@ impl WorkspaceBuilder {
         self
     }
 
+    /// Configure the engine before it is shared, as the `register_*` calls
+    /// above do: a test-only gate or delay (`Engine::set_*`).
+    pub fn with_engine(mut self, setup: impl FnOnce(&mut Engine) + 'static) -> Self {
+        self.setups.push(Box::new(move |e: &mut Engine| {
+            setup(e);
+            Ok(())
+        }));
+        self
+    }
+
     pub fn build(self) -> anyhow::Result<Workspace> {
         let mut e = Engine::new(Config {
             parallelism: self.parallelism,

@@ -955,6 +955,8 @@ impl Engine {
             }
         })
         .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        let sandbox = sandbox.with_teardown_hold(self.invocation_teardown_hold.clone());
         crate::engine::sandbox_cleaner::enqueue(
             crate::engine::sandbox_cleaner::Lane::Reclaim,
             format!("sweep invocation sandboxes under {}", parent.display()),

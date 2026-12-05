@@ -2720,6 +2720,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
 
 // ---- `heph run --invocation <ID>` (EP6) ----
 
+use heph::engine::sandbox_cleaner::RemovalGate;
 use heph::engine::{ForeignEntry, InvocationId, InvocationInUse};
 
 /// `//app:<name>`'s invocation parent: `<home>/sandbox/app/__invoke/<name>`.
@@ -2763,8 +2764,8 @@ target(name = "ep", driver = "bash", entrypoint = True, params = {"test": heph.c
        run = "printf '%s' \"$WORKSPACE_ROOT\" > \"$HEPH_TEST_OUT\"; [ ! -e \"$WORKSPACE_ROOT/../stale\" ] || exit 9")
 target(name = "hold", driver = "bash", entrypoint = True,
        run = "touch \"$HEPH_TEST_OUT.started\"; i=0; while [ ! -e \"$HEPH_TEST_OUT.go\" ]; do i=$((i+1)); [ $i -gt 2400 ] && exit 7; sleep 0.05; done")
-target(name = "big", driver = "bash", entrypoint = True,
-       run = "cd \"$WORKSPACE_ROOT\" && mkdir many && cd many && seq 20000 | xargs touch && touch \"$HEPH_TEST_OUT.started\" && exec sleep 60")
+target(name = "parked", driver = "bash", entrypoint = True,
+       run = "touch \"$HEPH_TEST_OUT.started\" && exec sleep 60")
 target(name = "quick", driver = "bash", entrypoint = True, run = "true")
 "#;
 
@@ -2843,35 +2844,59 @@ async fn invocation_id_in_use() -> anyhow::Result<()> {
 }
 
 /// A dropped run's queued teardown holds the ID until its tree is gone: a
-/// rerun at once is refused, and one after the teardown runs (EP6).
+/// rerun while the teardown is held at its gate is refused, and one after it
+/// ends runs (EP6). The gate, not the size of the tree, decides how long the
+/// teardown takes, so the refusal does not race it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invocation_id_after_cancel() -> anyhow::Result<()> {
-    let ws = Workspace::new();
+    // Shared with the engine's setup, which cannot borrow it. The gate opens
+    // when the last handle drops, so a failing assertion parks no thread.
+    let gate = Arc::new(RemovalGate::closed());
+    let ws = WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
+        .with_engine({
+            let gate = Arc::clone(&gate);
+            move |e| e.set_invocation_teardown_gate(&gate)
+        })
+        .build()?;
     ws.write_build_file("app", NAMED_BUILD);
-    let out = ws.dir.path().join("big");
+    let out = ws.dir.path().join("parked");
     let engine = Arc::clone(&ws.engine);
-    let req = named_request("//app:big", ws.dir.path(), &out, "x")?;
+    let req = named_request("//app:parked", ws.dir.path(), &out, "x")?;
     let run = tokio::spawn(async move { invoke(&engine, req).await });
-    let started = ws.dir.path().join("big.started");
-    wait_for("the tool to fill its sandbox", || started.exists()).await?;
+    let started = ws.dir.path().join("parked.started");
+    wait_for("the tool to start", || started.exists()).await?;
     run.abort();
     assert!(run.await.is_err_and(|e| e.is_cancelled()));
 
-    // The queued teardown has 20,000 files to remove, under the ID's lock.
+    // The queued teardown is parked at the gate, under the ID's lock: the
+    // tree is still there, and a rerun is refused, however long it waits.
+    let parent = invoke_parent(&ws.engine, "parked");
     in_use(
         invoke(
             &ws.engine,
-            named_request("//app:big", ws.dir.path(), &out, "x")?,
+            named_request("//app:parked", ws.dir.path(), &out, "x")?,
         )
         .await,
     );
-    let parent = invoke_parent(&ws.engine, "big");
+    assert!(
+        parent.join("id-x").is_dir(),
+        "the held teardown has not started"
+    );
+    gate.open();
     wait_for("the queued teardown to finish", || {
         std::fs::read_dir(&parent).is_ok_and(|rd| rd.count() == 0)
     })
     .await?;
     // Free now: a run takes it (stopped by its signal, as above).
-    let req = named_request("//app:big", ws.dir.path(), &out, "x")?.with_signals({
+    let req = named_request("//app:parked", ws.dir.path(), &out, "x")?.with_signals({
         let (tx, rx) = hplugin::driver::signal_channel();
         tx.send(hplugin::driver::Signal::from_raw(libc::SIGTERM))?;
         rx
