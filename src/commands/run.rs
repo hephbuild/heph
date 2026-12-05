@@ -835,50 +835,6 @@ impl ShellCheck {
     }
 }
 
-/// Warn, before the run, when `--param` gave keys to a target that declares
-/// no params. The run goes ahead on the address they formed (I3: a
-/// param-less target takes any args, its provider reads them or not), but
-/// such a key binds nothing, and without a word a typo'd target or a
-/// forgotten `params` passes unnoticed. A key the provider lists the target
-/// with (`TargetMeta::listed_args`) is its own and not warned about.
-///
-/// The lookup is the run's own `mem_spec` cell; one that fails says nothing
-/// here, since the run reports it.
-async fn warn_param_binds_nothing(
-    engine: &Arc<Engine>,
-    rs: &Arc<crate::engine::request_state::RequestState>,
-    matcher: &Matcher,
-    params: &[String],
-) {
-    if params.is_empty() {
-        return;
-    }
-    let Matcher::Addr(addr) = matcher else {
-        return;
-    };
-    let Ok(spec) = Arc::clone(engine).get_spec(Arc::clone(rs), addr).await else {
-        return;
-    };
-    let meta = spec.meta.as_deref();
-    if meta.is_some_and(|m| !m.params.is_empty()) {
-        return;
-    }
-    let keys: Vec<&str> = params
-        .iter()
-        .filter_map(|p| p.split_once('=').map(|(k, _)| k))
-        .filter(|k| !meta.is_some_and(|m| m.listed_args.contains(*k)))
-        .collect();
-    if keys.is_empty() {
-        return;
-    }
-    tracing::warn!(
-        addr = %addr.format(),
-        params = %keys.join(","),
-        "--param binds no param here: the target declares no params, so it runs as the \
-         address the values form, and only its provider reads them",
-    );
-}
-
 struct RunApp {
     args: RunArgs,
     engine: Arc<Engine>,
@@ -1302,7 +1258,6 @@ impl App for RunApp {
         // here, the one after it below, on the entrypoint path and the build
         // path alike.
         let shell_check = ShellCheck::before(&self.engine, &rs).await;
-        warn_param_binds_nothing(&self.engine, &rs, &self.matcher, &self.args.param).await;
         let request = self.selection();
 
         // An entrypoint is invoked, not built: it takes its own path from here.

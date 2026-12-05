@@ -118,6 +118,11 @@ anything builds:
   \`A\` in the address and \`B\` in --param`. heph does not pick one. The same
   value in both places is the same address and is accepted.
 
+A key the target does not take, neither a param it declares nor one of its
+provider's address args, is refused when the target is read, as the same arg
+in the address is: a BUILD target with no `params` takes no `--param` at all
+([`ATTACH.md`](ATTACH.md#params)).
+
 `--shell` on that address (bare, or `--shell=ADDRESS` naming it) enters the
 bound address.
 

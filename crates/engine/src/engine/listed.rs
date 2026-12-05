@@ -18,6 +18,7 @@
 use crate::engine::Engine;
 use crate::engine::discovery::{Discovery, GapScope, Stage, is_cancellation, provider_of};
 use crate::engine::driver::targetdef::TargetDef;
+use crate::engine::params::refused_arg;
 use crate::engine::provider::TargetSpec;
 use crate::engine::query::{Candidate, skip_unresolvable};
 use crate::engine::request_state::RequestState;
@@ -183,12 +184,23 @@ pub enum ListedFactMismatch {
         provider: String,
         resolved_by: String,
     },
+    /// A listing whose target refuses its args: the target that answers the
+    /// name takes no `arg` (typically another provider's target of the same
+    /// name, which declares no such param). Selections skip it as one nobody
+    /// answers (`skip_unresolvable`); named outright, it fails.
+    ArgsRefused {
+        addr: Addr,
+        provider: String,
+        arg: String,
+    },
 }
 
 impl ListedFactMismatch {
     pub fn addr(&self) -> &Addr {
         match self {
-            Self::Field { addr, .. } | Self::NotResolver { addr, .. } => addr,
+            Self::Field { addr, .. }
+            | Self::NotResolver { addr, .. }
+            | Self::ArgsRefused { addr, .. } => addr,
         }
     }
 }
@@ -221,6 +233,18 @@ impl fmt::Display for ListedFactMismatch {
                  facts equal to what `{resolved_by}` resolves; {KILL_SWITCH_HINT}",
                 addr.format(),
             ),
+            Self::ArgsRefused {
+                addr,
+                provider,
+                arg,
+            } => write!(
+                f,
+                "provider `{provider}` lists {}, but the target that answers it takes no arg \
+                 `{arg}`, so no selection reaches it. If another provider's target of the same \
+                 name answers it first, rename that target or declare `{arg}` as its param; \
+                 otherwise provider `{provider}` must not list it",
+                addr.format(),
+            ),
         }
     }
 }
@@ -229,13 +253,16 @@ impl std::error::Error for ListedFactMismatch {}
 
 impl Engine {
     /// Every listing in scope of `m` whose known facts differ from what its
-    /// target resolves to, and every listing with a known fact for an addr
-    /// another provider resolves.
+    /// target resolves to, every listing with a known fact for an addr
+    /// another provider resolves, and every listing with a known fact whose
+    /// target refuses its args.
     ///
     /// Lists each package `m` can reach and resolves every listed entry with a
     /// known field — on its own, never trusting a listed fact. An entry no
     /// provider resolves is a candidate that is not there, and has nothing to
-    /// get wrong. Under [`Discovery::KeepGoing`] a package or candidate that
+    /// get wrong. One whose target refuses its args is skipped by selections
+    /// the same way, but a provider listed it with facts that select it, so
+    /// it is reported ([`ListedFactMismatch::ArgsRefused`]). Under [`Discovery::KeepGoing`] a package or candidate that
     /// cannot be read is recorded and skipped, like the other checks' walks.
     pub async fn listed_fact_mismatches(
         self: Arc<Self>,
@@ -320,10 +347,19 @@ impl Engine {
                 .context("a candidate's lister is a provider index")?
                 .name
                 .as_str();
-            let spec = match skip_unresolvable(
-                addr,
-                Arc::clone(&self).get_spec(Arc::clone(rs), addr).await,
-            ) {
+            let res = Arc::clone(&self).get_spec(Arc::clone(rs), addr).await;
+            // Skipped by every selection, so said here: nothing else would.
+            if let Err(e) = &res
+                && let Some(arg) = refused_arg(addr, e)
+            {
+                out.push(ListedFactMismatch::ArgsRefused {
+                    addr: addr.clone(),
+                    provider: provider.to_string(),
+                    arg: arg.to_owned(),
+                });
+                continue;
+            }
+            let spec = match skip_unresolvable(addr, res) {
                 Ok(Some(spec)) => spec,
                 Ok(None) => continue,
                 Err(e) => match gaps {
@@ -420,6 +456,24 @@ mod tests {
              Provider `go` must list exactly what its `get` returns, or leave the field \
              unknown; set HEPH_NO_LISTED_FACTS=1 to resolve every target instead of trusting \
              listed facts"
+        );
+    }
+
+    /// What `heph validate` prints for a listing selections skip because its
+    /// target refuses its args, pinned: it names the arg and both ways out.
+    #[test]
+    fn args_refused_display() {
+        let m = ListedFactMismatch::ArgsRefused {
+            addr: hmodel::htaddr::parse_addr("//lib:build@v=host").expect("addr"),
+            provider: "go".to_string(),
+            arg: "v".to_string(),
+        };
+        assert_eq!(
+            m.to_string(),
+            "provider `go` lists //lib:build@v=host, but the target that answers it takes no \
+             arg `v`, so no selection reaches it. If another provider's target of the same name \
+             answers it first, rename that target or declare `v` as its param; otherwise \
+             provider `go` must not list it"
         );
     }
 

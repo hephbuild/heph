@@ -442,7 +442,8 @@ async fn failure_slot_per_variant() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file(
         "p",
-        r#"target(name = "t", driver = "bash", run = "echo variant; exit 1")"#,
+        r#"target(name = "t", driver = "bash", run = "echo variant ${param:v}; exit 1",
+    params = {"v": heph.core.param(default = "0")})"#,
     );
     failures(&ws.engine, "//p:t", &ResultOptions::default()).await?;
     failures(&ws.engine, "//p:t@v=1", &ResultOptions::default()).await?;

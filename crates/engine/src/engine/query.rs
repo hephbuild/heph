@@ -4,6 +4,7 @@ use crate::engine::discovery::{
 };
 use crate::engine::error::{CancelledError, CycleError, TargetNotFoundError};
 use crate::engine::packages::merge_packages;
+use crate::engine::params::refused_arg;
 use crate::engine::provider::ListRequest;
 use crate::engine::request_state::RequestState;
 use crate::engine::spec::EngineTargetSpec;
@@ -464,6 +465,9 @@ impl Engine {
                                 // the chain reads as this one: `get_spec_no_track`
                                 // rewrites it to the candidate's own addr.)
                                 Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => continue,
+                                // A target that refuses the candidate's args
+                                // (see `skip_unresolvable`).
+                                Err(e) if refused_arg(&addr, &e).is_some() => continue,
                                 Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => continue,
                                 Err(e) => match &gaps {
                                     Some(gaps) if !is_cancellation(&rs, &e) => {
@@ -1156,6 +1160,15 @@ pub(crate) fn names_outright(m: &htmatcher::Matcher, addr: &Addr) -> bool {
 /// *different* addr came from resolving a dependency of this target — a real
 /// missing dependency, which still propagates.
 ///
+/// So does a refusal of **this same addr's** args
+/// ([`ParamError::UndeclaredArg`](crate::engine::params::ParamError::UndeclaredArg)):
+/// the target that answers the name takes no such arg, so the address is
+/// not a target either. That is a provider listing a name under args (go's
+/// `build@v=…`) that another provider's target answers first. Named outright
+/// it is never dropped here ([`Engine::confirm_match`]), and its build
+/// reports the refusal; `heph validate` reports the listing
+/// ([`ListedFactMismatch::ArgsRefused`](crate::engine::listed::ListedFactMismatch::ArgsRefused)).
+///
 /// [`Engine::query_spec`] applies this already; call it directly only where the
 /// resolution isn't stream-shaped (a `join_all_failable` fan-out that must
 /// report every failure, or a def-tier walk):
@@ -1169,7 +1182,8 @@ pub fn skip_unresolvable<T>(addr: &Addr, res: anyhow::Result<T>) -> anyhow::Resu
     match res {
         Ok(v) => Ok(Some(v)),
         Err(e)
-            if downcast_chain_ref::<TargetNotFoundError>(&e).is_some_and(|nf| nf.addr == *addr) =>
+            if downcast_chain_ref::<TargetNotFoundError>(&e).is_some_and(|nf| nf.addr == *addr)
+                || refused_arg(addr, &e).is_some() =>
         {
             Ok(None)
         }
@@ -2863,5 +2877,114 @@ mod tests {
             );
             Ok(())
         }
+    }
+
+    /// A listed candidate whose target refuses its args (a target that
+    /// declares no params, under a name another provider lists with args) is
+    /// skipped by every selection, as one nobody answers is: on the listed
+    /// facts (the static provider's), on the spec (a provider listing none),
+    /// and by `query_spec`. Named outright, it is selected, and resolving it
+    /// is the refusal. `heph validate` reports the listing that had facts.
+    #[tokio::test]
+    async fn listed_candidate_refused_by_args_is_skipped() -> anyhow::Result<()> {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use crate::engine::listed::ListedFactMismatch;
+        use crate::engine::params::ParamError;
+        use anyhow::Context as _;
+
+        let refused = hmodel::htaddr::parse_addr("//p:t@v=x")?;
+        // The provider declares no address args, so `get` refuses `v`.
+        let engine = |facts_unknown: bool| -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+            let root = tempdir()?;
+            let mut engine = Engine::new(Config {
+                parallelism: None,
+                ..Config::for_tests(root.path())
+            })?;
+            let provider = FaultProvider::new(
+                vec![target("p", "t@v=x", &["ci"]), target("p", "ok", &["ci"])],
+                Faults {
+                    facts_unknown,
+                    address_args: Some(vec![]),
+                    ..Default::default()
+                },
+            )?;
+            engine.register_provider(move |_| Box::new(provider))?;
+            Ok((Arc::new(engine), root))
+        };
+        let (listed, _root) = engine(false)?;
+        let (unlisted, _root2) = engine(true)?;
+
+        for engine in [&listed, &unlisted] {
+            for m in [
+                Matcher::Label("ci".to_owned()),
+                Matcher::PackagePrefix(PkgBuf::from("p")),
+            ] {
+                let existing: Vec<String> = Arc::clone(engine)
+                    .query_existing(engine.new_state(), &m, Discovery::Complete)
+                    .map_ok(|a| a.format())
+                    .try_collect()
+                    .await?;
+                assert_eq!(existing, ["//p:ok"], "{m:?}");
+                let specs: Vec<String> = Arc::clone(engine)
+                    .query_spec(engine.new_state(), &m, Discovery::Complete)
+                    .map_ok(|s| s.addr.format())
+                    .try_collect()
+                    .await?;
+                assert_eq!(specs, ["//p:ok"], "{m:?}");
+            }
+
+            // `heph validate` reports a listing with facts it skips.
+            let mismatches = Arc::clone(engine)
+                .listed_fact_mismatches(
+                    engine.new_state(),
+                    &Matcher::PackagePrefix(PkgBuf::from("")),
+                    Discovery::Complete,
+                )
+                .await?;
+            let reported: Vec<_> = mismatches
+                .iter()
+                .map(|m| match m {
+                    ListedFactMismatch::ArgsRefused {
+                        addr,
+                        provider,
+                        arg,
+                    } => (addr.format(), provider.as_str(), arg.as_str()),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            if Arc::ptr_eq(engine, &listed) {
+                assert_eq!(reported, [("//p:t@v=x".to_owned(), "faulty", "v")]);
+            } else {
+                assert!(reported.is_empty(), "no facts, nothing to check");
+            }
+
+            let named = Matcher::Addr(refused.clone());
+            let rs = engine.new_state();
+            let got: Vec<Addr> = Arc::clone(engine)
+                .query(rs.clone(), &named, Discovery::Complete)
+                .try_collect()
+                .await?;
+            assert_eq!(got, std::slice::from_ref(&refused));
+            assert!(matches!(
+                Arc::clone(engine)
+                    .confirm_match(rs.clone(), None, &named, refused.clone(), None)
+                    .await?,
+                Confirmed::Selected(a) if a == refused
+            ));
+            let err = Arc::clone(engine)
+                .get_spec(rs, &refused)
+                .await
+                .err()
+                .context("a named address whose target refuses its args")?;
+            assert!(
+                matches!(
+                    downcast_chain_ref::<ParamError>(&err),
+                    Some(ParamError::UndeclaredArg { addr, arg, .. })
+                        if *addr == refused && arg == "v"
+                ),
+                "{err:#}"
+            );
+        }
+        Ok(())
     }
 }

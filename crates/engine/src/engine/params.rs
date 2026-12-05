@@ -2,24 +2,27 @@
 //!
 //! The host carries this for every provider (I4): a BUILD file, a cdylib and
 //! an in-process provider all hand back `${param:<name>}` in their config and
-//! never substitute it themselves. Two steps, both only for a target whose
-//! meta declares params:
+//! never substitute it themselves. Two steps:
 //!
-//! - **The address's args** must each be a declared param or an arg the
-//!   provider lists the target with (`TargetMeta::listed_args`, plugin-go's
-//!   `v`), and a param's value must be a [`ParamValue`] (I3). A target with no
-//!   params takes any args, exactly as before.
-//! - **`${param:<name>}`** in the config is replaced by the bound value, or
-//!   the default. Only in a field whose [`DriverField::deferred`] says it is
-//!   data; anywhere else it could choose an edge, an output or a runner, so it
-//!   is refused (I4). A value is inserted verbatim and never re-tokenized as a
-//!   template: [`ParamValue`] holds no `${`, and the string is checked again
-//!   after the substitution in case two pieces join into one.
+//! - **The address's args**, on every target, must each be a declared param,
+//!   one of the provider's address args ([`Provider::address_args`]: plugin-go's
+//!   `os`, fs's `f`), or an arg the provider lists the target with
+//!   (`TargetMeta::listed_args`), and a param's value must be a
+//!   [`ParamValue`]. A target with no params takes only its provider's args;
+//!   a BUILD target, whose provider declares none, takes no args at all.
+//! - **`${param:<name>}`** in the config of a target that declares params is
+//!   replaced by the bound value, or the default. Only in a field whose
+//!   [`DriverField::deferred`] says it is data; anywhere else it could choose
+//!   an edge, an output or a runner, so it is refused (I4). A value is
+//!   inserted verbatim and never re-tokenized as a template: [`ParamValue`]
+//!   holds no `${`, and the string is checked again after the substitution in
+//!   case two pieces join into one.
 //!
 //! A target with no params is never walked, so its config is moved, not
 //! copied, and bash's `${param:offset}` survives in it.
 //!
 //! [`DriverField::deferred`]: hplugin::driver::DriverField::deferred
+//! [`Provider::address_args`]: hplugin::provider::Provider::address_args
 
 use hcore::diagnostic::{Diagnostic, Hint, HintKind, Stage};
 use hcore::htvalue::Value;
@@ -177,18 +180,18 @@ impl fmt::Display for Names<'_> {
 /// `schema` is asked for the driver's schema only once a reference has been
 /// found.
 ///
-/// Returns `spec` itself, untouched and uncopied, when `meta` declares no
-/// params.
+/// The args are checked for every target. Returns `spec` itself, untouched
+/// and uncopied, when `meta` declares no params.
 pub(crate) fn apply(
     mut spec: TargetSpec,
     meta: Option<&TargetMeta>,
     address_args: &[Box<str>],
     schema: impl FnOnce(&str) -> Option<DriverSchema>,
 ) -> Result<TargetSpec, ParamError> {
+    check_args(&spec.addr, meta, address_args)?;
     let Some(meta) = meta.filter(|m| !m.params.is_empty()) else {
         return Ok(spec);
     };
-    check_args(&spec.addr, Some(meta), address_args)?;
     if !spec
         .config
         .iter()
@@ -550,6 +553,22 @@ pub(crate) fn refused(err: ParamError) -> anyhow::Error {
     anyhow::Error::new(err).context(d)
 }
 
+/// The arg of `addr` that `e` refuses, when `e` is the refusal of `addr`'s
+/// own args: the target that answers `addr` takes no such arg (a
+/// [`ParamError::UndeclaredArg`] naming this same addr). A refusal naming
+/// another addr came from resolving something else, and is not this one.
+///
+/// What makes a listed candidate unresolvable alongside a not-found
+/// (`skip_unresolvable`): a provider listing a name under args (plugin-go's
+/// `build@v=…`) that another provider's target answers first, declaring no
+/// such param.
+pub(crate) fn refused_arg<'e>(addr: &Addr, e: &'e anyhow::Error) -> Option<&'e str> {
+    match hcore::hmemoizer::downcast_chain_ref::<ParamError>(e)? {
+        ParamError::UndeclaredArg { addr: a, arg, .. } if a == addr => Some(arg),
+        _ => None,
+    }
+}
+
 /// How to address `addr` without its undeclared `arg`: every required param
 /// it leaves unbound, in `form`, and no optional one (an optional param is
 /// not what the user is missing).
@@ -719,11 +738,11 @@ mod tests {
     }
 
     /// No params: no walk, no schema, and the config is the provider's own
-    /// allocation, moved rather than cloned; args pass through (I3).
+    /// allocation, moved rather than cloned.
     #[test]
     fn get_without_params_returns_shared_config() {
         let sp = spec(
-            "//p:t@goos=linux",
+            "//p:t",
             &[
                 ("run", s("echo ${param:offset}")),
                 ("deps", s("${param:x}")),
@@ -748,10 +767,70 @@ mod tests {
         .expect("valid")
         .meta
         .expect("a doc");
-        let sp = spec("//p:t@goos=linux", &[("run", s("${param:offset}"))]);
+        let sp = spec("//p:t", &[("run", s("${param:offset}"))]);
         let before = std::ptr::from_ref(run_of(&sp));
         let out = apply(sp, Some(&doc_only), |_| None).expect("no params");
         assert!(std::ptr::eq(before, run_of(&out)));
+    }
+
+    /// A target with no params takes only its provider's args: any other arg
+    /// is refused, with no meta, with a meta that declares only a doc, and
+    /// with one that lists the target under a provider arg.
+    #[test]
+    fn no_params_refuses_any_arg() {
+        let doc_only = TargetMeta::check(&MetaDecl {
+            doc: Some("Title".to_owned()),
+            ..MetaDecl::default()
+        })
+        .expect("valid")
+        .meta
+        .expect("a doc");
+        let listed = TargetMeta::check(&MetaDecl {
+            doc: Some("Title".to_owned()),
+            listed_args: vec!["v".to_owned()],
+            ..MetaDecl::default()
+        })
+        .expect("valid")
+        .meta
+        .expect("listed args");
+        let provider: &[Box<str>] = &["f".into()];
+        for meta in [None, Some(&doc_only), Some(&listed)] {
+            let err = super::apply(spec("//p:t@goos=linux", &[]), meta, provider, schema)
+                .err()
+                .expect("an arg on a target without params");
+            match &err {
+                ParamError::UndeclaredArg {
+                    arg,
+                    declared,
+                    provider_args,
+                    required,
+                    ..
+                } => {
+                    assert_eq!(arg, "goos");
+                    assert!(declared.is_empty(), "{declared:?}");
+                    assert!(required.is_empty(), "{required:?}");
+                    let want: &[&str] = if meta.is_some_and(|m| !m.listed_args.is_empty()) {
+                        &["f", "v"]
+                    } else {
+                        &["f"]
+                    };
+                    assert_eq!(provider_args, want);
+                }
+                other => panic!("{other:?}"),
+            }
+            super::apply(spec("//p:t@f=x", &[]), meta, provider, schema)
+                .expect("the provider's own arg");
+        }
+        super::apply(spec("//p:t@v=x", &[]), Some(&listed), provider, schema)
+            .expect("a listed arg");
+
+        let err = apply(spec("//p:t@x=1", &[]), None, schema)
+            .err()
+            .expect("no params, no provider args");
+        assert_eq!(
+            err.to_string(),
+            "//p:t@x=1: `x` is not an arg of this target; it takes no args"
+        );
     }
 
     /// Params with no reference in the config: checked, not walked, and the

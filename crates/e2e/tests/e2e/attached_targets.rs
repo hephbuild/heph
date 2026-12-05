@@ -7,8 +7,8 @@
 //! Attached targets: a target's `doc`, `params`, `attach` and `debug`, over the
 //! real engine and BUILD files.
 //!
-//! What the engine does with params after `get` (I3, I4): an address takes
-//! only declared args, `${param:k}` is substituted only into deferrable
+//! What the engine does with params after `get` (I4): an address takes only
+//! declared args, on every target, `${param:k}` is substituted only into deferrable
 //! fields, and a value never re-enters templating. And what never reaches a
 //! hash (I1): the metadata itself.
 
@@ -134,10 +134,12 @@ async fn params_declared_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A target with no `params` takes any args, as before (I3): `http_fetch`
-/// renders `{goos}` from them, and bash's `${param:offset}` is left alone.
+/// A BUILD target with no `params` takes no args: the buildfile provider
+/// declares no address args, so any arg is refused at `get`, and the refusal
+/// says the target takes none. Without an arg it resolves, and bash's
+/// `${param:offset}` is left alone.
 #[tokio::test]
-async fn args_pass_through_without_params() -> anyhow::Result<()> {
+async fn args_refused_without_params() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file(
         "tpl",
@@ -147,11 +149,33 @@ target(name = "sh", driver = "bash", run = "echo ${param:offset} > $OUT", out = 
 "#,
     );
     let e = &ws.engine;
-    let linux = def_hash_of(e, "//tpl:dl@goos=linux").await?;
-    let darwin = def_hash_of(e, "//tpl:dl@goos=darwin").await?;
-    assert_ne!(linux, darwin, "each arg renders its own url");
+    for (addr, arg) in [
+        ("//tpl:dl@goos=linux", "goos"),
+        ("//tpl:sh@anything=x", "anything"),
+    ] {
+        let err = def_hash_of(e, addr).await.expect_err(addr);
+        match param_error(&err) {
+            ParamError::UndeclaredArg {
+                arg: got,
+                declared,
+                provider_args,
+                required,
+                ..
+            } => {
+                assert_eq!(got, arg, "{addr}");
+                assert!(declared.is_empty(), "{addr}: {declared:?}");
+                assert!(provider_args.is_empty(), "{addr}: {provider_args:?}");
+                assert!(required.is_empty(), "{addr}: {required:?}");
+            }
+            other => panic!("{addr}: {other:?}"),
+        }
+        assert!(
+            format!("{err:#}").contains("it takes no args"),
+            "{addr}: {err:#}"
+        );
+    }
 
-    let sh = parse_addr("//tpl:sh@anything=x")?;
+    let sh = parse_addr("//tpl:sh")?;
     def_hash(e, &sh).await?;
     assert_eq!(
         config_of(e, &sh, "run").await?,
@@ -457,9 +481,11 @@ async fn doc_attach_params_never_hashed() -> anyhow::Result<()> {
 }
 
 /// The fixture's def hashes, computed on origin/master 5c8ec15ea (before
-/// attached targets) with the same BUILD file, engine and drivers. Equal means
-/// the per-field schema flag, the params walk and the metadata moved no def
-/// hash of a target that declares no params, with or without address args.
+/// attached targets) with the same BUILD file, engine and drivers, less `h`'s
+/// `params`. Equal means the per-field schema flag, the params walk and the
+/// metadata moved no def hash of a target that declares no params, and that
+/// declaring the param an address arg now needs (`h`'s `goos`, which its url
+/// renders from the address) moved none either.
 const FIXTURE: &str = r#"
 target(name = "b", driver = "bash", run = "echo a > $OUT", out = "o.txt")
 target(
@@ -470,15 +496,15 @@ target(
     env = {"A": "b"},
 )
 target(name = "d", driver = "bash", run = "cat $SRC > $OUT", deps = [":b"], out = "d.txt")
-target(name = "h", driver = "http_fetch", url = "http://127.0.0.1:1/tool_{goos}.sh")
+target(name = "h", driver = "http_fetch", url = "http://127.0.0.1:1/tool_{goos}.sh",
+    params = {"goos": heph.core.param()})
 "#;
 
-const HASHES_AT_5C8EC15EA: [(&str, &str); 5] = [
+const HASHES_AT_5C8EC15EA: [(&str, &str); 4] = [
     ("//p:b", "cfab4831e2f6da7b"),
     ("//p:e", "4e4cedb3d69f494e"),
     ("//p:d", "bf952641b355936"),
     ("//p:h@goos=linux", "dbc02a719aae3fde"),
-    ("//p:b@x=1", "cfab4831e2f6da7b"),
 ];
 
 #[tokio::test]
@@ -488,6 +514,15 @@ async fn existing_def_hashes_unchanged() -> anyhow::Result<()> {
     for (a, want) in HASHES_AT_5C8EC15EA {
         assert_eq!(def_hash_of(&ws.engine, a).await?, want, "{a}");
     }
+    // 5c8ec15ea gave `//p:b@x=1` `//p:b`'s hash; `b` declares no params, so
+    // the arg is now refused rather than ignored.
+    let err = def_hash_of(&ws.engine, "//p:b@x=1")
+        .await
+        .expect_err("an arg on a target without params");
+    assert!(
+        matches!(param_error(&err), ParamError::UndeclaredArg { arg, .. } if arg == "x"),
+        "{err:#}"
+    );
     Ok(())
 }
 
@@ -518,7 +553,7 @@ async fn http_fetch_param_form_keeps_the_def_hash() -> anyhow::Result<()> {
         Some(s("http://127.0.0.1:1/tool_linux.sh"))
     );
 
-    // `{goos}` took any arg; the param form takes only the declared one.
+    // The param form takes only the declared arg.
     let err = def_hash_of(e, "//p:hp@goarch=arm64,goos=linux")
         .await
         .expect_err("undeclared");

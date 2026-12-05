@@ -19,8 +19,10 @@ mod common;
 use anyhow::Context as _;
 use common::{fixture, make_workspace, require_go};
 use futures::TryStreamExt as _;
+use hcore::hmemoizer::downcast_chain_ref;
 use hcore::htvalue::Value;
 use hcore::process::Exit;
+use heph::engine::ParamError;
 use heph::engine::event::{BuildEvent, BuildEventKind};
 use heph::engine::listed::ListedFactMismatch;
 use heph::engine::request_state::RequestState;
@@ -388,9 +390,12 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
     }
 
     // A user target of a family's name wins: the buildfile provider is asked
-    // first and answers the name under any args, so every listed `test_run`
-    // is the user's. `heph validate` reports go's listing of it (D13); the
-    // other families stay plugin-go's.
+    // first and answers the name under any args, so the bare `test_run` is
+    // the user's. Go's listings of it under its variant args name a target
+    // that refuses them (the user's declares no params, the buildfile
+    // provider no address args): selections skip them as unresolvable, a
+    // named one fails, and `heph validate` reports each. The other families
+    // stay plugin-go's.
     let dir = fixture("attached")?;
     let build = dir.path().join("two").join("BUILD");
     let mut content = std::fs::read_to_string(&build)?;
@@ -401,25 +406,43 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
     let ws = make_workspace(dir)?;
     let addrs = listed(&ws).await?;
     let mut user = Vec::new();
+    let mut refused = Vec::new();
     for a in addrs
         .iter()
         .filter(|a| a.package.as_str() == "two" && a.name == "test_run")
     {
-        let spec = must_resolve(&ws, a).await?;
-        user.push((a.format(), spec.provider.clone()));
+        if a.args.is_empty() {
+            let spec = must_resolve(&ws, a).await?;
+            user.push((a.format(), spec.provider.clone()));
+            continue;
+        }
+        assert!(
+            resolve(&ws, a).await?.is_none(),
+            "{a}: a selection resolves a listing the user's target refuses"
+        );
+        let err = ws
+            .engine
+            .clone()
+            .get_spec(ws.engine.new_state(), a)
+            .await
+            .err()
+            .with_context(|| format!("{a}: resolved with args the user's target lacks"))?;
+        assert!(
+            matches!(
+                downcast_chain_ref::<ParamError>(&err),
+                Some(ParamError::UndeclaredArg { arg, declared, provider_args, .. })
+                    if arg == "v" && declared.is_empty() && provider_args.is_empty()
+            ),
+            "{a}: {err:#}"
+        );
+        refused.push(a.format());
     }
-    assert!(
-        user.iter().any(|(a, _)| a == "//two:test_run"),
-        "the user's target is listed: {user:?}"
+    assert_eq!(
+        user,
+        [("//two:test_run".to_owned(), "buildfile".to_owned())],
+        "the user's target is listed, and is the buildfile provider's"
     );
-    assert!(
-        user.iter().any(|(a, _)| a != "//two:test_run"),
-        "go lists its test_run too: {user:?}"
-    );
-    assert!(
-        user.iter().all(|(_, p)| p == "buildfile"),
-        "plugin-go answered beside the user's test_run: {user:?}"
-    );
+    assert!(!refused.is_empty(), "go lists its test_run too");
     for family in ["test_file", "test_debug", "xtest_run"] {
         let spec = must_resolve(&ws, &host("two", family)).await?;
         assert_eq!(spec.provider, "go", "{family}");
@@ -433,20 +456,32 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
             Discovery::Complete,
         )
         .await?;
-    assert!(
-        !mismatches.is_empty(),
-        "go's listing of test_run is reported"
-    );
+    let mut reported = Vec::new();
     for m in &mismatches {
-        assert!(
-            matches!(
-                m,
-                ListedFactMismatch::NotResolver { addr, provider, resolved_by }
-                    if addr.name == "test_run" && provider == "go" && resolved_by == "buildfile"
-            ),
-            "{mismatches:#?}"
-        );
+        match m {
+            ListedFactMismatch::ArgsRefused {
+                addr,
+                provider,
+                arg,
+            } if addr.name == "test_run" && provider == "go" && arg == "v" => {
+                reported.push(addr.format());
+            }
+            // Go's listing of the bare name, if it has one, is the user's.
+            ListedFactMismatch::NotResolver {
+                addr,
+                provider,
+                resolved_by,
+            } if addr.name == "test_run"
+                && addr.args.is_empty()
+                && provider == "go"
+                && resolved_by == "buildfile" => {}
+            other => panic!("{other}: {mismatches:#?}"),
+        }
     }
+    reported.sort();
+    refused.sort();
+    refused.dedup();
+    assert_eq!(reported, refused, "each refused listing is reported");
     Ok(())
 }
 
