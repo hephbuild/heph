@@ -109,12 +109,15 @@ target(name = "test_run", driver = "bash", entrypoint = True, labels = ["ide"],
   answers first) is unresolvable: selections (`//...`, a label) skip it like
   a listing nobody answers, naming it outright still fails, and `heph
   validate` reports the listing.
-- An argument a driver reads is declared as a param. `http_fetch`'s
-  `url = "…/tool_{goos}"` becomes `url = "…/tool_${param:goos}"` with
-  `params = {"goos": heph.core.param()}`: the url renders to the same string,
-  so the def hash does not move, but `@goos` is now required (the bare
-  address is a family rather than a url error) and any other argument is
-  refused. plugin-go's `heph-govet` download is declared this way. Its
+- An argument a target reads is declared as a param, and read as
+  `${param:<name>}`; no driver reads the address's args itself. An
+  `http_fetch` url varying per platform is `url = "…/tool_${param:goos}"`
+  with `params = {"goos": heph.core.param()}`: `@goos` is required (the bare
+  address is a family) and any other argument is refused. `http_fetch` once
+  rendered `{goos}` from the address itself; that form is gone, and a
+  `{goos}` left in a url is fetched as written. Moving such a target onto
+  the param keeps its def hash, since the url substitutes to the same
+  string. plugin-go's `heph-govet` download is declared this way. Its
   `goos`/`goarch` are params, which the provider binds in every address it
   makes.
 - A value is 1 to 65,536 bytes, with no `"`, no control or format character,
