@@ -141,12 +141,12 @@ pub struct RunArgs {
     pub invocation: Option<crate::engine::InvocationId>,
     /// Bind an endpoint of the one entrypoint being run to a port (repeatable): `--endpoint debug=41234`
     ///
-    /// `${endpoint:<name>}` renders `127.0.0.1:<port>`; an endpoint not named keeps its default. Port: 1 to 65535, no sign or leading zero. See docs/ENTRYPOINTS.md.
+    /// `${endpoint:<name>}` renders `127.0.0.1:<port>`. Unnamed ones keep their default: concurrent runs need distinct ports. See docs/ENTRYPOINTS.md.
     #[arg(long = "endpoint", value_name = "NAME=PORT")]
     pub endpoint: Vec<EndpointPort>,
-    /// Build what the entrypoint's run needs, print where the run with this `--invocation` will put things, and run nothing
+    /// Build what the run needs, print where it will put things, run nothing
     ///
-    /// `--json` prints one `PrepareEntry` record; without it, a `key: value` block that is not a contract. See docs/ENTRYPOINTS.md.
+    /// Needs `--invocation`; `--json` for the machine-readable record. See docs/ENTRYPOINTS.md.
     #[arg(
         long = "prepare",
         requires = "invocation",
@@ -564,10 +564,19 @@ fn announce_mode(mode: TerminalMode, reason: ModeReason) {
 /// them, and reads paths from `--prepare --json`.
 fn announce_start(started: &crate::engine::InvocationStarted) {
     for e in &started.endpoints {
-        tracing::info!("endpoint {} ({}) at {}", e.name, e.protocol, e.address);
+        tracing::info!(
+            name = %e.name,
+            protocol = %e.protocol,
+            address = %e.address,
+            "endpoint {} ({}) at {}",
+            e.name,
+            e.protocol,
+            e.address,
+        );
     }
     if let Some(id) = &started.invocation {
-        tracing::info!("invocation {id} in {}", started.sandbox.display());
+        let sandbox = started.sandbox.display();
+        tracing::info!(invocation = %id, %sandbox, "invocation {id} in {sandbox}");
     }
 }
 
@@ -981,22 +990,6 @@ impl RunApp {
 }
 
 impl RunApp {
-    /// An entrypoint: run it through `Engine::invoke`, the TUI paused for it,
-    /// and hand how it ended out of the app: the tool's status (which `main`
-    /// turns into 0, 1 or 130), [`InvokeFailed`] for heph's own failure
-    /// after resolution, and an ordinary error before it.
-    ///
-    /// Signals (R9): until the tool is about to be spawned — deps building,
-    /// the closure materializing — heph is an ordinary run: Ctrl-C cancels,
-    /// TERM and HUP end it, SIGQUIT dumps diagnostics. The handover makes it
-    /// transparent while the tool runs (it cancels nothing, prints nothing,
-    /// its diagnostic handlers stand down) and installs the relay's
-    /// listeners, which forward every signal heph receives into the run; the
-    /// driver delivers each to the tool. Once the tool exits (R27), signals
-    /// are heph's again: Ctrl-C, TERM and HUP cancel what heph is still
-    /// finishing (uploads), silently, and the exit status stays as the tool
-    /// ended. An INT, TERM or HUP heph received while the tool ran is a
-    /// cancel ([`bootstrap::cancel_requested`]).
     /// `--prepare`: build the entrypoint's closure through the engine's
     /// [`prepare_invocation`](crate::engine::Engine::prepare_invocation),
     /// then print where the run with this `--invocation` will put things.
@@ -1029,6 +1022,7 @@ impl RunApp {
         crate::commands::errors::finalize(ctx, &rs, res, None, |prepared| {
             let entry = run_json::PrepareEntry::new(addr, prepared, &root);
             if out.enabled() {
+                entry.ensure_utf8()?;
                 out.record_of(&entry, &output::never_cancelled)
             } else {
                 use std::io::Write as _;
@@ -1043,6 +1037,22 @@ impl RunApp {
         .map(|()| None)
     }
 
+    /// An entrypoint: run it through `Engine::invoke`, the TUI paused for it,
+    /// and hand how it ended out of the app: the tool's status (which `main`
+    /// turns into 0, 1 or 130), [`InvokeFailed`] for heph's own failure
+    /// after resolution, and an ordinary error before it.
+    ///
+    /// Signals (R9): until the tool is about to be spawned — deps building,
+    /// the closure materializing — heph is an ordinary run: Ctrl-C cancels,
+    /// TERM and HUP end it, SIGQUIT dumps diagnostics. The handover makes it
+    /// transparent while the tool runs (it cancels nothing, prints nothing,
+    /// its diagnostic handlers stand down) and installs the relay's
+    /// listeners, which forward every signal heph receives into the run; the
+    /// driver delivers each to the tool. Once the tool exits (R27), signals
+    /// are heph's again: Ctrl-C, TERM and HUP cancel what heph is still
+    /// finishing (uploads), silently, and the exit status stays as the tool
+    /// ended. An INT, TERM or HUP heph received while the tool ran is a
+    /// cancel ([`bootstrap::cancel_requested`]).
     async fn invoke(
         self,
         ctx: AppContext,
@@ -1488,10 +1498,17 @@ impl App for RunApp {
                     }
                     return outcome;
                 }
-                // With args or `--prepare` nothing builds below: report why
-                // the address did not resolve (an unbound family's params,
-                // say) rather than that it is not an entrypoint.
-                Err(e) if !self.args.args.is_empty() || self.args.prepare => {
+                // With args or an entrypoint-only flag (`--prepare`,
+                // `--invocation`, `--endpoint`) nothing builds below: report
+                // why the address did not resolve (an unbound family's
+                // params, a BUILD file that fails to evaluate) rather than
+                // that it is not an entrypoint.
+                Err(e)
+                    if !self.args.args.is_empty()
+                        || self.args.prepare
+                        || self.args.invocation.is_some()
+                        || !self.args.endpoint.is_empty() =>
+                {
                     let res: anyhow::Result<()> = Err(e);
                     crate::commands::errors::finalize(&ctx, &rs, res, None, |_| Ok(())).await?;
                     return Ok(None);

@@ -274,17 +274,23 @@ fn prepare_text_and_exit() {
     );
     assert_eq!(text.lines().count(), 6, "only the block on stdout: {what}");
 
-    let args = ["run", "//p:broken", "--invocation", "x", "--prepare"];
+    // With `--json` too: a failed `--prepare` writes no record to stdout.
     let run_args = ["run", "//p:broken"];
-    let prepared = ws.run(&args);
     let ran = ws.run(&run_args);
-    let what = format!(
-        "{}\n{}",
-        describe(&args, &prepared),
-        describe(&run_args, &ran)
-    );
-    assert_eq!(prepared.status.code(), Some(1), "{what}");
-    assert_eq!(prepared.status.code(), ran.status.code(), "{what}");
-    assert!(stdout(&prepared).is_empty(), "{what}");
-    assert!(stderr(&prepared).contains("//p:bad"), "{what}");
+    for json in [false, true] {
+        let mut args = vec!["run", "//p:broken", "--invocation", "x", "--prepare"];
+        if json {
+            args.push("--json");
+        }
+        let prepared = ws.run(&args);
+        let what = format!(
+            "{}\n{}",
+            describe(&args, &prepared),
+            describe(&run_args, &ran)
+        );
+        assert_eq!(prepared.status.code(), Some(1), "{what}");
+        assert_eq!(prepared.status.code(), ran.status.code(), "{what}");
+        assert!(stdout(&prepared).is_empty(), "{what}");
+        assert!(stderr(&prepared).contains("//p:bad"), "{what}");
+    }
 }

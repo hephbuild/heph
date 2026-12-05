@@ -149,6 +149,33 @@ fn invocation_id_case() {
     );
 }
 
+/// An address whose BUILD file fails to evaluate, run with an
+/// entrypoint-only flag, reports the evaluation error: not a "drop
+/// --invocation" refusal that would hide why it did not resolve.
+#[test]
+fn entrypoint_flags_show_an_evaluation_error() {
+    let ws = workspace();
+    std::fs::create_dir_all(ws.path().join("q")).expect("mkdir q");
+    std::fs::write(
+        ws.path().join("q/BUILD"),
+        "fail(\"q-build-does-not-evaluate\")\n",
+    )
+    .expect("write q/BUILD");
+    let cases: [&[&str]; 3] = [
+        &["run", "//q:t", "--invocation", "x"],
+        &["run", "//q:t", "--endpoint", "debug=41234"],
+        &["run", "//q:t", "--invocation", "x", "--prepare"],
+    ];
+    for args in cases {
+        let out = run(ws.path(), args);
+        let what = describe(args, &out);
+        assert_eq!(out.status.code(), Some(1), "{what}");
+        let err = stderr(&out);
+        assert!(err.contains("q-build-does-not-evaluate"), "{what}");
+        assert!(!err.contains("is not one: drop --"), "{what}");
+    }
+}
+
 /// The run says what it bound as it starts, on stderr: one line per
 /// endpoint, a default one included, and with `--invocation` where the
 /// sandbox is. Under `--raw` the tool runs as bound but heph prints none of

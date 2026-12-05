@@ -248,7 +248,7 @@ pub struct PrepareEntry {
     /// The `--invocation` ID.
     pub invocation: String,
     /// The workspace directory the run will use inside the invocation
-    /// sandbox; under FUSE, the lower path.
+    /// sandbox: a plain `<home>/sandbox/…` path on every platform.
     pub sandbox: PathBuf,
     /// One entry per declared endpoint, sorted by name.
     pub endpoints: Vec<PrepareEndpoint>,
@@ -328,6 +328,29 @@ impl PrepareEntry {
             sandbox: sandbox_ws,
             endpoints,
         }
+    }
+
+    /// Refuses a record JSON cannot carry: a path that is not UTF-8 (a
+    /// workspace or `HOME` under such a directory), named, rather than
+    /// serde's error with no path or a lossy string a client would act on.
+    pub fn ensure_utf8(&self) -> anyhow::Result<()> {
+        let paths =
+            std::iter::once(self.sandbox.as_path()).chain(self.endpoints.iter().flat_map(|e| {
+                e.source_map
+                    .iter()
+                    .flat_map(|m| [m.from.as_path(), m.to.as_path()])
+                    .chain(e.program.as_deref())
+            }));
+        for p in paths {
+            if p.to_str().is_none() {
+                anyhow::bail!(
+                    "--prepare --json: the path {} is not UTF-8, which JSON cannot carry; \
+                     run from a workspace and HOME whose paths are UTF-8, or drop --json",
+                    p.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The `key: value` block `--prepare` prints without `--json`: for
@@ -2495,5 +2518,48 @@ mod tests {
         let (b, a) = (text.find("//p:b\""), text.find("\"//p:a\""));
         assert!(b.is_some() && b < a, "{text}");
         assert!(text.contains("\"skipped\""), "{text}");
+    }
+
+    /// `--prepare --json` refuses a path JSON cannot carry, naming it, in
+    /// any of the record's path fields; a UTF-8 record passes.
+    #[test]
+    fn prepare_entry_refuses_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/h\xffx/sandbox/ws"));
+        let entry = |sandbox: PathBuf, program: Option<PathBuf>| PrepareEntry {
+            addr: crate::htaddr::parse_addr("//p:ep").expect("addr"),
+            invocation: "inv".into(),
+            sandbox: sandbox.clone(),
+            endpoints: vec![PrepareEndpoint {
+                name: "debug".into(),
+                protocol: "delve".into(),
+                address: "127.0.0.1:2345".into(),
+                source_map: vec![
+                    SourceMapEntry {
+                        origin: SourceOrigin::Relative,
+                        from: PathBuf::new(),
+                        to: PathBuf::from("/ws"),
+                    },
+                    SourceMapEntry {
+                        origin: SourceOrigin::Invocation,
+                        from: sandbox,
+                        to: PathBuf::from("/ws"),
+                    },
+                ],
+                program,
+            }],
+        };
+        let good = PathBuf::from("/home/h/sandbox/ws");
+        entry(good.clone(), None)
+            .ensure_utf8()
+            .expect("utf-8 record");
+        for e in [
+            entry(bad.clone(), None),
+            entry(good, Some(bad.join("bin/dlv"))),
+        ] {
+            let err = e.ensure_utf8().expect_err("non-UTF-8 refused").to_string();
+            assert!(err.contains("is not UTF-8"), "{err}");
+            assert!(err.contains("/home/h\u{fffd}x/sandbox/ws"), "{err}");
+        }
     }
 }
