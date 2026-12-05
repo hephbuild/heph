@@ -134,6 +134,11 @@ pub struct RunArgs {
     /// The same as `//pkg:t@test=TestA`, without quoting the address. Not with a selection; a key the address already binds to another value is refused.
     #[arg(long = "param", value_name = "KEY=VALUE")]
     pub param: Vec<String>,
+    /// Run the one entrypoint in the sandbox `id-<ID>` instead of a random one: `[a-z0-9_-]{1,64}`
+    ///
+    /// The path is then known before the run (a debugger's client names the ID). An ID a live run of the same target holds is refused (exit 1): pick a fresh one. See docs/ENTRYPOINTS.md.
+    #[arg(long = "invocation", value_name = "ID")]
+    pub invocation: Option<crate::engine::InvocationId>,
     /// Force execution, ignoring any cached result
     ///
     /// Every target the selector matches, wherever the run reaches it; other dependencies still come from cache.
@@ -300,6 +305,15 @@ pub(crate) fn selection(
     // only `-e` can take whole packages past it.
     if let Some(expr) = &args.expr {
         refuse_whole_packages(&m, expr, args.dangerously_allow_all)?;
+    }
+    if let Some(id) = &args.invocation
+        && !matches!(m, Matcher::Addr(_))
+    {
+        anyhow::bail!(
+            "--invocation {id} names the sandbox of the one entrypoint being run, and `{}` is a \
+             selection; name one address",
+            crate::htquery::format(&m)
+        );
     }
     if args.param.is_empty() {
         return Ok((shell, m));
@@ -930,7 +944,13 @@ impl RunApp {
         // something else is one of its deps, reached through the request's
         // `ShellTarget`, and the entrypoint then runs as asked.
         let shell = self.shell == ShellFlag::Infer;
-        let mut req = InvokeRequest::new(addr, self.caller.cwd, self.caller.env)
+        let mut req = InvokeRequest::new(addr, self.caller.cwd, self.caller.env);
+        if let Some(id) = self.args.invocation {
+            // What a refused second owner of the ID is told holds it: this
+            // session, when another terminal could find it.
+            req = req.with_invocation(id, ctx.session().public_id());
+        }
+        let mut req = req
             .with_args(self.args.args)
             .with_shell(shell)
             .with_signals(signals)
@@ -1306,6 +1326,13 @@ impl App for RunApp {
             anyhow::bail!(
                 "arguments after `--` are taken only by a single entrypoint target \
                  (`entrypoint = True`) that declares `args = True`; {} is not one",
+                self.selection(),
+            );
+        }
+        if let Some(id) = &self.args.invocation {
+            anyhow::bail!(
+                "--invocation {id} names the sandbox of an entrypoint's run (`entrypoint = \
+                 True`), and {} is not one: drop --invocation",
                 self.selection(),
             );
         }
@@ -1762,6 +1789,55 @@ mod tests {
         Cli::try_parse_from(std::iter::once("run").chain(argv.iter().copied()))
             .expect("parse")
             .run
+    }
+
+    /// `--invocation`'s ID is `[a-z0-9_-]{1,64}` (ED13), checked as the flag
+    /// parses: what could leave the parent (`..`, `/`), an empty or 65-char
+    /// ID, upper case (one directory on a case-insensitive volume would be
+    /// two IDs), non-ASCII and NUL are refused, and `-x` as a separate
+    /// argument is a flag, never eaten as the ID. After `--` it is the
+    /// target's argument, not heph's.
+    #[test]
+    fn invocation_id_charset() {
+        let try_parse = |argv: &[&str]| {
+            Cli::try_parse_from(std::iter::once("run").chain(argv.iter().copied())).map(|c| c.run)
+        };
+        let max = "a".repeat(64);
+        for ok in ["x", "vsc-7f3a", "a_b-c", "0", "-", "_", max.as_str()] {
+            let args = try_parse(&["//p:t", &format!("--invocation={ok}")])
+                .unwrap_or_else(|e| panic!("{ok:?} refused: {e}"));
+            assert_eq!(args.invocation.map(|i| i.to_string()).as_deref(), Some(ok));
+        }
+        let long = "a".repeat(65);
+        for bad in [
+            "..",
+            "a/b",
+            "/",
+            "",
+            long.as_str(),
+            "Vsc",
+            "X",
+            "é",
+            "a\0b",
+            "a.b",
+            "a b",
+        ] {
+            assert!(
+                crate::engine::InvocationId::new(bad).is_err(),
+                "{bad:?} accepted by the type"
+            );
+            assert!(
+                try_parse(&["//p:t", "--invocation", bad]).is_err(),
+                "{bad:?} accepted by the flag"
+            );
+        }
+        // `-x` as its own argument is a flag, not the ID.
+        let err = try_parse(&["//p:t", "--invocation", "-x"]).err();
+        assert!(err.is_some(), "`-x` was taken as the ID");
+        // After `--`, the target's.
+        let args = try_parse(&["//p:t", "--", "--invocation", "x"]).expect("parse");
+        assert!(args.invocation.is_none());
+        assert_eq!(args.args, ["--invocation", "x"]);
     }
 
     /// `--shell`, `--cat-out`, `--list-out` and `--raw` want stdout or the

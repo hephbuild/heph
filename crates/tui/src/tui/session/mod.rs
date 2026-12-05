@@ -566,6 +566,18 @@ impl SessionSlot {
         });
     }
 
+    /// The open session's id, encoded as `heph session` names it, when
+    /// another terminal can find it: `None` for a private session
+    /// (`HEPH_NO_SESSION`) and when none is open.
+    pub fn public_id(&self) -> Option<String> {
+        self.with(|s| {
+            s.session
+                .as_ref()
+                .filter(|x| !x.is_private())
+                .map(|x| x.id().encode())
+        })
+    }
+
     /// The open session's directory, if any.
     pub fn dir(&self) -> Option<PathBuf> {
         self.with(|s| s.session.as_ref().map(|x| x.dir().to_path_buf()))

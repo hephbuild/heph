@@ -27,7 +27,10 @@ use crate::engine::driver::{
     Disposition, Foreground, Handover, RunOptions, RunStdio, Signal, SignalReceiver, ToolExited,
 };
 use crate::engine::execute::{SandboxLease, SandboxRun};
-use crate::engine::invoke_sandbox::{BUILD_SANDBOX_PREFIX, InvokeSandbox, invoke_parent};
+use crate::engine::invoke_sandbox::{
+    BUILD_SANDBOX_PREFIX, IdLock, IdLockError, InvocationHolder, InvocationId, InvokeSandbox,
+    invoke_parent,
+};
 use crate::engine::request_state::RequestState;
 use crate::engine::result::{OutputMatcher, ResultOptions};
 use anyhow::Context;
@@ -87,6 +90,12 @@ pub struct InvokeRequest {
     /// `RunRequest` alone (EP5), never on the request's shared state, so no
     /// dep sees it.
     pub endpoints: hplugin::driver::EndpointBinding,
+    /// `heph run --invocation <ID>`: the sandbox is `id-<ID>` under the
+    /// invocation parent instead of a random name (ED11, EP6).
+    pub invocation: Option<InvocationId>,
+    /// This process's session, written into the ID's lock file for a
+    /// refused second owner to name. Never reaches the tool.
+    pub holder_session: Option<String>,
 }
 
 impl InvokeRequest {
@@ -108,11 +117,21 @@ impl InvokeRequest {
             handover: None,
             on_exit: None,
             endpoints: hplugin::driver::EndpointBinding::default(),
+            invocation: None,
+            holder_session: None,
         }
     }
 
     pub fn with_endpoints(mut self, endpoints: hplugin::driver::EndpointBinding) -> Self {
         self.endpoints = endpoints;
+        self
+    }
+
+    /// Name the invocation's sandbox `id-<ID>`; `holder_session` is what a
+    /// refused second owner of the ID is told holds it.
+    pub fn with_invocation(mut self, id: InvocationId, holder_session: Option<String>) -> Self {
+        self.invocation = Some(id);
+        self.holder_session = holder_session;
         self
     }
 
@@ -178,6 +197,7 @@ impl std::fmt::Debug for InvokeRequest {
             .field("wrapper", &self.wrapper.is_some())
             .field("handover", &self.handover.is_some())
             .field("on_exit", &self.on_exit.is_some())
+            .field("invocation", &self.invocation)
             .finish_non_exhaustive()
     }
 }
@@ -281,6 +301,32 @@ impl EntrypointNotBuildable {
 pub struct UndeclaredArgs {
     pub addr: Addr,
     pub count: usize,
+}
+
+/// `--invocation <ID>` naming an ID a live invocation of the same target
+/// holds (EP6): its run, or a dropped run's teardown that has not finished.
+/// Exit 1, like every refusal. The holder is what it wrote into the ID's lock
+/// file, best-effort.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{addr}: the invocation ID `{invocation}` is in use by a live invocation{}; pick a fresh ID \
+     (a client uses a new one per session)",
+    holder_clause(*.holder_pid, .holder_session.as_deref())
+)]
+pub struct InvocationInUse {
+    pub addr: Addr,
+    pub invocation: InvocationId,
+    pub holder_pid: Option<u32>,
+    pub holder_session: Option<String>,
+}
+
+fn holder_clause(pid: Option<u32>, session: Option<&str>) -> String {
+    match (pid, session) {
+        (Some(p), Some(s)) => format!(" (pid {p}, session {s})"),
+        (Some(p), None) => format!(" (pid {p})"),
+        (None, Some(s)) => format!(" (session {s})"),
+        (None, None) => String::new(),
+    }
 }
 
 impl Engine {
@@ -408,6 +454,43 @@ impl Engine {
             );
         }
 
+        // A client-named invocation takes its ID before anything builds: a
+        // live holder refuses this run at once, and the lock is then held
+        // through the create and until the tree is gone (EP6).
+        let parent = invoke_parent(&self.home, addr);
+        let id_lock = match &req.invocation {
+            None => None,
+            Some(id) => {
+                let holder = InvocationHolder {
+                    pid: Some(std::process::id()),
+                    session: req.holder_session.clone(),
+                };
+                let acquired = hcore::blocking::run({
+                    let (parent, id) = (parent.clone(), id.clone());
+                    move || anyhow::Ok(IdLock::acquire(&parent, &id, &holder))
+                })
+                .await?;
+                match acquired {
+                    Ok(lock) => Some((id.clone(), lock)),
+                    Err(IdLockError::Held(holder)) => {
+                        return Err(InvocationInUse {
+                            addr: addr.clone(),
+                            invocation: id.clone(),
+                            holder_pid: holder.pid,
+                            holder_session: holder.session,
+                        }
+                        .into());
+                    }
+                    Err(IdLockError::Io(e)) => {
+                        return Err(anyhow::Error::new(e).context(format!(
+                            "{addr}: take the lock of invocation ID `{id}` under {}",
+                            parent.display()
+                        )));
+                    }
+                }
+            }
+        };
+
         // The closure. Expanding the inputs is what refuses an entrypoint
         // among them (N2); linking selects the runtime ones and their outputs.
         let expanded = Arc::clone(self)
@@ -505,13 +588,26 @@ impl Engine {
             .await
             .stage(Boundary::Credentials, addr)?;
 
-        // The invocation's own sandbox, created exclusively; then any sibling a
-        // crashed heph left, swept off the request's path.
-        let parent = invoke_parent(&self.home, addr);
+        // The invocation's own sandbox, created exclusively (under its ID's
+        // name when the client gave one); then any sibling a crashed heph
+        // left, swept off the request's path.
         let pending = rs.bg_pending();
         let sandbox = hcore::blocking::run({
-            let (parent, pending) = (parent.clone(), Arc::clone(&pending));
-            move || InvokeSandbox::create(&parent, Some(pending))
+            let (engine, parent, pending) =
+                (Arc::clone(self), parent.clone(), Arc::clone(&pending));
+            move || {
+                let upper_of = |plain: &std::path::Path| engine.sandbox_paths(plain).upper;
+                match id_lock {
+                    Some((id, lock)) => {
+                        InvokeSandbox::create_named(&parent, &id, lock, Some(pending), &upper_of)
+                    }
+                    None => {
+                        let mut sandbox = InvokeSandbox::create(&parent, Some(pending))?;
+                        sandbox.set_upper(upper_of(sandbox.dir()));
+                        Ok(sandbox)
+                    }
+                }
+            }
         })
         .await?;
         crate::engine::sandbox_cleaner::enqueue(

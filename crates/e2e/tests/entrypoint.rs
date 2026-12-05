@@ -2717,3 +2717,311 @@ target(name = "ep", driver = "bash", entrypoint = True,
     assert_eq!(got.trim(), "unset", "{got}");
     Ok(())
 }
+
+// ---- `heph run --invocation <ID>` (EP6) ----
+
+use heph::engine::{ForeignEntry, InvocationId, InvocationInUse};
+
+/// `//app:<name>`'s invocation parent: `<home>/sandbox/app/__invoke/<name>`.
+fn invoke_parent(engine: &Engine, name: &str) -> PathBuf {
+    engine.home.join("sandbox/app/__invoke").join(name)
+}
+
+fn named_request(addr: &str, cwd: &Path, out: &Path, id: &str) -> anyhow::Result<InvokeRequest> {
+    Ok(request(addr, cwd, &[], out)?
+        .with_invocation(InvocationId::new(id)?, Some("session-a".to_owned())))
+}
+
+/// The `InvocationInUse` refusal in a heph-side failure.
+fn in_use(outcome: anyhow::Result<InvokeOutcome>) -> InvocationInUse {
+    let err = failed(outcome);
+    match err.downcast::<InvocationInUse>() {
+        Ok(e) => e,
+        Err(err) => panic!("expected InvocationInUse, got {err:#}"),
+    }
+}
+
+/// A leftover a SIGKILLed owner of `id-<id>` leaves: the directory, its free
+/// lock file, the tool's files (one read-only directory), and a symlink out
+/// of it to `outside`, which must survive the reclaim.
+fn leftover(parent: &Path, id: &str, lock: &str, outside: &Path) -> anyhow::Result<PathBuf> {
+    let dir = parent.join(format!("id-{id}"));
+    std::fs::create_dir_all(dir.join("ws/ro"))?;
+    std::fs::write(dir.join(lock), b"")?;
+    std::fs::write(dir.join("stale"), b"previous run")?;
+    std::fs::write(dir.join("ws/ro/f"), b"x")?;
+    std::fs::set_permissions(
+        dir.join("ws/ro"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o555),
+    )?;
+    std::os::unix::fs::symlink(outside, dir.join("ws/link"))?;
+    Ok(dir)
+}
+
+const NAMED_BUILD: &str = r#"
+target(name = "ep", driver = "bash", entrypoint = True, params = {"test": heph.core.param()},
+       run = "printf '%s' \"$WORKSPACE_ROOT\" > \"$HEPH_TEST_OUT\"; [ ! -e \"$WORKSPACE_ROOT/../stale\" ] || exit 9")
+target(name = "hold", driver = "bash", entrypoint = True,
+       run = "touch \"$HEPH_TEST_OUT.started\"; i=0; while [ ! -e \"$HEPH_TEST_OUT.go\" ]; do i=$((i+1)); [ $i -gt 2400 ] && exit 7; sleep 0.05; done")
+target(name = "big", driver = "bash", entrypoint = True,
+       run = "cd \"$WORKSPACE_ROOT\" && mkdir many && cd many && seq 20000 | xargs touch && touch \"$HEPH_TEST_OUT.started\" && exec sleep 60")
+target(name = "quick", driver = "bash", entrypoint = True, run = "true")
+"#;
+
+/// `--invocation x` runs in `id-x` under the args-hashed invocation parent,
+/// and leaves nothing behind: no tree, no ID lock (ED11, EP6).
+#[tokio::test]
+async fn invocation_id_places_sandbox() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("app", NAMED_BUILD);
+    let out = ws.dir.path().join("out");
+    let addr = "//app:ep@test=a";
+    let exit = exited(invoke(&ws.engine, named_request(addr, ws.dir.path(), &out, "x")?).await);
+    assert_eq!(exit, Exit::Code(0));
+    let parent = invoke_parent(&ws.engine, &format!("ep_{}", parse_addr(addr)?.hash_str()));
+    let root = PathBuf::from(read(&out)?);
+    assert!(
+        root.starts_with(parent.join("id-x")),
+        "{} is not under {}",
+        root.display(),
+        parent.join("id-x").display()
+    );
+    let left: Vec<_> = std::fs::read_dir(&parent)?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "nothing left, the ID lock included: {left:?}"
+    );
+    Ok(())
+}
+
+/// A second live run with the same ID is refused with `InvocationInUse`,
+/// naming the holder (its pid and session) and the fix; once the first has
+/// exited, the ID is free again (EP6, ED16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invocation_id_in_use() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("app", NAMED_BUILD);
+    let out = ws.dir.path().join("hold");
+    let engine = Arc::clone(&ws.engine);
+    let req = named_request("//app:hold", ws.dir.path(), &out, "x")?;
+    let first = tokio::spawn(async move { invoke(&engine, req).await });
+    let started = ws.dir.path().join("hold.started");
+    wait_for("the first run's tool", || started.exists()).await?;
+
+    // From another engine on the same home too: the lock is on disk.
+    let other = ws.reopen()?;
+    for engine in [&ws.engine, &other] {
+        let req = named_request("//app:hold", ws.dir.path(), &out, "x")?;
+        let refused = in_use(invoke(engine, req).await);
+        assert_eq!(refused.invocation.as_str(), "x");
+        assert_eq!(refused.addr.format(), "//app:hold");
+        assert_eq!(refused.holder_pid, Some(std::process::id()));
+        assert_eq!(refused.holder_session.as_deref(), Some("session-a"));
+        let text = refused.to_string();
+        assert!(text.contains("pick a fresh ID"), "{text}");
+        assert!(
+            text.contains(&format!("pid {}", std::process::id())),
+            "{text}"
+        );
+    }
+    // The same ID of another target is its own.
+    let req = named_request("//app:quick", ws.dir.path(), &out, "x")?;
+    assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(0));
+
+    std::fs::write(ws.dir.path().join("hold.go"), b"")?;
+    assert_eq!(exited(first.await?), Exit::Code(0));
+    let req = named_request("//app:hold", ws.dir.path(), &out, "x")?;
+    assert_eq!(
+        exited(invoke(&ws.engine, req).await),
+        Exit::Code(0),
+        "free once the holder exited"
+    );
+    Ok(())
+}
+
+/// A dropped run's queued teardown holds the ID until its tree is gone: a
+/// rerun at once is refused, and one after the teardown runs (EP6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invocation_id_after_cancel() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("app", NAMED_BUILD);
+    let out = ws.dir.path().join("big");
+    let engine = Arc::clone(&ws.engine);
+    let req = named_request("//app:big", ws.dir.path(), &out, "x")?;
+    let run = tokio::spawn(async move { invoke(&engine, req).await });
+    let started = ws.dir.path().join("big.started");
+    wait_for("the tool to fill its sandbox", || started.exists()).await?;
+    run.abort();
+    assert!(run.await.is_err_and(|e| e.is_cancelled()));
+
+    // The queued teardown has 20,000 files to remove, under the ID's lock.
+    in_use(
+        invoke(
+            &ws.engine,
+            named_request("//app:big", ws.dir.path(), &out, "x")?,
+        )
+        .await,
+    );
+    let parent = invoke_parent(&ws.engine, "big");
+    wait_for("the queued teardown to finish", || {
+        std::fs::read_dir(&parent).is_ok_and(|rd| rd.count() == 0)
+    })
+    .await?;
+    // Free now: a run takes it (stopped by its signal, as above).
+    let req = named_request("//app:big", ws.dir.path(), &out, "x")?.with_signals({
+        let (tx, rx) = hplugin::driver::signal_channel();
+        tx.send(hplugin::driver::Signal::from_raw(libc::SIGTERM))?;
+        rx
+    });
+    assert_eq!(
+        exited(invoke(&ws.engine, req).await),
+        Exit::Signal(libc::SIGTERM)
+    );
+    Ok(())
+}
+
+/// A leftover `id-x` a dead owner left (`.owner`), and one with only
+/// `.owner-pending`, are each removed under the ID's lock without following
+/// a symlink out of them, and the ID runs in an empty tree (EP6).
+#[tokio::test]
+async fn invocation_leftover_reclaimed() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("app", NAMED_BUILD);
+    let addr = "//app:ep@test=a";
+    let parent = invoke_parent(&ws.engine, &format!("ep_{}", parse_addr(addr)?.hash_str()));
+    let outside = ws.dir.path().join("outside");
+    std::fs::create_dir_all(&outside)?;
+    std::fs::write(outside.join("keep"), b"not heph's")?;
+    for (id, lock) in [("x", ".owner"), ("y", ".owner-pending")] {
+        leftover(&parent, id, lock, &outside)?;
+        let out = ws.dir.path().join(format!("out-{id}"));
+        // The tool exits 9 if the leftover's `stale` is in its sandbox.
+        let req = named_request(addr, ws.dir.path(), &out, id)?;
+        assert_eq!(exited(invoke(&ws.engine, req).await), Exit::Code(0), "{id}");
+        let here = parent.join(format!("id-{id}"));
+        assert!(PathBuf::from(read(&out)?).starts_with(&here), "{id}");
+        assert_eq!(
+            read(&outside.join("keep"))?,
+            "not heph's",
+            "{id}: never followed"
+        );
+        let left: Vec<_> = std::fs::read_dir(&parent)?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert!(left.is_empty(), "{id}: {left:?}");
+    }
+    Ok(())
+}
+
+/// An `id-x` heph did not make — a symlink (to a tree that even has an
+/// `.owner`), a file, a directory with no lock file — is refused, and
+/// neither followed, entered nor removed (EP6).
+#[tokio::test]
+async fn invocation_foreign_entry_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("app", NAMED_BUILD);
+    let parent = invoke_parent(&ws.engine, "quick");
+    std::fs::create_dir_all(&parent)?;
+    let victim = ws.dir.path().join("victim");
+    std::fs::create_dir_all(&victim)?;
+    std::fs::write(victim.join(".owner"), b"")?;
+    std::fs::write(victim.join("data"), b"mine")?;
+    std::os::unix::fs::symlink(&victim, parent.join("id-link"))?;
+    std::fs::write(parent.join("id-file"), b"a file")?;
+    std::fs::create_dir_all(parent.join("id-bare"))?;
+    std::fs::write(parent.join("id-bare/data"), b"mine")?;
+    let out = ws.dir.path().join("out");
+    for id in ["link", "file", "bare"] {
+        let req = named_request("//app:quick", ws.dir.path(), &out, id)?;
+        let err = failed(invoke(&ws.engine, req).await);
+        let foreign = err
+            .downcast_ref::<ForeignEntry>()
+            .unwrap_or_else(|| panic!("{id}: expected ForeignEntry, got {err:#}"));
+        assert_eq!(foreign.path, parent.join(format!("id-{id}")));
+    }
+    assert!(std::fs::symlink_metadata(parent.join("id-link"))?.is_symlink());
+    assert_eq!(read(&victim.join("data"))?, "mine");
+    assert!(victim.join(".owner").exists());
+    assert_eq!(read(&parent.join("id-file"))?, "a file");
+    assert_eq!(read(&parent.join("id-bare/data"))?, "mine");
+    let names: std::collections::BTreeSet<_> = std::fs::read_dir(&parent)?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["id-bare", "id-file", "id-link"].map(String::from).into(),
+        "nothing created or left beside them, the ID locks included"
+    );
+    Ok(())
+}
+
+/// Two creators on one dead leftover: exactly one runs, the other is
+/// refused with `InvocationInUse`. And `heph gc`'s sweep racing a creator
+/// reclaiming a leftover at the same path never refuses or fails it (EP6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn invocation_races() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("app", NAMED_BUILD);
+    let outside = ws.dir.path().join("outside");
+    std::fs::create_dir_all(&outside)?;
+    let out = ws.dir.path().join("hold");
+    leftover(&invoke_parent(&ws.engine, "hold"), "x", ".owner", &outside)?;
+    let engines = [Arc::clone(&ws.engine), ws.reopen()?];
+    let mut runs = Vec::new();
+    for engine in &engines {
+        let engine = Arc::clone(engine);
+        let req = named_request("//app:hold", ws.dir.path(), &out, "x")?;
+        runs.push(tokio::spawn(async move { invoke(&engine, req).await }));
+    }
+    // The loser returns while the winner's tool still runs.
+    wait_for(
+        "one creator to be refused while the other holds the ID",
+        || runs.iter().any(|r| r.is_finished()),
+    )
+    .await?;
+    let i = runs
+        .iter()
+        .position(|r| r.is_finished())
+        .context("a finished run")?;
+    in_use(runs.remove(i).await?);
+    std::fs::write(ws.dir.path().join("hold.go"), b"")?;
+    assert_eq!(runs.len(), 1, "one winner");
+    for winner in runs {
+        assert_eq!(exited(winner.await?), Exit::Code(0));
+    }
+
+    // gc's sweep against creators reclaiming a leftover at the same path.
+    let parent = invoke_parent(&ws.engine, "quick");
+    for round in 0..30 {
+        leftover(&parent, "x", ".owner", &outside)?;
+        let gc = {
+            let engine = Arc::clone(&engines[1]);
+            tokio::spawn(async move { Arc::clone(&engine).gc_all(engine.new_state()).await })
+        };
+        let req = named_request("//app:quick", ws.dir.path(), &out, "x")?;
+        assert_eq!(
+            exited(invoke(&ws.engine, req).await),
+            Exit::Code(0),
+            "round {round}"
+        );
+        gc.await??;
+    }
+    Ok(())
+}
+
+/// An upper-case ID is refused before anything touches the disk, by the
+/// same check on every platform: on a case-insensitive volume `id-Vsc` and
+/// `id-vsc` would be one directory (ED13).
+#[test]
+fn invocation_id_case() {
+    let err = InvocationId::new("Vsc").expect_err("upper case refused");
+    assert_eq!(err.given, "Vsc");
+    assert!(err.to_string().contains("lowercase"), "{err}");
+    let ok = InvocationId::new("vsc").expect("lowercase accepted");
+    assert_eq!(ok.as_str(), "vsc");
+}

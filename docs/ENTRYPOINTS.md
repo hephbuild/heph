@@ -232,6 +232,37 @@ the `--param` that gives it (`FamilyUnbound`; `family_unbound` in `heph run
 selection; a family that is a build target is skipped by one too, and counted
 in the summary (`N families skipped`).
 
+### Naming the sandbox: `--invocation`
+
+An invocation runs in a fresh sandbox under
+`<home>/sandbox/<pkg>/__invoke/<name>/` (`<name>_<hash>` when the address
+binds params), under a random name. A client that needs the sandbox's path
+before the run starts, such as an editor mapping a debugger's source paths,
+names it instead:
+
+```sh
+heph run //go:test_one --param test=TestParse --invocation vsc-7f3a
+```
+
+The run's sandbox is then `…/__invoke/<name>/id-vsc-7f3a/` (under FUSE's mount
+when the run goes through FUSE). The ID is 1 to 64 characters of `a-z`, `0-9`,
+`_` and `-`; upper case is refused, so an ID names one directory on a
+case-insensitive volume too. It works on any single entrypoint, and is refused
+with a multi-target selection and on a build target. Like every flag of heph's,
+it goes before `--`: after it, `--invocation` is the program's argument.
+
+An ID names at most one live invocation of a target. A second run with an ID a
+live one holds fails with exit 1 and `InvocationInUse`, naming the holder's pid
+and session: pick a fresh ID. A client uses a new one per session. The ID stays
+held until the sandbox is gone, including the teardown of a run that was
+cancelled, so a rerun at once can be refused for a moment.
+
+What a killed heph left at `id-<ID>/` is removed by the ID's next run, before it
+starts. Anything else at that path, such as a symlink, a file or a directory
+heph did not make, is refused, never entered or removed: remove it yourself, or
+pick another ID. The per-ID lock file `.id-<ID>.lock` sits beside the
+sandboxes; `heph gc` and the sweeps leave it alone.
+
 ### `heph run` of a build target
 
 This is about a target without `entrypoint = True`. heph builds it, and an
