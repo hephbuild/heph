@@ -16,8 +16,8 @@
 //! runs under `GOTOOLCHAIN=local`, so it needs a workspace toolchain of Go
 //! 1.25.0 or newer: an older one fails rather than fetching a newer one.
 //!
-//! On darwin delve debugs through Xcode's `debugserver` at run time. It builds
-//! without cgo all the same.
+//! On darwin delve debugs through Xcode's `debugserver` at run time, which
+//! [`DEBUGSERVER_LAUNCHER`] finds. It builds without cgo all the same.
 //!
 //! To move the pin: generate a module that imports `cmd/dlv` (a `tools.go` as in
 //! [`TOOLS_GO`]), `go get github.com/go-delve/delve@<version>`, `go mod tidy`,
@@ -46,6 +46,72 @@ pub const DLV_VERSION: &str = "v1.27.2";
 /// companions name. A literal so it can be a `const`; a test holds it to the
 /// parts above.
 pub const DLV_ADDR: &str = "//@heph/go/dlv/v1.27.2:dlv";
+
+/// The OS a debug entrypoint runs delve on: the host this plugin was built
+/// for, since an entrypoint runs in the caller's world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DebugHost {
+    /// The pinned delve is enough.
+    Linux,
+    /// delve needs Apple's signed `debugserver`, a host tool heph does not
+    /// pin (D18): [`DEBUGSERVER_LAUNCHER`] finds it.
+    MacOs,
+}
+
+impl DebugHost {
+    /// The host this plugin was built for.
+    pub(crate) const CURRENT: Self = if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else {
+        Self::Linux
+    };
+
+    /// The words that start delve on this host, before delve's own argv:
+    /// none on Linux, [`DEBUGSERVER_LAUNCHER`] under `/bin/sh` on macOS.
+    pub(crate) fn launcher(self) -> &'static [&'static str] {
+        match self {
+            Self::Linux => &[],
+            Self::MacOs => &["/bin/sh", "-c", DEBUGSERVER_LAUNCHER, "sh"],
+        }
+    }
+}
+
+/// On macOS, runs its arguments (delve's argv) with `DELVE_DEBUGSERVER_PATH`
+/// set to the host's Apple `debugserver`, resolved when the entrypoint runs.
+///
+/// Only Apple's signed `debugserver` may attach to a process. delve looks for
+/// one under `xcode-select -p`, which honours `DEVELOPER_DIR`; a devenv (nix)
+/// shell sets that to its Apple SDK, so delve falls back to nix's
+/// `lldb-server`, which crashes ("trace/BPT trap"). An entrypoint's `env` can
+/// set a variable but not remove one, so the launcher asks `xcode-select`
+/// with `DEVELOPER_DIR` removed (the selected Xcode or Command Line Tools),
+/// then tries the Command Line Tools' fixed path, and hands delve the first
+/// `debugserver` it finds. `DEVELOPER_DIR` itself stays as it was, for delve
+/// and the test binary alike. A `DELVE_DEBUGSERVER_PATH` the caller already
+/// set wins, as it does in delve. With no `debugserver`, the run fails with
+/// D18's message instead of reaching `lldb-server`.
+///
+/// POSIX sh, absolute paths only, no `${`: the engine reads `${…}` in a
+/// deferrable field as a reference.
+pub(crate) const DEBUGSERVER_LAUNCHER: &str = r#"if [ -z "$DELVE_DEBUGSERVER_PATH" ]; then
+  l=LLDB.framework/Versions/A/Resources/debugserver
+  s=$(unset DEVELOPER_DIR; /usr/bin/xcode-select -p 2>/dev/null) || s=
+  for d in "$s" /Library/Developer/CommandLineTools; do
+    [ -n "$d" ] || continue
+    for p in "$d/../SharedFrameworks/$l" "$d/Library/PrivateFrameworks/$l"; do
+      if [ -x "$p" ]; then
+        DELVE_DEBUGSERVER_PATH=$p
+        export DELVE_DEBUGSERVER_PATH
+        break 2
+      fi
+    done
+  done
+  if [ -z "$DELVE_DEBUGSERVER_PATH" ]; then
+    echo 'heph: delve needs the debugserver from Xcode on macOS, and none was found: install the Xcode Command Line Tools (`xcode-select --install`)' >&2
+    exit 1
+  fi
+fi
+exec "$@""#;
 
 /// The package `go build` builds.
 const DLV_MAIN_PKG: &str = "github.com/go-delve/delve/cmd/dlv";
@@ -395,5 +461,82 @@ mod tests {
             write_file_cmd("f", "a b\nit's\n\n"),
             r"printf '%s\n' 'a b' 'it'\''s' '' > f"
         );
+    }
+
+    /// A nix shell's `DEVELOPER_DIR`: an Apple SDK with no `debugserver`.
+    const NIX_SDK: &str = "/nix/store/0000-apple-sdk-14.4";
+
+    /// Runs [`DEBUGSERVER_LAUNCHER`] over a command that prints what delve
+    /// would see, `<DELVE_DEBUGSERVER_PATH>|<DEVELOPER_DIR>`, under a nix
+    /// `DEVELOPER_DIR` and `debugserver_path` as the caller's
+    /// `DELVE_DEBUGSERVER_PATH`.
+    fn launch(debugserver_path: Option<&str>) -> std::process::Output {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", DEBUGSERVER_LAUNCHER, "sh", "/bin/sh", "-c"])
+            .arg(r#"printf '%s|%s' "$DELVE_DEBUGSERVER_PATH" "$DEVELOPER_DIR""#)
+            .env("DEVELOPER_DIR", NIX_SDK)
+            .env_remove("DELVE_DEBUGSERVER_PATH");
+        if let Some(path) = debugserver_path {
+            cmd.env("DELVE_DEBUGSERVER_PATH", path);
+        }
+        cmd.output().expect("run /bin/sh")
+    }
+
+    const INSTALL_HINT: &str = "install the Xcode Command Line Tools (`xcode-select --install`)";
+
+    /// A `DELVE_DEBUGSERVER_PATH` the caller set wins, as it does in delve,
+    /// and `DEVELOPER_DIR` reaches delve unchanged.
+    #[test]
+    fn launcher_keeps_the_callers_debugserver() {
+        let out = launch(Some("/opt/debugserver"));
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("/opt/debugserver|{NIX_SDK}")
+        );
+    }
+
+    /// With no Xcode and no Command Line Tools (every Linux host), the run
+    /// fails with D18's hint before delve starts, rather than letting delve
+    /// fall back to an `lldb-server` that cannot attach.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_without_a_debugserver_fails_with_the_install_hint() {
+        let out = launch(None);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "delve ran: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(INSTALL_HINT), "{stderr}");
+    }
+
+    /// Under a nix `DEVELOPER_DIR`, the launcher hands delve the host's
+    /// `debugserver` from the selected Xcode or Command Line Tools, and
+    /// leaves `DEVELOPER_DIR` as it was. A Mac with neither gets the hint.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launcher_finds_the_host_debugserver_past_a_nix_developer_dir() {
+        let selected = std::process::Command::new("/usr/bin/xcode-select")
+            .arg("-p")
+            .env_remove("DEVELOPER_DIR")
+            .output()
+            .expect("run xcode-select");
+        let clt = std::path::Path::new(
+            "/Library/Developer/CommandLineTools/Library/PrivateFrameworks/\
+             LLDB.framework/Versions/A/Resources/debugserver",
+        );
+        let out = launch(None);
+        if !selected.status.success() && !clt.exists() {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(INSTALL_HINT), "{stderr}");
+            return;
+        }
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (path, developer_dir) = stdout.split_once('|').expect("two fields");
+        assert_eq!(developer_dir, NIX_SDK);
+        assert!(path.ends_with("/debugserver"), "{path}");
+        assert!(!path.starts_with(NIX_SDK), "{path}");
+        assert!(std::path::Path::new(path).is_file(), "{path}");
     }
 }

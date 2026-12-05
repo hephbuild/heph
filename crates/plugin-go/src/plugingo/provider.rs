@@ -3087,7 +3087,12 @@ impl ProviderInner {
                 if test_env.runner.is_some() || self.runner.is_some() {
                     return Err(GetError::NotFound);
                 }
-                let spec = target_ide::entrypoint_spec(addr.clone(), &base, use_case);
+                let spec = target_ide::entrypoint_spec(
+                    addr.clone(),
+                    &base,
+                    use_case,
+                    dlv::DebugHost::CURRENT,
+                );
                 let meta = target_ide::entrypoint_meta(binary, use_case, pkg_path, files)
                     .map_err(GetError::Other)?;
                 Ok(GetResponse::with_meta(spec, meta))

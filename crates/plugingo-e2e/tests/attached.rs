@@ -831,9 +831,11 @@ async fn dlv_call(
 }
 
 /// Attach to the headless delve on `port` as an editor would, once it
-/// listens: continue the test process (no breakpoint is set) until it exits,
-/// then detach, which ends delve. Returns the process's exit status.
-async fn dlv_session(port: u16) -> anyhow::Result<i64> {
+/// listens: break on the test function `func` (`<import path>.<name>`),
+/// continue to it, check the stack trace has it on top with its source line,
+/// continue the test process until it exits, then detach, which ends delve.
+/// Returns the process's exit status.
+async fn dlv_session(port: u16, func: &str) -> anyhow::Result<i64> {
     // delve is built first, so retry the connect until it listens; the
     // caller's timeout bounds the wait.
     let stream = loop {
@@ -849,11 +851,69 @@ async fn dlv_session(port: u16) -> anyhow::Result<i64> {
         state.pointer("/State/exited") != Some(&serde_json::Value::Bool(true)),
         "the test process exited before anyone continued it: {state}"
     );
+    // A breakpoint on the test function, hit: delve can read the binary's
+    // symbols and stop the process, which is what attaching is for.
+    let bp = dlv_call(
+        &mut conn,
+        2,
+        "RPCServer.CreateBreakpoint",
+        serde_json::json!({"Breakpoint": {"functionName": func}}),
+    )
+    .await?;
+    let bp_id = bp
+        .pointer("/Breakpoint/id")
+        .and_then(serde_json::Value::as_i64)
+        .with_context(|| format!("no breakpoint id in {bp}"))?;
+    let state = dlv_call(
+        &mut conn,
+        3,
+        "RPCServer.Command",
+        serde_json::json!({"name": "continue"}),
+    )
+    .await?;
+    let thread = state
+        .pointer("/State/currentThread")
+        .with_context(|| format!("continue stopped nowhere: {state}"))?;
+    anyhow::ensure!(
+        thread
+            .pointer("/breakPoint/id")
+            .and_then(serde_json::Value::as_i64)
+            == Some(bp_id),
+        "continue did not stop at the breakpoint on {func}: {state}"
+    );
+    let goroutine = thread
+        .get("goroutineID")
+        .and_then(serde_json::Value::as_i64)
+        .with_context(|| format!("no goroutine in {state}"))?;
+    let trace = dlv_call(
+        &mut conn,
+        4,
+        "RPCServer.Stacktrace",
+        serde_json::json!({"Id": goroutine, "Depth": 10}),
+    )
+    .await?;
+    let top = trace
+        .pointer("/Locations/0")
+        .with_context(|| format!("an empty stack trace: {trace}"))?;
+    anyhow::ensure!(
+        top.pointer("/function/name")
+            .and_then(serde_json::Value::as_str)
+            == Some(func)
+            && top
+                .get("file")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|f| f.ends_with("_test.go"))
+            && top
+                .get("line")
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|l| l > 0),
+        "the stack trace does not start in {func} with a source line: {trace}"
+    );
     // Run it to its exit, so the tests the filter selected run and record.
     // delve answers a `continue` that ends in the exit with the exited state.
     let state = dlv_call(
         &mut conn,
-        2,
+        5,
         "RPCServer.Command",
         serde_json::json!({"name": "continue"}),
     )
@@ -870,7 +930,7 @@ async fn dlv_session(port: u16) -> anyhow::Result<i64> {
     // replies; what matters is that delve exits, which the invoke reports.
     let _detached = dlv_call(
         &mut conn,
-        3,
+        6,
         "RPCServer.Detach",
         serde_json::json!({"Kill": true}),
     )
@@ -899,14 +959,18 @@ fn debugserver_unusable() -> Option<String> {
                 .to_string(),
         );
     }
-    // Where delve looks (pkg/proc/gdbserial): the Command Line Tools, then the
-    // selected developer directory.
+    // Where the debug entrypoint's launcher looks: the developer directory
+    // `xcode-select` selects with `DEVELOPER_DIR` removed (a devenv shell
+    // points it at nix's SDK, which has no debugserver), then the Command
+    // Line Tools.
     let mut candidates = vec![PathBuf::from(
         "/Library/Developer/CommandLineTools/Library/PrivateFrameworks/LLDB.framework/Versions/A/Resources/debugserver",
     )];
-    if let Ok(out) = std::process::Command::new("xcode-select")
+    if let Ok(out) = std::process::Command::new("/usr/bin/xcode-select")
         .arg("-p")
+        .env_remove("DEVELOPER_DIR")
         .output()
+        && out.status.success()
     {
         let dev = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
         candidates
@@ -1004,7 +1068,7 @@ async fn go_test_debug_builds_dlv_lazily() -> anyhow::Result<()> {
         tokio::pin!(session);
         let status = tokio::select! {
             exit = &mut session => anyhow::bail!("test_debug ended before delve listened: {exit:?}"),
-            status = dlv_session(port) => status?,
+            status = dlv_session(port, "example.com/attached/two.TestA") => status?,
         };
         anyhow::Ok((status, session.await?))
     };
