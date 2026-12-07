@@ -571,6 +571,7 @@ mod tests {
                 ("", "\"declare_tool\""),
                 ("", "\"see_log\""),
                 ("", "\"credential_source\""),
+                ("", "\"fresh_invocation_id\""),
                 ("", "\"other\""),
             ]),
             _ => return None,

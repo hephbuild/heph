@@ -61,6 +61,7 @@ inspect failure	hints	[object]	free	default
 inspect failure	hints[].kind	"credential_source"	free	default
 inspect failure	hints[].kind	"declare_tool"	free	default
 inspect failure	hints[].kind	"did_you_mean"	free	default
+inspect failure	hints[].kind	"fresh_invocation_id"	free	default
 inspect failure	hints[].kind	"other"	free	default
 inspect failure	hints[].kind	"see_log"	free	default
 inspect failure	hints[].kind	"valid_values"	free	default
@@ -238,6 +239,7 @@ run	hints	[object]	free	default
 run	hints[].kind	"credential_source"	free	default
 run	hints[].kind	"declare_tool"	free	default
 run	hints[].kind	"did_you_mean"	free	default
+run	hints[].kind	"fresh_invocation_id"	free	default
 run	hints[].kind	"other"	free	default
 run	hints[].kind	"see_log"	free	default
 run	hints[].kind	"valid_values"	free	default
@@ -630,6 +632,7 @@ validate	problems[].hints	[object]	free	default
 validate	problems[].hints[].kind	"credential_source"	free	default
 validate	problems[].hints[].kind	"declare_tool"	free	default
 validate	problems[].hints[].kind	"did_you_mean"	free	default
+validate	problems[].hints[].kind	"fresh_invocation_id"	free	default
 validate	problems[].hints[].kind	"other"	free	default
 validate	problems[].hints[].kind	"see_log"	free	default
 validate	problems[].hints[].kind	"valid_values"	free	default

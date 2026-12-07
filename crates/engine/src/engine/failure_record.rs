@@ -256,6 +256,10 @@ pub(crate) fn compact_as(
     if let Some(a) = downcast_chain_ref::<crate::engine::credential::AuthRequiredError>(e) {
         diagnostic.hints.push(a.hint());
     }
+    // An invocation ID a live invocation holds: pick a fresh one.
+    if let Some(u) = downcast_chain_ref::<crate::engine::invoke::InvocationInUse>(e) {
+        diagnostic.hints.push(u.hint());
+    }
     // A credential loop: how to break it.
     if let Some(l) = downcast_chain_ref::<crate::engine::credential::CredentialLoop>(e) {
         diagnostic.hints.push(l.hint());
@@ -2465,6 +2469,36 @@ mod tests {
             rec.missing_dep.as_ref().map(|m| m.dep.as_str()),
             Some("//d:missing")
         );
+    }
+
+    /// An invocation ID in use carries the typed `fresh_invocation_id` hint,
+    /// found by type: on its own, under a context, and behind a memoizer's
+    /// shared wrapper, as a run's chain carries it.
+    #[test]
+    fn an_invocation_in_use_hints_a_fresh_id() {
+        use crate::engine::invoke::InvocationInUse;
+        use crate::engine::invoke_sandbox::InvocationId;
+        let in_use = || InvocationInUse {
+            addr: addr("//p:t"),
+            invocation: InvocationId::new("sess-1").expect("id"),
+            holder_pid: Some(42),
+            holder_session: None,
+        };
+        for e in [
+            anyhow::Error::new(in_use()),
+            anyhow::Error::new(in_use()).context("invoke //p:t"),
+            hcore::hmemoizer::nest(anyhow::Error::new(in_use())).context("invoke //p:t"),
+        ] {
+            let rec = of(&e);
+            let hints: Vec<_> = rec
+                .diagnostic
+                .hints
+                .iter()
+                .filter(|h| h.kind == HintKind::FreshInvocationId)
+                .collect();
+            assert_eq!(hints.len(), 1, "{e:#}: {:?}", rec.diagnostic.hints);
+            assert!(hints[0].text.contains("stop pid 42"), "{:?}", hints[0]);
+        }
     }
 
     /// Contract 2's `location.stale`: a missing dep declared in a file that

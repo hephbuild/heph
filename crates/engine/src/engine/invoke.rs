@@ -365,6 +365,40 @@ pub struct InvocationInUse {
     pub holder_session: Option<String>,
 }
 
+impl InvocationInUse {
+    /// What to do about it, as a typed hint (`fresh_invocation_id`): a
+    /// `--json` client reads the kind, never the message.
+    pub fn hint(&self) -> hcore::diagnostic::Hint {
+        hcore::diagnostic::Hint::new(
+            hcore::diagnostic::HintKind::FreshInvocationId,
+            format!(
+                "pick a fresh invocation ID (a client uses a new one per session){}",
+                holder_hint(self.holder_pid, self.holder_session.as_deref())
+            ),
+        )
+    }
+}
+
+/// The failure record of `addr`'s own invocation failing with `e` (an
+/// entrypoint refused before or around its run, e.g. [`InvocationInUse`]):
+/// `addr` is the culprit and the entry, reached from itself, scrubbed of what
+/// the request handed it. For a caller reporting an invocation's own failure
+/// in the shape every other failure takes.
+pub fn invocation_failure_record(
+    rs: &RequestState,
+    addr: &Addr,
+    e: &anyhow::Error,
+) -> hcore::failure::FailureRecord {
+    let mut record = crate::engine::failure_record::compact(
+        e,
+        &hplugin::error::Culprit::Target(addr.clone()),
+        addr,
+        &rs.scrub_for(&[addr]),
+    );
+    record.path = vec![addr.format()];
+    record
+}
+
 fn holder_clause(pid: Option<u32>, session: Option<&str>) -> String {
     match (pid, session) {
         (Some(p), Some(s)) => format!(" (pid {p}, session {s})"),

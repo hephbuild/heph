@@ -324,6 +324,9 @@ pub enum HintKind {
     /// step's hint in the record's
     /// [`credential_walk`](crate::failure::FailureRecord::credential_walk).
     CredentialSource,
+    /// The invocation ID is held by another live process: pick a fresh one
+    /// (or stop the holder).
+    FreshInvocationId,
     /// Anything else.
     #[serde(other)]
     Other,
@@ -338,6 +341,7 @@ impl HintKind {
             Self::DeclareTool => "declare_tool",
             Self::SeeLog => "see_log",
             Self::CredentialSource => "credential_source",
+            Self::FreshInvocationId => "fresh_invocation_id",
             Self::Other => "other",
         }
     }
@@ -351,6 +355,7 @@ impl HintKind {
             "declare_tool" => Self::DeclareTool,
             "see_log" => Self::SeeLog,
             "credential_source" => Self::CredentialSource,
+            "fresh_invocation_id" => Self::FreshInvocationId,
             _ => Self::Other,
         }
     }
@@ -814,12 +819,13 @@ mod tests {
     /// stages; a name no kind writes (a newer peer's) reads as `Other`.
     #[test]
     fn every_hint_kind_spelling() {
-        const ROWS: [(HintKind, &str); 6] = [
+        const ROWS: [(HintKind, &str); 7] = [
             (HintKind::DidYouMean, "did_you_mean"),
             (HintKind::ValidValues, "valid_values"),
             (HintKind::DeclareTool, "declare_tool"),
             (HintKind::SeeLog, "see_log"),
             (HintKind::CredentialSource, "credential_source"),
+            (HintKind::FreshInvocationId, "fresh_invocation_id"),
             (HintKind::Other, "other"),
         ];
         for (kind, name) in ROWS {
@@ -829,6 +835,7 @@ mod tests {
                 | HintKind::DeclareTool
                 | HintKind::SeeLog
                 | HintKind::CredentialSource
+                | HintKind::FreshInvocationId
                 | HintKind::Other => {}
             }
             assert_eq!(kind.as_str(), name);

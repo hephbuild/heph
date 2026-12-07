@@ -127,7 +127,7 @@ pub(crate) mod run_log;
 pub mod run_timeout;
 pub use invoke::{
     InvocationInUse, InvocationStartHook, InvocationStarted, InvokeOutcome, InvokeRequest,
-    PrepareRequest, PreparedEndpoint, PreparedInvocation,
+    PrepareRequest, PreparedEndpoint, PreparedInvocation, invocation_failure_record,
 };
 pub(crate) mod invoke_sandbox;
 pub use invoke_sandbox::{ForeignEntry, InvalidInvocationId, InvocationHolder, InvocationId};

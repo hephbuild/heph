@@ -2720,8 +2720,9 @@ target(name = "ep", driver = "bash", entrypoint = True,
 
 // ---- `heph run --invocation <ID>` (EP6) ----
 
+use hcore::diagnostic::HintKind;
 use heph::engine::sandbox_cleaner::RemovalGate;
-use heph::engine::{ForeignEntry, InvocationId, InvocationInUse};
+use heph::engine::{ForeignEntry, InvocationId, InvocationInUse, invocation_failure_record};
 
 /// `//app:<name>`'s invocation parent: `<home>/sandbox/app/__invoke/<name>`.
 fn invoke_parent(engine: &Engine, name: &str) -> PathBuf {
@@ -2816,7 +2817,19 @@ async fn invocation_id_in_use() -> anyhow::Result<()> {
     let other = ws.reopen()?;
     for engine in [&ws.engine, &other] {
         let req = named_request("//app:hold", ws.dir.path(), &out, "x")?;
-        let refused = in_use(invoke(engine, req).await);
+        let rs = engine.new_state();
+        let err = failed(Arc::clone(engine).invoke(Arc::clone(&rs), req).await);
+        // A `--json` client reads the remedy by its kind, not the message.
+        let record = invocation_failure_record(&rs, &parse_addr("//app:hold")?, &err);
+        let fresh: Vec<_> = record
+            .diagnostic
+            .hints
+            .iter()
+            .filter(|h| h.kind == HintKind::FreshInvocationId)
+            .collect();
+        assert_eq!(fresh.len(), 1, "{:?}", record.diagnostic.hints);
+        assert_eq!(record.addr.as_deref(), Some("//app:hold"));
+        let refused = in_use(Ok(InvokeOutcome::Failed(err)));
         assert_eq!(refused.invocation.as_str(), "x");
         assert_eq!(refused.addr.format(), "//app:hold");
         assert_eq!(refused.holder_pid, Some(std::process::id()));
