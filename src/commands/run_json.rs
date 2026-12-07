@@ -1372,6 +1372,17 @@ pub async fn collect_invocation<W: Write>(
     collect_with(run, fold, last, events, forward, src, list).await
 }
 
+impl Collected<Invoked> {
+    /// Whether the list of a [`collect_invocation`] may be closed: the
+    /// invocation was not cancelled and every entry was written. Nothing is
+    /// matched, so the entrypoint's own record, written last, makes it whole.
+    pub fn invocation_may_close(&self) -> bool {
+        self.res.as_ref().is_ok_and(|i| !i.is_cancelled())
+            && self.write_error.is_none()
+            && self.field_error.is_none()
+    }
+}
+
 /// The document's own end under `--json-out` of an entrypoint, once `ended`
 /// (how the invocation ended, rendered) is known. A document that could not
 /// be written (`doc`) is the command's error when the tool succeeded or the
@@ -2753,6 +2764,200 @@ mod tests {
             let err = e.ensure_utf8().expect_err("non-UTF-8 refused").to_string();
             assert!(err.contains("is not UTF-8"), "{err}");
             assert!(err.contains("/home/h\u{fffd}x/sandbox/ws"), "{err}");
+        }
+    }
+
+    /// `collect_invocation` of `//p:e` whose run ended as `invoked`, its list
+    /// closed as `run --json-out` closes it: the records, and whether the
+    /// list got its `]`.
+    async fn invocation_doc(invoked: Invoked) -> (Vec<serde_json::Value>, bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
+        let rs = engine.new_state_with_events(false, None);
+        let out = output::JsonArgs::<RunEntry>::try_parse_from(["--json"]).expect("flags");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(tx);
+        let opts = ResultOptions::default();
+        let src = Sources {
+            engine: &engine,
+            rs: &rs,
+            out: &out,
+            outputs: &OutputMatcher::None,
+            opts: &opts,
+        };
+        let mut buf = Vec::new();
+        let mut list = out
+            .printer_to(&mut buf, output::Style::Compact)
+            .start_list()
+            .expect("start the list");
+        let c = collect_invocation(
+            async { Ok(invoked) },
+            &at("//p:e"),
+            rx,
+            None,
+            &src,
+            &mut list,
+        )
+        .await;
+        assert!(c.write_error.is_none(), "{:?}", c.write_error);
+        assert!(c.field_error.is_none(), "{:?}", c.field_error);
+        if c.invocation_may_close() {
+            list.finish(&|| false).expect("close the list");
+        } else {
+            drop(list);
+        }
+        let text = String::from_utf8(buf).expect("utf-8");
+        let closed = text.trim_end().ends_with(']');
+        let doc = if closed {
+            text.clone()
+        } else {
+            format!("{text}\n]")
+        };
+        let records = serde_json::from_str(&doc).unwrap_or_else(|e| panic!("{e}: {text}"));
+        (records, closed)
+    }
+
+    /// An entrypoint stopped before its program exited is one `cancelled`
+    /// record, and the list is left without its `]` (JSON_OUTPUT.md: "The
+    /// list is closed unless the run was cancelled"). A program that exited,
+    /// even on a signal, or a failure with the token not cancelled, is not a
+    /// cancellation: its record says how it ended and the list is closed.
+    #[tokio::test]
+    async fn invocation_cancelled_record_leaves_the_list_open() {
+        use crate::engine::InvokeOutcome;
+        use hcore::process::Exit;
+        let cases: Vec<(&str, Invoked, &str, bool)> = vec![
+            (
+                "the driver's bare `cancelled`, the token cancelled",
+                Invoked {
+                    outcome: Ok(InvokeOutcome::Failed(anyhow::anyhow!("cancelled"))),
+                    cancelled: true,
+                },
+                "cancelled",
+                false,
+            ),
+            (
+                "a CancelledError before the invocation",
+                Invoked {
+                    outcome: Err(anyhow::Error::new(crate::engine::error::CancelledError)),
+                    cancelled: false,
+                },
+                "cancelled",
+                false,
+            ),
+            (
+                "the same failure, the token not cancelled",
+                Invoked {
+                    outcome: Ok(InvokeOutcome::Failed(anyhow::anyhow!("cancelled"))),
+                    cancelled: false,
+                },
+                "failed",
+                true,
+            ),
+            (
+                "the program exited on a signal, then the token was cancelled",
+                Invoked {
+                    outcome: Ok(InvokeOutcome::Exited(Exit::Signal(2))),
+                    cancelled: true,
+                },
+                "failed",
+                true,
+            ),
+            (
+                "the program exited 0",
+                Invoked {
+                    outcome: Ok(InvokeOutcome::Exited(Exit::Code(0))),
+                    cancelled: true,
+                },
+                "ran",
+                true,
+            ),
+        ];
+        for (what, invoked, outcome, closes) in cases {
+            let (records, closed) = invocation_doc(invoked).await;
+            assert_eq!(records.len(), 1, "{what}: {records:?}");
+            let rec = &records[0];
+            assert_eq!(rec["addr"], "//p:e", "{what}: {rec}");
+            assert_eq!(rec["outcome"], outcome, "{what}: {rec}");
+            if outcome != "ran" {
+                assert!(rec["exit_code"].is_null(), "{what}: {rec}");
+            }
+            assert_eq!(closed, closes, "{what}: whether the list is closed");
+        }
+    }
+
+    /// `invocation_exit`: a written document leaves every end as it was;
+    /// an unwritten one is the command's error when the program exited 0 or
+    /// the run was cancelled, and otherwise is logged while the end (the
+    /// program's failure, heph's own) keeps its exit.
+    #[test]
+    fn invocation_exit_branches() {
+        use crate::commands::run::{EXIT_CANCELLED, InvokeFailed};
+        use hcore::process::Exit;
+
+        #[derive(Debug, PartialEq)]
+        enum End {
+            Exit(Option<Exit>),
+            /// The error's text, and its `InvokeFailed` code if it is one.
+            Err(String, Option<u8>),
+        }
+        fn end_of(r: anyhow::Result<Option<Exit>>) -> End {
+            match r {
+                Ok(exit) => End::Exit(exit),
+                Err(e) => End::Err(
+                    e.to_string(),
+                    e.downcast_ref::<InvokeFailed>().map(|f| f.code),
+                ),
+            }
+        }
+        // Each end, and whether an unwritten document lets it keep its exit.
+        fn ends() -> Vec<(&'static str, anyhow::Result<Option<Exit>>, bool)> {
+            let failed = |code: u8, msg: &str| {
+                Err(InvokeFailed {
+                    code,
+                    error: anyhow::anyhow!("{msg}"),
+                }
+                .into())
+            };
+            vec![
+                ("the program exited 0", Ok(Some(Exit::Code(0))), false),
+                ("the program exited 3", Ok(Some(Exit::Code(3))), true),
+                ("the program was killed", Ok(Some(Exit::Signal(9))), true),
+                ("a cancellation finalize swallowed", Ok(None), false),
+                ("heph failed to invoke it", failed(1, "spawn failed"), true),
+                (
+                    "cancelled before the program ran",
+                    failed(EXIT_CANCELLED, "cancelled"),
+                    false,
+                ),
+                (
+                    "an error before resolution",
+                    Err(anyhow::anyhow!("no such target")),
+                    true,
+                ),
+            ]
+        }
+        let doc = || anyhow::anyhow!("writing out.json: disk full");
+        for ((what, ended, _), (_, same, _)) in ends().into_iter().zip(ends()) {
+            let expected = end_of(same);
+            assert_eq!(
+                end_of(invocation_exit(None, ended)),
+                expected,
+                "{what}: a written document changes nothing"
+            );
+        }
+        for ((what, ended, keeps), (_, same, _)) in ends().into_iter().zip(ends()) {
+            let expected = if keeps {
+                end_of(same)
+            } else {
+                End::Err(doc().to_string(), None)
+            };
+            assert_eq!(
+                end_of(invocation_exit(Some(doc()), ended)),
+                expected,
+                "{what}: the document could not be written"
+            );
         }
     }
 }

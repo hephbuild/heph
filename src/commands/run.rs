@@ -1119,6 +1119,9 @@ impl RunApp {
         let collected =
             run_json::collect_invocation(run, &addr, events, ctx.event_sender(), &src, &mut list)
                 .await;
+        // Closed unless the invocation was cancelled or an entry is
+        // missing: the list is whole once the entrypoint's record is in.
+        let close = collected.invocation_may_close();
         let run_json::Collected {
             res,
             events: mut rest,
@@ -1137,13 +1140,7 @@ impl RunApp {
             });
         }
         let invoked = res?;
-        // Closed unless the invocation was cancelled or an entry is
-        // missing: the list is whole once the entrypoint's record is in.
-        if !invoked.is_cancelled()
-            && write_error.is_none()
-            && field_error.is_none()
-            && let Err(e) = list.finish(&|| false)
-        {
+        if close && let Err(e) = list.finish(&|| false) {
             write_error = Some(e);
         }
         let ended = end_invocation(&ctx, &rs, &shown, invoked).await;
