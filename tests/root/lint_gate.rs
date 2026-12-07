@@ -10,11 +10,13 @@
 //! Every test below asserts a *selection* invariant — which code the gate is
 //! pointed at, and whether what it finds can actually turn a check red —
 //! because that is the class of failure that is silent. A lint the gate can see
-//! fails loudly; a crate the gate cannot see fails never. Five axes, each of
+//! fails loudly; a crate the gate cannot see fails never. Six axes, each of
 //! which has already gone wrong or been left open:
 //!
 //!   - which packages — `--workspace`;
 //!   - which targets — `--all-targets`;
+//!   - which shape — `--all-targets` turns on dev-dependency features, so the
+//!     release build (`--lib --bins`, none of them) needs a pass of its own;
 //!   - which feature set — `--no-default-features`, whose obvious spelling is a
 //!     silent no-op in this workspace;
 //!   - which platform — macOS was linted nowhere;
@@ -190,9 +192,9 @@ fn the_lint_script_selects_the_whole_workspace() {
     let lines = clippy_lines(&lint);
 
     assert!(
-        lines.len() >= 3,
-        "expected at least three clippy invocations in `lint` (default features, \
-         --all-features, --no-default-features); found {lines:?}"
+        lines.len() >= 4,
+        "expected at least four clippy invocations in `lint` (default features, \
+         --all-features, --no-default-features, release); found {lines:?}"
     );
     for line in &lines {
         assert!(
@@ -201,6 +203,11 @@ fn the_lint_script_selects_the_whole_workspace() {
              cargo would select only the root package: members' libs get linted \
              with no lints applied and their test targets are never built."
         );
+        // The release pass leaves test targets out on purpose; its own test
+        // (`the_release_pass_lints_what_the_release_build_compiles`) holds it.
+        if is_release_pass(line) {
+            continue;
+        }
         assert!(
             line.contains("--all-targets"),
             "`{line}` omits --all-targets, so `#[cfg(test)] mod tests` and \
@@ -372,7 +379,8 @@ fn fix_selects_the_same_code_as_lint() {
              `cargo clippy --fix`"
         );
         assert!(
-            line.contains("--workspace") && line.contains("--all-targets"),
+            line.contains("--workspace")
+                && (line.contains("--all-targets") || is_release_pass(line)),
             "`{line}` does not select the whole workspace and every target, so \
              `fix` cannot reach the code `lint` fails on"
         );
@@ -415,6 +423,15 @@ fn fix_selects_the_same_code_as_lint() {
         );
     }
 
+    if lint_lines.iter().any(|line| is_release_pass(line)) {
+        assert!(
+            fix_lines.iter().any(|line| is_release_pass(line)),
+            "`lint` has a release (`--lib --bins`) pass but `fix` does not, so CI \
+             reports lints in code only the release shape compiles with no \
+             automated fix at all. Found {fix_lines:?}"
+        );
+    }
+
     // One `fix` pass per `lint` pass, less the `--all-features` exemption.
     assert!(
         fix_lines.len() >= lint_lines.len().saturating_sub(1),
@@ -425,6 +442,136 @@ fn fix_selects_the_same_code_as_lint() {
         lint_lines.len(),
         fix_lines.len(),
     );
+}
+
+/// Whether a `cargo clippy` invocation is the release-shaped pass: libs and
+/// bins only, no test target.
+fn is_release_pass(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words.contains(&"--lib") && words.contains(&"--bins") && !words.contains(&"--all-targets")
+}
+
+/// The index of the first non-comment line of `script` that unsets all three of
+/// the local shell's workspace-wide feature unification variables.
+fn unification_unset_line(script: &str) -> Option<usize> {
+    script.lines().map(str::trim).position(|line| {
+        line.starts_with("unset ")
+            && [
+                "__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS",
+                "CARGO_UNSTABLE_FEATURE_UNIFICATION",
+                "CARGO_RESOLVER_FEATURE_UNIFICATION",
+            ]
+            .iter()
+            .all(|var| line.split_whitespace().any(|word| word == *var))
+    })
+}
+
+/// `lint` must lint what `cargo build --release` compiles: libs and bins, no
+/// test target, so no dev-dependency feature is on.
+///
+/// Every other pass is `--all-targets`, which turns on each crate's
+/// dev-dependencies' features. `plugin-buildfile` dev-depends on itself with
+/// `test-support`, which gates a `pub use` re-export, so a function reached
+/// only through it is live in all three and dead in the release build: CI's
+/// Build job warned `function run is never used` while `lint` was green. The
+/// same pass is the only one that reports `unused_dependencies` for a
+/// dependency only the tests use.
+///
+/// Each assertion is a way the pass goes on printing its name while linting
+/// the test shape again, or nothing at all.
+#[test]
+fn the_release_pass_lints_what_the_release_build_compiles() {
+    let devenv = std::fs::read_to_string(repo_root().join("devenv.nix")).expect("read devenv.nix");
+    let lint = devenv_script(&devenv, "lint");
+    let release: Vec<&str> = clippy_lines(&lint)
+        .into_iter()
+        .filter(|line| is_release_pass(line))
+        .collect();
+    assert_eq!(
+        release.len(),
+        1,
+        "`lint` must carry exactly one release pass (`cargo clippy --workspace \
+         --lib --bins`). Without it, code reached only through a dev-dependency \
+         feature (`test-support`) is dead in `cargo build --release` and linted \
+         as live everywhere else. Found {release:?}"
+    );
+    let line = release[0];
+    let words: Vec<&str> = line.split_whitespace().collect();
+
+    for flag in ["--workspace", "--locked"] {
+        assert!(words.contains(&flag), "`{line}` omits {flag}");
+    }
+    assert!(
+        line.contains("-D warnings"),
+        "`{line}` does not deny warnings. `dead-code` is a warning, so the pass \
+         would print it and exit 0 — exactly what CI's Build job already did."
+    );
+    for flag in [
+        "--tests",
+        "--benches",
+        "--examples",
+        "--all-features",
+        "--no-default-features",
+        "--features",
+    ] {
+        assert!(
+            !words.contains(&flag),
+            "`{line}` passes {flag}. The release build compiles libs and bins with \
+             default features; {flag} lints a different shape under the release \
+             pass's name."
+        );
+    }
+    assert!(
+        excludes(line).is_empty(),
+        "`{line}` excludes members. cargo only reports `unused_dependencies` for \
+         selected packages, and an excluded member's dead code is still compiled \
+         as a dependency of the rest, so each exclusion is a silent hole."
+    );
+
+    let lines: Vec<&str> = lint.lines().map(str::trim).collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == line)
+        .expect("the release pass is a line of `lint`");
+    let unset = unification_unset_line(&lint).unwrap_or(usize::MAX);
+    assert!(
+        unset < at,
+        "`lint` does not unset the local shell's workspace-wide feature \
+         unification before the release pass. With it on, every member's \
+         features are resolved for the whole workspace — CI's Build job has no \
+         such resolve — so locally the pass would lint a different feature set \
+         from the build it mirrors."
+    );
+
+    // The guard against `--workspace` turning a `test-support` feature back on
+    // through some member's normal dependency must exist, and run before the pass.
+    let probe = lines.iter().position(|l| {
+        !l.starts_with('#')
+            && l.contains("cargo tree --workspace --edges normal,build,features")
+            && l.contains("--prefix none")
+    });
+    assert!(
+        probe.is_some_and(|probe| probe < at),
+        "`lint` must assert, before the release pass, that no `test-support` \
+         feature is resolved without dev edges (`cargo tree --workspace --edges \
+         normal,build,features --prefix none`). A member that enables one from \
+         `[dependencies]` turns it on for the whole `--workspace` selection, and \
+         the pass silently lints the test shape again."
+    );
+
+    // `fix`'s release line needs the same resolve.
+    let fix = devenv_script(&devenv, "fix");
+    let fix_lines: Vec<&str> = fix.lines().map(str::trim).collect();
+    if let Some(fix_at) = fix_lines
+        .iter()
+        .position(|l| l.starts_with("cargo clippy") && is_release_pass(l))
+    {
+        assert!(
+            unification_unset_line(&fix).is_some_and(|unset| unset < fix_at),
+            "`fix`'s release pass runs before the feature-unification `unset`, so \
+             it rewrites a different feature set from the one `lint` reports on"
+        );
+    }
 }
 
 /// Every member denies `unused_dependencies`.

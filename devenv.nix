@@ -393,8 +393,9 @@ in
     install-devenv-plugin
     install-oci-plugin
   '';
-  # Three clippy passes — default features, `--all-features`, and
-  # `--no-default-features` — then fmt-check all hand-written crates
+  # Four clippy passes — default features, `--all-features`,
+  # `--no-default-features`, and the release shape (`--lib --bins`, below) —
+  # then fmt-check all hand-written crates
   # (qualityCrates; generated gen/proto is excluded). What each pass is actually
   # worth is measured below rather than assumed from its name: the
   # `--all-features` one covers almost nothing here, and the
@@ -459,6 +460,38 @@ in
   # exits non-zero when the package is absent from the resolved graph, which is
   # the state we want.
   #
+  # The fourth pass lints what the release build compiles: every member's lib
+  # and bins, no test target, so no dev-dependency feature is on. The three
+  # `--all-targets` passes cannot see that shape. A crate's tests turn on its
+  # dev-dependencies' features — `plugin-buildfile` dev-depends on itself with
+  # `test-support`, which gates a `pub use` re-export — so a function reached
+  # only through such a re-export is used in every one of them and dead in
+  # `cargo build --release`. CI's Build and Go E2E build jobs warned
+  # `function run is never used` while `lint` was green. Verified, not
+  # reasoned: with `serve_stdio` calling `server::run` directly (so
+  # `lsp::run` is reached only through the `test-support` re-export), the
+  # three passes above exit 0 and this one exits 101 on `dead-code`.
+  #
+  # It is also the pass that reports `[workspace.lints.cargo]`'s
+  # `unused_dependencies`. cargo judges "unused" against the targets being
+  # built, and only for selected packages: a `[dependencies]` entry only the
+  # tests use is used under `--all-targets`, and a member compiled as a mere
+  # dependency of the selection is not checked at all. Measured: with `enclose`
+  # back in `crates/core`'s `[dependencies]`, `--workspace --all-targets` exits
+  # 0, the release build's own selection (`--bin heph --lib -p heph -p <the
+  # cdylibs>`) exits 0, and `--workspace --lib --bins` exits 101. Hence
+  # `--workspace`, a superset of what the Build job compiles, rather than its
+  # exact `-p` list.
+  #
+  # It needs the per-selection resolve, like the feature-off pass (it runs after
+  # the `unset`): CI's Build job has no workspace-wide unification. And
+  # `--workspace` carries the fuse-sandbox trap one feature over: a member whose
+  # *normal* dependencies turn on a `test-support` feature would turn it on for
+  # the whole selection, and the pass would go back to linting the test shape
+  # while the Build job does not. So the script asserts no `test-support`
+  # feature is resolved without dev edges, with a positive control that one is
+  # resolved with them.
+  #
   # Remaining gaps, so nobody has to rediscover them:
   #   - `--all-targets` does not include doctests (10 blocks).
   #   - `cargo test --no-default-features` is not run — the feature-off arm is
@@ -514,6 +547,27 @@ in
     fi
     echo '> clippy --no-default-features'
     cargo clippy --workspace --exclude e2e --exclude plugingo-e2e --exclude testkit --exclude bench --all-targets --no-default-features --locked -- -D warnings
+    # The release pass must not resolve any dev-only feature, or it lints the
+    # test shape again. A here-string, not `printf | grep -q`: grep exits at the
+    # first match, and under `pipefail` the writer's SIGPIPE would fail the
+    # pipeline and read as "no match".
+    echo '> checking the release pass resolves no test-support feature'
+    release_tree=$(cargo tree --workspace --edges normal,build,features --prefix none --locked)
+    if grep -qF 'feature "test-support"' <<<"$release_tree"; then
+      echo "error: a 'test-support' feature is on without dev-dependencies, so the release pass below would lint the test shape, not what 'cargo build --release' compiles:" >&2
+      grep -F 'feature "test-support"' <<<"$release_tree" | sort -u >&2
+      echo "       A member enables it from [dependencies]; move that edge to [dev-dependencies]." >&2
+      exit 1
+    fi
+    # Positive control, as for `fuser`: the probe must see the feature where
+    # it is on, or "off" and "renamed" look the same.
+    test_tree=$(cargo tree --workspace --edges normal,build,dev,features --prefix none --locked)
+    if ! grep -qF 'feature "test-support"' <<<"$test_tree"; then
+      echo "error: no 'test-support' feature is resolved even with dev-dependencies, so the check above proves nothing. Point it at the feature the tests now enable." >&2
+      exit 1
+    fi
+    echo '> clippy --lib --bins (release)'
+    cargo clippy --workspace --lib --bins --locked -- -D warnings
     echo '> fmt'
     cargo fmt --check ${qualityCrates}
   '';
@@ -523,14 +577,17 @@ in
   # clippy's machine-applicable suggestions as well as rustc's, and clippy's are
   # what `lint` fails on. The `--no-default-features` line carries the same
   # exclusions for the same reason as in `lint`; without it CI reports a lint in
-  # `stub.rs` that `fix` cannot reach. `tests/root/lint_gate.rs` asserts the two
-  # scripts select the same code.
+  # `stub.rs` that `fix` cannot reach. The release line (`--lib --bins`) is
+  # there for the same reason: an unused import in code only the release shape
+  # compiles is machine-applicable, and the other passes never see it.
+  # `tests/root/lint_gate.rs` asserts the two scripts select the same code.
   scripts.fix.exec = ''
     set -euo pipefail
     cargo clippy --fix --workspace --all-targets --allow-dirty --allow-staged
     # Per-selection resolve for the feature-off arm, as in `lint`.
     unset __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS CARGO_UNSTABLE_FEATURE_UNIFICATION CARGO_RESOLVER_FEATURE_UNIFICATION
     cargo clippy --fix --workspace --exclude e2e --exclude plugingo-e2e --exclude testkit --exclude bench --all-targets --no-default-features --allow-dirty --allow-staged
+    cargo clippy --fix --workspace --lib --bins --allow-dirty --allow-staged
     cargo fmt ${qualityCrates}
   '';
   # Test everything. The default pass covers all crates with default features; the
