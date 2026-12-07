@@ -387,8 +387,14 @@ impl Engine {
             }
             // No fact to compare: the refusal was all there was to check, and
             // any other failure is its build's to report, as for any target.
+            // A cancellation is not a failure of this target: it ends the
+            // check as on the fact path below, so an interrupted validate
+            // never reports a partial walk as complete.
             if facts.is_unknown() {
-                continue;
+                match res {
+                    Err(e) if is_cancellation(rs, &e) => return Err(e),
+                    _ => continue,
+                }
             }
             let spec = match skip_unresolvable(addr, res) {
                 Ok(Some(spec)) => spec,
@@ -775,6 +781,73 @@ mod tests {
                 got,
                 ["//p:ok", "//p:t@v=x", "//p:variant@v=linux"],
                 "pass {pass}: one get per listing, none again"
+            );
+        }
+        Ok(())
+    }
+
+    /// A cancellation during a fact-less listing's `get` is no failure of
+    /// that target: the check returns the cancellation, as on the fact path,
+    /// rather than an empty report a cancelled `heph validate` would print
+    /// and exit 0 on. Under keep-going it records no gap either.
+    #[tokio::test]
+    async fn factless_listing_cancelled_get_propagates() -> anyhow::Result<()> {
+        use crate::engine::Config;
+        use crate::engine::discovery::{Gaps, Stage};
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use hbuiltins::pluginstatictarget;
+        use std::time::Duration;
+
+        for keep_going in [false, true] {
+            let started = Arc::new(tokio::sync::Notify::new());
+            let root = hcore::fsutil::tempdir()?;
+            let mut engine = Engine::new(Config {
+                parallelism: None,
+                ..Config::for_tests(root.path())
+            })?;
+            let provider = FaultProvider::new(
+                vec![pluginstatictarget::Target {
+                    addr: "//p:ok".to_string(),
+                    driver: "exec".to_string(),
+                    ..Default::default()
+                }],
+                Faults {
+                    facts_unknown: true,
+                    cancel_at: Some((Stage::Spec, "//p:ok".to_string(), Arc::clone(&started))),
+                    ..Default::default()
+                },
+            )?;
+            engine.register_provider(move |_| Box::new(provider))?;
+            let engine = Arc::new(engine);
+
+            let gaps = Gaps::new("//...");
+            let discovery = if keep_going {
+                Discovery::KeepGoing(gaps.clone())
+            } else {
+                Discovery::Complete
+            };
+            let rs = engine.new_state();
+            let check = tokio::spawn({
+                let (engine, rs) = (Arc::clone(&engine), Arc::clone(&rs));
+                async move {
+                    let all = Matcher::PackagePrefix(PkgBuf::from(""));
+                    engine.listed_fact_mismatches(rs, &all, discovery).await
+                }
+            });
+            started.notified().await;
+            rs.ctoken().cancel();
+            let res = tokio::time::timeout(Duration::from_secs(10), check).await??;
+            let err = res
+                .err()
+                .unwrap_or_else(|| panic!("keep_going={keep_going}: a cancelled check reported"));
+            assert!(
+                hplugin::error::is_cancelled(&err),
+                "keep_going={keep_going}: not a cancellation: {err:#}"
+            );
+            assert!(
+                gaps.is_empty(),
+                "keep_going={keep_going}: {:?}",
+                gaps.report()
             );
         }
         Ok(())
