@@ -686,4 +686,67 @@ mod tests {
             ListedField::Family
         );
     }
+
+    /// A fact-less listing whose `get` fails for any reason but its args (a
+    /// Go per-platform variant whose `go list` fails) is not reported: that
+    /// failure is its build's to say. Beside it, a fact-less listing whose
+    /// target refuses its args is. Each listing costs one `get`, and a second
+    /// pass in the same request costs none: the spec is memoized, refusal
+    /// and failure alike.
+    #[tokio::test]
+    async fn factless_listing_failing_get_is_silent() -> anyhow::Result<()> {
+        use crate::engine::Config;
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use hbuiltins::pluginstatictarget;
+
+        let target = |addr: &str| pluginstatictarget::Target {
+            addr: addr.to_string(),
+            driver: "exec".to_string(),
+            ..Default::default()
+        };
+        let broken = hmodel::htaddr::parse_addr("//p:variant@v=linux")?;
+        let root = hcore::fsutil::tempdir()?;
+        let mut engine = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(root.path())
+        })?;
+        let provider = FaultProvider::new(
+            vec![target("//p:ok"), target("//p:t@v=x")],
+            Faults {
+                facts_unknown: true,
+                // `get` refuses `//p:t@v=x`'s `v`.
+                address_args: Some(vec![]),
+                broken: vec![broken.clone()],
+                ..Default::default()
+            },
+        )?;
+        let gets = provider.gets();
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+
+        let rs = engine.new_state();
+        let all = Matcher::PackagePrefix(PkgBuf::from(""));
+        for pass in 0..2 {
+            let mismatches = Arc::clone(&engine)
+                .listed_fact_mismatches(Arc::clone(&rs), &all, Discovery::Complete)
+                .await?;
+            let reported: Vec<String> = mismatches
+                .iter()
+                .map(|m| match m {
+                    ListedFactMismatch::ArgsRefused { addr, .. } => addr.format(),
+                    other => panic!("pass {pass}: {other}"),
+                })
+                .collect();
+            assert_eq!(reported, ["//p:t@v=x"], "pass {pass}");
+
+            let mut got: Vec<String> = gets.addrs().iter().map(Addr::format).collect();
+            got.sort();
+            assert_eq!(
+                got,
+                ["//p:ok", "//p:t@v=x", "//p:variant@v=linux"],
+                "pass {pass}: one get per listing, none again"
+            );
+        }
+        Ok(())
+    }
 }
