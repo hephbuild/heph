@@ -982,6 +982,76 @@ async fn family_named_under_an_and_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The same rule when the matcher needs the def to decide (`tree_output`,
+/// which a family, having no def, cannot answer): a family the selection
+/// names is refused with `FamilyUnbound`, by `heph run` and by a query
+/// target, rather than the selection running nothing. A filter its spec
+/// already excludes it by (a label it does not carry) still selects nothing.
+#[tokio::test]
+async fn family_named_under_a_def_reading_matcher_is_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", &families_without_user());
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "tree", driver = "group", deps = [query("//p:fam && tree_output(p)")])
+target(name = "excl", driver = "group", deps = [query("//p:fam && tree_output(p) && label(nope)")])
+"#,
+    );
+    let e = &ws.engine;
+    let tree = |extra: Option<&str>| -> anyhow::Result<Matcher> {
+        let mut terms = vec![
+            Matcher::Addr(parse_addr("//p:fam")?),
+            Matcher::TreeOutputTo("p".into()),
+        ];
+        terms.extend(extra.map(|l| Matcher::Label(l.to_owned())));
+        Ok(Matcher::And(terms))
+    };
+
+    let m = tree(None)?;
+    let (res, _) = run_drain_events(e, &m).await;
+    let refused = match res {
+        Ok(b) => {
+            assert_eq!(b.families_skipped, 0, "skipped, not refused");
+            b.errors.into_iter().next().map(|(_, e)| e)
+        }
+        Err(e) => Some(e),
+    };
+    let err = refused.unwrap_or_else(|| panic!("{m:?}: ran nothing, not refused"));
+    let f = heph::engine::refusal::<FamilyUnbound>(&err)
+        .unwrap_or_else(|| panic!("not FamilyUnbound: {err:#}"));
+    assert_eq!(f.addr.format(), "//p:fam");
+
+    assert_eq!(query_deps(e, "//app:tree").await?, ["//p:fam"]);
+    let err = result_err(e, "//app:tree").await;
+    let f = heph::engine::refusal::<FamilyUnbound>(&err)
+        .unwrap_or_else(|| panic!("not FamilyUnbound: {err:#}"));
+    assert_eq!(f.addr.format(), "//p:fam");
+
+    // Excluded by its spec: nothing selected, nothing refused or skipped.
+    let (res, events) = run_drain_events(e, &tree(Some("nope"))?).await;
+    let batch = res?;
+    assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+    assert_eq!(batch.families_skipped, 0);
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(&ev.kind, BuildEventKind::CacheOutcome { .. })),
+        "built something"
+    );
+    assert!(query_deps(e, "//app:excl").await?.is_empty());
+    let addr = parse_addr("//app:excl")?;
+    Arc::clone(e)
+        .result_addr(
+            e.new_state(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await?;
+    Ok(())
+}
+
 /// A target whose every param has a default is not a family: a selection
 /// builds it with the defaults and skips nothing, and its bare address builds.
 #[tokio::test]

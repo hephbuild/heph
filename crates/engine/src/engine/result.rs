@@ -643,8 +643,10 @@ async fn resolved_match(
     match crate::engine::matcher_spec::match_spec(m, &spec) {
         MatchResult::MatchYes => Ok(true),
         MatchResult::MatchNo => Ok(false),
-        // A family has no def to decide on (I2), as in `Engine::query`.
-        MatchResult::MatchShrug if family => Ok(false),
+        // A family has no def to decide on (I2). It is named (an unnamed one
+        // returned above), so it is a dep and its build refuses it, as in
+        // `Engine::query`.
+        MatchResult::MatchShrug if family => Ok(true),
         MatchResult::MatchShrug => {
             let def = match Arc::clone(engine).get_def(spec_rs, addr).await {
                 Ok(def) => def,

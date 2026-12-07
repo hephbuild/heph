@@ -285,7 +285,9 @@ impl Engine {
     /// `heph validate` holds every listed fact to its target.
     ///
     /// A family (I2) is yielded like any target: `heph query` lists it. A
-    /// match only its def decides is not, since a family has no def.
+    /// match only its def decides is not, since a family has no def, unless
+    /// the matcher names it ([`Matcher::names_addr`](htmatcher::Matcher::names_addr)):
+    /// then it is yielded, and a build of it refuses it with `FamilyUnbound`.
     pub fn query<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -490,8 +492,16 @@ impl Engine {
                                     if seen.insert(addr.clone()) { yield (addr, Some(family)); }
                                 }
                                 MatchResult::MatchNo => {}
-                                // A family has no def to decide on (I2).
-                                MatchResult::MatchShrug if family => {}
+                                // A family has no def to decide on (I2). One
+                                // the matcher names is yielded all the same,
+                                // so its build refuses it with `FamilyUnbound`
+                                // rather than the selection running nothing,
+                                // as on every other matcher shape.
+                                MatchResult::MatchShrug if family => {
+                                    if m.names_addr(&addr) && seen.insert(addr.clone()) {
+                                        yield (addr, Some(true));
+                                    }
+                                }
                                 MatchResult::MatchShrug => {
                                     let def = match Arc::clone(&self).get_def(spec_rs.clone(), &addr).await {
                                         Ok(def) => def,
@@ -977,7 +987,8 @@ impl Engine {
     /// asks whether it is an entrypoint: on its listed `family` fact
     /// (`listed_family`, from [`Engine::query_families`]) when known, else
     /// on its spec's meta. A family the matcher names (`//p:t`, one of
-    /// `//a //b`, or `//p:t` under an `and` with a label filter) is kept,
+    /// `//a //b`, or `//p:t` under an `and` with a label filter or a
+    /// predicate only a def decides) is kept,
     /// and its build refuses it with `FamilyUnbound` and the bind hint
     /// rather than the selection running nothing. A spec that does not
     /// resolve while only the family question asked for it is kept too: its
