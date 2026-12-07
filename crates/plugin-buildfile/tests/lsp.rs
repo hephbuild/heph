@@ -4396,6 +4396,46 @@ fn lsp_session_unreadable_read_again_only_when_changed() {
     );
 }
 
+/// How long after its last read an ended session is read again
+/// (`STALE_REREAD`).
+const STALE: Duration = Duration::from_secs(30);
+
+#[test]
+fn lsp_session_ended_read_again_on_a_slow_timer() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, false, None), 1);
+    fake.put(session("foreign", Path::new("/elsewhere"), false, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), IDLE);
+
+    // It is live now, but no file moved and the probe answers not held.
+    fake.put(session("a", &root, true, None), 1);
+    let idle = IDLE.expect("a timed wait");
+    let polls = STALE.as_secs() / idle.as_secs();
+    for _ in 1..polls {
+        timer.elapse();
+        assert_eq!(lsp.settle(&timer), IDLE);
+    }
+    assert_eq!(fake.snapshots("a"), 1, "not read again before the interval");
+    assert!(lsp.created_tokens().is_empty());
+
+    timer.elapse();
+    assert_eq!(
+        lsp.settle(&timer),
+        LIVE,
+        "read again once the interval passed: live"
+    );
+    assert_eq!(fake.snapshots("a"), 2);
+    assert_eq!(lsp.created_tokens(), ["heph/session/a"]);
+    assert_eq!(
+        fake.snapshots("foreign"),
+        1,
+        "another workspace's session is never read again"
+    );
+}
+
 #[test]
 fn lsp_two_sessions_distinct_tokens() {
     let fake = Arc::new(FakeSessions::default());

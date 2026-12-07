@@ -17,12 +17,21 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The poll interval while a session of this workspace is live.
 pub const LIVE_INTERVAL: Duration = Duration::from_secs(1);
 /// The poll interval otherwise.
 pub const IDLE_INTERVAL: Duration = Duration::from_secs(5);
+/// How long the verdict of a read that found a session of this workspace
+/// ended or unreadable holds while neither its files nor its lock say it
+/// changed: after this it is read again. It bounds a transition both signals
+/// missed (a probe that failed and so read as not held, a stamp that did not
+/// move) at this long. The cost is one read (`meta.json`, `status.json`) per
+/// such session every 30s: 2 reads a minute per ended session of this
+/// workspace, all due in the same poll when they were read in the same one.
+/// Another workspace's session is never read again.
+pub const STALE_REREAD: Duration = Duration::from_secs(30);
 
 /// How the LSP reads heph sessions: the binary's implementation over
 /// `SessionSource` (`crates/tui`), which this crate does not depend on.
@@ -43,7 +52,8 @@ pub trait LspSessions: Send + Sync + std::fmt::Debug {
     /// found not live or could not read, never of another workspace's: the
     /// lock moves with no file changing, so a session read after its
     /// `meta.json` was written but before its owner took the lock is read
-    /// again once the lock is held.
+    /// again once the lock is held. A probe that fails answers `false`: the
+    /// session is still read again after [`STALE_REREAD`].
     fn lock_held(&self, id: &str) -> bool;
 
     /// One session, read. `None`: it is gone, or has no readable `meta.json`
@@ -53,7 +63,7 @@ pub trait LspSessions: Send + Sync + std::fmt::Debug {
 
 /// One session's files as a stat sees them: a session whose stamp is
 /// unchanged since a read that found it ended is not read again, unless its
-/// lock was taken since.
+/// lock was taken since or [`STALE_REREAD`] has passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStat {
     pub id: String,
@@ -94,13 +104,15 @@ pub struct SessionCounts {
     pub total_complete: bool,
 }
 
-/// What the poller waits with. [`SessionTimer::default`] is the real clock; a
-/// test takes [`SessionTimer::manual`] and decides when each wait elapses.
+/// What the poller waits with, and its clock. [`SessionTimer::default`] is
+/// the real clock; a test takes [`SessionTimer::manual`] and decides when
+/// each wait elapses.
 #[derive(Clone, Debug, Default)]
 pub struct SessionTimer(Option<Arc<ManualTimer>>);
 
 impl SessionTimer {
-    /// A timer whose waits elapse only on [`ManualTimer::elapse`].
+    /// A timer whose waits elapse only on [`ManualTimer::elapse`], and whose
+    /// clock moves only by the waits that elapsed.
     pub fn manual() -> (SessionTimer, Arc<ManualTimer>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let manual = Arc::new(ManualTimer {
@@ -108,8 +120,25 @@ impl SessionTimer {
             changed: Condvar::new(),
             elapse_tx: tx,
             elapse_rx: rx,
+            start: Instant::now(),
+            elapsed: Mutex::new(Duration::ZERO),
         });
         (SessionTimer(Some(Arc::clone(&manual))), manual)
+    }
+
+    /// Now: the real clock's, or the manual timer's start plus every timeout
+    /// it elapsed (a wait a command ended moves it by nothing).
+    fn now(&self) -> Instant {
+        match &self.0 {
+            None => Instant::now(),
+            Some(manual) => {
+                manual.start
+                    + *manual
+                        .elapsed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+            }
+        }
     }
 
     /// Wait up to `timeout` (`None`: no timeout) for a command.
@@ -134,7 +163,12 @@ impl SessionTimer {
         };
         crossbeam_channel::select! {
             recv(commands) -> c => c.map_or(Waited::Closed, Waited::Command),
-            recv(elapse) -> _ => Waited::Elapsed,
+            recv(elapse) -> _ => {
+                if let Some(t) = timeout {
+                    *manual.elapsed.lock().unwrap_or_else(PoisonError::into_inner) += t;
+                }
+                Waited::Elapsed
+            },
         }
     }
 }
@@ -147,6 +181,11 @@ pub struct ManualTimer {
     changed: Condvar,
     elapse_tx: Sender<()>,
     elapse_rx: Receiver<()>,
+    /// The clock's zero.
+    start: Instant,
+    /// The timeouts of the waits that elapsed, summed: how far the clock
+    /// moved since `start`.
+    elapsed: Mutex<Duration>,
 }
 
 impl ManualTimer {
@@ -303,7 +342,7 @@ fn poll_loop(
     let mut focused = true;
     loop {
         if focused {
-            let view = state.poll(sessions);
+            let view = state.poll_at(sessions, timer.now());
             if view.live != sent || !view.removed.is_empty() {
                 sent.clone_from(&view.live);
                 if views.send(view).is_err() {
@@ -334,9 +373,13 @@ fn poll_loop(
 }
 
 /// What the poller remembers of a session between polls: its stat at the
-/// last read, whether its lock was held then, and what that read found.
+/// last read, when that was, whether its lock was held then, and what that
+/// read found.
 struct Known {
     stat: SessionStat,
+    /// When it was last read, on the poller's clock: an ended or unreadable
+    /// session is read again [`STALE_REREAD`] after it.
+    read_at: Instant,
     /// The lock was held when it was last read, as far as the poller knows:
     /// `false` when that read was not preceded by a probe (a new session, or
     /// one live at its read before), so a held lock reads it once more.
@@ -453,13 +496,20 @@ impl PollState {
         workspace_root.is_some_and(|w| self.root.matches(w))
     }
 
-    /// The live sessions of this workspace, sorted by id. Stats every
-    /// session; reads only one that is new, was live, or whose files changed
-    /// or whose lock was taken since a read found it ended or unreadable.
+    /// [`PollState::poll_at`] on the real clock.
+    #[cfg(test)]
+    pub(crate) fn poll(&mut self, sessions: &dyn LspSessions) -> SessionView {
+        self.poll_at(sessions, Instant::now())
+    }
+
+    /// The live sessions of this workspace, sorted by id, at `now` on the
+    /// poller's clock. Stats every session; reads only one that is new, was
+    /// live, or that a read found ended or unreadable and whose files changed,
+    /// whose lock was taken, or whose read is [`STALE_REREAD`] old since.
     /// Probes the lock of only those last two (another workspace's session
     /// is read once and never probed). Also reports each session read before
     /// and no longer listed.
-    pub(crate) fn poll(&mut self, sessions: &dyn LspSessions) -> SessionView {
+    pub(crate) fn poll_at(&mut self, sessions: &dyn LspSessions, now: Instant) -> SessionView {
         let stats = match sessions.stat() {
             Ok(s) => s,
             // Nothing listed, but nothing known to be removed either: a
@@ -491,8 +541,12 @@ impl PollState {
                     Read::Ours { live: false } | Read::Unreadable => {
                         let held = sessions.lock_held(&stat.id);
                         // Read with the lock held and unchanged since, or
-                        // the lock not held (so not live): the same verdict.
-                        if known.stat == *stat && (known.lock_held || !held) {
+                        // the lock not held (so not live): the same verdict,
+                        // until it is old enough that a transition both
+                        // missed (a failed probe, a stamp that did not move)
+                        // is read anyway.
+                        let fresh = now.saturating_duration_since(known.read_at) < STALE_REREAD;
+                        if fresh && known.stat == *stat && (known.lock_held || !held) {
                             known.lock_held = held;
                             continue;
                         }
@@ -524,6 +578,7 @@ impl PollState {
                 stat.id.clone(),
                 Known {
                     stat: stat.clone(),
+                    read_at: now,
                     lock_held,
                     read,
                 },
@@ -767,6 +822,8 @@ mod tests {
         held: Mutex<bool>,
         /// Its end is written (the lock may still be held).
         ended: Mutex<bool>,
+        /// Every probe fails, and so answers not held.
+        probe_fails: Mutex<bool>,
         snapshots: Mutex<usize>,
         probes: Mutex<usize>,
     }
@@ -777,9 +834,14 @@ mod tests {
                 root: root.to_owned(),
                 held: Mutex::new(true),
                 ended: Mutex::new(false),
+                probe_fails: Mutex::new(false),
                 snapshots: Mutex::new(0),
                 probes: Mutex::new(0),
             }
+        }
+
+        fn set_held(&self, held: bool) {
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = held;
         }
 
         fn probes(&self) -> usize {
@@ -817,7 +879,11 @@ mod tests {
 
         fn lock_held(&self, _id: &str) -> bool {
             *self.probes.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-            self.held()
+            !*self
+                .probe_fails
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                && self.held()
         }
 
         fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>> {
@@ -881,6 +947,95 @@ mod tests {
             sessions.snapshots(),
             2,
             "read with the lock held, unchanged since: not read again"
+        );
+    }
+
+    #[test]
+    fn a_transition_the_probe_and_the_stamps_missed_shows_after_stale_reread() {
+        // Read before its owner took the lock. Then the owner takes it, but
+        // no file changes and every probe fails.
+        let sessions = OneSession::new("/w");
+        sessions.set_held(false);
+        *sessions
+            .probe_fails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        let t0 = Instant::now();
+        let mut state = PollState::new(WorkspaceRoot::new("/w"));
+        assert!(state.poll_at(&sessions, t0).live.is_empty(), "not live yet");
+        sessions.set_held(true);
+
+        for at in [
+            Duration::from_secs(1),
+            IDLE_INTERVAL,
+            STALE_REREAD.saturating_sub(Duration::from_millis(1)),
+        ] {
+            assert!(
+                state.poll_at(&sessions, t0 + at).live.is_empty(),
+                "at {at:?}: nothing says it changed"
+            );
+        }
+        assert_eq!(
+            sessions.snapshots(),
+            1,
+            "not read again before the interval"
+        );
+        assert_eq!(sessions.probes(), 3, "probed every poll");
+
+        assert_eq!(
+            ids(&state.poll_at(&sessions, t0 + STALE_REREAD)),
+            ["a"],
+            "read again after the interval: live"
+        );
+        assert_eq!(sessions.snapshots(), 2);
+    }
+
+    #[test]
+    fn an_ended_session_is_read_again_once_per_stale_reread() {
+        // Ended and its lock released: every probe answers not held.
+        let sessions = OneSession::new("/w");
+        sessions.set_held(false);
+        let t0 = Instant::now();
+        let mut state = PollState::new(WorkspaceRoot::new("/w"));
+        let mut reads = Vec::new();
+        let step = Duration::from_secs(1);
+        let mut at = Duration::ZERO;
+        while at <= STALE_REREAD * 2 {
+            assert!(state.poll_at(&sessions, t0 + at).live.is_empty());
+            reads.push(sessions.snapshots());
+            at += step;
+        }
+        let read_at: Vec<usize> = reads
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w[1] > w[0])
+            .map(|(i, _)| i + 1)
+            .collect();
+        let every = usize::try_from(STALE_REREAD.as_secs()).expect("small");
+        assert_eq!(
+            (reads.first().copied(), read_at),
+            (Some(1), vec![every, every * 2]),
+            "read when new, then once per interval, counted from the last read"
+        );
+    }
+
+    #[test]
+    fn another_workspaces_session_is_never_read_again_by_the_timer() {
+        let sessions = OneSession::new("/other");
+        let t0 = Instant::now();
+        let mut state = PollState::new(WorkspaceRoot::new("/w"));
+        for n in 0..4 {
+            assert!(
+                state
+                    .poll_at(&sessions, t0 + STALE_REREAD * n)
+                    .live
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            (sessions.snapshots(), sessions.probes()),
+            (1, 0),
+            "read once, never probed, never read again"
         );
     }
 

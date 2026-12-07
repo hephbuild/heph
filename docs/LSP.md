@@ -337,9 +337,14 @@ the session's directory and the LSP never writes there (I10).
   changing, so a session read before its owner took the lock shows up on the
   next poll; it is probed (`FLock::is_path_held`, the probe every viewer
   uses) only for those ended or unreadable sessions of this workspace, before
-  the read. Another workspace's session is read once and its lock never
-  probed, so 1,000 finished sessions of other workspaces cost a stat each.
-  It never reads `events.ndjson`.
+  the read. A failed probe reads as not held, and a stamp may not move, so
+  those sessions are also read again `STALE_REREAD` (30s) after their last
+  read whatever the stat and the probe say: a missed transition shows within
+  30s, at 2 reads a minute per ended session of this workspace (sessions
+  read in the same poll come due in the same poll). Another workspace's
+  session is read once, never again, and its lock never probed, so 1,000
+  finished sessions of other workspaces cost a stat each. It never reads
+  `events.ndjson`.
 
 ## Broken documents
 
