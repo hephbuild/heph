@@ -1146,7 +1146,7 @@ mod tests {
     /// entrypoints ("What plugin-go declares") finds in `src`, line by line:
     /// an editor runs it per line, without multi-line mode.
     fn pattern_names(src: &str) -> Vec<String> {
-        let re = regex::Regex::new(crate::plugingo::target_ide::GO_TEST_PATTERN)
+        let re = regex::Regex::new(crate::plugingo::target_attached::GO_TEST_PATTERN)
             .expect("the attach pattern compiles");
         src.lines()
             .filter_map(|line| re.captures(line))
@@ -1255,7 +1255,7 @@ func (s *suite) BenchmarkMethod(b *testing.B) {}
             ["BenchmarkA", "Benchmark", "Benchmark_x", "Benchmark2"],
             "the corpus is what the scan finds"
         );
-        let re = regex::Regex::new(crate::plugingo::target_ide::GO_BENCH_PATTERN)
+        let re = regex::Regex::new(crate::plugingo::target_attached::GO_BENCH_PATTERN)
             .expect("the bench pattern compiles");
         let matched: Vec<String> = corpus
             .lines()

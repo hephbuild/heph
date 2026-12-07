@@ -636,11 +636,11 @@ async fn govet_download_takes_its_platform_as_params() -> anyhow::Result<()> {
 /// A family, a family with every param defaulted, a plain target, a non-family
 /// entrypoint, and a target that depends on the family.
 const FAMILIES: &str = r#"
-target(name = "fam", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt", labels = ["ide"],
+target(name = "fam", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt", labels = ["dev"],
     params = {"test": heph.core.param()}, attach = ["a_test.go"])
-target(name = "dflt", driver = "bash", run = "echo ${param:test} > $OUT", out = "d.txt", labels = ["ide"],
+target(name = "dflt", driver = "bash", run = "echo ${param:test} > $OUT", out = "d.txt", labels = ["dev"],
     params = {"test": heph.core.param(default = "x")})
-target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", labels = ["ide"])
+target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", labels = ["dev"])
 target(name = "user", driver = "bash", run = "cat $SRC > $OUT", deps = [":fam"], out = "u.txt")
 "#;
 
@@ -799,7 +799,7 @@ async fn family_bound_runs() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//...`, `label("ide")` and a package matcher skip the family before the
+/// `//...`, `label("dev")` and a package matcher skip the family before the
 /// entrypoint check and count it; a target whose params all default is not a
 /// family and builds; a non-family entrypoint is still refused.
 #[tokio::test]
@@ -814,7 +814,7 @@ async fn family_skipped_by_selections() -> anyhow::Result<()> {
     let e = &ws.engine;
     for m in [
         Matcher::PackagePrefix("".into()),
-        Matcher::Label("ide".to_owned()),
+        Matcher::Label("dev".to_owned()),
         Matcher::Package("p".into()),
     ] {
         let (res, events) = run_drain_events(e, &m).await;
@@ -872,15 +872,15 @@ async fn family_skipped_by_selections() -> anyhow::Result<()> {
     ws.write_build_file(
         "r",
         r#"
-target(name = "epfam", driver = "bash", run = "echo ${param:test}", labels = ["ide"],
+target(name = "epfam", driver = "bash", run = "echo ${param:test}", labels = ["dev"],
     entrypoint = True, params = {"test": heph.core.param()})
-target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", labels = ["ide"])
+target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", labels = ["dev"])
 "#,
     );
     let e = &ws.engine;
     for m in [
         Matcher::PackagePrefix("".into()),
-        Matcher::Label("ide".to_owned()),
+        Matcher::Label("dev".to_owned()),
         Matcher::Package("r".into()),
     ] {
         let (res, events) = run_drain_events(e, &m).await;
@@ -923,7 +923,7 @@ async fn family_named_under_an_and_is_refused() -> anyhow::Result<()> {
         ]))
     };
 
-    let m = and_label("ide")?;
+    let m = and_label("dev")?;
     let (res, _) = run_drain_events(e, &m).await;
     let refused = match res {
         Ok(b) => {
@@ -1140,7 +1140,7 @@ async fn query_on_a_family() -> anyhow::Result<()> {
     let e = &ws.engine;
 
     let row = query_row(e, "//p:fam", true).await?;
-    assert_eq!(row["labels"], serde_json::json!(["ide"]), "{row}");
+    assert_eq!(row["labels"], serde_json::json!(["dev"]), "{row}");
     assert_eq!(row["driver"], "bash", "{row}");
     assert!(row["deps"].is_null(), "{row}");
     assert!(row["hashin"].is_null(), "{row}");
@@ -1237,7 +1237,7 @@ async fn def_walks_skip_families() -> anyhow::Result<()> {
     Arc::clone(e).get_def(e.new_state(), &q).await?;
     // The family stays visible to a query that reads no def fact.
     assert!(
-        walked(e, &Matcher::Label("ide".to_owned()))
+        walked(e, &Matcher::Label("dev".to_owned()))
             .await?
             .contains(&"//p:fam".to_owned())
     );
@@ -1385,8 +1385,8 @@ async fn run_param_flag() -> anyhow::Result<()> {
             ][..],
             "a selection",
         ),
-        (&["--param", "test=A", "ide", "//p/..."], "a selection"),
-        (&["--param", "test=A", "-e", "label(ide)"], "a selection"),
+        (&["--param", "test=A", "dev", "//p/..."], "a selection"),
+        (&["--param", "test=A", "-e", "label(dev)"], "a selection"),
         (
             &["--param", "test=A", "--param", "test=B", "//p:fam"],
             "given twice",
@@ -1659,7 +1659,7 @@ async fn query_target_skips_families() -> anyhow::Result<()> {
         "app",
         r#"
 target(name = "pkg", driver = "group", deps = [query("//p/...")])
-target(name = "lbl", driver = "group", deps = [query("label(ide)")])
+target(name = "lbl", driver = "group", deps = [query("label(dev)")])
 target(name = "named", driver = "group", deps = [query("//p:fam")])
 "#,
     );
@@ -1690,7 +1690,7 @@ target(name = "named", driver = "group", deps = [query("//p:fam")])
 }
 
 /// A query target whose matcher names a family under an `and` with a label
-/// (`//p:fam && label(ide)`) keeps it as a dep, as the bare address does, and
+/// (`//p:fam && label(dev)`) keeps it as a dep, as the bare address does, and
 /// its build refuses it with `FamilyUnbound` rather than the dep set coming
 /// out silently empty. The `and` is an intersection: a label that excludes
 /// the family leaves no dep, exactly as for any target, and the group builds.
@@ -1701,7 +1701,7 @@ async fn query_target_names_a_family_under_an_and() -> anyhow::Result<()> {
     ws.write_build_file(
         "app",
         r#"
-target(name = "and", driver = "group", deps = [query("//p:fam && label(ide)")])
+target(name = "and", driver = "group", deps = [query("//p:fam && label(dev)")])
 target(name = "excl", driver = "group", deps = [query("//p:fam && label(nope)")])
 "#,
     );

@@ -623,7 +623,7 @@ entries as declared) and `endpoints` (`[{name, protocol, port}]`, sorted by
 name):
 
 ```
-heph query --fields addr,doc,params -e 'label(ide)'
+heph query --fields addr,doc,params -e 'label(test-entrypoint)'
 ```
 
 ### `heph query` on a broken source file

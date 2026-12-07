@@ -49,7 +49,7 @@ pub(crate) const BENCH_PARAM: &str = "bench";
 const LISTED_ARGS: &[&str] = &["v", "vp"];
 
 /// The family names, in the order `list` pushes them.
-pub(crate) const IDE_TARGET_NAMES: &[&str] = &[
+pub(crate) const FAMILY_NAMES: &[&str] = &[
     "test_run",
     "test_file",
     "test_debug",
@@ -144,7 +144,7 @@ impl UseCase {
 
 /// The binary and use case of a family name, or `None` for any other name.
 /// [`family_name`] is its inverse.
-pub(crate) fn ide_target(name: &str) -> Option<(TestBinary, UseCase)> {
+pub(crate) fn family(name: &str) -> Option<(TestBinary, UseCase)> {
     Some(match name {
         "test_run" => (TestBinary::Internal, UseCase::Run),
         "test_file" => (TestBinary::Internal, UseCase::File),
@@ -275,7 +275,7 @@ pub(crate) fn entrypoint_spec(
         addr,
         driver: base.driver().to_string(),
         config,
-        labels: listed::owned(listed::IDE),
+        labels: listed::owned(listed::TEST_ENTRYPOINT),
         ..Default::default()
     }
 }
@@ -534,7 +534,7 @@ mod tests {
                     .collect()
             )),
         );
-        assert_eq!(spec.labels, vec!["ide".to_string()]);
+        assert_eq!(spec.labels, ["test-entrypoint", "go-test-entrypoint"]);
     }
 
     #[test]
@@ -891,7 +891,7 @@ mod tests {
                 listed::ListContext {
                     stdlib: false,
                     test_driver: Some("exec"),
-                    ide_entrypoints: true,
+                    entrypoint_families: true,
                 },
             );
             assert_eq!(listed.family(), Some(true));
@@ -985,10 +985,10 @@ mod tests {
     }
 
     #[test]
-    fn ide_target_names_round_trip() {
+    fn family_names_round_trip() {
         let mut seen = Vec::new();
-        for name in IDE_TARGET_NAMES {
-            let (binary, use_case) = ide_target(name).expect("a family name");
+        for name in FAMILY_NAMES {
+            let (binary, use_case) = family(name).expect("a family name");
             assert_eq!(*name, family_name(binary, use_case));
             seen.push((binary, use_case));
         }
@@ -1000,13 +1000,13 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), IDE_TARGET_NAMES.len(), "no name twice");
+        assert_eq!(seen.len(), FAMILY_NAMES.len(), "no name twice");
         assert_eq!(
             family_name(TestBinary::External, UseCase::Bench),
             "xbench_run"
         );
-        assert_eq!(ide_target("test"), None);
-        assert_eq!(ide_target("test_race"), None);
+        assert_eq!(family("test"), None);
+        assert_eq!(family("test_race"), None);
     }
 
     /// The debug family runs the same binary with the same deps and env as

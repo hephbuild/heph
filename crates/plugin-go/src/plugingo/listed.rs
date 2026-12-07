@@ -17,10 +17,11 @@ pub(crate) const TEST: &[&str] = &["test", "go-test"];
 /// The race runners. Deliberately *not* [`TEST`]: `label(test)` keeps meaning
 /// the ordinary suite, and a race build is several times slower.
 pub(crate) const TEST_RACE: &[&str] = &["test-race", "go-test-race"];
-/// The IDE entrypoint families (`test_run`, `test_file`, `test_debug`,
-/// `bench_run`, and their `x` twins). Not [`TEST`]: they are uncached and run in the caller's
-/// environment, so `label(test)` must not reach them.
-pub(crate) const IDE: &[&str] = &["ide"];
+/// The entrypoint families attached to a test binary's files (`test_run`,
+/// `test_file`, `test_debug`, `bench_run`, and their `x` twins). Not
+/// [`TEST`]: they are uncached and run in the caller's environment, so
+/// `label(test)` must not reach them.
+pub(crate) const TEST_ENTRYPOINT: &[&str] = &["test-entrypoint", "go-test-entrypoint"];
 /// The attach hint of every target attached to a test binary's files: a glob
 /// over the names `go list` reports, which all end in `_test.go`.
 pub(crate) const TEST_FILES_HINT: &[&str] = &["*_test.go"];
@@ -66,10 +67,10 @@ pub(crate) struct ListContext {
     /// package's state chain, or `None` when the chain's `test` state does not
     /// parse (the entry then takes the resolve-the-spec path).
     pub(crate) test_driver: Option<&'static str>,
-    /// Whether the package gets the IDE entrypoint families: its `test` state
+    /// Whether the package gets the entrypoint families: its `test` state
     /// parses and no runner applies to its tests, neither the state's nor the
     /// plugin's, since an entrypoint refuses `runner` (example 8).
-    pub(crate) ide_entrypoints: bool,
+    pub(crate) entrypoint_families: bool,
 }
 
 /// The driver a test run gets: `bash` when the chain sets a `pre_run`, so its
@@ -94,7 +95,7 @@ pub(crate) fn test_driver(has_pre_run: bool) -> &'static str {
 /// (`download`, only listed at a third-party module root) stays unknown.
 pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
     // The attach hint and whether the name is a family: only the test
-    // runners are attached to files (`target_ide`), and only the IDE
+    // runners are attached to files (`target_attached`), and only the
     // entrypoints are families.
     type Target<'a> = (&'a [&'a str], Option<&'a str>, Option<bool>);
     type Attached = (&'static [&'static str], bool);
@@ -116,11 +117,12 @@ pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
         ),
         // A race run carries no meta: the lenses run the ordinary binary.
         "test_race" | "xtest_race" => ((TEST_RACE, cx.test_driver, Some(false)), NOT_ATTACHED),
-        // The IDE entrypoint families, named in one place
-        // (`target_ide::ide_target`).
-        name if crate::plugingo::target_ide::ide_target(name).is_some() => {
-            ((IDE, cx.test_driver, Some(false)), (TEST_FILES_HINT, true))
-        }
+        // The entrypoint families, named in one place
+        // (`target_attached::family`).
+        name if crate::plugingo::target_attached::family(name).is_some() => (
+            (TEST_ENTRYPOINT, cx.test_driver, Some(false)),
+            (TEST_FILES_HINT, true),
+        ),
         // `format` and `lint` write the package's Go files in place, and only
         // `_golist` knows which files those are: codegen stays unknown.
         "lint" => ((LINT, Some(DRIVER_LINT_FIX), None), NOT_ATTACHED),
@@ -186,14 +188,14 @@ mod tests {
             ("xtest", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false), hint, false),
             ("test_race", true, false, Some("exec"), Some(TEST_RACE), Some("exec"), Some(false), none, false),
             ("xtest_race", true, false, Some("bash"), Some(TEST_RACE), Some("bash"), Some(false), none, false),
-            ("test_run", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
-            ("test_file", false, false, Some("bash"), Some(IDE), Some("bash"), Some(false), hint, true),
-            ("xtest_run", false, false, Some("bash"), Some(IDE), Some("bash"), Some(false), hint, true),
-            ("xtest_file", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
-            ("test_debug", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
-            ("xtest_debug", false, false, Some("bash"), Some(IDE), Some("bash"), Some(false), hint, true),
-            ("bench_run", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
-            ("xbench_run", false, false, Some("bash"), Some(IDE), Some("bash"), Some(false), hint, true),
+            ("test_run", false, false, Some("exec"), Some(TEST_ENTRYPOINT), Some("exec"), Some(false), hint, true),
+            ("test_file", false, false, Some("bash"), Some(TEST_ENTRYPOINT), Some("bash"), Some(false), hint, true),
+            ("xtest_run", false, false, Some("bash"), Some(TEST_ENTRYPOINT), Some("bash"), Some(false), hint, true),
+            ("xtest_file", false, false, Some("exec"), Some(TEST_ENTRYPOINT), Some("exec"), Some(false), hint, true),
+            ("test_debug", false, false, Some("exec"), Some(TEST_ENTRYPOINT), Some("exec"), Some(false), hint, true),
+            ("xtest_debug", false, false, Some("bash"), Some(TEST_ENTRYPOINT), Some("bash"), Some(false), hint, true),
+            ("bench_run", false, false, Some("exec"), Some(TEST_ENTRYPOINT), Some("exec"), Some(false), hint, true),
+            ("xbench_run", false, false, Some("bash"), Some(TEST_ENTRYPOINT), Some("bash"), Some(false), hint, true),
             ("lint", true, false, None, Some(LINT), Some("go.lint_fix"), None, none, false),
             ("lint-check", true, false, None, Some(LINT_CHECK), Some("go.lint_gate"), Some(false), none, false),
             ("format", true, false, None, Some(FORMAT), Some("go.format"), None, none, false),
@@ -207,7 +209,7 @@ mod tests {
                 ListContext {
                     stdlib,
                     test_driver,
-                    ide_entrypoints: true,
+                    entrypoint_families: true,
                 },
             );
             let mut want = ListedFacts::default();

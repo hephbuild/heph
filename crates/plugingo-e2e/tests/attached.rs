@@ -358,7 +358,11 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
         // The bare family: what a listing names, and what an editor reads.
         let spec = must_resolve(&ws, &host("two", family)).await?;
         assert_eq!(spec.provider, "go", "{family}");
-        assert_eq!(spec.labels, ["ide"], "{family}");
+        assert_eq!(
+            spec.labels,
+            ["test-entrypoint", "go-test-entrypoint"],
+            "{family}"
+        );
         assert_eq!(spec.driver, ci.driver, "{family}");
         assert_eq!(
             spec.config.get("entrypoint"),

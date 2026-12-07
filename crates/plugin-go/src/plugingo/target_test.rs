@@ -222,7 +222,7 @@ pub fn build_test_spec(
 }
 
 /// The `test` target: runs the linked test binary, over a [`TestRunBase`] the
-/// caller shares with the binary's IDE entrypoints.
+/// caller shares with the binary's entrypoint families.
 ///
 /// `test_env.pre_run` carries shell lines from the package's
 /// `test = {"pre_run": [...]}` provider state. When empty, the target uses the
@@ -270,8 +270,8 @@ pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetS
 }
 
 /// What every runner of one test binary is built from: the cached `test` /
-/// `xtest` that CI runs, and the IDE entrypoints over the same binary
-/// ([`crate::plugingo::target_ide`]). Both take their driver, deps and env from
+/// `xtest` that CI runs, and the entrypoint families over the same binary
+/// ([`crate::plugingo::target_attached`]). Both take their driver, deps and env from
 /// here, so an entrypoint cannot drift from the target it stands in for (E3).
 #[derive(Debug)]
 pub struct TestRunBase<'a> {

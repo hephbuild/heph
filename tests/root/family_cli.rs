@@ -15,11 +15,11 @@ const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - b
 
 /// `fam` is a family: `test` is required and has no default. `dflt` is not:
 /// its `test` has a default. `user` depends on `fam` unbound. Only `fam`
-/// carries the label `ide`.
+/// carries the label `dev`.
 const BUILD: &str = r#"
 target(name = "fam", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
     doc = "Run test\n\nOne test, by name.",
-    params = {"test": heph.core.param()}, attach = ["a_test.go"], labels = ["ide"])
+    params = {"test": heph.core.param()}, attach = ["a_test.go"], labels = ["dev"])
 target(name = "dflt", driver = "bash", run = "echo ${param:test} > $OUT", out = "f.txt",
     params = {"test": heph.core.param(default = "x")})
 target(name = "user", driver = "bash", run = "cat $SRC > $OUT", deps = [":fam"], out = "u.txt")
@@ -189,7 +189,7 @@ fn a_refused_param_prints_its_diagnostic() {
 #[test]
 fn a_selection_of_only_families_says_how_to_run_one() {
     let ws = workspace();
-    let args = ["run", "ide", "//p/..."];
+    let args = ["run", "dev", "//p/..."];
     let out = run(ws.path(), &args);
     let what = describe(&args, &out);
     assert_eq!(out.status.code(), Some(1), "{what}");

@@ -15,9 +15,9 @@ use crate::plugingo::pkg_analysis::{
     is_stdlib_import_path, parse_go_mod_module_path, parse_go_mod_requires, parse_go_sum_modules,
     path_in_prefix,
 };
+use crate::plugingo::target_attached::{self, TestBinary, UseCase};
 use crate::plugingo::target_bin;
 use crate::plugingo::target_golist;
-use crate::plugingo::target_ide::{self, TestBinary, UseCase};
 use crate::plugingo::target_lib;
 use crate::plugingo::target_modfiles;
 use crate::plugingo::target_std;
@@ -1174,11 +1174,11 @@ impl ProviderInner {
                                 "xtest_race",
                             ],
                         );
-                        // The IDE entrypoint families, host variants only
+                        // The entrypoint families, host variants only
                         // like the runners they stand beside. Only where an
                         // entrypoint can run: no runner on the tests.
-                        if cx.ide_entrypoints {
-                            push_names(&mut addrs, target_ide::IDE_TARGET_NAMES);
+                        if cx.entrypoint_families {
+                            push_names(&mut addrs, target_attached::FAMILY_NAMES);
                         }
                     }
                 }
@@ -1300,7 +1300,7 @@ const TEST_TARGET_NAMES: &[&str] = &[
     "xtest",
     "test_race",
     "xtest_race",
-    // The IDE entrypoint families (`target_ide::IDE_TARGET_NAMES`).
+    // The entrypoint families (`target_attached::FAMILY_NAMES`).
     "test_run",
     "test_file",
     "test_debug",
@@ -1391,11 +1391,11 @@ fn is_entry_target_name(name: &str) -> bool {
 /// **Runnable** test target names — the ones that execute the built test binary
 /// (as opposed to `build_test`/`build_xtest`, which only cross-compile it). Only
 /// these are gated to the host `goos`/`goarch` in `list`, since a test binary
-/// built for another platform can't run here. The IDE entrypoints run the
+/// built for another platform can't run here. The entrypoint families run the
 /// same binary, so they are gated the same way.
 fn is_run_test_target_name(name: &str) -> bool {
     matches!(name, "test" | "xtest" | "test_race" | "xtest_race")
-        || target_ide::ide_target(name).is_some()
+        || target_attached::family(name).is_some()
 }
 
 /// Workspace-relative go.mod directory of a decoded package (`""` for a root
@@ -1660,7 +1660,7 @@ fn applicable_states<'a>(states: &'a [State], addr_pkg: &str, key: &str) -> Vec<
 /// What `list` knows about a package's names before `_golist`. The test driver
 /// follows the chain's `pre_run`, read the way `get` reads it; a chain whose
 /// `test` state does not parse leaves it unknown, so `get` reports that error
-/// rather than `list`. The IDE entrypoints list only when the chain parses
+/// rather than `list`. The entrypoint families list only when the chain parses
 /// and no runner applies to the package's tests: neither the chain's nor the
 /// plugin's (`provider_runner`), which `apply_runner` would put on them.
 fn list_context(
@@ -1675,7 +1675,7 @@ fn list_context(
         test_driver: test_env
             .as_ref()
             .map(|env| listed::test_driver(!env.pre_run.is_empty())),
-        ide_entrypoints: !provider_runner && test_env.is_some_and(|env| env.runner.is_none()),
+        entrypoint_families: !provider_runner && test_env.is_some_and(|env| env.runner.is_none()),
     }
 }
 
@@ -2367,11 +2367,11 @@ impl ProviderInner {
         // `heph tool gc` reclaims an entry only when its addr is not found — an
         // error makes it skip the entry, keeping it forever. (The host-keyed
         // toolchain/govet targets, which do carry `goos`/`goarch`, are handled
-        // earlier and never reach here.) An IDE entrypoint also takes its
+        // earlier and never reach here.) An entrypoint family also takes its
         // params (`test`, and `port` on a debug family), which the engine
         // checks and substitutes after `get`.
         let family_params =
-            target_ide::ide_target(&addr.name).map_or(&[][..], |(_, use_case)| use_case.params());
+            target_attached::family(&addr.name).map_or(&[][..], |(_, use_case)| use_case.params());
         if let Some(bad) = addr.args.keys().find(|k| {
             !(matches!(
                 k.as_str(),
@@ -3076,10 +3076,10 @@ impl ProviderInner {
                 Ok(GetResponse::new(spec))
             }
             // Run the INTERNAL (test) or EXTERNAL (xtest) test bin: the cached
-            // runner CI runs, and the IDE entrypoint families over the same
+            // runner CI runs, and the entrypoint families over the same
             // binary, all from one `TestRunBase` (E3).
             name => {
-                let (binary, use_case) = match (name, target_ide::ide_target(name)) {
+                let (binary, use_case) = match (name, target_attached::family(name)) {
                     ("test", _) => (TestBinary::Internal, None),
                     ("xtest", _) => (TestBinary::External, None),
                     (_, Some((binary, use_case))) => (binary, Some(use_case)),
@@ -3125,7 +3125,8 @@ impl ProviderInner {
                     let meta = if factors.race {
                         None
                     } else {
-                        target_ide::runner_meta(binary, pkg_path, files).map_err(GetError::Other)?
+                        target_attached::runner_meta(binary, pkg_path, files)
+                            .map_err(GetError::Other)?
                     };
                     return Ok(GetResponse::with_meta(spec, meta));
                 };
@@ -3135,13 +3136,13 @@ impl ProviderInner {
                 if test_env.runner.is_some() || self.runner.is_some() {
                     return Err(GetError::NotFound);
                 }
-                let spec = target_ide::entrypoint_spec(
+                let spec = target_attached::entrypoint_spec(
                     addr.clone(),
                     &base,
                     use_case,
                     dlv::DebugHost::CURRENT,
                 );
-                let meta = target_ide::entrypoint_meta(binary, use_case, pkg_path, files)
+                let meta = target_attached::entrypoint_meta(binary, use_case, pkg_path, files)
                     .map_err(GetError::Other)?;
                 Ok(GetResponse::with_meta(spec, meta))
             }
@@ -4202,12 +4203,12 @@ use hplugin::provider::{ProbeRequest, ProbeResponse};
 
 #[cfg(test)]
 mod tests {
-    /// Every IDE family, the bench ones included (D23), is a known test
+    /// Every entrypoint family, the bench ones included (D23), is a known test
     /// target name, so `test.skip` gates it and `get` reaches it; and a
     /// runnable one, so `list` gates it to the host.
     #[test]
     fn ide_families_are_test_target_names() {
-        for name in super::target_ide::IDE_TARGET_NAMES {
+        for name in super::target_attached::FAMILY_NAMES {
             assert!(super::TEST_TARGET_NAMES.contains(name), "{name}");
             assert!(super::is_known_go_target_name(name), "{name}");
             assert!(super::is_run_test_target_name(name), "{name}");
@@ -8373,7 +8374,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         )];
         let cx = list_context(&kind, &bad, "foo", false);
         assert_eq!(cx.test_driver, None);
-        assert!(!cx.ide_entrypoints, "a chain get rejects lists no family");
+        assert!(
+            !cx.entrypoint_families,
+            "a chain get rejects lists no family"
+        );
         assert_eq!(listed::facts("test", false, cx).driver(), None);
         // The labels are still known: only the driver depended on the state.
         assert_eq!(
@@ -8392,7 +8396,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             list_context(&kind, &pre_run, "foo", false).test_driver,
             Some("bash")
         );
-        assert!(list_context(&kind, &pre_run, "foo", false).ide_entrypoints);
+        assert!(list_context(&kind, &pre_run, "foo", false).entrypoint_families);
         assert_eq!(
             list_context(&kind, &[], "foo", false).test_driver,
             Some("exec")
@@ -8400,7 +8404,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// Example 8: a runner on the package's tests, the chain's or the
-    /// plugin's, lists no IDE entrypoint, since an entrypoint refuses
+    /// plugin's, lists no entrypoint family, since an entrypoint refuses
     /// `runner`.
     #[test]
     fn a_test_runner_lists_no_ide_entrypoints() {
@@ -8414,9 +8418,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             "foo",
             vec![("runner", Value::String("//tools:env".to_string()))],
         )];
-        assert!(!list_context(&kind, &runner, "foo", false).ide_entrypoints);
-        assert!(!list_context(&kind, &[], "foo", true).ide_entrypoints);
-        assert!(list_context(&kind, &[], "foo", false).ide_entrypoints);
+        assert!(!list_context(&kind, &runner, "foo", false).entrypoint_families);
+        assert!(!list_context(&kind, &[], "foo", true).entrypoint_families);
+        assert!(list_context(&kind, &[], "foo", false).entrypoint_families);
     }
 
     #[test]

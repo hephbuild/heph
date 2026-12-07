@@ -71,7 +71,7 @@ The four are reserved keywords: no driver option may use these names.
 ### Params
 
 ```python
-target(name = "test_run", driver = "bash", entrypoint = True, labels = ["ide"],
+target(name = "test_run", driver = "bash", entrypoint = True, labels = ["dev"],
     doc = "Run test",
     params = {"test": heph.core.param(), "count": heph.core.param(default = "1")},
     run = 'go test -run "^(${param:test})$" -count ${param:count} .')
@@ -448,7 +448,7 @@ included). `heph query` and `heph inspect spec` carry the same doc as
 default set:
 
 ```sh
-heph query --fields addr,doc,params -e 'label(ide)'
+heph query --fields addr,doc,params -e 'label(test-entrypoint)'
 heph query --fields addr,attach,endpoints //go/payments:test_debug@v=host
 ```
 
@@ -476,7 +476,7 @@ with tests:
 | `bench_run` | family, entrypoint | "Run benchmark" on each benchmark function: `@bench=<name>` |
 | `xtest`, `xtest_run`, `xtest_file`, `xtest_debug`, `xbench_run` | the same | the same, over `XTestGoFiles` (the external `_test` package) |
 
-The families carry the `ide` label and run the package's test binary with
+The families carry the `test-entrypoint` and `go-test-entrypoint` labels (never `test`, which stays the cached suite) and run the package's test binary with
 `-test.run '^(?:<test>)$'` (`bench_run`: `-test.run '^$' -test.bench
 '^(?:<bench>)$' -test.benchmem`, so the one benchmark runs and no test; a
 benchmark has no debug family), taking their deps and env from the same place as
