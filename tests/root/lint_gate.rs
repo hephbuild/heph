@@ -427,6 +427,66 @@ fn fix_selects_the_same_code_as_lint() {
     );
 }
 
+/// Every member denies `unused_dependencies`.
+///
+/// cargo only *warns* on an unused dependency, and the warning is a manifest
+/// diagnostic, not a rustc one, so clippy's `-D warnings` does not turn it into
+/// an error: five reached CI's builds as noise. `[workspace.lints.cargo]`
+/// carries the `deny`, members inheriting `[workspace.lints]` get it (asserted
+/// above), and the members exempt from the workspace's *style* lints must still
+/// declare it in their own `[lints.cargo]`.
+#[test]
+fn every_workspace_member_denies_unused_dependencies() {
+    /// The value of `key` in table `[section]`, section-aware.
+    fn table_value<'a>(manifest: &'a str, section: &str, key: &str) -> Option<&'a str> {
+        let mut inside = false;
+        for line in manifest.lines().map(str::trim) {
+            if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                inside = name == section;
+                continue;
+            }
+            if inside
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim() == key
+            {
+                return Some(v.trim().trim_matches('"'));
+            }
+        }
+        None
+    }
+
+    let root = repo_root();
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    assert_eq!(
+        table_value(&manifest, "workspace.lints.cargo", "unused_dependencies"),
+        Some("deny"),
+        "the root manifest must set `unused_dependencies = \"deny\"` in \
+         `[workspace.lints.cargo]`; cargo's default is `warn`, which nothing fails on"
+    );
+
+    let lax: Vec<&str> = LINTS_EXEMPT
+        .iter()
+        .copied()
+        .filter(|member| {
+            // `gen/proto/Cargo.toml` is written by `gen` from this template.
+            let path = if *member == "gen/proto" {
+                root.join("proto/Cargo.toml.tpl")
+            } else {
+                root.join(member).join("Cargo.toml")
+            };
+            let member_manifest = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            table_value(&member_manifest, "lints.cargo", "unused_dependencies") != Some("deny")
+        })
+        .collect();
+    assert!(
+        lax.is_empty(),
+        "these members are exempt from `[workspace.lints]` and do not set \
+         `unused_dependencies = \"deny\"` in their own `[lints.cargo]`, so an \
+         unused dependency there only warns: {lax:?}"
+    );
+}
+
 /// `cargo fmt --check` must cover every member too.
 ///
 /// The fourth selection axis, and the last one still hand-maintained: the fmt

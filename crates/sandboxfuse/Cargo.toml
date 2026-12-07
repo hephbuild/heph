@@ -11,8 +11,10 @@ hcore = { package = "core", path = "../core" }
 anyhow = "1.0.104"
 libc = "0.2"
 tar = "0.4"
-parking_lot = "0.13"
-crossbeam-channel = "0.5"
+# Only the FUSE filesystem itself (`imp.rs`, `chunk_cache.rs`) uses these, so
+# they come with `fuse-sandbox` and the feature-off stub does not carry them.
+parking_lot = { version = "0.13", optional = true }
+crossbeam-channel = { version = "0.5", optional = true }
 
 # Linux uses fuser's pure-Rust backend (no `libfuse` feature): mounting shells
 # out to `fusermount3` at runtime, so there is NO build-time/link-time libfuse
@@ -36,7 +38,7 @@ fuser = { version = "0.18", optional = true, features = ["libfuse"] }
 # macFUSE. `support_check` probes at runtime and falls back to the copy path
 # when FUSE is unavailable, so a default build is safe on hosts without it.
 default = ["fuse-sandbox"]
-fuse-sandbox = ["dep:fuser"]
+fuse-sandbox = ["dep:fuser", "dep:parking_lot", "dep:crossbeam-channel"]
 
 [dev-dependencies]
 tempfile = "3"
