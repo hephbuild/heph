@@ -35,21 +35,28 @@ impl ManagedDriverFuse {
     ) -> anyhow::Result<RunResponse> {
         // Redirect sandbox_dir from `<home>/sandbox/...` to
         // `<fuse_lower>/...` so all writes go through the FUSE mount.
-        let plain_sandbox_dir = req.sandbox_dir.clone();
         let plain_root = self.home.join("sandbox");
-        let rel = plain_sandbox_dir
-            .strip_prefix(&plain_root)
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|_| plain_sandbox_dir.clone());
-        let sandbox_dir = self.fuse_lower.join(&rel);
+        let crate::sandbox_paths::SandboxPaths {
+            plain: plain_sandbox_dir,
+            lower: sandbox_dir,
+            upper,
+        } = crate::sandbox_paths::sandbox_paths(
+            &req.sandbox_dir,
+            Some(crate::sandbox_paths::FuseDirs {
+                plain_root: &plain_root,
+                lower: &self.fuse_lower,
+                upper: &self.fuse_upper,
+            }),
+        );
 
         // Cleanup targets the upper-side path directly, bypassing the
         // live FUSE mount. The FUSE handlers' `unlink` swallows
         // `IsADirectory` errors and marks the entry deleted without
         // removing the upper-side dir, so a recursive walk through the
         // mount leaves orphans that fail the outer `rmdir` with
-        // ENOTEMPTY. Direct rm on upper avoids that path entirely.
-        let upper_cleanup_dir = self.fuse_upper.join(&rel);
+        // ENOTEMPTY. Direct rm on upper avoids that path entirely. A
+        // sandbox outside the plain root is not redirected, and is its own.
+        let upper_cleanup_dir = upper.unwrap_or_else(|| plain_sandbox_dir.clone());
         let mut sandbox_cleanup: Option<hplugin::driver::SandboxCleanupJob> =
             Some(Box::new(move || {
                 hcore::fsutil::remove_dir_all(&upper_cleanup_dir)

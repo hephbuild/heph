@@ -421,6 +421,70 @@ pub fn require_non_empty(
     Ok(results)
 }
 
+/// A selection whose every match was a family (I2): nothing ran, and the
+/// answer is how to run one, not "check your selector". Typed: `family` is
+/// the least skipped family's address and `missing` its unbound params, read
+/// from its meta (empty when its spec did not resolve).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlyFamilies {
+    pub count: usize,
+    pub family: crate::htaddr::Addr,
+    pub missing: Vec<hmodel::htaddr::ParamName>,
+}
+
+impl std::fmt::Display for OnlyFamilies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.count;
+        let (what, are) = if n == 1 {
+            ("target", "is a family")
+        } else {
+            ("targets", "are families")
+        };
+        write!(
+            f,
+            "no targets matched — nothing was run: the {n} {what} the selection matched {are}, \
+             which a selection never runs.\nRun one with its params bound:"
+        )?;
+        f.write_str(" heph run")?;
+        if self.missing.is_empty() {
+            f.write_str(" --param <name>=<value>")?;
+        }
+        for name in &self.missing {
+            write!(f, " --param {name}=<value>")?;
+        }
+        write!(f, " {}", self.family.format())
+    }
+}
+
+impl std::error::Error for OnlyFamilies {}
+
+/// The [`OnlyFamilies`] refusal for a selection that skipped `count`
+/// families, `family` the least of them: its missing params come from its
+/// spec's meta, which the selection already resolved.
+pub async fn only_families(
+    engine: &Arc<crate::engine::Engine>,
+    rs: Arc<crate::engine::request_state::RequestState>,
+    family: crate::htaddr::Addr,
+    count: usize,
+) -> OnlyFamilies {
+    let missing = match Arc::clone(engine).get_spec(rs, &family).await {
+        Ok(spec) => spec
+            .meta
+            .as_deref()
+            .map(|m| m.unbound_params(&family))
+            .unwrap_or_default(),
+        Err(e) => {
+            tracing::debug!(addr = %family.format(), error = %e, "a skipped family's spec did not resolve");
+            Vec::new()
+        }
+    };
+    OnlyFamilies {
+        count,
+        family,
+        missing,
+    }
+}
+
 /// [`require_non_empty`], unless the selector walk skipped something. Then an
 /// empty match is answered by what was skipped — the "incomplete selection"
 /// block `finalize` prints — not by "check your selector", which would send
@@ -1045,6 +1109,23 @@ pub(crate) fn render_anyhow_in(
         }
         return Some(out);
     }
+    // A family the address leaves unbound (I2), refused by a read that needs
+    // its def (`inspect deps|def|hashin`), or an address or config its
+    // params refuse (I3, I4): its diagnostic's headline and its hints
+    // (`--param`, the attach files, the value rules), as a missing
+    // target's, never the chain it rides.
+    if (crate::engine::refusal::<crate::engine::FamilyUnbound>(e).is_some()
+        || crate::engine::refusal::<crate::engine::ParamError>(e).is_some())
+        && let Some(d) = hplugin::diagnostic::find_diagnostic(e)
+    {
+        let mut out = format!("error: {}\n", message(&d.message, &ctx.redact, rel));
+        for h in &d.hints {
+            out.push_str("  ");
+            out.push_str(&hint_text(h, &ctx));
+            out.push('\n');
+        }
+        return Some(out);
+    }
     let frames = chain_frames(e);
     let top = frames.first()?;
     // heph's message: workspace paths relative, controls shown escaped,
@@ -1556,9 +1637,42 @@ mod tests {
         );
     }
 
+    /// Every missing param gets its own `--param`; a family whose spec did
+    /// not resolve still gets the form, with a placeholder name.
+    #[test]
+    fn only_families_names_each_missing_param() {
+        let name = |n: &str| hmodel::htaddr::ParamName::new(n).expect("param name");
+        let two = OnlyFamilies {
+            count: 3,
+            family: addr("//q:fam2"),
+            missing: vec![name("a"), name("b")],
+        };
+        assert!(
+            two.to_string().ends_with(
+                "the 3 targets the selection matched are families, which a selection never \
+                 runs.\nRun one with its params bound: heph run --param a=<value> --param \
+                 b=<value> //q:fam2"
+            ),
+            "{two}"
+        );
+        let unknown = OnlyFamilies {
+            count: 1,
+            family: addr("//q:fam"),
+            missing: Vec::new(),
+        };
+        assert!(
+            unknown
+                .to_string()
+                .ends_with("heph run --param <name>=<value> //q:fam"),
+            "{unknown}"
+        );
+    }
+
     #[test]
     fn a_non_empty_result_set_passes_through_untouched() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
+            first_family: None,
             ok: vec![],
             errors: vec![],
         };
@@ -1575,6 +1689,8 @@ mod tests {
     #[test]
     fn fold_batch_surfaces_keep_going_errors() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
+            first_family: None,
             ok: vec![],
             errors: vec![(addr("//pkg:a"), anyhow::anyhow!("boom"))],
         };
@@ -1587,6 +1703,8 @@ mod tests {
     #[test]
     fn fold_batch_passes_a_clean_batch_through() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
+            first_family: None,
             ok: vec![],
             errors: vec![],
         };
@@ -1597,6 +1715,8 @@ mod tests {
     #[test]
     fn fold_batch_collapses_pure_cancellation() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
+            first_family: None,
             ok: vec![],
             errors: vec![(addr("//pkg:a"), CancelledError.into())],
         };
@@ -1608,6 +1728,8 @@ mod tests {
     #[test]
     fn fold_batch_prefers_genuine_failures_over_cancellation() {
         let batch = crate::engine::BatchResult {
+            families_skipped: 0,
+            first_family: None,
             ok: vec![],
             errors: vec![
                 (addr("//pkg:a"), CancelledError.into()),

@@ -1,0 +1,66 @@
+//! `endpoints = {name: heph.core.endpoint(protocol, port, program = ?)}`: what
+//! a target serves for a client to connect to (a debugger), each with an
+//! opaque protocol label and a default port.
+//!
+//! Nothing here reaches a hash (EP1): it is [`TargetMeta`](crate::TargetMeta),
+//! and the port a run binds is the client's, runtime-only.
+
+use hmodel::endpoint::EndpointName;
+use hmodel::htaddr::Addr;
+use std::num::NonZeroU16;
+use std::sync::Arc;
+
+/// The most endpoints one target may declare.
+pub const MAX_ENDPOINTS: usize = 8;
+
+/// The longest endpoint protocol label: `[a-z0-9-]{1,32}`.
+pub const MAX_PROTOCOL_LEN: usize = 32;
+
+/// Whether `protocol` is a well-formed label: `[a-z0-9-]{1,32}`. Its meaning
+/// is never read (EP3).
+pub fn is_protocol(protocol: &str) -> bool {
+    !protocol.is_empty()
+        && protocol.len() <= MAX_PROTOCOL_LEN
+        && protocol
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+/// One endpoint as declared, before any check: the value of an `endpoints`
+/// entry, with its name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointDecl {
+    pub name: String,
+    pub protocol: String,
+    /// Wide enough to carry a declared `0`, negative or over-range port to
+    /// the check that refuses it.
+    pub port: i64,
+    /// A target address, absolute: the dep whose single output is the
+    /// program a client debugs.
+    pub program: Option<String>,
+}
+
+/// A checked endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EndpointSpec {
+    pub name: EndpointName,
+    /// Carried unread (EP3): the client maps it to an attach configuration.
+    pub protocol: Arc<str>,
+    /// The port a run binds when the client names none.
+    pub port: NonZeroU16,
+    /// The dep whose single output is the program; that it is one is the
+    /// engine's to check.
+    pub program: Option<Addr>,
+}
+
+impl EndpointSpec {
+    /// The declaration [`EndpointSpec`] checks back into.
+    pub fn to_decl(&self) -> EndpointDecl {
+        EndpointDecl {
+            name: self.name.as_str().to_owned(),
+            protocol: self.protocol.to_string(),
+            port: i64::from(self.port.get()),
+            program: self.program.as_ref().map(Addr::format),
+        }
+    }
+}

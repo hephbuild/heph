@@ -620,10 +620,15 @@ impl Tally {
             // The command prints its own "incomplete selection" block; the
             // job summary does not render it yet.
             BuildEventKind::SelectionIncomplete { .. } => {}
+            // The job summary does not count skipped families yet.
+            BuildEventKind::FamiliesSkipped { .. } => {}
 
             // Codegen index diagnostics reach the user as log lines; the job
             // summary does not tally them.
             BuildEventKind::CodegenExcluded { .. } | BuildEventKind::CodegenImported { .. } => {}
+
+            // An entrypoint's start: CI's job summary covers builds.
+            BuildEventKind::InvocationStart { .. } => {}
 
             // A live gauge's sample; the summary is written once, at the end.
             BuildEventKind::PoolUsage { .. } => {}

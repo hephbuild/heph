@@ -94,7 +94,8 @@ Exit status:
   0    success (an entrypoint: its tool exited 0)
   1    any failure; an entrypoint's tool status is printed on stderr as
        `✗ //t · exit status: N` or `✗ //t · killed by signal N (NAME)`
-  2    a usage error (an unknown flag, `--json` of an entrypoint)
+  2    a usage error (an unknown flag, `--json` of an entrypoint, a
+       `--json-out` path that cannot be opened)
   130  cancelled: Ctrl-C, TERM or HUP reached heph itself
 
   `--raw` of an entrypoint exits as its tool did: its code, or its signal.
@@ -129,6 +130,30 @@ pub struct RunArgs {
     /// Not needed once an address, label(), driver() or tree_output() is joined with `&&`; see below.
     #[arg(long)]
     pub dangerously_allow_all: bool,
+    /// Bind a param of the one address being run (repeatable): `--param test=TestA //pkg:t`
+    ///
+    /// The same as `//pkg:t@test=TestA`, without quoting the address. Not with a selection; a key the address already binds to another value is refused.
+    #[arg(long = "param", value_name = "KEY=VALUE")]
+    pub param: Vec<String>,
+    /// Run the one entrypoint in the sandbox `id-<ID>` instead of a random one: `[a-z0-9_-]{1,64}`
+    ///
+    /// Lets a debugger's client know the path first. An ID in use is refused: exit 1, and the --json-out record carries `fresh_invocation_id`. See docs/ENTRYPOINTS.md.
+    #[arg(long = "invocation", value_name = "ID")]
+    pub invocation: Option<crate::engine::InvocationId>,
+    /// Bind an endpoint of the one entrypoint being run to a port (repeatable): `--endpoint debug=41234`
+    ///
+    /// `${endpoint:<name>}` renders `127.0.0.1:<port>`. Unnamed ones keep their default: concurrent runs need distinct ports. See docs/ENTRYPOINTS.md.
+    #[arg(long = "endpoint", value_name = "NAME=PORT")]
+    pub endpoint: Vec<EndpointPort>,
+    /// Build what the run needs, print where it will put things, run nothing
+    ///
+    /// Needs `--invocation`; `--json` (or `--json-out PATH`, beside the text) for the machine-readable record. See docs/ENTRYPOINTS.md.
+    #[arg(
+        long = "prepare",
+        requires = "invocation",
+        conflicts_with_all = ["copy_out", "shell", "cat_out", "list_out", "fields"]
+    )]
+    pub prepare: bool,
     /// Force execution, ignoring any cached result
     ///
     /// Every target the selector matches, wherever the run reaches it; other dependencies still come from cache.
@@ -174,6 +199,16 @@ pub struct RunArgs {
     pub raw: bool,
     #[command(flatten)]
     pub out: output::JsonArgs<crate::commands::run_json::RunEntry>,
+    /// Write the machine-readable document (as --json prints it) to PATH; stdout, stderr and the TUI are unchanged
+    ///
+    /// The run's records, an entrypoint's last. Truncated before anything builds (exit 2 if that fails); a usage error leaves PATH as it was. See docs/JSON_OUTPUT.md.
+    #[arg(
+        long = "json-out",
+        value_name = "PATH",
+        conflicts_with = "json",
+        help_heading = "Output"
+    )]
+    pub json_out: Option<std::path::PathBuf>,
     /// Arguments for an entrypoint that declares `args = True`, after `--`: appended to its command, verbatim
     ///
     /// Exits 0, 1 for any failure (the program's status is printed), 130 when cancelled; under `--raw`, as the program did. See docs/ENTRYPOINTS.md.
@@ -296,7 +331,169 @@ pub(crate) fn selection(
     if let Some(expr) = &args.expr {
         refuse_whole_packages(&m, expr, args.dangerously_allow_all)?;
     }
-    Ok((shell, m))
+    if let Some(id) = &args.invocation
+        && !matches!(m, Matcher::Addr(_))
+    {
+        anyhow::bail!(
+            "--invocation {id} names the sandbox of the one entrypoint being run, and `{}` is a \
+             selection; name one address",
+            crate::htquery::format(&m)
+        );
+    }
+    if let Some(first) = args.endpoint.first() {
+        if !matches!(m, Matcher::Addr(_)) {
+            anyhow::bail!(
+                "--endpoint {} binds an endpoint of the one entrypoint being run, and `{}` is a \
+                 selection; name one address",
+                first.name,
+                crate::htquery::format(&m)
+            );
+        }
+        endpoint_overrides(&args.endpoint)?;
+    }
+    if args.param.is_empty() {
+        return Ok((shell, m));
+    }
+    let Matcher::Addr(addr) = &m else {
+        anyhow::bail!(
+            "--param binds the one address being run, and `{}` is a selection; \
+             name one address, or put the value in it (`//pkg:t@key=value`)",
+            crate::htquery::format(&m)
+        );
+    };
+    let bound = bind_params(addr, &args.param)?;
+    // `--shell=ADDR` naming the selected address enters it as bound.
+    let shell = match shell {
+        ShellFlag::Target(s) if s == *addr => ShellFlag::Target(bound.clone()),
+        other => other,
+    };
+    Ok((shell, Matcher::Addr(bound)))
+}
+
+/// One `--endpoint <name>=<port>`: a well-formed endpoint name and a port
+/// in strict ASCII decimal, 1..=65535, with no sign, space, separator or
+/// leading zero. Checked as the flag parses, so clap refuses a malformed one
+/// before anything resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointPort {
+    pub name: hmodel::endpoint::EndpointName,
+    pub port: std::num::NonZeroU16,
+}
+
+impl std::str::FromStr for EndpointPort {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let Some((name, port)) = s.split_once('=') else {
+            return Err(format!(
+                "`{}` is not NAME=PORT (`--endpoint debug=41234`)",
+                s.escape_debug()
+            ));
+        };
+        let name = hmodel::endpoint::EndpointName::new(name).map_err(|e| e.to_string())?;
+        let port = parse_port(port).ok_or_else(|| {
+            format!(
+                "`{}` is not a port: a port is ASCII decimal from 1 to 65535, with no sign, \
+                 space, separator or leading zero",
+                port.escape_debug()
+            )
+        })?;
+        Ok(Self { name, port })
+    }
+}
+
+/// `s` as a port, read strictly: `[1-9][0-9]{0,4}` and at most 65535. `u16`'s
+/// own parse takes a leading `+` and zeros, which a port written by a client
+/// never has.
+fn parse_port(s: &str) -> Option<std::num::NonZeroU16> {
+    let b = s.as_bytes();
+    if !(1..=5).contains(&b.len()) || b.first() == Some(&b'0') || !b.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    s.parse::<u16>().ok().and_then(std::num::NonZeroU16::new)
+}
+
+/// The ports `--endpoint` names, refusing a name given twice: neither is
+/// chosen over the other.
+fn endpoint_overrides(flags: &[EndpointPort]) -> anyhow::Result<hplugin::driver::EndpointBinding> {
+    let mut binding = hplugin::driver::EndpointBinding::default();
+    for EndpointPort { name, port } in flags {
+        if let Some(first) = binding.insert(name.clone(), *port) {
+            anyhow::bail!(
+                "--endpoint {name} is given twice ({first} and {port}): give each endpoint one \
+                 port"
+            );
+        }
+    }
+    Ok(binding)
+}
+
+/// A `--param` whose key the address already binds to another value (D13):
+/// neither is chosen over the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamConflict {
+    pub name: crate::htaddr::ParamName,
+    /// The value the address binds.
+    pub in_address: String,
+    /// The value `--param` gives.
+    pub in_flag: crate::htaddr::ParamValue,
+}
+
+impl std::fmt::Display for ParamConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "param `{}` is `{}` in the address and `{}` in --param: drop one, or give both \
+             the same value",
+            self.name, self.in_address, self.in_flag
+        )
+    }
+}
+
+impl std::error::Error for ParamConflict {}
+
+/// `addr` with each `--param KEY=VALUE` merged into its args (D13). Key and
+/// value obey the same rules as an address's; a key given twice is refused,
+/// and so is one the address binds to a different value ([`ParamConflict`]).
+/// The same value twice, once in each place, is the same address.
+pub fn bind_params(
+    addr: &crate::htaddr::Addr,
+    params: &[String],
+) -> anyhow::Result<crate::htaddr::Addr> {
+    use crate::htaddr::{ParamName, ParamValue};
+    let mut args = addr.args.clone();
+    let mut given = std::collections::BTreeSet::new();
+    for p in params {
+        let (k, v) = p
+            .split_once('=')
+            .with_context(|| format!("--param {p}: expected KEY=VALUE"))?;
+        let name = ParamName::new(k).with_context(|| format!("--param {p}"))?;
+        let value = ParamValue::new(v).with_context(|| format!("--param {p}"))?;
+        anyhow::ensure!(
+            given.insert(name.clone()),
+            "--param {name} is given twice; give each param once"
+        );
+        match args.get(name.as_str()) {
+            Some(bound) if bound != value.as_str() => {
+                return Err(ParamConflict {
+                    in_address: bound.clone(),
+                    name,
+                    in_flag: value,
+                }
+                .into());
+            }
+            Some(_) => {}
+            None => {
+                args.insert(name.as_str().to_owned(), value.as_str().to_owned());
+            }
+        }
+    }
+    Ok(crate::htaddr::Addr::new(
+        addr.package.clone(),
+        addr.name.clone(),
+        args,
+    ))
 }
 
 /// A `-e` selection that takes whole packages
@@ -368,6 +565,29 @@ fn announce_mode(mode: TerminalMode, reason: ModeReason) {
         tracing::warn!(
             "the driver of this entrypoint offers no PTY; it runs on heph's own fds instead"
         );
+    }
+}
+
+/// What an entrypoint's run bound, said as it starts: one line per endpoint
+/// and, with `--invocation`, where the invocation's sandbox is. The lines are
+/// for people and for checking a `--prepare` prediction, **not a parsing
+/// contract** (EP8): a client knows the ports and the ID because it chose
+/// them, and reads paths from `--prepare --json`.
+fn announce_start(started: &crate::engine::InvocationStarted) {
+    for e in &started.endpoints {
+        tracing::info!(
+            name = %e.name,
+            protocol = %e.protocol,
+            address = %e.address,
+            "endpoint {} ({}) at {}",
+            e.name,
+            e.protocol,
+            e.address,
+        );
+    }
+    if let Some(id) = &started.invocation {
+        let sandbox = started.sandbox.display();
+        tracing::info!(invocation = %id, %sandbox, "invocation {id} in {sandbox}");
     }
 }
 
@@ -781,6 +1001,63 @@ impl RunApp {
 }
 
 impl RunApp {
+    /// `--prepare`: build the entrypoint's closure through the engine's
+    /// [`prepare_invocation`](crate::engine::Engine::prepare_invocation),
+    /// then print where the run with this `--invocation` will put things.
+    /// A failed build is rendered and exits as a run's does.
+    async fn prepare(
+        self,
+        ctx: &AppContext,
+        rs: Arc<crate::engine::request_state::RequestState>,
+        addr: crate::htaddr::Addr,
+    ) -> anyhow::Result<Option<hcore::process::Exit>> {
+        self.label.set(format!("Preparing {}", addr.format()));
+        // `requires = "invocation"` at parse time.
+        let id = self
+            .args
+            .invocation
+            .clone()
+            .context("--prepare requires --invocation")?;
+        let req = crate::engine::PrepareRequest::new(
+            addr.clone(),
+            self.args.args.clone(),
+            // Refused at `selection` when a name repeats, so this cannot fail.
+            endpoint_overrides(&self.args.endpoint)?,
+            id,
+        );
+        let res = Arc::clone(&self.engine)
+            .prepare_invocation(Arc::clone(&rs), req)
+            .await;
+        let root = self.engine.root().to_path_buf();
+        let out = &self.args.out;
+        crate::commands::errors::finalize(ctx, &rs, res, None, |prepared| {
+            let entry = run_json::PrepareEntry::new(addr, prepared, &root);
+            if out.on_stdout() {
+                entry.ensure_utf8()?;
+                return out.record_of(&entry, &output::never_cancelled);
+            }
+            // The text block on stdout; under `--json-out`, the record in
+            // the file as well.
+            if out.enabled() {
+                entry.ensure_utf8()?;
+            }
+            {
+                use std::io::Write as _;
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(entry.text().as_bytes())
+                    .and_then(|()| stdout.flush())
+                    .context("printing --prepare's paths")?;
+            }
+            if out.enabled() {
+                out.record_of(&entry, &output::never_cancelled)?;
+            }
+            Ok(())
+        })
+        .await
+        .map(|()| None)
+    }
+
     /// An entrypoint: run it through `Engine::invoke`, the TUI paused for it,
     /// and hand how it ended out of the app: the tool's status (which `main`
     /// turns into 0, 1 or 130), [`InvokeFailed`] for heph's own failure
@@ -804,6 +1081,82 @@ impl RunApp {
         addr: crate::htaddr::Addr,
     ) -> anyhow::Result<Option<hcore::process::Exit>> {
         let shown = addr.format();
+        let invoked = self.invoke_tool(&ctx, &rs, addr).await?;
+        end_invocation(&ctx, &rs, &shown, invoked).await
+    }
+
+    /// [`invoke`](Self::invoke) under `--json-out`: the request's `events`
+    /// folded into the document as the run goes (a dependency that fails is
+    /// a culprit record, `selected: false`), then the entrypoint's own
+    /// record, last, read from how the invocation ended while the request's
+    /// failures are still there. Only then is the end rendered, as
+    /// [`invoke`](Self::invoke) does. The program's stdio is untouched.
+    async fn invoke_json(
+        self,
+        ctx: AppContext,
+        rs: Arc<crate::engine::request_state::RequestState>,
+        addr: crate::htaddr::Addr,
+        events: hcore::events::EventReceiver,
+        opts: &ResultOptions,
+    ) -> anyhow::Result<Option<hcore::process::Exit>> {
+        let shown = addr.format();
+        // `invoke_tool` takes `self`: the fold reads its own copies.
+        let engine = Arc::clone(&self.engine);
+        let out = self.args.out.clone();
+        let outputs = self.args.output_matcher();
+        let src = run_json::Sources {
+            engine: &engine,
+            rs: &rs,
+            out: &out,
+            outputs: &outputs,
+            opts,
+        };
+        let mut list = out.printer().start_list()?;
+        let run = {
+            let (ctx, rs) = (&ctx, &rs);
+            let addr = addr.clone();
+            async move { Box::pin(self.invoke_tool(ctx, rs, addr)).await }
+        };
+        let collected =
+            run_json::collect_invocation(run, &addr, events, ctx.event_sender(), &src, &mut list)
+                .await;
+        // Closed unless the invocation was cancelled or an entry is
+        // missing: the list is whole once the entrypoint's record is in.
+        let close = collected.invocation_may_close();
+        let run_json::Collected {
+            res,
+            events: mut rest,
+            mut write_error,
+            field_error,
+            ..
+        } = collected;
+        // Background work (cache uploads) still reports to the display.
+        if let Some(tx) = ctx.event_sender() {
+            tokio::spawn(async move {
+                while let Some(ev) = rest.recv().await {
+                    if tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let invoked = res?;
+        if close && let Err(e) = list.finish(&|| rs.ctoken().is_cancelled()) {
+            write_error = Some(e);
+        }
+        let ended = end_invocation(&ctx, &rs, &shown, invoked).await;
+        run_json::invocation_exit(run_json::doc_error(write_error, field_error), ended)
+    }
+
+    /// Run the entrypoint `addr` through `Engine::invoke`, the TUI paused
+    /// for it: how it ended, not yet rendered ([`end_invocation`]).
+    async fn invoke_tool(
+        self,
+        ctx: &AppContext,
+        rs: &Arc<crate::engine::request_state::RequestState>,
+        addr: crate::htaddr::Addr,
+    ) -> anyhow::Result<run_json::Invoked> {
+        let shown = addr.format();
         self.label.set(format!("Invoking {shown}"));
         let engine = Arc::downgrade(&self.engine);
         let (relay, signals) = bootstrap::signal_relay(move || {
@@ -825,7 +1178,7 @@ impl RunApp {
         let on_exit = crate::engine::driver::ToolExited::new({
             let held = Arc::clone(&held);
             let cancelled_at_exit = Arc::clone(&cancelled_at_exit);
-            let rs = Arc::clone(&rs);
+            let rs = Arc::clone(rs);
             move || {
                 _ = cancelled_at_exit.set(rs.ctoken().is_cancelled());
                 if let Some(guard) = held.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -842,7 +1195,29 @@ impl RunApp {
         // something else is one of its deps, reached through the request's
         // `ShellTarget`, and the entrypoint then runs as asked.
         let shell = self.shell == ShellFlag::Infer;
-        let mut req = InvokeRequest::new(addr, self.caller.cwd, self.caller.env)
+        let mut req = InvokeRequest::new(addr, self.caller.cwd, self.caller.env);
+        if let Some(id) = self.args.invocation {
+            // What a refused second owner of the ID is told holds it: this
+            // session, when another terminal could find it.
+            req = req.with_invocation(id, ctx.session().public_id());
+        }
+        // Refused at `selection` when a name repeats, so this cannot fail.
+        req = req.with_endpoints(endpoint_overrides(&self.args.endpoint)?);
+        // What the run bound, handed over by the engine as the target starts
+        // and printed by the wrapper below once the TUI is down, so the lines
+        // never draw over it. Not under `--raw`, which promises the target's
+        // output and nothing else.
+        let started: Arc<std::sync::Mutex<Option<crate::engine::InvocationStarted>>> =
+            Arc::default();
+        if !raw {
+            req = req.with_on_start(crate::engine::InvocationStartHook::new({
+                let started = Arc::clone(&started);
+                move |s: &crate::engine::InvocationStarted| {
+                    *started.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+                }
+            }));
+        }
+        let mut req = req
             .with_args(self.args.args)
             .with_shell(shell)
             .with_signals(signals)
@@ -893,11 +1268,16 @@ impl RunApp {
         let pause: InteractiveWrapper = Arc::new(move |inner| {
             let pauser = pauser.clone();
             let session = Arc::clone(&session);
+            let started = Arc::clone(&started);
             Box::pin(async move {
                 let guard = match &pauser {
                     Some(p) => Some(p.pause_for(tui::PauseFor::Output).await),
                     None => None,
                 };
+                let started = started.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(started) = started {
+                    announce_start(&started);
+                }
                 let _quiet = hengine::engine::diag::global().suppress_stall();
                 // The tool holds the fds itself and is never logged (R22):
                 // there is no tail for a box to leave out.
@@ -932,39 +1312,52 @@ impl RunApp {
         if let Some(guard) = guard {
             hcore::shutdown::tool_exited(guard);
         }
-        match outcome {
-            Ok(InvokeOutcome::Exited(exit)) => {
-                // heph exits 1 or 130 for any unsuccessful end (U15, U19), so
-                // the tool's own status is said here, on stderr, once. The
-                // line's format is documented (ENTRYPOINTS.md): it is the only
-                // carrier of the tool's status.
-                if exit != hcore::process::Exit::Code(0) {
-                    tracing::error!("✗ {shown} · {}", exit.tool_end());
-                }
-                Ok(Some(exit))
+        Ok(run_json::Invoked { outcome, cancelled })
+    }
+}
+
+/// How an entrypoint's run ended ([`RunApp::invoke_tool`]), rendered, and
+/// handed out of the app: the tool's status (which `main` turns into 0, 1 or
+/// 130), [`InvokeFailed`] for heph's own failure after resolution, and an
+/// ordinary error before it.
+async fn end_invocation(
+    ctx: &AppContext,
+    rs: &Arc<crate::engine::request_state::RequestState>,
+    shown: &str,
+    invoked: run_json::Invoked,
+) -> anyhow::Result<Option<hcore::process::Exit>> {
+    let run_json::Invoked { outcome, cancelled } = invoked;
+    match outcome {
+        Ok(InvokeOutcome::Exited(exit)) => {
+            // heph exits 1 or 130 for any unsuccessful end (U15, U19), so
+            // the tool's own status is said here, on stderr, once. The
+            // line's format is documented (ENTRYPOINTS.md): it is the only
+            // carrier of the tool's status.
+            if exit != hcore::process::Exit::Code(0) {
+                tracing::error!("✗ {shown} · {}", exit.tool_end());
             }
-            Ok(InvokeOutcome::Failed(e)) => {
-                // A cancellation reaches here as the driver's bare
-                // "cancelled", not a `CancelledError`: the request's token is
-                // what says whether this was Ctrl-C.
-                let code = if cancelled { EXIT_CANCELLED } else { 1 };
-                let res: anyhow::Result<()> = Err(e);
-                let finalized =
-                    crate::commands::errors::finalize(&ctx, &rs, res, None, |_| Ok(())).await;
-                let error = match finalized {
-                    Err(error) => error,
-                    // `finalize` swallows only a `CancelledError`.
-                    Ok(()) => anyhow::anyhow!("cancelled"),
-                };
-                Err(InvokeFailed { code, error }.into())
-            }
-            Err(e) => {
-                let res: anyhow::Result<()> = Err(e);
-                crate::commands::errors::finalize(&ctx, &rs, res, None, |_| Ok(())).await?;
-                Ok(None)
-            }
-            Ok(other) => Err(anyhow::anyhow!("unknown invocation outcome {other:?}")),
+            Ok(Some(exit))
         }
+        Ok(InvokeOutcome::Failed(e)) => {
+            // A cancellation reaches here as the driver's bare
+            // "cancelled", not a `CancelledError`: the request's token is
+            // what says whether this was Ctrl-C.
+            let code = if cancelled { EXIT_CANCELLED } else { 1 };
+            let res: anyhow::Result<()> = Err(e);
+            let finalized = crate::commands::errors::finalize(ctx, rs, res, None, |_| Ok(())).await;
+            let error = match finalized {
+                Err(error) => error,
+                // `finalize` swallows only a `CancelledError`.
+                Ok(()) => anyhow::anyhow!("cancelled"),
+            };
+            Err(InvokeFailed { code, error }.into())
+        }
+        Err(e) => {
+            let res: anyhow::Result<()> = Err(e);
+            crate::commands::errors::finalize(ctx, rs, res, None, |_| Ok(())).await?;
+            Ok(None)
+        }
+        Ok(other) => Err(anyhow::anyhow!("unknown invocation outcome {other:?}")),
     }
 }
 
@@ -1145,7 +1538,9 @@ impl App for RunApp {
             ))
         };
         let json = self.args.out.enabled();
-        let (events, json_events) = request_events(json, ctx.event_sender());
+        // `--prepare`'s document is one record printed once the build is
+        // done, not a fold of the events: they go to the display (stderr).
+        let (events, json_events) = request_events(json && !self.args.prepare, ctx.event_sender());
         // The shell target is fixed when the request is built: no frame may
         // resolve before it is known (see `ShellTarget`).
         let rs = self.engine.new_state_with_shell(
@@ -1159,6 +1554,9 @@ impl App for RunApp {
                 terminal: shell_terminal,
             }),
         );
+        // This command binds params with `--param`: a family it requested is
+        // told so, before anything resolves.
+        rs.offer_run_param();
         // The request's first event, before anything resolves: the clock
         // counts from it, and the lookups below can take as long as a
         // provider does to evaluate its source (STAGE-18).
@@ -1176,22 +1574,35 @@ impl App for RunApp {
         // rather than saying a target nobody could read is not an entrypoint.
         if let Matcher::Addr(addr) = &self.matcher {
             match self.engine.is_entrypoint(&rs, addr).await {
+                // Builds the closure and prints where the run will put
+                // things; invokes nothing. Its own `--json` record, so before
+                // the refusal below.
+                Ok(true) if self.args.prepare => {
+                    let addr = addr.clone();
+                    return self.prepare(&ctx, rs, addr).await;
+                }
                 // Only known once the matcher resolved, but before anything
                 // executes: an entrypoint runs a program on the terminal, and
-                // has no entry to report. A usage error (exit 2), as clap's
-                // refusals of the flags are.
-                Ok(true) if json => {
+                // owns stdout. A usage error (exit 2), as clap's refusals of
+                // the flags are. Its record goes to a file (`--json-out`).
+                Ok(true) if self.args.out.on_stdout() => {
                     return Err(output::OutputError::Refused(format!(
-                        "{} is an entrypoint (`entrypoint = True`): it runs a program rather \
-                         than building, so it has no `--json` form; run it without `--json`, \
-                         `--fields` and `--jq`",
+                        "{} is an entrypoint (`entrypoint = True`): it runs a program on \
+                         stdout, so its JSON record cannot go there; pass `--json-out PATH` \
+                         instead of `--json` to have it written to a file",
                         addr.format()
                     ))
                     .into());
                 }
                 Ok(true) => {
                     let addr = addr.clone();
-                    let outcome = self.invoke(ctx, Arc::clone(&rs), addr).await;
+                    let outcome = match json_events {
+                        None => self.invoke(ctx, Arc::clone(&rs), addr).await,
+                        Some(events) => {
+                            Box::pin(self.invoke_json(ctx, Arc::clone(&rs), addr, events, &opts))
+                                .await
+                        }
+                    };
                     if let Some(check) = &shell_check {
                         // `Some(exit)` is a tool that ran: everything it
                         // depends on resolved, whatever its own status.
@@ -1203,7 +1614,17 @@ impl App for RunApp {
                     }
                     return outcome;
                 }
-                Err(e) if !self.args.args.is_empty() => {
+                // With args or an entrypoint-only flag (`--prepare`,
+                // `--invocation`, `--endpoint`) nothing builds below: report
+                // why the address did not resolve (an unbound family's
+                // params, a BUILD file that fails to evaluate) rather than
+                // that it is not an entrypoint.
+                Err(e)
+                    if !self.args.args.is_empty()
+                        || self.args.prepare
+                        || self.args.invocation.is_some()
+                        || !self.args.endpoint.is_empty() =>
+                {
                     let res: anyhow::Result<()> = Err(e);
                     crate::commands::errors::finalize(&ctx, &rs, res, None, |_| Ok(())).await?;
                     return Ok(None);
@@ -1215,6 +1636,28 @@ impl App for RunApp {
             anyhow::bail!(
                 "arguments after `--` are taken only by a single entrypoint target \
                  (`entrypoint = True`) that declares `args = True`; {} is not one",
+                self.selection(),
+            );
+        }
+        if self.args.prepare {
+            anyhow::bail!(
+                "--prepare prepares an entrypoint's run (`entrypoint = True`), and {} is not \
+                 one: drop --prepare",
+                self.selection(),
+            );
+        }
+        if let Some(id) = &self.args.invocation {
+            anyhow::bail!(
+                "--invocation {id} names the sandbox of an entrypoint's run (`entrypoint = \
+                 True`), and {} is not one: drop --invocation",
+                self.selection(),
+            );
+        }
+        if let Some(first) = self.args.endpoint.first() {
+            anyhow::bail!(
+                "--endpoint {} binds an endpoint of an entrypoint's run (`entrypoint = True`), \
+                 and {} is not one: drop --endpoint",
+                first.name,
                 self.selection(),
             );
         }
@@ -1411,20 +1854,33 @@ pub async fn build(
                 .await
                 .map(|r| vec![r])
         }
-        m => engine
-            .result(rs, &m, outputs, opts)
-            .await
-            // NOT `.map(|batch| batch.ok)`: keep-going failures ride
-            // inside the Ok and must fold into `res`, or an error the
-            // registry didn't record exits 0 in silence. See `fold_batch`.
-            .and_then(crate::commands::errors::fold_batch)
+        m => {
+            let batch = Arc::clone(&engine)
+                .result(Arc::clone(&rs), &m, outputs, opts)
+                .await?;
+            let (families, first_family) = (batch.families_skipped, batch.first_family.clone());
+            // NOT `batch.ok`: keep-going failures ride inside the Ok and
+            // must fold into `res`, or an error the registry didn't record
+            // exits 0 in silence. See `fold_batch`.
+            let results = crate::commands::errors::fold_batch(batch)?;
+            // A selection that matched only families ran nothing, and says
+            // how to run one (I2), not "check your selector".
+            if results.is_empty()
+                && gaps.is_empty()
+                && let Some(family) = first_family
+            {
+                return Err(
+                    crate::commands::errors::only_families(&engine, rs, family, families)
+                        .await
+                        .into(),
+                );
+            }
             // A selector that chose nothing is a failed run, not a
             // successful empty one — see `require_non_empty`. Unless the
             // walk skipped something: then the skips are the answer, not
             // "check your selector".
-            .and_then(|results| {
-                crate::commands::errors::require_non_empty_unless_incomplete(results, gaps)
-            }),
+            crate::commands::errors::require_non_empty_unless_incomplete(results, gaps)
+        }
     }
 }
 
@@ -1439,6 +1895,13 @@ impl RunArgs {
         use clap::FromArgMatches as _;
         let cmd = Self::augment_args(clap::Command::new("run").no_binary_name(true));
         Self::from_arg_matches(&cmd.try_get_matches_from(args)?)
+    }
+
+    /// The matcher `heph run` selects with these arguments from `base_pkg`,
+    /// `--param` bound into its address: what [`execute`] runs, refused
+    /// before anything builds.
+    pub fn matcher(&self, base_pkg: &crate::htpkg::PkgBuf) -> anyhow::Result<Matcher> {
+        selection(self, base_pkg).map(|(_, m)| m)
     }
 
     /// Whether the run reads the selected targets' outputs.
@@ -1523,7 +1986,7 @@ pub fn execute(
 }
 
 async fn execute_async(
-    args: RunArgs,
+    mut args: RunArgs,
     sink: LogSink,
     session: &Arc<SessionSlot>,
     global: GlobalOptions,
@@ -1540,10 +2003,25 @@ async fn execute_async(
     refuse_misplaced_tool_args(&args, &base_pkg)?;
     let (shell, m) = selection(&args, &base_pkg)?;
     let shell = shell_for_selection(shell, &m);
+    // Opened (created, truncated) before anything builds: a path it cannot
+    // be is a usage error, exit 2. Relative to the process's cwd, as
+    // `--copy-out` is, not `HEPH_CWD`. On a blocking thread: opening a FIFO
+    // waits for its reader, which must not park a runtime worker.
+    if let Some(path) = args.json_out.clone() {
+        let mut out = std::mem::take(&mut args.out);
+        args.out = tokio::task::spawn_blocking(move || {
+            out.write_to("--json-out", &path)?;
+            anyhow::Ok(out)
+        })
+        .await
+        .context("opening --json-out")??;
+    }
     let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
     bootstrap::cancel_on_term_and_hup(&shutdown);
     let raw = args.raw;
-    let json = args.out.enabled();
+    // The document on stdout keeps it to itself (I1); one sent to a file
+    // leaves the display as it was.
+    let json = args.out.on_stdout();
     let dashboard = args.dashboard.dashboard;
     let app = RunApp {
         args,
@@ -1557,7 +2035,8 @@ async fn execute_async(
         approval: tui::ApprovalCenter::new(),
         label: SharedLabel::new(String::new()),
     };
-    // Under `--json` stdout is the document's alone (I1): no TUI.
+    // Under `--json` stdout is the document's alone (I1): no TUI. Under
+    // `--json-out` the document is in a file, and the TUI stays.
     let interactive = tui::should_use_tui(global.no_tui || raw) && !json;
 
     // Stall watchdog. Registered before the run so it observes the whole stream.
@@ -1653,6 +2132,118 @@ mod tests {
             .run
     }
 
+    /// `--invocation`'s ID is `[a-z0-9_-]{1,64}` (ED13), checked as the flag
+    /// parses: what could leave the parent (`..`, `/`), an empty or 65-char
+    /// ID, upper case (one directory on a case-insensitive volume would be
+    /// two IDs), non-ASCII and NUL are refused, and `-x` as a separate
+    /// argument is a flag, never eaten as the ID. After `--` it is the
+    /// target's argument, not heph's.
+    #[test]
+    fn invocation_id_charset() {
+        let try_parse = |argv: &[&str]| {
+            Cli::try_parse_from(std::iter::once("run").chain(argv.iter().copied())).map(|c| c.run)
+        };
+        let max = "a".repeat(64);
+        for ok in ["x", "vsc-7f3a", "a_b-c", "0", "-", "_", max.as_str()] {
+            let args = try_parse(&["//p:t", &format!("--invocation={ok}")])
+                .unwrap_or_else(|e| panic!("{ok:?} refused: {e}"));
+            assert_eq!(args.invocation.map(|i| i.to_string()).as_deref(), Some(ok));
+        }
+        let long = "a".repeat(65);
+        for bad in [
+            "..",
+            "a/b",
+            "/",
+            "",
+            long.as_str(),
+            "Vsc",
+            "X",
+            "é",
+            "a\0b",
+            "a.b",
+            "a b",
+        ] {
+            assert!(
+                crate::engine::InvocationId::new(bad).is_err(),
+                "{bad:?} accepted by the type"
+            );
+            assert!(
+                try_parse(&["//p:t", "--invocation", bad]).is_err(),
+                "{bad:?} accepted by the flag"
+            );
+        }
+        // `-x` as its own argument is a flag, not the ID.
+        let err = try_parse(&["//p:t", "--invocation", "-x"]).err();
+        assert!(err.is_some(), "`-x` was taken as the ID");
+        // After `--`, the target's.
+        let args = try_parse(&["//p:t", "--", "--invocation", "x"]).expect("parse");
+        assert!(args.invocation.is_none());
+        assert_eq!(args.args, ["--invocation", "x"]);
+    }
+
+    /// `--endpoint NAME=PORT` parses strictly (EP8): the port is ASCII
+    /// decimal 1..=65535 with no sign, space, separator or leading zero, the
+    /// name an endpoint name, and exactly one `=` between them. A name given
+    /// twice, or the flag with a selection, is refused before anything
+    /// resolves.
+    #[test]
+    fn run_endpoint_flag() {
+        let try_parse = |argv: &[&str]| {
+            Cli::try_parse_from(std::iter::once("run").chain(argv.iter().copied())).map(|c| c.run)
+        };
+        for (ok, port) in [("debug=1", 1), ("debug=65535", 65535), ("a_1=41234", 41234)] {
+            let args = try_parse(&["//p:t", "--endpoint", ok])
+                .unwrap_or_else(|e| panic!("{ok:?} refused: {e}"));
+            let [EndpointPort { port: got, .. }] = &args.endpoint[..] else {
+                panic!("{ok:?}: {:?}", args.endpoint);
+            };
+            assert_eq!(got.get(), port, "{ok:?}");
+        }
+        for bad in [
+            "debug=0",
+            "debug=65536",
+            "debug=99999999999999999999",
+            "debug=+1",
+            "debug=-1",
+            "debug=01",
+            "debug= 1",
+            "debug=1 ",
+            "debug=0x10",
+            "debug=1_000",
+            "debug=1,000",
+            "debug=١٢٣",
+            "debug=",
+            "=1",
+            "debug=1=2",
+            "debug",
+            "Debug=1",
+            "1debug=1",
+            "",
+        ] {
+            assert!(
+                try_parse(&["//p:t", "--endpoint", bad]).is_err(),
+                "{bad:?} accepted by the flag"
+            );
+        }
+        let base = PkgBuf::from("");
+        let twice = try_parse(&["//p:t", "--endpoint", "a=1", "--endpoint", "a=2"]).expect("parse");
+        let err = format!("{:#}", selection(&twice, &base).expect_err("twice"));
+        assert!(
+            err.contains("--endpoint a is given twice (1 and 2)"),
+            "{err}"
+        );
+        let two = try_parse(&["//p:t", "--endpoint", "a=1", "--endpoint", "b=2"]).expect("parse");
+        selection(&two, &base).expect("two names");
+        for sel in [["-e", "//p:a || //p:b"], ["-e", "//p/..."]] {
+            let mut argv = sel.to_vec();
+            argv.extend(["--endpoint", "a=1", "--dangerously-allow-all"]);
+            let args = try_parse(&argv).expect("parse");
+            let err = format!("{:#}", selection(&args, &base).expect_err("selection"));
+            assert!(err.contains("--endpoint a binds an endpoint"), "{err}");
+            assert!(err.contains("is a selection; name one address"), "{err}");
+        }
+    }
+
     /// `--shell`, `--cat-out`, `--list-out` and `--raw` want stdout or the
     /// terminal, which `--json`, `--fields` and `--jq` give the document:
     /// each pair is a parse error, exit 2, before anything resolves. `--output`
@@ -1691,6 +2282,38 @@ mod tests {
         assert!(args.out.enabled());
         assert_eq!(args.output, ["bin"]);
         assert!(!parse(&["//p:t", "--output", "bin"]).out.enabled());
+
+        // `--json-out` sends the document to a file: not with `--json`,
+        // which sends it to stdout, but with every flag that wants stdout or
+        // the terminal, and with `--fields`/`--jq`, which shape the file.
+        let argv = ["run", "//p:t", "--json", "--json-out", "x"];
+        let err = Cli::try_parse_from(argv)
+            .err()
+            .expect("--json --json-out parsed");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
+        assert_eq!(err.exit_code(), 2);
+        for mode in [
+            &["--shell"][..],
+            &["--cat-out"],
+            &["--list-out"],
+            &["--raw"],
+            &["--fields", "addr"],
+            &["--jq", "."],
+            &["--invocation", "i", "--prepare"],
+        ] {
+            let mut argv = vec!["//p:t", "--json-out", "x"];
+            argv.extend(mode);
+            let args = parse(&argv);
+            assert_eq!(
+                args.json_out.as_deref(),
+                Some(std::path::Path::new("x")),
+                "{argv:?}"
+            );
+        }
     }
 
     /// Which flags read the selected targets' outputs, and so fetch a remote
@@ -2349,6 +2972,22 @@ mod tests {
             &["-e", "//p:fast || //p:slow"],
         ] {
             select(argv).unwrap_or_else(|e| panic!("{argv:?}: {e:#}"));
+        }
+    }
+
+    /// `--shell=ADDR` naming the address `--param` binds enters it bound:
+    /// the shell's target and the selection stay one address.
+    #[test]
+    fn param_binds_the_shell_target_it_names() {
+        let bound = crate::htaddr::parse_addr("//p:t@test=A").expect("addr");
+        for argv in [
+            &["--shell=//p:t", "--param", "test=A"][..],
+            &["--shell=//p:t", "--param", "test=A", "//p:t"],
+        ] {
+            let (shell, m) = selection(&parse(argv), &PkgBuf::from(""))
+                .unwrap_or_else(|e| panic!("{argv:?}: {e:#}"));
+            assert_eq!(shell, ShellFlag::Target(bound.clone()), "{argv:?}");
+            assert_eq!(m, Matcher::Addr(bound.clone()), "{argv:?}");
         }
     }
 

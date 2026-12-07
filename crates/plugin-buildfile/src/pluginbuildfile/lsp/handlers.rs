@@ -33,7 +33,7 @@ use crate::pluginbuildfile::{DEFAULT_INDENT, build_file_indent_from_options};
 use hplugin::driver::{DriverSchema, DriverSchemas};
 use hplugin::function::STATIC_NAMESPACES;
 use hplugin::lsp::LspEngine;
-use hplugin::provider::StateSchema;
+use hplugin::provider::{StateSchema, TargetMeta};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, Documentation, Hover, HoverContents,
     LocationLink, MarkupContent, MarkupKind, Position, Range, TextEdit,
@@ -845,19 +845,38 @@ fn names_in(text: &str, tokens: &Tokens) -> Vec<String> {
 
 /// `//…` → packages, then `//pkg:…` targets; `:…` → this package's targets.
 fn addresses(prefix: &str, ctx: &Ctx<'_>) -> Vec<Candidate> {
+    // A target with a doc shows its title as the detail and the doc as the
+    // documentation; one without, what it always did.
+    let target = |pkg: &str, n: &str, label: String, fallback: String| {
+        let meta = target_meta(pkg, n, ctx);
+        let meta = meta.as_deref();
+        Candidate {
+            doc: meta.and_then(|m| doc_markdown(m, n)).unwrap_or(fallback),
+            detail: Some(
+                meta.and_then(|m| doc_title(m, n))
+                    .unwrap_or("target")
+                    .to_string(),
+            ),
+            insert: label.clone(),
+            label,
+        }
+    };
     if let Some(rel) = prefix.strip_prefix(':') {
-        let mut names = ctx.listing.list_targets(&ctx.package());
+        let pkg = ctx.package();
+        let mut names = ctx.listing.list_targets(&pkg);
         names.extend(names_in(ctx.text, ctx.tokens));
         names.sort();
         names.dedup();
         return names
             .into_iter()
             .filter(|n| n.starts_with(rel))
-            .map(|n| Candidate {
-                doc: format!("Target `:{n}` in this package."),
-                detail: Some("target".to_string()),
-                insert: format!(":{n}"),
-                label: format!(":{n}"),
+            .map(|n| {
+                target(
+                    &pkg,
+                    &n,
+                    format!(":{n}"),
+                    format!("Target `:{n}` in this package."),
+                )
             })
             .collect();
     }
@@ -869,11 +888,13 @@ fn addresses(prefix: &str, ctx: &Ctx<'_>) -> Vec<Candidate> {
             .listing
             .list_targets(pkg)
             .into_iter()
-            .map(|n| Candidate {
-                doc: format!("Target `//{pkg}:{n}`."),
-                detail: Some("target".to_string()),
-                insert: format!("//{pkg}:{n}"),
-                label: format!("//{pkg}:{n}"),
+            .map(|n| {
+                target(
+                    pkg,
+                    &n,
+                    format!("//{pkg}:{n}"),
+                    format!("Target `//{pkg}:{n}`."),
+                )
             })
             .collect(),
         None => ctx
@@ -963,6 +984,125 @@ fn load_symbols(path: &str, ctx: &Ctx<'_>) -> Vec<Candidate> {
 // Hover.
 // ---------------------------------------------------------------------------
 
+/// The package and target name an address string names: `:name` in this
+/// document's package, `//pkg:name` in `pkg`. Address args (`@k=v`) are not
+/// part of the name. `None` for a bare package.
+fn address_parts<'v>(literal: &'v str, ctx: &Ctx<'_>) -> Option<(String, &'v str)> {
+    let (pkg, name) = match literal.strip_prefix("//") {
+        Some(rest) => {
+            let (pkg, name) = rest.split_once(':')?;
+            (pkg.to_string(), name)
+        }
+        None => (ctx.package(), literal.strip_prefix(':')?),
+    };
+    let name = name.split_once('@').map_or(name, |(n, _)| n);
+    (!name.is_empty()).then_some((pkg, name))
+}
+
+/// The meta of `//pkg:name`: the open buffer's evaluation when the buffer
+/// declares it (its unsaved `doc`, or none), else the engine's listing.
+fn target_meta(pkg: &str, name: &str, ctx: &Ctx<'_>) -> Option<Arc<TargetMeta>> {
+    let addr = format!("//{pkg}:{name}");
+    if pkg == ctx.package()
+        && let Some(index) = ctx.shared.index(ctx.uri)
+        && index
+            .declaring_calls
+            .iter()
+            .any(|c| c.addrs.contains(&addr))
+    {
+        return index.metas.get(&addr).cloned();
+    }
+    ctx.listing.target_metas(pkg).get(name).cloned()
+}
+
+/// The title a target's doc gives it, when it has a doc: the symbols' and
+/// the completion items' `detail`.
+pub(crate) fn doc_title<'m>(meta: &'m TargetMeta, name: &'m str) -> Option<&'m str> {
+    meta.doc
+        .as_ref()
+        .map(|_| TargetMeta::title(Some(meta), name))
+}
+
+/// The whole doc, title in bold then the body: a completion item's
+/// documentation.
+fn doc_markdown(meta: &TargetMeta, name: &str) -> Option<String> {
+    let doc = meta.doc.as_ref()?;
+    let title = TargetMeta::title(Some(meta), name);
+    Some(if doc.body().is_empty() {
+        format!("**{title}**")
+    } else {
+        format!("**{title}**\n\n{}", doc.body())
+    })
+}
+
+/// How much of an attach pattern a hover shows before cutting it with `…`.
+const PATTERN_SHOWN: usize = 40;
+
+/// `//pkg:name`'s hover (`docs/LSP.md`, "Doc surfaces"): its title and
+/// address, the doc's body, then its params and attach entries. `None` when
+/// the target declares no meta at all.
+fn target_hover_md(pkg: &str, name: &str, ctx: &Ctx<'_>) -> Option<String> {
+    let meta = target_meta(pkg, name, ctx)?;
+    let title = TargetMeta::title(Some(&meta), name);
+    let mut md = format!("**{title}**  ·  `//{pkg}:{name}`");
+    if let Some(body) = meta
+        .doc
+        .as_ref()
+        .map(|d| d.body())
+        .filter(|b| !b.is_empty())
+    {
+        md.push_str("\n\n");
+        md.push_str(body);
+    }
+    let mut facts = Vec::new();
+    if !meta.params.is_empty() {
+        let params: Vec<String> = meta
+            .params
+            .iter()
+            .map(|(p, decl)| match &decl.default {
+                None => format!("`{p}` (required)"),
+                Some(d) => format!("`{p}` (default `{d}`)"),
+            })
+            .collect();
+        facts.push(format!("params: {}", params.join(", ")));
+    }
+    for entry in &meta.attach {
+        let files: Vec<String> = entry.files().iter().map(|f| format!("`{f}`")).collect();
+        let mut line = format!("attach: {}", files.join(", "));
+        match entry.kind() {
+            hplugin::provider::EntryKind::File => {}
+            hplugin::provider::EntryKind::Line(n) => line.push_str(&format!("  ·  line {n}")),
+            hplugin::provider::EntryKind::Pattern(p) => {
+                let source = p.source();
+                let shown = match source.char_indices().nth(PATTERN_SHOWN) {
+                    Some((cut, _)) => format!("{}…", source.get(..cut).unwrap_or(source)),
+                    None => source.to_string(),
+                };
+                line.push_str(&format!("  ·  pattern `{shown}`"));
+            }
+        }
+        facts.push(line);
+    }
+    if !facts.is_empty() {
+        md.push_str("\n\n---\n\n");
+        md.push_str(&facts.join("  \n"));
+    }
+    Some(md)
+}
+
+/// The hover on a `target(name = "…")` value: the target's doc, when it has
+/// a meta. Anything else at a field value is the stock hover's.
+pub(crate) fn name_hover(site: &Site, ctx: &Ctx<'_>) -> Option<Hover> {
+    let Site::FieldValue { call, key, value } = site else {
+        return None;
+    };
+    if call.callee != Builtin::Target || key != "name" || value.content.is_empty() {
+        return None;
+    }
+    let md = target_hover_md(&ctx.package(), &value.content, ctx)?;
+    Some(hover_markdown(md, Some(ctx.range(&value.token))))
+}
+
 fn hover_markdown(value: String, range: Option<Range>) -> Hover {
     Hover {
         contents: HoverContents::Markup(MarkupContent {
@@ -976,7 +1116,11 @@ fn hover_markdown(value: String, range: Option<Range>) -> Hover {
 /// heph's hover for a site, or `None` when it has nothing to say there.
 pub(crate) fn hover(site: &Site, ctx: &Ctx<'_>) -> Option<Hover> {
     let (md, range) = match site {
-        Site::None | Site::PluginNamespace { .. } | Site::Address { .. } => return None,
+        Site::Address { value } => {
+            let (pkg, name) = address_parts(&value.content, ctx)?;
+            (target_hover_md(&pkg, name, ctx)?, value.token.clone())
+        }
+        Site::None | Site::PluginNamespace { .. } => return None,
         Site::LoadPath { .. }
         | Site::LoadSymbol { .. }
         | Site::ArgKey { .. }

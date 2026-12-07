@@ -173,7 +173,7 @@ let
   };
 
   binLocation = "$HOME/.local/bin/heph3";
-  qualityCrates = "-p heph -p e2e -p bin-e2e -p testkit -p plugingo-e2e -p htspec-derive -p core -p config -p coreutils -p template -p sqlite -p walk -p proc -p execrunner -p model -p sandboxfuse -p plugin -p plugin-abi -p plugin-sdk -p plugin-stabby -p plugin-go-cdylib -p builtins -p plugin-buildfile -p driver-support -p driver-bridge -p plugin-exec -p plugin-nix -p plugin-devenv -p plugin-devenv-cdylib -p plugin-http -p plugin-oci -p plugin-query -p plugin-go -p plugin-gh -p plugin-gh-cdylib -p archive -p plugin-archive -p plugin-oci-cdylib -p plugin-entrypoint-test-cdylib -p telemetry -p tui -p lock -p fetch -p selfupdate -p engine -p xstarlark-fmt -p bench-corpus -p bench -p output -p output-derive";
+  qualityCrates = "-p heph -p e2e -p bin-e2e -p testkit -p plugingo-e2e -p htspec-derive -p core -p config -p coreutils -p template -p sqlite -p walk -p proc -p execrunner -p model -p attach -p sandboxfuse -p plugin -p plugin-abi -p plugin-sdk -p plugin-stabby -p plugin-go-cdylib -p builtins -p plugin-buildfile -p driver-support -p driver-bridge -p plugin-exec -p plugin-nix -p plugin-devenv -p plugin-devenv-cdylib -p plugin-http -p plugin-oci -p plugin-query -p plugin-go -p plugin-gh -p plugin-gh-cdylib -p archive -p plugin-archive -p plugin-oci-cdylib -p plugin-entrypoint-test-cdylib -p telemetry -p tui -p lock -p fetch -p selfupdate -p engine -p xstarlark-fmt -p bench-corpus -p bench -p output -p output-derive";
 in
 {
   # https://devenv.sh/basics/
@@ -201,6 +201,12 @@ in
     # `GOTOOLCHAIN=local` below makes a go.mod that needs a newer Go fail
     # instead of downloading one.
     go
+    # delve, for the go plugin's debug families. heph ships none (the `dlv`
+    # option names a target the workspace provides); the plugingo-e2e debug
+    # tests use this one through `//@heph/bin:dlv`, rather than building delve
+    # from source, a cold build of minutes on a CI runner. It must support the
+    # Go above: this nixpkgs has 1.27.2, the release for Go 1.27.
+    pkgs.delve
     pkgs.buf
     (buffaPlugin "protoc-gen-buffa" buffaAsset.gen)
     (buffaPlugin "protoc-gen-buffa-packaging" buffaAsset.packaging)

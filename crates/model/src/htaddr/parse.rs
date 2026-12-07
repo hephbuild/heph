@@ -84,6 +84,26 @@ fn quoted_value(i: &str) -> R<'_, Cow<'_, str>> {
     )))
 }
 
+/// The byte offset just past the `"` that closes the quoted value opening at
+/// `open` (a `"`), under [`quoted_value`]'s escapes; `None` when it never
+/// closes. For a caller scanning an address for its own separators (`|`, `[`),
+/// which must not see the ones inside a quoted value.
+pub fn quoted_span_end(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open) != Some(&b'"') {
+        return None;
+    }
+    let mut j = open + 1;
+    while let Some(&b) = bytes.get(j) {
+        match b {
+            b'"' => return Some(j + 1),
+            b'\\' if matches!(bytes.get(j + 1), Some(b'"' | b'\\')) => j += 2,
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 fn value(i: &str) -> R<'_, Cow<'_, str>> {
     alt((quoted_value, map(bare_value, Cow::Borrowed))).parse(i)
 }
@@ -275,7 +295,14 @@ pub fn parse_addr(input: &str) -> anyhow::Result<Addr> {
 
     let mut args = BTreeMap::new();
     for (k, v) in kvs {
-        args.insert(k.to_string(), v.into_owned());
+        // A key given twice would keep whichever came last, silently: `@test=A,
+        // test=B` is a typo, never a choice.
+        if args.insert(k.to_string(), v.into_owned()).is_some() {
+            anyhow::bail!(
+                "`{}` is not a valid address: arg `{k}` is given more than once",
+                input.escape_debug()
+            );
+        }
     }
 
     Ok(Addr::new(PkgBuf::from(package), n.to_string(), args))
@@ -284,6 +311,57 @@ pub fn parse_addr(input: &str) -> anyhow::Result<Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every accepted row of the param-value table, and the bracket and brace
+    /// values `Display` quotes.
+    const ROUNDTRIP_VALUES: &[&str] = &[
+        "TestCharge",
+        "a\\b",
+        "a,b",
+        "a b",
+        "A|B",
+        "a@b",
+        "a=b",
+        "arr[0]",
+        "[",
+        "]",
+        "{",
+        "}",
+        "a}b{c",
+        "tests/test_invoice.py::test_total",
+        "rejects \\(expired\\) codes$",
+        "Test_café",
+    ];
+
+    /// `param_value_roundtrips_all_parsers`, the `parse_addr` third.
+    #[test]
+    fn param_value_roundtrips_all_parsers() {
+        for v in ROUNDTRIP_VALUES {
+            crate::htaddr::ParamValue::new(v).expect("a valid value");
+            let a = Addr::new(
+                PkgBuf::from("p"),
+                "t".to_owned(),
+                BTreeMap::from([
+                    ("test".to_owned(), (*v).to_owned()),
+                    ("v".to_owned(), "host".to_owned()),
+                ]),
+            );
+            let shown = a.format();
+            if v.contains(['[', ']', '{', '}']) {
+                assert!(
+                    shown.contains(&format!("test=\"{}", v.replace('\\', "\\\\"))),
+                    "{shown}"
+                );
+            }
+            assert_eq!(parse_addr(&shown).expect(&shown), a, "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_key_given_twice_is_refused() {
+        let e = parse_addr("//p:t@test=A,test=B").expect_err("duplicate");
+        assert!(format!("{e:#}").contains("more than once"), "{e:#}");
+    }
 
     #[test]
     fn test_parse_taddr_simple() {

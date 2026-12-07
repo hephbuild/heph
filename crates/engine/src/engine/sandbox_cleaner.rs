@@ -462,8 +462,8 @@ pub(crate) struct RemovalHold {
 
 impl RemovalHold {
     /// Sleep the delay, then wait for the gate to be open. Runs on a reclaim
-    /// lane thread.
-    fn wait(&self) {
+    /// lane thread, or on the blocking thread of an invocation's teardown.
+    pub(crate) fn wait(&self) {
         #[cfg(any(test, feature = "test-support"))]
         {
             if !self.delay.is_zero() {

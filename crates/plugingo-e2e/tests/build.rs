@@ -367,6 +367,63 @@ async fn test_pie_buildmode_links_a_position_independent_binary() -> anyhow::Res
     Ok(())
 }
 
+/// Whether a linked binary (ELF or Mach-O) carries DWARF: a `.debug_info`
+/// section, under any of the names the formats give it (`__debug_info`,
+/// compressed `.zdebug_info`/`__zdebug_info`), which `object` maps for us.
+fn has_dwarf(data: &[u8]) -> anyhow::Result<bool> {
+    use object::Object as _;
+    let file = object::File::parse(data).context("parse the linked binary")?;
+    Ok(file.section_by_name(".debug_info").is_some())
+}
+
+/// Under a variant that strips its binaries (`ldflags = ["-s", "-w"]`), the
+/// debug tree's test binary still carries DWARF: its link appends
+/// `-s=false -w=false` after the variant's flags, and the linker's last
+/// setting wins. `:test`'s binary stays stripped, which also shows the
+/// variant's flags reached the link (the check is not vacuous). Linked for
+/// the host, so the same assertion covers an ELF on linux and a Mach-O on
+/// darwin.
+#[tokio::test]
+async fn debug_tree_test_binary_keeps_dwarf_under_a_stripping_variant() -> anyhow::Result<()> {
+    require_go!();
+    let dir = hcore::fsutil::tempdir()?;
+    let root = dir.path();
+    std::fs::write(root.join("go.mod"), "module example.com/strip\n\ngo 1.21\n")?;
+    std::fs::create_dir_all(root.join("pkg"))?;
+    std::fs::write(
+        root.join("pkg/lib.go"),
+        "package pkg\n\nfunc Add(a, b int) int { return a + b }\n",
+    )?;
+    std::fs::write(
+        root.join("pkg/lib_test.go"),
+        "package pkg\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"add\")\n\t}\n}\n",
+    )?;
+    std::fs::write(
+        root.join("pkg/BUILD"),
+        format!(
+            r#"provider_state(
+    provider = "go",
+    variants = {{"stripped": {{"goos": "{}", "goarch": "{}", "ldflags": ["-s", "-w"]}}}},
+)"#,
+            hcore::htplatform::os(),
+            hcore::htplatform::arch(),
+        ),
+    )?;
+    let ws = make_workspace(dir)?;
+
+    let plain = artifact_bytes(&*ws.run("//pkg:build_test@v=stripped").await?);
+    assert!(
+        !has_dwarf(&plain)?,
+        "`:test`'s binary should be stripped as the variant says"
+    );
+    let debug = artifact_bytes(&*ws.run("//pkg:build_test@debug=1,v=stripped").await?);
+    assert!(
+        has_dwarf(&debug)?,
+        "the debug tree's test binary has no DWARF under a stripping variant"
+    );
+    Ok(())
+}
+
 /// End-to-end proof of the cross-subtree variant universe: the `release` variant
 /// is declared ONLY at `//cmd` (via its BUILD `provider_state`). Building
 /// `//cmd:build@v=release` threads `vp=cmd` onto the `//lib` dependency, whose own

@@ -34,7 +34,17 @@ pub mod credential_store;
 mod cwd;
 pub mod deferred;
 pub mod discovery;
+pub mod file_targets;
+pub mod file_view;
+pub use file_targets::{
+    Explain, ExplainReason, ExplainTarget, FileTargets, FileTargetsRefused, MAX_ROWS, PatternCount,
+    Skipped,
+};
+pub use file_view::FileView;
+pub mod params;
 pub use discovery::{Discovery, Gaps};
+pub use hplugin::error::FamilyUnbound;
+pub use params::{ParamError, refusal};
 pub mod lsp;
 pub use lsp::EngineLsp;
 #[cfg(any(test, feature = "test-support"))]
@@ -115,8 +125,12 @@ pub mod output_listing;
 pub use output_listing::{FailureOutputs, ListedFile, ListedGroup, ListedKind, OutputListing};
 pub(crate) mod run_log;
 pub mod run_timeout;
-pub use invoke::{InvokeOutcome, InvokeRequest};
+pub use invoke::{
+    InvocationInUse, InvocationStartHook, InvocationStarted, InvokeOutcome, InvokeRequest,
+    PrepareRequest, PreparedEndpoint, PreparedInvocation, invocation_failure_record,
+};
 pub(crate) mod invoke_sandbox;
+pub use invoke_sandbox::{ForeignEntry, InvalidInvocationId, InvocationHolder, InvocationId};
 mod keyed_file_lock;
 mod managed_register;
 mod result_lock;

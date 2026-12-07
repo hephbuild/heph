@@ -204,7 +204,10 @@ pub fn build_test_spec(
     // build on linux already had it forced to `exe` at variant resolution
     // (`BuildMode::for_race`). `-race` links the TSan runtime out of
     // `runtime/race.a`, which the caller put in `all_libs`. The test link
-    // takes the variant's ldflags only: `link` state is a binary's.
+    // takes the variant's ldflags only, as they are: `link` state is a
+    // binary's. In the debug tree they already end with `-s=false -w=false`
+    // (`Factors::apply_debug_tree`, applied at variant resolution), so the
+    // binary `test_debug` runs under delve keeps its DWARF.
     build_link_spec(LinkParams {
         addr,
         factors,
@@ -218,80 +221,21 @@ pub fn build_test_spec(
     })
 }
 
-/// The `test` target: runs the linked test binary.
-///
-/// `data_query_addr` is a `@heph/query` addr selecting sibling targets labeled
-/// `go_test_data`. The engine expands the query lazily, so this provider does
-/// not need to scan the package itself.
+/// The `test` target: runs the linked test binary, over a [`TestRunBase`] the
+/// caller shares with the binary's entrypoint families.
 ///
 /// `test_env.pre_run` carries shell lines from the package's
 /// `test = {"pre_run": [...]}` provider state. When empty, the target uses the
 /// `exec` driver and runs the test binary as a literal argv. When non-empty, it
 /// switches to the `bash` driver so the `pre_run` lines execute (as shell)
 /// before the test binary.
-pub fn test_spec(
-    addr: Addr,
-    build_test_addr: Addr,
-    data_query_addr: &Addr,
-    test_env: &TestEnv,
-    race: bool,
-) -> TargetSpec {
-    // Both drivers run with cwd = the target's package dir, and the engine
-    // stages dep outputs at <pkg>/<file> under ws_dir
-    // (engine/driver_managed_os.rs:78). The `test` target is a sibling of
-    // `build_test` in the same package, so its `test_binary` output lands next
-    // to us and `./test_binary` resolves regardless of package depth.
-    let (driver, run) = if test_env.pre_run.is_empty() {
-        // exec driver passes argv literally — no shell expansion.
-        let run = Value::List(vec![
-            Value::String("./test_binary".to_string()),
-            Value::String("-test.v".to_string()),
-        ]);
-        (listed::test_driver(false), run)
-    } else {
-        // bash driver: each list element is one shell line, joined with `\n`.
-        // Run the user's `pre_run` lines first, then the test binary.
-        let mut lines: Vec<String> = test_env.pre_run.clone();
-        lines.push("./test_binary -test.v".to_string());
-        (listed::test_driver(true), to_run_value(lines))
-    };
-
-    let deps_map: HashMap<String, Value> = HashMap::from([
-        (
-            "bin".to_string(),
-            Value::List(vec![Value::String(build_test_addr.format())]),
-        ),
-        (
-            "data".to_string(),
-            Value::List(vec![Value::String(data_query_addr.format())]),
-        ),
-    ]);
-
+pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetSpec {
     let mut config: HashMap<String, Value> = HashMap::new();
-    config.insert("run".to_string(), run);
-    config.insert("deps".to_string(), Value::Map(deps_map));
+    config.insert("run".to_string(), base.run(&["-test.v"], false));
+    config.insert("deps".to_string(), base.deps());
     config.insert("out".to_string(), Value::Map(HashMap::new()));
-
-    // Plumb package-scoped test env from provider_state. Omitted keys keep the
-    // spec minimal so cache fingerprints are unchanged for the common case.
-    if !test_env.env.is_empty() {
-        config.insert("env".to_string(), str_map_value(&test_env.env));
-    }
-    if !test_env.runtime_env.is_empty() {
-        config.insert(
-            "runtime_env".to_string(),
-            str_map_value(&test_env.runtime_env),
-        );
-    }
-    if !test_env.pass_env.is_empty() {
-        config.insert("pass_env".to_string(), str_list_value(&test_env.pass_env));
-    }
-    if !test_env.runtime_pass_env.is_empty() {
-        config.insert(
-            "runtime_pass_env".to_string(),
-            str_list_value(&test_env.runtime_pass_env),
-        );
-    }
+    base.insert_env(&mut config);
+    let test_env = base.test_env;
     // Omitted when unset, like every other key here: an always-present field
     // would change the spec — and so the cache fingerprint — of every existing
     // test target in every workspace, for a feature nobody enabled.
@@ -318,11 +262,209 @@ pub fn test_spec(
 
     TargetSpec {
         addr,
-        driver: driver.to_string(),
+        driver: base.driver().to_string(),
         config,
         labels,
         ..Default::default()
     }
+}
+
+/// What every runner of one test binary is built from: the cached `test` /
+/// `xtest` that CI runs, and the entrypoint families over the same binary
+/// ([`crate::plugingo::target_attached`]). Both take their driver, deps and env from
+/// here, so an entrypoint cannot drift from the target it stands in for (E3).
+#[derive(Debug)]
+pub struct TestRunBase<'a> {
+    /// `build_test` / `build_xtest`: its `test_binary` is staged next to the
+    /// runner, as `./test_binary`.
+    pub build_test_addr: Addr,
+    /// A `@heph/query` addr selecting the sibling targets labeled
+    /// `go_test_data`. The engine expands it lazily, so this provider does not
+    /// scan the package itself.
+    pub data_query_addr: &'a Addr,
+    pub test_env: &'a TestEnv,
+}
+
+impl TestRunBase<'_> {
+    /// `bash` when the package has a `pre_run`, so its lines run as shell
+    /// first; `exec` otherwise.
+    pub fn driver(&self) -> &'static str {
+        listed::test_driver(!self.test_env.pre_run.is_empty())
+    }
+
+    /// `./test_binary` with `args`, every one of them [`Word::Fixed`]: see
+    /// [`Self::command`].
+    ///
+    /// Both drivers run with cwd = the target's package dir, and the engine
+    /// stages dep outputs at `<pkg>/<file>` under the sandbox's workspace. A
+    /// runner is a sibling of `build_test` in the same package, so its
+    /// `test_binary` lands next to it and `./test_binary` resolves regardless
+    /// of package depth.
+    pub fn run(&self, args: &[&str], caller_args: bool) -> Value {
+        let words: Vec<Word<'_>> = std::iter::once(TEST_BINARY)
+            .chain(args.iter().copied())
+            .map(Word::Fixed)
+            .collect();
+        self.command(&words, caller_args).0
+    }
+
+    /// The `run` of a command of `words`, and the `env` entries it needs.
+    ///
+    /// Under exec, a literal argv: no shell reads it, and exec appends the
+    /// caller's args itself. Under bash, the package's `pre_run` lines, then
+    /// one line: a [`Word::Fixed`] single-quoted when it is not a plain word,
+    /// a [`Word::Param`] as `"$<var>"` with its text moved into `env` under
+    /// `var`, and `"$@"` last when the caller's args are passed on. A param's
+    /// value is substituted by the engine after the spec is built, so quoting
+    /// it here would quote the reference, not the value: a value holding a
+    /// `'` would close the quote in the caller's shell. Read from the
+    /// environment, it is one word whatever it holds.
+    pub(crate) fn command(
+        &self,
+        words: &[Word<'_>],
+        caller_args: bool,
+    ) -> (Value, Vec<(&'static str, String)>) {
+        if self.test_env.pre_run.is_empty() {
+            let argv = words
+                .iter()
+                .map(|w| match w {
+                    Word::Fixed(text) | Word::Param { text, .. } => Value::String(text.to_string()),
+                })
+                .collect();
+            return (Value::List(argv), Vec::new());
+        }
+        // bash: each list element is one shell line, joined with `\n`.
+        let mut line = String::new();
+        let mut env = Vec::new();
+        for w in words {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            match w {
+                Word::Fixed(text) => push_shell_word(&mut line, text),
+                Word::Param { var, text } => {
+                    line.push_str("\"$");
+                    line.push_str(var);
+                    line.push('"');
+                    env.push((*var, text.to_string()));
+                }
+            }
+        }
+        if caller_args {
+            line.push_str(" \"$@\"");
+        }
+        let mut lines: Vec<String> = self.test_env.pre_run.clone();
+        lines.push(line);
+        (to_run_value(lines), env)
+    }
+
+    /// `bin`, the test binary, and `data`, the package's `go_test_data`.
+    pub fn deps(&self) -> Value {
+        Value::Map(HashMap::from([
+            (
+                "bin".to_string(),
+                Value::List(vec![Value::String(self.build_test_addr.format())]),
+            ),
+            (
+                "data".to_string(),
+                Value::List(vec![Value::String(self.data_query_addr.format())]),
+            ),
+        ]))
+    }
+
+    /// The package-scoped test env from provider_state. An empty knob is
+    /// omitted, keeping the spec minimal so cache fingerprints are unchanged
+    /// for the common case.
+    pub fn insert_env(&self, config: &mut HashMap<String, Value>) {
+        let test_env = self.test_env;
+        if !test_env.env.is_empty() {
+            config.insert("env".to_string(), str_map_value(&test_env.env));
+        }
+        if !test_env.runtime_env.is_empty() {
+            config.insert(
+                "runtime_env".to_string(),
+                str_map_value(&test_env.runtime_env),
+            );
+        }
+        if !test_env.pass_env.is_empty() {
+            config.insert("pass_env".to_string(), str_list_value(&test_env.pass_env));
+        }
+        if !test_env.runtime_pass_env.is_empty() {
+            config.insert(
+                "runtime_pass_env".to_string(),
+                str_list_value(&test_env.runtime_pass_env),
+            );
+        }
+    }
+
+    /// The same env for an entrypoint, which runs in the caller's environment
+    /// and is never hashed: `env` with `runtime_env` laid over it, in one
+    /// `env`. `pass_env` and `runtime_pass_env` are dropped, since the caller's
+    /// whole environment is already there (E3); exec refuses both on an
+    /// entrypoint, as it does `runtime_env`, `runner` and `resources`.
+    ///
+    /// `command_env`, what [`Self::command`] moved out of a bash line, is laid
+    /// over both, so a package's env cannot replace a param's value.
+    pub fn insert_entrypoint_env(
+        &self,
+        config: &mut HashMap<String, Value>,
+        command_env: Vec<(&'static str, String)>,
+    ) {
+        let test_env = self.test_env;
+        if test_env.env.is_empty() && test_env.runtime_env.is_empty() && command_env.is_empty() {
+            return;
+        }
+        let merged: HashMap<String, Value> = test_env
+            .env
+            .iter()
+            .chain(&test_env.runtime_env)
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .chain(
+                command_env
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), Value::String(v))),
+            )
+            .collect();
+        config.insert("env".to_string(), Value::Map(merged));
+    }
+}
+
+/// The staged test binary, next to its runner (see [`TestRunBase::run`]).
+pub(crate) const TEST_BINARY: &str = "./test_binary";
+
+/// One word of a test runner's command, as [`TestRunBase::command`] renders
+/// it for the target's driver.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Word<'a> {
+    /// Text plugin-go wrote, a `${src:…}` reference at most: safe to quote.
+    Fixed(&'a str),
+    /// Text holding a `${param:…}` reference, whose value the engine
+    /// substitutes later. Under bash it travels in the environment variable
+    /// `var`, never in the shell line.
+    Param { var: &'static str, text: &'a str },
+}
+
+/// `word` as one bash word: as is when it holds only characters bash never
+/// reads specially, single-quoted otherwise (a `'` inside closes the quote,
+/// escapes itself and reopens it).
+fn push_shell_word(out: &mut String, word: &str) {
+    let plain = !word.is_empty()
+        && word.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'=' | b':' | b',')
+        });
+    if plain {
+        out.push_str(word);
+        return;
+    }
+    out.push('\'');
+    for c in word.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
 }
 
 // ---- helpers ----
@@ -673,6 +815,47 @@ mod tests {
         assert_eq!(cfg_strs(&spec, "flags"), ["-X", "main.v=1"]);
     }
 
+    // `:test`'s link takes a stripping variant's ldflags as they are, as it
+    // did before the debug tree: overriding `-s`/`-w` there would move the key
+    // of every ordinary test link under such a variant. Only the debug tree
+    // keeps DWARF, at variant resolution (`Factors::apply_debug_tree`).
+    #[test]
+    fn test_build_test_spec_link_keeps_a_stripping_variants_ldflags() {
+        let spec = build_test_spec(
+            mk_addr("pkg", "build_test"),
+            &Factors {
+                ldflags: ["-s", "-w", "-X", "main.v=1"].map(str::to_string).to_vec(),
+                ..test_factors()
+            },
+            &mk_addr("pkg", "build_testmain_lib"),
+            &[],
+            V,
+        );
+        assert_eq!(cfg_strs(&spec, "flags"), ["-s", "-w", "-X", "main.v=1"]);
+    }
+
+    // A binary's link strips as the variant says, since that binary is what
+    // ships.
+    #[test]
+    fn test_binary_link_still_strips() {
+        let spec = build_link_spec(LinkParams {
+            addr: mk_addr("cmd", "build"),
+            factors: &Factors {
+                ldflags: vec!["-s".to_string(), "-w".to_string()],
+                ..test_factors()
+            },
+            go_version: V,
+            main: LinkMain::Binary {
+                import_path: "example.com/cmd",
+                binary_name: "cmd".to_string(),
+            },
+            libs: &[],
+            link_flags: &["-X".to_string(), "main.v=1".to_string()],
+            link_deps: &BTreeMap::new(),
+        });
+        assert_eq!(cfg_strs(&spec, "flags"), ["-s", "-w", "-X", "main.v=1"]);
+    }
+
     #[test]
     fn test_build_test_lib_spec_carries_go_version() {
         // CGO/GOTOOLCHAIN are pinned inside the go_compile driver now; cache
@@ -752,6 +935,22 @@ mod tests {
 
     fn query_addr(pkg: &str) -> Addr {
         hplugin_query::pluginquery::query_addr(&format!("//{pkg} && label(go_test_data)"), "", &[])
+    }
+
+    /// [`test_spec_from`] over a base built from its parts.
+    fn test_spec(
+        addr: Addr,
+        build_test_addr: Addr,
+        data_query_addr: &Addr,
+        test_env: &TestEnv,
+        race: bool,
+    ) -> TargetSpec {
+        let base = TestRunBase {
+            build_test_addr,
+            data_query_addr,
+            test_env,
+        };
+        test_spec_from(addr, &base, race)
     }
 
     #[test]

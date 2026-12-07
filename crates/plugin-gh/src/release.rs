@@ -221,15 +221,11 @@ fn check_segment(what: &str, seg: &str, whole: &str) -> anyhow::Result<()> {
 }
 
 /// The asset's download URL, `{server_url}/{repo}/releases/download/{tag}/{asset}`,
-/// escaped for `http_fetch`'s `url` template.
+/// for `http_fetch`'s `url`, which takes it as written.
 ///
 /// A tag may contain `/` (`release/v1`): GitHub's own download URL keeps it as
 /// a path separator, so the tag is encoded segment by segment and the `/`s are
 /// kept. An asset name never contains one, so a `/` there is refused.
-///
-/// `http_fetch` substitutes `{arg}` placeholders from the target's address
-/// args; every brace is doubled so the URL is taken literally. (Percent-encoding
-/// already removes them from the tag and asset; the doubling covers `server_url`.)
 pub fn asset_url(
     cfg: &ReleaseConfig,
     repo: &str,
@@ -242,12 +238,11 @@ pub fn asset_url(
         .map(|s| utf8_percent_encode(s, SEGMENT).to_string())
         .collect::<Vec<_>>()
         .join("/");
-    let url = format!(
+    Ok(format!(
         "{}/{repo}/releases/download/{tag}/{}",
         cfg.server_url,
         utf8_percent_encode(asset, SEGMENT)
-    );
-    Ok(url.replace('{', "{{").replace('}', "}}"))
+    ))
 }
 
 /// The arguments naming an asset, as both URLs need them: `repo` is
@@ -264,8 +259,8 @@ fn check_release(repo: &str, tag: &str, asset: &str) -> anyhow::Result<()> {
     check_segment("asset", asset, asset)
 }
 
-/// The release lookup, `{api_url}/repos/{repo}/releases/tags/{tag}`, escaped for
-/// `http_fetch`'s `url` template.
+/// The release lookup, `{api_url}/repos/{repo}/releases/tags/{tag}`, for
+/// `http_fetch`'s `url`.
 ///
 /// Unlike the download URL, the tag is **one** encoded segment, its `/`s as
 /// `%2F`: in the API it is a single path parameter (`release/v1` is the tag
@@ -279,12 +274,11 @@ pub fn release_json_url(
     asset: &str,
 ) -> anyhow::Result<String> {
     check_release(repo, tag, asset)?;
-    let url = format!(
+    Ok(format!(
         "{}/repos/{repo}/releases/tags/{}",
         cfg.api_url,
         utf8_percent_encode(tag, SEGMENT)
-    );
-    Ok(url.replace('{', "{{").replace('}', "}}"))
+    ))
 }
 
 /// The BUILD-file functions of the release half, for `plugin`'s name. They
@@ -885,15 +879,16 @@ mod tests {
     }
 
     #[test]
-    fn server_url_braces_are_escaped_for_the_fetch_template() {
+    fn server_url_braces_are_kept_as_written() {
+        // `http_fetch` renders nothing of its own, so a brace is not escaped.
         let cfg = ReleaseConfig::new("https://ghe.example/{x}/", None).unwrap();
         assert_eq!(
             asset_url(&cfg, "o/r", "v1", "a").unwrap(),
-            "https://ghe.example/{{x}}/o/r/releases/download/v1/a"
+            "https://ghe.example/{x}/o/r/releases/download/v1/a"
         );
         assert_eq!(
             release_json_url(&cfg, "o/r", "v1", "a").unwrap(),
-            "https://ghe.example/{{x}}/api/v3/repos/o/r/releases/tags/v1"
+            "https://ghe.example/{x}/api/v3/repos/o/r/releases/tags/v1"
         );
     }
 

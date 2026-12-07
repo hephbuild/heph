@@ -1,5 +1,6 @@
 mod addr_util;
 mod cc_toolchain;
+mod delve;
 mod deps;
 mod driver_compile;
 mod driver_download;
@@ -21,6 +22,7 @@ mod parse_pins;
 mod parse_util;
 mod pkg_analysis;
 mod provider;
+mod target_attached;
 mod target_bin;
 mod target_golist;
 mod target_lib;

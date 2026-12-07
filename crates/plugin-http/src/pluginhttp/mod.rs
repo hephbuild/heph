@@ -1,18 +1,19 @@
 //! The `http_fetch` driver: downloads a URL into a cacheable file output.
 //!
-//! One target = one fetched file. The URL is a **template over the target's addr
-//! args**, so a single target definition serves every platform (or version, or
-//! any other axis) a caller asks for:
+//! One target = one fetched file. A part of the URL that varies per address
+//! is a declared param, which the host substitutes before this driver parses
+//! the url (`docs/ATTACH.md`), so a single target definition serves every
+//! platform (or version, or any other axis) a caller asks for:
 //!
 //! ```text
 //! //@heph/go/govet/v1.2.3:heph-govet@goos=darwin,goarch=arm64
-//!   url = "https://…/v1.2.3/heph-govet_{goos}_{goarch}"
+//!   url = "https://…/v1.2.3/heph-govet_${param:goos}_${param:goarch}"
 //!       → https://…/v1.2.3/heph-govet_darwin_arm64
 //! ```
 //!
-//! The rendered URL — not the template — is what the target hashes on, so each
-//! arg combination is its own cache entry, and an unresolvable placeholder is an
-//! error rather than a silently mis-fetched file.
+//! The substituted URL is what the target hashes on, so each param combination
+//! is its own cache entry. The driver renders nothing itself: a `{…}` in a url
+//! is text.
 //!
 //! The URL may instead be computed by another target, `url =
 //! "${read://pkg:name}"` (a deferred value, `docs/DEFERRED_VALUES.md`): the
@@ -52,17 +53,18 @@ pub const DRIVER_NAME: &str = "http_fetch";
 /// Config for an `http_fetch` target.
 #[derive(Spec)]
 struct HttpFetchSpec {
-    /// URL to download. `{arg}` placeholders are substituted with the target
-    /// addr's args (e.g. `…/heph-govet_{goos}_{goarch}` on
-    /// `:heph-govet@goos=linux,goarch=amd64`); `{{` / `}}` are literal braces.
+    /// URL to download. A part that varies per address is a declared param,
+    /// `url = "…/tool_${param:goos}"` with a `goos` entry in the target's
+    /// `params`, which the host substitutes before this driver parses the
+    /// url (`docs/ATTACH.md`): `:tool@goos=linux` fetches `…/tool_linux`.
+    /// The driver renders nothing itself: a `{goos}` in a url is text.
     ///
     /// Or a URL computed by another target: `${read://pkg:name}` is that
     /// target's single output, substituted at run (`docs/DEFERRED_VALUES.md`).
-    /// Such a url is not an `{arg}` template (any other `{`/`}` is refused),
-    /// needs `out` (there is no URL to name the file after at parse), and is
-    /// checked at run as a literal one is at parse. The def hash covers the
-    /// reference as written; the producer's content reaches the key through
-    /// its edge.
+    /// Such a url takes no other `${…}` reference, needs `out` (there is no
+    /// URL to name the file after at parse), and is checked at run as a
+    /// literal one is at parse. The def hash covers the reference as written;
+    /// the producer's content reaches the key through its edge.
     #[spec(required)]
     url: Deferred<String>,
     /// Expected SHA-256 of the downloaded bytes (hex). Omitted → the file is
@@ -132,8 +134,8 @@ struct HttpFetchSpec {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct HttpFetchDef {
-    /// The *rendered* URL (placeholders already substituted from the addr
-    /// args), or the unresolved `${read:…}` text of a deferred one. Hashed and
+    /// The URL as written (any `${param:…}` already substituted by the host),
+    /// or the unresolved `${read:…}` text of a deferred one. Hashed and
     /// serialized as the plain string either way (`Deferred` is transparent),
     /// so a literal URL's def is what it was before `url` was deferrable.
     url: Deferred<String>,
@@ -210,33 +212,18 @@ impl ManagedDriver for Driver {
             })?;
             (spec.url, out)
         } else {
-            // Rendered here, not at run time: the URL an arg combination
-            // resolves to is part of the target's identity, so it must feed
-            // the hash below.
-            let url = render(spec.url.raw(), &addr.args)
-                .with_context(|| format!("render url of {}", addr.format()))?;
-            // `${{read://…}}` renders to a reference the host never saw (it
-            // walks the config as written), so it would reach the run
-            // unresolved.
-            if let Some(r) = hcore::template::first_deferred_ref(&url) {
-                anyhow::bail!(
-                    "{}: the url renders to {:?}, a reference written with escaped braces; \
-                     write `{}` to have it resolved",
-                    addr.format(),
-                    url,
-                    r.raw
-                );
-            }
+            // Held as written: the host has already substituted any
+            // `${param:…}`, and a brace left in it is text.
             let out = match spec.out {
                 Some(out) => out,
-                None => file_name_of(&url).with_context(|| {
+                None => file_name_of(spec.url.raw()).with_context(|| {
                     format!(
                         "{:?} has no file name — set `out` explicitly",
-                        hfetch::redact_url(&url)
+                        hfetch::redact_url(spec.url.raw())
                     )
                 })?,
             };
-            (Deferred::new(url), out)
+            (spec.url, out)
         };
         let pkg = addr.package.as_str();
         let out = if pkg.is_empty() {
@@ -676,7 +663,7 @@ fn file_name_of(url: &str) -> Option<String> {
 }
 
 /// A url holding a deferred reference: only `${read://…}` references and text
-/// without braces.
+/// (a brace in the text is text, as in a literal url).
 ///
 /// - `${src:}` is a sandbox path, which no URL names.
 /// - `${runtime_read:}` is kept out of the cache key, and a url selects what
@@ -684,9 +671,6 @@ fn file_name_of(url: &str) -> Option<String> {
 ///   download for another (a label, never a selector).
 /// - `${resource:}` is this run's allotment, and an output must not depend on
 ///   it (`docs/RESOURCES.md`).
-/// - A `{`/`}` elsewhere is refused rather than read either way: such a url is
-///   not rendered from the addr args (an `{arg}` beside a reference would be
-///   fetched as written), and a literal brace reads as one.
 fn check_deferred_url(raw: &str) -> anyhow::Result<()> {
     use hcore::template::{Piece, READ_KIND, RESOURCE_KIND, RUNTIME_READ_KIND, SRC_KIND, claims};
     for piece in hcore::template::parse(raw).context("parse url")? {
@@ -708,13 +692,9 @@ fn check_deferred_url(raw: &str) -> anyhow::Result<()> {
                 r.raw
             ),
             Piece::Ref(r) => anyhow::bail!(
-                "`{}` in `url`, beside a `${{read://…}}` reference: a url with a reference is \
-                 not an `{{arg}}` template, so no other `{{…}}` is accepted",
+                "`{}` in `url`, beside a `${{read://…}}` reference: only `${{read://…}}` is \
+                 accepted in a computed url; compute the whole url in the producer",
                 r.raw
-            ),
-            Piece::Text(t) if t.contains(['{', '}']) => anyhow::bail!(
-                "url {raw:?} mixes a `${{read://…}}` reference with `{{`/`}}`: a url with a \
-                 reference is not an `{{arg}}` template; compute the whole url in the producer"
             ),
             Piece::Text(_) | Piece::Escape => {}
         }
@@ -745,52 +725,6 @@ fn check_resolved_url(url: &str) -> anyhow::Result<()> {
         "resolved to {shown:?}; only http and https are fetched"
     );
     Ok(())
-}
-
-/// Substitute `{arg}` placeholders in `template` from the target addr's `args`.
-/// `{{` and `}}` are literal braces. An unknown placeholder is an error — a
-/// silently-empty substitution would fetch the wrong URL and cache it.
-fn render(template: &str, args: &BTreeMap<String, String>) -> anyhow::Result<String> {
-    let mut out = String::with_capacity(template.len());
-    let mut chars = template.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match c {
-            // `{{` / `}}` → one literal brace.
-            '{' | '}' if chars.peek() == Some(&c) => {
-                chars.next();
-                out.push(c);
-            }
-            '}' => anyhow::bail!(
-                "unmatched `}}` in url template {template:?} (write `}}}}` for a literal)"
-            ),
-            '{' => {
-                let mut key = String::new();
-                let mut closed = false;
-                for c in chars.by_ref() {
-                    if c == '}' {
-                        closed = true;
-                        break;
-                    }
-                    key.push(c);
-                }
-                if !closed {
-                    anyhow::bail!("unclosed `{{` in url template {template:?}");
-                }
-                let value = args.get(&key).with_context(|| {
-                    format!(
-                        "url template {template:?} references arg `{key}`, which the addr does \
-                         not set (has: {:?})",
-                        args.keys().collect::<Vec<_>>()
-                    )
-                })?;
-                out.push_str(value);
-            }
-            c => out.push(c),
-        }
-    }
-
-    Ok(out)
 }
 
 /// Download `url`, verify it against `expected_sha256` (when non-empty), and
@@ -1074,50 +1008,6 @@ mod tests {
                 assert_eq!(got, Some("abc"), "the warning suggests the bytes' hash");
             }
         }
-    }
-
-    fn args(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn render_substitutes_addr_args() {
-        let got = render(
-            "https://x/{tag}/tool_{goos}_{goarch}",
-            &args(&[("tag", "v1.2.3"), ("goos", "darwin"), ("goarch", "arm64")]),
-        )
-        .expect("render");
-        assert_eq!(got, "https://x/v1.2.3/tool_darwin_arm64");
-    }
-
-    #[test]
-    fn render_passes_through_plain_urls_and_escaped_braces() {
-        assert_eq!(
-            render("https://x/y.tar.gz", &args(&[])).expect("render"),
-            "https://x/y.tar.gz"
-        );
-        assert_eq!(
-            render("https://x/{{literal}}", &args(&[])).expect("render"),
-            "https://x/{literal}"
-        );
-    }
-
-    #[test]
-    fn render_rejects_unknown_arg() {
-        // Fail closed: an empty substitution would fetch — and cache — the wrong
-        // file under a hash that looks legitimate.
-        let err = render("https://x/{goos}", &args(&[("goarch", "arm64")])).expect_err("unknown");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("references arg `goos`"), "got: {msg}");
-    }
-
-    #[test]
-    fn render_rejects_malformed_template() {
-        assert!(render("https://x/{goos", &args(&[("goos", "linux")])).is_err());
-        assert!(render("https://x/}", &args(&[])).is_err());
     }
 
     /// Serve `body` (with `status`) to the next `n` requests on an ephemeral
@@ -1583,11 +1473,11 @@ mod tests {
     async fn parse_defaults_out_to_the_urls_last_segment() {
         let config = HashMap::from([(
             "url".to_string(),
-            Value::String("https://x/rel/tool_{goos}.bin".to_string()),
+            Value::String("https://x/rel/tool_linux.bin".to_string()),
         )]);
         let resp = Driver
             .parse(
-                parse_req("//tools/dl:fetch@goos=linux", config),
+                parse_req("//tools/dl:fetch", config),
                 &StdCancellationToken::new(),
             )
             .await
@@ -1604,16 +1494,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parse_honors_an_explicit_out_and_renders_url_from_args() {
+    async fn parse_honors_an_explicit_out() {
         let config = HashMap::from([
             (
                 "url".to_string(),
-                Value::String("https://x/{goos}/tool_{goos}".to_string()),
+                Value::String("https://x/linux/tool_linux".to_string()),
             ),
             ("out".to_string(), Value::String("tool".to_string())),
             ("executable".to_string(), Value::Bool(true)),
         ]);
-        let req = parse_req("//tools/dl:tool@goos=linux", config);
+        let req = parse_req("//tools/dl:tool", config);
         let resp = Driver
             .parse(req, &StdCancellationToken::new())
             .await
@@ -1623,6 +1513,29 @@ mod tests {
         assert_eq!(def.url.raw(), "https://x/linux/tool_linux");
         assert_eq!(def.out, "tools/dl/tool");
         assert!(def.executable);
+    }
+
+    /// A url is not a template of its own: a part that varies per address is a
+    /// declared param (`${param:goos}`, substituted by the host before parse).
+    /// A `{goos}` left in a url is text, fetched as written even when the addr
+    /// sets `goos`, and an unbalanced brace is text too.
+    #[tokio::test]
+    async fn a_brace_in_a_url_is_literal_text() {
+        let ctoken = StdCancellationToken::new();
+        for (url, want_out) in [
+            ("https://x/{goos}/tool_{goos}", "tools/dl/tool_{goos}"),
+            ("https://x/{{v}}/tool_}", "tools/dl/tool_}"),
+            ("https://x/tool_{goos", "tools/dl/tool_{goos"),
+        ] {
+            let config = HashMap::from([("url".to_string(), Value::String(url.to_string()))]);
+            let resp = Driver
+                .parse(parse_req("//tools/dl:tool@goos=linux", config), &ctoken)
+                .await
+                .unwrap_or_else(|e| panic!("{url}: {e:#}"));
+            let def = resp.target_def.def::<HttpFetchDef>();
+            assert_eq!(def.url.raw(), url);
+            assert_eq!(def.out, want_out, "{url}");
+        }
     }
 
     #[tokio::test]
@@ -1642,37 +1555,17 @@ mod tests {
         assert!(format!("{err:#}").contains("set `out`"), "got: {err:#}");
     }
 
-    /// The rendered URL (not the template) feeds the hash, so the same target
-    /// fetched for two platforms is two distinct cache entries.
-    #[tokio::test]
-    async fn parse_hash_differs_per_arg_combination() {
-        let config = || {
-            HashMap::from([(
-                "url".to_string(),
-                Value::String("https://x/tool_{goos}".to_string()),
-            )])
-        };
-        let ctoken = StdCancellationToken::new();
-        let linux = Driver
-            .parse(parse_req("//tools/dl:tool@goos=linux", config()), &ctoken)
-            .await
-            .expect("parse linux");
-        let darwin = Driver
-            .parse(parse_req("//tools/dl:tool@goos=darwin", config()), &ctoken)
-            .await
-            .expect("parse darwin");
-
-        assert_ne!(linux.target_def.hash, darwin.target_def.hash);
-    }
-
     /// A literal url's def hash, pinned from before `url` became deferrable:
     /// every existing target must keep its key (and its remote-cache entries).
+    /// The url is what the old `{goos}`/`{{v}}` template rendered to on
+    /// `@goos=linux`, so the pin also shows a target moved off that template
+    /// (onto `${param:goos}`) keeps its key.
     #[tokio::test]
     async fn a_literal_url_keeps_its_def_hash() {
         let config = HashMap::from([
             (
                 "url".to_string(),
-                Value::String("https://x/{goos}/tool_{{v}}".to_string()),
+                Value::String("https://x/linux/tool_{v}".to_string()),
             ),
             ("sha256".to_string(), Value::String(BODY_SHA.to_string())),
             ("executable".to_string(), Value::Bool(true)),
@@ -1871,26 +1764,6 @@ mod tests {
         assert!(!cache.remote_enabled, "remote disabled");
     }
 
-    #[tokio::test]
-    async fn parse_fails_on_unresolvable_placeholder() {
-        let config = HashMap::from([(
-            "url".to_string(),
-            Value::String("https://x/tool_{goos}".to_string()),
-        )]);
-        let err = Driver
-            .parse(
-                parse_req("//tools/dl:tool", config),
-                &StdCancellationToken::new(),
-            )
-            .await
-            .err()
-            .expect("unresolvable placeholder must fail parse");
-        assert!(
-            format!("{err:#}").contains("references arg `goos`"),
-            "got: {err:#}"
-        );
-    }
-
     async fn parse_with_credentials(url: &str, credentials: &[&str]) -> anyhow::Result<TargetDef> {
         let mut config = HashMap::from([
             ("url".to_string(), Value::String(url.to_string())),
@@ -1982,8 +1855,8 @@ mod tests {
         ("out", Value::String(name.to_string()))
     }
 
-    /// A computed url is held as written (no `{arg}` rendering, the reference
-    /// is what the def hash covers) and needs `out`.
+    /// A computed url is held as written (the reference is what the def hash
+    /// covers) and needs `out`.
     #[tokio::test]
     async fn a_deferred_url_is_held_unresolved_and_needs_out() {
         let def = parse_deferred(REF, &[out("tool.tgz")])
@@ -1995,10 +1868,18 @@ mod tests {
             .await
             .expect("parse");
         assert_ne!(def.hash, other.hash, "the reference is hashed as written");
-        // Text around the reference is fine; `$$` is reproduced.
-        parse_deferred(&format!("{REF}?x=$$1"), &[out("t")])
-            .await
-            .expect("text beside a reference");
+        // Text around the reference is fine, braces included; `$$` is
+        // reproduced.
+        for url in [
+            format!("{REF}?x=$$1"),
+            format!("https://x/{{goos}}/{REF}"),
+            format!("{REF}/{{{{v}}}}"),
+        ] {
+            let def = parse_deferred(&url, &[out("t")])
+                .await
+                .unwrap_or_else(|e| panic!("{url}: text beside a reference: {e:#}"));
+            assert_eq!(def.def::<HttpFetchDef>().url.raw(), url);
+        }
 
         let Err(err) = parse_deferred(REF, &[]).await else {
             panic!("no file name to default to at parse");
@@ -2010,17 +1891,12 @@ mod tests {
         );
     }
 
-    /// A reference url is not an `{arg}` template, and only `${read:}` makes
-    /// sense in one: each other `${…}` or brace is refused, naming the reason.
+    /// Only `${read:}` makes sense in a reference url: each other `${…}` is
+    /// refused, naming the reason.
     #[tokio::test]
-    async fn a_deferred_url_refuses_placeholders_and_other_kinds() {
+    async fn a_deferred_url_refuses_other_kinds() {
         for (url, wants) in [
-            (
-                format!("https://x/{{goos}}/{REF}"),
-                "not an `{arg}` template",
-            ),
-            (format!("{REF}/{{{{v}}}}"), "not an `{arg}` template"),
-            (format!("{REF}${{FOO}}"), "no other `{…}`"),
+            (format!("{REF}${{FOO}}"), "only `${read://…}` is accepted"),
             (
                 format!("{REF}/${{src://dl:other}}"),
                 "names no sandbox path",
@@ -2043,17 +1919,6 @@ mod tests {
             assert!(msg.contains(wants), "{url}: {msg}");
             assert!(msg.contains("//dl:tool"), "names the target: {msg}");
         }
-    }
-
-    /// `${{read://…}}` is a literal url to the renderer, so the host never
-    /// resolves it; it renders to a reference and is refused at parse rather
-    /// than reaching the run as unresolved text.
-    #[tokio::test]
-    async fn an_escaped_reference_in_a_literal_url_is_refused() {
-        let Err(err) = parse_deferred("${{read://gh:tool_url}}", &[out("t")]).await else {
-            panic!("must be refused");
-        };
-        assert!(format!("{err:#}").contains("escaped braces"), "{err:#}");
     }
 
     /// Run a parsed def with `deferred` resolved as the host would, and one
@@ -2195,8 +2060,7 @@ mod tests {
     }
 
     /// A resolved url is the producer's bytes, not a template: a `{` in it is
-    /// sent as a literal (percent-encoded) character, never substituted from
-    /// the target's args or refused as an unknown placeholder.
+    /// sent as a literal (percent-encoded) character.
     #[tokio::test]
     async fn a_resolved_url_is_not_a_template() {
         let (listener, base) = bind();

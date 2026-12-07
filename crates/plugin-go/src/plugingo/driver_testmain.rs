@@ -56,9 +56,26 @@ struct GoTestmainDef {
 /// Bump to invalidate every cached `testmain.go` whenever the generation logic
 /// changes (the test-function scanner, the emitted bootstrap shape, …) — the
 /// def hash is otherwise just `golist_origin_id + mode`, so a pure logic change
-/// would be served stale from cache. v1: comment/string-aware scanner (no longer
-/// pulls a commented-out `func Test…` into testmain.go).
-const GO_TESTMAIN_FORMAT_VERSION: u32 = 1;
+/// would be served stale from cache.
+///
+/// - 1: comment/string-aware scanner (no longer pulls a commented-out
+///   `func Test…` into testmain.go); no no-match guard.
+/// - 2: the testmain exits 1 when `-test.run` matches no test in the binary
+///   (D16's `-test.run` guard). Retired: it shipped with two outputs.
+/// - 3: the guard covers `-test.bench` too, matched against the benchmarks
+///   (D16's bench guard).
+/// - 4: the check runs after the run: each entry marks that `testing` called
+///   it, and the flags are read as `testing` parsed them, in place of a guard
+///   that predicted the selection from `os.Args` before `MainStart`.
+///
+/// A version that reached any release, a PR pre-release included, is never
+/// reused for different bytes: a cache that heph filled serves them.
+///
+/// `gen_testmain`'s `SHIPPED_TESTMAIN_FORMATS` is the append-only history of
+/// shipped (version, output digest) rows, and `go_testmain_format_golden`
+/// requires this value to be its last row with today's digest: changing the
+/// output fails that test until a bump appends a row.
+pub(crate) const GO_TESTMAIN_FORMAT_VERSION: u32 = 4;
 
 impl Hash for GoTestmainDef {
     fn hash<H: Hasher>(&self, state: &mut H) {

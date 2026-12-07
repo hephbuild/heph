@@ -32,6 +32,23 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.24.0 (a break): attached targets. `GetResponse.meta` (2, `TargetMeta`:
+/// a target's doc, params with optional defaults, attach entries as
+/// declared, listed args and `endpoints` (6, `EndpointDecl`: name, protocol,
+/// port, program)), `ListedFacts.attach_hint` (4) and `family` (5),
+/// `DeclaredTarget`'s `doc`/`params`/`attach` (7–9) and `endpoints` (11),
+/// and `SchemaField.deferred` (5). `endpoint` joins the deferred kinds compiled into each
+/// cdylib's decoder (`DEFERRED_KINDS`): `${endpoint:<name>}` is claimed in a
+/// deferrable field and rendered at run from `RunRequest.endpoints`, and a
+/// decoder built before it would not refuse one in a field that takes none.
+/// The
+/// host checks a plugin's meta at decode with the check BUILD evaluation
+/// runs. A break, not a patch: an old host
+/// would skip `meta` and run a family as an ordinary target, so a 0.24
+/// plugin must be refused there, and an old plugin's field-less answers
+/// would read as "no params" here. `MIN_PLUGIN_ABI` rises to 0.24.0 and
+/// every plugin is rebuilt (BREAKING for third-party plugins).
+///
 /// 0.23.0 (a break): `${runtime_read://pkg:name}`, a deferred value read at
 /// run like `${read://…}` whose producer's content never reaches the
 /// consumer's cache key. The wire gains `INPUT_ORIGIN_RUNTIME_READ` (10) on
@@ -437,11 +454,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.23.0";
+pub const ABI_SEMVER: &str = "0.24.0";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
-/// minor (`^0.23.0` = `>=0.23.0, <0.24.0`). A patch is additive, so host and
+/// minor (`^0.24.0` = `>=0.24.0, <0.25.0`). A patch is additive, so host and
 /// plugin may differ in patch either way; a plugin from a later minor is a
 /// break the host cannot know and is refused.
 ///
@@ -450,11 +467,11 @@ pub const ABI_SEMVER: &str = "0.23.0";
 /// structural check passes it and nothing but this check refuses the old
 /// plugin. A test holds `ABI_SEMVER` inside `^MIN_PLUGIN_ABI`, so bumping one
 /// without the other fails.
-pub const MIN_PLUGIN_ABI: &str = "0.23.0";
+pub const MIN_PLUGIN_ABI: &str = "0.24.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.23.0";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.24.0";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with

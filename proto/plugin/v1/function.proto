@@ -93,8 +93,15 @@ message DeclaredTarget {
   Value transitive = 4;
   Approval approval = 5;
   // Driver options. The keys `target()` consumes itself (`name`, `driver`,
-  // `labels`, `transitive`, `approval`) are rejected host-side.
+  // `labels`, `transitive`, `approval`, `doc`, `params`, `attach`,
+  // `endpoints`) are rejected host-side.
   map<string, Value> config = 6;
+  // The target's metadata, as `target()` takes it (since 0.24.0), checked
+  // host-side by the same code. Absent or empty `doc` = none.
+  string doc = 7;
+  repeated MetaParam params = 8;
+  repeated AttachDecl attach = 9;
+  repeated EndpointDecl endpoints = 11;
 }
 
 // Package-level provider state a plugin function declared, mirroring the

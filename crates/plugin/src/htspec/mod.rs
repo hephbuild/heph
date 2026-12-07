@@ -206,7 +206,7 @@ pub trait FromSpecValue: Sized {
 ///
 /// Only the kinds heph actually **resolves** are reserved —
 /// [`DEFERRED_KINDS`](hcore::template::DEFERRED_KINDS): `read`, `runtime_read`,
-/// `src` and `resource`. `${FOO:-default}`, `${OUT}`, `${src:0:3}` (bash substring expansion),
+/// `src`, `resource` and `endpoint`. `${FOO:-default}`, `${OUT}`, `${src:0:3}` (bash substring expansion),
 /// `${env:FOO}` (several tools' own template syntax) and `sed 's/${/X/'` all have
 /// to survive being written in an ordinary field: heph expands none of them, so
 /// none can be *misread* as something it does, and a reservation that swallowed
@@ -796,6 +796,46 @@ mod tests {
                 "names both value shapes: {err}"
             );
         }
+    }
+
+    /// The per-field flag is the field's own type, not the driver's: the one
+    /// `Deferred` field of a mixed spec says so, and its neighbours do not.
+    /// `${param:…}` is refused in every field without it (I4).
+    #[test]
+    fn the_derive_flags_each_deferrable_field() {
+        use crate::driver::Deferred;
+
+        #[derive(Spec)]
+        struct Mixed {
+            run: Vec<Deferred<String>>,
+            env: HashMap<String, Deferred<String>>,
+            role: Option<Deferred<String>>,
+            deps: Vec<String>,
+            out: String,
+        }
+
+        let schema = Mixed::schema();
+        let deferred: HashMap<&str, bool> = schema
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.deferred))
+            .collect();
+        assert_eq!(
+            deferred,
+            HashMap::from([
+                ("run", true),
+                ("env", true),
+                ("role", true),
+                ("deps", false),
+                ("out", false),
+            ])
+        );
+        assert!(!DriverField::new("x", ParamType::String, "", false).deferred);
+
+        // Every field is optional, so an empty config decodes.
+        let m = Mixed::from(&HashMap::new()).expect("empty config");
+        assert!(m.run.is_empty() && m.env.is_empty() && m.role.is_none());
+        assert!(m.deps.is_empty() && m.out.is_empty());
     }
 
     /// The whole-driver gate is derived from the field types, so that "one field

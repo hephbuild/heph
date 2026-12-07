@@ -27,7 +27,10 @@ use crate::engine::driver::{
     Disposition, Foreground, Handover, RunOptions, RunStdio, Signal, SignalReceiver, ToolExited,
 };
 use crate::engine::execute::{SandboxLease, SandboxRun};
-use crate::engine::invoke_sandbox::{BUILD_SANDBOX_PREFIX, InvokeSandbox, invoke_parent};
+use crate::engine::invoke_sandbox::{
+    BUILD_SANDBOX_PREFIX, IdLock, IdLockError, InvocationHolder, InvocationId, InvokeSandbox,
+    invoke_parent,
+};
 use crate::engine::request_state::RequestState;
 use crate::engine::result::{OutputMatcher, ResultOptions};
 use anyhow::Context;
@@ -82,6 +85,51 @@ pub struct InvokeRequest {
     /// wait was cancelled) is marked exited by the caller once `invoke`
     /// returns.
     pub on_exit: Option<ToolExited>,
+    /// The ports bound for the target's endpoints, by name: what
+    /// `${endpoint:<name>}` renders in this run. Rides on this run's
+    /// `RunRequest` alone (EP5), never on the request's shared state, so no
+    /// dep sees it.
+    pub endpoints: hplugin::driver::EndpointBinding,
+    /// `heph run --invocation <ID>`: the sandbox is `id-<ID>` under the
+    /// invocation parent instead of a random name (ED11, EP6).
+    pub invocation: Option<InvocationId>,
+    /// This process's session, written into the ID's lock file for a
+    /// refused second owner to name. Never reaches the tool.
+    pub holder_session: Option<String>,
+    /// Told what the run bound right before the driver runs, beside the
+    /// [`InvocationStart`](hcore::events::BuildEventKind::InvocationStart)
+    /// event: where the CLI takes the lines it prints once its TUI is down.
+    pub on_start: Option<InvocationStartHook>,
+}
+
+/// What an invocation bound, as its tool is about to start: the typed form
+/// of the [`InvocationStart`](hcore::events::BuildEventKind::InvocationStart)
+/// event. Runtime-only (EP1): none of it reaches a hash or the target's
+/// identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvocationStarted {
+    /// Every declared endpoint, in name order, at the port this run bound.
+    pub endpoints: Vec<hcore::events::BoundEndpoint>,
+    /// `--invocation`'s ID, when the client named the sandbox.
+    pub invocation: Option<InvocationId>,
+    /// The invocation's sandbox, `<home>/sandbox/…`: an invocation never goes
+    /// through FUSE, so this is where the tool runs, on every platform.
+    pub sandbox: PathBuf,
+}
+
+/// [`InvokeRequest::on_start`]: called once, with what the run bound.
+pub struct InvocationStartHook(Box<dyn FnOnce(&InvocationStarted) + Send>);
+
+impl InvocationStartHook {
+    pub fn new(f: impl FnOnce(&InvocationStarted) + Send + 'static) -> Self {
+        Self(Box::new(f))
+    }
+}
+
+impl std::fmt::Debug for InvocationStartHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InvocationStartHook")
+    }
 }
 
 impl InvokeRequest {
@@ -102,7 +150,31 @@ impl InvokeRequest {
             wrapper: None,
             handover: None,
             on_exit: None,
+            endpoints: hplugin::driver::EndpointBinding::default(),
+            invocation: None,
+            holder_session: None,
+            on_start: None,
         }
+    }
+
+    /// The ports the client chose (`--endpoint`). Every name must be
+    /// declared; an endpoint left out binds its declared default.
+    pub fn with_endpoints(mut self, endpoints: hplugin::driver::EndpointBinding) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+
+    pub fn with_on_start(mut self, on_start: InvocationStartHook) -> Self {
+        self.on_start = Some(on_start);
+        self
+    }
+
+    /// Name the invocation's sandbox `id-<ID>`; `holder_session` is what a
+    /// refused second owner of the ID is told holds it.
+    pub fn with_invocation(mut self, id: InvocationId, holder_session: Option<String>) -> Self {
+        self.invocation = Some(id);
+        self.holder_session = holder_session;
+        self
     }
 
     pub fn with_on_exit(mut self, on_exit: ToolExited) -> Self {
@@ -167,6 +239,9 @@ impl std::fmt::Debug for InvokeRequest {
             .field("wrapper", &self.wrapper.is_some())
             .field("handover", &self.handover.is_some())
             .field("on_exit", &self.on_exit.is_some())
+            .field("invocation", &self.invocation)
+            .field("endpoints", &self.endpoints)
+            .field("on_start", &self.on_start.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -272,6 +347,206 @@ pub struct UndeclaredArgs {
     pub count: usize,
 }
 
+/// `--invocation <ID>` naming an ID a live invocation of the same target
+/// holds (EP6): its run, or a dropped run's teardown that has not finished.
+/// Exit 1, like every refusal. The holder is what it wrote into the ID's lock
+/// file, best-effort.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{addr}: the invocation ID `{invocation}` is in use by a live invocation{}; pick a fresh ID \
+     (a client uses a new one per session){}",
+    holder_clause(*.holder_pid, .holder_session.as_deref()),
+    holder_hint(*.holder_pid, .holder_session.as_deref())
+)]
+pub struct InvocationInUse {
+    pub addr: Addr,
+    pub invocation: InvocationId,
+    pub holder_pid: Option<u32>,
+    pub holder_session: Option<String>,
+}
+
+impl InvocationInUse {
+    /// What to do about it, as a typed hint (`fresh_invocation_id`): a
+    /// `--json` client reads the kind, never the message.
+    pub fn hint(&self) -> hcore::diagnostic::Hint {
+        hcore::diagnostic::Hint::new(
+            hcore::diagnostic::HintKind::FreshInvocationId,
+            format!(
+                // `holder_hint` starts with its own separator (", or stop
+                // pid N", "; see …"), or is empty.
+                "pass a different `--invocation <ID>` (a client uses a new one per session){}",
+                holder_hint(self.holder_pid, self.holder_session.as_deref())
+            ),
+        )
+    }
+}
+
+/// The failure record of `addr`'s own invocation failing with `e` (an
+/// entrypoint refused before or around its run, e.g. [`InvocationInUse`]):
+/// `addr` is the culprit and the entry, reached from itself, scrubbed of what
+/// the request handed it. For a caller reporting an invocation's own failure
+/// in the shape every other failure takes.
+pub fn invocation_failure_record(
+    rs: &RequestState,
+    addr: &Addr,
+    e: &anyhow::Error,
+) -> hcore::failure::FailureRecord {
+    let mut record = crate::engine::failure_record::compact(
+        e,
+        &hplugin::error::Culprit::Target(addr.clone()),
+        addr,
+        &rs.scrub_for(&[addr]),
+    );
+    record.path = vec![addr.format()];
+    record
+}
+
+fn holder_clause(pid: Option<u32>, session: Option<&str>) -> String {
+    match (pid, session) {
+        (Some(p), Some(s)) => format!(" (pid {p}, session {s})"),
+        (Some(p), None) => format!(" (pid {p})"),
+        (None, Some(s)) => format!(" (session {s})"),
+        (None, None) => String::new(),
+    }
+}
+
+/// What else the user can do about the holder, from what it stamped.
+fn holder_hint(pid: Option<u32>, session: Option<&str>) -> String {
+    let stop = pid.map(|p| format!(", or stop pid {p}"));
+    let show = session.map(|s| format!("; see `heph session show {s}`"));
+    format!("{}{}", stop.unwrap_or_default(), show.unwrap_or_default())
+}
+
+/// The run's whole binding: the client's ports (`overrides`) over every
+/// declared endpoint's default. Refuses an override naming an endpoint the
+/// target does not declare (listing the ones it does), and two endpoints
+/// ending on one port, whether each got it by override or by default: one
+/// of the two binds would fail inside the target, after the build.
+fn bind_endpoints(
+    addr: &Addr,
+    overrides: &hplugin::driver::EndpointBinding,
+    declared: &[hplugin::provider::EndpointSpec],
+) -> anyhow::Result<hplugin::driver::EndpointBinding> {
+    for (name, port) in overrides.iter() {
+        if !declared.iter().any(|e| e.name == *name) {
+            anyhow::bail!(
+                "{addr}: --endpoint {name}={port} names an endpoint the target does not declare; \
+                 it declares {}",
+                crate::engine::result::declared_names(declared)
+            );
+        }
+    }
+    let binding = hplugin::driver::EndpointBinding::new(declared.iter().map(|e| {
+        (
+            e.name.clone(),
+            overrides.port(e.name.as_str()).unwrap_or(e.port),
+        )
+    }));
+    let how = |name: &str| match overrides.port(name) {
+        Some(_) => "by --endpoint",
+        None => "by default",
+    };
+    let mut by_port = std::collections::BTreeMap::new();
+    for (name, port) in binding.iter() {
+        if let Some(first) = by_port.insert(port, name) {
+            anyhow::bail!(
+                "{addr}: endpoints `{first}` ({}) and `{name}` ({}) would both bind port {port}; \
+                 give one of them another port with --endpoint <name>=<port>",
+                how(first.as_str()),
+                how(name.as_str()),
+            );
+        }
+    }
+    Ok(binding)
+}
+
+/// Every endpoint of `binding`, in its name order (it covers every declared
+/// endpoint), with its declared protocol and bound address: what the start
+/// event and `--prepare` report.
+fn bound_endpoints(
+    binding: &hplugin::driver::EndpointBinding,
+    declared: &[hplugin::provider::EndpointSpec],
+) -> Vec<hcore::events::BoundEndpoint> {
+    binding
+        .iter()
+        .map(|(name, port)| hcore::events::BoundEndpoint {
+            name: name.to_string(),
+            protocol: declared
+                .iter()
+                .find(|e| e.name == *name)
+                .map(|e| e.protocol.to_string())
+                .unwrap_or_default(),
+            address: hplugin::driver::EndpointBinding::address(port),
+        })
+        .collect()
+}
+
+/// An entrypoint resolved, under the request that tracks it.
+struct ResolvedEntrypoint {
+    rs: Arc<RequestState>,
+    spec: Arc<crate::engine::EngineTargetSpec>,
+    target: Arc<crate::engine::driver::targetdef::TargetDef>,
+    entrypoint: crate::engine::driver::targetdef::Entrypoint,
+}
+
+/// What [`Engine::check_invocation`] settled before anything builds.
+struct InvocationChecked {
+    endpoints: hplugin::driver::EndpointBinding,
+    driver: Arc<crate::engine::engine::Driver>,
+    pty_offered: bool,
+}
+
+/// `heph run <addr> --invocation <ID> --prepare`'s question.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PrepareRequest {
+    pub addr: Addr,
+    /// The trailing args after `--`: refused, as for a run, unless the
+    /// target takes them. Not otherwise read.
+    pub args: Vec<OsString>,
+    /// `--endpoint`'s ports, bound over the declared defaults as a run binds
+    /// them.
+    pub endpoints: hplugin::driver::EndpointBinding,
+    pub invocation: InvocationId,
+}
+
+impl PrepareRequest {
+    pub fn new(
+        addr: Addr,
+        args: Vec<OsString>,
+        endpoints: hplugin::driver::EndpointBinding,
+        invocation: InvocationId,
+    ) -> Self {
+        Self {
+            addr,
+            args,
+            endpoints,
+            invocation,
+        }
+    }
+}
+
+/// What a client needs to attach to the run with the same ID: predictions,
+/// which exist once that run has staged its inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedInvocation {
+    pub invocation: InvocationId,
+    /// The workspace dir inside the invocation's sandbox, `<sandbox>/ws`,
+    /// under `<home>/sandbox` (an invocation never goes through FUSE).
+    pub sandbox_ws: PathBuf,
+    /// Every declared endpoint, in name order.
+    pub endpoints: Vec<PreparedEndpoint>,
+}
+
+/// One endpoint of a [`PreparedInvocation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedEndpoint {
+    pub bound: hcore::events::BoundEndpoint,
+    /// Where the endpoint's `program` dep's single output is staged in the
+    /// sandbox; `None` when it names none.
+    pub program: Option<PathBuf>,
+}
+
 impl Engine {
     /// Whether `addr` is an entrypoint: its def's attribute. Resolves (parses)
     /// its def, which builds nothing.
@@ -309,28 +584,12 @@ impl Engine {
         rs: Arc<RequestState>,
         req: InvokeRequest,
     ) -> anyhow::Result<InvokeOutcome> {
-        let addr = req.addr.clone();
-        // The entrypoint's own frame never reaches the terminal chokepoint in
-        // `inner_result_addr`: a shell into it is `req.shell`, the driver's
-        // `run_shell` on the handover's PTY. A `--shell=` naming one of its
-        // deps is entered at the chokepoint, as those deps build below.
-        rs.track_dep(&addr).map_err(anyhow::Error::new)?;
-        let rs = rs.with_parent(addr.clone());
-
-        let spec = Arc::clone(&self)
-            .get_spec_no_track(rs.clone(), &addr)
-            .await?;
-        let def = Arc::clone(&self)
-            .get_def_no_track(rs.clone(), &addr)
-            .await?;
-        let target = Arc::clone(&def.target_def);
-        let Some(entrypoint) = target.entrypoint else {
-            anyhow::bail!(
-                "{addr} is not an entrypoint; declare `entrypoint = True` on an exec or bash \
-                 target to invoke it"
-            );
-        };
-
+        let ResolvedEntrypoint {
+            rs,
+            spec,
+            target,
+            entrypoint,
+        } = self.resolve_entrypoint(rs, &req.addr).await?;
         let res = self
             .invoke_resolved(&rs, &spec, target, entrypoint, req)
             .await;
@@ -351,26 +610,169 @@ impl Engine {
         })
     }
 
-    /// Everything after resolution. The outer `Err` is heph's; the inner one
-    /// is the driver's run.
-    async fn invoke_resolved(
+    /// `addr`'s spec, def and entrypoint attribute, under a request that
+    /// tracks it as the invocation's root. Refuses a target that is not an
+    /// entrypoint.
+    async fn resolve_entrypoint(
+        self: &Arc<Self>,
+        rs: Arc<RequestState>,
+        addr: &Addr,
+    ) -> anyhow::Result<ResolvedEntrypoint> {
+        // The entrypoint's own frame never reaches the terminal chokepoint in
+        // `inner_result_addr`: a shell into it is `req.shell`, the driver's
+        // `run_shell` on the handover's PTY. A `--shell=` naming one of its
+        // deps is entered at the chokepoint, as those deps build below.
+        rs.track_dep(addr).map_err(anyhow::Error::new)?;
+        let rs = rs.with_parent(addr.clone());
+
+        let spec = Arc::clone(self).get_spec_no_track(rs.clone(), addr).await?;
+        let def = Arc::clone(self).get_def_no_track(rs.clone(), addr).await?;
+        let target = Arc::clone(&def.target_def);
+        let Some(entrypoint) = target.entrypoint else {
+            anyhow::bail!(
+                "{addr} is not an entrypoint; declare `entrypoint = True` on an exec or bash \
+                 target to invoke it"
+            );
+        };
+        Ok(ResolvedEntrypoint {
+            rs,
+            spec,
+            target,
+            entrypoint,
+        })
+    }
+
+    /// `heph run <addr> --invocation <ID> --prepare`: build everything the
+    /// invocation needs, exactly as [`invoke`](Self::invoke) does before it
+    /// runs, and say where the run with this ID will put things. Invokes
+    /// nothing: no sandbox, no ID lock (EP6: a live holder of the ID does not
+    /// refuse it), no scratch guard, no credential.
+    ///
+    /// The paths are a function of the home, the address, the
+    /// ID and the `program` deps' declared outputs, through the same
+    /// functions the run's sandbox and the bridge's staging use (ED17).
+    pub async fn prepare_invocation(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        req: PrepareRequest,
+    ) -> anyhow::Result<PreparedInvocation> {
+        let ResolvedEntrypoint {
+            rs,
+            spec,
+            target,
+            entrypoint,
+        } = self.resolve_entrypoint(rs, &req.addr).await?;
+        let addr = &req.addr;
+        let checked = self.check_invocation(
+            addr,
+            &spec,
+            entrypoint,
+            req.args.len(),
+            &req.endpoints,
+            false,
+        )?;
+        let inputs = self.build_closure(&rs, addr, &target).await?;
+
+        // The plain path: an invocation never goes through FUSE.
+        let sandbox = invoke_parent(&self.home, addr).join(req.invocation.dir_name());
+        let ws = hdriver_support::driver_managed::ws_dir(&sandbox);
+        let declared = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
+        let mut endpoints = Vec::with_capacity(declared.len());
+        for bound in bound_endpoints(&checked.endpoints, declared) {
+            let program = match declared
+                .iter()
+                .find(|e| e.name.as_str() == bound.name)
+                .and_then(|e| e.program.as_ref())
+            {
+                None => None,
+                Some(program) => Some(
+                    self.staged_program(&rs, addr, &target, &inputs, program, &sandbox, &ws)
+                        .await
+                        .with_context(|| {
+                            format!("{addr}: endpoint `{}`'s program {program}", bound.name)
+                        })?,
+                ),
+            };
+            endpoints.push(PreparedEndpoint { bound, program });
+        }
+        Ok(PreparedInvocation {
+            invocation: req.invocation,
+            sandbox_ws: ws,
+            endpoints,
+        })
+    }
+
+    /// Where `program`, a dep of `target` with a single output file (checked
+    /// at `get_def`), is staged in the invocation sandbox at `sandbox`:
+    /// under the unpack root the runners give its input
+    /// ([`resolve_unpack_root`](hdriver_support::driver_managed::resolve_unpack_root)),
+    /// at the file's workspace-relative path.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call site, threading what prepare_invocation resolved"
+    )]
+    async fn staged_program(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
+        addr: &Addr,
+        target: &crate::engine::driver::targetdef::TargetDef,
+        inputs: &[hplugin::driver::RunInput],
+        program: &Addr,
+        sandbox: &std::path::Path,
+        ws: &std::path::Path,
+    ) -> anyhow::Result<PathBuf> {
+        use hplugin::driver::inputartifact::Type;
+        use hplugin::driver::targetdef::{InputOrigin, path::Content};
+        let dep = target
+            .inputs
+            .iter()
+            .find(|i| i.origin == InputOrigin::Deps && i.r#ref.r#ref == *program)
+            .with_context(|| format!("is not one of {addr}'s deps"))?;
+        let pdef = Arc::clone(self).get_def(rs.clone(), program).await?;
+        let file = match crate::engine::result::program_outputs(
+            &pdef.target_def,
+            dep.r#ref.output.as_deref(),
+        )[..]
+        {
+            [Content::FilePath(file)] => file,
+            _ => anyhow::bail!("does not declare a single output file"),
+        };
+        let staged = inputs
+            .iter()
+            .find(|i| i.source_addr == *program && i.artifact.r#type == Type::Dep)
+            .context("is not staged in the sandbox (a `runtime = False` dep?)")?;
+        Ok(
+            hdriver_support::driver_managed::resolve_unpack_root(staged, sandbox, ws)
+                .join(file.as_str()),
+        )
+    }
+
+    /// The checks an invocation makes after its def resolves and before
+    /// anything builds, shared by the run and `--prepare`: a mistyped
+    /// `--dry-run` or `--endpoint` is the caller's to fix, not a run's to
+    /// fail.
+    fn check_invocation(
+        &self,
+        addr: &Addr,
         spec: &crate::engine::EngineTargetSpec,
-        target: Arc<crate::engine::driver::targetdef::TargetDef>,
         entrypoint: crate::engine::driver::targetdef::Entrypoint,
-        req: InvokeRequest,
-    ) -> anyhow::Result<anyhow::Result<()>> {
-        let addr = &req.addr;
+        args: usize,
+        overrides: &hplugin::driver::EndpointBinding,
+        shell: bool,
+    ) -> anyhow::Result<InvocationChecked> {
         // After the def resolves, before any dep builds: a flagless release
         // script must not swallow a mistyped `--dry-run` and run for real.
-        if !req.args.is_empty() && !entrypoint.accepts_args {
+        if args != 0 && !entrypoint.accepts_args {
             return Err(UndeclaredArgs {
                 addr: addr.clone(),
-                count: req.args.len(),
+                count: args,
             }
             .into());
         }
+        // Before any dep builds: a mistyped `--endpoint` name or a port two
+        // endpoints would share is the caller's to fix, not a run's to fail.
+        let declared = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
+        let endpoints = bind_endpoints(addr, overrides, declared)?;
         // `<pkg>/__invoke/__target_x/` is also where the build sandbox of
         // `//<pkg>/__invoke:x` lives: an invocation must never land in it.
         if addr.name.starts_with(BUILD_SANDBOX_PREFIX) {
@@ -388,22 +790,37 @@ impl Engine {
         // driver that actually spawns: a managed driver with no shell of its own
         // hands `--shell` to the host's exec fallback, which takes a slave
         // whether or not the driver offered it.
-        let pty_offered = entrypoint.offers_pty || (req.shell && !driver.driver.supports_shell());
-        if req.shell && !pty_offered {
+        let pty_offered = entrypoint.offers_pty || (shell && !driver.driver.supports_shell());
+        if shell && !pty_offered {
             anyhow::bail!(
                 "{addr}: `--shell` runs on a PTY, and the driver {} does not offer one; run it \
                  without `--shell`",
                 driver.name,
             );
         }
+        Ok(InvocationChecked {
+            endpoints,
+            driver,
+            pty_offered,
+        })
+    }
 
+    /// Build an invocation's closure, as a run needs it: the runtime inputs
+    /// for their artifacts (returned, in input order), and every other input,
+    /// then drain the local cache writes those builds queued.
+    async fn build_closure(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        target: &Arc<crate::engine::driver::targetdef::TargetDef>,
+    ) -> anyhow::Result<Vec<hplugin::driver::RunInput>> {
         // The closure. Expanding the inputs is what refuses an entrypoint
         // among them (N2); linking selects the runtime ones and their outputs.
         let expanded = Arc::clone(self)
             .expanded_inputs_for(rs.clone(), addr)
             .await?;
         let linked = Arc::clone(self)
-            .link(rs.clone(), Arc::clone(&target))
+            .link(rs.clone(), Arc::clone(target))
             .await?;
 
         // Build everything: the runtime inputs for their artifacts, and every
@@ -451,6 +868,73 @@ impl Engine {
             }
             () = self.sqlite_writes.drain_queued_writes() => {}
         }
+        Ok(inputs)
+    }
+
+    /// Everything after resolution. The outer `Err` is heph's; the inner one
+    /// is the driver's run.
+    async fn invoke_resolved(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        spec: &crate::engine::EngineTargetSpec,
+        target: Arc<crate::engine::driver::targetdef::TargetDef>,
+        entrypoint: crate::engine::driver::targetdef::Entrypoint,
+        req: InvokeRequest,
+    ) -> anyhow::Result<anyhow::Result<()>> {
+        let addr = &req.addr;
+        let InvocationChecked {
+            endpoints,
+            driver,
+            pty_offered,
+        } = self.check_invocation(
+            addr,
+            spec,
+            entrypoint,
+            req.args.len(),
+            &req.endpoints,
+            req.shell,
+        )?;
+        let declared = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
+
+        // A client-named invocation takes its ID before anything builds: a
+        // live holder refuses this run at once, and the lock is then held
+        // through the create and until the tree is gone (EP6).
+        let parent = invoke_parent(&self.home, addr);
+        let id_lock = match &req.invocation {
+            None => None,
+            Some(id) => {
+                let holder = InvocationHolder {
+                    pid: Some(std::process::id()),
+                    session: req.holder_session.clone(),
+                };
+                let acquired = hcore::blocking::run({
+                    let (parent, id) = (parent.clone(), id.clone());
+                    move || IdLock::acquire(&parent, &id, &holder)
+                })
+                .await;
+                match acquired {
+                    Ok(lock) => Some((id.clone(), lock)),
+                    Err(IdLockError::Held(holder)) => {
+                        return Err(InvocationInUse {
+                            addr: addr.clone(),
+                            invocation: id.clone(),
+                            holder_pid: holder.pid,
+                            holder_session: holder.session,
+                        }
+                        .into());
+                    }
+                    Err(IdLockError::Foreign(e)) => return Err(e.into()),
+                    Err(IdLockError::Io(e)) => {
+                        return Err(anyhow::Error::new(e).context(format!(
+                            "{addr}: take the lock of invocation ID `{id}` under {}",
+                            parent.display()
+                        )));
+                    }
+                }
+            }
+        };
+
+        let inputs = self.build_closure(rs, addr, &target).await?;
 
         // An entrypoint reserves nothing (it runs in the caller's terminal, one
         // at a time) and is told the whole cpu capacity, plus what it declared
@@ -462,7 +946,15 @@ impl Engine {
         );
         let deferred_refs = self.deferred_refs(&spec.spec, &spec.driver)?;
         let deferred = self
-            .resolve_deferred(rs, &target, &deferred_refs, Some(&allotment))
+            .resolve_deferred(
+                rs,
+                &target,
+                &deferred_refs,
+                hplugin::driver::RuntimeValues {
+                    allotment: Some(&allotment),
+                    endpoints: &endpoints,
+                },
+            )
             .await
             .stage(Boundary::ResolveDeferred, addr)?;
         let resolved_scratch = self
@@ -486,15 +978,27 @@ impl Engine {
             .await
             .stage(Boundary::Credentials, addr)?;
 
-        // The invocation's own sandbox, created exclusively; then any sibling a
-        // crashed heph left, swept off the request's path.
-        let parent = invoke_parent(&self.home, addr);
+        // The invocation's own sandbox, created exclusively (under its ID's
+        // name when the client gave one); then any sibling a crashed heph
+        // left, swept off the request's path.
+        // Plain paths throughout: an invocation never goes through FUSE.
+        // A reclaim waiting on a sweeper stops when the request is cancelled.
         let pending = rs.bg_pending();
         let sandbox = hcore::blocking::run({
-            let (parent, pending) = (parent.clone(), Arc::clone(&pending));
-            move || InvokeSandbox::create(&parent, Some(pending))
+            let (parent, pending, ctoken) =
+                (parent.clone(), Arc::clone(&pending), rs.ctoken().clone());
+            move || match id_lock {
+                Some((id, lock)) => {
+                    InvokeSandbox::create_named(&parent, &id, lock, Some(pending), &|| {
+                        ctoken.is_cancelled()
+                    })
+                }
+                None => InvokeSandbox::create(&parent, Some(pending)),
+            }
         })
         .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        let sandbox = sandbox.with_teardown_hold(self.invocation_teardown_hold.clone());
         crate::engine::sandbox_cleaner::enqueue(
             crate::engine::sandbox_cleaner::Lane::Reclaim,
             format!("sweep invocation sandboxes under {}", parent.display()),
@@ -555,6 +1059,24 @@ impl Engine {
         // Before the run, as a build's is cleared when its next run starts.
         rs.clear_failure(&self.failure_slots, addr).await;
 
+        // What the run bound, said once before the driver runs (EP8): on the
+        // event stream for the session's record, and to the caller's hook for
+        // the lines it prints once its TUI is down.
+        let started = InvocationStarted {
+            endpoints: bound_endpoints(&endpoints, declared),
+            invocation: req.invocation.clone(),
+            sandbox: sandbox.dir().to_path_buf(),
+        };
+        rs.emit(hcore::events::BuildEventKind::InvocationStart {
+            addr: addr.format(),
+            endpoints: started.endpoints.clone(),
+            invocation: started.invocation.as_ref().map(ToString::to_string),
+            sandbox: Some(started.sandbox.display().to_string()),
+        });
+        if let Some(on_start) = req.on_start {
+            (on_start.0)(&started);
+        }
+
         let ran = self
             .run_in_sandbox(
                 rs,
@@ -572,6 +1094,7 @@ impl Engine {
                     shell: req.shell,
                     options,
                     allotment: Some(allotment),
+                    endpoints,
                     // An entrypoint's run is never logged (R22).
                     log: None,
                 },
@@ -625,7 +1148,8 @@ impl Engine {
                 addr,
                 // An invocation has no revision: it is never hashed.
                 hashin: "",
-                roots: self.sandbox_roots(sandbox_dir),
+                // The plain tree only: an invocation never goes through FUSE.
+                roots: vec![sandbox_dir.to_path_buf()],
                 err: &err,
                 lines: 0,
                 material: false,
@@ -640,5 +1164,37 @@ impl Engine {
             Some(e) => err.context(hplugin::error::FailureOutNotKept(e)),
             None => err,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hint names the flag to change, and the holder's remedies follow
+    /// it, each behind its own separator, or nothing does.
+    #[test]
+    fn invocation_in_use_hint_text() -> anyhow::Result<()> {
+        let hint = |pid, session: Option<&str>| -> anyhow::Result<String> {
+            Ok(InvocationInUse {
+                addr: hmodel::htaddr::parse_addr("//p:t")?,
+                invocation: "x".parse()?,
+                holder_pid: pid,
+                holder_session: session.map(str::to_string),
+            }
+            .hint()
+            .text)
+        };
+        let base = "pass a different `--invocation <ID>` (a client uses a new one per session)";
+        assert_eq!(hint(None, None)?, base);
+        assert_eq!(
+            hint(Some(7), Some("s"))?,
+            format!("{base}, or stop pid 7; see `heph session show s`")
+        );
+        assert_eq!(
+            hint(None, Some("s"))?,
+            format!("{base}; see `heph session show s`")
+        );
+        Ok(())
     }
 }

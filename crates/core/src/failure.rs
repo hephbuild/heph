@@ -141,6 +141,10 @@ pub struct FailureRecord {
     /// declared the dependency, on what, and the declaration's origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_dep: Option<MissingDepData>,
+    /// The failure is a family requested without a value for each of its
+    /// required params: which ones, and where its values come from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_unbound: Option<FamilyUnboundData>,
     /// No source of a credential the failure needed applies here: the
     /// credential and its chain's walk, one step per source, as `heph auth
     /// explain` reports it. Each step's hint is also one of the
@@ -196,6 +200,16 @@ impl CredentialWalkData {
     }
 }
 
+/// A family requested unbound ([`FailureRecord::family_unbound`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilyUnboundData {
+    /// The required params the address binds no value for, in name order.
+    pub missing: Vec<String>,
+    /// The paths and globs its `attach` entries name, sorted.
+    #[serde(default)]
+    pub attach: Vec<String>,
+}
+
 /// A dependency on a target that does not exist ([`FailureRecord::missing_dep`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissingDepData {
@@ -241,6 +255,7 @@ impl FailureRecord {
             took_down: None,
             boundary: None,
             missing_dep: None,
+            family_unbound: None,
             credential_walk: None,
         }
     }

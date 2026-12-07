@@ -8,6 +8,7 @@ it as JSON, through three flags under the `Output` heading of its `--help`:
 | `--json` | prints the result as one JSON document on stdout, and nothing else there |
 | `--fields a,b` | picks the fields to print, and so what heph computes (implies `--json`) |
 | `--jq EXPR` | filters the document through a jq expression (implies `--json`) |
+| `--json-out PATH` | `heph run` only: writes the document to `PATH` instead of stdout, leaving stdout and the display as they are without it; `--fields` and `--jq` shape it, `--json` is refused with it (exit 2) |
 
 ```
 heph query -e '//...' --json
@@ -94,8 +95,8 @@ Fields of `heph query --json` (* = printed by default):
 * name     free      Its name within the package.
 * labels   free      The labels the target declares; null under --candidates.
   driver   free      The driver that runs it; null under --candidates.
-  deps     resolved  Its declared inputs (`//pkg:name`, with an output group or filters when it names any), in the order the def declares them; null under --candidates.
-  hashin   built     Its input hash, the key of its cache entry; null under --candidates.
+  deps     resolved  Its declared inputs (`//pkg:name`, with an output group or filters when it names any), in the order the def declares them; null under --candidates and for a family the address leaves unbound.
+  hashin   built     Its input hash, the key of its cache entry; null under --candidates and for a family the address leaves unbound.
 ```
 
 | Value | Selects |
@@ -160,7 +161,7 @@ the document, inside heph: no `jq` needs to be installed.
 | the command's own | the document was printed; a command's exit code is the same with or without the flags (`auth status` is non-zero unless every row is `ok`, `tool codegen … --check` exits 1 on findings and still prints its record) |
 | 0 | `--fields help`; a reader closed the pipe; `inspect failure` of an existing target with no recorded failure, which prints `null` (its text form exits 1, the one command whose code differs) |
 | 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran; an exact address that does not exist, after `[]` or `null` (see "An address that does not exist" under Commands) |
-| 2 | an unknown `--fields` name, or an output flag on a command without JSON (or on a `run` of an entrypoint), all usage errors refused before anything runs |
+| 2 | an unknown `--fields` name, or an output flag on a command without JSON (or `--json`, `--fields` or `--jq` without `--json-out` on a `run` of an entrypoint), a `--json-out` path that cannot be opened, all usage errors refused before anything runs |
 | 130 | Ctrl-C stopped a running `--jq` filter, one that never produces included |
 
 Ctrl-C anywhere else (and SIGTERM or SIGHUP, where they cancel) is the
@@ -220,14 +221,14 @@ meant to branch on, which each command's doc names.
 | Shape | Commands |
 |---|---|
 | list | `query`; `run` (below); `inspect packages`, `labels`, `hashout`, `deps`, `revdeps`, `path`, `states`, `functions`; `auth status`; `session list`; `tool plugins`, `tool cache measure-latency`, `tool scratch ls`, `push`, `pull` |
-| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none); `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
+| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file`; `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
 | always JSON, unstable | `inspect spec`, `inspect def` |
 | always JSON | `tool config-schema` |
 
 The fields of each are in its `--help` and `--fields help`. Some docs say more
 about one command's document: `docs/CODEGEN.md`, `docs/SESSIONS.md`,
 `docs/CREDENTIALS.md`, `docs/FAILURE_OUTPUTS.md`, `docs/TELEMETRY.md`,
-`docs/LSP.md`.
+`docs/LSP.md`, `docs/ATTACH.md`.
 
 ### `heph run`
 
@@ -267,7 +268,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `failure` | yes | `{log, out, not_kept, fixes, fixes_not_written}`, as `heph inspect failure`; null unless it failed running |
 | `stage` | yes | on a failed culprit (a target or a file record): the stage of the build that raised it, `eval`, `spec`, `parse`, `link`, `run`, `cache`, `config` or `cli`; null elsewhere |
 | `location` | yes | on a failed culprit: `{file, line, col, stale}`, where in a source file it was raised, `file` workspace-relative, `line` and `col` 1-based, `col` counted in chars; `line` and `col` are both null when it names the file alone (a file that failed as a whole). A `parse` or `link` failure points at the target's declaration: the option that caused it, else the call. `file` can be a `.bzl`/`.star` file, for a target a macro declared. `stale` is true when the file changed since it was evaluated: `line:col` is where the declaration was then, and the text there now may be something else (the message ends `(file changed since evaluation)`). A record written before `stale` existed reads it as false. Null when it names no place, and elsewhere (`docs/FAILURE_OUTPUTS.md`) |
-| `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log`, `credential_source` (one per skipped source of `credential_walk`, in chain order, the same text as that source's `hint`) or `other`, and `text` is not contract. Empty elsewhere |
+| `hints` | yes | on a failed culprit: `[{kind, text}]`, what can be done about it; `kind` is `did_you_mean`, `valid_values`, `declare_tool`, `see_log`, `credential_source` (one per skipped source of `credential_walk`, in chain order, the same text as that source's `hint`), `fresh_invocation_id` (an entrypoint's `--invocation` ID is held by a live invocation: pick a fresh one, or stop the holder) or `other`, and `text` is not contract. Empty elsewhere |
 | `causes` | yes | on a failed culprit: what its `error` rests on, each on one line, in order: an aggregate's members, or the frames under the failure's own diagnostic (a plugin's host-callback failure: what the host said), outermost first, never what failed after the process's exit (a `failure_out` not kept, fixes not written: see `docs/FAILURE_OUTPUTS.md`). Empty elsewhere. A cause's wording is not contract |
 | `truncated` | yes | on a failed culprit: a cap cut something from its record (the message, its causes, a source line); false elsewhere |
 | `log_replaced` | yes | on a failed culprit: a newer failed run filled its failure slot again, so the slot's log is no longer this failure's; false elsewhere |
@@ -276,7 +277,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `credential_walk` | yes | on a failed culprit that needed a credential none of whose sources applies here: `{addr, sources, more}`, that credential's address and its chain's walk as `heph auth explain --json` reports it. `sources` is `[{index, source, chosen, skipped, hint}]` in chain order: `index` from 0, `source` as `heph auth status` names it (`env(TOKEN)`, a workspace path relative), `chosen` false on each (none applies), `skipped` why the source does not apply, `hint` what to do about it. At most 16 sources; `more` counts those left out, past 16 or shed to keep the record within its cap (`truncated` is then true), 0 when none were. The texts are facts a probe states (a variable's name, a path, a program), never a value, and their wording is not contract. Null on every other failure (a source that applied and then failed, a sign-in a human must run) and elsewhere. `error` then names the credential once and holds no walk |
 | `error_is_end` | yes | on a failed culprit: its `error` says how its process ended and nothing else (`exit status 1`; `exit_code` and `timed_out` hold that end, typed), so the text box leaves it out under a header that says it; false elsewhere. Known from where the error was made, never read from its words |
 | `error_without_end` | yes | on a failed culprit whose `error` says how its process ended beside other words (what a wrapper said: a remedy, a refused write-back): those words without the end, on one line, as the text box shows them under its header; null elsewhere. Its wording is not contract |
-| `outputs` | no | its output files, the set `--list-out` prints, narrowed by `--output`. Its tier is *free* (no spec, def or hash is added), but selecting it costs what `--list-out` does: a remote hit's outputs are downloaded, which the default fields never do. That is why it is not a default |
+| `outputs` | no | its output files, the set `--list-out` prints, narrowed by `--output`. Its tier is *free* (no spec, def or hash is added), but selecting it costs what `--list-out` does: a remote hit's outputs are downloaded, which the default fields never do. That is why it is not a default. Null on a record that is neither `ran` nor `cached`, and on an entrypoint's own record (it is never built) |
 | `hashin` | no (built) | its input hash |
 
 How the outcome is decided:
@@ -461,11 +462,91 @@ When the list cannot be printed whole for a reason of its own:
 
 `--shell`, `--cat-out`, `--list-out` and `--raw` all want stdout or the
 terminal, so with `--json`, `--fields` or `--jq` they exit 2 at parse time.
-`--copy-out` and `--output` combine with it. An entrypoint
-(`entrypoint = True`) runs a program on your terminal instead of building, so
-it has no entry to report: `heph run <entrypoint> --json` is refused once the
-selector resolves, before anything runs, naming the target. It is a usage
-error, exit 2, like the flags refused at parse time.
+`--copy-out` and `--output` combine with it.
+
+`--json-out PATH` writes the same document to `PATH` instead, as the run
+goes, one record per line, under the same rules (a list cut short has no
+`]`). `PATH` is opened like a shell's `>`: created, or truncated, before
+anything builds, so pointing it at a workspace file empties that file. A
+relative `PATH` is relative to heph's working directory, as `--copy-out`'s
+is, not to `HEPH_CWD`. A path that cannot be opened (a missing directory, a
+directory) exits 2. stdout, stderr and the display are what they are without
+it, so it combines with `--shell`, `--cat-out`, `--list-out` and `--raw`, and
+the TUI stays on. `--fields` and `--jq` shape the file; `--json` with it exits
+2. When the file cannot be written, the run's own failure (a failed target or
+dependency, an entrypoint's non-zero exit, heph failing to invoke it) keeps
+its exit and the write error is logged; otherwise (the run succeeded, or was
+stopped before an entrypoint's program exited) the write error is the
+command's (exit 1). A write error stops the run itself, and a dependency that
+had failed is still reported, and exits, as it would without `--json-out`.
+
+A run that fails before its first record (a config heph cannot load, say)
+leaves the file empty, or holding a `[` with no `]` when the list had started.
+A client reads "no record, list not closed" as an early failure of heph's
+own, whatever the exit code says, and shows the run's stderr. A usage error
+refused before the file is opened (an unknown flag, an address that does not
+parse; exit 2) leaves `PATH` as it was: give each run a fresh path, or empty
+it first.
+
+An entrypoint (`entrypoint = True`) runs a program on your terminal, which
+owns stdout: `heph run <entrypoint> --json` is refused once the selector
+resolves, before anything runs, naming the target and `--json-out`. It is a
+usage error, exit 2, like the flags refused at parse time. Its JSON goes to a
+file: under `--json-out`, the list holds a `failed` record (`selected: false`)
+for each dependency that failed, then the entrypoint's own record, last:
+`ran` (`exit_code` 0) when its program exited 0; `failed` when it exited
+otherwise (`exit_code`, `error` its end, `error_is_end`, `stage: "run"`) or
+heph failed to invoke it (a culprit record, `root` itself); `skipped` naming
+the failed dependency in `root`; `cancelled` when the run was stopped before
+the program exited. The entrypoint is never built, so its record's `outputs`
+is null, even when `--fields` names it. The list is closed unless the run was
+cancelled. A file with no entrypoint record is an early failure (above), not
+`fresh_invocation_id`. The program's own stdout and stderr are untouched. `--prepare`, below, also has a
+record.
+
+### `heph run --prepare`
+
+`heph run <addr> --invocation <ID> --prepare --json` of an entrypoint builds
+what the run needs, invokes nothing, and prints one `PrepareEntry` record
+(`docs/ENTRYPOINTS.md`). Without `--json`, `--prepare` prints a short
+`key: value` block, which is not a contract. With `--json-out PATH` instead
+of `--json`, the block is printed on stdout and the record written to `PATH`.
+Every field is printed:
+`--fields` names `run`'s own fields, so it is refused with `--prepare`
+(exit 2); `--jq` filters the record as usual.
+
+```json
+{"addr": "//parser:parser_test_debug@test=parses_empty", "invocation": "vsc-7f3a",
+ "sandbox": "/home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a/ws",
+ "endpoints": [{"name": "debug", "protocol": "gdb-remote", "address": "127.0.0.1:41234",
+   "source_map": [{"origin": "relative", "from": "", "to": "/home/me/repo"},
+                  {"origin": "invocation", "from": "/home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a/ws", "to": "/home/me/repo"}],
+   "program": "/home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a/ws/parser/test_bin"}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `addr` | the target's address, with the params it was bound with |
+| `invocation` | the `--invocation` ID |
+| `sandbox` | the workspace directory the run will use inside the invocation sandbox: a plain `<home>/sandbox/…` path on every platform |
+| `endpoints` | one entry per declared endpoint, sorted by name |
+| `endpoints[].name`, `protocol` | as declared. `protocol` is the label a client acts on |
+| `endpoints[].address` | `127.0.0.1:<port>`: the port from `--endpoint`, else the declared default. What the target's `${endpoint:<name>}` renders |
+| `endpoints[].source_map` | always two entries, in this order: `{origin: "relative", from, to}` maps the workspace-relative paths a compiled output carries, and `{origin: "invocation", from, to}` maps the absolute paths an interpreter in the sandbox reports. `to` is the workspace root on this host |
+| `endpoints[].program` | the staged path of the endpoint's `program` dep inside the sandbox; null when the endpoint names none |
+
+The paths are predictions: they exist once the run has staged its inputs,
+which is before the debugger listens. The record is add-only like any other.
+A path that is not UTF-8 cannot be carried: `--prepare --json` then fails
+(exit 1), naming the path; without `--json` it is printed as is.
+
+A failed `--prepare` exits 1, as a failed run does, and with `--json` writes
+nothing to stdout: there is no failure record. Its error text on stderr is
+not a contract. An invocation ID a live run holds (`InvocationInUse`) is
+refused when the run starts without `--prepare`: exit 1, and under
+`--json-out` the entrypoint's record is `failed`, carrying a hint of kind
+`fresh_invocation_id`. A client reads that kind, never the message, and
+retries with a fresh ID (see [`ENTRYPOINTS.md`](ENTRYPOINTS.md#naming-the-sandbox---invocation)).
 
 ### `heph validate`
 
@@ -522,6 +603,28 @@ culprits only: for a target skipped because a dependency failed it prints
 `null` (exit 0), as for one that never failed. The run's own `--json` carries
 the skipped target's `root` and `path`. For a target that does not exist it
 prints `null` and exits 1 (see "An address that does not exist").
+
+### `heph inspect file`
+
+`heph inspect file <path>[:<line>] --json` prints one record, `{file, line,
+rows, skipped, with_entries, explain}`: the targets attached to the file, each
+row's `argv` ready to exec and its `cwd`, why rows are missing (`skipped`,
+each with a typed `reason`), and with `--explain` why each nearby target did
+or did not attach, and the names in the file's directory that are not UTF-8
+(`explain.non_utf8_names`, each invalid byte written `\xNN`; nothing attaches
+to them). Every optional field is present, `null` when unset. No row
+is `rows: []` and exit 0; a path outside the workspace, a directory or a
+missing file prints `null` and exits 1. `docs/ATTACH.md` has every field and
+code.
+
+`heph query` has the same declarations as opt-in fields, outside its default
+set: `doc` (`{title, body}`), `params` (`{name: {default}}`), `attach` (the
+entries as declared) and `endpoints` (`[{name, protocol, port}]`, sorted by
+name):
+
+```
+heph query --fields addr,doc,params -e 'label(test-entrypoint)'
+```
 
 ### `heph query` on a broken source file
 

@@ -153,9 +153,50 @@ pub struct Factors {
     /// link, stdlib included, must be built with it — so it keys the archive
     /// cache exactly like `goos`/`goarch` do.
     pub race: bool,
+    /// The variant's **debug tree**: the build `dlv test` makes. Every compile
+    /// carries exactly `-N -l`, the standard library's included, and every
+    /// link keeps DWARF ([`Self::apply_debug_tree`]). Not a variant field: it is selected by a
+    /// `test_debug`/`xtest_debug` target, and rides the addr as `debug=1` (see
+    /// [`VariantRef::debug`]), so `heph inspect` names why the tree exists.
+    ///
+    /// Applied at variant resolution, so by the time a spec is built
+    /// `gcflags` and `ldflags` already say what the debug build passes; this
+    /// flag only tells the std install, which takes no variant gcflags, to
+    /// compile with `-N -l` as well, and keys the tree apart in [`Self::variant_id`].
+    pub debug: bool,
 }
 
+/// The `go tool compile` flags that disable optimizations (`-N`) and inlining
+/// (`-l`): what `dlv test` passes as `-gcflags=all=-N -l`.
+pub const DEBUG_GCFLAGS: [&str; 2] = ["-N", "-l"];
+
+/// The `go tool link` flags that keep the symbol table (`-s=false`) and DWARF
+/// (`-w=false`), whatever a flag before them said: the linker reads its
+/// arguments with Go's `flag` package, where the last setting of a flag wins.
+/// `-s` is a `flag.Bool`; `-w` a bool-like `flag.Value` whose explicit `false`
+/// also overrides the "`-s` implies `-w`" default (cmd/link/internal/ld/main.go).
+pub const DEBUG_LDFLAGS: [&str; 2] = ["-s=false", "-w=false"];
+
 impl Factors {
+    /// Turn these factors into the variant's debug tree ([`Self::debug`]).
+    ///
+    /// `gcflags` become exactly [`DEBUG_GCFLAGS`]; the variant's own are
+    /// dropped. That is what `dlv test` builds: it passes `-gcflags=all=-N -l`,
+    /// and in `go build` the last matching `-gcflags` replaces earlier ones,
+    /// `GOFLAGS`' included. Replacing also keeps `-l` meaning "inlining off":
+    /// it is a *counted* flag in `cmd/compile`, so a variant's `-l` or `-l=4`
+    /// followed by another `-l` would raise the inlining level instead.
+    ///
+    /// `ldflags` stay the variant's, followed by [`DEBUG_LDFLAGS`], so a
+    /// variant that strips its binaries (`-s`, `-w`) still links a debug test
+    /// binary delve can read.
+    pub fn apply_debug_tree(&mut self) {
+        self.debug = true;
+        self.gcflags = DEBUG_GCFLAGS.map(str::to_string).to_vec();
+        self.ldflags
+            .extend(DEBUG_LDFLAGS.iter().map(|f| (*f).to_string()));
+    }
+
     /// A legible identifier for everything in this variant *except* `goos` and
     /// `goarch`, which callers carry as their own addr args.
     ///
@@ -196,6 +237,9 @@ impl Factors {
         }
         if self.race {
             parts.push("race".to_string());
+        }
+        if self.debug {
+            parts.push("debug".to_string());
         }
         parts.join(",")
     }
@@ -247,6 +291,12 @@ pub struct VariantRef {
     /// stdlib alike — resolves to race-instrumented archives, distinct from the
     /// ordinary ones under the same variant name.
     pub race: bool,
+    /// Debug tree (see [`Factors::debug`]). Part of the coordinate, like
+    /// `race`: a `test_debug` target threads `debug=1` onto its binary's
+    /// address, and from there onto every archive beneath it, standard library
+    /// included, so the tree is built apart from the ordinary one and shared
+    /// by every debug run of the variant.
+    pub debug: bool,
 }
 
 impl VariantRef {
@@ -255,6 +305,7 @@ impl VariantRef {
             name: name.into(),
             pkg: pkg.into(),
             race: false,
+            debug: false,
         }
     }
 
@@ -262,6 +313,20 @@ impl VariantRef {
     pub fn with_race(mut self, race: bool) -> Self {
         self.race = race;
         self
+    }
+
+    /// This coordinate with the debug flag set to `debug`.
+    pub fn with_debug(mut self, debug: bool) -> Self {
+        self.debug = debug;
+        self
+    }
+
+    /// The coordinate whose `_golist` answers this one's: the debug flag
+    /// dropped. `go list` reads no gcflags or ldflags, so the debug tree lists
+    /// its packages through the ordinary tree's `_golist` targets, already
+    /// built by the `:test` it debugs, instead of listing them all again.
+    pub fn listing(&self) -> Self {
+        self.clone().with_debug(false)
     }
 
     /// Encode as addr args `{v, vp}`, plus `race=1` for a race build. `vp` is
@@ -279,7 +344,28 @@ impl VariantRef {
         if self.race {
             args.insert(RACE_ARG.to_string(), "1".to_string());
         }
+        // Like `race`, only when set: an ordinary address is unchanged.
+        if self.debug {
+            args.insert(DEBUG_ARG.to_string(), "1".to_string());
+        }
         args
+    }
+}
+
+/// Addr arg carrying the debug-tree flag down the dependency graph. `debug=1`
+/// is the only accepted value; the key is absent on an ordinary build.
+pub const DEBUG_ARG: &str = "debug";
+
+/// Read the `debug` addr arg. Absent → `false`; `1` → `true`; anything else
+/// is an error, for the reason [`race_from_args`] gives.
+pub fn debug_from_args(args: &BTreeMap<String, String>) -> anyhow::Result<bool> {
+    match args.get(DEBUG_ARG) {
+        None => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(other) => anyhow::bail!(
+            "invalid `{DEBUG_ARG}` addr arg `{other}` (the only accepted value is `1`); \
+             a test under delve is the `test_debug`/`xtest_debug` target"
+        ),
     }
 }
 
@@ -368,6 +454,13 @@ mod tests {
             "race",
             Factors {
                 race: true,
+                ..Default::default()
+            },
+        ));
+        cases.push((
+            "debug",
+            Factors {
+                debug: true,
                 ..Default::default()
             },
         ));
@@ -567,5 +660,23 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(base, racy);
+    }
+
+    /// `debug=1` rides the addr only when set, so an ordinary address, and
+    /// every cache key beneath it, is unchanged.
+    #[test]
+    fn debug_variant_ref_emits_debug_arg_only_when_set() {
+        let plain = VariantRef::new("host", "");
+        assert!(!plain.to_args().contains_key(DEBUG_ARG));
+        let debug = plain.clone().with_debug(true);
+        assert_eq!(
+            debug.to_args().get(DEBUG_ARG).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(debug.listing(), plain, "listing drops the debug flag");
+        assert!(debug_from_args(&debug.to_args()).unwrap());
+        assert!(!debug_from_args(&plain.to_args()).unwrap());
+        let bogus = BTreeMap::from([(DEBUG_ARG.to_string(), "true".to_string())]);
+        assert!(debug_from_args(&bogus).is_err());
     }
 }

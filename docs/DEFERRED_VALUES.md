@@ -136,6 +136,23 @@ there is nothing to remember there either.
 | `${runtime_read://pkg:name}` | as `${read:}`, but kept out of the key — a label; see [Config, label or credential](#config-label-or-credential) | `(not hashed, not staged)` | no |
 | `${src://pkg:name}` | the sandbox path of the producer's single file | `(hashed, staged)` | **no** |
 | `${resource:<pool>}` — any configured pool; in any deferrable field | this run's allotment of the pool, rendered by its unit: `cpu` whole CPUs rounded up, `bytes` and `count` the integer | none | **no** |
+| `${endpoint:<name>}` — a declared endpoint; only in an entrypoint's run fields (`run`, `env` of `exec`/`bash`) | `127.0.0.1:<port>`, from the run's endpoint binding: the port `--endpoint` gave, else the declared default | none | **no** |
+
+**`${endpoint:…}` names no target either**, and is narrower than
+`${resource:}`. heph claims it only for a well-formed endpoint name
+(`[a-z][a-z0-9_]{0,31}`), and claims and **refuses** the spellings only a
+mistyped name takes: `${endpoint:}`, a name over 32 characters, and a
+name-shaped argument with a non-ASCII character (`${endpoint:dëbug}`). Every
+other spelling (`${endpoint:-x}`, `${endpoint:0:3}`, `${endpoint:Debug}`) is
+the shell's and is left as written. A claimed reference is refused when the
+target is linked unless the target is an entrypoint (`entrypoint = True`)
+that declares the name; a build target is never bound to a client. It is
+refused outside the run fields — a dependency's transitive `env`, a
+`template`'s `vars`, `out`, a param's default — and in a credential, whose
+material is shared across invocations while a binding belongs to one. It
+never reaches a hash: the def hash covers the reference text, the port is
+the run's, and an entrypoint is never cached. See
+[`ATTACH.md`](ATTACH.md#endpoints).
 
 **`${resource:…}` names no target**, so it has no `//`, adds no edge and never
 reaches `hashin`: the def hash covers the reference text, and an artifact built
@@ -441,12 +458,11 @@ consumers: the label fields listed under
 
 `http_fetch`'s `url` takes `${read:}` only: `${src:}` names no URL and
 `${resource:}` would make what is fetched depend on the allotment, so both are
-refused at parse. A url with a reference is not an `{arg}` template, so any other
-`{`/`}` in it is refused rather than read either way; it needs `out`, since there
-is no URL to name the file after at parse; and the resolved value gets at run the
-checks a literal url gets at parse (an absolute `http`/`https` URL, and with
-`credentials` the https and no-userinfo rules). A url with no reference renders
-and hashes exactly as before. `heph.gh.release_asset` uses it to fetch a private
+refused at parse, as is any other `${…}` beside the reference (text around it,
+braces included, is text). It needs `out`, since there is no URL to name the
+file after at parse; and the resolved value gets at run the checks a literal url
+gets at parse (an absolute `http`/`https` URL, and with `credentials` the https
+and no-userinfo rules). A url with no reference hashes exactly as before. `heph.gh.release_asset` uses it to fetch a private
 release asset from the API URL a release lookup resolved
 ([GH_RELEASES.md](GH_RELEASES.md)).
 

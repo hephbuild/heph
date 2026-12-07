@@ -101,9 +101,8 @@ const READABLE_MAX: usize = 48;
 /// `..`, never starts with a dot, never differs from another only by case, and
 /// stays far under `NAME_MAX`. Flat: never nested by package.
 ///
-/// Not [`Addr::hash_str`]: that feeds the package, name and arguments into
-/// the hasher back to back with no separator, so `//a:bc` and `//ab:c` get
-/// the same digest. The fields are length-prefixed here.
+/// Not [`Addr::hash_str`]: a 64-bit digest, where this name takes 128 bits.
+/// The fields are length-prefixed the same way.
 pub fn addr_key(addr: &Addr) -> String {
     target_key(addr.package.as_str(), &addr.name, &addr.args)
 }
@@ -3060,6 +3059,7 @@ mod tests {
                 source,
                 ..Default::default()
             }),
+            meta: None,
             provider: provider.to_owned(),
         }))
     }

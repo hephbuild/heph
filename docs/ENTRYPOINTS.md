@@ -197,9 +197,160 @@ it would inherit without the flag too; `--raw` also drops the progress, and hold
 on a terminal as well.
 
 With no TUI, an `approval`-gated target in the closure is refused unless you pass
-`--auto-approve`. An entrypoint has no `--json` form: `heph run --json` of
-one is refused before it runs, since its output is the program's (see
-`docs/JSON_OUTPUT.md`).
+`--auto-approve`. An entrypoint's stdout is the program's, so its JSON never
+goes there: `heph run --json` of one is refused before it runs (exit 2).
+`--json-out PATH` writes it to a file instead, beside the program's own
+output: a record for each dependency that failed, then the entrypoint's own,
+last (see `docs/JSON_OUTPUT.md`). `--prepare`, which runs nothing, has a
+record of its own (below).
+
+### Giving a param: `--param`
+
+An entrypoint can declare params, like any target, and read them in its
+command (`${param:test}` in a `bash` `run`). A script, an agent or an editor
+gives one with `--param KEY=VALUE` instead of writing it into the address:
+
+```python
+# go/BUILD
+target(name = "test_one", driver = "bash", entrypoint = True,
+       params = {"test": heph.core.param()}, attach = ["*_test.go"],
+       run = 'go test -run "^${param:test}$" ./...')
+```
+
+```sh
+heph run --param test=TestParse //go:test_one --raw
+```
+
+That is the same run as `heph run '//go:test_one@test=TestParse'`, with no
+address to build or quote. `--param` binds only the one address being run, and
+is refused with a selection, with a key given twice, and with a key the address
+binds to another value. A value is 1 to 65,536 bytes with no `"`, no control
+or format character, no `${`, and no leading `-`. The full rules are in
+[`CLI.md`](CLI.md#--param).
+
+`test` has no default, so `test_one` is a **family**: `heph run //go:test_one`
+without a value is refused before anything builds, naming the missing param and
+the `--param` that gives it (`FamilyUnbound`; `family_unbound` in `heph run
+--json`'s record). An entrypoint is already never part of a multi-target
+selection; a family that is a build target is skipped by one too, and counted
+in the summary (`N families skipped`).
+
+### Naming the sandbox: `--invocation`
+
+An invocation runs in a fresh sandbox under
+`<home>/sandbox/<pkg>/__invoke/<name>/` (`<name>_<hash>` when the address
+binds params), under a random name. A client that needs the sandbox's path
+before the run starts, such as an editor mapping a debugger's source paths,
+names it instead:
+
+```sh
+heph run //go:test_one --param test=TestParse --invocation vsc-7f3a
+```
+
+The run's sandbox is then `…/__invoke/<name>/id-vsc-7f3a/`, a plain path on
+every platform: an invocation's sandbox never goes through FUSE. The ID is 1
+to 64 characters of `a-z`, `0-9`, `_` and `-`; upper case is refused, so an ID names one directory on a
+case-insensitive volume too. It works on any single entrypoint, and is refused
+with a multi-target selection and on a build target. Like every flag of heph's,
+it goes before `--`: after it, `--invocation` is the program's argument.
+
+An ID names at most one live invocation of a target. A second run with an ID a
+live one holds fails with exit 1 and `InvocationInUse`, naming the holder's pid
+and session: pick a fresh ID. A client uses a new one per session. The ID stays
+held until the sandbox is gone, including the teardown of a run that was
+cancelled, so a rerun at once can be refused for a moment.
+
+How a client tells the failures apart, and what it does about each. It passes
+`--json-out PATH` and reads the entrypoint's record, the file's last, once
+the run exits:
+
+- **Exit 1, and the record is `failed` with a hint of kind
+  `fresh_invocation_id`**: the ID is taken. Retry with a fresh ID.
+- **The file holds no entrypoint record**: heph failed before the run
+  reached the entrypoint (a config it cannot load, say). The file is empty,
+  or a `[` with no `]` when the run was stopped first. This is not
+  `fresh_invocation_id`: show the run's stderr rather than retrying with a
+  fresh ID. A usage error refused before the file is opened (an unknown flag,
+  an address that does not parse; exit 2) leaves `PATH` as it was, so give
+  each run a fresh path, or empty it before the run.
+- **The run exits before its endpoint's port is ready**: the port was taken,
+  or the debugger failed to start. Retry with new ports (`--endpoint`) and a
+  new ID.
+- After a few retries, stop and show the run's log (its stderr) to the user.
+
+The hint's kind is the contract; the stderr text and the record's `error` are
+not. A client without `--json-out` cannot tell `InvocationInUse` from another
+early exit, so it treats the exit like any other early one and retries with a
+fresh ID.
+
+What a killed heph left at `id-<ID>/` is removed by the ID's next run, before it
+starts. Anything else at that path, such as a symlink, a file or a directory
+heph did not make, is refused, never entered or removed: remove it yourself, or
+pick another ID. The per-ID lock file `.id-<ID>.lock` sits beside the
+sandboxes; `heph gc` and the sweeps leave it alone.
+
+### Giving an endpoint a port: `--endpoint`
+
+An entrypoint can declare **endpoints**: a port the program serves a debugger
+on (see [`ATTACH.md`](ATTACH.md#endpoints)). The command reads it as
+`${endpoint:<name>}`, which renders `127.0.0.1:<port>` when the run starts.
+Without a flag the port is the endpoint's declared default. A client gives
+its own with `--endpoint NAME=PORT`, once per endpoint:
+
+```sh
+heph run //parser:parser_test_debug --param test=parses_empty --endpoint debug=41234 --invocation vsc-7f3a
+```
+
+`--endpoint` is refused with a multi-target selection, with a name the target
+does not declare (the error lists the names it does), with a name given twice,
+and when two endpoints would end up on one port, by override or by default.
+The port is plain ASCII decimal, 1 to 65535: no sign, no space, no separator,
+no leading zero. Like `--param`, it goes before `--`.
+
+heph does not bind, probe or proxy the port. The program binds it, and a port
+already in use fails at the program's own bind. When the target starts, heph
+prints one line per endpoint and one for the invocation on stderr:
+
+```text
+endpoint debug (gdb-remote) at 127.0.0.1:41234
+invocation vsc-7f3a in /home/me/.heph/sandbox/parser/__invoke/parser_test_debug_3f9a1c/id-vsc-7f3a
+```
+
+These lines are for people, and for checking what `--prepare` predicted. They
+are not a contract: do not parse them. A client knows the ports and the ID
+because it chose them, and reads paths from `--prepare --json`. If the
+`endpoint … at` line shows an address other than the one `--prepare` printed,
+the run is not the one that was prepared (the flags differ): do not attach
+with the prepared configuration.
+
+### Learning the paths before the run: `--prepare`
+
+A debugger client needs the sandbox path and the program's path before the
+debugger listens. `--prepare` builds everything the run needs, prints them, and
+runs nothing:
+
+```sh
+heph run //parser:parser_test_debug --param test=parses_empty --endpoint debug=41234 --invocation vsc-7f3a --prepare --json
+```
+
+It builds as `heph run` does before it starts the command, so a failed build
+shows here, before any debug session. Then it exits. It creates no invocation
+sandbox, takes no invocation lock, and reads no credential. Progress goes to
+stderr, and the exit codes are `run`'s (0, 1, 130).
+
+`--prepare` requires `--invocation`. It is refused with a multi-target
+selection, with an unbound family, and with `--copy-out`. With `--json`, stdout
+holds one `PrepareEntry` record (see [`JSON_OUTPUT.md`](JSON_OUTPUT.md#heph-run---prepare)).
+Without it, stdout holds a short `key: value` block that is not a contract;
+with `--json-out PATH`, the block is on stdout and the record in `PATH`.
+The record names the invocation, the sandbox's workspace directory (a plain
+`<home>/sandbox/…` path on every platform), and for each declared endpoint its
+protocol, its address, a source map and the staged path of its `program`.
+The paths are predictions: they exist once the run has staged its inputs, which
+is before the debugger listens. Run the same command without `--prepare`
+afterwards; every build step is then a cache hit and the program starts at
+once. When to attach is the protocol label's to say: wait for the port by
+its probe rule (see [`ATTACH.md`](ATTACH.md#protocol-labels)).
 
 ### `heph run` of a build target
 
@@ -261,8 +412,11 @@ heph's exit status does not carry the tool's code or signal, except under
 `N` is the code, or the OS-local signal number; `NAME` is its name (`SIGINT`,
 `SIGTERM`, `SIGKILL`, …), and ` (NAME)` is left out for a signal with no common
 name. A log prefix (`ERROR `) may precede `✗`. A failure of heph's own prints
-its error instead of this line. Without `--raw` there is no machine-readable
-carrier besides it: `heph run --json` of an entrypoint is refused.
+its error instead of this line. Without `--raw`, the machine-readable carrier
+is `--json-out PATH`: the entrypoint's record there holds the tool's
+`exit_code` and its end as `error` (see
+[`JSON_OUTPUT.md`](JSON_OUTPUT.md#heph-run)). `heph run --json` of an
+entrypoint is refused (exit 2): the tool owns stdout.
 
 Before this release the tool's code passed through and a signal death was
 re-raised in every mode (`--raw` still does both), and heph's own failure after

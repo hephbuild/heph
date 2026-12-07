@@ -504,6 +504,14 @@ mod tests {
             "CacheTier" => Derived(crate::commands::run_json::CacheTier::__OUTPUT_SHAPE),
             "RunFailure" => Derived(crate::commands::run_json::RunFailure::__OUTPUT_SHAPE),
             "CredentialWalk" => Derived(crate::commands::run_json::CredentialWalk::__OUTPUT_SHAPE),
+            "PrepareEndpoint" => {
+                Derived(crate::commands::run_json::PrepareEndpoint::__OUTPUT_SHAPE)
+            }
+            "SourceMapEntry" => Derived(crate::commands::run_json::SourceMapEntry::__OUTPUT_SHAPE),
+            "SourceOrigin" => Derived(crate::commands::run_json::SourceOrigin::__OUTPUT_SHAPE),
+            "FamilyUnboundJson" => {
+                Derived(crate::commands::run_json::FamilyUnboundJson::__OUTPUT_SHAPE)
+            }
             "CredentialSource" => {
                 Derived(crate::commands::run_json::CredentialSource::__OUTPUT_SHAPE)
             }
@@ -512,6 +520,20 @@ mod tests {
             }
             "Check" => Derived(crate::commands::validate::Check::__OUTPUT_SHAPE),
             "FixesNotWritten" => Derived(inspect::failure::FixesNotWritten::__OUTPUT_SHAPE),
+            "DocView" => Derived(crate::commands::meta_json::DocView::__OUTPUT_SHAPE),
+            "ParamView" => Derived(crate::commands::meta_json::ParamView::__OUTPUT_SHAPE),
+            "AttachView" => Derived(crate::commands::meta_json::AttachView::__OUTPUT_SHAPE),
+            "EndpointView" => Derived(hplugin::lsp::EndpointView::__OUTPUT_SHAPE),
+            "RowView" => Derived(hplugin::lsp::RowView::__OUTPUT_SHAPE),
+            "RowTarget" => Derived(hplugin::lsp::RowTarget::__OUTPUT_SHAPE),
+            "RowAt" => Derived(hplugin::lsp::RowAt::__OUTPUT_SHAPE),
+            "AtKind" => Derived(hplugin::lsp::AtKind::__OUTPUT_SHAPE),
+            "SkippedRow" => Derived(crate::engine::file_view::SkippedRow::__OUTPUT_SHAPE),
+            "SkipReason" => Derived(crate::engine::file_view::SkipReason::__OUTPUT_SHAPE),
+            "FileExplain" => Derived(crate::engine::file_view::FileExplain::__OUTPUT_SHAPE),
+            "ExplainRow" => Derived(crate::engine::file_view::ExplainRow::__OUTPUT_SHAPE),
+            "ExplainCode" => Derived(crate::engine::file_view::ExplainCode::__OUTPUT_SHAPE),
+            "PatternRow" => Derived(crate::engine::file_view::PatternRow::__OUTPUT_SHAPE),
             // `hcore::events`', which cannot derive `output::Shape` either:
             // its `serde` names.
             "NotWrittenCause" => Hand(&[
@@ -549,6 +571,7 @@ mod tests {
                 ("", "\"declare_tool\""),
                 ("", "\"see_log\""),
                 ("", "\"credential_source\""),
+                ("", "\"fresh_invocation_id\""),
                 ("", "\"other\""),
             ]),
             _ => return None,
@@ -659,10 +682,16 @@ mod tests {
     fn field_lines() -> (BTreeSet<String>, BTreeSet<String>) {
         let mut lines = BTreeSet::new();
         let mut unknown = BTreeSet::new();
-        for (path, leaf) in leaves(&cli_command()) {
-            let Some(fields) = field_table(&leaf) else {
-                continue;
-            };
+        let tables = leaves(&cli_command())
+            .into_iter()
+            .filter_map(|(path, leaf)| Some((path, field_table(&leaf)?)))
+            // A mode whose record is not its command's `--fields` table:
+            // every field is printed.
+            .chain([(
+                "run --prepare".to_string(),
+                <crate::commands::run_json::PrepareEntry as output::Record>::FIELDS,
+            )]);
+        for (path, fields) in tables {
             for f in fields {
                 let mut paths = Vec::new();
                 expand(f.name, f.kind, 0, &mut paths, &mut unknown);
@@ -868,6 +897,9 @@ mod tests {
                 ("credential_walk.sources[].chosen", "bool"),
                 ("credential_walk.sources[].skipped", "string?"),
                 ("credential_walk.sources[].hint", "string"),
+                ("family_unbound", "object?"),
+                ("family_unbound.missing", "[string]"),
+                ("family_unbound.attach", "[string]"),
                 // What failed after the exit, typed (U44), on the slot's
                 // object: `inspect failure`'s own keys below.
                 // Each why is an error chain, a frame per error.

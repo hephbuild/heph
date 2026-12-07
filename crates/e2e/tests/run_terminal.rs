@@ -151,6 +151,10 @@ fn raw_refused_with_shell() {
         arg2: None,
         expr: None,
         dangerously_allow_all: false,
+        param: Vec::new(),
+        invocation: None,
+        endpoint: Vec::new(),
+        prepare: false,
         force: false,
         shell: Some(String::new()),
         cat_out: false,
@@ -162,6 +166,7 @@ fn raw_refused_with_shell() {
         dashboard: Default::default(),
         raw: true,
         out: Default::default(),
+        json_out: None,
         args: Vec::new(),
     };
     let session = Arc::new(SessionSlot::new());

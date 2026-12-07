@@ -111,10 +111,10 @@ target(
     Ok(())
 }
 
-/// The URL templates over the target's addr args, so one target definition serves
-/// every platform — and each renders to its own URL (and its own cache entry).
+/// The URL reads a declared param, so one target definition serves every
+/// platform — and each binds to its own URL (and its own cache entry).
 #[tokio::test]
-async fn test_http_fetch_url_templates_over_addr_args() -> anyhow::Result<()> {
+async fn test_http_fetch_url_reads_a_declared_param() -> anyhow::Result<()> {
     // Two args → two distinct URLs → two requests against the same target def.
     let (url, hits) = serve(SCRIPT, 4);
     let ws = Workspace::new();
@@ -125,8 +125,9 @@ async fn test_http_fetch_url_templates_over_addr_args() -> anyhow::Result<()> {
 target(
     name = "dl",
     driver = "http_fetch",
-    url = "{url}/tool_{{goos}}.sh",
+    url = "{url}/tool_${{param:goos}}.sh",
     executable = True,
+    params = {{"goos": heph.core.param()}},
 )
 "#
         ),

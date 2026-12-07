@@ -957,6 +957,7 @@ impl heph::engine::driver_managed::ManagedDriver for KwBash {
                 ty: hcore::htvalue::signature::ParamType::String,
                 doc: "a field only one engine's driver has".to_string(),
                 required: false,
+                deferred: false,
             });
         }
         schema

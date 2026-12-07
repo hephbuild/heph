@@ -433,6 +433,29 @@ def f() -> None:
         }
     }
 
+    /// `endpoint_builder_typed`, the lint half: `heph.core.endpoint` has a
+    /// typed signature.
+    #[test]
+    fn endpoint_signature_is_typed() {
+        let src = "\
+def f() -> None:
+    ok = heph.core.endpoint(protocol = \"delve\", port = 2345, program = \"//p:bin\")
+    bad_port = heph.core.endpoint(protocol = \"delve\", port = \"2345\")
+    bad_protocol = heph.core.endpoint(protocol = 1, port = 2345)
+";
+        let tmp = ws(&[("pkg/BUILD", src)]);
+        let found = lint_pkg(tmp.path(), "pkg", true);
+        let got = lines(&found);
+        assert_eq!(got.len(), 2, "{got:#?}");
+        for (line, finding) in [3, 4].iter().zip(&got) {
+            assert!(
+                finding.starts_with(&format!("pkg/BUILD:{line}:"))
+                    && finding.contains("type-error"),
+                "{got:#?}"
+            );
+        }
+    }
+
     #[test]
     fn non_owned_findings_discarded() {
         let tmp = ws(&[

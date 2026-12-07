@@ -14,7 +14,7 @@ use hplugin::provider::GetError::NotFound;
 use hplugin::provider::{
     ConfigRequest, ConfigResponse, GetError, GetRequest, GetResponse, ListPackageResponse,
     ListPackagesRequest, ListRequest, ListResponse, ListedFacts, ProbeRequest, ProbeResponse,
-    Provider as EProvider, State, TargetSpec,
+    Provider as EProvider, State, TargetMeta, TargetSpec,
 };
 use hwalk::{CachedWalker, Ignore};
 use once_cell::sync::OnceCell;
@@ -693,7 +693,17 @@ impl EProvider for Provider {
                 // listed No that drops a codegen dep from a `tree_output`
                 // query.
                 .map(|p| {
-                    let mut facts = ListedFacts::default().with_labels(p.labels.iter().cloned());
+                    // The attach hint and family are the meta `get` returns,
+                    // already checked: an empty hint is "no attach entries".
+                    let mut facts = ListedFacts::default()
+                        .with_labels(p.labels.iter().cloned())
+                        .with_attach_hint(
+                            p.meta
+                                .as_deref()
+                                .map(TargetMeta::attach_hint)
+                                .unwrap_or_default(),
+                        )
+                        .with_family(p.meta.as_deref().is_some_and(TargetMeta::is_family));
                     let driver = if p.driver.is_empty() {
                         self.default_driver.as_deref()
                     } else {
@@ -789,8 +799,8 @@ impl EProvider for Provider {
                 } else {
                     p.driver.clone()
                 };
-                return Ok(GetResponse {
-                    target_spec: TargetSpec {
+                return Ok(GetResponse::with_meta(
+                    TargetSpec {
                         addr: req.addr.clone(),
                         driver,
                         config: p.config.clone(),
@@ -799,7 +809,9 @@ impl EProvider for Provider {
                         approval: p.approval.clone(),
                         source: p.site.source.clone(),
                     },
-                });
+                    // Beside the spec, never in it (I1).
+                    p.meta.clone(),
+                ));
             }
 
             // No target of the package has the name, so a check's name is
@@ -814,7 +826,7 @@ impl EProvider for Provider {
                     .check_spec(&req.addr, kind, opts)
                     .await
                     .map_err(GetError::Other)?;
-                return Ok(GetResponse { target_spec });
+                return Ok(GetResponse::new(target_spec));
             }
 
             Err(NotFound)

@@ -1,5 +1,6 @@
 use crate::pluginbuildfile::checks::targets::CheckKind;
 use crate::pluginbuildfile::matrix;
+use crate::pluginbuildfile::meta;
 use crate::pluginbuildfile::provider::{PackageList, Provider};
 use crate::pluginbuildfile::source_index;
 use anyhow::Context;
@@ -13,7 +14,7 @@ use hplugin::diagnostic::Span;
 use hplugin::driver::sandbox::{Dep, Env, EnvValue, Mode, Sandbox, SandboxParts, Tool};
 use hplugin::driver::{DriverSchema, TargetAddr};
 use hplugin::function::{FnArgs, FnCallContext, FunctionRegistry, PluginFn};
-use hplugin::provider::{Approval, CallArgs, Evaluated, ProvenanceFrame, SpecSource};
+use hplugin::provider::{Approval, CallArgs, Evaluated, ProvenanceFrame, SpecSource, TargetMeta};
 use hwalk::{CachedWalker, EntryKind};
 use starlark::any::ProvidesStaticType;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, Module};
@@ -532,12 +533,17 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
         let targets = declared
             .into_iter()
             .map(|dt| -> anyhow::Result<_> {
+                meta::check_param_refs(
+                    &dt.name,
+                    &dt.labels,
+                    &dt.transitive,
+                    !dt.params.is_empty(),
+                )?;
+                if !dt.params.is_empty() {
+                    meta::check_deferrable_refs(&dt.name, &dt.driver, &dt.config, extra.kwargs)?;
+                }
                 validate_target_decl(&dt.name, &dt.labels)?;
-                if let Some(k) = dt
-                    .config
-                    .keys()
-                    .find(|k| TARGET_RESERVED_KEYS.contains(&k.as_str()))
-                {
+                if let Some(k) = dt.config.keys().find(|k| is_target_reserved_key(k)) {
                     anyhow::bail!(
                         "target {:?}: `{k}` is a field of the declaration, not a driver option",
                         dt.name
@@ -545,6 +551,24 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                 }
                 let transitive = sandbox_from(dt.transitive, &pkg)
                     .with_context(|| format!("target {:?} transitive", dt.name))?;
+                // The same check as `target()`'s keywords (I11).
+                let meta = meta::check(
+                    &dt.name,
+                    extra.pkg,
+                    meta::RawMeta {
+                        doc: dt.doc,
+                        params: dt.params,
+                        attach: dt.attach,
+                        endpoints: dt
+                            .endpoints
+                            .into_iter()
+                            .map(|mut e| {
+                                e.program = e.program.map(|p| meta::resolve_program(&p, extra.pkg));
+                                e
+                            })
+                            .collect(),
+                    },
+                )?;
                 Ok(OnTargetPayload {
                     name: dt.name,
                     driver: dt.driver,
@@ -552,6 +576,7 @@ impl<'v> starlark::values::StarlarkValue<'v> for ProviderNativeFn {
                     transitive,
                     approval: dt.approval,
                     config: dt.config,
+                    meta,
                     provenance: Vec::new(),
                     site: DeclSite::default(),
                 })
@@ -616,8 +641,18 @@ fn rust_to_starlark<'v>(heap: starlark::values::Heap<'v>, v: &htvalue::Value) ->
 }
 
 /// The `target()` arguments it consumes itself rather than passing to the
-/// driver as config.
-const TARGET_RESERVED_KEYS: &[&str] = &["name", "driver", "labels", "transitive", "approval"];
+/// driver as config, besides the target's metadata.
+const TARGET_DECL_KEYS: &[&str] = &["name", "driver", "labels", "transitive", "approval"];
+
+/// Whether `key` is a `target()` argument, not a driver option: one of
+/// [`TARGET_DECL_KEYS`], or the target's metadata (`doc`, `params`, `attach`,
+/// `debug`: [`META_KEYS`], carried beside the spec so no driver ever receives
+/// them, I1; the engine refuses a driver that declares one).
+///
+/// [`META_KEYS`]: hplugin::provider::META_KEYS
+fn is_target_reserved_key(key: &str) -> bool {
+    TARGET_DECL_KEYS.contains(&key) || hplugin::provider::META_KEYS.contains(&key)
+}
 
 /// The check a provider_state must pass, whether a BUILD file wrote
 /// `provider_state()` or a plugin function declared it.
@@ -652,6 +687,10 @@ pub(crate) struct OnTargetPayload {
     pub transitive: Sandbox,
     pub approval: Approval,
     pub config: HashMap<String, htvalue::Value>,
+    /// `doc`/`params`/`attach`/`debug`, checked. Returned beside the spec
+    /// (`GetResponse.meta`) and never folded into it, so none of it reaches a
+    /// hash (I1). `None` when the target declares none of them.
+    pub meta: Option<Arc<TargetMeta>>,
     /// Source call sites that produced this target (innermost `target()` call
     /// first). See [`hplugin::provider::ProvenanceFrame`].
     pub provenance: Vec<ProvenanceFrame>,
@@ -775,7 +814,8 @@ pub(crate) fn render_span(root: &Path, span: Option<&starlark::codemap::FileSpan
 }
 
 /// The fields two declarations of one name differ in, as the user wrote them
-/// (`driver`, `config.url`, `labels`, `transitive.deps`, `approval`); empty
+/// (`driver`, `config.url`, `labels`, `transitive.deps`, `approval`, `doc`,
+/// `params`, `attach`, `debug`); empty
 /// when they are identical. Compares the normalized fields that become the
 /// `TargetSpec`, never their `Debug` or serde output (whose map order would make
 /// one file pass one run and fail the next); provenance and site are not part
@@ -795,6 +835,7 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         transitive: transitive_a,
         approval: approval_a,
         config: config_a,
+        meta: meta_a,
         provenance: _,
         site: _,
     } = a;
@@ -805,6 +846,7 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
         transitive: transitive_b,
         approval: approval_b,
         config: config_b,
+        meta: meta_b,
         provenance: _,
         site: _,
     } = b;
@@ -856,6 +898,36 @@ fn diverging_fields(a: &OnTargetPayload, b: &OnTargetPayload) -> Vec<String> {
     } = approval_b;
     if required_a != required_b || notice_a != notice_b {
         out.push("approval".to_string());
+    }
+    // The metadata is part of a declaration even though it never reaches the
+    // spec: two declarations with different docs would make which one a
+    // client shows depend on which was kept.
+    let empty = TargetMeta::default();
+    let TargetMeta {
+        doc: doc_a,
+        params: params_a,
+        attach: attach_a,
+        endpoints: endpoints_a,
+        listed_args: _,
+    } = meta_a.as_deref().unwrap_or(&empty);
+    let TargetMeta {
+        doc: doc_b,
+        params: params_b,
+        attach: attach_b,
+        endpoints: endpoints_b,
+        listed_args: _,
+    } = meta_b.as_deref().unwrap_or(&empty);
+    if doc_a != doc_b {
+        out.push("doc".to_string());
+    }
+    if params_a != params_b {
+        out.push("params".to_string());
+    }
+    if attach_a != attach_b {
+        out.push("attach".to_string());
+    }
+    if endpoints_a != endpoints_b {
+        out.push("endpoints".to_string());
     }
     out
 }
@@ -1204,6 +1276,10 @@ pub(crate) struct Extra<'a> {
     /// macro declarations interleave. One evaluation sees few files.
     /// An `FxHashMap`: every declaration hashes its file's absolute path.
     pub source_file: std::cell::RefCell<rustc_hash::FxHashMap<String, SourceFile>>,
+    /// The registered drivers' `Kwargs` and deferrable fields: `target()`
+    /// refuses a `${param:…}` in a driver option that takes no deferred
+    /// value, at the call (I4).
+    pub kwargs: &'a crate::pluginbuildfile::types::DriverKwargs,
 }
 
 /// A file declarations were made in ([`Extra::source_file`]): its
@@ -1368,6 +1444,7 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
         ty,
         doc: doc.to_string(),
         required,
+        deferred: false,
     };
     vec![
         f("name", ParamType::String, "Target name (required).", true),
@@ -1400,6 +1477,52 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
             "Require explicit approval before executing: `True`, or `{required, notice}` where `notice` lists input groups shown to the user.",
             false,
         ),
+        // The metadata keywords. None of them reaches the driver or any hash.
+        // `heph.core.param()` and `heph.core.attach(...)` values have no
+        // `ParamType`; each is described by the shape of its arguments.
+        f(
+            "doc",
+            ParamType::String,
+            "What the target is for, as a docstring: a title line, a blank line, a body. \
+             Shown by editors and `heph inspect file`; never reaches a hash.",
+            false,
+        ),
+        f(
+            "params",
+            ParamType::map(ParamType::strukt(vec![("default", ParamType::String)])),
+            "The address args the target takes, name to `heph.core.param()` (required) or \
+             `heph.core.param(default = \"…\")`. `${param:<name>}` in a driver option is the \
+             value. A target with a required param is a family: no selection runs it.",
+            false,
+        ),
+        f(
+            "attach",
+            ParamType::list(ParamType::union(vec![
+                ParamType::String,
+                ParamType::strukt(vec![
+                    ("files", ParamType::union(vec![ParamType::String, strs()])),
+                    ("pattern", ParamType::String),
+                    ("bind", ParamType::map(ParamType::String)),
+                    ("line", ParamType::Int),
+                ]),
+            ])),
+            "The source files the target belongs to: package-relative globs, or \
+             `heph.core.attach(files, pattern = …, bind = {…}, line = N)`.",
+            false,
+        ),
+        f(
+            "endpoints",
+            ParamType::map(ParamType::strukt(vec![
+                ("protocol", ParamType::String),
+                ("port", ParamType::Int),
+                ("program", ParamType::String),
+            ])),
+            "What the target serves for a client to connect to (a debugger), name to \
+             `heph.core.endpoint(protocol = …, port = N, program = …)`. `${endpoint:<name>}` \
+             in a driver option is `127.0.0.1:<port>`, the port `--endpoint <name>=P` names \
+             or the default.",
+            false,
+        ),
     ]
 }
 
@@ -1409,8 +1532,10 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
     ///
     /// `name` is required. `driver` selects which driver builds it (falls back to
     /// the provider's `defaultDriver` when omitted). `labels` and `transitive`
-    /// (sandbox `deps`/`tools`/`env`) are recognized; every other keyword argument
-    /// becomes driver-specific config. Returns the target's `//pkg:name` address.
+    /// (sandbox `deps`/`tools`/`env`) are recognized, and so are `doc`,
+    /// `params`, `attach` and `debug`, the target's metadata, which no driver
+    /// receives; every other keyword argument becomes driver-specific config.
+    /// Returns the target's `//pkg:name` address.
     ///
     /// One config key the builtin drivers that run something read:
     /// `resources`, what the target
@@ -1436,6 +1561,9 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
         let mut labels: Vec<String> = vec![];
         let mut transitive: Sandbox = Default::default();
         let mut approval: Approval = Default::default();
+        let mut transitive_raw = htvalue::Value::Null();
+        // Parsed once the name is known, so every error names the target.
+        let mut meta_values: [Option<Value>; 4] = [None; 4];
         let mut config: HashMap<String, htvalue::Value> = HashMap::with_capacity(m.len());
         for (key, value) in m.iter() {
             match key.as_str() {
@@ -1469,20 +1597,39 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
                     }
                 }
                 "transitive" => {
-                    transitive = sandbox_from(starlark_to_rust(value)?, &PkgBuf::from(extra.pkg))
-                        .with_context(|| "transitive")?;
+                    // Parsed after the loop: whether a `${param:…}` in it is
+                    // refused depends on `params`, which may come later.
+                    transitive_raw = starlark_to_rust(value)?;
                 }
                 "approval" => {
                     approval =
                         approval_from(starlark_to_rust(value)?).with_context(|| "approval")?;
                 }
+                "doc" => meta_values[0] = Some(*value),
+                "params" => meta_values[1] = Some(*value),
+                "attach" => meta_values[2] = Some(*value),
+                "endpoints" => meta_values[3] = Some(*value),
                 key => {
                     config.insert(key.to_string(), starlark_to_rust(value)?);
                 }
             }
         }
 
+        let raw_meta = meta::RawMeta::from_values(meta_values, extra.pkg)
+            .with_context(|| format!("target {name:?}"))
+            .map_err(starlark::Error::new_other)?;
+        meta::check_param_refs(&name, &labels, &transitive_raw, !raw_meta.params.is_empty())
+            .map_err(starlark::Error::new_other)?;
+        if !raw_meta.params.is_empty() {
+            meta::check_deferrable_refs(&name, &driver, &config, extra.kwargs)
+                .map_err(starlark::Error::new_other)?;
+        }
         validate_target_decl(&name, &labels).map_err(starlark::Error::new_other)?;
+        if !matches!(transitive_raw, htvalue::Value::Null()) {
+            transitive = sandbox_from(transitive_raw, &PkgBuf::from(extra.pkg))
+                .with_context(|| "transitive")?;
+        }
+        let meta = meta::check(&name, extra.pkg, raw_meta).map_err(starlark::Error::new_other)?;
         // An empty driver is allowed here: the provider resolves it against the
         // configured `defaultDriver` (and errors if neither is set).
 
@@ -1501,6 +1648,7 @@ fn starlark_module(builder: &mut GlobalsBuilder) {
             transitive,
             approval,
             config,
+            meta,
             provenance,
             site: DeclSite::capture(eval, extra, CallArgs::Options),
         };
@@ -1762,6 +1910,54 @@ fn heph_core_module(builder: &mut GlobalsBuilder) {
                 include: include.map(|v| v.get()),
             },
         )
+    }
+
+    /// One of a target's `params`: `heph.core.param()` is required (a target
+    /// with a required param is a family, which no selection runs), and
+    /// `heph.core.param(default = "…")` optional. `${param:<name>}` in a
+    /// driver option is the address's value for it, e.g.
+    /// `params = {"test": heph.core.param()}` and
+    /// `run = ["pytest", "${param:test}"]`, run as `//p:t@test=…`.
+    fn param(#[starlark(require = named)] default: Option<&str>) -> starlark::Result<meta::Param> {
+        Ok(meta::Param {
+            default: default.map(str::to_owned),
+        })
+    }
+
+    /// One of a target's `attach` entries beyond a plain glob. `files` is a
+    /// package-relative path or glob, or a list of them.
+    ///
+    /// - `line = N`: a fixed 1-based line of one file.
+    /// - `pattern = r"…"`: every line of a matching file the regex matches;
+    ///   its one capture group, if any, is the symbol.
+    /// - `bind = {"<param>": "<template>"}`: each match binds the target's
+    ///   params, from `{file}`, `{symbol}`, `{symbols}` (`|re` escapes them).
+    fn attach<'v>(
+        #[starlark(require = pos)] files: Value<'v>,
+        #[starlark(require = named)] pattern: Option<&str>,
+        #[starlark(require = named)] bind: Option<Value<'v>>,
+        #[starlark(require = named)] line: Option<i32>,
+    ) -> starlark::Result<meta::Attach> {
+        meta::attach_from(files, pattern, bind, line).map_err(starlark::Error::new_other)
+    }
+
+    /// One of a target's `endpoints`: what it serves for a client to connect
+    /// to, e.g. `endpoints = {"debug": heph.core.endpoint(protocol = "delve",
+    /// port = 2345)}`. `protocol` is a label heph never reads, which tells a
+    /// client how to attach; `port` the default a run binds when the client
+    /// names none (`--endpoint debug=P`); `program` a dep whose single output
+    /// is the program a client debugs. `${endpoint:debug}` in a driver option
+    /// is `127.0.0.1:<port>`.
+    fn endpoint(
+        #[starlark(require = named)] protocol: &str,
+        #[starlark(require = named)] port: i32,
+        #[starlark(require = named)] program: Option<&str>,
+    ) -> starlark::Result<meta::Endpoint> {
+        Ok(meta::Endpoint {
+            protocol: protocol.to_owned(),
+            port: i64::from(port),
+            program: program.map(str::to_owned),
+        })
     }
 
     /// The number of CPUs available to the process, falling back to 1 when the
@@ -3110,6 +3306,7 @@ fn eval_ast(
             cell: std::cell::RefCell::new(None),
             capture_provenance,
             source_file: std::cell::RefCell::default(),
+            kwargs: &loader.kwargs,
             on_target: {
                 let targets = targets.clone();
                 Box::new(move |p| {
@@ -3177,6 +3374,7 @@ pub(crate) mod tests {
             transitive: Sandbox::default(),
             approval: Approval::default(),
             config: HashMap::new(),
+            meta: None,
             provenance: vec![],
             site: DeclSite::default(),
         }
@@ -3288,12 +3486,14 @@ pub(crate) mod tests {
                     ty: ParamType::String,
                     doc: "Command line to run.".to_string(),
                     required: true,
+                    deferred: false,
                 },
                 hplugin::driver::DriverField {
                     name: "verbose".to_string(),
                     ty: ParamType::Bool,
                     doc: "Echo the command.".to_string(),
                     required: false,
+                    deferred: false,
                 },
             ],
         };
@@ -6336,6 +6536,24 @@ target(name = "use", driver = "d", dep = a)"#,
                 "approval = {\"required\": True, \"notice\": [\"b\"]}",
                 "approval",
             ),
+            ("doc = \"A\"", "doc = \"B\"", "doc"),
+            ("doc = \"A\"", "", "doc"),
+            (
+                "params = {\"x\": heph.core.param()}",
+                "params = {\"x\": heph.core.param(default = \"1\")}",
+                "params",
+            ),
+            ("attach = [\"a.go\"]", "attach = [\"b.go\"]", "attach"),
+            (
+                "attach = [heph.core.attach(\"a.go\", line = 1)]",
+                "attach = [heph.core.attach(\"a.go\", line = 2)]",
+                "attach",
+            ),
+            (
+                "endpoints = {\"debug\": heph.core.endpoint(protocol = \"delve\", port = 1)}",
+                "endpoints = {\"debug\": heph.core.endpoint(protocol = \"delve\", port = 2)}",
+                "endpoints",
+            ),
         ] {
             let e = err(&format!(
                 "target(name = \"t\", driver = \"d\", {a})\ntarget(name = \"t\", driver = \"d\", {b})\n"
@@ -6870,5 +7088,336 @@ target(name = "hand", driver = "exec", transitive = {"deps": {"g": [":sib", "//o
         let typo = Value::Map(HashMap::from([("requred".to_string(), Value::Bool(true))]));
         approval_from(typo.clone()).expect_err("unknown key");
         assert!(!ty.matches(&typo));
+    }
+
+    fn no_declarations() -> FnOutcome {
+        declared(vec![], vec![])
+    }
+
+    /// The four metadata keywords become the target's checked `meta`, and
+    /// none of them reaches its driver config (I1).
+    #[test]
+    fn target_metadata_keywords_parse() {
+        use hplugin::provider::EntryKind;
+        let ok = run_declaring(
+            r##"
+target(name = "plain", driver = "d")
+target(name = "t", driver = "d", entrypoint = True,
+    doc = """# Run test
+
+    One test, uncached.""",
+    params = {"test": heph.core.param(), "port": heph.core.param(default = "5678")},
+    endpoints = {
+        "debug": heph.core.endpoint(protocol = "debugpy", port = 5678, program = ":bin"),
+    },
+    attach = [
+        "migrations/*.sql",
+        heph.core.attach("fixtures.yaml", line = 1),
+        heph.core.attach(["a_test.py", "b_test.py"], pattern = r"^def (test_\w+)\(",
+            bind = {"test": "{file}::{symbol}"}),
+    ],
+)
+"##,
+            no_declarations,
+        )
+        .expect("evaluates");
+        let plain = ok.target("plain").expect("plain");
+        assert!(plain.meta.is_none(), "nothing declared costs one None");
+
+        let t = ok.target("t").expect("t");
+        for k in ["doc", "params", "attach", "endpoints"] {
+            assert!(!t.config.contains_key(k), "{k} is not driver config");
+        }
+        assert!(t.config.contains_key("entrypoint"));
+        let meta = t.meta.as_deref().expect("meta");
+        let doc = meta.doc.as_ref().expect("doc");
+        // Normalized with a warning, never refused (D21).
+        assert_eq!(doc.title().as_ref(), "Run test");
+        assert_eq!(doc.body().as_ref(), "One test, uncached.");
+        let params: Vec<(&str, Option<&str>)> = meta
+            .params
+            .iter()
+            .map(|(n, p)| (n.as_str(), p.default.as_ref().map(|d| d.as_str())))
+            .collect();
+        assert_eq!(params, [("port", Some("5678")), ("test", None)]);
+        assert!(meta.is_family());
+        let [debug] = &meta.endpoints[..] else {
+            panic!("one endpoint: {:?}", meta.endpoints)
+        };
+        assert_eq!(debug.name.as_str(), "debug");
+        assert_eq!(debug.protocol.as_ref(), "debugpy");
+        assert_eq!(debug.port.get(), 5678);
+        // A relative program resolves against the package, as a dep does.
+        assert_eq!(
+            debug.program.as_ref().map(|a| a.format()).as_deref(),
+            Some("//mypkg:bin")
+        );
+        let kinds: Vec<&EntryKind> = meta.attach.iter().map(|e| e.kind()).collect();
+        assert!(matches!(kinds[..], [
+            EntryKind::File,
+            EntryKind::Line(l),
+            EntryKind::Pattern(_)
+        ] if l.get() == 1));
+        assert_eq!(
+            meta.attach_hint(),
+            [
+                "a_test.py",
+                "b_test.py",
+                "fixtures.yaml",
+                "migrations/*.sql"
+            ]
+        );
+
+        // `None` is each keyword left out, as for `labels`.
+        let ok = run_declaring(
+            "target(name = \"t\", driver = \"d\", doc = None, params = None, attach = None, endpoints = None)\n",
+            no_declarations,
+        )
+        .expect("evaluates");
+        assert!(ok.target("t").expect("t").meta.is_none());
+        // An empty doc is none.
+        let ok = run_declaring(
+            "target(name = \"t\", driver = \"d\", doc = \"  \\n \")\n",
+            no_declarations,
+        )
+        .expect("evaluates");
+        assert!(ok.target("t").expect("t").meta.is_none());
+    }
+
+    /// `endpoint_has_no_dial` (ED20): `heph.core.endpoint` takes `protocol`,
+    /// `port` and `program` only; `dial` is an unknown argument.
+    #[test]
+    fn endpoint_has_no_dial() {
+        let err = run_declaring(
+            "target(name = \"t\", driver = \"d\", endpoints = {\"debug\": \
+             heph.core.endpoint(protocol = \"delve\", port = 2345, dial = True)})\n",
+            no_declarations,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("dial is refused"));
+        let chain = format!("{err:#}");
+        assert!(chain.contains("dial"), "{chain}");
+    }
+
+    /// `endpoint_builder_typed`, the evaluation half: `endpoints = {}` is
+    /// none declared, as `params = {}` is; a bool or a string port is refused
+    /// by the builder's `port: int` before any check.
+    #[test]
+    fn endpoint_builder_typed() {
+        let ok = run_declaring(
+            "target(name = \"t\", driver = \"d\", endpoints = {})\n",
+            no_declarations,
+        )
+        .expect("evaluates");
+        assert!(ok.target("t").expect("t").meta.is_none());
+        for port in ["True", "\"2345\"", "2345.0"] {
+            let build = format!(
+                "target(name = \"t\", driver = \"d\", endpoints = {{\"debug\": \
+                 heph.core.endpoint(protocol = \"delve\", port = {port})}})\n"
+            );
+            let chain = format!(
+                "{:#}",
+                run_declaring(&build, no_declarations)
+                    .err()
+                    .unwrap_or_else(|| panic!("port = {port} evaluates"))
+            );
+            assert!(chain.contains("port"), "{port}: {chain}");
+        }
+    }
+
+    /// Each keyword and builder refuses what the one check refuses, with an
+    /// error naming the target.
+    #[test]
+    fn target_metadata_refused() {
+        for (args, want) in [
+            ("doc = 1".to_string(), "doc must be a string"),
+            (r#"params = ["x"]"#.to_string(), "params must be a dict"),
+            (r#"params = {"x": "y"}"#.to_string(), "heph.core.param()"),
+            (
+                r#"params = {"Bad": heph.core.param()}"#.to_string(),
+                "params",
+            ),
+            (
+                r#"params = {"x": heph.core.param(default = "-x")}"#.to_string(),
+                "param `x` default",
+            ),
+            (
+                format!(
+                    "params = {{{}}}",
+                    (0..9)
+                        .map(|i| format!("\"p{i}\": heph.core.param()"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "at most 8",
+            ),
+            (r#"attach = "a.go""#.to_string(), "attach must be a list"),
+            ("attach = [1]".to_string(), "an entry must be a glob"),
+            (r#"attach = ["../a.go"]"#.to_string(), "attach"),
+            (r#"attach = ["a:1"]"#.to_string(), "attach"),
+            (
+                r#"attach = [heph.core.attach("*.go", line = 3)]"#.to_string(),
+                "attach",
+            ),
+            (
+                r#"attach = [heph.core.attach("a.go", line = -1)]"#.to_string(),
+                "1-based",
+            ),
+            (
+                r#"attach = [heph.core.attach("a.go", line = 0)]"#.to_string(),
+                "attach",
+            ),
+            (
+                r#"attach = [heph.core.attach("a.go", pattern = "(a)(b)")]"#.to_string(),
+                "attach",
+            ),
+            (
+                r#"attach = [heph.core.attach("a.go", pattern = "^(x)", bind = {"y": "{symbol}"})]"#
+                    .to_string(),
+                "bind `y` is not a declared param",
+            ),
+            (
+                r#"attach = [heph.core.attach("a.go", bind = 1)]"#.to_string(),
+                "bind",
+            ),
+            (
+                r#"endpoints = {"debug": {"protocol": "delve", "port": 1}}"#.to_string(),
+                "must be `heph.core.endpoint(",
+            ),
+            (
+                r#"endpoints = [heph.core.endpoint(protocol = "delve", port = 1)]"#.to_string(),
+                "endpoints must be a dict",
+            ),
+            (
+                r#"endpoints = {"debug": heph.core.endpoint(protocol = "delve")}"#.to_string(),
+                "port",
+            ),
+            (
+                r#"endpoints = {"debug": heph.core.endpoint(protocol = "DAP!", port = 1)}"#
+                    .to_string(),
+                "protocol",
+            ),
+            (
+                r#"endpoints = {"Debug": heph.core.endpoint(protocol = "delve", port = 1)}"#
+                    .to_string(),
+                "`Debug` is not an endpoint name",
+            ),
+            (
+                r#"endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 0)}"#
+                    .to_string(),
+                "port 0 is not a port",
+            ),
+            (
+                r#"endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 1, program = "a b")}"#
+                    .to_string(),
+                "is not a target address",
+            ),
+        ] {
+            let build = format!("target(name = \"t\", driver = \"d\", {args})\n");
+            let err = run_declaring(&build, no_declarations)
+                .err()
+                .unwrap_or_else(|| panic!("{args} should not evaluate"));
+            let chain = format!("{err:#}");
+            assert!(chain.contains(want), "{args}: want {want:?} in {chain}");
+            assert!(chain.contains("\"t\""), "{args}: names the target: {chain}");
+        }
+    }
+
+    /// `${param:…}` in `labels` is refused with its own message (not the label
+    /// grammar's), and in `transitive` only in a target that declares params.
+    #[test]
+    fn param_ref_outside_config_at_evaluation() {
+        let err = |build: &str| format!("{:#}", run_declaring(build, no_declarations).unwrap_err());
+        let e = err("target(name = \"t\", driver = \"d\", labels = [\"${param:x}\"])\n");
+        assert!(e.contains("references a param"), "{e}");
+        let e = err(
+            "target(name = \"t\", driver = \"d\", params = {\"x\": heph.core.param()}, transitive = {\"env\": {\"A\": \"${param:x}\"}})\n",
+        );
+        assert!(
+            e.contains("transitive") && e.contains("references a param"),
+            "{e}"
+        );
+        // No params: never walked, so bash's `${param:offset}` survives.
+        run_declaring(
+            "target(name = \"t\", driver = \"d\", transitive = {\"env\": {\"A\": \"${param:1}\"}})\n",
+            no_declarations,
+        )
+        .expect("a target without params keeps its text");
+    }
+
+    /// A plugin function's declaration goes through the same check as a
+    /// `target()` call (I11), and may not pass the keywords as driver config.
+    #[test]
+    fn declared_target_metadata_is_checked() {
+        let ok = run_declaring("heph.codegen.rule(name = \"x\")\n", || {
+            declared(
+                vec![DeclaredTarget {
+                    doc: Some("Generate\n\nThe code.".to_string()),
+                    params: vec![("v".to_string(), Some("1".to_string()))],
+                    attach: vec![hplugin::provider::AttachDecl::file("gen.yaml")],
+                    ..exec_target("x")
+                }],
+                vec![],
+            )
+        })
+        .expect("evaluates");
+        let meta = ok
+            .target("x")
+            .and_then(|t| t.meta.as_deref())
+            .expect("meta");
+        assert_eq!(meta.doc.as_ref().expect("doc").title().as_ref(), "Generate");
+        assert!(!meta.is_family());
+
+        for (f, want) in [
+            (
+                (|| {
+                    declared(
+                        vec![DeclaredTarget {
+                            endpoints: vec![hplugin::provider::EndpointDecl {
+                                name: "debug".to_string(),
+                                protocol: "delve".to_string(),
+                                port: 70000,
+                                program: None,
+                            }],
+                            ..exec_target("x")
+                        }],
+                        vec![],
+                    )
+                }) as fn() -> FnOutcome,
+                "port 70000 is not a port",
+            ),
+            (
+                || {
+                    declared(
+                        vec![DeclaredTarget {
+                            labels: vec!["${param:v}".to_string()],
+                            ..exec_target("x")
+                        }],
+                        vec![],
+                    )
+                },
+                "references a param",
+            ),
+            (
+                || {
+                    declared(
+                        vec![DeclaredTarget {
+                            config: [("doc".to_string(), htvalue::Value::String("d".into()))]
+                                .into(),
+                            ..exec_target("x")
+                        }],
+                        vec![],
+                    )
+                },
+                "`doc` is a field of the declaration",
+            ),
+        ] {
+            let e = format!(
+                "{:#}",
+                run_declaring("heph.codegen.rule(name = \"x\")\n", f).unwrap_err()
+            );
+            assert!(e.contains(want), "want {want:?}: {e}");
+            assert!(e.contains("\"x\""), "names the target: {e}");
+        }
     }
 }

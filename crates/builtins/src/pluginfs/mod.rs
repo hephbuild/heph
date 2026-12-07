@@ -334,6 +334,11 @@ impl EProvider for Provider {
         })
     }
 
+    /// [`file_addr`]'s `f`, [`glob_addr`]'s `p` and `e`.
+    fn address_args(&self) -> Vec<String> {
+        ["f", "p", "e"].map(str::to_owned).into()
+    }
+
     fn list<'a>(
         &'a self,
         _req: ListRequest,
@@ -391,6 +396,7 @@ impl EProvider for Provider {
                 .collect();
 
             Ok(GetResponse {
+                meta: None,
                 target_spec: TargetSpec {
                     addr: req.addr,
                     driver: DRIVER_NAME.to_string(),

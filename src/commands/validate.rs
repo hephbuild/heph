@@ -14,7 +14,6 @@ use crate::commands::tool::codegen::gitignore::stale_messages;
 use crate::commands::tool::codegen::status::{self as codegen_status, ItemKind, StatusReport};
 use crate::commands::utils::package_matcher_or_all;
 use crate::engine::error::{CancelledError, MultiError};
-use crate::engine::query::skip_unresolvable;
 use crate::engine::request_state::RequestState;
 use crate::engine::{Discovery, Engine, Gaps, get_root, gitignore};
 use crate::htaddr::Addr;
@@ -394,9 +393,11 @@ impl Validate {
                         // in-context deps — has no graph of its own to link. The
                         // helper rather than a `query_*` stream: the fan-out below
                         // reports *every* failure, and a stream stops at the
-                        // first.
-                        let res = Arc::clone(&engine).get_def(rs.clone(), &addr).await;
-                        let Some(def) = skip_unresolvable(&addr, res)? else {
+                        // first. A family (I2) has no def to link: validate
+                        // binds no params, so it skips one rather than report
+                        // its `FamilyUnbound`.
+                        let Some(def) = Arc::clone(&engine).walk_def(rs.clone(), &addr).await?
+                        else {
                             return Ok(());
                         };
                         Arc::clone(&engine)
@@ -445,8 +446,9 @@ impl Validate {
             } = codegen;
 
             // 4. Every provider lists exactly the facts its targets resolve to,
-            //    and lists only what it resolves. The walks trust a listed No
-            //    and never check it; this does.
+            //    and lists only what it resolves: no listing, with facts or
+            //    without, names a target that refuses its args. The walks
+            //    trust a listed No and skip a refused listing; this checks both.
             let listed_facts_res = Arc::clone(engine)
                 .listed_fact_mismatches(rs.clone(), matcher, discovery.clone())
                 .await

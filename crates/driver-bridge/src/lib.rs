@@ -16,5 +16,6 @@
 pub mod bridge;
 pub mod driver_managed_fuse;
 pub mod fuseconfig;
+pub mod sandbox_paths;
 
 pub use bridge::{FuseSlot, ManagedDriverBridge};

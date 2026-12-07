@@ -17,6 +17,7 @@ mod context;
 pub(crate) mod diagnostics;
 mod handlers;
 mod index;
+mod lens;
 mod lex;
 mod listing;
 mod position;

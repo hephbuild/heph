@@ -335,7 +335,7 @@ fn stdout_write_error_is_reported() {
         .record(&row(0), &never_cancelled)
         .unwrap_err();
     assert!(
-        format!("{err:#}").contains("writing the JSON output to stdout"),
+        format!("{err:#}").contains("writing the JSON output"),
         "{err:#}"
     );
     assert_eq!(
@@ -356,7 +356,7 @@ fn stdout_write_error_is_reported() {
         .list_iter((0..10).map(row), &never_cancelled)
         .unwrap_err();
     assert!(
-        format!("{err:#}").contains("writing the JSON output to stdout"),
+        format!("{err:#}").contains("writing the JSON output"),
         "{err:#}"
     );
 }

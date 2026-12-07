@@ -12,6 +12,10 @@ use std::sync::Arc;
 /// `spec.config`, `spec.addr`, etc. keep working unchanged.
 pub struct EngineTargetSpec {
     pub spec: Arc<TargetSpec>,
+    /// The provider's `GetResponse::meta`, memoized beside the spec and never
+    /// handed to a driver (I1). Not serialized: the spec dump stays what a
+    /// driver sees.
+    pub meta: Option<Arc<hplugin::provider::TargetMeta>>,
     /// Name of the provider that returned `spec` from `Provider::get`. Empty if
     /// the spec was constructed without going through a registered provider
     /// (e.g. some test scaffolding).

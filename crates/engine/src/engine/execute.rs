@@ -146,11 +146,16 @@ impl Engine {
         // Counted once the reservation is actually in hand.
         let _running = crate::engine::diag::RunningPermit::new();
         let allotment = allotment_of(&reservation, |pool| self.pools.unit(pool));
+        let no_endpoints = hplugin::driver::EndpointBinding::default();
         let deferred = Self::render_deferred(
             &def.target,
             &deferred_refs,
             &deferred_reads,
-            Some(&allotment),
+            hplugin::driver::RuntimeValues {
+                allotment: Some(&allotment),
+                // A build binds no endpoint (EP5).
+                endpoints: &no_endpoints,
+            },
         )
         .stage(Boundary::ResolveDeferred, addr)?;
 
@@ -288,6 +293,8 @@ impl Engine {
                             shell,
                             options: crate::engine::driver::RunOptions::default(),
                             allotment: Some(allotment),
+                            // A build binds no endpoint (EP5).
+                            endpoints: hplugin::driver::EndpointBinding::default(),
                             log: live.as_ref().map(|(log, _)| Arc::clone(log)),
                         },
                     )
@@ -675,10 +682,13 @@ impl Engine {
     /// itself and, when FUSE is mounted, the mount-side and backing-side
     /// directories the bridge redirects it to.
     pub(crate) fn sandbox_roots(&self, sandbox_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut roots = vec![sandbox_dir.to_path_buf()];
-        if let Some(rel) = self.fuse_rel(sandbox_dir) {
-            roots.push(self.fuse.lower.join(rel));
-            roots.push(self.fuse.upper.join(rel));
+        let Some(paths) = self.fuse_sandbox_paths(sandbox_dir) else {
+            return vec![sandbox_dir.to_path_buf()];
+        };
+        let mut roots = vec![paths.plain];
+        if let Some(upper) = paths.upper {
+            roots.push(paths.lower);
+            roots.push(upper);
         }
         roots
     }
@@ -686,9 +696,9 @@ impl Engine {
     /// The backing-side directory a run in `sandbox_dir` wrote to, when FUSE
     /// is mounted: what the FUSE bridge's cleanup job removes after a passing
     /// run, and what a failed run's reclaim removes beside the plain one.
+    /// Allocates nothing when FUSE is off.
     pub(crate) fn fuse_upper(&self, sandbox_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-        self.fuse_rel(sandbox_dir)
-            .map(|rel| self.fuse.upper.join(rel))
+        self.fuse_sandbox_paths(sandbox_dir)?.upper
     }
 
     /// Where a kept sandbox's files are on disk, for the failure box: the
@@ -699,11 +709,40 @@ impl Engine {
             .unwrap_or_else(|| sandbox_dir.to_path_buf())
     }
 
-    /// `sandbox_dir` relative to the plain sandbox root, when FUSE is mounted
-    /// and the bridge redirects the run.
-    fn fuse_rel<'a>(&self, sandbox_dir: &'a std::path::Path) -> Option<&'a std::path::Path> {
-        self.fuse.mount.as_ref()?;
-        sandbox_dir.strip_prefix(self.home.join("sandbox")).ok()
+    /// The plain, lower and upper paths of a *build's* sandbox leased at
+    /// `sandbox_dir`: the bridge's own mapping (ED17), redirected only when
+    /// FUSE is mounted; `None` when it is not, before anything is allocated.
+    ///
+    /// Never an invocation's: an invocation never goes through FUSE, on any
+    /// platform (the bridge picks the OS runner for every entrypoint), so its
+    /// paths are the plain ones.
+    fn fuse_sandbox_paths(
+        &self,
+        sandbox_dir: &std::path::Path,
+    ) -> Option<hdriver_bridge::sandbox_paths::SandboxPaths> {
+        let (lower, upper) = self.fuse_dirs()?;
+        let plain_root = self.home.join("sandbox");
+        Some(hdriver_bridge::sandbox_paths::sandbox_paths(
+            sandbox_dir,
+            Some(hdriver_bridge::sandbox_paths::FuseDirs {
+                plain_root: &plain_root,
+                lower,
+                upper,
+            }),
+        ))
+    }
+
+    /// The FUSE mount's lower and upper roots, when it is mounted (or a test
+    /// stood fake ones in with [`set_fake_fuse_dirs`](Self::set_fake_fuse_dirs)).
+    fn fuse_dirs(&self) -> Option<(&std::path::Path, &std::path::Path)> {
+        if self.fuse.mount.is_some() {
+            return Some((&self.fuse.lower, &self.fuse.upper));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((lower, upper)) = &self.fake_fuse_dirs {
+            return Some((lower, upper));
+        }
+        None
     }
 
     /// The one sandbox block every run goes through, a build's
@@ -744,6 +783,7 @@ impl Engine {
             shell,
             options,
             allotment,
+            endpoints,
             log,
         } = run;
         // N6/N9: only an entrypoint's run is ever sent anything but the
@@ -857,6 +897,7 @@ impl Engine {
                     req.deferred = deferred;
                     req.options = options;
                     req.allotment = allotment;
+                    req.endpoints = endpoints;
                     // A plain driver spawns straight from `run`; a managed
                     // one materializes first and its layer fires it.
                     if !driver.managed {
@@ -1348,6 +1389,10 @@ pub(crate) struct SandboxRun {
     /// What the run is told it may use (`RunRequest.allotment`): a build's
     /// reservation, an invocation's full cpu capacity.
     pub allotment: Option<hplugin::driver::Allotment>,
+    /// The ports the client bound for the target's endpoints
+    /// (`RunRequest.endpoints`): an invocation's alone, empty for every build
+    /// (EP5). Never hashed, never kept past the run.
+    pub endpoints: hplugin::driver::EndpointBinding,
     /// The run's live log, for a captured build run: its writers go into
     /// `RunRequest.stdout` / `stderr`, teed with the wrapper's sinks, and the
     /// driver is told `log_capture`. `None` for an invocation, a `--shell`
@@ -1931,6 +1976,7 @@ mod tests {
                 shell: false,
                 options: crate::engine::driver::RunOptions::default(),
                 allotment: None,
+                endpoints: hplugin::driver::EndpointBinding::default(),
                 log: None,
             };
             let _ran = engine

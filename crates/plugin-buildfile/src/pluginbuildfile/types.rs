@@ -256,6 +256,11 @@ impl Kwargs {
 pub(crate) struct DriverKwargs {
     /// Sorted by driver name.
     drivers: Vec<Kwargs>,
+    /// Each registered driver's fields that take deferred values
+    /// ([`DriverField::deferred`](hplugin::driver::DriverField::deferred)), by
+    /// driver name, whether or not it has a `Kwargs`: where `target()` lets a
+    /// `${param:…}` stand (I4). Never in the lint key: no type reads it.
+    deferrable: BTreeMap<String, BTreeSet<String>>,
     /// [`Self::digest`], built on first use.
     digest: OnceLock<String>,
 }
@@ -339,10 +344,30 @@ impl DriverKwargs {
                 }
             })
             .collect();
+        let deferrable = schemas
+            .iter()
+            .map(|(driver, schema)| {
+                let fields = schema
+                    .fields
+                    .iter()
+                    .filter(|f| f.deferred)
+                    .map(|f| f.name.clone())
+                    .collect();
+                (driver.clone(), fields)
+            })
+            .collect();
         Self {
             drivers,
+            deferrable,
             digest: OnceLock::new(),
         }
+    }
+
+    /// The fields of `driver` that take deferred values, or `None` when no
+    /// registered driver has that name (the default driver, resolved after
+    /// evaluation, or a typo the provider reports).
+    pub(crate) fn deferrable(&self, driver: &str) -> Option<&BTreeSet<String>> {
+        self.deferrable.get(driver)
     }
 
     /// No driver, shared: what a loader built without the engine's drivers sees.
@@ -603,6 +628,7 @@ pub(crate) mod tests {
             ty,
             doc: format!("{name}'s doc"),
             required: false,
+            deferred: false,
         };
         let schema = |fields| DriverSchema {
             fields,
@@ -964,6 +990,7 @@ pub(crate) mod tests {
                     ty,
                     doc: String::new(),
                     required: false,
+                    deferred: false,
                 })
                 .collect(),
             accepts_deferred: false,

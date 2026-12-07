@@ -376,7 +376,8 @@ async fn testmain() {
     assert_eq!(
         pin(&GoTestmainDriver, spec).await,
         golden(
-            "cf25fdf5595853ba",
+            // Moved by GO_TESTMAIN_FORMAT_VERSION 4 (D16's check after the run).
+            "2382d7db813fd701",
             13364168438215395042,
             15317576171529450432,
             4012289759480614559

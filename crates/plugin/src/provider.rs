@@ -26,6 +26,13 @@ pub struct ListRequest {
     /// pass [`NoopExecutor`].
     pub executor: Arc<dyn ProviderExecutor>,
 }
+/// A target's `doc`, `params`, `attach` and `endpoints`, carried beside its spec
+/// in [`GetResponse::meta`] and never in a [`ParseRequest`](crate::driver::ParseRequest) (I1).
+/// [`TargetMeta::check`] is the one check every provider's meta goes through (I11).
+pub use hattach::{
+    AttachDecl, AttachEntry, Checked as CheckedMeta, DocWarning, EndpointDecl, EndpointName,
+    EndpointSpec, EntryKind, META_KEYS, MetaDecl, MetaError, ParamDecl, TargetMeta,
+};
 pub use hmodel::htmatcher::ListedFacts;
 
 /// Built with [`ListResponse::addr_only`] or [`ListResponse::with_facts`];
@@ -443,6 +450,25 @@ pub struct GetRequest {
 }
 pub struct GetResponse {
     pub target_spec: TargetSpec,
+    /// The target's `doc`/`params`/`attach`/`debug`, beside the spec so no
+    /// driver ever receives it (I1). `None` for a target that declares none
+    /// of them, which costs no allocation.
+    pub meta: Option<Arc<TargetMeta>>,
+}
+
+impl GetResponse {
+    /// A response with no metadata.
+    pub fn new(target_spec: TargetSpec) -> Self {
+        Self {
+            target_spec,
+            meta: None,
+        }
+    }
+
+    /// A response carrying `meta` beside the spec.
+    pub fn with_meta(target_spec: TargetSpec, meta: Option<Arc<TargetMeta>>) -> Self {
+        Self { target_spec, meta }
+    }
 }
 
 pub struct ProbeRequest {
@@ -576,6 +602,21 @@ pub trait Provider: Send + Sync {
     /// complete and document them. Default: none.
     fn state_schema(&self) -> Option<StateSchema> {
         None
+    }
+
+    /// The address args this provider gives its own targets: the keys that
+    /// name *which* of its targets an address means (plugin-go's `v`, fs's
+    /// `f`), read by its `get` rather than bound by a caller. Read once, when
+    /// the provider is registered.
+    ///
+    /// The engine checks every address against it at `get`, for every
+    /// provider: an arg is accepted only when it is one of these, an arg the
+    /// target is listed with ([`TargetMeta::listed_args`]), or a param the
+    /// target declares. Anything else is refused, typed, naming what is
+    /// accepted. Default: none, so a provider's targets take only their
+    /// params.
+    fn address_args(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Optional, on the error path only: an index of the workspace-relative

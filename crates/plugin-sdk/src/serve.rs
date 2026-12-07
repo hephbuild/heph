@@ -728,6 +728,7 @@ async fn provider_get(
     let body = match provider.get(greq, guard.token()).await {
         Ok(gr) => Body::from(pb::GetResponse {
             target_spec: convert::target_spec_to_pb(&gr.target_spec).into(),
+            meta: gr.meta.as_deref().map(convert::target_meta_to_pb).into(),
             ..Default::default()
         }),
         Err(GetError::NotFound) => Body::from(convert::get_not_found_pb()),
@@ -900,6 +901,23 @@ fn provider_state_schema(label: &SeamLabel, provider: &Arc<dyn Provider>) -> SVe
     }
 }
 
+fn provider_address_args(label: &SeamLabel, provider: &Arc<dyn Provider>) -> SVec<u8> {
+    // Empty SVec == none. A panic answers none too, after logging it: every
+    // address arg of the provider's targets is then refused at `get`, which
+    // says what was refused.
+    match seam_panic::catch(|| provider.address_args()) {
+        Ok(args) if args.is_empty() => SVec::new(),
+        Ok(args) => encode_svec(&pb::StringSet {
+            values: args,
+            ..Default::default()
+        }),
+        Err(msg) => {
+            log_meta_panic(label, "address_args", &msg);
+            SVec::new()
+        }
+    }
+}
+
 /// A plugin's functions as the ABI carries them: one [`NamedFunction`] per
 /// function (its metadata as protobuf `pb::FunctionDef` bytes) and the one
 /// [`DynPluginFunctions`] handle they are all called through — `None` when the
@@ -1008,6 +1026,9 @@ impl StableMeta for StableProviderImpl {
             Some(pb::ProviderMethod::Config) => provider_config(&self.label, &self.provider),
             Some(pb::ProviderMethod::StateSchema) => {
                 provider_state_schema(&self.label, &self.provider)
+            }
+            Some(pb::ProviderMethod::AddressArgs) => {
+                provider_address_args(&self.label, &self.provider)
             }
             // Unknown sync metadatum: empty == "none", never a hard failure.
             _ => SVec::new(),
@@ -2773,6 +2794,170 @@ mod tests {
         }
     }
 
+    /// A provider that lists one family with its facts and answers `get`
+    /// with a meta: `:bad`'s is invalid, as a plugin that builds a
+    /// `TargetMeta` by hand could make it.
+    struct MetaProvider;
+
+    fn meta_fixture() -> hplugin::provider::TargetMeta {
+        use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta};
+        TargetMeta::check(&MetaDecl {
+            doc: Some("Run one test\n\nUncached.".into()),
+            params: vec![("test".into(), None), ("port".into(), Some("1".into()))],
+            attach: vec![AttachDecl {
+                files: vec!["*_test.go".into()],
+                pattern: Some(r"^func (Test\w*)\(".into()),
+                bind: [("test".to_owned(), "^{symbol}$".to_owned())].into(),
+                ..AttachDecl::default()
+            }],
+            endpoints: vec![hplugin::provider::EndpointDecl {
+                name: "debug".into(),
+                protocol: "delve".into(),
+                port: 2345,
+                program: None,
+            }],
+            listed_args: vec!["v".into()],
+        })
+        .expect("valid")
+        .meta
+        .expect("declares something")
+    }
+
+    fn meta_facts() -> hmodel::htmatcher::ListedFacts {
+        hmodel::htmatcher::ListedFacts::default()
+            .with_attach_hint(["*_test.go"])
+            .with_family(true)
+    }
+
+    impl Provider for MetaProvider {
+        fn config(&self, _req: ConfigRequest) -> Result<ConfigResponse> {
+            Ok(ConfigResponse {
+                name: "metap".into(),
+            })
+        }
+        fn list<'a>(
+            &'a self,
+            _req: ListRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<Box<dyn Iterator<Item = Result<ListResponse>> + Send>>,
+        > {
+            Box::pin(async {
+                let items: Vec<Result<ListResponse>> = vec![Ok(ListResponse::with_facts(
+                    hmodel::htaddr::Addr::new(PkgBuf::from("p"), "t".into(), Default::default()),
+                    meta_facts(),
+                ))];
+                Ok(Box::new(items.into_iter()) as Box<_>)
+            })
+        }
+        fn list_packages<'a>(
+            &'a self,
+            _req: ListPackagesRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<Box<dyn Iterator<Item = Result<ListPackageResponse>> + Send>>,
+        > {
+            Box::pin(async { Ok(Box::new(std::iter::empty()) as Box<_>) })
+        }
+        fn get<'a>(
+            &'a self,
+            req: GetRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<'a, std::result::Result<GetResponse, GetError>> {
+            Box::pin(async move {
+                let mut meta = meta_fixture();
+                if req.addr.name == "bad" {
+                    // A param that shares a listed arg's name (I3).
+                    meta.listed_args.insert("test".into());
+                }
+                let spec = hplugin::provider::TargetSpec {
+                    addr: req.addr.clone(),
+                    driver: "exec".into(),
+                    ..Default::default()
+                };
+                Ok(GetResponse::with_meta(spec, Some(Arc::new(meta))))
+            })
+        }
+        fn probe<'a>(
+            &'a self,
+            _req: ProbeRequest,
+            _ct: &'a (dyn Cancellable + Send + Sync),
+        ) -> futures::future::BoxFuture<'a, Result<ProbeResponse>> {
+            Box::pin(async { Ok(ProbeResponse { states: vec![] }) })
+        }
+    }
+
+    fn meta_get(
+        host: &hplugin_stabby::load_stable::StableRemoteProvider,
+        name: &str,
+    ) -> std::result::Result<GetResponse, GetError> {
+        let ct = StdCancellationToken::new();
+        futures::executor::block_on(host.get(
+            GetRequest {
+                request_id: String::new(),
+                addr: hmodel::htaddr::Addr::new(PkgBuf::from("p"), name.into(), Default::default()),
+                states: vec![],
+                executor: Arc::new(hplugin::provider::NoopExecutor),
+            },
+            &ct,
+        ))
+    }
+
+    /// `abi_meta_roundtrip` (0.24.0): a cdylib provider's `get` meta and its
+    /// listed `attach_hint`/`family` facts reach the host through the real
+    /// seam, the meta checked into the same `TargetMeta` the plugin built. (A
+    /// declaring function's metadata crosses in
+    /// `plugin_functions_roundtrip`'s `declare` call.)
+    #[test]
+    fn abi_meta_roundtrip() {
+        let dynp = make_dyn_provider(Arc::new(MetaProvider) as Arc<dyn Provider>);
+        let host =
+            hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, "metap").expect("load");
+        let ct = StdCancellationToken::new();
+        let listed: Vec<ListResponse> = futures::executor::block_on(host.list(
+            ListRequest {
+                request_id: String::new(),
+                package: PkgBuf::from("p"),
+                states: vec![],
+                executor: Arc::new(hplugin::provider::NoopExecutor),
+            },
+            &ct,
+        ))
+        .expect("list")
+        .collect::<Result<_>>()
+        .expect("items");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].facts, meta_facts());
+
+        let got = meta_get(&host, "t").unwrap_or_else(|_| panic!("get t"));
+        assert_eq!(got.meta.as_deref(), Some(&meta_fixture()));
+        assert_eq!(got.target_spec.driver, "exec");
+    }
+
+    /// `abi_invalid_meta_refused` through the seam (I11): a meta the check
+    /// refuses fails the `get` at the host's decode, naming the target.
+    #[test]
+    fn an_invalid_meta_is_refused_at_decode() {
+        let dynp = make_dyn_provider(Arc::new(MetaProvider) as Arc<dyn Provider>);
+        let host =
+            hplugin_stabby::load_stable::StableRemoteProvider::new(dynp, "metap").expect("load");
+        match meta_get(&host, "bad") {
+            Err(GetError::Other(e)) => {
+                let msg = format!("{e:#}");
+                assert!(msg.contains("//p:bad"), "{msg}");
+                assert!(
+                    e.chain()
+                        .any(|c| c.downcast_ref::<hplugin::provider::MetaError>().is_some()),
+                    "{msg}"
+                );
+            }
+            Err(GetError::NotFound) => panic!("refused, not NotFound"),
+            Ok(_) => panic!("an invalid meta must be refused"),
+        }
+    }
+
     /// D2: a `probe` that fails crosses with its diagnostic.
     #[test]
     fn a_probe_error_diagnostic_crosses_the_seam() {
@@ -3292,6 +3477,15 @@ mod tests {
         assert_cycle_crossed(&err, "call_function", &cycle_path());
     }
 
+    fn gen_endpoint() -> hplugin::provider::EndpointDecl {
+        hplugin::provider::EndpointDecl {
+            name: "debug".into(),
+            protocol: "gdb-remote".into(),
+            port: 41234,
+            program: Some("//gen:bin".into()),
+        }
+    }
+
     struct EchoFn;
     #[async_trait::async_trait]
     impl PluginFn for EchoFn {
@@ -3326,6 +3520,10 @@ mod tests {
                         notice: vec!["sec".into()],
                     },
                     config: [("run".to_string(), Value::String("gen".into()))].into(),
+                    doc: Some("Generate\n\nThe codegen step.".into()),
+                    params: vec![("port".into(), Some("41234".into()))],
+                    attach: vec![hplugin::provider::AttachDecl::file("gen.go")],
+                    endpoints: vec![gen_endpoint()],
                 })
                 .declare_state(DeclaredState {
                     provider: "codegen".into(),
@@ -3397,6 +3595,28 @@ mod tests {
                 }],
             })
         }
+        fn address_args(&self) -> Vec<String> {
+            vec!["v".into(), "f".into()]
+        }
+    }
+
+    /// A provider's address args reach the host as it declared them, and a
+    /// provider that declares none answers none.
+    #[test]
+    fn address_args_cross_the_seam() {
+        use hplugin_stabby::load_stable::StableRemoteProvider;
+        let host = StableRemoteProvider::new(
+            make_dyn_plugin_provider("args", Arc::new(FnProvider)),
+            "args",
+        )
+        .expect("load");
+        assert_eq!(host.address_args(), ["v", "f"]);
+        let none = StableRemoteProvider::new(
+            make_dyn_plugin_provider("none", Arc::new(CycleProvider)),
+            "none",
+        )
+        .expect("load");
+        assert!(none.address_args().is_empty());
     }
 
     // The additive-compat contract: a dispatch method id this plugin does not
@@ -4143,6 +4363,12 @@ mod tests {
         assert_eq!(t.config.get("run"), Some(&Value::String("gen".into())));
         assert!(t.approval.required);
         assert_eq!(t.approval.notice, ["sec"]);
+        // The metadata crosses raw (0.24.0), for the host to check with the
+        // BUILD file's own code.
+        assert_eq!(t.doc.as_deref(), Some("Generate\n\nThe codegen step."));
+        assert_eq!(t.params, [("port".to_owned(), Some("41234".to_owned()))]);
+        assert_eq!(t.attach, [hplugin::provider::AttachDecl::file("gen.go")]);
+        assert_eq!(t.endpoints, [gen_endpoint()]);
         // `transitive` crosses unparsed — the host parses it as it parses the
         // `target()` argument, so a declaration can't carry a sandbox a BUILD
         // file could not.
@@ -4809,6 +5035,7 @@ mod tests {
                         ty: ParamType::list(ParamType::String),
                         doc: "Command arguments.".into(),
                         required: true,
+                        deferred: false,
                     }],
                     accepts_deferred: false,
                 }

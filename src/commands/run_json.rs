@@ -27,7 +27,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -210,17 +210,166 @@ pub struct RunEntry {
     /// reports it. Each skipped source's hint is also in `hints`, of kind
     /// `credential_source`. Null elsewhere.
     pub credential_walk: Option<CredentialWalk>,
+    /// On a failed culprit that is a family requested without a value for
+    /// each of its required params: which ones, and where its values come
+    /// from. Null elsewhere.
+    pub family_unbound: Option<FamilyUnboundJson>,
     /// Its output files, the set `--list-out` prints (narrowed by
     /// `--output`). Selecting it costs what `--list-out` does: a remote
     /// hit's outputs are downloaded, which the default fields never do.
     /// Neither a spec, a def nor a hash is added, so its tier is `free`, and
-    /// the download is why it is not a default.
+    /// the download is why it is not a default. Null unless it ran or was
+    /// cached, and on an entrypoint's own record (it is never built).
     #[record(opt_in)]
     #[serde(serialize_with = "opt_paths")]
     pub outputs: Option<Vec<PathBuf>>,
     /// Its input hash.
     #[record(built)]
     pub hashin: Option<String>,
+}
+
+/// `run --json`'s `family_unbound`: a family requested unbound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct FamilyUnboundJson {
+    /// The required params the address binds no value for, in name order.
+    pub missing: Vec<String>,
+    /// The paths and globs its `attach` entries name, sorted: the files to
+    /// ask `heph inspect file` for its values.
+    pub attach: Vec<String>,
+}
+
+/// `heph run <addr> --invocation <ID> --prepare --json`: what a client needs
+/// to attach to the run with the same ID, printed once its closure is built.
+/// The paths are predictions: they exist once that run has staged its
+/// inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Record)]
+pub struct PrepareEntry {
+    /// The target's address, with the params it was bound with.
+    pub addr: Addr,
+    /// The `--invocation` ID.
+    pub invocation: String,
+    /// The workspace directory the run will use inside the invocation
+    /// sandbox: a plain `<home>/sandbox/…` path on every platform.
+    pub sandbox: PathBuf,
+    /// One entry per declared endpoint, sorted by name.
+    pub endpoints: Vec<PrepareEndpoint>,
+}
+
+/// One endpoint of a [`PrepareEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct PrepareEndpoint {
+    /// The endpoint's name, as declared.
+    pub name: String,
+    /// Its protocol label, as declared: what a client acts on.
+    pub protocol: String,
+    /// `127.0.0.1:<port>`: what the target's `${endpoint:<name>}` renders.
+    pub address: String,
+    /// Always two entries, `relative` then `invocation`.
+    pub source_map: Vec<SourceMapEntry>,
+    /// The staged path of the endpoint's `program` dep inside the sandbox;
+    /// null when it names none.
+    pub program: Option<PathBuf>,
+}
+
+/// One entry of [`PrepareEndpoint::source_map`]: a path prefix `from` a
+/// debuggee reports, and the host path `to` it stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct SourceMapEntry {
+    /// Which paths it maps.
+    pub origin: SourceOrigin,
+    /// The prefix the debuggee reports.
+    pub from: PathBuf,
+    /// The workspace root on this host.
+    pub to: PathBuf,
+}
+
+/// What a [`SourceMapEntry`] maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceOrigin {
+    /// The workspace-relative paths a compiled output's debug info carries.
+    Relative,
+    /// The absolute paths an interpreter running in the sandbox reports.
+    Invocation,
+}
+
+impl PrepareEntry {
+    /// The record of `prepared`, for the workspace at `root`.
+    pub fn new(addr: Addr, prepared: crate::engine::PreparedInvocation, root: &Path) -> Self {
+        let crate::engine::PreparedInvocation {
+            invocation,
+            sandbox_ws,
+            endpoints,
+            ..
+        } = prepared;
+        let endpoints = endpoints
+            .into_iter()
+            .map(|e| PrepareEndpoint {
+                name: e.bound.name,
+                protocol: e.bound.protocol,
+                address: e.bound.address,
+                source_map: vec![
+                    SourceMapEntry {
+                        origin: SourceOrigin::Relative,
+                        from: PathBuf::new(),
+                        to: root.to_path_buf(),
+                    },
+                    SourceMapEntry {
+                        origin: SourceOrigin::Invocation,
+                        from: sandbox_ws.clone(),
+                        to: root.to_path_buf(),
+                    },
+                ],
+                program: e.program,
+            })
+            .collect();
+        Self {
+            addr,
+            invocation: invocation.to_string(),
+            sandbox: sandbox_ws,
+            endpoints,
+        }
+    }
+
+    /// Refuses a record JSON cannot carry: a path that is not UTF-8 (a
+    /// workspace or `HOME` under such a directory), named, rather than
+    /// serde's error with no path or a lossy string a client would act on.
+    pub fn ensure_utf8(&self) -> anyhow::Result<()> {
+        let paths =
+            std::iter::once(self.sandbox.as_path()).chain(self.endpoints.iter().flat_map(|e| {
+                e.source_map
+                    .iter()
+                    .flat_map(|m| [m.from.as_path(), m.to.as_path()])
+                    .chain(e.program.as_deref())
+            }));
+        for p in paths {
+            if p.to_str().is_none() {
+                anyhow::bail!(
+                    "--prepare --json: the path {} is not UTF-8, which JSON cannot carry; \
+                     run from a workspace and HOME whose paths are UTF-8, or drop --json",
+                    p.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The `key: value` block `--prepare` prints without `--json`: for
+    /// people, not a contract.
+    pub fn text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        _ = writeln!(out, "addr: {}", self.addr.format());
+        _ = writeln!(out, "invocation: {}", self.invocation);
+        _ = writeln!(out, "sandbox: {}", self.sandbox.display());
+        for e in &self.endpoints {
+            _ = writeln!(out, "endpoint {}: {} {}", e.name, e.protocol, e.address);
+            if let Some(p) = &e.program {
+                _ = writeln!(out, "endpoint {} program: {}", e.name, p.display());
+            }
+        }
+        out
+    }
 }
 
 /// A credential none of whose sources applies here: its chain, one step per
@@ -354,6 +503,10 @@ struct Fold {
     /// Skipped records, written at request end.
     held: Vec<Held>,
     matched_complete: bool,
+    /// One entrypoint's run ([`collect_invocation`]): nothing is selected
+    /// but the entrypoint, whose record is written last, so a `Matched`
+    /// (the closure it builds announces its deps) selects nothing.
+    invocation: bool,
     /// A target ended `cancelled`: the run stopped it before it finished (a
     /// cancel, or `--fail-fast` after a failure), so the list is not whole
     /// however many records it has (RUN-24, JSON_OUTPUT.md).
@@ -394,6 +547,7 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         error_without_end: None,
         boundary: None,
         credential_walk: None,
+        family_unbound: None,
         outputs: None,
         hashin: None,
     }
@@ -454,6 +608,10 @@ impl Fold {
             .credential_walk
             .as_ref()
             .map(|w| CredentialWalk::of(w, |s| self.line(s)));
+        entry.family_unbound = rec.family_unbound.as_ref().map(|f| FamilyUnboundJson {
+            missing: f.missing.clone(),
+            attach: f.attach.iter().map(|a| self.line(a)).collect(),
+        });
         // What failed after the exit, typed: held in `failure` until
         // `complete` adds the slot's parts to it.
         let (not_kept, fixes_not_written) =
@@ -472,6 +630,7 @@ impl Fold {
     /// Fold one event; the entries it completes, in order.
     fn on_event(&mut self, ev: &BuildEvent, culprits: &dyn Culprits) -> Vec<RunEntry> {
         match &ev.kind {
+            BuildEventKind::Matched { .. } if self.invocation => Vec::new(),
             BuildEventKind::Matched { addrs, complete } => {
                 let mut ready = Vec::new();
                 for addr in addrs {
@@ -808,6 +967,84 @@ impl Fold {
     fn whole(&self) -> bool {
         self.matched_complete && self.pending.is_empty() && !self.cut
     }
+
+    /// The entrypoint `addr`'s own record ([`collect_invocation`]): `ran`
+    /// when its tool exited 0; `failed` when it exited otherwise, or heph
+    /// failed to invoke it; `skipped` when a dependency failed (its culprit,
+    /// read from the request's failures, which its end has not taken yet);
+    /// `cancelled` when the run was stopped before the tool exited.
+    fn invocation_entry(&self, rs: &RequestState, addr: &Addr, invoked: &Invoked) -> RunEntry {
+        use crate::engine::InvokeOutcome;
+        use hcore::process::Exit;
+        let me = addr.format();
+        let mut entry = blank(Some(addr.clone()), Outcome::Failed);
+        entry.selected = true;
+        let e = match &invoked.outcome {
+            Ok(InvokeOutcome::Exited(Exit::Code(0))) => {
+                entry.outcome = Outcome::Ran;
+                entry.exit_code = Some(0);
+                return entry;
+            }
+            // The tool's own status: its end, said as the stderr line says it.
+            Ok(InvokeOutcome::Exited(exit)) => {
+                entry.exit_code = match *exit {
+                    Exit::Code(c) => Some(c),
+                    Exit::Signal(_) => None,
+                };
+                entry.error = Some(self.line(&exit.tool_end()));
+                entry.error_is_end = true;
+                entry.stage = Some(Stage::Run);
+                entry.root = Some(me.clone());
+                entry.path = Some(vec![me]);
+                return entry;
+            }
+            _ if invoked.is_cancelled() => {
+                entry.outcome = Outcome::Cancelled;
+                return entry;
+            }
+            Ok(InvokeOutcome::Failed(e)) | Err(e) => e,
+            Ok(other) => {
+                entry.error = Some(self.line(&format!("unknown invocation outcome {other:?}")));
+                entry.root = Some(me.clone());
+                entry.path = Some(vec![me]);
+                return entry;
+            }
+        };
+        let text = format!("{e:#}");
+        // Itself a recorded culprit: its record's facts.
+        if let Some(f) = rs.get_culprit_failure(&Culprit::Target(addr.clone())) {
+            entry.root = Some(me.clone());
+            entry.path = Some(vec![me]);
+            self.culprit_facts(&mut entry, Some(&f.record), Some(&text));
+            return entry;
+        }
+        // A dependency failed: skipped, naming its nearest culprit.
+        let failures = rs.failures_unpathed();
+        if let Some(first) = failures.first() {
+            entry.outcome = Outcome::Skipped;
+            let report = rs.skipped_report(failures.iter().map(|f| &**f), std::iter::once(addr));
+            match report.get(addr) {
+                Some(rec) => fill_skipped(&mut entry, rec),
+                // Not in the graph the pass walks: the first culprit.
+                None => {
+                    let of = first.addr.format();
+                    match first.culprit() {
+                        Culprit::File(f) => entry.root_file = Some(f.to_string()),
+                        Culprit::Target(_) => entry.root = Some(of.clone()),
+                    }
+                    entry.path = Some(if of == me { vec![me] } else { vec![me, of] });
+                    entry.more = Some(u64::try_from(failures.len() - 1).unwrap_or(u64::MAX));
+                }
+            }
+            return entry;
+        }
+        // heph's own failure to invoke it (an ID in use, a refused arg).
+        let rec = crate::engine::invocation_failure_record(rs, addr, e);
+        entry.root = Some(me);
+        entry.path = Some(rec.path.clone());
+        self.culprit_facts(&mut entry, Some(&rec), Some(&text));
+        entry
+    }
 }
 
 /// [`Fold::finish`]'s entries, in order: each skipped record's `path` is
@@ -833,18 +1070,7 @@ impl Iterator for Finish {
         self.paths += 1;
         let mut entry = h.entry;
         match addr.as_ref().and_then(|a| self.report.get(a)) {
-            Some(rec) => {
-                match rec.root {
-                    Culprit::Target(a) => entry.root = Some(a.format()),
-                    Culprit::File(f) => entry.root_file = Some(f.to_string()),
-                }
-                // Elided by the text's rule (U23): a skipped record's path
-                // can be as deep as the graph, once per skipped target.
-                let (head, hidden, tail) = crate::tui::failure_rows::path_elision(&rec.path);
-                entry.path = Some(head.iter().chain(tail).map(Addr::format).collect());
-                entry.path_elided = (hidden > 0).then(|| u64::try_from(hidden).unwrap_or(u64::MAX));
-                entry.more = Some(u64::try_from(rec.more).unwrap_or(u64::MAX));
-            }
+            Some(rec) => fill_skipped(&mut entry, rec),
             // Not in the graph the pass walks: what the end named.
             None => {
                 let me = entry.addr.as_ref().map(Addr::format).unwrap_or_default();
@@ -871,6 +1097,21 @@ impl Iterator for Finish {
 
 impl ExactSizeIterator for Finish {}
 
+/// A skipped record's `root` or `root_file`, `path` and `more`, from its
+/// line in the request-end pass.
+fn fill_skipped(entry: &mut RunEntry, rec: crate::engine::request_state::SkippedRecord) {
+    match rec.root {
+        Culprit::Target(a) => entry.root = Some(a.format()),
+        Culprit::File(f) => entry.root_file = Some(f.to_string()),
+    }
+    // Elided by the text's rule (U23): a skipped record's path can be as
+    // deep as the graph, once per skipped target.
+    let (head, hidden, tail) = crate::tui::failure_rows::path_elision(&rec.path);
+    entry.path = Some(head.iter().chain(tail).map(Addr::format).collect());
+    entry.path_elided = (hidden > 0).then(|| u64::try_from(hidden).unwrap_or(u64::MAX));
+    entry.more = Some(u64::try_from(rec.more).unwrap_or(u64::MAX));
+}
+
 /// What the fold needs to fill the fields an event does not carry.
 pub struct Sources<'a> {
     pub engine: &'a Arc<Engine>,
@@ -884,15 +1125,19 @@ pub struct Sources<'a> {
 
 impl Sources<'_> {
     /// The fields of `entry` that read something beyond the event, each only
-    /// when it is printed (I4).
-    async fn complete(&self, entry: &mut RunEntry) -> anyhow::Result<()> {
+    /// when it is printed (I4). `built` is false for an invocation's records
+    /// ([`collect_invocation`]): the only one that ends `ran` is the
+    /// entrypoint's own, which is never built, so it has no outputs to list
+    /// (`outputs` stays null) and reading them would refuse it.
+    async fn complete(&self, entry: &mut RunEntry, built: bool) -> anyhow::Result<()> {
         // A file's record has no target to read anything of (its failure
         // slot is PR 4's).
         let Some(addr) = entry.addr.clone() else {
             return Ok(());
         };
         let failed = entry.outcome == Outcome::Failed;
-        let wants_outputs = matches!(entry.outcome, Outcome::Ran | Outcome::Cached)
+        let wants_outputs = built
+            && matches!(entry.outcome, Outcome::Ran | Outcome::Cached)
             && self.out.wants(RunEntry::OUTPUTS);
         let wants_hashin = self.out.wants(RunEntry::HASHIN);
         if !(failed && self.out.wants(RunEntry::FAILURE)) && !wants_outputs && !wants_hashin {
@@ -999,6 +1244,21 @@ impl<T> Collected<T> {
     }
 }
 
+/// The document's own error: the write error, else the field error. When
+/// both happened, the field error is logged rather than dropped.
+pub fn doc_error(
+    write_error: Option<anyhow::Error>,
+    field_error: Option<anyhow::Error>,
+) -> Option<anyhow::Error> {
+    match (write_error, field_error) {
+        (Some(w), Some(f)) => {
+            tracing::error!(error = %format!("{f:#}"), "reading a --json entry's fields");
+            Some(w)
+        }
+        (w, f) => w.or(f),
+    }
+}
+
 /// The command's result once `finalized` (what `finalize` made of the
 /// build, its failures already rendered) is known.
 ///
@@ -1017,14 +1277,7 @@ pub fn exit(
     if stopped {
         return Ok(());
     }
-    let doc = match (write_error, field_error) {
-        (Some(w), Some(f)) => {
-            tracing::error!(error = %format!("{f:#}"), "reading a --json entry's fields");
-            Some(w)
-        }
-        (w, f) => w.or(f),
-    };
-    let Some(doc) = doc else {
+    let Some(doc) = doc_error(write_error, field_error) else {
         return finalized;
     };
     match finalized {
@@ -1057,6 +1310,145 @@ pub fn exit(
 /// winds down and the fold keeps forwarding.
 pub async fn collect<T, W: Write>(
     run: impl Future<Output = anyhow::Result<T>>,
+    events: EventReceiver,
+    forward: Option<EventSender>,
+    src: &Sources<'_>,
+    list: &mut output::ListWriter<'_, RunEntry, W>,
+) -> Collected<T> {
+    let fold = Fold::new(
+        Redact::heph_home(&src.engine.home),
+        src.rs
+            .workspace_root()
+            .as_deref()
+            .map(WorkspaceRel::workspace)
+            .unwrap_or_default(),
+    );
+    collect_with(run, fold, |_, _| None, events, forward, src, list).await
+}
+
+/// How an entrypoint's run ended, before it is rendered: what
+/// [`collect_invocation`] reads its record from.
+#[derive(Debug)]
+pub struct Invoked {
+    /// What `Engine::invoke` returned.
+    pub outcome: anyhow::Result<crate::engine::InvokeOutcome>,
+    /// The request was cancelled as of the tool's exit (or of the run's
+    /// end, when no tool exited).
+    pub cancelled: bool,
+}
+
+impl Invoked {
+    /// It ended cancelled: a Ctrl-C (TERM, HUP) before the tool exited.
+    pub fn is_cancelled(&self) -> bool {
+        match &self.outcome {
+            Ok(crate::engine::InvokeOutcome::Exited(_)) => false,
+            Ok(crate::engine::InvokeOutcome::Failed(e)) | Err(e) => {
+                self.cancelled || crate::commands::errors::is_cancelled(e)
+            }
+            Ok(_) => self.cancelled,
+        }
+    }
+}
+
+/// [`collect`] for one entrypoint, `addr` (`run --json-out`): nothing is
+/// matched, so the fold starts with its matched set complete. A dependency
+/// that fails is written as a culprit, `selected: false`; every other
+/// dependency has no record. Once the run returned and every event is
+/// folded, the entrypoint's own record is written, last, from how it ended
+/// and the request's failures, which are still recorded: the run is the
+/// invocation only, rendering its end comes after.
+pub async fn collect_invocation<W: Write>(
+    run: impl Future<Output = anyhow::Result<Invoked>>,
+    addr: &Addr,
+    events: EventReceiver,
+    forward: Option<EventSender>,
+    src: &Sources<'_>,
+    list: &mut output::ListWriter<'_, RunEntry, W>,
+) -> Collected<Invoked> {
+    let mut fold = Fold::new(
+        Redact::heph_home(&src.engine.home),
+        src.rs
+            .workspace_root()
+            .as_deref()
+            .map(WorkspaceRel::workspace)
+            .unwrap_or_default(),
+    );
+    fold.matched_complete = true;
+    fold.invocation = true;
+    let start = std::time::Instant::now();
+    let last = |res: &anyhow::Result<Invoked>, fold: &Fold| {
+        let invoked = res.as_ref().ok()?;
+        let mut entry = fold.invocation_entry(src.rs, addr, invoked);
+        entry.duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some(entry)
+    };
+    collect_with(run, fold, last, events, forward, src, list).await
+}
+
+impl Collected<Invoked> {
+    /// Whether the list of a [`collect_invocation`] may be closed: the
+    /// invocation was not cancelled and every entry was written. Nothing is
+    /// matched, so the entrypoint's own record, written last, makes it whole.
+    pub fn invocation_may_close(&self) -> bool {
+        self.res.as_ref().is_ok_and(|i| !i.is_cancelled())
+            && self.write_error.is_none()
+            && self.field_error.is_none()
+    }
+}
+
+/// The document's own end under `--json-out` of an entrypoint, once `ended`
+/// (how the invocation ended, rendered) is known. A document that could not
+/// be written (`doc`) is the command's error when the tool succeeded or the
+/// run was cancelled; any other failure, the tool's own status included,
+/// keeps its exit, and the document's error is logged.
+///
+/// A failed dependency ([`FailedTargets`](crate::commands::errors::FailedTargets)
+/// in the failure) is kept even when the run reads as cancelled: the write
+/// error cancels the request itself, and that cancellation must not take
+/// the dependency's box with it. It is handed out bare, as the build path
+/// ([`exit`]) hands out its own, so it is reported, and exits, as it would
+/// have without `--json-out`: 1, or 130 when the user stopped the run too.
+pub fn invocation_exit(
+    doc: Option<anyhow::Error>,
+    ended: anyhow::Result<Option<hcore::process::Exit>>,
+) -> anyhow::Result<Option<hcore::process::Exit>> {
+    let Some(doc) = doc else {
+        return ended;
+    };
+    use crate::commands::run::InvokeFailed;
+    let dep_failed = matches!(&ended, Err(e) if e.downcast_ref::<InvokeFailed>().is_some_and(|f| {
+        crate::hmemoizer::downcast_chain_ref::<crate::commands::errors::FailedTargets>(&f.error)
+            .is_some()
+    }));
+    if dep_failed {
+        tracing::error!(error = %format!("{doc:#}"), "writing the --json-out document");
+        return ended.map_err(|e| match e.downcast::<InvokeFailed>() {
+            Ok(f) => f.error,
+            Err(e) => e,
+        });
+    }
+    let keeps = match &ended {
+        Ok(Some(exit)) => *exit != hcore::process::Exit::Code(0),
+        // `None` is a cancellation `finalize` swallowed.
+        Ok(None) => false,
+        Err(e) => !e
+            .downcast_ref::<InvokeFailed>()
+            .is_some_and(|f| f.code == crate::commands::run::EXIT_CANCELLED),
+    };
+    if keeps {
+        tracing::error!(error = %format!("{doc:#}"), "writing the --json-out document");
+        ended
+    } else {
+        Err(doc)
+    }
+}
+
+/// [`collect`] over `fold`; `last` is the record written once the run
+/// returned and every event is folded, after the request-end records.
+async fn collect_with<T, W: Write>(
+    run: impl Future<Output = anyhow::Result<T>>,
+    mut fold: Fold,
+    last: impl FnOnce(&anyhow::Result<T>, &Fold) -> Option<RunEntry>,
     mut events: EventReceiver,
     forward: Option<EventSender>,
     src: &Sources<'_>,
@@ -1072,15 +1464,10 @@ pub async fn collect<T, W: Write>(
         }
         res
     };
-    let mut fold = Fold::new(
-        Redact::heph_home(&src.engine.home),
-        src.rs
-            .workspace_root()
-            .as_deref()
-            .map(WorkspaceRel::workspace)
-            .unwrap_or_default(),
-    );
-    let mut w = Written::default();
+    let mut w = Written {
+        built: !fold.invocation,
+        ..Written::default()
+    };
     let folding = async {
         let mut finished = false;
         loop {
@@ -1110,13 +1497,18 @@ pub async fn collect<T, W: Write>(
                 drop(tx.send(ev));
             }
         }
-        // Every event the run emitted is folded: what only the request's
-        // end can say (the skipped records' root, path and more).
-        if w.open() {
-            w.write(fold.finish(src.rs), src, list).await;
-        }
     };
     let (res, ()) = tokio::join!(run, folding);
+    // Every event the run emitted is folded: what only the request's end
+    // can say (the skipped records' root, path and more), then `last`.
+    if w.open() {
+        w.write(fold.finish(src.rs), src, list).await;
+    }
+    if w.open()
+        && let Some(entry) = last(&res, &fold)
+    {
+        w.write([entry], src, list).await;
+    }
     Collected {
         res,
         events,
@@ -1130,6 +1522,9 @@ pub async fn collect<T, W: Write>(
 /// What writing the entries has come to.
 #[derive(Default)]
 struct Written {
+    /// The records are of built targets, whose outputs can be read: false
+    /// for an invocation's ([`Sources::complete`]).
+    built: bool,
     stopped: bool,
     write_error: Option<anyhow::Error>,
     field_error: Option<anyhow::Error>,
@@ -1152,7 +1547,7 @@ impl Written {
         for mut entry in entries {
             // An entry whose fields cannot be read is not written, and the
             // list stays open (D10); the build goes on.
-            if let Err(e) = src.complete(&mut entry).await {
+            if let Err(e) = src.complete(&mut entry, self.built).await {
                 if self.field_error.is_none() {
                     self.field_error = Some(e);
                 }
@@ -1369,6 +1764,10 @@ mod tests {
                     hint: "set TOKEN".to_string(),
                 }],
                 more: 0,
+            }),
+            family_unbound: Some(FamilyUnboundJson {
+                missing: vec!["test".to_string()],
+                attach: vec!["a_test.go".to_string()],
             }),
             outputs: Some(vec![PathBuf::from("o.txt")]),
             hashin: Some("h".to_string()),
@@ -2361,5 +2760,285 @@ mod tests {
         let (b, a) = (text.find("//p:b\""), text.find("\"//p:a\""));
         assert!(b.is_some() && b < a, "{text}");
         assert!(text.contains("\"skipped\""), "{text}");
+    }
+
+    /// `--prepare --json` refuses a path JSON cannot carry, naming it, in
+    /// any of the record's path fields; a UTF-8 record passes.
+    #[test]
+    fn prepare_entry_refuses_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/h\xffx/sandbox/ws"));
+        let entry = |sandbox: PathBuf, program: Option<PathBuf>| PrepareEntry {
+            addr: crate::htaddr::parse_addr("//p:ep").expect("addr"),
+            invocation: "inv".into(),
+            sandbox: sandbox.clone(),
+            endpoints: vec![PrepareEndpoint {
+                name: "debug".into(),
+                protocol: "delve".into(),
+                address: "127.0.0.1:2345".into(),
+                source_map: vec![
+                    SourceMapEntry {
+                        origin: SourceOrigin::Relative,
+                        from: PathBuf::new(),
+                        to: PathBuf::from("/ws"),
+                    },
+                    SourceMapEntry {
+                        origin: SourceOrigin::Invocation,
+                        from: sandbox,
+                        to: PathBuf::from("/ws"),
+                    },
+                ],
+                program,
+            }],
+        };
+        let good = PathBuf::from("/home/h/sandbox/ws");
+        entry(good.clone(), None)
+            .ensure_utf8()
+            .expect("utf-8 record");
+        for e in [
+            entry(bad.clone(), None),
+            entry(good, Some(bad.join("bin/dlv"))),
+        ] {
+            let err = e.ensure_utf8().expect_err("non-UTF-8 refused").to_string();
+            assert!(err.contains("is not UTF-8"), "{err}");
+            assert!(err.contains("/home/h\u{fffd}x/sandbox/ws"), "{err}");
+        }
+    }
+
+    /// `collect_invocation` of `//p:e` whose run ended as `invoked`, its list
+    /// closed as `run --json-out` closes it: the records, and whether the
+    /// list got its `]`.
+    async fn invocation_doc(invoked: Invoked) -> (Vec<serde_json::Value>, bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
+        let rs = engine.new_state_with_events(false, None);
+        let out = output::JsonArgs::<RunEntry>::try_parse_from(["--json"]).expect("flags");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(tx);
+        let opts = ResultOptions::default();
+        let src = Sources {
+            engine: &engine,
+            rs: &rs,
+            out: &out,
+            outputs: &OutputMatcher::None,
+            opts: &opts,
+        };
+        let mut buf = Vec::new();
+        let mut list = out
+            .printer_to(&mut buf, output::Style::Compact)
+            .start_list()
+            .expect("start the list");
+        let c = collect_invocation(
+            async { Ok(invoked) },
+            &at("//p:e"),
+            rx,
+            None,
+            &src,
+            &mut list,
+        )
+        .await;
+        assert!(c.write_error.is_none(), "{:?}", c.write_error);
+        assert!(c.field_error.is_none(), "{:?}", c.field_error);
+        if c.invocation_may_close() {
+            list.finish(&|| false).expect("close the list");
+        } else {
+            drop(list);
+        }
+        let text = String::from_utf8(buf).expect("utf-8");
+        let closed = text.trim_end().ends_with(']');
+        let doc = if closed {
+            text.clone()
+        } else {
+            format!("{text}\n]")
+        };
+        let records = serde_json::from_str(&doc).unwrap_or_else(|e| panic!("{e}: {text}"));
+        (records, closed)
+    }
+
+    /// An entrypoint stopped before its program exited is one `cancelled`
+    /// record, and the list is left without its `]` (JSON_OUTPUT.md: "The
+    /// list is closed unless the run was cancelled"). A program that exited,
+    /// even on a signal, or a failure with the token not cancelled, is not a
+    /// cancellation: its record says how it ended and the list is closed.
+    #[tokio::test]
+    async fn invocation_cancelled_record_leaves_the_list_open() {
+        use crate::engine::InvokeOutcome;
+        use hcore::process::Exit;
+        let cases: Vec<(&str, Invoked, &str, bool)> = vec![
+            (
+                "the driver's bare `cancelled`, the token cancelled",
+                Invoked {
+                    outcome: Ok(InvokeOutcome::Failed(anyhow::anyhow!("cancelled"))),
+                    cancelled: true,
+                },
+                "cancelled",
+                false,
+            ),
+            (
+                "a CancelledError before the invocation",
+                Invoked {
+                    outcome: Err(anyhow::Error::new(crate::engine::error::CancelledError)),
+                    cancelled: false,
+                },
+                "cancelled",
+                false,
+            ),
+            (
+                "the same failure, the token not cancelled",
+                Invoked {
+                    outcome: Ok(InvokeOutcome::Failed(anyhow::anyhow!("cancelled"))),
+                    cancelled: false,
+                },
+                "failed",
+                true,
+            ),
+            (
+                "the program exited on a signal, then the token was cancelled",
+                Invoked {
+                    outcome: Ok(InvokeOutcome::Exited(Exit::Signal(2))),
+                    cancelled: true,
+                },
+                "failed",
+                true,
+            ),
+            (
+                "the program exited 0",
+                Invoked {
+                    outcome: Ok(InvokeOutcome::Exited(Exit::Code(0))),
+                    cancelled: true,
+                },
+                "ran",
+                true,
+            ),
+        ];
+        for (what, invoked, outcome, closes) in cases {
+            let (records, closed) = invocation_doc(invoked).await;
+            assert_eq!(records.len(), 1, "{what}: {records:?}");
+            let rec = &records[0];
+            assert_eq!(rec["addr"], "//p:e", "{what}: {rec}");
+            assert_eq!(rec["outcome"], outcome, "{what}: {rec}");
+            if outcome != "ran" {
+                assert!(rec["exit_code"].is_null(), "{what}: {rec}");
+            }
+            assert_eq!(closed, closes, "{what}: whether the list is closed");
+        }
+    }
+
+    /// `invocation_exit`: a written document leaves every end as it was;
+    /// an unwritten one is the command's error when the program exited 0 or
+    /// the run was cancelled, and otherwise is logged while the end (the
+    /// program's failure, heph's own) keeps its exit. A failed dependency is
+    /// kept even when the run reads as cancelled (the write error cancels
+    /// it), handed out bare so `main` reports and exits by it as without
+    /// `--json-out`.
+    #[test]
+    fn invocation_exit_branches() {
+        use crate::commands::errors::FailedTargets;
+        use crate::commands::run::{EXIT_CANCELLED, InvokeFailed};
+        use hcore::process::Exit;
+
+        #[derive(Debug, PartialEq)]
+        enum End {
+            Exit(Option<Exit>),
+            /// The error's text, its `InvokeFailed` code if it is one, and
+            /// whether `main`'s render finds a [`FailedTargets`] in it.
+            Err(String, Option<u8>, bool),
+        }
+        fn end_of(r: anyhow::Result<Option<Exit>>) -> End {
+            match r {
+                Ok(exit) => End::Exit(exit),
+                Err(e) => End::Err(
+                    e.to_string(),
+                    e.downcast_ref::<InvokeFailed>().map(|f| f.code),
+                    crate::hmemoizer::downcast_chain_ref::<FailedTargets>(&e).is_some(),
+                ),
+            }
+        }
+        /// What an unwritten document makes of an end.
+        enum Unwritten {
+            /// The document's error replaces it.
+            Doc,
+            /// It keeps its exit.
+            Keeps,
+            /// The dependency's failure, out of its `InvokeFailed`.
+            Dependency,
+        }
+        fn dep_failed() -> anyhow::Error {
+            FailedTargets::deferred(Vec::new()).into_error()
+        }
+        fn ends() -> Vec<(&'static str, anyhow::Result<Option<Exit>>, Unwritten)> {
+            let invoke_failed =
+                |code: u8, error: anyhow::Error| Err(InvokeFailed { code, error }.into());
+            let failed = |code: u8, msg: &str| invoke_failed(code, anyhow::anyhow!("{msg}"));
+            vec![
+                (
+                    "the program exited 0",
+                    Ok(Some(Exit::Code(0))),
+                    Unwritten::Doc,
+                ),
+                (
+                    "the program exited 3",
+                    Ok(Some(Exit::Code(3))),
+                    Unwritten::Keeps,
+                ),
+                (
+                    "the program was killed",
+                    Ok(Some(Exit::Signal(9))),
+                    Unwritten::Keeps,
+                ),
+                (
+                    "a cancellation finalize swallowed",
+                    Ok(None),
+                    Unwritten::Doc,
+                ),
+                (
+                    "heph failed to invoke it",
+                    failed(1, "spawn failed"),
+                    Unwritten::Keeps,
+                ),
+                (
+                    "cancelled before the program ran",
+                    failed(EXIT_CANCELLED, "cancelled"),
+                    Unwritten::Doc,
+                ),
+                (
+                    "an error before resolution",
+                    Err(anyhow::anyhow!("no such target")),
+                    Unwritten::Keeps,
+                ),
+                (
+                    "a dependency failed",
+                    invoke_failed(1, dep_failed()),
+                    Unwritten::Dependency,
+                ),
+                (
+                    "a dependency failed, and the write error cancelled the run",
+                    invoke_failed(EXIT_CANCELLED, dep_failed()),
+                    Unwritten::Dependency,
+                ),
+            ]
+        }
+        let doc = || anyhow::anyhow!("writing out.json: disk full");
+        for ((what, ended, _), (_, same, _)) in ends().into_iter().zip(ends()) {
+            let expected = end_of(same);
+            assert_eq!(
+                end_of(invocation_exit(None, ended)),
+                expected,
+                "{what}: a written document changes nothing"
+            );
+        }
+        for ((what, ended, unwritten), (_, same, _)) in ends().into_iter().zip(ends()) {
+            let expected = match unwritten {
+                Unwritten::Keeps => end_of(same),
+                Unwritten::Doc => End::Err(doc().to_string(), None, false),
+                Unwritten::Dependency => End::Err(dep_failed().to_string(), None, true),
+            };
+            assert_eq!(
+                end_of(invocation_exit(Some(doc()), ended)),
+                expected,
+                "{what}: the document could not be written"
+            );
+        }
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::fixtures::{Row, args};
+use crate::never_cancelled;
 use clap::error::ErrorKind;
 
 fn parse(flags: &[&str]) -> Result<JsonArgs<Row>, clap::Error> {
@@ -28,6 +29,55 @@ fn enabled_by_each_flag_alone() {
     assert!(args(&["--json"]).enabled());
     assert!(args(&["--fields", "addr"]).enabled());
     assert!(args(&["--jq", "."]).enabled());
+}
+
+/// A document sent to a file: written there, laid out as for a pipe,
+/// through the same selection and filter, and not on stdout.
+#[test]
+fn write_to_sends_the_document_to_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("doc.json");
+    std::fs::write(&path, "stale bytes, longer than the document will be").expect("seed");
+
+    let mut out = args(&[]);
+    assert!(!out.enabled());
+    out.write_to("--json-out", &path).expect("open");
+    assert!(out.enabled());
+    assert!(!out.on_stdout());
+    out.list_iter((0..2).map(crate::fixtures::row), &never_cancelled)
+        .expect("list");
+    // Truncated when opened; the element layout is the pipe's.
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "[\n{\"addr\":\"//p:t0\",\"labels\":[\"test\"]},\n{\"addr\":\"//p:t1\",\"labels\":[\"test\"]}\n]\n"
+    );
+
+    // `--fields` and `--jq` shape the file's document as they would stdout's.
+    let mut out = args(&["--jq", ".[].addr"]);
+    assert!(out.on_stdout());
+    out.write_to("--json-out", &path).expect("open");
+    assert!(!out.on_stdout());
+    out.list_iter((0..2).map(crate::fixtures::row), &never_cancelled)
+        .expect("list");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "//p:t0\n//p:t1\n"
+    );
+}
+
+/// A path that cannot be opened is a usage error, exit 2, naming the flag
+/// and the path.
+#[test]
+fn write_to_an_unopenable_path_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("missing").join("doc.json");
+    let mut out = args(&[]);
+    let err = anyhow::Error::new(out.write_to("--json-out", &path).expect_err("refused"));
+    assert_eq!(crate::exit_code(&err), Some(2));
+    let msg = format!("{err:#}");
+    assert!(msg.starts_with("--json-out "), "{msg}");
+    assert!(msg.contains("doc.json"), "{msg}");
+    assert!(!out.enabled());
 }
 
 #[test]

@@ -476,7 +476,13 @@ plugins:
       runner: "//tools/devenv:runner"
 ```
 
-Unset, or `"local"`, spawns on the host as before. The runner is a hashed
+The plugin's other options sit beside them: `gotool` (the toolchain),
+`govet`, `cctool`, `checksums`, `skip`, and `dlv`, the target producing the
+delve `test_debug` runs (see [ATTACH.md](ATTACH.md), "delve is a target you
+provide"). With `runner` set the debug families do not exist, since an
+entrypoint refuses a runner, so `dlv` is unused there.
+
+Unset, or `"local"`, `runner` spawns on the host as before. The runner is a hashed
 dependency of every Go target it applies to, so changing the environment re-keys
 the whole Go build; its address is not in any def hash, so turning the option on
 in a workspace that had none invalidates nothing by itself.
