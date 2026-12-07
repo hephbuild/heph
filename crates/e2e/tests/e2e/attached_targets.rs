@@ -904,16 +904,26 @@ target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", la
 
 /// A family named by its address under an `and` (`heph run //p:fam` with a
 /// label filter) is refused with `FamilyUnbound`, as the bare address is,
-/// rather than skipped silently and the run doing nothing.
+/// rather than skipped silently and the run doing nothing. Under `heph run`
+/// the bind hint is the `--param` command, as for the bare address.
+///
+/// An `and` is an intersection: a family is refused only when the filter
+/// would select it. One that excludes it (a label it does not carry) selects
+/// nothing, exactly as it does for any target — neither refused nor counted
+/// as a skipped family.
 #[tokio::test]
 async fn family_named_under_an_and_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
     ws.write_build_file("p", FAMILIES);
     let e = &ws.engine;
-    let m = Matcher::And(vec![
-        Matcher::Addr(parse_addr("//p:fam")?),
-        Matcher::Label("ide".to_owned()),
-    ]);
+    let and_label = |label: &str| -> anyhow::Result<Matcher> {
+        Ok(Matcher::And(vec![
+            Matcher::Addr(parse_addr("//p:fam")?),
+            Matcher::Label(label.to_owned()),
+        ]))
+    };
+
+    let m = and_label("ide")?;
     let (res, _) = run_drain_events(e, &m).await;
     let refused = match res {
         Ok(b) => {
@@ -929,6 +939,45 @@ async fn family_named_under_an_and_is_refused() -> anyhow::Result<()> {
     assert_eq!(
         f.missing.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
         ["test"]
+    );
+
+    // `heph run` (`offer_run_param`): the `--param` form, as for the bare
+    // address; that command drops the filter and builds the one address.
+    let rs = e.new_state();
+    rs.offer_run_param();
+    let res = Arc::clone(e)
+        .result(
+            rs.clone(),
+            &m,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await;
+    drop(res);
+    let failures = rs.take_failures();
+    let rec = &failures.first().expect("recorded").record;
+    let hints: Vec<&str> = rec
+        .diagnostic
+        .hints
+        .iter()
+        .map(|h| h.text.as_str())
+        .collect();
+    assert_eq!(
+        hints.first(),
+        Some(&"give it one: heph run --param test=<value> //p:fam"),
+        "{hints:?}"
+    );
+
+    // Excluded by the filter: nothing selected, nothing refused or skipped.
+    let (res, events) = run_drain_events(e, &and_label("nope")?).await;
+    let batch = res?;
+    assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+    assert_eq!(batch.families_skipped, 0);
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(&ev.kind, BuildEventKind::CacheOutcome { .. })),
+        "built something"
     );
     Ok(())
 }
@@ -1567,6 +1616,42 @@ target(name = "named", driver = "group", deps = [query("//p:fam")])
         heph::engine::refusal::<FamilyUnbound>(&err).is_some(),
         "not FamilyUnbound: {err:#}"
     );
+    Ok(())
+}
+
+/// A query target whose matcher names a family under an `and` with a label
+/// (`//p:fam && label(ide)`) keeps it as a dep, as the bare address does, and
+/// its build refuses it with `FamilyUnbound` rather than the dep set coming
+/// out silently empty. The `and` is an intersection: a label that excludes
+/// the family leaves no dep, exactly as for any target, and the group builds.
+#[tokio::test]
+async fn query_target_names_a_family_under_an_and() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", &families_without_user());
+    ws.write_build_file(
+        "app",
+        r#"
+target(name = "and", driver = "group", deps = [query("//p:fam && label(ide)")])
+target(name = "excl", driver = "group", deps = [query("//p:fam && label(nope)")])
+"#,
+    );
+    let e = &ws.engine;
+    assert_eq!(query_deps(e, "//app:and").await?, ["//p:fam"]);
+    let err = result_err(e, "//app:and").await;
+    let f = heph::engine::refusal::<FamilyUnbound>(&err)
+        .unwrap_or_else(|| panic!("not FamilyUnbound: {err:#}"));
+    assert_eq!(f.addr.format(), "//p:fam");
+
+    assert!(query_deps(e, "//app:excl").await?.is_empty());
+    let addr = parse_addr("//app:excl")?;
+    Arc::clone(e)
+        .result_addr(
+            e.new_state(),
+            &addr,
+            heph::engine::OutputMatcher::All,
+            &heph::engine::ResultOptions::default(),
+        )
+        .await?;
     Ok(())
 }
 
