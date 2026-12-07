@@ -365,7 +365,19 @@ pub struct WorkspaceRoot {
     given: String,
     /// `given` with every symlink resolved, or as given when it cannot be.
     canonical: PathBuf,
+    /// Whether each other recorded root resolved to `canonical`, so a root is
+    /// resolved once (a stat per component, on whichever thread asks: the
+    /// loop's for `heph/sessions`), not on every request. Shared by the
+    /// clones the poller and the loop hold, and cleared when it reaches
+    /// [`RESOLVED_CAP`]: a root resolved again after that costs time only.
+    resolved: Arc<Mutex<HashMap<String, bool>>>,
+    /// How a recorded root is resolved: [`canonical`], or a test's counter.
+    resolve: fn(&str) -> PathBuf,
 }
+
+/// The most recorded roots [`WorkspaceRoot`] remembers: far more than the
+/// workspaces one machine runs heph in.
+const RESOLVED_CAP: usize = 1024;
 
 /// `path` with every symlink resolved, or `path` itself when it cannot be
 /// (gone, unreadable): a root that no longer resolves still matches its own
@@ -377,9 +389,15 @@ fn canonical(path: &str) -> PathBuf {
 impl WorkspaceRoot {
     /// `root`, canonicalized once.
     pub fn new(root: &str) -> WorkspaceRoot {
+        WorkspaceRoot::with_resolver(root, canonical)
+    }
+
+    fn with_resolver(root: &str, resolve: fn(&str) -> PathBuf) -> WorkspaceRoot {
         WorkspaceRoot {
             given: root.to_owned(),
-            canonical: canonical(root),
+            canonical: resolve(root),
+            resolved: Arc::default(),
+            resolve,
         }
     }
 
@@ -391,9 +409,28 @@ impl WorkspaceRoot {
     /// `recorded` (a session's `workspace_root`) names this workspace: the
     /// same spelling, or the same directory once both sides' symlinks are
     /// resolved, so a workspace opened through a symlink matches a session
-    /// recorded under the real path, and the other way round.
+    /// recorded under the real path, and the other way round. Each distinct
+    /// `recorded` is resolved once.
     pub fn matches(&self, recorded: &str) -> bool {
-        recorded == self.given || canonical(recorded) == self.canonical
+        if recorded == self.given {
+            return true;
+        }
+        if let Some(&ours) = self.resolved().get(recorded) {
+            return ours;
+        }
+        // Outside the lock: a resolve stuck on a hung mount holds up only
+        // its own caller.
+        let ours = (self.resolve)(recorded) == self.canonical;
+        let mut resolved = self.resolved();
+        if resolved.len() >= RESOLVED_CAP {
+            resolved.clear();
+        }
+        resolved.insert(recorded.to_owned(), ours);
+        ours
+    }
+
+    fn resolved(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+        self.resolved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -902,6 +939,46 @@ mod tests {
             state.poll(&OneSession::new("/elsewhere")).live.is_empty(),
             "nor anything else"
         );
+    }
+
+    thread_local! {
+        /// The recorded roots [`counted`] resolved on this thread.
+        static RESOLVED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// [`canonical`], recording each path it resolves.
+    fn counted(path: &str) -> PathBuf {
+        RESOLVED.with(|r| r.borrow_mut().push(path.to_owned()));
+        canonical(path)
+    }
+
+    fn resolved() -> Vec<String> {
+        RESOLVED.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
+
+    #[test]
+    fn a_recorded_root_is_resolved_once() {
+        let root = WorkspaceRoot::with_resolver("/w", counted);
+        assert_eq!(resolved(), ["/w"], "the root itself, once");
+        let clone = root.clone();
+
+        // As `heph/sessions` asks, request after request.
+        for _ in 0..3 {
+            assert!(root.matches("/w"), "its own spelling");
+            assert!(!root.matches("/other"));
+            assert!(!clone.matches("/other"), "the poller's clone shares it");
+        }
+        assert_eq!(resolved(), ["/other"], "each other root resolved once");
+
+        // Bounded: full, it forgets and resolves again. `/other` and these
+        // fill it; the last of these clears it.
+        for n in 0..RESOLVED_CAP {
+            assert!(!root.matches(&format!("/r{n}")));
+        }
+        assert_eq!(resolved().len(), RESOLVED_CAP);
+        assert_eq!(root.resolved().len(), 1, "cleared at the cap");
+        assert!(!root.matches("/other"));
+        assert_eq!(resolved(), ["/other"], "forgotten, resolved again");
     }
 
     #[test]

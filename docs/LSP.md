@@ -295,7 +295,10 @@ the session's directory and the LSP never writes there (I10).
   interactive or an agent's background run: the same spelling, or the same
   directory once both are canonicalized, so a workspace opened through a
   symlink matches a session recorded under the real path and the other way
-  round (a root that no longer resolves matches its own spelling only).
+  round (a root that no longer resolves matches its own spelling only). Each
+  distinct recorded root is resolved once per server and remembered (up to
+  1,024 of them), so `heph/sessions` does not stat other workspaces' roots
+  on every request.
   `heph/sessions` lists by the same match (`WorkspaceRoot::matches`), so
   the request and the progress items never disagree. A session is live while its
   owner holds the lock, has not written its end, and its `status.json`, when
