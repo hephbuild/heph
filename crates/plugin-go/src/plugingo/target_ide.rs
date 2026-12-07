@@ -1,7 +1,7 @@
 //! What plugin-go attaches to a package's test files: a `doc` and the files
-//! on the cached `test` / `xtest`, and two uncached entrypoint families per
-//! test binary, one per use case, that an editor offers on a test function or
-//! a test file.
+//! on the cached `test` / `xtest`, and four uncached entrypoint families per
+//! test binary, one per use case, that an editor offers on a test function, a
+//! test file or a benchmark (D23).
 //!
 //! The families take their driver, deps and env from the same
 //! [`TestRunBase`] as the cached runner of their binary, so a lens cannot
@@ -24,14 +24,24 @@ use std::sync::Arc;
 
 /// The Go test functions `-test.run` can select: `Test*` and `Fuzz*` taking a
 /// `*testing.T` / `*testing.F`, the name captured. Benchmarks are left out,
-/// since `-test.run` does not run them (O11), and `TestMain(m *testing.M)`
+/// since `-test.run` does not run them: they get [`GO_BENCH_PATTERN`] and
+/// their own family (D23). `TestMain(m *testing.M)`
 /// does not match. An approximation of `gen_testmain`'s scanner; where they
 /// differ, the generated testmain fails the run rather than passing it (D16).
 pub(crate) const GO_TEST_PATTERN: &str =
     r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
 
-/// The one param of every family: the test name, or an alternation of them.
+/// The Go benchmarks `-test.bench` selects: `Benchmark*` taking a
+/// `*testing.B`, the name captured. The bench families' pattern (D23).
+pub(crate) const GO_BENCH_PATTERN: &str =
+    r"^func (Benchmark(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.B\)";
+
+/// The one param of the test families: the test name, or an alternation of
+/// them.
 pub(crate) const TEST_PARAM: &str = "test";
+
+/// The one param of the bench families: the benchmark's name.
+pub(crate) const BENCH_PARAM: &str = "bench";
 
 /// The address args every Go run target is listed with: its variant, and the
 /// package that declares it (`VariantRef::to_args`).
@@ -42,9 +52,11 @@ pub(crate) const IDE_TARGET_NAMES: &[&str] = &[
     "test_run",
     "test_file",
     "test_debug",
+    "bench_run",
     "xtest_run",
     "xtest_file",
     "xtest_debug",
+    "xbench_run",
 ];
 
 /// The endpoint the debug families declare, where delve listens.
@@ -96,15 +108,17 @@ pub(crate) enum UseCase {
     /// One test function under a headless delve: `{symbol}`, and the `debug`
     /// endpoint.
     Debug,
+    /// One benchmark: `{symbol}` of the benchmark pattern. `-test.run`
+    /// does not run benchmarks, so this is its own family (D23).
+    Bench,
 }
 
 impl UseCase {
-    /// The family name's suffix after the binary's runner name.
-    pub(crate) fn suffix(self) -> &'static str {
+    /// The one param the family declares: what its attach entry binds.
+    pub(crate) fn param(self) -> &'static str {
         match self {
-            Self::Run => "run",
-            Self::File => "file",
-            Self::Debug => "debug",
+            Self::Run | Self::File | Self::Debug => TEST_PARAM,
+            Self::Bench => BENCH_PARAM,
         }
     }
 
@@ -113,30 +127,64 @@ impl UseCase {
     pub(crate) fn params(self) -> &'static [&'static str] {
         match self {
             Self::Run | Self::File | Self::Debug => &[TEST_PARAM],
+            Self::Bench => &[BENCH_PARAM],
+        }
+    }
+
+    /// The line pattern of the family's attach entry: the functions its
+    /// param names.
+    pub(crate) fn pattern(self) -> &'static str {
+        match self {
+            Self::Run | Self::File | Self::Debug => GO_TEST_PATTERN,
+            Self::Bench => GO_BENCH_PATTERN,
         }
     }
 }
 
 /// The binary and use case of a family name, or `None` for any other name.
+/// [`family_name`] is its inverse.
 pub(crate) fn ide_target(name: &str) -> Option<(TestBinary, UseCase)> {
     Some(match name {
         "test_run" => (TestBinary::Internal, UseCase::Run),
         "test_file" => (TestBinary::Internal, UseCase::File),
         "test_debug" => (TestBinary::Internal, UseCase::Debug),
+        "bench_run" => (TestBinary::Internal, UseCase::Bench),
         "xtest_run" => (TestBinary::External, UseCase::Run),
         "xtest_file" => (TestBinary::External, UseCase::File),
         "xtest_debug" => (TestBinary::External, UseCase::Debug),
+        "xbench_run" => (TestBinary::External, UseCase::Bench),
         _ => return None,
     })
 }
 
-/// The `-test.run` value of every family: the tests `${param:test}` names,
-/// anchored, so the `{symbols}` alternation `a|b` works unchanged.
+/// The name of the family of `binary` and `use_case`.
+pub(crate) fn family_name(binary: TestBinary, use_case: UseCase) -> &'static str {
+    match (binary, use_case) {
+        (TestBinary::Internal, UseCase::Run) => "test_run",
+        (TestBinary::Internal, UseCase::File) => "test_file",
+        (TestBinary::Internal, UseCase::Debug) => "test_debug",
+        (TestBinary::Internal, UseCase::Bench) => "bench_run",
+        (TestBinary::External, UseCase::Run) => "xtest_run",
+        (TestBinary::External, UseCase::File) => "xtest_file",
+        (TestBinary::External, UseCase::Debug) => "xtest_debug",
+        (TestBinary::External, UseCase::Bench) => "xbench_run",
+    }
+}
+
+/// The `-test.run` value of the test families: the tests `${param:test}`
+/// names, anchored, so the `{symbols}` alternation `a|b` works unchanged.
 const TEST_FILTER: &str = "^(?:${param:test})$";
 
 /// Under bash, the environment variable the filter travels in
 /// ([`Word::Param`]).
 pub(crate) const TEST_FILTER_VAR: &str = "HEPH_GO_TEST_RUN";
+
+/// The `-test.bench` value of the bench families: the benchmark
+/// `${param:bench}` names, anchored.
+const BENCH_FILTER: &str = "^(?:${param:bench})$";
+
+/// Under bash, the environment variable [`BENCH_FILTER`] travels in.
+pub(crate) const BENCH_FILTER_VAR: &str = "HEPH_GO_TEST_BENCH";
 
 /// delve's listen flag: the `debug` endpoint, loopback on the client's port.
 const DLV_LISTEN: &str = "--listen=${endpoint:debug}";
@@ -145,7 +193,8 @@ const DLV_LISTEN: &str = "--listen=${endpoint:debug}";
 pub(crate) const DLV_LISTEN_VAR: &str = "HEPH_GO_DLV_LISTEN";
 
 /// The entrypoint over `base`'s binary that runs the tests `${param:test}`
-/// names, under delve for [`UseCase::Debug`]. `run` and `env` are
+/// names, under delve for [`UseCase::Debug`], or for [`UseCase::Bench`] the
+/// benchmark `${param:bench}` names and no test. `run` and `env` are
 /// deferrable, so the engine substitutes the params. The provider never
 /// quotes a value for a shell: under exec each param word is one argv
 /// element, under bash it is read from the environment ([`Word::Param`]).
@@ -175,6 +224,19 @@ pub(crate) fn entrypoint_spec(
         UseCase::Run | UseCase::File => {
             vec![Word::Fixed(TEST_BINARY), Word::Fixed("-test.run"), filter]
         }
+        // `-test.run ^$` runs no test, so only the benchmark runs; and
+        // `-test.bench` set is what keeps D16's no-match guard out of it.
+        UseCase::Bench => vec![
+            Word::Fixed(TEST_BINARY),
+            Word::Fixed("-test.run"),
+            Word::Fixed("^$"),
+            Word::Fixed("-test.bench"),
+            Word::Param {
+                var: BENCH_FILTER_VAR,
+                text: BENCH_FILTER,
+            },
+            Word::Fixed("-test.benchmem"),
+        ],
         UseCase::Debug => host
             .launcher()
             .iter()
@@ -246,9 +308,9 @@ pub(crate) fn runner_meta(
     )
 }
 
-/// The meta of a family: its doc, the required `test` param (and the debug
-/// families' `debug` endpoint), and the pattern entry over `files` that binds
-/// `test`.
+/// The meta of a family: its doc, its one required param (`test`, or `bench`
+/// for a bench family; and the debug families' `debug` endpoint), and the
+/// pattern entry over `files` that binds it.
 pub(crate) fn entrypoint_meta(
     binary: TestBinary,
     use_case: UseCase,
@@ -256,7 +318,7 @@ pub(crate) fn entrypoint_meta(
     files: &[String],
 ) -> anyhow::Result<Option<Arc<TargetMeta>>> {
     let ci = binary.runner_name();
-    let params = vec![(TEST_PARAM.to_string(), None)];
+    let params = vec![(use_case.param().to_string(), None)];
     let mut endpoints = Vec::new();
     let (doc, bind) = match use_case {
         UseCase::Run => (
@@ -293,8 +355,19 @@ pub(crate) fn entrypoint_meta(
                 "{symbol}",
             )
         }
+        // `:test` runs no benchmark, so there is no CI run to name.
+        UseCase::Bench => (
+            format!(
+                "Run benchmark\n\nOne benchmark of //{pkg}, uncached, in your terminal.\n\
+                 Extra flags go after `--`: `-- -test.benchtime=5s -test.count=10`.\n\
+                 Runs in your environment, uncached."
+            ),
+            "{symbol}",
+        ),
     };
-    let attach = attach_entry(files, Some(bind)).into_iter().collect();
+    let attach = attach_entry(files, Some((use_case, bind)))
+        .into_iter()
+        .collect();
     checked(
         MetaDecl {
             doc: Some(doc),
@@ -304,15 +377,16 @@ pub(crate) fn entrypoint_meta(
             listed_args: listed_args(),
         },
         pkg,
-        &format!("{ci}_{}", use_case.suffix()),
+        family_name(binary, use_case),
     )
 }
 
 /// One entry over the `files` an attach entry accepts as a single file name,
-/// with the test pattern and `bind` when given. `None` when no file is left:
-/// an entry needs one. A name the check would refuse (a `:` wax reserves) or
-/// read as a glob (`[`) is left out rather than failing the target.
-fn attach_entry(files: &[String], bind: Option<&str>) -> Option<AttachDecl> {
+/// with the use case's pattern binding its param to the template when
+/// given. `None` when no file is left: an entry needs one. A name the check
+/// would refuse (a `:` wax reserves) or read as a glob (`[`) is left out
+/// rather than failing the target.
+fn attach_entry(files: &[String], bind: Option<(UseCase, &str)>) -> Option<AttachDecl> {
     let files: Vec<String> = files
         .iter()
         .filter_map(|f| hattach::AttachGlob::new(f).ok())
@@ -327,11 +401,11 @@ fn attach_entry(files: &[String], bind: Option<&str>) -> Option<AttachDecl> {
             files,
             ..AttachDecl::default()
         },
-        Some(template) => AttachDecl {
+        Some((use_case, template)) => AttachDecl {
             files,
             line: None,
-            pattern: Some(GO_TEST_PATTERN.to_string()),
-            bind: BTreeMap::from([(TEST_PARAM.to_string(), template.to_string())]),
+            pattern: Some(use_case.pattern().to_string()),
+            bind: BTreeMap::from([(use_case.param().to_string(), template.to_string())]),
         },
     })
 }
@@ -548,6 +622,77 @@ mod tests {
         assert!(TEST_FILTER.contains(&format!("${{param:{TEST_PARAM}}}")));
     }
 
+    /// A bench family runs the same binary with the same deps and env as
+    /// `:test`, but `-test.run ^$` (no test) and the one benchmark
+    /// `${param:bench}` names, anchored, with `-test.benchmem` (D23). Under a
+    /// `pre_run` the filter travels in the environment like the test one.
+    #[test]
+    fn bench_entrypoint_runs_one_benchmark_and_no_test() {
+        let query = addr("_data", &[]);
+        let test_env = env_with_every_knob();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let run = entrypoint_spec(
+            addr("test_run", &[("v", "host")]),
+            &base,
+            UseCase::Run,
+            DebugHost::Linux,
+        );
+        let spec = entrypoint_spec(
+            addr("bench_run", &[("v", "host")]),
+            &base,
+            UseCase::Bench,
+            DebugHost::Linux,
+        );
+        assert_eq!(spec.driver, "exec");
+        assert_eq!(spec.labels, run.labels);
+        let mut rest = spec.config.clone();
+        let mut run_rest = run.config.clone();
+        rest.remove("run");
+        run_rest.remove("run");
+        assert_eq!(rest, run_rest, "only `run` differs from test_run");
+        assert_eq!(
+            run_lines(&spec),
+            [
+                "./test_binary",
+                "-test.run",
+                "^$",
+                "-test.bench",
+                "^(?:${param:bench})$",
+                "-test.benchmem"
+            ]
+        );
+        assert!(BENCH_FILTER.contains(&format!("${{param:{BENCH_PARAM}}}")));
+
+        let test_env = pre_run_env();
+        let base = TestRunBase {
+            build_test_addr: addr("build_test", &[("v", "host")]),
+            data_query_addr: &query,
+            test_env: &test_env,
+        };
+        let spec = entrypoint_spec(
+            addr("bench_run", &[("v", "host")]),
+            &base,
+            UseCase::Bench,
+            DebugHost::Linux,
+        );
+        assert_eq!(spec.driver, "bash");
+        assert_eq!(
+            run_lines(&spec),
+            [
+                "export X=1",
+                r#"./test_binary -test.run '^$' -test.bench "$HEPH_GO_TEST_BENCH" -test.benchmem "$@""#
+            ]
+        );
+        assert_eq!(
+            env_strings(&spec).get(BENCH_FILTER_VAR).map(String::as_str),
+            Some("^(?:${param:bench})$")
+        );
+    }
+
     /// Values a `ParamValue` accepts that a shell would read: under bash, the
     /// test binary still gets each as exactly the filter it names, and the
     /// shell runs nothing of it. The engine's substitution is a plain
@@ -673,6 +818,21 @@ mod tests {
                 "Debug test",
                 ":xtest",
             ),
+            // `:test` runs no benchmark: the doc names no CI run.
+            (
+                TestBinary::Internal,
+                UseCase::Bench,
+                "{symbol}",
+                "Run benchmark",
+                "",
+            ),
+            (
+                TestBinary::External,
+                UseCase::Bench,
+                "{symbol}",
+                "Run benchmark",
+                "",
+            ),
         ] {
             let meta = entrypoint_meta(binary, use_case, "go/payments", &files())
                 .expect("checks")
@@ -683,11 +843,16 @@ mod tests {
             let mut want = use_case.params().to_vec();
             want.sort_unstable();
             assert_eq!(params, want);
-            // `test` is the one param without a default: what makes a family.
+            // The one param without a default: what makes a family.
+            let param = if use_case == UseCase::Bench {
+                "bench"
+            } else {
+                "test"
+            };
             let unbound = meta.unbound_params(&addr(&format!("{}_x", binary.runner_name()), &[]));
             assert_eq!(
                 unbound.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-                ["test"]
+                [param]
             );
             assert_eq!(
                 meta.listed_args.iter().map(|a| &**a).collect::<Vec<_>>(),
@@ -695,26 +860,30 @@ mod tests {
             );
             let doc = meta.doc.as_ref().expect("doc");
             assert_eq!(&**doc.title(), title);
-            assert!(
-                doc.body().ends_with(&format!(
-                    "Runs in your environment, uncached; CI runs `{ci}`."
-                )),
-                "{:?}",
-                doc.body()
-            );
+            let last = if ci.is_empty() {
+                "Runs in your environment, uncached.".to_string()
+            } else {
+                format!("Runs in your environment, uncached; CI runs `{ci}`.")
+            };
+            assert!(doc.body().ends_with(&last), "{:?}", doc.body());
             assert_eq!(meta.attach.len(), 1);
             assert!(matches!(meta.attach[0].kind(), EntryKind::Pattern(_)));
+            let pattern = if use_case == UseCase::Bench {
+                GO_BENCH_PATTERN
+            } else {
+                GO_TEST_PATTERN
+            };
             assert_eq!(
                 meta.attach[0].pattern().map(|p| &**p.source()),
-                Some(GO_TEST_PATTERN)
+                Some(pattern)
             );
-            assert_eq!(entry_bind(&meta), [("test".to_string(), bind.to_string())]);
+            assert_eq!(entry_bind(&meta), [(param.to_string(), bind.to_string())]);
             assert_eq!(meta.attach_hint(), files());
             // What `list` says of the name covers what `get` attaches, so
             // `heph validate` stays quiet.
-            let name = format!("{}_{}", binary.runner_name(), use_case.suffix());
+            let name = family_name(binary, use_case);
             let listed = listed::facts(
-                &name,
+                name,
                 false,
                 listed::ListContext {
                     stdlib: false,
@@ -738,6 +907,7 @@ mod tests {
             (TestBinary::Internal, UseCase::Run),
             (TestBinary::External, UseCase::File),
             (TestBinary::External, UseCase::Debug),
+            (TestBinary::External, UseCase::Bench),
         ] {
             let decl = |meta: Arc<TargetMeta>| meta.to_decl();
             let meta = entrypoint_meta(binary, use_case, pkg, &files())
@@ -816,21 +986,22 @@ mod tests {
         let mut seen = Vec::new();
         for name in IDE_TARGET_NAMES {
             let (binary, use_case) = ide_target(name).expect("a family name");
-            assert_eq!(
-                *name,
-                format!("{}_{}", binary.runner_name(), use_case.suffix())
-            );
+            assert_eq!(*name, family_name(binary, use_case));
             seen.push((binary, use_case));
         }
         for binary in [TestBinary::Internal, TestBinary::External] {
-            for use_case in [UseCase::Run, UseCase::File, UseCase::Debug] {
+            for use_case in [UseCase::Run, UseCase::File, UseCase::Debug, UseCase::Bench] {
                 assert!(
                     seen.contains(&(binary, use_case)),
                     "{binary:?} {use_case:?}"
                 );
             }
         }
-        assert_eq!(UseCase::Debug.suffix(), "debug");
+        assert_eq!(seen.len(), IDE_TARGET_NAMES.len(), "no name twice");
+        assert_eq!(
+            family_name(TestBinary::External, UseCase::Bench),
+            "xbench_run"
+        );
         assert_eq!(ide_target("test"), None);
         assert_eq!(ide_target("test_race"), None);
     }
@@ -988,8 +1159,8 @@ mod tests {
         );
     }
 
-    /// The run and file families never start delve, so the host changes
-    /// nothing about them.
+    /// The run, file and bench families never start delve, so the host
+    /// changes nothing about them.
     #[test]
     fn macos_run_entrypoints_are_the_linux_ones() {
         let query = addr("_data", &[]);
@@ -999,7 +1170,7 @@ mod tests {
                 data_query_addr: &query,
                 test_env: &test_env,
             };
-            for use_case in [UseCase::Run, UseCase::File] {
+            for use_case in [UseCase::Run, UseCase::File, UseCase::Bench] {
                 let spec = |host| {
                     entrypoint_spec(addr("test_run", &[("v", "host")]), &base, use_case, host)
                 };
@@ -1045,7 +1216,7 @@ mod tests {
                 doc.body()
             );
         }
-        for use_case in [UseCase::Run, UseCase::File] {
+        for use_case in [UseCase::Run, UseCase::File, UseCase::Bench] {
             let meta = entrypoint_meta(TestBinary::Internal, use_case, "go/payments", &files())
                 .expect("checks")
                 .expect("declares");

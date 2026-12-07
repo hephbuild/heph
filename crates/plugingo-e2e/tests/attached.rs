@@ -5,7 +5,7 @@
 )]
 
 //! What plugin-go attaches to a package's tests, end to end (spec example 1):
-//! the `doc` and file list on the cached `test` / `xtest`, the three
+//! the `doc` and file list on the cached `test` / `xtest`, the four
 //! entrypoint families per test binary, what running one does, and the
 //! generated testmain's no-match exit (D16) that keeps a stale button from
 //! reading as a pass.
@@ -40,18 +40,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The entrypoint families plugin-go declares beside a package's tests.
-const FAMILIES: [&str; 6] = [
+const FAMILIES: [&str; 8] = [
     "test_run",
     "test_file",
     "test_debug",
+    "bench_run",
     "xtest_run",
     "xtest_file",
     "xtest_debug",
+    "xbench_run",
 ];
 
-/// The pattern every family's attach entry carries, spelled again here so a
-/// change to plugin-go's is a visible change to this test.
+/// The pattern every test family's attach entry carries, spelled again here
+/// so a change to plugin-go's is a visible change to this test.
 const GO_TEST: &str = r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
+
+/// The pattern the bench families' attach entry carries (D23).
+const GO_BENCH: &str = r"^func (Benchmark(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.B\)";
+
+/// Whether `family` is a bench family, `bench_run` / `xbench_run`.
+fn is_bench(family: &str) -> bool {
+    family.ends_with("bench_run")
+}
 
 /// The caller's variable naming the directory the fixture records into.
 const TEST_OUT: &str = "HEPH_TEST_OUT";
@@ -97,7 +107,7 @@ fn host(pkg: &str, name: &str) -> Addr {
 
 /// The cached runner of a family's test binary: what CI runs.
 fn runner_of(family: &str) -> &'static str {
-    if family.starts_with("xtest") {
+    if family.starts_with('x') {
         "xtest"
     } else {
         "test"
@@ -355,24 +365,35 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
 
         let meta = meta(&spec);
         assert!(meta.is_family(), "{family}");
-        let test = meta
+        let (param, pattern) = if is_bench(family) {
+            ("bench", GO_BENCH)
+        } else {
+            ("test", GO_TEST)
+        };
+        let required = meta
             .params
-            .get("test")
-            .unwrap_or_else(|| panic!("{family}: no test param"));
-        assert!(test.is_required(), "{family}");
+            .get(param)
+            .unwrap_or_else(|| panic!("{family}: no {param} param"));
+        assert!(required.is_required(), "{family}");
         let doc = meta.doc.as_ref().expect("a doc");
         let (title, bind) = match family.rsplit('_').next() {
+            Some("run") if is_bench(family) => ("Run benchmark", "{symbol}"),
             Some("run") => ("Run test", "{symbol}"),
             Some("file") => ("Run this file's tests", "{symbols}"),
             Some("debug") => ("Debug test", "{symbol}"),
             other => panic!("{family}: {other:?}"),
         };
         assert_eq!(&**doc.title(), title, "{family}");
-        let ci_line = format!(
-            "Runs in your environment, uncached; CI runs `:{}`.",
-            runner_of(family)
-        );
-        assert!(doc.body().ends_with(&ci_line), "{family}: {doc:?}");
+        // `:test` runs no benchmark, so a bench family names no CI run.
+        let last_line = if is_bench(family) {
+            "Runs in your environment, uncached.".to_string()
+        } else {
+            format!(
+                "Runs in your environment, uncached; CI runs `:{}`.",
+                runner_of(family)
+            )
+        };
+        assert!(doc.body().ends_with(&last_line), "{family}: {doc:?}");
         if family.ends_with("_debug") {
             let [debug] = &meta.endpoints[..] else {
                 panic!("{family}: one endpoint: {:?}", meta.endpoints)
@@ -385,23 +406,23 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
             assert!(meta.endpoints.is_empty(), "{family}");
             assert_eq!(meta.params.len(), 1, "{family}");
         }
-        let file = if family.starts_with("xtest") {
+        let file = if family.starts_with('x') {
             "two_x_test.go"
         } else {
             "two_test.go"
         };
         assert_eq!(files(meta), [[file]], "{family}");
         let entry = &meta.attach[0];
-        let EntryKind::Pattern(pattern) = entry.kind() else {
+        let EntryKind::Pattern(declared) = entry.kind() else {
             panic!("{family}: {entry:?}");
         };
-        assert_eq!(&**pattern.source(), GO_TEST, "{family}");
+        assert_eq!(&**declared.source(), pattern, "{family}");
         let binds: Vec<(&str, &str)> = entry
             .bind()
             .iter()
             .map(|(k, t)| (&**k, &**t.source()))
             .collect();
-        assert_eq!(binds, [("test", bind)], "{family}");
+        assert_eq!(binds, [(param, bind)], "{family}");
     }
 
     // Under a runner: the cached runner keeps its doc and files, and no
@@ -412,7 +433,7 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
         Some(&Value::String("//:runner".into()))
     );
     assert_eq!(files(meta(&test)), [["pre_test.go"]]);
-    for family in ["test_run", "test_file", "test_debug"] {
+    for family in ["test_run", "test_file", "test_debug", "bench_run"] {
         assert!(
             resolve(&ws, &host("pre", family)).await?.is_none(),
             "{family} under a runner"
@@ -606,6 +627,153 @@ async fn plugin_go_test_run_runs_one_test() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The distinct names under `out` that recorded themselves: a benchmark
+/// records once per call, and `testing` calls it several times.
+fn ran_once(out: &Path) -> Vec<String> {
+    let mut ran = ran(out);
+    ran.dedup();
+    ran
+}
+
+/// The 1-based line of `two/two_test.go` that declares `func <name>(`.
+fn two_test_line(name: &str) -> anyhow::Result<u32> {
+    let decl = format!("func {name}(");
+    let at = TWO_TEST_GO
+        .lines()
+        .position(|l| l.starts_with(&decl))
+        .with_context(|| format!("two_test.go declares no {name}"))?;
+    Ok(u32::try_from(at + 1)?)
+}
+
+// D23. `bench_run` runs the one benchmark its address names, anchored
+// (BenchmarkA, not BenchmarkAB), and no test: `-test.run ^$` selects none,
+// and `-test.bench` keeps D16's no-match guard out of it. `xbench_run` does
+// the same over the external test package. In the editor, a Benchmark line
+// gets a `bench_run` row, which `heph inspect file` prints and codeLens shows
+// (the same row, I8), and no `test_run` row; a Test line gets no `bench_run`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
+    use heph::engine::{EngineLsp, FileView};
+    use hplugin::lsp::{FileTargetsQuery, LspEngine as _, row_json};
+
+    require_go!();
+    let ws = make_workspace(fixture("attached")?)?;
+    let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
+
+    let out = out_dir(tmp.path(), "bench")?;
+    let exit = invoke(
+        &ws,
+        addr(
+            "two",
+            "bench_run",
+            &[("bench", "BenchmarkA"), ("v", "host")],
+        ),
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(0));
+    assert_eq!(ran_once(&out), ["BenchmarkA"], "one benchmark and no test");
+
+    let out = out_dir(tmp.path(), "xbench")?;
+    let exit = invoke(
+        &ws,
+        addr(
+            "two",
+            "xbench_run",
+            &[("bench", "BenchmarkX"), ("v", "host")],
+        ),
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(0));
+    assert_eq!(ran_once(&out), ["BenchmarkX"]);
+
+    // `heph inspect file two/two_test.go`.
+    let file = "two/two_test.go";
+    let found = Arc::clone(&ws.engine)
+        .file_targets(ws.engine.new_state(), file, None, None, false)
+        .await?;
+    let shown: Vec<(Option<u32>, String)> = found
+        .rows
+        .iter()
+        .map(|r| (r.at.line(), r.addr.format()))
+        .collect();
+    let at = |line: u32| -> Vec<&Addr> {
+        found
+            .rows
+            .iter()
+            .filter(|r| r.at.line() == Some(line))
+            .map(|r| &r.addr)
+            .collect()
+    };
+    let bench_line = two_test_line("BenchmarkA")?;
+    let [bench] = at(bench_line)[..] else {
+        panic!("one row on BenchmarkA's line {bench_line}: {shown:#?}");
+    };
+    assert_eq!(bench.name, "bench_run", "{shown:#?}");
+    assert_eq!(
+        bench.args.get("bench").map(String::as_str),
+        Some("BenchmarkA")
+    );
+    let row = found
+        .rows
+        .iter()
+        .find(|r| &r.addr == bench)
+        .context("the bench row")?;
+    assert_eq!(&*row.title, "Run benchmark");
+    assert_eq!(row.argv[1..], ["run".to_string(), bench.format()]);
+    assert!(row.entrypoint);
+    for name in ["BenchmarkB", "BenchmarkAB"] {
+        let names: Vec<&str> = at(two_test_line(name)?)
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, ["bench_run"], "{name}: {shown:#?}");
+    }
+    let test_line = two_test_line("TestA")?;
+    let names: BTreeSet<&str> = at(test_line).iter().map(|a| a.name.as_str()).collect();
+    assert!(names.contains("test_run"), "{shown:#?}");
+    assert!(!names.contains("bench_run"), "{shown:#?}");
+
+    // codeLens: the editor reads the same resolver, and a lens is its row at
+    // its line, titled by the row's title, its argument the row's JSON.
+    let cli = serde_json::to_value(FileView::from(&found))?;
+    let lsp = EngineLsp::new(Arc::clone(&ws.engine));
+    let answer = tokio::task::spawn_blocking(move || {
+        lsp.file_targets(FileTargetsQuery {
+            file: file.to_owned(),
+            text: None,
+            line: Some(bench_line),
+            explain: false,
+        })
+    })
+    .await?
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let lens = answer
+        .rows
+        .iter()
+        .find(|r| r.at.line() == Some(bench_line))
+        .context("a lens on BenchmarkA's line")?;
+    assert_eq!(&lens.addr, bench);
+    assert_eq!(&*lens.title, "Run benchmark");
+    let lens_json = row_json(lens)?;
+    let cli_row = cli["rows"]
+        .as_array()
+        .context("rows")?
+        .iter()
+        .find(|r| r["addr"] == bench.format())
+        .context("the CLI's bench row")?;
+    assert_eq!(&lens_json, cli_row, "the lens runs the CLI's row");
+    assert!(
+        !answer
+            .rows
+            .iter()
+            .any(|r| r.at.line() == Some(bench_line) && r.addr.name == "test_run"),
+        "no test_run lens on a Benchmark line"
+    );
+    Ok(())
+}
+
 /// Restores a file's mode when dropped, so the workspace can be removed.
 struct RestoreMode(Vec<(PathBuf, std::fs::Permissions)>);
 
@@ -642,7 +810,12 @@ fn resolved(spec: &EngineTargetSpec) -> Resolved {
 
 /// The bound address of `family` this test resolves.
 fn bound(family: &str) -> Addr {
-    addr("two", family, &[("test", "TestA"), ("v", "host")])
+    let (param, value) = if is_bench(family) {
+        ("bench", "BenchmarkA")
+    } else {
+        ("test", "TestA")
+    };
+    addr("two", family, &[(param, value), ("v", "host")])
 }
 
 // I5: `get` of a bound family opens no `_test.go`. The test name comes from

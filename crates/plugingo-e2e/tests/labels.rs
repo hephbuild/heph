@@ -96,6 +96,8 @@ async fn go_listed_facts_equal_spec_and_def() -> anyhow::Result<()> {
         "xtest_run",
         "xtest_file",
         "xtest_debug",
+        "bench_run",
+        "xbench_run",
     ] {
         assert!(names.contains(want), "{want} never resolved: {names:?}");
     }

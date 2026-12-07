@@ -17,8 +17,8 @@ pub(crate) const TEST: &[&str] = &["test", "go-test"];
 /// The race runners. Deliberately *not* [`TEST`]: `label(test)` keeps meaning
 /// the ordinary suite, and a race build is several times slower.
 pub(crate) const TEST_RACE: &[&str] = &["test-race", "go-test-race"];
-/// The IDE entrypoint families (`test_run`, `test_file`, `test_debug`, and
-/// their `xtest_` twins). Not [`TEST`]: they are uncached and run in the caller's
+/// The IDE entrypoint families (`test_run`, `test_file`, `test_debug`,
+/// `bench_run`, and their `x` twins). Not [`TEST`]: they are uncached and run in the caller's
 /// environment, so `label(test)` must not reach them.
 pub(crate) const IDE: &[&str] = &["ide"];
 /// The attach hint of every target attached to a test binary's files: a glob
@@ -116,7 +116,9 @@ pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
         ),
         // A race run carries no meta: the lenses run the ordinary binary.
         "test_race" | "xtest_race" => ((TEST_RACE, cx.test_driver, Some(false)), NOT_ATTACHED),
-        "test_run" | "test_file" | "test_debug" | "xtest_run" | "xtest_file" | "xtest_debug" => {
+        // The IDE entrypoint families, named in one place
+        // (`target_ide::ide_target`).
+        name if crate::plugingo::target_ide::ide_target(name).is_some() => {
             ((IDE, cx.test_driver, Some(false)), (TEST_FILES_HINT, true))
         }
         // `format` and `lint` write the package's Go files in place, and only
@@ -190,6 +192,8 @@ mod tests {
             ("xtest_file", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
             ("test_debug", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
             ("xtest_debug", false, false, Some("bash"), Some(IDE), Some("bash"), Some(false), hint, true),
+            ("bench_run", false, false, Some("exec"), Some(IDE), Some("exec"), Some(false), hint, true),
+            ("xbench_run", false, false, Some("bash"), Some(IDE), Some("bash"), Some(false), hint, true),
             ("lint", true, false, None, Some(LINT), Some("go.lint_fix"), None, none, false),
             ("lint-check", true, false, None, Some(LINT_CHECK), Some("go.lint_gate"), Some(false), none, false),
             ("format", true, false, None, Some(FORMAT), Some("go.format"), None, none, false),

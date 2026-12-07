@@ -9,8 +9,9 @@ import (
 // record appends name to `ran` in the directory $HEPH_TEST_OUT names. An
 // entrypoint runs on the caller's own fds, so this file is how a test sees
 // which tests ran. Without the variable (the cached `:test`, or the binary
-// run by hand) it does nothing.
-func record(t *testing.T, name string) {
+// run by hand) it does nothing. A benchmark records once per call, so
+// several times.
+func record(t testing.TB, name string) {
 	t.Helper()
 	out := os.Getenv("HEPH_TEST_OUT")
 	if out == "" {
@@ -40,7 +41,19 @@ func TestAB(t *testing.T) { record(t, "TestAB") }
 func TestB(t *testing.T) { record(t, "TestB") }
 
 func BenchmarkB(b *testing.B) {
+	record(b, "BenchmarkB")
 	for i := 0; i < b.N; i++ {
 		_ = Two()
 	}
 }
+
+func BenchmarkA(b *testing.B) {
+	record(b, "BenchmarkA")
+	for i := 0; i < b.N; i++ {
+		_ = Two()
+	}
+}
+
+// BenchmarkAB is BenchmarkA's near miss: `^(?:BenchmarkA)$` must not select
+// it.
+func BenchmarkAB(b *testing.B) { record(b, "BenchmarkAB") }

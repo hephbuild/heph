@@ -1304,9 +1304,11 @@ const TEST_TARGET_NAMES: &[&str] = &[
     "test_run",
     "test_file",
     "test_debug",
+    "bench_run",
     "xtest_run",
     "xtest_file",
     "xtest_debug",
+    "xbench_run",
     "build_test",
     "build_xtest",
     "build_test_lib",
@@ -4200,6 +4202,18 @@ use hplugin::provider::{ProbeRequest, ProbeResponse};
 
 #[cfg(test)]
 mod tests {
+    /// Every IDE family, the bench ones included (D23), is a known test
+    /// target name, so `test.skip` gates it and `get` reaches it; and a
+    /// runnable one, so `list` gates it to the host.
+    #[test]
+    fn ide_families_are_test_target_names() {
+        for name in super::target_ide::IDE_TARGET_NAMES {
+            assert!(super::TEST_TARGET_NAMES.contains(name), "{name}");
+            assert!(super::is_known_go_target_name(name), "{name}");
+            assert!(super::is_run_test_target_name(name), "{name}");
+        }
+    }
+
     /// Runtime for provider construction in plain #[test]s (and uniform in
     /// async ones): with_tag_task spawns on a handle, so give it one that
     /// outlives the process.

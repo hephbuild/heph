@@ -472,10 +472,13 @@ with tests:
 | `test_run` | family, entrypoint | "Run test" on each test function: `@test=<name>` |
 | `test_file` | family, entrypoint | "Run this file's tests" on the file: `@test=<a\|b\|c>` |
 | `test_debug` | family, entrypoint, endpoint `debug` (`delve`) | "Debug test" on each test function, delve on port 2345 by default |
-| `xtest`, `xtest_run`, `xtest_file`, `xtest_debug` | the same | the same, over `XTestGoFiles` (the external `_test` package) |
+| `bench_run` | family, entrypoint | "Run benchmark" on each benchmark function: `@bench=<name>` |
+| `xtest`, `xtest_run`, `xtest_file`, `xtest_debug`, `xbench_run` | the same | the same, over `XTestGoFiles` (the external `_test` package) |
 
 The families carry the `ide` label and run the package's test binary with
-`-test.run '^(?:<test>)$'`, taking their deps and env from the same place as
+`-test.run '^(?:<test>)$'` (`bench_run`: `-test.run '^$' -test.bench
+'^(?:<bench>)$' -test.benchmem`, so the one benchmark runs and no test; a
+benchmark has no debug family), taking their deps and env from the same place as
 `:test` (with `runtime_env` merged in, `pass_env` dropped: an entrypoint has
 your environment). `test_debug` runs it under a delve heph pins and builds
 with the workspace's Go toolchain (`//@heph/go/dlv/v1.27.2:dlv`), headless with
@@ -508,6 +511,12 @@ differ:
 | a non-ASCII name (`TestÉté`) | no match | a test | no lens |
 | `func TestX(f *testing.F)`, `func FuzzX(t *testing.T)` | a match | not a test | a lens that fails (no-match exit) |
 | a test signature inside a multi-line `/* … */` or raw string | a match | not a test | a lens that fails |
+
+A benchmark is found by its own pattern,
+`^func (Benchmark(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.B\)`, with the same
+kinds of divergence. The no-match exit does not cover it: `-test.bench` set
+skips the check, so a `bench_run` whose benchmark is gone runs nothing and
+passes.
 
 **Known limits.**
 

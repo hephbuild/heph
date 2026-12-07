@@ -1074,6 +1074,44 @@ var _ = "func TestInString(t *testing.T) {}"
         assert_eq!(pattern_names(corpus), scanned);
     }
 
+    /// The bench families' pattern (D23) finds the benchmarks the scan
+    /// registers, and nothing `-test.run` selects.
+    #[test]
+    fn plugin_go_bench_pattern_agrees_with_testmain_scan() {
+        let corpus = r#"package pkg
+
+import "testing"
+
+func BenchmarkA(b *testing.B) {}
+func Benchmark(b *testing.B) {}
+func Benchmark_x(b *testing.B) {}
+func Benchmark2( b *testing.B) {}
+
+// Neither: not a benchmark by name, type or kind.
+func Benchmarklower(b *testing.B) {}
+func BenchmarkWithT(t *testing.T) {}
+func TestA(t *testing.T) {}
+func FuzzA(f *testing.F) {}
+func (s *suite) BenchmarkMethod(b *testing.B) {}
+"#;
+        let partial = process_reader("_test", corpus.as_bytes()).expect("scan");
+        let scanned: Vec<String> = partial.benchmarks.into_iter().map(|f| f.name).collect();
+        assert_eq!(
+            scanned,
+            ["BenchmarkA", "Benchmark", "Benchmark_x", "Benchmark2"],
+            "the corpus is what the scan finds"
+        );
+        let re = regex::Regex::new(crate::plugingo::target_ide::GO_BENCH_PATTERN)
+            .expect("the bench pattern compiles");
+        let matched: Vec<String> = corpus
+            .lines()
+            .filter_map(|line| re.captures(line))
+            .filter_map(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+            .collect();
+        assert_eq!(matched, scanned);
+    }
+
     #[test]
     fn pattern_diverges_on_a_non_ascii_name() {
         // Go's rule (and the scan's) is "the rune after the prefix is not
