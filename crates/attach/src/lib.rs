@@ -456,6 +456,43 @@ mod tests {
         })
     }
 
+    /// Two endpoints of one target defaulting to the same port are refused
+    /// at declaration: `heph run --endpoint` overrides one port by name and
+    /// binds every other at its default, so a shared default would bind one
+    /// port twice. Any pair is refused, not only neighbours by name.
+    #[test]
+    fn endpoints_sharing_a_default_port_are_refused() {
+        assert_eq!(
+            endpoints(vec![
+                endpoint("zz", "delve", 1234),
+                endpoint("aa", "gdb-remote", 1234)
+            ]),
+            Err(MetaError::EndpointPortShared {
+                first: "aa".into(),
+                second: "zz".into(),
+                port: 1234
+            })
+        );
+        assert_eq!(
+            endpoints(vec![
+                endpoint("aa", "delve", 2345),
+                endpoint("mm", "delve", 2346),
+                endpoint("zz", "delve", 2345)
+            ]),
+            Err(MetaError::EndpointPortShared {
+                first: "aa".into(),
+                second: "zz".into(),
+                port: 2345
+            })
+        );
+        let ok = endpoints(vec![
+            endpoint("aa", "delve", 2345),
+            endpoint("zz", "delve", 2346),
+        ])
+        .expect("distinct ports");
+        assert_eq!(ok.endpoints.len(), 2);
+    }
+
     /// `endpoint_meta_checked`: every shape check on an endpoint, the one
     /// BUILD evaluation and ABI decode both run (I11).
     #[test]
@@ -517,24 +554,14 @@ mod tests {
         assert_eq!(endpoints(n(8)).expect("8").endpoints.len(), MAX_ENDPOINTS);
         assert_eq!(endpoints(n(9)), Err(MetaError::TooManyEndpoints(9)));
 
-        // Distinct names and distinct default ports; sorted by name.
+        // Distinct names (distinct default ports: the test below); sorted
+        // by name.
         assert_eq!(
             endpoints(vec![
                 endpoint("debug", "delve", 1),
                 endpoint("debug", "gdb-remote", 2)
             ]),
             Err(MetaError::DuplicateEndpoint("debug".into()))
-        );
-        assert_eq!(
-            endpoints(vec![
-                endpoint("zz", "delve", 1234),
-                endpoint("aa", "gdb-remote", 1234)
-            ]),
-            Err(MetaError::EndpointPortShared {
-                first: "aa".into(),
-                second: "zz".into(),
-                port: 1234
-            })
         );
         let sorted =
             endpoints(vec![endpoint("zz", "delve", 1), endpoint("aa", "delve", 2)]).expect("ok");
