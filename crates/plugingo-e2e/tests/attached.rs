@@ -17,7 +17,7 @@
 mod common;
 
 use anyhow::Context as _;
-use common::{fixture, make_workspace, make_workspace_with_dlv, require_go};
+use common::{HOST_DLV, fixture, make_workspace, make_workspace_with_dlv, require_go};
 use futures::TryStreamExt as _;
 use hcore::hmemoizer::downcast_chain_ref;
 use hcore::htvalue::Value;
@@ -307,7 +307,7 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
     )?;
     // The debug families' shape with delve configured; nothing here builds
     // it. Unset is `go_debug_without_dlv_resolves_and_fails_to_run`.
-    let ws = make_workspace_with_dlv(dir, DLV)?;
+    let ws = make_workspace_with_dlv(dir)?;
 
     let addrs = listed(&ws).await?;
     let all: BTreeSet<String> = FAMILIES.iter().map(|f| (*f).to_string()).collect();
@@ -1456,41 +1456,51 @@ async fn plugin_go_testmain_marks_are_race_free() -> anyhow::Result<()> {
 
 // ---- test_debug and delve ----
 
-/// The fixture's delve, as a workspace provides it: `tools/dlv` is a Go
-/// module whose `tool` directive requires `github.com/go-delve/delve`, and
-/// plugin-go builds the third-party `cmd/dlv` main package like any binary.
-/// The go plugin's `dlv` option names it.
-const DLV: &str =
-    "//tools/dlv/@heph/go/thirdparty/github.com/go-delve/delve@v1.27.2/cmd/dlv:build@v=host";
-
-/// The package of [`DLV`], whatever args an event spells it with.
-const DLV_PKG: &str = "tools/dlv/@heph/go/thirdparty/github.com/go-delve/delve@v1.27.2/cmd/dlv";
+/// The fixture's delve, as the go plugin's `dlv` option names it: the host's
+/// (devenv's), through a `hostbin`-shaped shim.
+const DLV: &str = HOST_DLV;
 
 /// The `attached` fixture with the go plugin's `dlv` option set to [`DLV`].
-///
-/// `tools/dlv` is a module of its own, so the variants the workspace root
-/// declares stop at its boundary: it declares `host`, this machine, as a
-/// workspace building delve for its developers would. Written here because
-/// the platform is the test host's.
 fn dlv_workspace() -> anyhow::Result<htestkit::Workspace> {
-    let dir = fixture("attached")?;
-    let build = dir.path().join("tools/dlv/BUILD");
-    std::fs::write(
-        &build,
-        format!(
-            "provider_state(provider = \"go\", variants = {{\"host\": \
-             {{\"goos\": \"{}\", \"goarch\": \"{}\"}}}})\n",
-            hcore::htplatform::os(),
-            hcore::htplatform::arch()
-        ),
-    )
-    .with_context(|| format!("write {}", build.display()))?;
-    make_workspace_with_dlv(dir, DLV)
+    make_workspace_with_dlv(fixture("attached")?)
 }
+
+/// Builds `target` and drops its result: the cold Go build a delve session
+/// needs, done before its clock starts so its timeout times the session.
+async fn prebuild(ws: &htestkit::Workspace, target: &Addr) -> anyhow::Result<()> {
+    let rs = ws.engine.new_state();
+    drop(
+        ws.engine
+            .clone()
+            .result_addr(
+                rs.clone(),
+                target,
+                OutputMatcher::All,
+                &ResultOptions::default(),
+            )
+            .await
+            .with_context(|| format!("prebuild {}", target.format()))?,
+    );
+    drop(rs);
+    Ok(())
+}
+
+/// The `//two` test binary of the debug tree that `:test_debug` runs.
+fn two_debug_binary() -> Addr {
+    addr(
+        "two",
+        "build_test",
+        &[("debug", "1"), ("v", "host"), ("vp", "")],
+    )
+}
+
+/// How long a delve session may take once what it runs is built.
+const SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Whether `addr`, as an event names it, is the fixture's delve.
 fn is_dlv(addr: &str) -> bool {
-    parse_addr(addr).is_ok_and(|a| a.name == "build" && a.package.as_str() == DLV_PKG)
+    let dlv = parse_addr(DLV).expect("DLV is an address");
+    parse_addr(addr).is_ok_and(|a| a.name == dlv.name && a.package == dlv.package)
 }
 
 /// A `run` option as one string: an exec argv joined by spaces, or a bash line.
@@ -1999,27 +2009,27 @@ fn debugserver_unusable() -> Option<String> {
     }
 }
 
-// Delve's laziness, first half: listing the workspace, resolving the
-// `test_debug` family, running `:test` and invoking `:test_run` never build
-// delve, nor anything of the debug tree. The second half, that running
+// Delve's laziness, first half: resolving the `test_debug` family, running
+// `:test` and invoking `:test_run` never build delve, nor anything of the
+// debug tree. The second half, that running
 // `:test_debug` does build delve, is `go_debug_run_listens_on_client_port`.
 //
-// Three tests, not one: each is a cold Go build of its own (the ordinary test
-// binary, the debug tree, delve), and on a CI runner the three in one test
-// passed nextest's 10-minute kill.
+// Three tests, not one: the ordinary test binary and the debug tree are each a
+// cold Go build of minutes on a CI runner, and with delve's session in one
+// test they passed nextest's 10-minute kill.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_test_run_builds_neither_delve_nor_the_debug_tree() -> anyhow::Result<()> {
     require_go!();
     let ws = dlv_workspace()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-    // Nothing lists delve, and the debug run names it.
+    // The debug run names delve. (Listing it is the host-binary target's
+    // business, not plugin-go's; this harness's stand-in is listed.)
     let addrs = listed(&ws).await?;
     assert!(
         families_in(&addrs, "two").contains("test_debug"),
         "not vacuous: the package has a test_debug: {addrs:?}"
     );
-    assert!(!addrs.iter().any(|a| is_dlv(&a.format())), "{addrs:?}");
     let debug = must_resolve(&ws, &host("two", "test_debug")).await?;
     let run = run_text(debug.config.get("run"));
     assert!(run.contains(&format!("${{src:{DLV}}}")), "{run}");
@@ -2140,6 +2150,10 @@ async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // The debug tree is built first, outside the session's clock; delve is
+    // not, since the run building it is what this test pins.
+    prebuild(&ws, &two_debug_binary()).await?;
+
     // `--endpoint debug=<port>`: the client's port, not the default.
     let port = free_port()?;
     let out = out_dir(tmp.path(), "debug")?;
@@ -2157,8 +2171,7 @@ async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
         };
         anyhow::Ok((status, session.await?))
     };
-    // Under nextest's 10-minute kill: building delve fetches its modules.
-    let (status, exit) = tokio::time::timeout(std::time::Duration::from_secs(480), attach)
+    let (status, exit) = tokio::time::timeout(SESSION_TIMEOUT, attach)
         .await
         .context("the delve session hung")??;
     assert_eq!(status, 0, "the test process under delve");
@@ -2348,6 +2361,9 @@ async fn go_debug_breakpoint_binds_workspace_file() -> anyhow::Result<()> {
         .position(|l| l.contains(r#"record(t, "TestA")"#))
         .context("two_test.go has no `record(t, \"TestA\")`")?
         + 1;
+    // The debug tree is a cold build, minutes on a CI runner: built first, so
+    // the timeout below times the session alone.
+    prebuild(&ws, &two_debug_binary()).await?;
     let port = free_port()?;
     let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
     let out = out_dir(tmp.path(), "debug")?;
@@ -2369,8 +2385,7 @@ async fn go_debug_breakpoint_binds_workspace_file() -> anyhow::Result<()> {
         };
         anyhow::Ok((status, session.await?))
     };
-    // Under nextest's 10-minute kill: building delve fetches its modules.
-    let (status, exit) = tokio::time::timeout(std::time::Duration::from_secs(480), attach)
+    let (status, exit) = tokio::time::timeout(SESSION_TIMEOUT, attach)
         .await
         .context("the delve session hung")??;
     assert_eq!(status, 0, "the test process under delve");

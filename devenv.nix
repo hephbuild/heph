@@ -201,6 +201,12 @@ in
     # `GOTOOLCHAIN=local` below makes a go.mod that needs a newer Go fail
     # instead of downloading one.
     go
+    # delve, for the go plugin's debug families. heph ships none (the `dlv`
+    # option names a target the workspace provides); the plugingo-e2e debug
+    # tests use this one through `//@heph/bin:dlv`, rather than building delve
+    # from source, a cold build of minutes on a CI runner. It must support the
+    # Go above: this nixpkgs has 1.27.2, the release for Go 1.27.
+    pkgs.delve
     pkgs.buf
     (buffaPlugin "protoc-gen-buffa" buffaAsset.gen)
     (buffaPlugin "protoc-gen-buffa-packaging" buffaAsset.packaging)

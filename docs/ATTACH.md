@@ -500,7 +500,10 @@ plugins:
       dlv: "//tools:dlv"
 ```
 
-One way to build it with plugin-go itself: a Go module, say `tools/dlv/`,
+The simplest is the `dlv` already on `PATH` (from Nix, devenv, `go
+install`, …): `dlv: "//@heph/bin:dlv"`, heph's host-binary target, which is
+what heph's own tests do with devenv's delve. It must support the Go version
+the tests build with. One way to build it with plugin-go itself: a Go module, say `tools/dlv/`,
 whose `go.mod` has `tool github.com/go-delve/delve/cmd/dlv` (and its
 `go.sum`), and `dlv:
 "//tools/dlv/@heph/go/thirdparty/github.com/go-delve/delve@<version>/cmd/dlv:build"`.

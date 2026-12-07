@@ -472,7 +472,7 @@ fn make_workspace_ordered_runner(
         fs_skip,
         gotool,
         runner,
-        Tools { govet, dlv: None },
+        Tools { govet, dlv: false },
     )?
     .build()
     .context("build plugingo workspace")
@@ -481,20 +481,34 @@ fn make_workspace_ordered_runner(
 /// The tools a workspace's go plugin is configured with, besides the
 /// toolchain and the runner.
 #[derive(Debug, Clone, Copy)]
-struct Tools<'a> {
+struct Tools {
     /// Which heph-govet lints.
     govet: Govet,
-    /// The go plugin's `dlv` option: the target whose single output is the
-    /// delve the debug families run. `None` leaves it unset.
-    dlv: Option<&'a str>,
+    /// Whether the go plugin's `dlv` option is set, to [`HOST_DLV`]. Unset
+    /// otherwise.
+    dlv: bool,
 }
 
-/// [`make_workspace`], with the go plugin's `dlv` option set to `dlv`, as a
-/// workspace that debugs its tests configures it.
-pub fn make_workspace_with_dlv(dir: TempDir, dlv: &str) -> anyhow::Result<Workspace> {
+/// The delve a debug workspace runs: as a real workspace would name the host's
+/// (`hostbin`), a shim that execs the `dlv` on `PATH`, which devenv provides.
+pub const HOST_DLV: &str = "//@heph/bin:dlv";
+
+/// Absolute path to the host's `dlv`. Missing is an error, not a skip: a debug
+/// test that skipped would pass without debugging anything.
+fn dlv_bin_path() -> anyhow::Result<String> {
+    let path = which::which("dlv")
+        .context("no `dlv` on PATH: the devenv shell provides delve (`pkgs.delve`)")?;
+    path.to_str()
+        .map(str::to_owned)
+        .context("the path to `dlv` is not UTF-8")
+}
+
+/// [`make_workspace`], with the go plugin's `dlv` option set to [`HOST_DLV`],
+/// as a workspace that debugs its tests configures it.
+pub fn make_workspace_with_dlv(dir: TempDir) -> anyhow::Result<Workspace> {
     let tools = Tools {
         govet: Govet::Release,
-        dlv: Some(dlv),
+        dlv: true,
     };
     workspace_builder(dir, false, true, &[], HOST_GO, None, tools)?
         .build()
@@ -509,7 +523,7 @@ pub fn make_workspace_with_parallelism(
 ) -> anyhow::Result<Workspace> {
     let tools = Tools {
         govet: Govet::Release,
-        dlv: None,
+        dlv: false,
     };
     workspace_builder(dir, false, true, &[], HOST_GO, None, tools)?
         .with_parallelism(parallelism)
@@ -525,10 +539,11 @@ fn workspace_builder(
     fs_skip: &[&str],
     gotool: &str,
     runner: Option<&str>,
-    tools: Tools<'_>,
+    tools: Tools,
 ) -> anyhow::Result<WorkspaceBuilder> {
     let Tools { govet, dlv } = tools;
-    let dlv = dlv.map(str::to_string);
+    let dlv_bin = dlv.then(dlv_bin_path).transpose()?;
+    let dlv = dlv.then(|| HOST_DLV.to_string());
     // Built here, not by a target: the sandbox has no HOME, so no GOCACHE, and a
     // cold `go build` there would recompile x/tools for every test.
     let tree_govet = match govet {
@@ -640,6 +655,25 @@ fn workspace_builder(
                         "printf '#!/bin/sh\\nexec \"{cc_bin}\" \"$@\"\\n' > cc\nchmod +x cc"
                     )),
                     out: std::collections::HashMap::from([(String::new(), vec!["cc".to_string()])]),
+                    codegen: None,
+                    deps: Default::default(),
+                    labels: vec![],
+                    ..Default::default()
+                });
+            }
+            // Stand-in for the hostbin `//@heph/bin:dlv` ([`HOST_DLV`]), a
+            // shim as hostbin's is.
+            if let Some(dlv_bin) = &dlv_bin {
+                targets.push(pluginstatictarget::Target {
+                    addr: HOST_DLV.to_string(),
+                    driver: "bash".to_string(),
+                    run: Some(format!(
+                        "printf '#!/bin/sh\\nexec \"{dlv_bin}\" \"$@\"\\n' > dlv\nchmod +x dlv"
+                    )),
+                    out: std::collections::HashMap::from([(
+                        String::new(),
+                        vec!["dlv".to_string()],
+                    )]),
                     codegen: None,
                     deps: Default::default(),
                     labels: vec![],
