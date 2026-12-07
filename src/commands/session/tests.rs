@@ -10,7 +10,9 @@ use futures::stream::BoxStream;
 use hcore::events::BuildEventKind;
 
 use super::attach::{Outcome, outcome_result, trigger_on};
+use super::lsp::SessionsForLsp;
 use super::*;
+use crate::pluginbuildfile::{LspSession, LspSessionStat, LspSessions as _, LspWorkspaceRoot};
 use crate::tui::session::format::{
     LockWaitEntry, RunningTarget, SessionEnd, SnapshotCounts, files,
 };
@@ -2312,4 +2314,293 @@ fn inflight_record_keys_subset_of_fields() -> anyhow::Result<()> {
         id: "id".to_owned(),
         report: "report",
     })
+}
+
+// ---- The BUILD-file LSP's reader ----
+
+fn lsp_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+fn lsp_reader(root: &Path, rt: &tokio::runtime::Runtime) -> SessionsForLsp {
+    SessionsForLsp::with_clock(root, rt.handle().clone(), Duration::from_secs(60), || NOW)
+}
+
+/// A live (lock held), an ended and another workspace's session: the editor's
+/// `heph/sessions` rows are `heph session list --json`'s, field for field.
+#[test]
+fn lsp_sessions_request_matches_cli() {
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    let done = SessionId::new(T0, 1);
+    let live = SessionId::new(T0 + 3_000, 2);
+    let other = SessionId::new(T0 + 6_000, 3);
+    write_session(
+        &root,
+        &meta(done, 1, &["heph", "run", "//a:b"]),
+        &build_records("//a:b", T0, Some(0)),
+        Some(&ended(Some(0), T0 + 1_000)),
+    );
+    let live_dir = write_session(
+        &root,
+        &meta(live, 2, &["heph", "run", "//c:d"]),
+        &build_records("//c:d", T0 + 3_000, None),
+        Some(&SessionSnapshot {
+            last_event_unix_ms: Some(NOW),
+            ..SessionSnapshot::default()
+        }),
+    );
+    let _lock = hold_lock(&live_dir);
+    let mut elsewhere = meta(other, 3, &["heph", "run", "//e:f"]);
+    elsewhere.workspace_root = Some("/w/other".to_owned());
+    write_session(
+        &root,
+        &elsewhere,
+        &build_records("//e:f", T0 + 6_000, Some(0)),
+        Some(&ended(Some(0), T0 + 7_000)),
+    );
+
+    let rt = lsp_runtime();
+    let lsp = lsp_reader(&root, &rt)
+        .list(&LspWorkspaceRoot::new("/w/pacu"))
+        .expect("heph/sessions");
+    let file = FileSource::new(&root);
+    let sources: [&dyn SessionSource; 1] = [&file];
+    let cli: Vec<serde_json::Value> =
+        serde_json::from_str(&rt.block_on(run_list(&sources, Workspace::Only("/w/pacu"), true)))
+            .expect("json");
+
+    assert_eq!(lsp, cli);
+    let ids: Vec<&str> = lsp.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(ids.len(), 2, "{lsp:?}");
+    assert!(
+        ids.contains(&done.encode().as_str()) && ids.contains(&live.encode().as_str()),
+        "{ids:?}"
+    );
+    assert!(!ids.contains(&other.encode().as_str()), "{ids:?}");
+}
+
+/// The editor's lock probe sees the lock taken and released with no file
+/// changing, so the poller reads a session again that it read before its
+/// owner took the lock.
+#[test]
+fn lsp_probe_reports_the_lock() {
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    let id = SessionId::new(T0, 1);
+    let dir = write_session(
+        &root,
+        &meta(id, 1, &["heph", "run", "//a:b"]),
+        &build_records("//a:b", T0, None),
+        None,
+    );
+    let rt = lsp_runtime();
+    let reader = lsp_reader(&root, &rt);
+    let id = id.encode();
+
+    let before = reader.stat().expect("stat");
+    assert!(!reader.lock_held(&id));
+    let lock = hold_lock(&dir);
+    assert!(reader.lock_held(&id));
+    assert_eq!(
+        before,
+        reader.stat().expect("stat"),
+        "the stat stays files only: no probe"
+    );
+    drop(lock);
+    assert!(!reader.lock_held(&id));
+    assert!(
+        !reader.lock_held("../escape"),
+        "not an id: names no directory"
+    );
+}
+
+/// `heph/sessions` matches as the poller does: a workspace opened through a
+/// symlink lists a session recorded under the real path, and the other way
+/// round; another workspace's session is not listed.
+#[test]
+fn lsp_sessions_request_matches_through_a_symlink() {
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).expect("mkdir");
+    let real = real.canonicalize().expect("canonical");
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("mkdir");
+    let (real, link) = (real.to_str().expect("utf-8"), link.to_str().expect("utf-8"));
+    let rt = lsp_runtime();
+
+    for (n, (opened, recorded)) in [(link, real), (real, link)].into_iter().enumerate() {
+        let root = tmp.path().join(format!("sessions{n}"));
+        let ours = SessionId::new(T0, 1);
+        let mut m = meta(ours, 1, &["heph", "run", "//a:b"]);
+        m.workspace_root = Some(recorded.to_owned());
+        write_session(&root, &m, &build_records("//a:b", T0, None), None);
+        let theirs = SessionId::new(T0 + 1_000, 2);
+        let mut m = meta(theirs, 2, &["heph", "run", "//c:d"]);
+        m.workspace_root = Some(elsewhere.to_str().expect("utf-8").to_owned());
+        write_session(&root, &m, &build_records("//c:d", T0, None), None);
+
+        let rows = lsp_reader(&root, &rt)
+            .list(&LspWorkspaceRoot::new(opened))
+            .expect("heph/sessions");
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(
+            ids,
+            [ours.encode().as_str()],
+            "opened at {opened}, recorded at {recorded}"
+        );
+    }
+}
+
+/// One read-only phase of `stat`, `snapshot` and `list`, asserting the tree
+/// is the same around it.
+fn lsp_read_phase(
+    root: &Path,
+    rt: &tokio::runtime::Runtime,
+    id: SessionId,
+) -> (Vec<LspSessionStat>, LspSession) {
+    chmod_tree(root, 0o555, 0o444);
+    let before = tree(root);
+    let reader = lsp_reader(root, rt);
+    let stat = reader.stat();
+    let session = reader.snapshot(&id.encode());
+    let rows = reader.list(&LspWorkspaceRoot::new("/w/pacu"));
+    let after = tree(root);
+    chmod_tree(root, 0o755, 0o644);
+    assert_eq!(before, after, "the LSP changed the sessions directory");
+    let rows = rows.expect("list");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    (
+        stat.expect("stat"),
+        session.expect("snapshot").expect("the session"),
+    )
+}
+
+/// Across a session's lifecycle (live, then its owner writes its end and
+/// lets the lock go), the LSP's reads write nothing (I10).
+#[test]
+fn lsp_sessions_never_write() {
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    let id = SessionId::new(T0, 1);
+    let dir = write_session(
+        &root,
+        &meta(id, 1, &["heph", "run", "//a:b"]),
+        &build_records("//a:b", T0, None),
+        Some(&SessionSnapshot {
+            last_event_unix_ms: Some(NOW),
+            ..SessionSnapshot::default()
+        }),
+    );
+    let rt = lsp_runtime();
+
+    let lock = hold_lock(&dir);
+    let (stat_live, live) = lsp_read_phase(&root, &rt, id);
+    assert!(live.live, "{live:?}");
+    assert_eq!(stat_live.len(), 1, "{stat_live:?}");
+
+    // The owner finishes: writes its end, then releases the lock.
+    std::fs::write(
+        dir.join(files::STATUS),
+        serde_json::to_vec(&ended(Some(0), NOW)).expect("status"),
+    )
+    .expect("status");
+    drop(lock);
+    let (stat_done, done) = lsp_read_phase(&root, &rt, id);
+    assert!(!done.live, "{done:?}");
+    assert_eq!(stat_done.len(), 1, "{stat_done:?}");
+    assert_ne!(
+        stat_live[0].status, stat_done[0].status,
+        "the end moved status.json's stamp"
+    );
+}
+
+/// A private session (`~/.heph/private-sessions`) is never the editor's to
+/// show: the reader over `~/.heph/sessions` does not see it.
+#[test]
+fn lsp_private_sessions_hidden() {
+    let home = hcore::fsutil::tempdir().expect("tempdir");
+    let heph = home.path().join(".heph");
+    let sessions = heph.join(crate::tui::session::SESSIONS_DIR);
+    let listed = SessionId::new(T0, 1);
+    let private = SessionId::new(T0 + 3_000, 2);
+    write_session(
+        &sessions,
+        &meta(listed, 1, &["heph", "run", "//a:b"]),
+        &build_records("//a:b", T0, Some(0)),
+        Some(&ended(Some(0), T0 + 1_000)),
+    );
+    let private_dir = write_session(
+        &heph.join(crate::tui::session::PRIVATE_SESSIONS_DIR),
+        &meta(private, 2, &["heph", "run", "//c:d"]),
+        &build_records("//c:d", T0 + 3_000, None),
+        None,
+    );
+    let _lock = hold_lock(&private_dir);
+
+    let rt = lsp_runtime();
+    let reader = lsp_reader(&sessions, &rt);
+    let stat: Vec<String> = reader
+        .stat()
+        .expect("stat")
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(stat, vec![listed.encode()]);
+    let rows = reader
+        .list(&LspWorkspaceRoot::new("/w/pacu"))
+        .expect("list");
+    let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(ids, vec![listed.encode().as_str()]);
+    assert_eq!(
+        reader.snapshot(&private.encode()).expect("snapshot"),
+        None,
+        "a private session read by id"
+    );
+}
+
+/// A live owner whose `status.json` is torn is not shown as live (its
+/// progress ends); one that has not written it yet is, with no counts.
+#[test]
+fn lsp_session_torn_or_missing_status() {
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    let torn = SessionId::new(T0, 1);
+    let fresh = SessionId::new(T0 + 3_000, 2);
+    let torn_dir = write_session(
+        &root,
+        &meta(torn, 1, &["heph", "run", "//a:b"]),
+        &build_records("//a:b", T0, None),
+        None,
+    );
+    std::fs::write(torn_dir.join(files::STATUS), b"{\"counts\": {").expect("status");
+    let fresh_dir = write_session(
+        &root,
+        &meta(fresh, 2, &["heph", "run", "//c:d"]),
+        &build_records("//c:d", T0 + 3_000, None),
+        None,
+    );
+    let _torn_lock = hold_lock(&torn_dir);
+    let _fresh_lock = hold_lock(&fresh_dir);
+
+    let rt = lsp_runtime();
+    let reader = lsp_reader(&root, &rt);
+    let s = reader
+        .snapshot(&torn.encode())
+        .expect("snapshot")
+        .expect("the torn session");
+    assert!(!s.live, "{s:?}");
+    let s = reader
+        .snapshot(&fresh.encode())
+        .expect("snapshot")
+        .expect("the fresh session");
+    assert!(s.live, "{s:?}");
+    assert_eq!(s.counts, None, "{s:?}");
+    assert_eq!(s.title, "heph run //c:d");
+    assert_eq!(s.workspace_root.as_deref(), Some("/w/pacu"));
 }

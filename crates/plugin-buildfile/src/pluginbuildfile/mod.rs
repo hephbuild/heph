@@ -12,9 +12,14 @@ mod types;
 pub use checks::format::check_verdict as format_check_verdict;
 pub use checks::targets::{ChecksOptions, ShadowedCheck, ShadowedChecks};
 pub use lsp::{Explanation as LspExplanation, explain as lsp_explain, serve_stdio};
+pub use lsp::{
+    FileStamp as SessionFileStamp, LspSession, LspSessions, ManualTimer as LspManualTimer,
+    SessionCounts as LspSessionCounts, SessionStat as LspSessionStat,
+    SessionTimer as LspSessionTimer, WorkspaceRoot as LspWorkspaceRoot,
+};
 /// The transport-free LSP loop, for the editor-shaped harness in `tests/lsp.rs`.
 #[cfg(feature = "test-support")]
-pub use lsp::{RunOptions as LspRunOptions, run as lsp_run, run_with as lsp_run_with};
+pub use lsp::{RunOptions as LspRunOptions, run_with as lsp_run_with};
 pub use provider::{
     DEFAULT_INDENT, DriverSource, FormatSettings, Provider, build_file_indent_from_options,
     build_file_patterns_from_options, build_files_in_dir, default_build_file_patterns,

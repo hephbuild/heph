@@ -21,8 +21,14 @@ mod lex;
 mod listing;
 mod position;
 mod server;
+mod sessions;
 pub(crate) mod site;
 mod symbols;
+
+pub use sessions::{
+    FileStamp, LspSession, LspSessions, ManualTimer, SessionCounts, SessionStat, SessionTimer,
+    WorkspaceRoot,
+};
 
 #[cfg(feature = "test-support")]
 pub use server::{RunOptions, run_with};
@@ -37,14 +43,24 @@ use std::sync::Arc;
 /// captures `Handle::current()` at construction and enters it around each
 /// engine listing and buffer evaluation. `build_lsp.rs` enters the command
 /// runtime before calling in.
-pub fn serve_stdio(engine: Arc<dyn LspEngine>) -> anyhow::Result<()> {
+pub fn serve_stdio(
+    engine: Arc<dyn LspEngine>,
+    sessions: Option<Arc<dyn LspSessions>>,
+) -> anyhow::Result<()> {
     // `_io_threads` is intentionally never joined — see the `process::exit` note
     // below. Kept bound (not dropped) so the stdout writer thread stays alive to
     // flush responses until the process exits.
     let (stdio, _io_threads) = Connection::stdio();
 
     // Returns once the client sends `exit` (or stdin closes).
-    run(stdio, engine)?;
+    server::run_with(
+        stdio,
+        engine,
+        server::RunOptions {
+            sessions,
+            ..server::RunOptions::default()
+        },
+    )?;
 
     // Per the LSP spec, `exit` means terminate the process immediately. We must
     // NOT fall through to `io_threads.join()`: its stdin-reader thread blocks
@@ -54,16 +70,6 @@ pub fn serve_stdio(engine: Arc<dyn LspEngine>) -> anyhow::Result<()> {
     // response was already written and flushed (the client sequences `shutdown`
     // before `exit`), so there is nothing left to drain.
     std::process::exit(0);
-}
-
-/// Serve the BUILD-file LSP on `connection` until the client sends `exit` or
-/// disconnects, then return.
-///
-/// The transport-free half of [`serve_stdio`]: the editor-shaped harness in
-/// `tests/lsp.rs` drives it over an in-memory connection. Same runtime
-/// contract as [`serve_stdio`].
-pub fn run(connection: Connection, engine: Arc<dyn LspEngine>) -> anyhow::Result<()> {
-    server::run(connection, engine)
 }
 
 /// What the resolver makes of `<file>:<line>:<col>` (1-based line and column,

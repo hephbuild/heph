@@ -7,7 +7,7 @@ edition = "2024"
 workspace = true
 
 [features]
-# Exposes the transport-free LSP loop (`pluginbuildfile::lsp_run`) to the
+# Exposes the transport-free LSP loop (`pluginbuildfile::lsp_run_with`) to the
 # editor-shaped harness in `tests/lsp.rs`. Never enabled by a binary.
 test-support = []
 
@@ -46,6 +46,9 @@ allocative = "0.3"
 # (`lsp-types` 0.97 is what their `Uri`/`Range` types are) until a deliberate
 # bump moves both together.
 lsp-server = "0.10"
+# The loop selects on the client and the session poller at once; the channel
+# `lsp-server`'s connection already is.
+crossbeam-channel = "0.5"
 lsp-types = "0.97"
 vendored-starlark-lsp = { path = "../vendored-starlark-lsp" }
 tracing = "0.1"

@@ -24,7 +24,7 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 
 | File | What it owns |
 |---|---|
-| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/save/close, routing (each request's `workDoneToken` handed to the listing), formatting, `heph/packageTargets`, shutdown/exit |
+| `server.rs` | The loop on `lsp-server`: `initialize` (capabilities, position-encoding negotiation), open/change/save/close, routing (each request's `workDoneToken` handed to the listing), formatting, `heph/packageTargets`, `heph/sessions`, `heph/windowFocus`, shutdown/exit |
 | `lex.rs` | The token array: kind, span and bracket link per token, lexer errors as tokens |
 | `site.rs` | The resolver: `Site`, `Resolution`, the bracket stack, call extents, the AST overlay |
 | `handlers.rs` | The site-kind table and the merge policy; the renderers and item builders |
@@ -34,6 +34,7 @@ request ──> position.rs (UTF-16/8/32 → byte, once)
 | `diagnostics.rs` | AST checks of `target(` / `provider_state(` keyword arguments; with `requireTypeAnnotations` on, each `def` parameter missing a type, from the checker `build-lint-check` runs (type errors are not shown; see `docs/BUILDFILE_CHECKS.md`) |
 | `index.rs` | The evaluation side channel (each target's declaring call, undocumented `def` signatures) and the per-document shared state |
 | `symbols.rs` | `textDocument/documentSymbol`: the document's targets, from the index's declaring calls, and a BUILD file's `Listed targets` container |
+| `sessions.rs` | This workspace's heph sessions (see "Sessions"): the `LspSessions` trait the binary implements (`src/commands/session/lsp.rs`), the poller thread and its cache, and the `$/progress` items of the live sessions |
 | `crates/vendored-starlark-lsp` | `starlark_lsp` 0.14.2's analysis modules, owned by heph; its `NOTICE` lists every divergence |
 
 ## One workspace
@@ -239,6 +240,111 @@ need not have a BUILD file: that is the point of the request.
   completion and the document symbols (see "Listing"), so a save in the
   package drops it, and a listing that misses the cache reports `$/progress`
   on the request's `workDoneToken`, or on a token the server creates.
+
+### `heph/sessions`
+
+This workspace's heph sessions, for an editor plugin that draws a sessions
+panel. There is no change notification: the plugin asks on the LSP's own
+cadence (see "Sessions"), while its window is focused.
+
+- **Params:** none (`null` or `{}`).
+- **Result:** an array, the rows `heph session list --json` prints in this
+  workspace, built by the list command's own row builder
+  (`src/commands/session/list.rs`, `rows`), so the two never disagree. A
+  session counts when its `workspace_root` is the LSP's root, `heph session
+  list`'s default; one whose `meta.json` is a newer format shows everywhere,
+  as its placeholder row.
+- **Additive-only rows (D26).** The row fields are `heph session list
+  --json`'s, and that contract is additive-only: a field may be added, never
+  renamed or removed. A reader ignores a field it does not know.
+- **Errors:** `InternalError` (-32603) when the sessions directory cannot be
+  read, with the error. A server started without a sessions reader (a test,
+  an embedding) answers `[]`.
+
+No editor reads `~/.heph/sessions/` itself: that layout is versioned for
+heph, and this request is the stable contract.
+
+### `heph/windowFocus`
+
+A notification an editor plugin sends when its window gains or loses focus
+(VS Code's `window.state`, JetBrains frame activation).
+
+- **Params:** `{ "focused": <bool> }`. Malformed params are ignored.
+- The session poller stops while the window is unfocused and polls at once
+  when it regains focus. A client that never sends it counts as always
+  focused.
+
+## Sessions
+
+The LSP shows this workspace's heph sessions (`docs/SESSIONS.md`) through
+standard LSP progress, so every editor shows them without plugin code: a
+live `heph run //go/payments:test` reads `34/120 · //go/payments:build_test`
+in the status bar. Attach and show have no LSP form: a plugin opens a
+terminal running `heph session attach <id>` (or `show`). The in-flight
+report is not surfaced, since asking for it writes `inflight.request` into
+the session's directory and the LSP never writes there (I10).
+
+- **Reader.** `sessions.rs` reads through the `LspSessions` trait, which
+  `heph tool build-lsp` injects (`RunOptions.sessions`) with
+  `SessionsForLsp` (`src/commands/session/lsp.rs`), over the same
+  `SessionSource` `heph session` uses, rooted at `~/.heph/sessions`.
+  `~/.heph/private-sessions` (a `HEPH_NO_SESSION=1` run) is never read. The
+  LSP's own engine work does not run under `tui::run_app`, so it records no
+  session and never reports itself.
+- **Which sessions.** Those whose `workspace_root` is the LSP's root,
+  interactive or an agent's background run: the same spelling, or the same
+  directory once both are canonicalized, so a workspace opened through a
+  symlink matches a session recorded under the real path and the other way
+  round (a root that no longer resolves matches its own spelling only). Each
+  distinct recorded root is resolved once per server and remembered (up to
+  1,024 of them), so `heph/sessions` does not stat other workspaces' roots
+  on every request.
+  `heph/sessions` lists by the same match (`WorkspaceRoot::matches`), so
+  the request and the progress items never disagree. A session is live while its
+  owner holds the lock, has not written its end, and its `status.json`, when
+  there is one, reads. A crashed owner (the lock gone without an end) and a
+  torn `status.json` end its progress; a live owner that has not written a
+  status yet shows as `starting`.
+- **Progress items.** One token per session, `heph/session/<id>`, created
+  with `window/workDoneProgress/create`, distinct from the listing's
+  `heph/listing/<n>`. `begin` carries the command line as its title,
+  `cancellable: false`; each poll that changes the session sends a `report`;
+  a session that ends or vanishes gets its `end`. The message is
+  `done/total · <running target>` (`~total` while the total is still
+  growing, `<n> done` without one, `starting` before the first status); the
+  percentage appears only once the total is complete, so it never moves
+  backwards. A session shown again after its end (its `status.json` read
+  live again) gets a new token, `heph/session/<id>/<n>`, never a reused one.
+- **Client capability.** The poller runs only when the client advertised
+  `window.workDoneProgress` and a reader was injected. A client without it
+  gets no session progress and no error; `heph/sessions` still answers.
+- **Cadence.** A poller thread (`heph-lsp-sessions`) polls every 1 s while a
+  session of this workspace is live and every 5 s otherwise
+  (`RunOptions.session_live_interval` / `session_idle_interval`, so tests set
+  them), not at all while the window is unfocused, and at once when it
+  regains focus (`heph/windowFocus`; no notification ever means focused).
+  It sends each view to the loop, which wakes on it without a client
+  message. On `shutdown` (or exit) the loop stops the poller and joins its
+  thread for up to 1 s; a thread still stuck in a read then (a hung mount) is
+  detached and left to process exit, so shutdown always completes. A poller
+  that dies (it panicked) ends every item it showed; the server carries on
+  without session progress.
+- **Poll cost.** Each poll stats every session directory's `meta.json` and
+  `status.json`, remembers each session's workspace by id, and reads
+  (`SessionSource::snapshot`) only a session that is new, was live, or whose
+  files changed or whose lock was taken since a read found it ended or
+  unreadable (no `meta.json` yet, a torn file). The lock moves with no file
+  changing, so a session read before its owner took the lock shows up on the
+  next poll; it is probed (`FLock::is_path_held`, the probe every viewer
+  uses) only for those ended or unreadable sessions of this workspace, before
+  the read. A failed probe reads as not held, and a stamp may not move, so
+  those sessions are also read again `STALE_REREAD` (30s) after their last
+  read whatever the stat and the probe say: a missed transition shows within
+  30s, at 2 reads a minute per ended session of this workspace (sessions
+  read in the same poll come due in the same poll). Another workspace's
+  session is read once, never again, and its lock never probed, so 1,000
+  finished sessions of other workspaces cost a stat each. It never reads
+  `events.ndjson`.
 
 ## Broken documents
 

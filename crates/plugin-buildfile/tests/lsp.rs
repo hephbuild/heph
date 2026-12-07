@@ -16,6 +16,7 @@
     clippy::indexing_slicing,
     clippy::panic,
     clippy::unreachable,
+    clippy::unwrap_in_result,
     reason = "a test harness: a bad index or an unexpected case is a failed test"
 )]
 
@@ -3885,4 +3886,745 @@ fn package_targets_reports_progress_on_the_request_token() {
     );
     assert_eq!(result["targets"], json!(["//app:x"]));
     assert_eq!(progress_kinds(&lsp), begin_end(json!("tok-2")));
+}
+
+// ---------------------------------------------------------------------------
+// Sessions in the editor (docs/LSP.md, "Sessions").
+// ---------------------------------------------------------------------------
+
+use plugin_buildfile::pluginbuildfile::{
+    LspManualTimer, LspSession, LspSessionCounts, LspSessionStat, LspSessionTimer, LspSessions,
+    LspWorkspaceRoot, SessionFileStamp,
+};
+
+/// What the fake's `snapshot` answers for one session.
+#[derive(Clone)]
+enum FakeRead {
+    Ok(LspSession),
+    /// `snapshot` fails, as a torn `status.json` read by a source that errs.
+    Err,
+    /// `snapshot` finds nothing: the directory was removed after the stat.
+    Gone,
+}
+
+#[derive(Default)]
+struct FakeState {
+    /// Each session's read and file stamp.
+    sessions: std::collections::BTreeMap<String, (FakeRead, u64)>,
+    rows: Vec<Value>,
+    stats: usize,
+    snapshots: std::collections::HashMap<String, usize>,
+    /// The next `stat` panics, killing the poller thread.
+    panic_on_stat: bool,
+    /// `stat` blocks until this is cleared, as a stat on a hung mount does.
+    stuck: bool,
+    /// A `stat` is blocked on `stuck`, or sleeping out `stat_delay`.
+    stuck_in_stat: bool,
+    /// Every `stat` takes this long, as a stat on a slow mount does.
+    stat_delay: Option<Duration>,
+}
+
+/// What a buggy session reader does: the poller thread dies.
+fn reader_panics() -> ! {
+    panic!("the session reader panicked")
+}
+
+/// An [`LspSessions`] held in memory, counting every read.
+#[derive(Default)]
+struct FakeSessions {
+    state: Mutex<FakeState>,
+    polled: Condvar,
+}
+
+impl std::fmt::Debug for FakeSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FakeSessions")
+    }
+}
+
+impl LspSessions for FakeSessions {
+    fn list(&self, _workspace: &LspWorkspaceRoot) -> anyhow::Result<Vec<Value>> {
+        Ok(self.state.lock().expect("fake lock").rows.clone())
+    }
+
+    fn stat(&self) -> anyhow::Result<Vec<LspSessionStat>> {
+        let mut s = self.state.lock().expect("fake lock");
+        if s.panic_on_stat {
+            // Released before the panic, so the lock is not poisoned.
+            drop(s);
+            reader_panics();
+        }
+        if s.stuck {
+            s.stuck_in_stat = true;
+            self.polled.notify_all();
+            while s.stuck {
+                s = self.polled.wait(s).expect("fake lock");
+            }
+            s.stuck_in_stat = false;
+        }
+        if let Some(delay) = s.stat_delay {
+            s.stuck_in_stat = true;
+            self.polled.notify_all();
+            // Slept unlocked, so the test can see it and the loop never waits
+            // on the fake.
+            drop(s);
+            std::thread::sleep(delay);
+            s = self.state.lock().expect("fake lock");
+            s.stuck_in_stat = false;
+        }
+        s.stats += 1;
+        self.polled.notify_all();
+        Ok(s.sessions
+            .iter()
+            .map(|(id, (_, stamp))| {
+                let file = Some(SessionFileStamp {
+                    modified: None,
+                    len: *stamp,
+                });
+                LspSessionStat {
+                    id: id.clone(),
+                    meta: file,
+                    status: file,
+                }
+            })
+            .collect())
+    }
+
+    fn lock_held(&self, _id: &str) -> bool {
+        false
+    }
+
+    fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>> {
+        let mut s = self.state.lock().expect("fake lock");
+        *s.snapshots.entry(id.to_owned()).or_default() += 1;
+        match s.sessions.get(id).map(|(r, _)| r.clone()) {
+            Some(FakeRead::Ok(session)) => Ok(Some(session)),
+            Some(FakeRead::Err) => anyhow::bail!("status.json: EOF while parsing"),
+            Some(FakeRead::Gone) | None => Ok(None),
+        }
+    }
+}
+
+impl FakeSessions {
+    /// Put `session` (replacing one of the same id), with file stamp `stamp`.
+    fn put(&self, session: LspSession, stamp: u64) {
+        let id = session.id.clone();
+        self.put_read(&id, FakeRead::Ok(session), stamp);
+    }
+
+    fn put_read(&self, id: &str, read: FakeRead, stamp: u64) {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .sessions
+            .insert(id.to_owned(), (read, stamp));
+    }
+
+    fn remove(&self, id: &str) {
+        self.state.lock().expect("fake lock").sessions.remove(id);
+    }
+
+    fn stats(&self) -> usize {
+        self.state.lock().expect("fake lock").stats
+    }
+
+    fn snapshots(&self, id: &str) -> usize {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .snapshots
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn total_snapshots(&self) -> usize {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .snapshots
+            .values()
+            .sum()
+    }
+
+    /// Wait (bounded) until polled at least `n` times.
+    fn wait_polls(&self, n: usize) {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        let mut s = self.state.lock().expect("fake lock");
+        while s.stats < n {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                panic!("polled {} times, waited for {n}", s.stats);
+            };
+            s = self.polled.wait_timeout(s, left).expect("fake lock").0;
+        }
+    }
+
+    /// Make every later `stat` block, or let a blocked one return.
+    fn set_stuck(&self, stuck: bool) {
+        self.state.lock().expect("fake lock").stuck = stuck;
+        self.polled.notify_all();
+    }
+
+    /// Make every later `stat` take `delay`.
+    fn set_stat_delay(&self, delay: Option<Duration>) {
+        self.state.lock().expect("fake lock").stat_delay = delay;
+    }
+
+    /// Wait (bounded) until a `stat` is blocked.
+    fn wait_stuck(&self) {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        let mut s = self.state.lock().expect("fake lock");
+        while !s.stuck_in_stat {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                panic!("no stat blocked");
+            };
+            s = self.polled.wait_timeout(s, left).expect("fake lock").0;
+        }
+    }
+}
+
+/// A session of workspace `root`, live or not.
+fn session(id: &str, root: &Path, live: bool, counts: Option<LspSessionCounts>) -> LspSession {
+    LspSession {
+        id: id.to_owned(),
+        workspace_root: Some(root.to_string_lossy().into_owned()),
+        live,
+        title: format!("heph run //{id}:test"),
+        counts,
+        now: Some(format!("//{id}:build")),
+    }
+}
+
+fn counts(done: u64, total: u64, complete: bool) -> Option<LspSessionCounts> {
+    Some(LspSessionCounts {
+        done,
+        total: Some(total),
+        total_complete: complete,
+    })
+}
+
+impl Lsp {
+    /// A server reading `sessions` through a manual timer, not yet
+    /// initialized.
+    fn with_sessions(sessions: &Arc<FakeSessions>) -> (Lsp, Arc<LspManualTimer>) {
+        let (timer, manual) = LspSessionTimer::manual();
+        let dyn_sessions: Arc<dyn LspSessions> = Arc::<FakeSessions>::clone(sessions);
+        let lsp = Lsp::with(
+            None,
+            plugin_buildfile::pluginbuildfile::LspRunOptions {
+                sessions: Some(dyn_sessions),
+                session_timer: timer,
+                ..plugin_buildfile::pluginbuildfile::LspRunOptions::default()
+            },
+        );
+        (lsp, manual)
+    }
+
+    /// Initialized with server-created progress.
+    fn initialize_work_done(&mut self) {
+        self.initialize_with(json!({"window": {"workDoneProgress": true}}));
+    }
+
+    /// Wait until the poller started its next wait, which it does after
+    /// sending a poll's view, then round-trip a request: every progress
+    /// message of that poll is then collected (the loop shows a pending view
+    /// before handling the next client message). Returns the wait's timeout.
+    fn settle(&mut self, timer: &LspManualTimer) -> Option<Duration> {
+        let wait = timer
+            .next_wait(TIMEOUT)
+            .expect("the poller started no wait: it hangs");
+        self.barrier();
+        wait
+    }
+
+    /// The `window/workDoneProgress/create` tokens the server sent, in order.
+    fn created_tokens(&self) -> Vec<String> {
+        self.server_requests
+            .iter()
+            .filter(|r| r.method == "window/workDoneProgress/create")
+            .map(|r| r.params["token"].as_str().expect("string token").to_owned())
+            .collect()
+    }
+
+    /// The `$/progress` values sent on `token`, in order.
+    fn progress_on(&self, token: &str) -> Vec<Value> {
+        self.progress
+            .iter()
+            .filter(|p| p["token"] == json!(token))
+            .map(|p| p["value"].clone())
+            .collect()
+    }
+}
+
+fn kinds(values: &[Value]) -> Vec<&str> {
+    values
+        .iter()
+        .map(|v| v["kind"].as_str().expect("kind"))
+        .collect()
+}
+
+const LIVE: Option<Duration> = Some(Duration::from_secs(1));
+const IDLE: Option<Duration> = Some(Duration::from_secs(5));
+/// How long shutdown waits for the poller thread (`STOP_TIMEOUT`).
+const STOP: Duration = Duration::from_secs(1);
+/// What a loaded CI runner adds to a shutdown on top of [`STOP`].
+const STOP_MARGIN: Duration = Duration::from_secs(2);
+
+#[test]
+fn lsp_session_progress_lifecycle() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, counts(3, 10, false)), 1);
+    fake.put(session("other", Path::new("/elsewhere"), true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+
+    assert_eq!(lsp.created_tokens(), ["heph/session/a"]);
+    let begin = lsp.progress_on("heph/session/a");
+    assert_eq!(kinds(&begin), ["begin"]);
+    assert_eq!(begin[0]["title"], "heph run //a:test");
+    assert_eq!(begin[0]["message"], "3/~10 · //a:build");
+    assert_eq!(begin[0]["cancellable"], false);
+    assert!(
+        begin[0].get("percentage").is_none_or(Value::is_null),
+        "no percentage while the total is provisional: {begin:?}"
+    );
+
+    fake.put(session("a", &root, true, counts(5, 10, true)), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    let report = lsp.progress_on("heph/session/a");
+    assert_eq!(kinds(&report), ["begin", "report"]);
+    assert_eq!(report[1]["percentage"], 50);
+    assert_eq!(report[1]["message"], "5/10 · //a:build");
+    assert_eq!(report[1]["cancellable"], false);
+
+    // Unchanged: nothing sent.
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(lsp.progress_on("heph/session/a").len(), 2);
+
+    fake.put(session("a", &root, false, counts(10, 10, true)), 3);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE);
+    assert_eq!(
+        kinds(&lsp.progress_on("heph/session/a")),
+        ["begin", "report", "end"]
+    );
+    assert!(
+        lsp.progress
+            .iter()
+            .all(|p| p["token"] == json!("heph/session/a")),
+        "another workspace's session shows nothing: {:?}",
+        lsp.progress
+    );
+    assert_eq!(lsp.created_tokens(), ["heph/session/a"]);
+}
+
+#[test]
+fn lsp_session_poll_cadence() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE, "1 s with a live session");
+    assert_eq!(fake.stats(), 1);
+
+    fake.put(session("a", &root, false, None), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE, "5 s once none is live");
+    assert_eq!(fake.stats(), 2);
+
+    lsp.notify("heph/windowFocus", json!({"focused": false}));
+    assert_eq!(lsp.settle(&timer), None, "no timeout while unfocused");
+    assert_eq!(fake.stats(), 2, "losing focus polls nothing");
+
+    // A session starts while the window is away: nothing reads it until
+    // focus comes back, and then at once, with no wait elapsing.
+    fake.put(session("b", &root, true, None), 1);
+    lsp.notify("heph/windowFocus", json!({"focused": true}));
+    fake.wait_polls(3);
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(fake.stats(), 3, "one poll on regained focus");
+    assert_eq!(lsp.created_tokens(), ["heph/session/a", "heph/session/b"]);
+
+    // Focus while focused is no reason to poll.
+    lsp.notify("heph/windowFocus", json!({"focused": true}));
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(fake.stats(), 3);
+}
+
+#[test]
+fn lsp_session_idle_without_focus_notification() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), IDLE, "focused by default, and idle");
+    assert_eq!(fake.stats(), 1);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE);
+    assert_eq!(fake.stats(), 2, "polled on the idle cadence");
+}
+
+#[test]
+fn lsp_session_no_work_done_progress() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, _timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, counts(1, 2, true)), 1);
+    fake.state.lock().expect("fake lock").rows = vec![json!({"id": "a"})];
+    lsp.initialize();
+    lsp.notify("heph/windowFocus", json!({"focused": false}));
+    lsp.notify("heph/windowFocus", json!({"focused": true}));
+    lsp.barrier();
+    assert!(lsp.progress.is_empty(), "{:?}", lsp.progress);
+    assert!(lsp.created_tokens().is_empty());
+    assert_eq!(fake.stats(), 0, "nothing to show, so nothing is read");
+    // `heph/sessions` needs no progress support.
+    assert_eq!(
+        lsp.request("heph/sessions", Value::Null),
+        json!([{"id": "a"}])
+    );
+    lsp.shutdown_and_exit().expect("clean exit");
+}
+
+#[test]
+fn lsp_session_crashed_not_shown_forever() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, counts(1, 4, true)), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(kinds(&lsp.progress_on("heph/session/a")), ["begin"]);
+
+    // The owner died: its lock is free, no end was written, no file changed.
+    fake.put(session("a", &root, false, counts(1, 4, true)), 1);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE);
+    assert_eq!(kinds(&lsp.progress_on("heph/session/a")), ["begin", "end"]);
+
+    let reads = fake.snapshots("a");
+    for _ in 0..3 {
+        timer.elapse();
+        assert_eq!(lsp.settle(&timer), IDLE);
+    }
+    assert_eq!(
+        fake.snapshots("a"),
+        reads,
+        "an unchanged dead session is not read again"
+    );
+    assert_eq!(kinds(&lsp.progress_on("heph/session/a")), ["begin", "end"]);
+}
+
+#[test]
+fn lsp_session_torn_status() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    for id in ["torn", "removed", "vanished"] {
+        fake.put(session(id, &root, true, None), 1);
+    }
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(lsp.created_tokens().len(), 3);
+
+    fake.put_read("torn", FakeRead::Err, 2);
+    // Listed by the stat, gone by the read.
+    fake.put_read("removed", FakeRead::Gone, 2);
+    fake.remove("vanished");
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE);
+    for id in ["torn", "removed", "vanished"] {
+        assert_eq!(
+            kinds(&lsp.progress_on(&format!("heph/session/{id}"))),
+            ["begin", "end"],
+            "{id}"
+        );
+    }
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), IDLE);
+    assert_eq!(
+        lsp.progress.len(),
+        6,
+        "no stale progress: {:?}",
+        lsp.progress
+    );
+
+    // Readable again: shown again, on a token never used before.
+    fake.put(session("torn", &root, true, None), 3);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(
+        lsp.created_tokens().last().map(String::as_str),
+        Some("heph/session/torn/1")
+    );
+}
+
+#[test]
+fn lsp_session_unreadable_read_again_only_when_changed() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    // Half created (no readable `meta.json` yet), and torn.
+    fake.put_read("half", FakeRead::Gone, 1);
+    fake.put_read("torn", FakeRead::Err, 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), IDLE);
+    for _ in 0..3 {
+        timer.elapse();
+        assert_eq!(lsp.settle(&timer), IDLE);
+    }
+    assert_eq!(fake.stats(), 4);
+    assert_eq!(
+        (fake.snapshots("half"), fake.snapshots("torn")),
+        (1, 1),
+        "an unreadable session whose files did not change is not read again"
+    );
+
+    // Its files changed: read again, and shown.
+    fake.put(session("half", &root, true, None), 2);
+    fake.put(session("torn", &root, true, None), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!((fake.snapshots("half"), fake.snapshots("torn")), (2, 2));
+    assert_eq!(
+        lsp.created_tokens(),
+        ["heph/session/half", "heph/session/torn"]
+    );
+}
+
+/// How long after its last read an ended session is read again
+/// (`STALE_REREAD`).
+const STALE: Duration = Duration::from_secs(30);
+
+#[test]
+fn lsp_session_ended_read_again_on_a_slow_timer() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, false, None), 1);
+    fake.put(session("foreign", Path::new("/elsewhere"), false, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), IDLE);
+
+    // It is live now, but no file moved and the probe answers not held.
+    fake.put(session("a", &root, true, None), 1);
+    let idle = IDLE.expect("a timed wait");
+    let polls = STALE.as_secs() / idle.as_secs();
+    for _ in 1..polls {
+        timer.elapse();
+        assert_eq!(lsp.settle(&timer), IDLE);
+    }
+    assert_eq!(fake.snapshots("a"), 1, "not read again before the interval");
+    assert!(lsp.created_tokens().is_empty());
+
+    timer.elapse();
+    assert_eq!(
+        lsp.settle(&timer),
+        LIVE,
+        "read again once the interval passed: live"
+    );
+    assert_eq!(fake.snapshots("a"), 2);
+    assert_eq!(lsp.created_tokens(), ["heph/session/a"]);
+    assert_eq!(
+        fake.snapshots("foreign"),
+        1,
+        "another workspace's session is never read again"
+    );
+}
+
+#[test]
+fn lsp_two_sessions_distinct_tokens() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    fake.put(session("b", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    // A listing on the same client reports on a token of its own.
+    assert_eq!(complete_app_targets(&mut lsp, APP_BUILD, None), ["//app:x"]);
+    let tokens = lsp.created_tokens();
+    let sessions: Vec<&String> = tokens
+        .iter()
+        .filter(|t| t.starts_with("heph/session/"))
+        .collect();
+    assert_eq!(sessions, ["heph/session/a", "heph/session/b"]);
+    assert!(
+        tokens.iter().any(|t| t.starts_with("heph/listing/")),
+        "the listing reported on its own token: {tokens:?}"
+    );
+
+    fake.put(session("a", &root, false, None), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), LIVE, "b is still live");
+    assert_eq!(kinds(&lsp.progress_on("heph/session/a")), ["begin", "end"]);
+    assert_eq!(kinds(&lsp.progress_on("heph/session/b")), ["begin"]);
+}
+
+#[test]
+fn lsp_poll_ignores_finished_sessions_unchanged() {
+    const FINISHED: usize = 1_000;
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    for i in 0..FINISHED {
+        fake.put(session(&format!("done{i:04}"), &root, false, None), 1);
+    }
+    fake.put(session("foreign", Path::new("/elsewhere"), true, None), 1);
+    fake.put(session("live", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(fake.total_snapshots(), FINISHED + 2, "each read once");
+
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(fake.stats(), 2, "one stat pass per poll");
+    assert_eq!(fake.snapshots("live"), 2, "the live one is read every poll");
+    assert_eq!(fake.snapshots("foreign"), 1, "workspace_root is read once");
+    assert_eq!(
+        fake.total_snapshots(),
+        FINISHED + 3,
+        "finished ones are not read"
+    );
+
+    // One finished session's files changed: it alone is read again.
+    fake.put(session("done0007", &root, false, None), 2);
+    timer.elapse();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(fake.snapshots("done0007"), 2);
+    assert_eq!(fake.total_snapshots(), FINISHED + 5);
+}
+
+#[test]
+fn lsp_session_poller_stops_on_shutdown() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+
+    // The begin arrives with no client message sent after `initialized`:
+    // the loop woke on the poller's view.
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while lsp.progress_on("heph/session/a").is_empty() {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            panic!("no progress without a client message");
+        };
+        match lsp.client.receiver.recv_timeout(left) {
+            Ok(Message::Notification(n)) if n.method == "$/progress" => {
+                lsp.progress.push(n.params);
+            }
+            Ok(Message::Request(r)) => lsp.server_requests.push(r),
+            Ok(_) => {}
+            Err(e) => panic!("no progress without a client message: {e}"),
+        }
+    }
+    assert_eq!(timer.next_wait(TIMEOUT), Some(LIVE));
+
+    lsp.shutdown_and_exit().expect("clean exit");
+    // `run_with` returned: the poller thread was joined, so it no longer
+    // holds the sessions; the test's handle is the only one left.
+    assert_eq!(
+        Arc::strong_count(&fake),
+        1,
+        "the poller thread outlived the server"
+    );
+    let polls = fake.stats();
+    timer.elapse();
+    assert_eq!(fake.stats(), polls, "nothing is read after exit");
+}
+
+#[test]
+fn lsp_session_poller_stuck_in_a_read_does_not_block_shutdown() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+
+    // The next poll's stat never returns, as on a hung network mount.
+    fake.set_stuck(true);
+    timer.elapse();
+    fake.wait_stuck();
+
+    let started = std::time::Instant::now();
+    lsp.shutdown_and_exit()
+        .expect("shutdown completes with the poller stuck");
+    let waited = started.elapsed();
+    assert!(
+        waited >= STOP && waited < STOP + STOP_MARGIN,
+        "shutdown waited {waited:?} on a stuck poller, not its {STOP:?} bound"
+    );
+    // The stuck thread was left behind, still holding the sessions.
+    assert_eq!(
+        Arc::strong_count(&fake),
+        2,
+        "only the test and the detached poller hold the sessions"
+    );
+    // Let it go: it finds the loop gone and returns.
+    fake.set_stuck(false);
+}
+
+#[test]
+fn lsp_session_poller_in_a_slow_read_is_joined_on_shutdown() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+
+    // The next poll's stat is slow but finite, well inside the stop bound.
+    fake.set_stat_delay(Some(Duration::from_millis(300)));
+    timer.elapse();
+    fake.wait_stuck();
+
+    let started = std::time::Instant::now();
+    lsp.shutdown_and_exit().expect("clean exit");
+    let waited = started.elapsed();
+    // Waited for the stat and joined the thread as it returned, rather than
+    // leaving it behind at the bound.
+    assert!(
+        waited < STOP,
+        "shutdown waited {waited:?}: the poller was left behind, not joined"
+    );
+    assert_eq!(
+        Arc::strong_count(&fake),
+        1,
+        "joined: the poller no longer holds the sessions"
+    );
+}
+
+#[test]
+fn lsp_session_poller_death_ends_progress() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+    assert_eq!(kinds(&lsp.progress_on("heph/session/a")), ["begin"]);
+
+    // The poller dies with `a` shown: no view says `a` ended, so the item
+    // would spin in the editor until it restarts the server.
+    fake.state.lock().expect("fake lock").panic_on_stat = true;
+    timer.elapse();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while kinds(&lsp.progress_on("heph/session/a")) != ["begin", "end"] {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the poller died and the progress never ended: {:?}",
+            lsp.progress
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        lsp.barrier();
+    }
+    // The server outlives its poller.
+    assert_eq!(lsp.request("heph/sessions", Value::Null), json!([]));
+    lsp.shutdown_and_exit().expect("clean exit");
 }
