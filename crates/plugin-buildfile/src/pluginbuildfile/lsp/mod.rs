@@ -27,6 +27,7 @@ mod symbols;
 
 pub use sessions::{
     FileStamp, LspSession, LspSessions, ManualTimer, SessionCounts, SessionStat, SessionTimer,
+    WorkspaceRoot,
 };
 
 #[cfg(feature = "test-support")]
@@ -69,16 +70,6 @@ pub fn serve_stdio(
     // response was already written and flushed (the client sequences `shutdown`
     // before `exit`), so there is nothing left to drain.
     std::process::exit(0);
-}
-
-/// Serve the BUILD-file LSP on `connection` until the client sends `exit` or
-/// disconnects, then return.
-///
-/// The transport-free half of [`serve_stdio`]: the editor-shaped harness in
-/// `tests/lsp.rs` drives it over an in-memory connection. Same runtime
-/// contract as [`serve_stdio`].
-pub fn run(connection: Connection, engine: Arc<dyn LspEngine>) -> anyhow::Result<()> {
-    server::run(connection, engine)
 }
 
 /// What the resolver makes of `<file>:<line>:<col>` (1-based line and column,

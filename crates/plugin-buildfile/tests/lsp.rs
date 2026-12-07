@@ -3894,7 +3894,7 @@ fn package_targets_reports_progress_on_the_request_token() {
 
 use plugin_buildfile::pluginbuildfile::{
     LspManualTimer, LspSession, LspSessionCounts, LspSessionStat, LspSessionTimer, LspSessions,
-    SessionFileStamp,
+    LspWorkspaceRoot, SessionFileStamp,
 };
 
 /// What the fake's `snapshot` answers for one session.
@@ -3941,7 +3941,7 @@ impl std::fmt::Debug for FakeSessions {
 }
 
 impl LspSessions for FakeSessions {
-    fn list(&self, _workspace_root: &str) -> anyhow::Result<Vec<Value>> {
+    fn list(&self, _workspace: &LspWorkspaceRoot) -> anyhow::Result<Vec<Value>> {
         Ok(self.state.lock().expect("fake lock").rows.clone())
     }
 
@@ -3973,6 +3973,7 @@ impl LspSessions for FakeSessions {
                     id: id.clone(),
                     meta: file,
                     status: file,
+                    lock_held: false,
                 }
             })
             .collect())

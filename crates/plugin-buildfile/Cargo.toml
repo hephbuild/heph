@@ -7,7 +7,7 @@ edition = "2024"
 workspace = true
 
 [features]
-# Exposes the transport-free LSP loop (`pluginbuildfile::lsp_run`) to the
+# Exposes the transport-free LSP loop (`pluginbuildfile::lsp_run_with`) to the
 # editor-shaped harness in `tests/lsp.rs`. Never enabled by a binary.
 test-support = []
 

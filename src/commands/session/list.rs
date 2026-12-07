@@ -139,8 +139,11 @@ fn shown<'a>(all: &'a [(usize, SessionEntry)], workspace: Workspace<'_>) -> Vec<
         .filter(|e| match (workspace, &e.meta) {
             (Workspace::All, _) => true,
             // Its workspace is unknown: shown everywhere, as the placeholder.
-            (Workspace::Only(_), EntryMeta::TooNew { .. }) => true,
+            (Workspace::Only(_) | Workspace::Editor(_), EntryMeta::TooNew { .. }) => true,
             (Workspace::Only(w), EntryMeta::Known(m)) => m.workspace_root.as_deref() == Some(w),
+            (Workspace::Editor(w), EntryMeta::Known(m)) => {
+                m.workspace_root.as_deref().is_some_and(|r| w.matches(r))
+            }
         })
         .collect()
 }
@@ -215,7 +218,9 @@ fn write_table(
 ) -> anyhow::Result<()> {
     if shown.is_empty() {
         let empty = match workspace {
-            Workspace::Only(_) => "no sessions in this workspace (--all for every workspace)",
+            Workspace::Only(_) | Workspace::Editor(_) => {
+                "no sessions in this workspace (--all for every workspace)"
+            }
             Workspace::All => "no sessions",
         };
         writeln!(out, "{empty}").context("writing the session list")?;

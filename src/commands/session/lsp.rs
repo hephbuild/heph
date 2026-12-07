@@ -12,7 +12,7 @@ use anyhow::Context as _;
 
 use super::{ViewOpts, Workspace, command_line, escape, list};
 use crate::pluginbuildfile::{
-    LspSession, LspSessionCounts, LspSessionStat, LspSessions, SessionFileStamp,
+    LspSession, LspSessionCounts, LspSessionStat, LspSessions, LspWorkspaceRoot, SessionFileStamp,
 };
 use crate::tui::session::format::files;
 use crate::tui::session::{FileSource, SessionEntry, SessionId, SessionSource};
@@ -60,12 +60,12 @@ impl SessionsForLsp {
 }
 
 impl LspSessions for SessionsForLsp {
-    fn list(&self, workspace_root: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+    fn list(&self, workspace: &LspWorkspaceRoot) -> anyhow::Result<Vec<serde_json::Value>> {
         let sources: [&dyn SessionSource; 1] = [&self.source];
         let rows = self.runtime.block_on(list::rows(
             &sources,
             self.opts(),
-            Workspace::Only(workspace_root),
+            Workspace::Editor(workspace),
         ))?;
         rows.iter()
             .map(|r| serde_json::to_value(r).context("encoding a session row"))
@@ -95,6 +95,7 @@ impl LspSessions for SessionsForLsp {
                 id,
                 meta: stamp(&dir.join(files::META)),
                 status: stamp(&dir.join(files::STATUS)),
+                lock_held: lock_held(&dir.join(files::LOCK)),
             });
         }
         Ok(out)
@@ -113,6 +114,17 @@ fn stamp(path: &Path) -> Option<SessionFileStamp> {
     Some(SessionFileStamp {
         modified: md.modified().ok(),
         len: md.len(),
+    })
+}
+
+/// Whether the session's lock is held, by the probe every viewer in this
+/// crate uses (docs/SESSIONS.md). A probe that fails reads as not held: the
+/// read it gates finds the session not live either way, and a later probe
+/// that succeeds moves the stamp.
+fn lock_held(path: &Path) -> bool {
+    crate::hlock::FLock::is_path_held(path).unwrap_or_else(|e| {
+        tracing::debug!(error = %format!("{e:#}"), "probing a session's lock for the editor");
+        false
     })
 }
 

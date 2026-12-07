@@ -16,7 +16,7 @@ use super::handlers::{self, Ctx, Merge, Registry};
 use super::index::SharedState;
 use super::lex::{self, Tokens};
 use super::position::{self, Encoding};
-use super::sessions::{LspSessions, PollCommand, Poller, SessionTimer};
+use super::sessions::{LspSessions, PollCommand, Poller, SessionTimer, WorkspaceRoot};
 use super::site::{self, AstState, Resolution, Site};
 use super::symbols;
 use hplugin::lsp::LspEngine;
@@ -126,8 +126,9 @@ struct Server<'a> {
     shutting_down: bool,
     /// The next id of a request heph sends the client.
     next_request: u64,
-    /// Where `heph/sessions` reads from.
-    sessions: Option<Arc<dyn LspSessions>>,
+    /// Where `heph/sessions` reads from, and the root it and the poller
+    /// match sessions against (one match, so the two never disagree).
+    sessions: Option<(Arc<dyn LspSessions>, WorkspaceRoot)>,
     /// The session poller, while it runs: only for a client that takes
     /// server-created progress (`window.workDoneProgress`).
     poller: Option<Poller>,
@@ -158,12 +159,9 @@ impl Root {
     }
 }
 
-/// Serve on `connection` until `exit`, or until the client hangs up.
-pub(crate) fn run(connection: Connection, engine: Arc<dyn LspEngine>) -> anyhow::Result<()> {
-    run_with(connection, engine, RunOptions::default())
-}
-
-/// [`run`] with explicit [`RunOptions`].
+/// Serve on `connection` until `exit`, or until the client hangs up, then
+/// return. The transport-free half of `serve_stdio`: the editor-shaped
+/// harness in `tests/lsp.rs` drives it over an in-memory connection.
 pub fn run_with(
     connection: Connection,
     engine: Arc<dyn LspEngine>,
@@ -279,6 +277,9 @@ pub fn run_with(
             )));
     }
 
+    let sessions = options
+        .sessions
+        .map(|s| (s, WorkspaceRoot::new(&root.path.to_string_lossy())));
     let mut server = Server {
         connection: &connection,
         backend: Backend::new(ctx),
@@ -290,18 +291,18 @@ pub fn run_with(
         registry,
         shutting_down: false,
         next_request: 0,
-        sessions: options.sessions.clone(),
+        sessions: sessions.clone(),
         poller: None,
         session_progress: super::sessions::Progress::new(),
     };
     // Progress is the poller's only output: a client that cannot show it
     // costs no read at all.
-    if let Some(sessions) = options.sessions
+    if let Some((sessions, session_root)) = sessions
         && create_progress
     {
         match Poller::start(
             sessions,
-            server.root.path.to_string_lossy().into_owned(),
+            session_root,
             options.session_timer,
             (options.session_live_interval, options.session_idle_interval),
         ) {
@@ -1091,19 +1092,16 @@ impl Server<'_> {
     /// `heph/sessions`: the rows of `heph session list --json` for this
     /// workspace.
     fn list_sessions(&self, req: &Request) -> Result<Value, Response> {
-        let Some(sessions) = &self.sessions else {
+        let Some((sessions, session_root)) = &self.sessions else {
             return Ok(Value::Array(Vec::new()));
         };
-        sessions
-            .list(&self.root.path.to_string_lossy())
-            .map(Value::Array)
-            .map_err(|e| {
-                Response::new_err(
-                    req.id.clone(),
-                    ErrorCode::InternalError as i32,
-                    format!("listing sessions: {e:#}"),
-                )
-            })
+        sessions.list(session_root).map(Value::Array).map_err(|e| {
+            Response::new_err(
+                req.id.clone(),
+                ErrorCode::InternalError as i32,
+                format!("listing sessions: {e:#}"),
+            )
+        })
     }
 
     /// `path`'s file name matches the buildfile provider's patterns: it is a

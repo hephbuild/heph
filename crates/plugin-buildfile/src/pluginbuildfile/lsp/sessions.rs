@@ -15,6 +15,7 @@ use lsp_types::{
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -28,12 +29,14 @@ pub const IDLE_INTERVAL: Duration = Duration::from_secs(5);
 /// Synchronous: the implementation holds the runtime handle it needs. Every
 /// method only reads.
 pub trait LspSessions: Send + Sync + std::fmt::Debug {
-    /// The rows of `heph session list --json` for the sessions of
-    /// `workspace_root`, built by the list command's own row builder.
-    fn list(&self, workspace_root: &str) -> anyhow::Result<Vec<Value>>;
+    /// The rows of `heph session list --json` for the sessions `workspace`
+    /// [matches](WorkspaceRoot::matches), built by the list command's own
+    /// row builder.
+    fn list(&self, workspace: &WorkspaceRoot) -> anyhow::Result<Vec<Value>>;
 
-    /// Every recorded session, with what a stat of its files says. Reads no
-    /// file: a poll costs a stat per finished session.
+    /// Every recorded session, with what a stat of its files and a probe of
+    /// its lock say. Reads no file: a poll costs a stat and a lock probe per
+    /// finished session.
     fn stat(&self) -> anyhow::Result<Vec<SessionStat>>;
 
     /// One session, read. `None`: it is gone, or has no readable `meta.json`
@@ -41,13 +44,19 @@ pub trait LspSessions: Send + Sync + std::fmt::Debug {
     fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>>;
 }
 
-/// One session's files as a stat sees them: a session whose stamp is
-/// unchanged since a read that found it ended is not read again.
+/// One session's files as a stat sees them, and whether its lock is held: a
+/// session whose stamp is unchanged since a read that found it ended is not
+/// read again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStat {
     pub id: String,
     pub meta: Option<FileStamp>,
     pub status: Option<FileStamp>,
+    /// Its owner holds the lock (the session source's own probe). In the
+    /// stamp because the lock moves with no file changing: a session read
+    /// after its `meta.json` was written but before its owner took the lock
+    /// reads as not live, and is read again once the lock is held.
+    pub lock_held: bool,
 }
 
 /// A file's modification time and length.
@@ -217,7 +226,7 @@ impl Poller {
     /// Start polling `sessions` for the live sessions of `root`.
     pub(crate) fn start(
         sessions: Arc<dyn LspSessions>,
-        root: String,
+        root: WorkspaceRoot,
         timer: SessionTimer,
         intervals: (Duration, Duration),
     ) -> anyhow::Result<Poller> {
@@ -229,7 +238,7 @@ impl Poller {
             .spawn(move || {
                 // Dropped when this closure ends, however it ends.
                 let _finished = finished_tx;
-                poll_loop(&*sessions, &root, &timer, intervals, &command_rx, &view_tx);
+                poll_loop(&*sessions, root, &timer, intervals, &command_rx, &view_tx);
             })
             .context("starting the session poller")?;
         Ok(Poller {
@@ -281,7 +290,7 @@ impl Drop for Poller {
 
 fn poll_loop(
     sessions: &dyn LspSessions,
-    root: &str,
+    root: WorkspaceRoot,
     timer: &SessionTimer,
     (live_interval, idle_interval): (Duration, Duration),
     commands: &Receiver<PollCommand>,
@@ -340,24 +349,70 @@ enum Read {
     Unreadable,
 }
 
+/// The LSP's workspace root, as both the poller and `heph/sessions` match a
+/// session's recorded `workspace_root` against it: the one match, so the
+/// progress items and the request never disagree about which sessions are
+/// this workspace's.
+#[derive(Debug, Clone)]
+pub struct WorkspaceRoot {
+    /// As given.
+    given: String,
+    /// `given` with every symlink resolved, or as given when it cannot be.
+    canonical: PathBuf,
+}
+
+/// `path` with every symlink resolved, or `path` itself when it cannot be
+/// (gone, unreadable): a root that no longer resolves still matches its own
+/// spelling.
+fn canonical(path: &str) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+}
+
+impl WorkspaceRoot {
+    /// `root`, canonicalized once.
+    pub fn new(root: &str) -> WorkspaceRoot {
+        WorkspaceRoot {
+            given: root.to_owned(),
+            canonical: canonical(root),
+        }
+    }
+
+    /// The root as given.
+    pub fn as_str(&self) -> &str {
+        &self.given
+    }
+
+    /// `recorded` (a session's `workspace_root`) names this workspace: the
+    /// same spelling, or the same directory once both sides' symlinks are
+    /// resolved, so a workspace opened through a symlink matches a session
+    /// recorded under the real path, and the other way round.
+    pub fn matches(&self, recorded: &str) -> bool {
+        recorded == self.given || canonical(recorded) == self.canonical
+    }
+}
+
 /// The poller's cache: each session's `workspace_root`, read once per id,
 /// and whether it was live.
 pub(crate) struct PollState {
-    root: String,
+    root: WorkspaceRoot,
     known: HashMap<String, Known>,
 }
 
 impl PollState {
-    pub(crate) fn new(root: &str) -> PollState {
+    pub(crate) fn new(root: WorkspaceRoot) -> PollState {
         PollState {
-            root: root.to_owned(),
+            root,
             known: HashMap::new(),
         }
     }
 
+    fn is_ours(&self, workspace_root: Option<&str>) -> bool {
+        workspace_root.is_some_and(|w| self.root.matches(w))
+    }
+
     /// The live sessions of this workspace, sorted by id. Stats every
-    /// session; reads only one that is new, was live, or whose files changed
-    /// since a read found it ended or unreadable. Another workspace's session
+    /// session; reads only one that is new, was live, or whose files or lock
+    /// state changed since a read found it ended or unreadable. Another workspace's session
     /// is read once. Also reports each session read before and no longer
     /// listed.
     pub(crate) fn poll(&mut self, sessions: &dyn LspSessions) -> SessionView {
@@ -394,7 +449,7 @@ impl PollState {
             }
             let read = match sessions.snapshot(&stat.id) {
                 Ok(Some(s)) => {
-                    if s.workspace_root.as_deref() != Some(self.root.as_str()) {
+                    if !self.is_ours(s.workspace_root.as_deref()) {
                         Read::Foreign
                     } else {
                         let live = s.live;
@@ -624,7 +679,7 @@ mod tests {
     struct Listed(Mutex<Vec<&'static str>>);
 
     impl LspSessions for Listed {
-        fn list(&self, _workspace_root: &str) -> anyhow::Result<Vec<Value>> {
+        fn list(&self, _workspace: &WorkspaceRoot) -> anyhow::Result<Vec<Value>> {
             Ok(Vec::new())
         }
 
@@ -636,6 +691,7 @@ mod tests {
                     id: (*id).to_owned(),
                     meta: None,
                     status: None,
+                    lock_held: false,
                 })
                 .collect())
         }
@@ -645,10 +701,136 @@ mod tests {
         }
     }
 
+    /// One session `a` of workspace `root`, whose files never change: it is
+    /// live exactly while `held` (its lock), as the real source reads it.
+    #[derive(Debug)]
+    struct OneSession {
+        root: String,
+        held: Mutex<bool>,
+        snapshots: Mutex<usize>,
+    }
+
+    impl OneSession {
+        fn new(root: &str) -> OneSession {
+            OneSession {
+                root: root.to_owned(),
+                held: Mutex::new(true),
+                snapshots: Mutex::new(0),
+            }
+        }
+
+        fn held(&self) -> bool {
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn snapshots(&self) -> usize {
+            *self
+                .snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    impl LspSessions for OneSession {
+        fn list(&self, _workspace: &WorkspaceRoot) -> anyhow::Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+
+        fn stat(&self) -> anyhow::Result<Vec<SessionStat>> {
+            let file = Some(FileStamp {
+                modified: None,
+                len: 1,
+            });
+            Ok(vec![SessionStat {
+                id: "a".to_owned(),
+                meta: file,
+                status: file,
+                lock_held: self.held(),
+            }])
+        }
+
+        fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>> {
+            *self
+                .snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) += 1;
+            Ok(Some(LspSession {
+                workspace_root: Some(self.root.clone()),
+                live: self.held(),
+                ..live(id, None)
+            }))
+        }
+    }
+
+    fn ids(view: &SessionView) -> Vec<&str> {
+        view.live.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_session_read_before_its_lock_is_taken_appears_once_it_is() {
+        // `meta.json` is written, the owner has not taken the lock yet.
+        let sessions = OneSession::new("/w");
+        *sessions.held.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        let mut state = PollState::new(WorkspaceRoot::new("/w"));
+        assert!(state.poll(&sessions).live.is_empty(), "not live yet");
+        assert!(state.poll(&sessions).live.is_empty());
+        assert_eq!(
+            sessions.snapshots(),
+            1,
+            "unchanged and not live: not read again"
+        );
+
+        // The owner takes the lock; no file changes until its first status.
+        *sessions.held.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        assert_eq!(ids(&state.poll(&sessions)), ["a"], "read again, live");
+        assert_eq!(sessions.snapshots(), 2);
+    }
+
+    #[test]
+    fn a_workspace_opened_through_a_symlink_matches_its_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let real = real.canonicalize().expect("canonical");
+        let (real, link) = (real.to_str().expect("utf-8"), link.to_str().expect("utf-8"));
+
+        // The LSP opened through the link, the session recorded the real
+        // path; and the other way round.
+        for (lsp_root, recorded) in [(link, real), (real, link)] {
+            let mut state = PollState::new(WorkspaceRoot::new(lsp_root));
+            assert_eq!(
+                ids(&state.poll(&OneSession::new(recorded))),
+                ["a"],
+                "LSP at {lsp_root}, session recorded at {recorded}"
+            );
+        }
+        // Another workspace still does not match.
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).expect("mkdir");
+        let mut state = PollState::new(WorkspaceRoot::new(link));
+        let other = OneSession::new(other.to_str().expect("utf-8"));
+        assert!(state.poll(&other).live.is_empty());
+    }
+
+    #[test]
+    fn a_root_that_no_longer_resolves_still_matches_its_own_spelling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("gone");
+        let gone = gone.to_str().expect("utf-8");
+        let mut state = PollState::new(WorkspaceRoot::new(gone));
+        assert_eq!(ids(&state.poll(&OneSession::new(gone))), ["a"]);
+        assert!(
+            state.poll(&OneSession::new("/elsewhere")).live.is_empty(),
+            "nor anything else"
+        );
+    }
+
     #[test]
     fn a_session_no_longer_listed_is_forgotten() {
         let sessions = Listed(Mutex::new(vec!["a", "b"]));
-        let mut state = PollState::new("/w");
+        let mut state = PollState::new(WorkspaceRoot::new("/w"));
         let mut p = Progress::new();
         let mut n = 0;
         let mut next = || {

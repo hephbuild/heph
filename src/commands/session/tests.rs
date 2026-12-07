@@ -12,7 +12,7 @@ use hcore::events::BuildEventKind;
 use super::attach::{Outcome, outcome_result, trigger_on};
 use super::lsp::SessionsForLsp;
 use super::*;
-use crate::pluginbuildfile::{LspSession, LspSessionStat, LspSessions as _};
+use crate::pluginbuildfile::{LspSession, LspSessionStat, LspSessions as _, LspWorkspaceRoot};
 use crate::tui::session::format::{
     LockWaitEntry, RunningTarget, SessionEnd, SnapshotCounts, files,
 };
@@ -2365,7 +2365,7 @@ fn lsp_sessions_request_matches_cli() {
 
     let rt = lsp_runtime();
     let lsp = lsp_reader(&root, &rt)
-        .list("/w/pacu")
+        .list(&LspWorkspaceRoot::new("/w/pacu"))
         .expect("heph/sessions");
     let file = FileSource::new(&root);
     let sources: [&dyn SessionSource; 1] = [&file];
@@ -2383,6 +2383,83 @@ fn lsp_sessions_request_matches_cli() {
     assert!(!ids.contains(&other.encode().as_str()), "{ids:?}");
 }
 
+/// The lock is in the editor's stamp: taking it, with no file changing,
+/// moves the stat, so the poller reads a session again that it read before
+/// its owner took the lock.
+#[test]
+fn lsp_stat_reports_the_lock() {
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    let id = SessionId::new(T0, 1);
+    let dir = write_session(
+        &root,
+        &meta(id, 1, &["heph", "run", "//a:b"]),
+        &build_records("//a:b", T0, None),
+        None,
+    );
+    let rt = lsp_runtime();
+    let reader = lsp_reader(&root, &rt);
+    let held = |reader: &SessionsForLsp| -> Vec<bool> {
+        reader
+            .stat()
+            .expect("stat")
+            .iter()
+            .map(|s| s.lock_held)
+            .collect()
+    };
+
+    let before = reader.stat().expect("stat");
+    assert_eq!(held(&reader), [false]);
+    let lock = hold_lock(&dir);
+    let during = reader.stat().expect("stat");
+    assert_eq!(held(&reader), [true]);
+    assert_ne!(
+        before, during,
+        "the same files, the lock taken: a new stamp"
+    );
+    drop(lock);
+    assert_eq!(held(&reader), [false]);
+}
+
+/// `heph/sessions` matches as the poller does: a workspace opened through a
+/// symlink lists a session recorded under the real path, and the other way
+/// round; another workspace's session is not listed.
+#[test]
+fn lsp_sessions_request_matches_through_a_symlink() {
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
+    let real = tmp.path().join("real");
+    std::fs::create_dir(&real).expect("mkdir");
+    let real = real.canonicalize().expect("canonical");
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("mkdir");
+    let (real, link) = (real.to_str().expect("utf-8"), link.to_str().expect("utf-8"));
+    let rt = lsp_runtime();
+
+    for (n, (opened, recorded)) in [(link, real), (real, link)].into_iter().enumerate() {
+        let root = tmp.path().join(format!("sessions{n}"));
+        let ours = SessionId::new(T0, 1);
+        let mut m = meta(ours, 1, &["heph", "run", "//a:b"]);
+        m.workspace_root = Some(recorded.to_owned());
+        write_session(&root, &m, &build_records("//a:b", T0, None), None);
+        let theirs = SessionId::new(T0 + 1_000, 2);
+        let mut m = meta(theirs, 2, &["heph", "run", "//c:d"]);
+        m.workspace_root = Some(elsewhere.to_str().expect("utf-8").to_owned());
+        write_session(&root, &m, &build_records("//c:d", T0, None), None);
+
+        let rows = lsp_reader(&root, &rt)
+            .list(&LspWorkspaceRoot::new(opened))
+            .expect("heph/sessions");
+        let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(
+            ids,
+            [ours.encode().as_str()],
+            "opened at {opened}, recorded at {recorded}"
+        );
+    }
+}
+
 /// One read-only phase of `stat`, `snapshot` and `list`, asserting the tree
 /// is the same around it.
 fn lsp_read_phase(
@@ -2395,7 +2472,7 @@ fn lsp_read_phase(
     let reader = lsp_reader(root, rt);
     let stat = reader.stat();
     let session = reader.snapshot(&id.encode());
-    let rows = reader.list("/w/pacu");
+    let rows = reader.list(&LspWorkspaceRoot::new("/w/pacu"));
     let after = tree(root);
     chmod_tree(root, 0o755, 0o644);
     assert_eq!(before, after, "the LSP changed the sessions directory");
@@ -2478,7 +2555,9 @@ fn lsp_private_sessions_hidden() {
         .map(|s| s.id)
         .collect();
     assert_eq!(stat, vec![listed.encode()]);
-    let rows = reader.list("/w/pacu").expect("list");
+    let rows = reader
+        .list(&LspWorkspaceRoot::new("/w/pacu"))
+        .expect("list");
     let ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
     assert_eq!(ids, vec![listed.encode().as_str()]);
     assert_eq!(

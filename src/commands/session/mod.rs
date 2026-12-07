@@ -292,6 +292,10 @@ pub(crate) fn stall_threshold(stall_notice: Duration) -> Duration {
 pub(crate) enum Workspace<'a> {
     All,
     Only(&'a str),
+    /// The editor's: matched as its session poller matches, symlinks
+    /// resolved on both sides, so `heph/sessions` and the progress items
+    /// agree.
+    Editor(&'a crate::pluginbuildfile::LspWorkspaceRoot),
 }
 
 /// What a session is doing, as a viewer derives it — never stored.

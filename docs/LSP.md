@@ -292,7 +292,12 @@ the session's directory and the LSP never writes there (I10).
   LSP's own engine work does not run under `tui::run_app`, so it records no
   session and never reports itself.
 - **Which sessions.** Those whose `workspace_root` is the LSP's root,
-  interactive or an agent's background run. A session is live while its
+  interactive or an agent's background run: the same spelling, or the same
+  directory once both are canonicalized, so a workspace opened through a
+  symlink matches a session recorded under the real path and the other way
+  round (a root that no longer resolves matches its own spelling only).
+  `heph/sessions` lists by the same match (`WorkspaceRoot::matches`), so
+  the request and the progress items never disagree. A session is live while its
   owner holds the lock, has not written its end, and its `status.json`, when
   there is one, reads. A crashed owner (the lock gone without an end) and a
   torn `status.json` end its progress; a live owner that has not written a
@@ -322,11 +327,15 @@ the session's directory and the LSP never writes there (I10).
   that dies (it panicked) ends every item it showed; the server carries on
   without session progress.
 - **Poll cost.** Each poll stats every session directory's `meta.json` and
-  `status.json` first, remembers each session's workspace by id, and reads
+  `status.json` and probes its lock (`FLock::is_path_held`, the probe every
+  viewer uses) first, remembers each session's workspace by id, and reads
   (`SessionSource::snapshot`) only a session that is new, was live, or whose
-  files changed since a read found it ended or unreadable (no `meta.json`
-  yet, a torn file): another workspace's session is read once, and 1,000
-  finished sessions cost a stat each. It never reads `events.ndjson`.
+  files or lock state changed since a read found it ended or unreadable (no
+  `meta.json` yet, a torn file). The lock is in the stamp because it moves
+  with no file changing: a session read before its owner took the lock shows
+  up on the next poll. Another workspace's session is read once, and 1,000
+  finished sessions cost a stat and a probe each. It never reads
+  `events.ndjson`.
 
 ## Broken documents
 
