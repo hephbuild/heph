@@ -446,8 +446,9 @@ impl Validate {
             } = codegen;
 
             // 4. Every provider lists exactly the facts its targets resolve to,
-            //    and lists only what it resolves. The walks trust a listed No
-            //    and never check it; this does.
+            //    and lists only what it resolves: no listing, with facts or
+            //    without, names a target that refuses its args. The walks
+            //    trust a listed No and skip a refused listing; this checks both.
             let listed_facts_res = Arc::clone(engine)
                 .listed_fact_mismatches(rs.clone(), matcher, discovery.clone())
                 .await

@@ -254,16 +254,20 @@ impl std::error::Error for ListedFactMismatch {}
 impl Engine {
     /// Every listing in scope of `m` whose known facts differ from what its
     /// target resolves to, every listing with a known fact for an addr
-    /// another provider resolves, and every listing with a known fact whose
-    /// target refuses its args.
+    /// another provider resolves, and every listing whose target refuses its
+    /// args, with facts or without.
     ///
-    /// Lists each package `m` can reach and resolves every listed entry with a
-    /// known field — on its own, never trusting a listed fact. An entry no
-    /// provider resolves is a candidate that is not there, and has nothing to
-    /// get wrong. One whose target refuses its args is skipped by selections
-    /// the same way, but a provider listed it with facts that select it, so
-    /// it is reported ([`ListedFactMismatch::ArgsRefused`]). Under [`Discovery::KeepGoing`] a package or candidate that
-    /// cannot be read is recorded and skipped, like the other checks' walks.
+    /// Lists each package `m` can reach and resolves every listed entry — on
+    /// its own, never trusting a listed fact; one `get` per listing, memoized
+    /// across providers listing the same addr. An entry no provider resolves
+    /// is a candidate that is not there, and has nothing to get wrong. One
+    /// whose target refuses its args is skipped by selections the same way,
+    /// but a provider listed it, so it is reported
+    /// ([`ListedFactMismatch::ArgsRefused`]) whether or not the listing
+    /// carries facts: nothing else would say it. A listing without facts is
+    /// checked for that alone. Under [`Discovery::KeepGoing`] a package or
+    /// candidate that cannot be read is recorded and skipped, like the other
+    /// checks' walks.
     pub async fn listed_fact_mismatches(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -322,14 +326,14 @@ impl Engine {
 
         // Each provider's own claims, one per distinct (provider, addr,
         // facts): a provider listing an addr twice the same way is one claim,
-        // twice differently is two.
+        // twice differently is two. A listing with no facts is checked too,
+        // only for the refusal of its args.
         let mut seen = FxHashSet::default();
         let listings: Vec<&Candidate> = scan
             .candidates
             .iter()
             .filter(|c| {
-                !c.facts.is_unknown()
-                    && m.matches_addr(&c.addr) != MatchResult::MatchNo
+                m.matches_addr(&c.addr) != MatchResult::MatchNo
                     && seen.insert((c.lister, &c.addr, &c.facts))
             })
             .collect();
@@ -357,6 +361,11 @@ impl Engine {
                     provider: provider.to_string(),
                     arg: arg.to_owned(),
                 });
+                continue;
+            }
+            // No fact to compare: the refusal was all there was to check, and
+            // any other failure is its build's to report, as for any target.
+            if facts.is_unknown() {
                 continue;
             }
             let spec = match skip_unresolvable(addr, res) {

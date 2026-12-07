@@ -2869,7 +2869,8 @@ mod tests {
     /// skipped by every selection, as one nobody answers is: on the listed
     /// facts (the static provider's), on the spec (a provider listing none),
     /// and by `query_spec`. Named outright, it is selected, and resolving it
-    /// is the refusal. `heph validate` reports the listing that had facts.
+    /// is the refusal. `heph validate` reports the listing, with facts or
+    /// without.
     #[tokio::test]
     async fn listed_candidate_refused_by_args_is_skipped() -> anyhow::Result<()> {
         use crate::engine::fault_provider::{FaultProvider, Faults};
@@ -2918,7 +2919,8 @@ mod tests {
                 assert_eq!(specs, ["//p:ok"], "{m:?}");
             }
 
-            // `heph validate` reports a listing with facts it skips.
+            // `heph validate` reports the listing it skips, with facts or
+            // without.
             let mismatches = Arc::clone(engine)
                 .listed_fact_mismatches(
                     engine.new_state(),
@@ -2937,11 +2939,12 @@ mod tests {
                     other => panic!("{other:?}"),
                 })
                 .collect();
-            if Arc::ptr_eq(engine, &listed) {
-                assert_eq!(reported, [("//p:t@v=x".to_owned(), "faulty", "v")]);
-            } else {
-                assert!(reported.is_empty(), "no facts, nothing to check");
-            }
+            assert_eq!(
+                reported,
+                [("//p:t@v=x".to_owned(), "faulty", "v")],
+                "facts listed: {}",
+                Arc::ptr_eq(engine, &listed)
+            );
 
             let named = Matcher::Addr(refused.clone());
             let rs = engine.new_state();

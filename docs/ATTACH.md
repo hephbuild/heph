@@ -110,7 +110,7 @@ target(name = "test_run", driver = "bash", entrypoint = True, labels = ["ide"],
   (plugin-go's `//lib:build@v=host,vp=""` when a BUILD target named `build`
   answers first) is unresolvable: selections (`//...`, a label) skip it like
   a listing nobody answers, naming it outright still fails, and `heph
-  validate` reports the listing.
+  validate` reports the listing, whether or not it carries facts.
 - An argument a target reads is declared as a param, and read as
   `${param:<name>}`; no driver reads the address's args itself. An
   `http_fetch` url varying per platform is `url = "…/tool_${param:goos}"`
