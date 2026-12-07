@@ -26,10 +26,7 @@
 //! **same `variants` map** and override selected fields (list fields replace, not
 //! append). `goos`/`goarch` may be omitted when inherited. Cycles are rejected.
 
-use crate::plugingo::factors::{
-    BuildMode, Factors, VariantRef, debug_from_args, debug_gcflags, ldflags_keeping_dwarf,
-    race_from_args,
-};
+use crate::plugingo::factors::{BuildMode, Factors, VariantRef, debug_from_args, race_from_args};
 use crate::plugingo::pkg_analysis::path_in_prefix;
 use anyhow::{Context, bail};
 use hcore::htvalue::{Value, parse_strings};
@@ -398,17 +395,13 @@ pub async fn resolve(
     // `variants` declaration, and overlays whichever factor set resolves below.
     let race = race_from_args(&addr.args)?;
     // So is the debug tree: the same variant, with every compile at `-N -l`
-    // and every link keeping DWARF (`Factors::debug`). Folded into
+    // and every link keeping DWARF (`Factors::apply_debug_tree`). Folded into
     // `gcflags`/`ldflags` here, once, so no spec builder needs to know about
     // it and the def hash of each archive carries the flags it was built with.
     let debug = debug_from_args(&addr.args)?;
     let apply_coordinate = |(mut f, v): (Factors, VariantRef)| -> (Factors, VariantRef) {
         if debug {
-            f.debug = true;
-            f.gcflags = debug_gcflags(&f.gcflags);
-            if let Some(ldflags) = ldflags_keeping_dwarf(&f.ldflags) {
-                f.ldflags = ldflags;
-            }
+            f.apply_debug_tree();
         }
         let v = v.with_debug(debug);
         f.race = race;

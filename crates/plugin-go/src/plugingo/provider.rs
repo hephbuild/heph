@@ -6899,6 +6899,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         for dep in &deps {
             assert!(dep.contains("debug=1"), "not a debug archive: {dep}");
         }
+        assert_eq!(
+            config_strs(&resp.target_spec, "flags"),
+            ["-s=false", "-w=false"]
+        );
     }
 
     /// The debug tree compiles a first-party dependency with `-N -l`; the
@@ -6990,34 +6994,42 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
     }
 
-    /// The debug tree is the declared variant plus `-N -l`: a variant's own
-    /// gcflags stay, and a variant that already sets `-N -l` gets them once.
+    /// The debug tree compiles with exactly `-N -l`, as `dlv test` does: the
+    /// variant's own gcflags are replaced, not merged, so a variant's `-l=4`
+    /// cannot turn the debug `-l` into another inlining level. The ordinary
+    /// tree keeps the variant's gcflags as written.
     #[tokio::test]
-    async fn debug_compile_keeps_the_variants_gcflags_without_duplicates() {
+    async fn debug_compile_replaces_the_variants_gcflags_with_n_l() {
         require_go!();
         let sandbox = copy_fixture("with_dep");
         let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
-        for (variant, plain_want, debug_want) in [
-            (&["-B"][..], &["-B"][..], &["-B", "-N", "-l"][..]),
-            (&["-N", "-l"], &["-N", "-l"], &["-N", "-l"]),
-        ] {
+        for variant in [&["-d=checkptr", "-l=4"][..], &["-N", "-l"], &["-l", "-B"]] {
             let states = vec![host_state_with_gcflags(variant)];
             let debug =
                 provider_get_with_states(&p, debug_addr("lib", "build_lib"), states.clone())
                     .await
                     .unwrap();
-            assert_eq!(config_strs(&debug.target_spec, "gcflags"), debug_want);
+            assert_eq!(
+                config_strs(&debug.target_spec, "gcflags"),
+                ["-N", "-l"],
+                "{variant:?}"
+            );
             let plain = provider_get_with_states(&p, make_addr("lib", "build_lib"), states)
                 .await
                 .unwrap();
-            assert_eq!(config_strs(&plain.target_spec, "gcflags"), plain_want);
+            assert_eq!(
+                config_strs(&plain.target_spec, "gcflags"),
+                variant,
+                "{variant:?}"
+            );
         }
     }
 
     /// Under a variant that strips (`-s -w`), only the debug tree's test link
-    /// drops the flags, so the binary delve runs keeps its DWARF. `:test`'s
-    /// link takes the variant's ldflags exactly as written, as it did before
-    /// the debug tree existed, so its key does not move.
+    /// overrides the flags, with `-s=false -w=false` after the variant's (the
+    /// linker's last setting wins), so the binary delve runs keeps its DWARF.
+    /// `:test`'s link takes the variant's ldflags exactly as written, as it
+    /// did before the debug tree existed, so its key does not move.
     #[tokio::test]
     async fn only_the_debug_tree_test_link_keeps_dwarf_under_a_stripping_variant() {
         require_go!();
@@ -7037,7 +7049,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let debug = provider_get_with_states(&p, debug_addr("pkg", "build_test"), states)
             .await
             .unwrap();
-        assert_eq!(config_strs(&debug.target_spec, "flags"), ["-X", "main.v=1"]);
+        assert_eq!(
+            config_strs(&debug.target_spec, "flags"),
+            ["-s", "-w", "-X", "main.v=1", "-s=false", "-w=false"]
+        );
     }
 
     /// A spec as stable text: map keys sorted, the host's goos/goarch and the

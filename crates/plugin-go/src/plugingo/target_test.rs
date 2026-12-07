@@ -205,9 +205,9 @@ pub fn build_test_spec(
     // (`BuildMode::for_race`). `-race` links the TSan runtime out of
     // `runtime/race.a`, which the caller put in `all_libs`. The test link
     // takes the variant's ldflags only, as they are: `link` state is a
-    // binary's. In the debug tree they already lack `-s`/`-w`
-    // (`factors::ldflags_keeping_dwarf`, applied at variant resolution), so
-    // the binary `test_debug` runs under delve keeps its DWARF.
+    // binary's. In the debug tree they already end with `-s=false -w=false`
+    // (`Factors::apply_debug_tree`, applied at variant resolution), so the
+    // binary `test_debug` runs under delve keeps its DWARF.
     build_link_spec(LinkParams {
         addr,
         factors,
@@ -816,9 +816,9 @@ mod tests {
     }
 
     // `:test`'s link takes a stripping variant's ldflags as they are, as it
-    // did before the debug tree: dropping `-s`/`-w` there would move the key
+    // did before the debug tree: overriding `-s`/`-w` there would move the key
     // of every ordinary test link under such a variant. Only the debug tree
-    // keeps DWARF, at variant resolution (`factors::ldflags_keeping_dwarf`).
+    // keeps DWARF, at variant resolution (`Factors::apply_debug_tree`).
     #[test]
     fn test_build_test_spec_link_keeps_a_stripping_variants_ldflags() {
         let spec = build_test_spec(

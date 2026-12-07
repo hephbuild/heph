@@ -154,8 +154,8 @@ pub struct Factors {
     /// cache exactly like `goos`/`goarch` do.
     pub race: bool,
     /// The variant's **debug tree**: the build `dlv test` makes. Every compile
-    /// carries `-N -l` ([`debug_gcflags`]), the standard library's included,
-    /// and no link strips DWARF. Not a variant field: it is selected by a
+    /// carries exactly `-N -l`, the standard library's included, and every
+    /// link keeps DWARF ([`Self::apply_debug_tree`]). Not a variant field: it is selected by a
     /// `test_debug`/`xtest_debug` target, and rides the addr as `debug=1` (see
     /// [`VariantRef::debug`]), so `heph inspect` names why the tree exists.
     ///
@@ -170,123 +170,33 @@ pub struct Factors {
 /// (`-l`): what `dlv test` passes as `-gcflags=all=-N -l`.
 pub const DEBUG_GCFLAGS: [&str; 2] = ["-N", "-l"];
 
-/// `gcflags` for the debug tree: the variant's own flags, with any `-N`/`-l`
-/// it sets replaced by one [`DEBUG_GCFLAGS`] at the end.
-///
-/// Replaced rather than appended to: `-l` is a *counted* flag in
-/// `cmd/compile`, so a second `-l` raises the inlining level instead of
-/// disabling it, and a variant's `-l=4` followed by `-l` is level 5. Dropping
-/// the variant's own `-N`/`-l` (bare, `--` or `=value`) and appending one of
-/// each leaves exactly "optimizations off, inlining off", whatever it said.
-pub fn debug_gcflags(gcflags: &[String]) -> Vec<String> {
-    let sets_debug_flag = |arg: &str| {
-        let flag = arg
-            .strip_prefix("--")
-            .or_else(|| arg.strip_prefix('-'))
-            .unwrap_or("");
-        let name = flag.split_once('=').map_or(flag, |(name, _)| name);
-        DEBUG_GCFLAGS
-            .iter()
-            .any(|f| f.strip_prefix('-') == Some(name))
-    };
-    gcflags
-        .iter()
-        .filter(|arg| !sets_debug_flag(arg))
-        .cloned()
-        .chain(DEBUG_GCFLAGS.iter().map(|f| (*f).to_string()))
-        .collect()
-}
-
-/// `go tool link`'s flags that take no separate value argument: its bools, and
-/// the `flag.Value`s that say they are bool (`-w`, `-v`, `-V`). Every other
-/// flag written without `=` takes the next argument as its value, whatever
-/// that argument looks like (`-X main.v=-s`, `-extldflags -w`).
-/// From cmd/link/internal/ld/main.go.
-const LINK_BOOL_FLAGS: &[&str] = &[
-    "8",
-    "a",
-    "asan",
-    "aslr",
-    "bindnow",
-    "c",
-    "checklinkname",
-    "compressdwarf",
-    "d",
-    "debugnosplit",
-    "dumpdep",
-    "e",
-    "f",
-    "g",
-    "h",
-    "linkshared",
-    "msan",
-    "n",
-    "pruneweakmap",
-    "race",
-    "s",
-    "v",
-    "V",
-    "w",
-];
-
-/// `ldflags` for the debug tree: the variant's own flags without the ones that
-/// remove DWARF from the binary, `-s` (which implies `-w`) and `-w`, or `None`
-/// when it has none of them, so the caller keeps the variant's list as it is.
-/// Only the debug tree drops them: delve finds nothing to debug in a binary
-/// without DWARF, and every other link, `:test`'s included, takes the
-/// variant's `ldflags` as they are.
-///
-/// Read as Go's `flag` package reads the linker's arguments: one or two
-/// dashes, a name, an optional `=value`; a flag outside [`LINK_BOOL_FLAGS`]
-/// without `=` takes the next argument as its value; parsing stops at `--` or
-/// at the first argument that is not a flag. A `-s`/`-w` is dropped when it
-/// turns the flag on: bare, or with a value `strconv.ParseBool` reads as true.
-/// One that turns it off is kept; one whose value is not a bool is kept too,
-/// and the linker refuses it as it would on any other link.
-pub fn ldflags_keeping_dwarf(ldflags: &[String]) -> Option<Vec<String>> {
-    let mut drop = Vec::new();
-    let mut args = ldflags.iter().enumerate();
-    while let Some((i, arg)) = args.next() {
-        let Some(flag) = arg
-            .strip_prefix("--")
-            .or_else(|| arg.strip_prefix('-'))
-            .filter(|f| !f.is_empty() && !f.starts_with('-') && !f.starts_with('='))
-        else {
-            // `--`, `-`, or a non-flag: the flag package stops here.
-            break;
-        };
-        let (name, value) = match flag.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (flag, None),
-        };
-        if matches!(name, "s" | "w") {
-            let on = match value {
-                None => true,
-                Some("1" | "t" | "T" | "true" | "TRUE" | "True") => true,
-                Some(_) => false,
-            };
-            if on {
-                drop.push(i);
-            }
-        } else if value.is_none() && !LINK_BOOL_FLAGS.contains(&name) {
-            // Its value is the next argument.
-            args.next();
-        }
-    }
-    if drop.is_empty() {
-        return None;
-    }
-    Some(
-        ldflags
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !drop.contains(i))
-            .map(|(_, f)| f.clone())
-            .collect(),
-    )
-}
+/// The `go tool link` flags that keep the symbol table (`-s=false`) and DWARF
+/// (`-w=false`), whatever a flag before them said: the linker reads its
+/// arguments with Go's `flag` package, where the last setting of a flag wins.
+/// `-s` is a `flag.Bool`; `-w` a bool-like `flag.Value` whose explicit `false`
+/// also overrides the "`-s` implies `-w`" default (cmd/link/internal/ld/main.go).
+pub const DEBUG_LDFLAGS: [&str; 2] = ["-s=false", "-w=false"];
 
 impl Factors {
+    /// Turn these factors into the variant's debug tree ([`Self::debug`]).
+    ///
+    /// `gcflags` become exactly [`DEBUG_GCFLAGS`]; the variant's own are
+    /// dropped. That is what `dlv test` builds: it passes `-gcflags=all=-N -l`,
+    /// and in `go build` the last matching `-gcflags` replaces earlier ones,
+    /// `GOFLAGS`' included. Replacing also keeps `-l` meaning "inlining off":
+    /// it is a *counted* flag in `cmd/compile`, so a variant's `-l` or `-l=4`
+    /// followed by another `-l` would raise the inlining level instead.
+    ///
+    /// `ldflags` stay the variant's, followed by [`DEBUG_LDFLAGS`], so a
+    /// variant that strips its binaries (`-s`, `-w`) still links a debug test
+    /// binary delve can read.
+    pub fn apply_debug_tree(&mut self) {
+        self.debug = true;
+        self.gcflags = DEBUG_GCFLAGS.map(str::to_string).to_vec();
+        self.ldflags
+            .extend(DEBUG_LDFLAGS.iter().map(|f| (*f).to_string()));
+    }
+
     /// A legible identifier for everything in this variant *except* `goos` and
     /// `goarch`, which callers carry as their own addr args.
     ///
@@ -750,97 +660,6 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(base, racy);
-    }
-
-    fn strs(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    /// A variant with gcflags of its own keeps them, in order, with `-N -l`
-    /// after them.
-    #[test]
-    fn debug_gcflags_keep_the_variants_own_flags() {
-        assert_eq!(debug_gcflags(&[]), strs(&["-N", "-l"]));
-        assert_eq!(
-            debug_gcflags(&strs(&["-d=checkptr", "-B"])),
-            strs(&["-d=checkptr", "-B", "-N", "-l"])
-        );
-    }
-
-    /// `-N -l` appear once, whatever the variant already set: a second `-l`
-    /// is not a no-op in `cmd/compile` (it counts), and a variant's `-l=4`
-    /// would otherwise turn the debug build's `-l` into level 5.
-    #[test]
-    fn debug_gcflags_never_duplicate_n_or_l() {
-        for (variant, want) in [
-            (&["-N", "-l"][..], &["-N", "-l"][..]),
-            (&["-l", "-N"], &["-N", "-l"]),
-            (&["-l"], &["-N", "-l"]),
-            (&["-l=4", "-B"], &["-B", "-N", "-l"]),
-            (&["--N", "-N=false"], &["-N", "-l"]),
-            (&["-l", "-l"], &["-N", "-l"]),
-            // Near misses are other flags, kept.
-            (
-                &["-lang=go1.21", "-Nx"],
-                &["-lang=go1.21", "-Nx", "-N", "-l"],
-            ),
-        ] {
-            assert_eq!(debug_gcflags(&strs(variant)), strs(want), "{variant:?}");
-        }
-    }
-
-    // A variant that strips its binaries (`ldflags = ["-s", "-w"]`) stripped
-    // the debug tree's test binary too, so delve found no DWARF in it and
-    // printed "no debug info found" under `test_debug`. The debug tree drops
-    // the flags that remove DWARF and keeps every other one. `-s=false` /
-    // `-w=false` remove nothing and are kept as written.
-    #[test]
-    fn ldflags_keeping_dwarf_drops_only_the_flags_that_strip() {
-        #[rustfmt::skip]
-        let cases: &[(&[&str], &[&str])] = &[
-            // The user's variant.
-            (&["-s", "-w"], &[]),
-            (&["-s"], &[]),
-            (&["-w"], &[]),
-            (&["--s", "--w"], &[]),
-            // Every spelling Go's flag package reads as true.
-            (&["-s=true", "-w=1", "-s=t", "-w=T", "-s=TRUE", "-w=True"], &[]),
-            // Off already: nothing to drop.
-            (&["-s=false", "-w=0"], &["-s=false", "-w=0"]),
-            // Not a bool the flag package reads: the linker refuses it, and
-            // the debug link says so as the ordinary link would.
-            (&["-s=yes"], &["-s=yes"]),
-            // The other flags stay, in order, around the dropped ones.
-            (&["-X", "main.v=1", "-s", "-buildid=x", "-w"], &["-X", "main.v=1", "-buildid=x"]),
-            // A value that only looks like the flag is the value of the flag
-            // before it, whether it takes it as the next argument or after `=`.
-            (&["-X", "main.v=-s"], &["-X", "main.v=-s"]),
-            (&["-X", "-s"], &["-X", "-s"]),
-            (&["-extldflags", "-w"], &["-extldflags", "-w"]),
-            (&["-extldflags=-s", "-w"], &["-extldflags=-s"]),
-            // A bool flag takes no next argument, so the `-s` after it is a flag.
-            (&["-race", "-s"], &["-race"]),
-            // Not the flags: a longer name, or a flag and its value written
-            // as one entry, which the linker refuses as one unknown flag.
-            (&["-strictdups=2", "-sw"], &["-strictdups=2", "-sw"]),
-            (&["-s -w"], &["-s -w"]),
-            // After a non-flag argument or `--` the flag package stops: the
-            // rest are not flags, and the link fails on them either way.
-            (&["--", "-s"], &["--", "-s"]),
-            (&["x", "-s"], &["x", "-s"]),
-            (&["-X", "main.v=${read://pkg:v}", "-w"], &["-X", "main.v=${read://pkg:v}"]),
-        ];
-        for (ldflags, want) in cases {
-            let ldflags = strs(ldflags);
-            let got = ldflags_keeping_dwarf(&ldflags);
-            // `None` is "nothing to drop": the caller keeps the list as is.
-            assert_eq!(got.is_none(), ldflags == strs(want), "ldflags {ldflags:?}");
-            assert_eq!(
-                got.unwrap_or_else(|| ldflags.clone()),
-                strs(want),
-                "ldflags {ldflags:?}"
-            );
-        }
     }
 
     /// `debug=1` rides the addr only when set, so an ordinary address, and
