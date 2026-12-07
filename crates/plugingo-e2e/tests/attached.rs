@@ -891,11 +891,15 @@ async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
         .iter()
         .map(|r| (r.at.line(), r.addr.format()))
         .collect();
+    // Every variant the host declares gets its own row (Linux CI lists
+    // `linux_amd64`, `linux_amd64_pie`, … beside `host`); the runs above
+    // use `host`, so the rows are read for it.
+    let host = |a: &Addr| a.args.get("v").map(String::as_str) == Some("host");
     let at = |line: u32| -> Vec<&Addr> {
         found
             .rows
             .iter()
-            .filter(|r| r.at.line() == Some(line))
+            .filter(|r| r.at.line() == Some(line) && host(&r.addr))
             .map(|r| &r.addr)
             .collect()
     };
@@ -945,7 +949,7 @@ async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
     let lens = answer
         .rows
         .iter()
-        .find(|r| r.at.line() == Some(bench_line))
+        .find(|r| r.at.line() == Some(bench_line) && host(&r.addr))
         .context("a lens on BenchmarkA's line")?;
     assert_eq!(&lens.addr, bench);
     assert_eq!(&*lens.title, "Run benchmark");

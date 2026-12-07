@@ -137,7 +137,7 @@ pub struct RunArgs {
     pub param: Vec<String>,
     /// Run the one entrypoint in the sandbox `id-<ID>` instead of a random one: `[a-z0-9_-]{1,64}`
     ///
-    /// A debugger's client names it to know the path before the run. An ID a live run holds is refused (exit 1; under `--json-out`, a `failed` record a client retries with a fresh ID on). See docs/ENTRYPOINTS.md.
+    /// A debugger's client names it to know the path before the run. An ID a live run holds is refused (exit 1). See docs/ENTRYPOINTS.md.
     #[arg(long = "invocation", value_name = "ID")]
     pub invocation: Option<crate::engine::InvocationId>,
     /// Bind an endpoint of the one entrypoint being run to a port (repeatable): `--endpoint debug=41234`
@@ -201,7 +201,7 @@ pub struct RunArgs {
     pub out: output::JsonArgs<crate::commands::run_json::RunEntry>,
     /// Write the machine-readable document (as --json prints it) to PATH; stdout, stderr and the TUI are unchanged
     ///
-    /// For an entrypoint, the file holds its dependencies' failures and its own record, last. Created or truncated before anything builds, relative to the working directory (exit 2 when it cannot be). `--fields` and `--jq` shape it. A run that fails before its first record leaves it empty, or a `[` with no `]`. See docs/JSON_OUTPUT.md.
+    /// For an entrypoint: its dependencies' failures, then its own record. Truncated before anything builds (exit 2 if it cannot be). See docs/JSON_OUTPUT.md.
     #[arg(
         long = "json-out",
         value_name = "PATH",
