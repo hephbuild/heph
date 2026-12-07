@@ -13,15 +13,18 @@ use std::process::{Command, Output, Stdio};
 
 const CONFIG: &str = "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n";
 
-/// `ok`, `fails`, `broken` (its dep `:bad` fails) and `slow` are entrypoints;
-/// `built` and `bad` are build targets.
+/// `ok`, `fails`, `broken` (its dep `:bad` fails), `broken2` (`:bad` and
+/// `:bad2` fail) and `slow` are entrypoints; `built`, `bad` and `bad2` are
+/// build targets.
 const BUILD: &str = r#"
 target(name = "bin", driver = "bash", run = "echo bin > $OUT", out = "bin")
 target(name = "bad", driver = "bash", run = "echo dep-failed >&2; exit 3", out = "x")
-target(name = "built", driver = "bash", run = "echo x > $OUT", out = "o.txt")
+target(name = "bad2", driver = "bash", run = "echo dep2-failed >&2; exit 3", out = "x")
+target(name = "built", driver = "bash", run = "echo built-bytes > $OUT", out = "o.txt")
 target(name = "ok", driver = "bash", entrypoint = True, deps = [":bin"], run = "echo hello-from-ep")
 target(name = "fails", driver = "bash", entrypoint = True, run = "echo failing; exit 4")
 target(name = "broken", driver = "bash", entrypoint = True, deps = [":bad"], run = "echo ran")
+target(name = "broken2", driver = "bash", entrypoint = True, deps = [":bad", ":bad2"], run = "echo ran")
 target(name = "slow", driver = "bash", entrypoint = True, run = "echo started; sleep 30")
 "#;
 
@@ -119,6 +122,12 @@ fn json_out_build_is_the_json_document() {
     assert!(
         !stdout(&out).contains('{') && !stdout(&out).contains('['),
         "a document on stdout: {what}"
+    );
+    // The display is the run's as without the flag: its progress line counts
+    // the finished target (the TUI itself is the PTY test's, in bin-e2e).
+    assert!(
+        stderr(&out).contains("matched 1 / 1, done 1"),
+        "the progress left stderr: {what}"
     );
 
     let strip = |v: serde_json::Value| -> Vec<serde_json::Value> {
@@ -233,6 +242,127 @@ fn json_out_entrypoint_records() {
         "{what}"
     );
     assert_eq!(str_of(&recs[1], "root"), "//p:bad", "{what}");
+    assert_eq!(recs[1]["more"], 0, "{what}");
+
+    // Two failing dependencies: a culprit record each, and the skipped
+    // record names one and counts the other.
+    let path = ws.out("broken2.json");
+    let args = [
+        "run",
+        "//p:broken2",
+        "--json-out",
+        path.to_str().expect("utf-8"),
+    ];
+    let out = ws.run(&args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(1), "{what}");
+    let recs = records(&read_json(&path, &what), &what);
+    let mut culprits: Vec<(&str, &str)> = recs
+        .iter()
+        .take(recs.len().saturating_sub(1))
+        .map(|r| (str_of(r, "addr"), str_of(r, "outcome")))
+        .collect();
+    culprits.sort_unstable();
+    assert_eq!(
+        culprits,
+        [("//p:bad", "failed"), ("//p:bad2", "failed")],
+        "{what}"
+    );
+    let last = recs.last().expect("the entrypoint's record");
+    assert_eq!(str_of(last, "addr"), "//p:broken2", "{what}");
+    assert_eq!(str_of(last, "outcome"), "skipped", "{what}");
+    assert!(
+        last["more"].as_u64().is_some_and(|m| m > 0),
+        "more counts the other culprit: {what}"
+    );
+}
+
+/// The entrypoint's own record has no outputs: it is never built. With
+/// `outputs` selected, the run still succeeds, writes exactly that one
+/// record with `outputs` null, and closes the list; the same when its
+/// dependency is cached on the second run.
+#[test]
+fn json_out_entrypoint_outputs_field_cold_and_warm() {
+    let ws = workspace();
+    for run in ["cold", "warm"] {
+        let path = ws.out(&format!("outputs-{run}.json"));
+        let args = [
+            "run",
+            "//p:ok",
+            "--json-out",
+            path.to_str().expect("utf-8"),
+            "--fields",
+            "addr,outcome,outputs",
+        ];
+        let out = ws.run(&args);
+        let what = format!("{run}: {}", describe(&args, &out));
+        assert_eq!(out.status.code(), Some(0), "{what}");
+        assert!(stdout(&out).contains("hello-from-ep"), "{what}");
+        let recs = records(&read_json(&path, &what), &what);
+        assert_eq!(recs.len(), 1, "exactly the entrypoint's record: {what}");
+        let r = &recs[0];
+        assert_eq!(str_of(r, "addr"), "//p:ok", "{what}");
+        assert_eq!(str_of(r, "outcome"), "ran", "{what}");
+        assert!(r["outputs"].is_null(), "{what}");
+    }
+}
+
+/// `--cat-out` keeps stdout for the output's bytes; the document goes to the
+/// file.
+#[test]
+fn json_out_with_cat_out() {
+    let ws = workspace();
+    let path = ws.out("cat.json");
+    let args = [
+        "run",
+        "//p:built",
+        "--cat-out",
+        "--json-out",
+        path.to_str().expect("utf-8"),
+    ];
+    let out = ws.run(&args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{what}");
+    assert_eq!(stdout(&out), "built-bytes\n", "{what}");
+    let recs = records(&read_json(&path, &what), &what);
+    assert_eq!(recs.len(), 1, "{what}");
+    assert_eq!(str_of(&recs[0], "addr"), "//p:built", "{what}");
+}
+
+/// A relative `--json-out` path is relative to heph's working directory,
+/// not to `HEPH_CWD`.
+#[test]
+fn json_out_relative_path() {
+    let ws = workspace();
+    let args = ["run", "//p:built", "--json-out", "rel.json"];
+    let out = ws
+        .command(&args)
+        .current_dir(ws.home.path())
+        .output()
+        .expect("run heph");
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(0), "{what}");
+    assert!(!ws.dir.path().join("rel.json").exists(), "{what}");
+    let recs = records(&read_json(&ws.home.path().join("rel.json"), &what), &what);
+    assert_eq!(str_of(&recs[0], "addr"), "//p:built", "{what}");
+}
+
+/// A run that fails before its first record (a config heph cannot load)
+/// leaves the file empty: opened, so truncated, and nothing written. A client
+/// reads that as an early failure, never as `fresh_invocation_id`.
+#[test]
+fn json_out_early_failure_leaves_the_file_empty() {
+    let ws = workspace();
+    std::fs::write(ws.dir.path().join(".hephconfig"), "plugins: [[[\n").expect("break config");
+    for addr in ["//p:ok", "//p:built"] {
+        let path = ws.out("early.json");
+        std::fs::write(&path, "stale").expect("seed");
+        let args = ["run", addr, "--json-out", path.to_str().expect("utf-8")];
+        let out = ws.run(&args);
+        let what = describe(&args, &out);
+        assert_eq!(out.status.code(), Some(1), "{what}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "", "{what}");
+    }
 }
 
 /// `--json` on an entrypoint is a usage error naming `--json-out`; so is a
@@ -261,6 +391,16 @@ fn json_out_refusals() {
     assert!(stderr(&out).contains("--json-out"), "{what}");
     assert!(!stderr(&out).contains("dep-failed"), "it built: {what}");
     assert!(!missing.exists(), "{what}");
+
+    // A directory is no file to write the document to.
+    let dir = ws.out("a-dir");
+    std::fs::create_dir(&dir).expect("mkdir");
+    let args = ["run", "//p:bad", "--json-out", dir.to_str().expect("utf-8")];
+    let out = ws.run(&args);
+    let what = describe(&args, &out);
+    assert_eq!(out.status.code(), Some(2), "{what}");
+    assert!(stderr(&out).contains("--json-out"), "{what}");
+    assert!(!stderr(&out).contains("dep-failed"), "it built: {what}");
 }
 
 /// `--prepare --json-out` prints the text block on stdout, as without it,
@@ -294,6 +434,30 @@ fn prepare_json_out() {
     );
 }
 
+/// A child heph stopped when the test ends, a failed assert included, so its
+/// `sleep 30` never outlives the test: TERM first, which heph relays to its
+/// program, then KILL if it has not ended within 10s.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(None)) {
+            return; // Reaped already (the happy path), or unknowable.
+        }
+        drop(
+            Command::new("kill")
+                .args(["-TERM", &self.0.id().to_string()])
+                .status(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while matches!(self.0.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
+}
+
 /// A second run with an `--invocation` ID a live run holds: exit 1, and its
 /// file has a `failed` record carrying the `fresh_invocation_id` hint, the
 /// kind a client retries on with a fresh ID.
@@ -301,16 +465,25 @@ fn prepare_json_out() {
 fn json_out_invocation_in_use() {
     let ws = workspace();
     let first_args = ["run", "//p:slow", "--invocation", "same"];
-    let mut first = ws
-        .command(&first_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn the first run");
-    // Its program prints once it runs: the ID is held from before then.
-    let mut line = String::new();
-    BufReader::new(first.stdout.take().expect("stdout"))
-        .read_line(&mut line)
+    let mut first = KillOnDrop(
+        ws.command(&first_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the first run"),
+    );
+    // Its program prints once it runs: the ID is held from before then. Read
+    // on a thread, so a run that never prints fails the test, not hangs it.
+    let piped = first.0.stdout.take().expect("stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = BufReader::new(piped).read_line(&mut line).map(|_| line);
+        drop(tx.send(read));
+    });
+    let line = rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the first run printed nothing in 120s")
         .expect("read the first run's stdout");
     assert_eq!(line, "started\n", "the first run did not start its program");
 
@@ -326,9 +499,9 @@ fn json_out_invocation_in_use() {
     let out = ws.run(&args);
     // The first run relays TERM to its program and ends.
     let killed = Command::new("kill")
-        .args(["-TERM", &first.id().to_string()])
+        .args(["-TERM", &first.0.id().to_string()])
         .status();
-    let ended = first.wait();
+    let ended = first.0.wait();
     let what = describe(&args, &out);
     assert!(killed.is_ok_and(|s| s.success()), "{what}");
     ended.expect("wait for the first run");

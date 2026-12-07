@@ -110,6 +110,50 @@ fn tui_renders_the_run_and_restores_the_terminal() {
     );
 }
 
+/// `--json-out` sends the document to a file and leaves the terminal as it is
+/// without it: the TUI engages, draws the line, hands the cursor back, and the
+/// file holds the run's records. `--json` turns the TUI off (stdout is the
+/// document's), so only a terminal can tell the two flags apart.
+#[test]
+fn json_out_keeps_the_tui_and_fills_the_file() {
+    let dist = Dist::locate();
+    let ws = common::Workspace::new().expect("workspace");
+    ws.write("pkg/BUILD", BUILD).expect("write BUILD");
+    let doc = ws.home().join("doc.json");
+    let doc_s = doc.to_str().expect("utf-8 path");
+
+    let session = run_in_pty(&dist, ws.root(), &["run", "//pkg:ok", "--json-out", doc_s]);
+
+    assert!(session.status_success, "{}", session.report());
+    assert!(
+        contains(&session.raw, DSR_CURSOR),
+        "--json-out turned the TUI off\n{}",
+        session.report()
+    );
+    assert!(
+        session.rendered.contains("/ 1 done"),
+        "the line never appeared under --json-out\n{}",
+        session.report()
+    );
+    assert!(
+        !contains(&session.raw, b"\"outcome\""),
+        "the document reached the terminal\n{}",
+        session.report()
+    );
+    assert_cursor_restored(&session);
+
+    let text = std::fs::read_to_string(&doc).expect("read the --json-out file");
+    let v: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text:?}"));
+    let addrs: Vec<&str> = v
+        .as_array()
+        .unwrap_or_else(|| panic!("not a list: {text}"))
+        .iter()
+        .filter_map(|r| r["addr"].as_str())
+        .collect();
+    assert_eq!(addrs, ["//pkg:ok"], "{text}");
+}
+
 /// `heph auth status` probes credentials, and a probe under a `runner` builds
 /// that runner — so it runs under the same TUI as `run`. Under a terminal that
 /// TUI must engage, must not swallow the table (it is printed in a pause, onto
