@@ -1401,6 +1401,13 @@ impl Collected<Invoked> {
 /// be written (`doc`) is the command's error when the tool succeeded or the
 /// run was cancelled; any other failure, the tool's own status included,
 /// keeps its exit, and the document's error is logged.
+///
+/// A failed dependency ([`FailedTargets`](crate::commands::errors::FailedTargets)
+/// in the failure) is kept even when the run reads as cancelled: the write
+/// error cancels the request itself, and that cancellation must not take
+/// the dependency's box with it. It is handed out bare, as the build path
+/// ([`exit`]) hands out its own, so it is reported, and exits, as it would
+/// have without `--json-out`: 1, or 130 when the user stopped the run too.
 pub fn invocation_exit(
     doc: Option<anyhow::Error>,
     ended: anyhow::Result<Option<hcore::process::Exit>>,
@@ -1408,12 +1415,24 @@ pub fn invocation_exit(
     let Some(doc) = doc else {
         return ended;
     };
+    use crate::commands::run::InvokeFailed;
+    let dep_failed = matches!(&ended, Err(e) if e.downcast_ref::<InvokeFailed>().is_some_and(|f| {
+        crate::hmemoizer::downcast_chain_ref::<crate::commands::errors::FailedTargets>(&f.error)
+            .is_some()
+    }));
+    if dep_failed {
+        tracing::error!(error = %format!("{doc:#}"), "writing the --json-out document");
+        return ended.map_err(|e| match e.downcast::<InvokeFailed>() {
+            Ok(f) => f.error,
+            Err(e) => e,
+        });
+    }
     let keeps = match &ended {
         Ok(Some(exit)) => *exit != hcore::process::Exit::Code(0),
         // `None` is a cancellation `finalize` swallowed.
         Ok(None) => false,
         Err(e) => !e
-            .downcast_ref::<crate::commands::run::InvokeFailed>()
+            .downcast_ref::<InvokeFailed>()
             .is_some_and(|f| f.code == crate::commands::run::EXIT_CANCELLED),
     };
     if keeps {
@@ -2909,17 +2928,22 @@ mod tests {
     /// `invocation_exit`: a written document leaves every end as it was;
     /// an unwritten one is the command's error when the program exited 0 or
     /// the run was cancelled, and otherwise is logged while the end (the
-    /// program's failure, heph's own) keeps its exit.
+    /// program's failure, heph's own) keeps its exit. A failed dependency is
+    /// kept even when the run reads as cancelled (the write error cancels
+    /// it), handed out bare so `main` reports and exits by it as without
+    /// `--json-out`.
     #[test]
     fn invocation_exit_branches() {
+        use crate::commands::errors::FailedTargets;
         use crate::commands::run::{EXIT_CANCELLED, InvokeFailed};
         use hcore::process::Exit;
 
         #[derive(Debug, PartialEq)]
         enum End {
             Exit(Option<Exit>),
-            /// The error's text, and its `InvokeFailed` code if it is one.
-            Err(String, Option<u8>),
+            /// The error's text, its `InvokeFailed` code if it is one, and
+            /// whether `main`'s render finds a [`FailedTargets`] in it.
+            Err(String, Option<u8>, bool),
         }
         fn end_of(r: anyhow::Result<Option<Exit>>) -> End {
             match r {
@@ -2927,33 +2951,71 @@ mod tests {
                 Err(e) => End::Err(
                     e.to_string(),
                     e.downcast_ref::<InvokeFailed>().map(|f| f.code),
+                    crate::hmemoizer::downcast_chain_ref::<FailedTargets>(&e).is_some(),
                 ),
             }
         }
-        // Each end, and whether an unwritten document lets it keep its exit.
-        fn ends() -> Vec<(&'static str, anyhow::Result<Option<Exit>>, bool)> {
-            let failed = |code: u8, msg: &str| {
-                Err(InvokeFailed {
-                    code,
-                    error: anyhow::anyhow!("{msg}"),
-                }
-                .into())
-            };
+        /// What an unwritten document makes of an end.
+        enum Unwritten {
+            /// The document's error replaces it.
+            Doc,
+            /// It keeps its exit.
+            Keeps,
+            /// The dependency's failure, out of its `InvokeFailed`.
+            Dependency,
+        }
+        fn dep_failed() -> anyhow::Error {
+            FailedTargets::deferred(Vec::new()).into_error()
+        }
+        fn ends() -> Vec<(&'static str, anyhow::Result<Option<Exit>>, Unwritten)> {
+            let invoke_failed =
+                |code: u8, error: anyhow::Error| Err(InvokeFailed { code, error }.into());
+            let failed = |code: u8, msg: &str| invoke_failed(code, anyhow::anyhow!("{msg}"));
             vec![
-                ("the program exited 0", Ok(Some(Exit::Code(0))), false),
-                ("the program exited 3", Ok(Some(Exit::Code(3))), true),
-                ("the program was killed", Ok(Some(Exit::Signal(9))), true),
-                ("a cancellation finalize swallowed", Ok(None), false),
-                ("heph failed to invoke it", failed(1, "spawn failed"), true),
+                (
+                    "the program exited 0",
+                    Ok(Some(Exit::Code(0))),
+                    Unwritten::Doc,
+                ),
+                (
+                    "the program exited 3",
+                    Ok(Some(Exit::Code(3))),
+                    Unwritten::Keeps,
+                ),
+                (
+                    "the program was killed",
+                    Ok(Some(Exit::Signal(9))),
+                    Unwritten::Keeps,
+                ),
+                (
+                    "a cancellation finalize swallowed",
+                    Ok(None),
+                    Unwritten::Doc,
+                ),
+                (
+                    "heph failed to invoke it",
+                    failed(1, "spawn failed"),
+                    Unwritten::Keeps,
+                ),
                 (
                     "cancelled before the program ran",
                     failed(EXIT_CANCELLED, "cancelled"),
-                    false,
+                    Unwritten::Doc,
                 ),
                 (
                     "an error before resolution",
                     Err(anyhow::anyhow!("no such target")),
-                    true,
+                    Unwritten::Keeps,
+                ),
+                (
+                    "a dependency failed",
+                    invoke_failed(1, dep_failed()),
+                    Unwritten::Dependency,
+                ),
+                (
+                    "a dependency failed, and the write error cancelled the run",
+                    invoke_failed(EXIT_CANCELLED, dep_failed()),
+                    Unwritten::Dependency,
                 ),
             ]
         }
@@ -2966,11 +3028,11 @@ mod tests {
                 "{what}: a written document changes nothing"
             );
         }
-        for ((what, ended, keeps), (_, same, _)) in ends().into_iter().zip(ends()) {
-            let expected = if keeps {
-                end_of(same)
-            } else {
-                End::Err(doc().to_string(), None)
+        for ((what, ended, unwritten), (_, same, _)) in ends().into_iter().zip(ends()) {
+            let expected = match unwritten {
+                Unwritten::Keeps => end_of(same),
+                Unwritten::Doc => End::Err(doc().to_string(), None, false),
+                Unwritten::Dependency => End::Err(dep_failed().to_string(), None, true),
             };
             assert_eq!(
                 end_of(invocation_exit(Some(doc()), ended)),

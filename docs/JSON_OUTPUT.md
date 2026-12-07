@@ -473,9 +473,12 @@ is, not to `HEPH_CWD`. A path that cannot be opened (a missing directory, a
 directory) exits 2. stdout, stderr and the display are what they are without
 it, so it combines with `--shell`, `--cat-out`, `--list-out` and `--raw`, and
 the TUI stays on. `--fields` and `--jq` shape the file; `--json` with it exits
-2. When the file cannot be written, the run's own failure keeps its exit and
-the write error is logged; otherwise the write error is the command's (exit
-1).
+2. When the file cannot be written, the run's own failure (a failed target or
+dependency, an entrypoint's non-zero exit, heph failing to invoke it) keeps
+its exit and the write error is logged; otherwise (the run succeeded, or was
+stopped before an entrypoint's program exited) the write error is the
+command's (exit 1). A write error stops the run itself, and a dependency that
+had failed is still reported, and exits, as it would without `--json-out`.
 
 A run that fails before its first record (a config heph cannot load, say)
 leaves the file empty, or holding a `[` with no `]` when the list had started.
