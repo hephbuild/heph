@@ -988,7 +988,7 @@ mod tests {
                 crate::plugingo::driver_testmain::GO_TESTMAIN_FORMAT_VERSION,
                 format!("{:016x}", hasher.digest())
             ),
-            (2, "b635ed5bfc204601".to_string()),
+            (3, "b635ed5bfc204601".to_string()),
             "the generated testmain changed: bump GO_TESTMAIN_FORMAT_VERSION and \
              update this pair together"
         );
