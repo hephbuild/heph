@@ -51,7 +51,8 @@ pub(crate) fn closed(result: io::Result<()>) -> anyhow::Result<bool> {
     match result {
         Ok(()) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(true),
-        Err(e) => Err(e).context("writing the JSON output to stdout"),
+        // stdout, or the file a command sent the document to.
+        Err(e) => Err(e).context("writing the JSON output"),
     }
 }
 

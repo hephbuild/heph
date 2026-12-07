@@ -113,7 +113,7 @@ mod write;
 
 use std::marker::PhantomData;
 
-pub use args::{FieldSel, JsonArgs, fields_help};
+pub use args::{FieldSel, JsonArgs, Sink, fields_help};
 pub use doc::{DocArgs, OutputFlags};
 pub use error::{JqCompileError, OutputError, exit_code, parse_error_exit_code};
 pub use jq::Jq;

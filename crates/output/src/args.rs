@@ -7,8 +7,11 @@ use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use futures::Stream;
 use serde::Serialize;
 use std::ffi::OsStr;
-use std::io::{BufWriter, Stdout, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Stdout, Write};
 use std::marker::PhantomData;
+use std::path::Path;
+use std::sync::Arc;
 
 /// The output flags of one command, whose result is an `R` (or a list of
 /// them). Flatten it into the command's clap struct:
@@ -28,7 +31,18 @@ pub struct JsonArgs<R: Record + 'static> {
     json: bool,
     fields: Vec<FieldSel>,
     jq: Option<Jq>,
+    /// The file the document goes to instead of stdout, once the command
+    /// opened it ([`JsonArgs::write_to`]).
+    file: Option<JsonFile>,
     _record: PhantomData<fn() -> R>,
+}
+
+/// The file a command's own flag (`run --json-out`) named, opened: the
+/// document is written there instead of stdout.
+#[derive(Debug, Clone)]
+struct JsonFile {
+    path: Arc<Path>,
+    file: Arc<File>,
 }
 
 // The derived half of `JsonArgs`: clap's parse, before the cross-value check
@@ -89,6 +103,7 @@ impl<R: Record + 'static> clap::FromArgMatches for JsonArgs<R> {
             json,
             fields,
             jq,
+            file: None,
             _record: PhantomData,
         })
     }
@@ -145,6 +160,7 @@ impl<R: Record + 'static> Clone for JsonArgs<R> {
             json: self.json,
             fields: self.fields.clone(),
             jq: self.jq.clone(),
+            file: self.file.clone(),
             _record: PhantomData,
         }
     }
@@ -156,6 +172,7 @@ impl<R: Record + 'static> std::fmt::Debug for JsonArgs<R> {
             .field("json", &self.json)
             .field("fields", &self.fields)
             .field("jq", &self.jq)
+            .field("file", &self.file.as_ref().map(|f| &f.path))
             .finish()
     }
 }
@@ -166,6 +183,7 @@ impl<R: Record + 'static> Default for JsonArgs<R> {
             json: false,
             fields: Vec::new(),
             jq: None,
+            file: None,
             _record: PhantomData,
         }
     }
@@ -185,11 +203,34 @@ impl<R: Record + 'static> JsonArgs<R> {
         Self::from_arg_matches(&matches)
     }
 
-    /// Whether any of `--json`, `--fields`, `--jq` was given: the command
-    /// prints its JSON document and nothing else on stdout, and keeps the TUI
-    /// off.
+    /// Whether the command writes its JSON document: any of `--json`,
+    /// `--fields`, `--jq` was given, or the command sent it to a file
+    /// ([`JsonArgs::write_to`]).
     pub fn enabled(&self) -> bool {
-        self.json || !self.fields.is_empty() || self.jq.is_some()
+        self.json || !self.fields.is_empty() || self.jq.is_some() || self.file.is_some()
+    }
+
+    /// Whether the document goes to stdout: the command prints it and
+    /// nothing else there, and keeps the TUI off (I1). False when it goes to
+    /// a file, where stdout and the display are as without the flags.
+    pub fn on_stdout(&self) -> bool {
+        self.enabled() && self.file.is_none()
+    }
+
+    /// Send the document to `path` instead of stdout: created, or truncated,
+    /// now. `--fields` and `--jq` still shape it; stdout, stderr and the
+    /// display are then the command's as without the flags. A path that
+    /// cannot be opened is refused, exit 2, before the command does
+    /// anything (`flag` names the flag in the message).
+    pub fn write_to(&mut self, flag: &str, path: &Path) -> Result<(), crate::OutputError> {
+        let file = File::create(path).map_err(|e| {
+            crate::OutputError::Refused(format!("{flag} {}: cannot open it: {e}", path.display()))
+        })?;
+        self.file = Some(JsonFile {
+            path: Arc::from(path),
+            file: Arc::new(file),
+        });
+        Ok(())
     }
 
     /// The selected fields: the default set, unless `--fields` named some
@@ -224,9 +265,26 @@ impl<R: Record + 'static> JsonArgs<R> {
         self.jq.as_ref()
     }
 
-    /// A printer on stdout, laid out for whatever stdout is (D5).
-    pub fn printer(&self) -> Printer<'_, R, BufWriter<Stdout>> {
-        self.printer_to(BufWriter::new(std::io::stdout()), Style::for_stdout())
+    /// A printer on the document's sink: stdout, laid out for whatever
+    /// stdout is (D5), or the file [`JsonArgs::write_to`] opened, laid out
+    /// as for a pipe.
+    pub fn printer(&self) -> Printer<'_, R, Sink> {
+        let (sink, style) = self.sink();
+        self.printer_to(sink, style)
+    }
+
+    /// The document's sink, and its layout.
+    fn sink(&self) -> (Sink, Style) {
+        match &self.file {
+            None => (
+                Sink(SinkInner::Stdout(BufWriter::new(io::stdout()))),
+                Style::for_stdout(),
+            ),
+            Some(f) => (
+                Sink(SinkInner::File(BufWriter::new(FileSink(f.clone())))),
+                Style::Compact,
+            ),
+        }
     }
 
     /// A printer on `w`, laid out as `style`. For tests.
@@ -242,21 +300,18 @@ impl<R: Record + 'static> JsonArgs<R> {
         self.printer().record(value, cancelled)
     }
 
-    /// Print `value`, a record of another type than `R`, on stdout with
-    /// every one of its fields, through `--jq`: the document of a mode of
-    /// the command that does not print `R` (`run --prepare`). `--fields`
-    /// indexes `R`'s table, so the command refuses it in that mode.
+    /// Print `value`, a record of another type than `R`, on the document's
+    /// sink with every one of its fields, through `--jq`: the document of a
+    /// mode of the command that does not print `R` (`run --prepare`).
+    /// `--fields` indexes `R`'s table, so the command refuses it in that
+    /// mode.
     pub fn record_of<P>(&self, value: &P, cancelled: Cancelled<'_>) -> anyhow::Result<()>
     where
         P: Record + Serialize,
     {
-        Printer::<P, _>::new(
-            BufWriter::new(std::io::stdout()),
-            Style::for_stdout(),
-            Selection::all(P::FIELDS),
-            self.jq.as_ref(),
-        )
-        .record(value, cancelled)
+        let (sink, style) = self.sink();
+        Printer::<P, _>::new(sink, style, Selection::all(P::FIELDS), self.jq.as_ref())
+            .record(value, cancelled)
     }
 
     /// [`Printer::null`] on stdout.
@@ -280,6 +335,52 @@ impl<R: Record + 'static> JsonArgs<R> {
         I: IntoIterator<Item = T>,
     {
         self.printer().list_iter(rows, cancelled)
+    }
+}
+
+/// Where a [`JsonArgs`] printer writes: stdout, or the file the command
+/// named.
+pub struct Sink(SinkInner);
+
+enum SinkInner {
+    Stdout(BufWriter<Stdout>),
+    File(BufWriter<FileSink>),
+}
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            SinkInner::Stdout(w) => w.write(buf),
+            SinkInner::File(w) => w.write(buf),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match &mut self.0 {
+            SinkInner::Stdout(w) => w.write_all(buf),
+            SinkInner::File(w) => w.write_all(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            SinkInner::Stdout(w) => w.flush(),
+            SinkInner::File(w) => w.flush(),
+        }
+    }
+}
+
+/// The opened file, written through a shared handle: every printer the
+/// command makes writes where the last one stopped.
+struct FileSink(JsonFile);
+
+impl Write for FileSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0.file).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0.file).flush()
     }
 }
 
