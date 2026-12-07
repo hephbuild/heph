@@ -3916,6 +3916,10 @@ struct FakeState {
     snapshots: std::collections::HashMap<String, usize>,
     /// The next `stat` panics, killing the poller thread.
     panic_on_stat: bool,
+    /// `stat` blocks until this is cleared, as a stat on a hung mount does.
+    stuck: bool,
+    /// A `stat` is blocked on `stuck`.
+    stuck_in_stat: bool,
 }
 
 /// What a buggy session reader does: the poller thread dies.
@@ -3947,6 +3951,14 @@ impl LspSessions for FakeSessions {
             // Released before the panic, so the lock is not poisoned.
             drop(s);
             reader_panics();
+        }
+        if s.stuck {
+            s.stuck_in_stat = true;
+            self.polled.notify_all();
+            while s.stuck {
+                s = self.polled.wait(s).expect("fake lock");
+            }
+            s.stuck_in_stat = false;
         }
         s.stats += 1;
         self.polled.notify_all();
@@ -4026,6 +4038,24 @@ impl FakeSessions {
         while s.stats < n {
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 panic!("polled {} times, waited for {n}", s.stats);
+            };
+            s = self.polled.wait_timeout(s, left).expect("fake lock").0;
+        }
+    }
+
+    /// Make every later `stat` block, or let a blocked one return.
+    fn set_stuck(&self, stuck: bool) {
+        self.state.lock().expect("fake lock").stuck = stuck;
+        self.polled.notify_all();
+    }
+
+    /// Wait (bounded) until a `stat` is blocked.
+    fn wait_stuck(&self) {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        let mut s = self.state.lock().expect("fake lock");
+        while !s.stuck_in_stat {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                panic!("no stat blocked");
             };
             s = self.polled.wait_timeout(s, left).expect("fake lock").0;
         }
@@ -4441,6 +4471,38 @@ fn lsp_session_poller_stops_on_shutdown() {
     let polls = fake.stats();
     timer.elapse();
     assert_eq!(fake.stats(), polls, "nothing is read after exit");
+}
+
+#[test]
+fn lsp_session_poller_stuck_in_a_read_does_not_block_shutdown() {
+    let fake = Arc::new(FakeSessions::default());
+    let (mut lsp, timer) = Lsp::with_sessions(&fake);
+    let root = lsp.root();
+    fake.put(session("a", &root, true, None), 1);
+    lsp.initialize_work_done();
+    assert_eq!(lsp.settle(&timer), LIVE);
+
+    // The next poll's stat never returns, as on a hung network mount.
+    fake.set_stuck(true);
+    timer.elapse();
+    fake.wait_stuck();
+
+    let started = std::time::Instant::now();
+    lsp.shutdown_and_exit()
+        .expect("shutdown completes with the poller stuck");
+    assert!(
+        started.elapsed() < TIMEOUT / 3,
+        "shutdown waited {:?} on a stuck poller",
+        started.elapsed()
+    );
+    // The stuck thread was left behind, still holding the sessions.
+    assert_eq!(
+        Arc::strong_count(&fake),
+        2,
+        "only the test and the detached poller hold the sessions"
+    );
+    // Let it go: it finds the loop gone and returns.
+    fake.set_stuck(false);
 }
 
 #[test]

@@ -310,8 +310,8 @@ pub fn run_with(
         }
     }
     server.main_loop();
-    // Joined before returning, whichever way the loop ended: no thread
-    // outlives the server.
+    // Stopped before returning, whichever way the loop ended: joined, or
+    // left behind only when stuck past `Poller::stop`'s timeout.
     if let Some(mut poller) = server.poller.take() {
         poller.stop();
     }

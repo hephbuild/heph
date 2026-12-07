@@ -195,10 +195,21 @@ pub(crate) struct SessionView {
     pub(crate) removed: Vec<String>,
 }
 
+/// How long [`Poller::stop`] waits for the poller thread before leaving it
+/// behind. A poll is a stat per session and a read of the live ones:
+/// milliseconds. A thread still polling after this is stuck in a filesystem
+/// call (a hung network mount) that nothing here can interrupt, and LSP
+/// shutdown must not wait on it: an editor kills a server that does not exit,
+/// or hangs with it. The stuck thread is left to process exit.
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// The poller thread and the loop's ends of its channels.
 pub(crate) struct Poller {
     commands: Option<Sender<PollCommand>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Never sent on: disconnects when the thread's closure ends, returned
+    /// or unwound, so [`Poller::stop`] can wait for it with a timeout.
+    finished: Receiver<()>,
     pub(crate) views: Receiver<SessionView>,
 }
 
@@ -212,13 +223,19 @@ impl Poller {
     ) -> anyhow::Result<Poller> {
         let (commands, command_rx) = crossbeam_channel::unbounded();
         let (view_tx, views) = crossbeam_channel::unbounded();
+        let (finished_tx, finished) = crossbeam_channel::bounded::<()>(0);
         let thread = std::thread::Builder::new()
             .name("heph-lsp-sessions".to_owned())
-            .spawn(move || poll_loop(&*sessions, &root, &timer, intervals, &command_rx, &view_tx))
+            .spawn(move || {
+                // Dropped when this closure ends, however it ends.
+                let _finished = finished_tx;
+                poll_loop(&*sessions, &root, &timer, intervals, &command_rx, &view_tx);
+            })
             .context("starting the session poller")?;
         Ok(Poller {
             commands: Some(commands),
             thread: Some(thread),
+            finished,
             views,
         })
     }
@@ -231,13 +248,27 @@ impl Poller {
     }
 
     /// Stop polling: drop the command sender, so the poller returns at its
-    /// next wait, and join it.
+    /// next wait, and join it — or, if it has not returned within
+    /// [`STOP_TIMEOUT`], detach it. Stopping always completes.
     pub(crate) fn stop(&mut self) {
         self.commands = None;
-        if let Some(t) = self.thread.take()
-            && t.join().is_err()
-        {
-            tracing::warn!("the session poller panicked");
+        let Some(t) = self.thread.take() else {
+            return;
+        };
+        match self.finished.recv_timeout(STOP_TIMEOUT) {
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout = ?STOP_TIMEOUT,
+                    "the session poller did not stop; leaving it behind"
+                );
+            }
+            // Its end dropped: the thread is returning, so this join is
+            // immediate.
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                if t.join().is_err() {
+                    tracing::warn!("the session poller panicked");
+                }
+            }
         }
     }
 }

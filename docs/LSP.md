@@ -316,7 +316,9 @@ the session's directory and the LSP never writes there (I10).
   them), not at all while the window is unfocused, and at once when it
   regains focus (`heph/windowFocus`; no notification ever means focused).
   It sends each view to the loop, which wakes on it without a client
-  message. On exit the loop stops the poller and joins its thread. A poller
+  message. On `shutdown` (or exit) the loop stops the poller and joins its
+  thread for up to 1 s; a thread still stuck in a read then (a hung mount) is
+  detached and left to process exit, so shutdown always completes. A poller
   that dies (it panicked) ends every item it showed; the server carries on
   without session progress.
 - **Poll cost.** Each poll stats every session directory's `meta.json` and
