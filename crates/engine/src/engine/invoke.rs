@@ -372,7 +372,9 @@ impl InvocationInUse {
         hcore::diagnostic::Hint::new(
             hcore::diagnostic::HintKind::FreshInvocationId,
             format!(
-                "pick a fresh invocation ID (a client uses a new one per session){}",
+                // `holder_hint` starts with its own separator (", or stop
+                // pid N", "; see …"), or is empty.
+                "pass a different `--invocation <ID>` (a client uses a new one per session){}",
                 holder_hint(self.holder_pid, self.holder_session.as_deref())
             ),
         )
@@ -1162,5 +1164,37 @@ impl Engine {
             Some(e) => err.context(hplugin::error::FailureOutNotKept(e)),
             None => err,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hint names the flag to change, and the holder's remedies follow
+    /// it, each behind its own separator, or nothing does.
+    #[test]
+    fn invocation_in_use_hint_text() -> anyhow::Result<()> {
+        let hint = |pid, session: Option<&str>| -> anyhow::Result<String> {
+            Ok(InvocationInUse {
+                addr: hmodel::htaddr::parse_addr("//p:t")?,
+                invocation: "x".parse()?,
+                holder_pid: pid,
+                holder_session: session.map(str::to_string),
+            }
+            .hint()
+            .text)
+        };
+        let base = "pass a different `--invocation <ID>` (a client uses a new one per session)";
+        assert_eq!(hint(None, None)?, base);
+        assert_eq!(
+            hint(Some(7), Some("s"))?,
+            format!("{base}, or stop pid 7; see `heph session show s`")
+        );
+        assert_eq!(
+            hint(None, Some("s"))?,
+            format!("{base}; see `heph session show s`")
+        );
+        Ok(())
     }
 }
