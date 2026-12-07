@@ -647,7 +647,8 @@ fn two_test_line(name: &str) -> anyhow::Result<u32> {
 
 // D23. `bench_run` runs the one benchmark its address names, anchored
 // (BenchmarkA, not BenchmarkAB), and no test: `-test.run ^$` selects none,
-// and `-test.bench` keeps D16's no-match guard out of it. `xbench_run` does
+// and with `-test.bench` given D16's no-match guard checks the benchmark
+// instead, so a benchmark that is gone fails the run. `xbench_run` does
 // the same over the external test package. In the editor, a Benchmark line
 // gets a `bench_run` row, which `heph inspect file` prints and codeLens shows
 // (the same row, I8), and no `test_run` row; a Test line gets no `bench_run`.
@@ -687,6 +688,42 @@ async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
     .await?;
     assert_eq!(exit, Exit::Code(0));
     assert_eq!(ran_once(&out), ["BenchmarkX"]);
+
+    // A benchmark that is gone fails the run (D16) instead of running
+    // nothing and passing, beside benchmarks that exist (`two`) and in the
+    // package whose `pre_run` keeps the binary's stderr (`pre`).
+    let out = out_dir(tmp.path(), "bench_gone")?;
+    let exit = invoke(
+        &ws,
+        addr(
+            "two",
+            "bench_run",
+            &[("bench", "BenchmarkGone"), ("v", "host")],
+        ),
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(1));
+    assert_eq!(ran_once(&out), Vec::<String>::new(), "nothing ran");
+
+    let out = out_dir(tmp.path(), "pre_bench_gone")?;
+    let exit = invoke(
+        &ws,
+        addr(
+            "pre",
+            "bench_run",
+            &[("bench", "BenchmarkGone"), ("v", "host")],
+        ),
+        // `pre_run` runs under `set -u`: set, but empty, so nothing wraps.
+        &[(TEST_OUT, &out), ("HEPH_TEST_WRAP", Path::new(""))],
+    )
+    .await?;
+    let stderr = std::fs::read_to_string(out.join("stderr")).unwrap_or_default();
+    assert_eq!(exit, Exit::Code(1), "{stderr}");
+    assert!(
+        stderr.contains("heph: -test.bench matched no benchmark in example.com/attached/pre"),
+        "{stderr}"
+    );
 
     // `heph inspect file two/two_test.go`.
     let file = "two/two_test.go";
@@ -927,6 +964,7 @@ fn run(bin: &Path, args: &[&str]) -> anyhow::Result<Outcome> {
 }
 
 const NO_MATCH: &str = "heph: -test.run matched no test in example.com/attached/two";
+const NO_BENCH_MATCH: &str = "heph: -test.bench matched no benchmark in example.com/attached/two";
 
 #[tokio::test]
 async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
@@ -960,6 +998,31 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         );
     }
 
+    // A `-test.bench` that matches no benchmark fails the same way.
+    for args in [
+        &["-test.run", "^$", "-test.bench", "^(?:BenchmarkGone)$"][..],
+        &["-test.bench=BenchmarkGone"],
+        // The last -test.bench wins.
+        &[
+            "-test.bench",
+            "BenchmarkA",
+            "-test.bench",
+            "^BenchmarkGone$",
+        ],
+        // Tests are not benchmarks: `-test.bench` does not select them.
+        &["-test.run", "^$", "-test.bench", "^TestA$"],
+        // The test filter matches, but the bench filter is what is checked.
+        &["-test.run", "^TestA$", "-test.bench", "^BenchmarkGone$"],
+    ] {
+        let out = run(&bin, args)?;
+        assert_eq!(out.code, Some(1), "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains(NO_BENCH_MATCH),
+            "{args:?}: stderr must name the binary: {}",
+            out.stderr
+        );
+    }
+
     // Whatever Go would run, runs.
     for args in [
         &["-test.run", "^TestA$"][..],
@@ -973,7 +1036,8 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         // No filter, or an empty one, runs everything.
         &[],
         &["-test.run="],
-        // The benchmark idiom selects no test on purpose.
+        // The benchmark idiom selects no test on purpose: with `-test.bench`
+        // given, the check is the benchmark's, not the test's.
         &[
             "-test.run",
             "^$",
@@ -982,6 +1046,25 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
             "-test.benchtime",
             "1x",
         ],
+        &[
+            "-test.run",
+            "^$",
+            "-test.bench",
+            "^(?:BenchmarkA)$",
+            "-test.benchtime",
+            "1x",
+        ],
+        // Only the top-level element is matched: BenchmarkA exists.
+        &[
+            "-test.run",
+            "^$",
+            "-test.bench",
+            "^BenchmarkA$/^gone$",
+            "-test.benchtime",
+            "1x",
+        ],
+        // An empty `-test.bench` runs no benchmark and is not checked.
+        &["-test.run", "^TestA$", "-test.bench="],
         &["-test.list", ".", "-test.run", "^TestGone$"],
         // Flags end at `--`: what follows is not a filter.
         &["-test.run", "^TestA$", "--", "-test.run", "^TestGone$"],

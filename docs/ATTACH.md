@@ -494,7 +494,13 @@ variant that strips what it ships. A binary's link (`:build`) keeps them.
 **A filter that matches no test fails.** The testmain heph generates exits 1
 with `heph: -test.run matched no test in <import path>` when `-test.run`
 matches none of its tests, so a stale lens, a renamed test or a lens the
-pattern below placed wrongly fails instead of passing.
+pattern below placed wrongly fails instead of passing. Benchmarks get the
+same: with `-test.bench` given (and not empty, which runs none), it exits 1
+with `heph: -test.bench matched no benchmark in <import path>` when the
+pattern matches none of its benchmarks, and `-test.run` is not checked, so
+`bench_run`'s `-test.run '^$'` does not trip it. Both match a pattern as
+`testing` does: its top-level element against the top-level names, so
+`BenchmarkA/sub` passes when `BenchmarkA` exists.
 
 **The pattern** that finds a test function is
 `^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)`, a line
@@ -514,9 +520,9 @@ differ:
 
 A benchmark is found by its own pattern,
 `^func (Benchmark(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.B\)`, with the same
-kinds of divergence. The no-match exit does not cover it: `-test.bench` set
-skips the check, so a `bench_run` whose benchmark is gone runs nothing and
-passes.
+kinds of divergence, and the no-match exit covers it the same way: a
+`bench_run` whose benchmark is gone, or that the pattern placed wrongly,
+fails instead of running nothing and passing.
 
 **Known limits.**
 

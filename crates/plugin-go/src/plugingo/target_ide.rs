@@ -32,7 +32,8 @@ pub(crate) const GO_TEST_PATTERN: &str =
     r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)";
 
 /// The Go benchmarks `-test.bench` selects: `Benchmark*` taking a
-/// `*testing.B`, the name captured. The bench families' pattern (D23).
+/// `*testing.B`, the name captured. The bench families' pattern (D23); where
+/// it and the scanner differ, the testmain fails the run too (D16).
 pub(crate) const GO_BENCH_PATTERN: &str =
     r"^func (Benchmark(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.B\)";
 
@@ -224,8 +225,9 @@ pub(crate) fn entrypoint_spec(
         UseCase::Run | UseCase::File => {
             vec![Word::Fixed(TEST_BINARY), Word::Fixed("-test.run"), filter]
         }
-        // `-test.run ^$` runs no test, so only the benchmark runs; and
-        // `-test.bench` set is what keeps D16's no-match guard out of it.
+        // `-test.run ^$` runs no test, so only the benchmark runs; with
+        // `-test.bench` set, D16's no-match guard checks the benchmark
+        // rather than the tests, so a benchmark that is gone fails the run.
         UseCase::Bench => vec![
             Word::Fixed(TEST_BINARY),
             Word::Fixed("-test.run"),

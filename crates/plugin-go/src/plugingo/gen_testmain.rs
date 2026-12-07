@@ -377,7 +377,7 @@ pub fn generate_testmain(analysis: &Analysis) -> String {
     // main
     out.push_str("func main() {\n");
     out.push_str(&format!(
-        "\thephCheckRun({:?})\n",
+        "\thephCheckFilter({:?})\n",
         testmain_binary_name(analysis)
     ));
     if analysis.is_go1_18 {
@@ -399,7 +399,8 @@ pub fn generate_testmain(analysis: &Analysis) -> String {
     out.push('\n');
 
     // The no-match guard (D16): which names `-test.run` is matched against.
-    // Benchmarks are left out: `-test.run` does not select them.
+    // Benchmarks are left out: `-test.run` does not select them, and
+    // `-test.bench` is matched against them by `hephMatchesBench`.
     out.push_str("func hephMatchesAny(deps testdeps.TestDeps, pat string) bool {\n");
     out.push_str("\tfor _, t := range tests {\n");
     out.push_str("\t\tif ok, _ := deps.MatchString(pat, t.Name); ok {\n\t\t\treturn true\n\t\t}\n");
@@ -437,7 +438,8 @@ fn testmain_binary_name(analysis: &Analysis) -> String {
 }
 
 /// The part of D16's guard that does not depend on the analysis: reading
-/// `-test.run` out of `os.Args` and splitting it the way `testing` does.
+/// `-test.run` and `-test.bench` out of `os.Args`, splitting the pattern the
+/// way `testing` does, and matching `-test.bench` against the benchmarks.
 ///
 /// It runs before `testing.MainStart`, so before the `flag` package has parsed
 /// anything, and uses only the testmain's existing imports (`os`, `testing`,
@@ -451,27 +453,35 @@ fn testmain_binary_name(analysis: &Analysis) -> String {
 /// - The flags end at `--` or at the first argument that is not a flag, as in
 ///   `flag`. A known `test.*` value flag takes the next argument as its value;
 ///   a known bool flag does not.
-/// - The last `-test.run` wins. An empty pattern matches everything.
-/// - `-test.bench`, `-test.list` or `-test.fuzz` set skips the check: the
-///   `-run ^$ -bench .` idiom selects no test on purpose, and the list and the
-///   fuzzer pick their targets themselves.
-/// - The pattern is split like `testing`'s `splitRegexp`: on `|` and `/` outside
+/// - The last `-test.run` and the last `-test.bench` win. An empty `-test.run`
+///   matches everything; an empty `-test.bench` (`testing`'s default) runs no
+///   benchmark, and counts as not given.
+/// - `-test.bench` given checks `-test.bench` against the benchmarks
+///   (`heph: -test.bench matched no benchmark in …`) and not `-test.run`: the
+///   `-run ^$ -bench .` idiom selects no test on purpose. Otherwise
+///   `-test.run` given checks it against the tests, fuzz targets and examples.
+/// - `-test.list` or `-test.fuzz` set skips the check: the list and the fuzzer
+///   pick their targets themselves.
+/// - Either pattern is split like `testing`'s `splitRegexp`: on `|` and `/` outside
 ///   brackets and parentheses. Each element gets `testing`'s space-to-`_`
 ///   rewrite (its quoting of non-printable runes is left out: no identifier
 ///   holds one, so either form matches no top-level name).
 /// - Only the first element of each alternative is matched, against top-level
-///   names: `TestA/sub` passes when `TestA` exists, whatever its subtests.
+///   names, as `testing` matches both tests and benchmarks: `TestA/sub`
+///   passes when `TestA` exists, `BenchmarkA/sub` when `BenchmarkA` does,
+///   whatever their sub-tests or sub-benchmarks.
 /// - An element `MatchString` refuses skips the check, so `testing` reports
 ///   the invalid pattern itself.
 const RUN_GUARD_GO: &str = r#"
-// hephCheckRun exits 1 when -test.run is given and matches no test in this
-// binary, so a stale filter cannot read as a pass.
-func hephCheckRun(binary string) {
-	pattern, ok := hephRunPattern(os.Args[1:])
+// hephCheckFilter exits 1 when -test.bench is given and matches no benchmark
+// in this binary, or, without it, when -test.run is given and matches no
+// test, so a stale filter cannot read as a pass.
+func hephCheckFilter(binary string) {
+	pattern, bench, ok := hephFilterPattern(os.Args[1:])
 	if !ok {
 		return
 	}
-	alts := hephSplitRun(pattern)
+	alts := hephSplitPattern(pattern)
 	var deps testdeps.TestDeps
 	for _, alt := range alts {
 		for _, elem := range alt {
@@ -480,18 +490,37 @@ func hephCheckRun(binary string) {
 			}
 		}
 	}
+	matches := hephMatchesAny
+	if bench {
+		matches = hephMatchesBench
+	}
 	for _, alt := range alts {
-		if hephMatchesAny(deps, alt[0]) {
+		if matches(deps, alt[0]) {
 			return
 		}
 	}
-	os.Stderr.WriteString("heph: -test.run matched no test in " + binary + "\n")
+	if bench {
+		os.Stderr.WriteString("heph: -test.bench matched no benchmark in " + binary + "\n")
+	} else {
+		os.Stderr.WriteString("heph: -test.run matched no test in " + binary + "\n")
+	}
 	os.Exit(1)
 }
 
-// hephRunPattern returns the -test.run pattern the flag package will parse
-// from args, and whether the no-match check applies to it.
-func hephRunPattern(args []string) (string, bool) {
+// hephMatchesBench reports whether pat matches a benchmark's top-level name.
+func hephMatchesBench(deps testdeps.TestDeps, pat string) bool {
+	for _, b := range benchmarks {
+		if ok, _ := deps.MatchString(pat, b.Name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// hephFilterPattern returns the pattern the no-match check applies to, as
+// the flag package will parse it from args: -test.bench when given (and
+// true), else -test.run (and false); and whether the check applies at all.
+func hephFilterPattern(args []string) (string, bool, bool) {
 	var run, bench, list, fuzz string
 flags:
 	for i := 0; i < len(args); i++ {
@@ -525,7 +554,7 @@ flags:
 			default:
 				for _, rest := range args[i+1:] {
 					if hephNamesFilterFlag(rest) {
-						return "", false
+						return "", false, false
 					}
 				}
 				break flags
@@ -542,7 +571,14 @@ flags:
 			fuzz = value
 		}
 	}
-	return run, run != "" && bench == "" && list == "" && fuzz == ""
+	switch {
+	case list != "" || fuzz != "":
+		return "", false, false
+	case bench != "":
+		return bench, true, true
+	default:
+		return run, false, run != ""
+	}
 }
 
 // hephFlagKind is 'b' for a testing bool flag, 'v' for a testing flag that
@@ -587,9 +623,10 @@ func hephNamesFilterFlag(arg string) bool {
 	return false
 }
 
-// hephSplitRun splits a -test.run pattern into its alternatives, each a list
-// of per-level elements, as testing's splitRegexp does.
-func hephSplitRun(s string) [][]string {
+// hephSplitPattern splits a -test.run or -test.bench pattern into its
+// alternatives, each a list of per-level elements, as testing's splitRegexp
+// does.
+func hephSplitPattern(s string) [][]string {
 	var alts [][]string
 	var alt []string
 	cs, cp := 0, 0
@@ -951,7 +988,7 @@ mod tests {
                 crate::plugingo::driver_testmain::GO_TESTMAIN_FORMAT_VERSION,
                 format!("{:016x}", hasher.digest())
             ),
-            (2, "559328466f420d53".to_string()),
+            (2, "b635ed5bfc204601".to_string()),
             "the generated testmain changed: bump GO_TESTMAIN_FORMAT_VERSION and \
              update this pair together"
         );
@@ -972,11 +1009,12 @@ mod tests {
             (&pre_118, "example.com/pkg"),
         ] {
             let out = generate_testmain(analysis);
-            let call = format!("\thephCheckRun({binary:?})\n");
+            let call = format!("\thephCheckFilter({binary:?})\n");
             let call_at = out.find(&call).expect("the guard is called");
             let start_at = out.find("testing.MainStart(").expect("MainStart");
             assert!(call_at < start_at, "the guard runs before MainStart");
             assert!(out.contains("heph: -test.run matched no test in \" + binary"));
+            assert!(out.contains("heph: -test.bench matched no benchmark in \" + binary"));
             assert!(out.contains("os.Exit(1)"));
             assert!(out.contains("range tests"));
             assert!(out.contains("range examples"));
@@ -984,8 +1022,32 @@ mod tests {
         // Fuzz targets are matched only where the slice exists.
         assert!(generate_testmain(&both).contains("range fuzzTargets"));
         assert!(!generate_testmain(&pre_118).contains("fuzzTargets"));
-        // Benchmarks are never matched: `-test.run` does not select them.
-        assert!(!generate_testmain(&both).contains("range benchmarks"));
+    }
+
+    /// The body of the generated Go function `name`, up to its closing brace.
+    fn go_func<'a>(out: &'a str, name: &str) -> &'a str {
+        let start = out
+            .find(&format!("\nfunc {name}("))
+            .unwrap_or_else(|| panic!("no func {name}"));
+        let body = out.get(start..).expect("a char boundary");
+        let end = body.find("\n}\n").expect("the func ends");
+        body.get(..end).expect("a char boundary")
+    }
+
+    /// `-test.bench` is matched against the benchmarks, and `-test.run`
+    /// against everything but: each flag against the names it selects.
+    #[test]
+    fn testmain_guards_a_bench_filter_that_matches_nothing() {
+        let analyses = golden_analyses();
+        let out = generate_testmain(analyses.first().expect("a golden analysis"));
+        let bench = go_func(&out, "hephMatchesBench");
+        assert!(bench.contains("range benchmarks"), "{bench}");
+        let run = go_func(&out, "hephMatchesAny");
+        assert!(!run.contains("range benchmarks"), "{run}");
+        // A non-empty `-test.bench` takes the check over from `-test.run`, so
+        // the `-run ^$ -bench X` the bench families run is checked as a bench.
+        let pattern = go_func(&out, "hephFilterPattern");
+        assert!(pattern.contains("case bench != \"\":\n\t\treturn bench, true, true"));
     }
 
     /// The names the attach pattern plugin-go declares for its test

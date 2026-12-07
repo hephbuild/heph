@@ -58,7 +58,8 @@ struct GoTestmainDef {
 /// def hash is otherwise just `golist_origin_id + mode`, so a pure logic change
 /// would be served stale from cache. v1: comment/string-aware scanner (no longer
 /// pulls a commented-out `func Test…` into testmain.go). v2: the testmain exits 1
-/// when `-test.run` matches no test in the binary (D16).
+/// when `-test.run` matches no test in the binary, or `-test.bench` no
+/// benchmark (D16).
 ///
 /// `gen_testmain`'s `go_testmain_format_golden` pins the generated output to
 /// this value: changing the output without bumping it fails that test.
