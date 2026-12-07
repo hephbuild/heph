@@ -619,11 +619,6 @@ The repository keeps no release notes file; these are the changes a
 workspace upgrading to strict address args and the Go no-match guard
 notices:
 
-- **`test_debug` needs the go plugin's `dlv` option.** heph no longer builds
-  a pinned delve (`//@heph/go/dlv/v1.27.2:dlv` is now an unknown address).
-  Set `dlv` to a target producing the `dlv` executable (see "delve is a
-  target you provide" above); until then `test_debug` and `xtest_debug` stay
-  listed, and running one says how to set it.
 - **`http_fetch` no longer fills `{arg}` in a url from the address.** A url
   such as `…/tool_{goos}` used to take `goos` from `//p:tool@goos=linux`.
   No driver reads an address's args any more (see "Params"), so the old
@@ -644,7 +639,7 @@ notices:
   the bare address becomes a family a selection skips; give it
   `heph.core.param(default = "…")` to keep the bare address buildable.
 - **Every Go test misses the cache once.** The generated testmain's format
-  went from version 1 to 3 (it now carries the no-match guard), and that
+  went from version 1 to 4 (it now carries the no-match check), and that
   version is in the testmain's def hash, so the first build after upgrading
   regenerates every package's testmain and reruns its tests.
 - **A Go test filter that matches nothing exits 1.** A `-test.run` that
