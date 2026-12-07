@@ -982,6 +982,41 @@ mod tests {
     }
 
     #[test]
+    fn two_symlinks_to_one_directory_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        let (link_a, link_b) = (dir.path().join("link_a"), dir.path().join("link_b"));
+        std::os::unix::fs::symlink(&real, &link_a).expect("symlink");
+        std::os::unix::fs::symlink(&real, &link_b).expect("symlink");
+        let (a, b) = (
+            link_a.to_str().expect("utf-8"),
+            link_b.to_str().expect("utf-8"),
+        );
+        // Neither spelling is the real path: only resolving both sides
+        // matches them.
+        assert!(WorkspaceRoot::new(a).matches(b));
+        assert!(WorkspaceRoot::new(b).matches(a));
+    }
+
+    #[test]
+    fn a_trailing_slash_names_the_same_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        let real = real.to_str().expect("utf-8");
+        let slashed = format!("{real}/");
+        assert!(WorkspaceRoot::new(real).matches(&slashed));
+        assert!(WorkspaceRoot::new(&slashed).matches(real));
+
+        // A root that no longer resolves: its spelling, slash or not.
+        let gone = dir.path().join("gone");
+        let gone = gone.to_str().expect("utf-8");
+        assert!(WorkspaceRoot::new(gone).matches(&format!("{gone}/")));
+        assert!(!WorkspaceRoot::new(gone).matches(real));
+    }
+
+    #[test]
     fn a_session_no_longer_listed_is_forgotten() {
         let sessions = Listed(Mutex::new(vec!["a", "b"]));
         let mut state = PollState::new(WorkspaceRoot::new("/w"));
