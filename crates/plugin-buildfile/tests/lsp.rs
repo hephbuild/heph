@@ -3973,10 +3973,13 @@ impl LspSessions for FakeSessions {
                     id: id.clone(),
                     meta: file,
                     status: file,
-                    lock_held: false,
                 }
             })
             .collect())
+    }
+
+    fn lock_held(&self, _id: &str) -> bool {
+        false
     }
 
     fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>> {

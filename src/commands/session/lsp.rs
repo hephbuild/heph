@@ -1,8 +1,9 @@
 //! The BUILD-file LSP's view of the sessions (`LspSessions`): what
 //! `heph tool build-lsp` injects, over the same [`SessionSource`] and row
 //! builder `heph session list` uses. It only reads (I10): a stat of each
-//! session's files, then `list` and `snapshot` through the source, never the
-//! event log and never `inflight.request`.
+//! session's files, a probe of a lock the poller asks about, then `list` and
+//! `snapshot` through the source, never the event log and never
+//! `inflight.request`.
 
 use std::io;
 use std::path::Path;
@@ -95,10 +96,25 @@ impl LspSessions for SessionsForLsp {
                 id,
                 meta: stamp(&dir.join(files::META)),
                 status: stamp(&dir.join(files::STATUS)),
-                lock_held: lock_held(&dir.join(files::LOCK)),
             });
         }
         Ok(out)
+    }
+
+    /// By the probe every viewer in this crate uses (docs/SESSIONS.md). A
+    /// probe that fails reads as not held: the read it gates finds the
+    /// session not live either way, and a later probe that succeeds reads it
+    /// again.
+    fn lock_held(&self, id: &str) -> bool {
+        // An id the stat listed; anything else names no session directory.
+        if SessionId::parse(id).is_err() {
+            return false;
+        }
+        let path = self.source.root().join(id).join(files::LOCK);
+        crate::hlock::FLock::is_path_held(&path).unwrap_or_else(|e| {
+            tracing::debug!(error = %format!("{e:#}"), "probing a session's lock for the editor");
+            false
+        })
     }
 
     fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>> {
@@ -114,17 +130,6 @@ fn stamp(path: &Path) -> Option<SessionFileStamp> {
     Some(SessionFileStamp {
         modified: md.modified().ok(),
         len: md.len(),
-    })
-}
-
-/// Whether the session's lock is held, by the probe every viewer in this
-/// crate uses (docs/SESSIONS.md). A probe that fails reads as not held: the
-/// read it gates finds the session not live either way, and a later probe
-/// that succeeds moves the stamp.
-fn lock_held(path: &Path) -> bool {
-    crate::hlock::FLock::is_path_held(path).unwrap_or_else(|e| {
-        tracing::debug!(error = %format!("{e:#}"), "probing a session's lock for the editor");
-        false
     })
 }
 

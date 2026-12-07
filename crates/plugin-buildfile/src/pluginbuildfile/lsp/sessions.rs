@@ -34,29 +34,31 @@ pub trait LspSessions: Send + Sync + std::fmt::Debug {
     /// row builder.
     fn list(&self, workspace: &WorkspaceRoot) -> anyhow::Result<Vec<Value>>;
 
-    /// Every recorded session, with what a stat of its files and a probe of
-    /// its lock say. Reads no file: a poll costs a stat and a lock probe per
-    /// finished session.
+    /// Every recorded session, with what a stat of its files says. Reads no
+    /// file and probes no lock: a poll costs a stat per finished session.
     fn stat(&self) -> anyhow::Result<Vec<SessionStat>>;
+
+    /// Whether session `id`'s owner holds its lock (the session source's own
+    /// probe). Asked only of a session of this workspace that the last read
+    /// found not live or could not read, never of another workspace's: the
+    /// lock moves with no file changing, so a session read after its
+    /// `meta.json` was written but before its owner took the lock is read
+    /// again once the lock is held.
+    fn lock_held(&self, id: &str) -> bool;
 
     /// One session, read. `None`: it is gone, or has no readable `meta.json`
     /// yet.
     fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>>;
 }
 
-/// One session's files as a stat sees them, and whether its lock is held: a
-/// session whose stamp is unchanged since a read that found it ended is not
-/// read again.
+/// One session's files as a stat sees them: a session whose stamp is
+/// unchanged since a read that found it ended is not read again, unless its
+/// lock was taken since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStat {
     pub id: String,
     pub meta: Option<FileStamp>,
     pub status: Option<FileStamp>,
-    /// Its owner holds the lock (the session source's own probe). In the
-    /// stamp because the lock moves with no file changing: a session read
-    /// after its `meta.json` was written but before its owner took the lock
-    /// reads as not live, and is read again once the lock is held.
-    pub lock_held: bool,
 }
 
 /// A file's modification time and length.
@@ -332,9 +334,13 @@ fn poll_loop(
 }
 
 /// What the poller remembers of a session between polls: its stat at the
-/// last read, and what that read found.
+/// last read, whether its lock was held then, and what that read found.
 struct Known {
     stat: SessionStat,
+    /// The lock was held when it was last read, as far as the poller knows:
+    /// `false` when that read was not preceded by a probe (a new session, or
+    /// one live at its read before), so a held lock reads it once more.
+    lock_held: bool,
     read: Read,
 }
 
@@ -411,10 +417,11 @@ impl PollState {
     }
 
     /// The live sessions of this workspace, sorted by id. Stats every
-    /// session; reads only one that is new, was live, or whose files or lock
-    /// state changed since a read found it ended or unreadable. Another workspace's session
-    /// is read once. Also reports each session read before and no longer
-    /// listed.
+    /// session; reads only one that is new, was live, or whose files changed
+    /// or whose lock was taken since a read found it ended or unreadable.
+    /// Probes the lock of only those last two (another workspace's session
+    /// is read once and never probed). Also reports each session read before
+    /// and no longer listed.
     pub(crate) fn poll(&mut self, sessions: &dyn LspSessions) -> SessionView {
         let stats = match sessions.stat() {
             Ok(s) => s,
@@ -436,17 +443,26 @@ impl PollState {
         });
         let mut view = Vec::new();
         for stat in &stats {
-            match self.known.get(&stat.id) {
-                Some(Known {
-                    read: Read::Foreign,
-                    ..
-                }) => continue,
-                Some(Known {
-                    stat: known,
-                    read: Read::Ours { live: false } | Read::Unreadable,
-                }) if known == stat => continue,
-                _ => {}
-            }
+            let lock_held = match self.known.get_mut(&stat.id) {
+                // New, or live at its last read: read whatever its lock says.
+                None => false,
+                Some(known) => match known.read {
+                    Read::Foreign => continue,
+                    Read::Ours { live: true } => false,
+                    // Probed before the read, so a lock taken after the probe
+                    // still differs at the next one.
+                    Read::Ours { live: false } | Read::Unreadable => {
+                        let held = sessions.lock_held(&stat.id);
+                        // Read with the lock held and unchanged since, or
+                        // the lock not held (so not live): the same verdict.
+                        if known.stat == *stat && (known.lock_held || !held) {
+                            known.lock_held = held;
+                            continue;
+                        }
+                        held
+                    }
+                },
+            };
             let read = match sessions.snapshot(&stat.id) {
                 Ok(Some(s)) => {
                     if !self.is_ours(s.workspace_root.as_deref()) {
@@ -471,6 +487,7 @@ impl PollState {
                 stat.id.clone(),
                 Known {
                     stat: stat.clone(),
+                    lock_held,
                     read,
                 },
             );
@@ -691,9 +708,12 @@ mod tests {
                     id: (*id).to_owned(),
                     meta: None,
                     status: None,
-                    lock_held: false,
                 })
                 .collect())
+        }
+
+        fn lock_held(&self, _id: &str) -> bool {
+            true
         }
 
         fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>> {
@@ -702,12 +722,16 @@ mod tests {
     }
 
     /// One session `a` of workspace `root`, whose files never change: it is
-    /// live exactly while `held` (its lock), as the real source reads it.
+    /// live exactly while `held` (its lock) and not `ended`, as the real
+    /// source reads it.
     #[derive(Debug)]
     struct OneSession {
         root: String,
         held: Mutex<bool>,
+        /// Its end is written (the lock may still be held).
+        ended: Mutex<bool>,
         snapshots: Mutex<usize>,
+        probes: Mutex<usize>,
     }
 
     impl OneSession {
@@ -715,8 +739,14 @@ mod tests {
             OneSession {
                 root: root.to_owned(),
                 held: Mutex::new(true),
+                ended: Mutex::new(false),
                 snapshots: Mutex::new(0),
+                probes: Mutex::new(0),
             }
+        }
+
+        fn probes(&self) -> usize {
+            *self.probes.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         fn held(&self) -> bool {
@@ -745,8 +775,12 @@ mod tests {
                 id: "a".to_owned(),
                 meta: file,
                 status: file,
-                lock_held: self.held(),
             }])
+        }
+
+        fn lock_held(&self, _id: &str) -> bool {
+            *self.probes.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            self.held()
         }
 
         fn snapshot(&self, id: &str) -> anyhow::Result<Option<LspSession>> {
@@ -756,7 +790,7 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner) += 1;
             Ok(Some(LspSession {
                 workspace_root: Some(self.root.clone()),
-                live: self.held(),
+                live: self.held() && !*self.ended.lock().unwrap_or_else(PoisonError::into_inner),
                 ..live(id, None)
             }))
         }
@@ -773,17 +807,60 @@ mod tests {
         *sessions.held.lock().unwrap_or_else(PoisonError::into_inner) = false;
         let mut state = PollState::new(WorkspaceRoot::new("/w"));
         assert!(state.poll(&sessions).live.is_empty(), "not live yet");
+        assert_eq!(sessions.probes(), 0, "a new session is read, not probed");
         assert!(state.poll(&sessions).live.is_empty());
         assert_eq!(
             sessions.snapshots(),
             1,
             "unchanged and not live: not read again"
         );
+        assert_eq!(sessions.probes(), 1, "ours and not live: probed");
 
         // The owner takes the lock; no file changes until its first status.
         *sessions.held.lock().unwrap_or_else(PoisonError::into_inner) = true;
         assert_eq!(ids(&state.poll(&sessions)), ["a"], "read again, live");
         assert_eq!(sessions.snapshots(), 2);
+        assert_eq!(ids(&state.poll(&sessions)), ["a"]);
+        assert_eq!(sessions.probes(), 2, "live: read every poll, not probed");
+    }
+
+    #[test]
+    fn a_session_read_with_its_lock_held_and_ended_is_not_read_again() {
+        // Its end written, the owner still holds the lock until it exits.
+        let sessions = OneSession::new("/w");
+        *sessions
+            .ended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        let mut state = PollState::new(WorkspaceRoot::new("/w"));
+        assert!(state.poll(&sessions).live.is_empty());
+        // The first read had no probe before it: once more, with one.
+        assert!(state.poll(&sessions).live.is_empty());
+        assert_eq!(sessions.snapshots(), 2);
+        for _ in 0..3 {
+            assert!(state.poll(&sessions).live.is_empty());
+        }
+        assert_eq!(
+            sessions.snapshots(),
+            2,
+            "read with the lock held, unchanged since: not read again"
+        );
+    }
+
+    #[test]
+    fn another_workspaces_session_is_never_probed() {
+        let sessions = OneSession::new("/other");
+        let mut state = PollState::new(WorkspaceRoot::new("/w"));
+        for _ in 0..3 {
+            assert!(state.poll(&sessions).live.is_empty());
+        }
+        assert_eq!(sessions.snapshots(), 1, "read once");
+        assert_eq!(sessions.probes(), 0, "its lock is never probed");
+
+        // Not even when its lock moves.
+        *sessions.held.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        state.poll(&sessions);
+        assert_eq!((sessions.snapshots(), sessions.probes()), (1, 0));
     }
 
     #[test]

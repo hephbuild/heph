@@ -327,15 +327,16 @@ the session's directory and the LSP never writes there (I10).
   that dies (it panicked) ends every item it showed; the server carries on
   without session progress.
 - **Poll cost.** Each poll stats every session directory's `meta.json` and
-  `status.json` and probes its lock (`FLock::is_path_held`, the probe every
-  viewer uses) first, remembers each session's workspace by id, and reads
+  `status.json`, remembers each session's workspace by id, and reads
   (`SessionSource::snapshot`) only a session that is new, was live, or whose
-  files or lock state changed since a read found it ended or unreadable (no
-  `meta.json` yet, a torn file). The lock is in the stamp because it moves
-  with no file changing: a session read before its owner took the lock shows
-  up on the next poll. Another workspace's session is read once, and 1,000
-  finished sessions cost a stat and a probe each. It never reads
-  `events.ndjson`.
+  files changed or whose lock was taken since a read found it ended or
+  unreadable (no `meta.json` yet, a torn file). The lock moves with no file
+  changing, so a session read before its owner took the lock shows up on the
+  next poll; it is probed (`FLock::is_path_held`, the probe every viewer
+  uses) only for those ended or unreadable sessions of this workspace, before
+  the read. Another workspace's session is read once and its lock never
+  probed, so 1,000 finished sessions of other workspaces cost a stat each.
+  It never reads `events.ndjson`.
 
 ## Broken documents
 

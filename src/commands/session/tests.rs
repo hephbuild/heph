@@ -2383,11 +2383,11 @@ fn lsp_sessions_request_matches_cli() {
     assert!(!ids.contains(&other.encode().as_str()), "{ids:?}");
 }
 
-/// The lock is in the editor's stamp: taking it, with no file changing,
-/// moves the stat, so the poller reads a session again that it read before
-/// its owner took the lock.
+/// The editor's lock probe sees the lock taken and released with no file
+/// changing, so the poller reads a session again that it read before its
+/// owner took the lock.
 #[test]
-fn lsp_stat_reports_the_lock() {
+fn lsp_probe_reports_the_lock() {
     let tmp = hcore::fsutil::tempdir().expect("tempdir");
     let root = tmp.path().join("sessions");
     let id = SessionId::new(T0, 1);
@@ -2399,26 +2399,23 @@ fn lsp_stat_reports_the_lock() {
     );
     let rt = lsp_runtime();
     let reader = lsp_reader(&root, &rt);
-    let held = |reader: &SessionsForLsp| -> Vec<bool> {
-        reader
-            .stat()
-            .expect("stat")
-            .iter()
-            .map(|s| s.lock_held)
-            .collect()
-    };
+    let id = id.encode();
 
     let before = reader.stat().expect("stat");
-    assert_eq!(held(&reader), [false]);
+    assert!(!reader.lock_held(&id));
     let lock = hold_lock(&dir);
-    let during = reader.stat().expect("stat");
-    assert_eq!(held(&reader), [true]);
-    assert_ne!(
-        before, during,
-        "the same files, the lock taken: a new stamp"
+    assert!(reader.lock_held(&id));
+    assert_eq!(
+        before,
+        reader.stat().expect("stat"),
+        "the stat stays files only: no probe"
     );
     drop(lock);
-    assert_eq!(held(&reader), [false]);
+    assert!(!reader.lock_held(&id));
+    assert!(
+        !reader.lock_held("../escape"),
+        "not an id: names no directory"
+    );
 }
 
 /// `heph/sessions` matches as the poller does: a workspace opened through a
