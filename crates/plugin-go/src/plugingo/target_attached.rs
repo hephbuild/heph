@@ -312,10 +312,18 @@ fn dlv_unset_spec(addr: Addr, base: &TestRunBase<'_>) -> TargetSpec {
         ("run".to_string(), run),
         (
             "env".to_string(),
-            Value::Map(HashMap::from([(
-                delve::UNSET_MESSAGE_VAR.to_string(),
-                Value::String(delve::UNSET_MESSAGE.to_string()),
-            )])),
+            Value::Map(HashMap::from([
+                (
+                    delve::UNSET_MESSAGE_VAR.to_string(),
+                    Value::String(delve::UNSET_MESSAGE.to_string()),
+                ),
+                // The meta declares the `debug` endpoint, and the engine
+                // refuses a target that declares one no field references.
+                (
+                    DLV_LISTEN_VAR.to_string(),
+                    Value::String(DLV_LISTEN.to_string()),
+                ),
+            ])),
         ),
     ]);
     TargetSpec {
@@ -1179,11 +1187,15 @@ mod tests {
             };
             assert_eq!(run, expected, "{driver}");
             assert!(!run.iter().any(|w| w.contains("${src:")), "{run:?}");
+            let env = env_strings(&spec);
             assert_eq!(
-                env_strings(&spec)
-                    .get(delve::UNSET_MESSAGE_VAR)
-                    .map(String::as_str),
+                env.get(delve::UNSET_MESSAGE_VAR).map(String::as_str),
                 Some(delve::UNSET_MESSAGE)
+            );
+            // The declared endpoint is referenced, or the def is refused.
+            assert_eq!(
+                env.get(DLV_LISTEN_VAR).map(String::as_str),
+                Some("--listen=${endpoint:debug}")
             );
         }
     }
@@ -1280,7 +1292,13 @@ mod tests {
             };
             for use_case in [UseCase::Run, UseCase::File, UseCase::Bench] {
                 let spec = |host| {
-                    entrypoint_spec(addr("test_run", &[("v", "host")]), &base, use_case, host, Some(DLV))
+                    entrypoint_spec(
+                        addr("test_run", &[("v", "host")]),
+                        &base,
+                        use_case,
+                        host,
+                        Some(DLV),
+                    )
                 };
                 let (mac, linux) = (spec(DebugHost::MacOs), spec(DebugHost::Linux));
                 assert_eq!(mac.driver, linux.driver);

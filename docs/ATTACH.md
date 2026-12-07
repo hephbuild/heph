@@ -481,11 +481,33 @@ The families carry the `test-entrypoint` and `go-test-entrypoint` labels (never 
 '^(?:<bench>)$' -test.benchmem`, so the one benchmark runs and no test; a
 benchmark has no debug family), taking their deps and env from the same place as
 `:test` (with `runtime_env` merged in, `pass_env` dropped: an entrypoint has
-your environment). `test_debug` runs it under a delve heph pins and builds
-with the workspace's Go toolchain (`//@heph/go/dlv/v1.27.2:dlv`), headless with
+your environment). `test_debug` runs it under delve, headless with
 `--listen=${endpoint:debug}`; attach with your editor or `dlv connect`. A Go
 binary is built with `-trimpath`, so the `relative` source-map entry maps its
 files (see "Source maps").
+
+**delve is a target you provide.** heph ships no delve: the go plugin's `dlv`
+option names a target whose single output is the `dlv` executable, built
+however the workspace likes (a Go `tool` module, Nix, a devenv runner, …).
+`test_debug` runs it as `${src:<that target>}`, so it is built when a debug
+run starts, never by `:test`, a listing or a query:
+
+```yaml
+plugins:
+  - path: ~/.heph/plugins/go/heph-go-plugin.json
+    options:
+      gotool: "1.26.4"
+      dlv: "//tools:dlv"
+```
+
+One way to build it with plugin-go itself: a Go module, say `tools/dlv/`,
+whose `go.mod` has `tool github.com/go-delve/delve/cmd/dlv` (and its
+`go.sum`), and `dlv:
+"//tools/dlv/@heph/go/thirdparty/github.com/go-delve/delve@<version>/cmd/dlv:build"`.
+An option that is not an absolute address is refused when the config loads.
+Unset, `test_debug` and `xtest_debug` are still listed, resolve, and keep
+their lens and their `heph inspect file` row; running one fails with exit 1
+and a message showing the option to set, before anything is built.
 
 **The binary delve runs keeps its debug info.** `test_debug` runs the
 variant's debug tree, whose test link takes the variant's `ldflags` less `-s`
@@ -577,7 +599,7 @@ fails instead of running nothing and passing.
 - **macOS.** delve debugs through Apple's `debugserver`, from the Xcode
   Command Line Tools, a host tool heph does not pin. Without it,
   `test_debug` fails; install it with `xcode-select --install`. On Linux the
-  pinned delve is enough. When the debug run starts, a launcher finds the
+  configured delve is enough. When the debug run starts, a launcher finds the
   `debugserver` and hands it to delve as `DELVE_DEBUGSERVER_PATH` (one you
   set yourself wins). It asks `xcode-select -p` with `DEVELOPER_DIR` removed,
   then tries the Command Line Tools: a devenv (nix) shell points
@@ -597,6 +619,11 @@ The repository keeps no release notes file; these are the changes a
 workspace upgrading to strict address args and the Go no-match guard
 notices:
 
+- **`test_debug` needs the go plugin's `dlv` option.** heph no longer builds
+  a pinned delve (`//@heph/go/dlv/v1.27.2:dlv` is now an unknown address).
+  Set `dlv` to a target producing the `dlv` executable (see "delve is a
+  target you provide" above); until then `test_debug` and `xtest_debug` stay
+  listed, and running one says how to set it.
 - **`http_fetch` no longer fills `{arg}` in a url from the address.** A url
   such as `…/tool_{goos}` used to take `goos` from `//p:tool@goos=linux`.
   No driver reads an address's args any more (see "Params"), so the old

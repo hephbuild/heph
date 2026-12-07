@@ -17,7 +17,7 @@
 mod common;
 
 use anyhow::Context as _;
-use common::{fixture, make_workspace, require_go};
+use common::{fixture, make_workspace, make_workspace_with_dlv, require_go};
 use futures::TryStreamExt as _;
 use hcore::hmemoizer::downcast_chain_ref;
 use hcore::htvalue::Value;
@@ -305,7 +305,9 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
         dir.path().join("pre").join("BUILD"),
         r#"provider_state(provider = "go", test = {"runner": "//:runner"})"#,
     )?;
-    let ws = make_workspace(dir)?;
+    // The debug families' shape with delve configured; nothing here builds
+    // it. Unset is `go_debug_without_dlv_resolves_and_fails_to_run`.
+    let ws = make_workspace_with_dlv(dir, DLV)?;
 
     let addrs = listed(&ws).await?;
     let all: BTreeSet<String> = FAMILIES.iter().map(|f| (*f).to_string()).collect();
@@ -1454,13 +1456,41 @@ async fn plugin_go_testmain_marks_are_race_free() -> anyhow::Result<()> {
 
 // ---- test_debug and delve ----
 
-/// The package of plugin-go's pinned delve: `@heph/go/dlv/<version>`.
-const DLV_PKG_PREFIX: &str = "@heph/go/dlv/";
+/// The fixture's delve, as a workspace provides it: `tools/dlv` is a Go
+/// module whose `tool` directive requires `github.com/go-delve/delve`, and
+/// plugin-go builds the third-party `cmd/dlv` main package like any binary.
+/// The go plugin's `dlv` option names it.
+const DLV: &str =
+    "//tools/dlv/@heph/go/thirdparty/github.com/go-delve/delve@v1.27.2/cmd/dlv:build@v=host";
 
-/// Whether `addr`, as an event names it, is plugin-go's delve.
+/// The package of [`DLV`], whatever args an event spells it with.
+const DLV_PKG: &str = "tools/dlv/@heph/go/thirdparty/github.com/go-delve/delve@v1.27.2/cmd/dlv";
+
+/// The `attached` fixture with the go plugin's `dlv` option set to [`DLV`].
+///
+/// `tools/dlv` is a module of its own, so the variants the workspace root
+/// declares stop at its boundary: it declares `host`, this machine, as a
+/// workspace building delve for its developers would. Written here because
+/// the platform is the test host's.
+fn dlv_workspace() -> anyhow::Result<htestkit::Workspace> {
+    let dir = fixture("attached")?;
+    let build = dir.path().join("tools/dlv/BUILD");
+    std::fs::write(
+        &build,
+        format!(
+            "provider_state(provider = \"go\", variants = {{\"host\": \
+             {{\"goos\": \"{}\", \"goarch\": \"{}\"}}}})\n",
+            hcore::htplatform::os(),
+            hcore::htplatform::arch()
+        ),
+    )
+    .with_context(|| format!("write {}", build.display()))?;
+    make_workspace_with_dlv(dir, DLV)
+}
+
+/// Whether `addr`, as an event names it, is the fixture's delve.
 fn is_dlv(addr: &str) -> bool {
-    parse_addr(addr)
-        .is_ok_and(|a| a.name == "dlv" && a.package.as_str().starts_with(DLV_PKG_PREFIX))
+    parse_addr(addr).is_ok_and(|a| a.name == "build" && a.package.as_str() == DLV_PKG)
 }
 
 /// A `run` option as one string: an exec argv joined by spaces, or a bash line.
@@ -1981,7 +2011,7 @@ fn debugserver_unusable() -> Option<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
     require_go!();
-    let ws = make_workspace(fixture("attached")?)?;
+    let ws = dlv_workspace()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
     // Nothing lists delve, and the debug run names it.
@@ -1993,7 +2023,7 @@ async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
     assert!(!addrs.iter().any(|a| is_dlv(&a.format())), "{addrs:?}");
     let debug = must_resolve(&ws, &host("two", "test_debug")).await?;
     let run = run_text(debug.config.get("run"));
-    assert!(run.contains(&format!("${{src://{DLV_PKG_PREFIX}")), "{run}");
+    assert!(run.contains(&format!("${{src:{DLV}}}")), "{run}");
 
     // `:test`, then `:test_run`: the test binary builds, delve does not.
     let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
@@ -2126,6 +2156,75 @@ async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
     Ok(())
 }
 
+// With the go plugin's `dlv` option unset, `test_debug` is still listed, still
+// resolves with its meta, and still gets its row in `heph inspect file`; only
+// running it fails, exit 1, with a run that prints the message naming the
+// option (its text and stderr are pinned by plugin-go's unit tests) and
+// builds nothing first, delve or the debug tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_debug_without_dlv_resolves_and_fails_to_run() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("attached")?)?;
+    for pkg in ["two", "pre"] {
+        let addrs = listed(&ws).await?;
+        assert!(families_in(&addrs, pkg).contains("test_debug"), "{pkg}");
+        let spec = must_resolve(&ws, &host(pkg, "test_debug")).await?;
+        let [endpoint] = &meta(&spec).endpoints[..] else {
+            panic!("{pkg}: one endpoint: {:?}", meta(&spec).endpoints);
+        };
+        assert_eq!(&*endpoint.protocol, "delve");
+        let run = run_text(spec.config.get("run"));
+        assert!(!run.contains("${src:"), "{pkg}: {run}");
+        assert!(
+            !spec.config.contains_key("deps"),
+            "{pkg}: {:?}",
+            spec.config
+        );
+        let env = string_map(spec.config.get("env"));
+        let message = env.get("HEPH_GO_DLV_UNSET").map(String::as_str);
+        assert!(
+            message.is_some_and(|m| m.contains("`dlv` option") && m.contains("dlv: \"//")),
+            "{pkg}: {env:?}"
+        );
+    }
+
+    // `heph inspect file two/two_test.go` keeps the Debug row on TestA.
+    let line = two_test_line("TestA")?;
+    let found = Arc::clone(&ws.engine)
+        .file_targets(ws.engine.new_state(), "two/two_test.go", None, None, false)
+        .await?;
+    assert!(
+        found.rows.iter().any(|r| r.at.line() == Some(line)
+            && r.addr.name == "test_debug"
+            && r.addr.args.get("v").map(String::as_str) == Some("host")),
+        "{:#?}",
+        found
+            .rows
+            .iter()
+            .map(|r| r.addr.format())
+            .collect::<Vec<_>>()
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(true, Some(tx));
+    let exit = invoke_in(
+        &ws,
+        rs,
+        addr("two", "test_debug", &[("test", "TestA"), ("v", "host")]),
+        &[],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(1));
+    let (started, _) = drain_events(&mut rx);
+    assert!(
+        !started
+            .iter()
+            .any(|a| a.contains("build_test") || is_dlv(a)),
+        "{started:?}"
+    );
+    Ok(())
+}
+
 /// A test the workspace's copy of `two` gains: it writes its own stack trace
 /// where `$HEPH_TEST_OUT` names, then fails. `debug.Stack` is the runtime's
 /// traceback of the calling goroutine, the one a panic prints, rendered from
@@ -2218,7 +2317,7 @@ async fn go_debug_breakpoint_binds_workspace_file() -> anyhow::Result<()> {
         eprintln!("skipping the delve session: {why}");
         return Ok(());
     }
-    let ws = make_workspace(fixture("attached")?)?;
+    let ws = dlv_workspace()?;
     let line = TWO_TEST_GO
         .lines()
         .position(|l| l.contains(r#"record(t, "TestA")"#))

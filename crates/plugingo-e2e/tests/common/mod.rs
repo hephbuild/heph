@@ -472,10 +472,33 @@ fn make_workspace_ordered_runner(
         fs_skip,
         gotool,
         runner,
-        govet,
+        Tools { govet, dlv: None },
     )?
     .build()
     .context("build plugingo workspace")
+}
+
+/// The tools a workspace's go plugin is configured with, besides the
+/// toolchain and the runner.
+#[derive(Debug, Clone, Copy)]
+struct Tools<'a> {
+    /// Which heph-govet lints.
+    govet: Govet,
+    /// The go plugin's `dlv` option: the target whose single output is the
+    /// delve the debug families run. `None` leaves it unset.
+    dlv: Option<&'a str>,
+}
+
+/// [`make_workspace`], with the go plugin's `dlv` option set to `dlv`, as a
+/// workspace that debugs its tests configures it.
+pub fn make_workspace_with_dlv(dir: TempDir, dlv: &str) -> anyhow::Result<Workspace> {
+    let tools = Tools {
+        govet: Govet::Release,
+        dlv: Some(dlv),
+    };
+    workspace_builder(dir, false, true, &[], HOST_GO, None, tools)?
+        .build()
+        .context("build plugingo workspace")
 }
 
 /// [`make_workspace`] on an engine `parallelism` wide, which is also its `cpu`
@@ -484,7 +507,11 @@ pub fn make_workspace_with_parallelism(
     dir: TempDir,
     parallelism: usize,
 ) -> anyhow::Result<Workspace> {
-    workspace_builder(dir, false, true, &[], HOST_GO, None, Govet::Release)?
+    let tools = Tools {
+        govet: Govet::Release,
+        dlv: None,
+    };
+    workspace_builder(dir, false, true, &[], HOST_GO, None, tools)?
         .with_parallelism(parallelism)
         .build()
         .context("build plugingo workspace")
@@ -498,8 +525,10 @@ fn workspace_builder(
     fs_skip: &[&str],
     gotool: &str,
     runner: Option<&str>,
-    govet: Govet,
+    tools: Tools<'_>,
 ) -> anyhow::Result<WorkspaceBuilder> {
+    let Tools { govet, dlv } = tools;
+    let dlv = dlv.map(str::to_string);
     // Built here, not by a target: the sandbox has no HOME, so no GOCACHE, and a
     // cold `go build` there would recompile x/tools for every test.
     let tree_govet = match govet {
@@ -538,6 +567,7 @@ fn workspace_builder(
                 // compile drivers moved into the environment while these
                 // stayed on the host fails on mismatched object versions.
                 runner: provider_runner,
+                dlv,
                 ..Default::default()
             },
             init.runtime.clone(),

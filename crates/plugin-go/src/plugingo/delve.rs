@@ -89,7 +89,9 @@ pub(crate) const DLV_OPTION: &str = "dlv";
 /// Read the go plugin's `dlv` option from the config-yaml `options:` map: the
 /// address of a target whose single output is the `dlv` executable, as
 /// [`check_dlv_addr`] normalizes it. Absent and empty both mean unset.
-pub(crate) fn read_dlv_option(options: &hplugin::config::Options) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_dlv_option(
+    options: &hplugin::config::Options,
+) -> anyhow::Result<Option<String>> {
     hplugin::config::decode_opt::<String>(options, "go", DLV_OPTION)?
         .filter(|raw| !raw.is_empty())
         .map(|raw| check_dlv_addr(&raw))
@@ -181,7 +183,14 @@ mod tests {
     /// naming the option and the shape it takes.
     #[test]
     fn an_invalid_dlv_address_is_refused() {
-        for raw in ["dlv", "tools:dlv", ":dlv", "./tools:dlv", "//tools", "${src://a:b}"] {
+        for raw in [
+            "dlv",
+            "tools:dlv",
+            ":dlv",
+            "./tools:dlv",
+            "//tools",
+            "${src://a:b}",
+        ] {
             let err = read_dlv_option(&opts(&[("dlv", raw)]))
                 .expect_err(raw)
                 .to_string();
