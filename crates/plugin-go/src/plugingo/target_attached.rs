@@ -12,7 +12,7 @@
 //! address (`@test=…`), the files come from `go list`, and the pattern that
 //! finds test functions travels in the meta for heph to run.
 
-use crate::plugingo::dlv::{self, DebugHost};
+use crate::plugingo::delve::{self, DebugHost};
 use crate::plugingo::listed;
 use crate::plugingo::target_test::{TEST_BINARY, TestRunBase, Word};
 use anyhow::Context;
@@ -202,10 +202,13 @@ pub(crate) const DLV_LISTEN_VAR: &str = "HEPH_GO_DLV_LISTEN";
 ///
 /// The debug run is `dlv exec --headless … --listen=${endpoint:debug}
 /// ./test_binary -- -test.run <filter>`, the caller's args after the filter,
-/// so they reach the test binary. delve is the pinned [`dlv::DLV_ADDR`],
-/// named as a `${src:…}` path: the edge is declared inline, so delve is
-/// built when a debug family runs, never by `:test`, a listing or a query
-/// (`docs/DEFERRED_VALUES.md`). On macOS delve debugs through Xcode's
+/// so they reach the test binary. delve is `dlv`, the target the go plugin's
+/// `dlv` option names, run as a `${src:…}` path: the edge is declared inline,
+/// so delve is built when a debug family runs, never by `:test`, a listing or
+/// a query (`docs/DEFERRED_VALUES.md`). With the option unset the family
+/// still resolves, with the same driver and labels, but its run only prints
+/// [`delve::UNSET_MESSAGE`] and exits 1, and it has no deps, so nothing is
+/// built first (see [`delve`]). On macOS delve debugs through Xcode's
 /// `debugserver`, a host tool heph does not pin (D18), so on a
 /// [`DebugHost::MacOs`] delve starts under its [`DebugHost::launcher`], which
 /// finds it when the entrypoint runs. Nothing of it reaches a hash: the
@@ -215,12 +218,17 @@ pub(crate) fn entrypoint_spec(
     base: &TestRunBase<'_>,
     use_case: UseCase,
     host: DebugHost,
+    dlv: Option<&str>,
 ) -> TargetSpec {
     let filter = Word::Param {
         var: TEST_FILTER_VAR,
         text: TEST_FILTER,
     };
-    let dlv_path = format!("${{src:{}}}", dlv::DLV_ADDR);
+    let dlv_path = match (use_case, dlv) {
+        (UseCase::Debug, None) => return dlv_unset_spec(addr, base),
+        (_, Some(dlv)) => format!("${{src:{dlv}}}"),
+        (_, None) => String::new(),
+    };
     let words: Vec<Word<'_>> = match use_case {
         UseCase::Run | UseCase::File => {
             vec![Word::Fixed(TEST_BINARY), Word::Fixed("-test.run"), filter]
@@ -274,6 +282,45 @@ pub(crate) fn entrypoint_spec(
     TargetSpec {
         addr,
         driver: base.driver().to_string(),
+        config,
+        labels: listed::owned(listed::TEST_ENTRYPOINT),
+        ..Default::default()
+    }
+}
+
+/// The debug family with the `dlv` option unset: listed and resolvable like
+/// any other, with the driver and labels `list` reported, but its run prints
+/// [`delve::UNSET_MESSAGE`] to stderr and exits 1. It has no deps, so running
+/// it builds nothing before failing, and the message travels in the
+/// environment, so neither driver quotes it.
+fn dlv_unset_spec(addr: Addr, base: &TestRunBase<'_>) -> TargetSpec {
+    let driver = base.driver();
+    let run = if driver == listed::DRIVER_EXEC {
+        Value::List(
+            ["/bin/sh", "-c", delve::UNSET_SCRIPT]
+                .into_iter()
+                .map(|w| Value::String(w.to_string()))
+                .collect(),
+        )
+    } else {
+        Value::List(vec![Value::String(delve::UNSET_SCRIPT.to_string())])
+    };
+    let config: HashMap<String, Value> = HashMap::from([
+        ("entrypoint".to_string(), Value::Bool(true)),
+        ("args".to_string(), Value::Bool(true)),
+        ("workdir".to_string(), Value::String("sandbox".to_string())),
+        ("run".to_string(), run),
+        (
+            "env".to_string(),
+            Value::Map(HashMap::from([(
+                delve::UNSET_MESSAGE_VAR.to_string(),
+                Value::String(delve::UNSET_MESSAGE.to_string()),
+            )])),
+        ),
+    ]);
+    TargetSpec {
+        addr,
+        driver: driver.to_string(),
         config,
         labels: listed::owned(listed::TEST_ENTRYPOINT),
         ..Default::default()
@@ -352,6 +399,8 @@ pub(crate) fn entrypoint_meta(
                      127.0.0.1:<port>\n({DEFAULT_DEBUG_PORT} by default; `--endpoint debug=P` \
                      picks another). Attach with your editor or \
                      `dlv connect 127.0.0.1:<port>`.\n\
+                     delve is the target the go plugin's `dlv` option names; unset, \
+                     running this fails saying how to set it.\n\
                      On macOS delve uses Xcode's debugserver: `xcode-select --install`.\n\
                      Runs in your environment, uncached; CI runs `:{ci}`."
                 ),
@@ -492,6 +541,7 @@ mod tests {
             &base,
             UseCase::Run,
             DebugHost::Linux,
+            None,
         );
 
         assert_eq!(spec.driver, "exec");
@@ -551,6 +601,7 @@ mod tests {
             &base,
             UseCase::Run,
             DebugHost::Linux,
+            None,
         );
         assert!(!spec.config.contains_key("env"));
     }
@@ -608,6 +659,7 @@ mod tests {
             &base,
             UseCase::Run,
             DebugHost::Linux,
+            None,
         );
         assert_eq!(spec.driver, "bash");
         assert_eq!(spec.driver, cached.driver);
@@ -643,12 +695,14 @@ mod tests {
             &base,
             UseCase::Run,
             DebugHost::Linux,
+            None,
         );
         let spec = entrypoint_spec(
             addr("bench_run", &[("v", "host")]),
             &base,
             UseCase::Bench,
             DebugHost::Linux,
+            None,
         );
         assert_eq!(spec.driver, "exec");
         assert_eq!(spec.labels, run.labels);
@@ -681,6 +735,7 @@ mod tests {
             &base,
             UseCase::Bench,
             DebugHost::Linux,
+            None,
         );
         assert_eq!(spec.driver, "bash");
         assert_eq!(
@@ -714,6 +769,7 @@ mod tests {
             &base,
             UseCase::Run,
             DebugHost::Linux,
+            None,
         );
         let script = run_lines(&spec).join("\n");
         let env = env_strings(&spec);
@@ -1010,11 +1066,11 @@ mod tests {
     }
 
     /// The debug family runs the same binary with the same deps and env as
-    /// `:test`, under the pinned delve named as a `${src:…}` path: headless,
-    /// at `${endpoint:debug}`, the filter after `--` so it reaches
+    /// `:test`, under the delve the `dlv` option names, as a `${src:…}` path:
+    /// headless, at `${endpoint:debug}`, the filter after `--` so it reaches
     /// the test binary, and the caller's args after it.
     #[test]
-    fn debug_entrypoint_runs_the_binary_under_the_pinned_delve() {
+    fn debug_entrypoint_runs_the_binary_under_the_configured_delve() {
         let query = addr("_data", &[]);
         let test_env = env_with_every_knob();
         let base = TestRunBase {
@@ -1027,6 +1083,7 @@ mod tests {
             &base,
             UseCase::Run,
             DebugHost::Linux,
+            None,
         );
         let spec = debug_spec(&base, DebugHost::Linux);
         assert_eq!(spec.driver, "exec");
@@ -1040,7 +1097,7 @@ mod tests {
             run_lines(&spec),
             [
                 // A literal: `${src:` takes the whole address, its `//` too.
-                "${src://@heph/go/dlv/v1.27.2:dlv}",
+                "${src://tools:dlv}",
                 "exec",
                 "--headless",
                 "--api-version=2",
@@ -1080,9 +1137,56 @@ mod tests {
     }
 
     /// The delve line of [`debug_entrypoint_with_pre_run_reads_params_from_the_environment`].
-    const PRE_RUN_DLV_LINE: &str = "'${src://@heph/go/dlv/v1.27.2:dlv}' exec --headless \
+    const PRE_RUN_DLV_LINE: &str = "'${src://tools:dlv}' exec --headless \
         --api-version=2 --accept-multiclient \"$HEPH_GO_DLV_LISTEN\" ./test_binary -- \
         -test.run \"$HEPH_GO_TEST_RUN\" \"$@\"";
+
+    /// The `dlv` option the debug specs of these tests are built with.
+    const DLV: &str = "//tools:dlv";
+
+    /// With the `dlv` option unset the debug family still resolves, with the
+    /// driver and labels `list` reports for it, but its run prints the
+    /// message naming the option and exits 1, with no deps to build first.
+    #[test]
+    fn debug_entrypoint_without_dlv_fails_saying_how_to_set_it() {
+        let query = addr("_data", &[]);
+        for (test_env, driver) in [(env_with_every_knob(), "exec"), (pre_run_env(), "bash")] {
+            let base = TestRunBase {
+                build_test_addr: addr("build_test", &[("v", "host")]),
+                data_query_addr: &query,
+                test_env: &test_env,
+            };
+            let configured = debug_spec(&base, DebugHost::MacOs);
+            let spec = entrypoint_spec(
+                addr("test_debug", &[("v", "host")]),
+                &base,
+                UseCase::Debug,
+                DebugHost::MacOs,
+                None,
+            );
+            assert_eq!(spec.driver, driver);
+            assert_eq!(spec.driver, configured.driver);
+            assert_eq!(spec.labels, configured.labels);
+            for key in ["entrypoint", "args", "workdir"] {
+                assert_eq!(spec.config.get(key), configured.config.get(key), "{key}");
+            }
+            assert!(!spec.config.contains_key("deps"), "{:?}", spec.config);
+            let run = run_lines(&spec);
+            let expected: &[&str] = if driver == "exec" {
+                &["/bin/sh", "-c", delve::UNSET_SCRIPT]
+            } else {
+                &[delve::UNSET_SCRIPT]
+            };
+            assert_eq!(run, expected, "{driver}");
+            assert!(!run.iter().any(|w| w.contains("${src:")), "{run:?}");
+            assert_eq!(
+                env_strings(&spec)
+                    .get(delve::UNSET_MESSAGE_VAR)
+                    .map(String::as_str),
+                Some(delve::UNSET_MESSAGE)
+            );
+        }
+    }
 
     fn debug_spec(base: &TestRunBase<'_>, host: DebugHost) -> TargetSpec {
         entrypoint_spec(
@@ -1090,6 +1194,7 @@ mod tests {
             base,
             UseCase::Debug,
             host,
+            Some(DLV),
         )
     }
 
@@ -1130,7 +1235,7 @@ mod tests {
         let mac_argv = run_lines(&mac);
         assert_eq!(
             mac_argv[..4],
-            ["/bin/sh", "-c", dlv::DEBUGSERVER_LAUNCHER, "sh"]
+            ["/bin/sh", "-c", delve::DEBUGSERVER_LAUNCHER, "sh"]
         );
         assert_eq!(mac_argv[4..], linux_argv[..]);
     }
@@ -1148,7 +1253,7 @@ mod tests {
         };
         let mac = debug_spec(&base, DebugHost::MacOs);
         assert_eq!(mac.driver, "bash");
-        let quoted = dlv::DEBUGSERVER_LAUNCHER.replace('\'', "'\\''");
+        let quoted = delve::DEBUGSERVER_LAUNCHER.replace('\'', "'\\''");
         assert_eq!(
             run_lines(&mac),
             [
@@ -1175,7 +1280,7 @@ mod tests {
             };
             for use_case in [UseCase::Run, UseCase::File, UseCase::Bench] {
                 let spec = |host| {
-                    entrypoint_spec(addr("test_run", &[("v", "host")]), &base, use_case, host)
+                    entrypoint_spec(addr("test_run", &[("v", "host")]), &base, use_case, host, Some(DLV))
                 };
                 let (mac, linux) = (spec(DebugHost::MacOs), spec(DebugHost::Linux));
                 assert_eq!(mac.driver, linux.driver);

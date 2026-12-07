@@ -3,7 +3,7 @@ use crate::plugingo::addr_util::{
     encode_thirdparty_download,
 };
 use crate::plugingo::cc_toolchain;
-use crate::plugingo::dlv;
+use crate::plugingo::delve;
 use crate::plugingo::driver_link;
 use crate::plugingo::errors::NoGoFilesError;
 use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, current_goos};
@@ -96,6 +96,13 @@ pub struct Config {
     /// the linker rejects the mismatch: `could not import fmt (object is [...
     /// go1.26.2 ...] expected [... go1.26.5 ...])`.
     pub runner: Option<String>,
+    /// The target whose single output is the `dlv` executable the debug
+    /// families (`test_debug`, `xtest_debug`) run their test binary under: the
+    /// plugin's `dlv` option. heph ships no delve. `None` leaves the families
+    /// listed and resolvable, and running one fails saying how to set it (see
+    /// [`delve`]). Checked to be an absolute address when the provider is
+    /// built.
+    pub dlv: Option<String>,
     /// Directories pruned during package discovery: engine skip dirs/globs plus
     /// this provider's own `skip` option. See [`hwalk::Ignore`].
     pub skip: Arc<Ignore>,
@@ -124,6 +131,7 @@ impl Default for Config {
             govet: govet::default_addr(),
             cctool: cc_toolchain::default_addr(),
             runner: None,
+            dlv: None,
             skip: Arc::new(Ignore::default()),
             foreign_name_guard: true,
             walker: Arc::new(CachedWalker::disabled()),
@@ -157,6 +165,8 @@ pub(crate) struct ProviderInner {
     cctool: String,
     /// See [`Config::runner`].
     runner: Option<String>,
+    /// See [`Config::dlv`].
+    dlv: Option<String>,
     /// Directories pruned during `collect_go_packages` (engine home + user globs).
     skip: Arc<Ignore>,
     /// Shared cross-run fs-walk cache backing the package walk. See [`Config::walker`].
@@ -358,6 +368,7 @@ impl Provider {
                 "checksums",
                 "runner",
                 "walk_db",
+                delve::DLV_OPTION,
             ],
         )?;
         let go_version: String = hplugin::config::decode_opt(opts, "go provider", "gotool")?
@@ -394,6 +405,9 @@ impl Provider {
                 .filter(|r| !r.is_empty());
         let cctool: String = hplugin::config::decode_opt(opts, "go provider", "cctool")?
             .unwrap_or_else(cc_toolchain::default_addr);
+        // Optional: the target producing the `dlv` the debug families run.
+        // Unset, they still resolve; running one says how to set it.
+        let dlv = delve::read_dlv_option(opts)?;
         // Engine-wide `fs.skip` globs are merged ahead of this provider's own
         // `skip` option so both prune the same workspace-relative paths.
         let mut globs = skip_globs.to_vec();
@@ -409,6 +423,7 @@ impl Provider {
                 govet,
                 cctool,
                 runner,
+                dlv,
                 skip,
                 walker,
                 ..Default::default()
@@ -422,6 +437,11 @@ impl Provider {
         config: Config,
         runtime: tokio::runtime::Handle,
     ) -> anyhow::Result<Self> {
+        let dlv = config
+            .dlv
+            .as_deref()
+            .map(delve::check_dlv_addr)
+            .transpose()?;
         Ok(Self {
             inner: Arc::new(ProviderInner {
                 pkgs: Arc::new(GoPkgResolver::new(workspace_root.clone())),
@@ -431,6 +451,7 @@ impl Provider {
                 govet: config.govet,
                 cctool: config.cctool,
                 runner: config.runner,
+                dlv,
                 skip: config.skip,
                 walker: config.walker,
                 foreign_name_guard: config.foreign_name_guard,
@@ -2084,27 +2105,6 @@ impl ProviderInner {
             return Ok(GetResponse::new(spec));
         }
 
-        // Delve, for `test_debug` / `xtest_debug`: `//@heph/go/dlv/<version>:dlv`
-        // builds the pinned delve module with this provider's toolchain. Only
-        // the pinned version exists: the embedded module graph is that
-        // version's, so another version in the address would build the same
-        // bytes under a misleading name.
-        if addr.name == dlv::DLV_NAME
-            && let Some(version) = dlv::version_from_pkg(addr.package.as_str())
-        {
-            if version != dlv::DLV_VERSION {
-                return Err(GetError::Other(anyhow::anyhow!(
-                    "go provider: delve is pinned to {}; {} names {version}",
-                    dlv::DLV_VERSION,
-                    addr.format()
-                )));
-            }
-            return Ok(GetResponse::new(dlv::build_spec(
-                addr.clone(),
-                &self.go_version,
-            )));
-        }
-
         // The shared Go build cache: `//@heph/go/gocache:cache@<factors>` is a
         // `scratch` declaration, not a buildable target. Matched here — before
         // package decoding, exactly like the toolchain above — because there is
@@ -3140,7 +3140,8 @@ impl ProviderInner {
                     addr.clone(),
                     &base,
                     use_case,
-                    dlv::DebugHost::CURRENT,
+                    delve::DebugHost::CURRENT,
+                    self.dlv.as_deref(),
                 );
                 let meta = target_attached::entrypoint_meta(binary, use_case, pkg_path, files)
                     .map_err(GetError::Other)?;
@@ -4988,39 +4989,44 @@ mod tests {
         );
     }
 
-    /// `get` answers the debug families' delve address with the pinned build,
-    /// before any package decoding: the workspace has no such directory.
-    #[tokio::test]
-    async fn test_get_routes_the_pinned_dlv_address() {
+    /// The `dlv` option is one the provider accepts, and an address that is
+    /// not absolute is refused when the provider is built, from the config
+    /// yaml and from a programmatic `Config` alike.
+    #[test]
+    fn test_dlv_option_is_accepted_and_checked_at_load() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
-        let addr = hmodel::htaddr::parse_addr(dlv::DLV_ADDR).expect("parse DLV_ADDR");
-        let resp = provider_get(&p, addr.clone())
-            .await
-            .expect("the dlv address resolves");
-        assert!(resp.meta.is_none());
-        let spec = resp.target_spec;
-        let expected = dlv::build_spec(addr.clone(), &p.inner.go_version);
-        assert_eq!(spec.addr, addr);
-        assert_eq!(spec.driver, expected.driver);
-        assert_eq!(spec.labels, expected.labels);
-        assert_eq!(spec.config, expected.config);
-    }
-
-    /// Only the pinned version exists: another would build the same bytes under
-    /// another name.
-    #[tokio::test]
-    async fn test_get_refuses_an_unpinned_dlv_version() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let p = Provider::new(tmp.path().to_path_buf(), test_runtime()).expect("provider");
-        let addr = hmodel::htaddr::parse_addr("//@heph/go/dlv/v1.0.0:dlv").expect("parse");
-        let err = match provider_get(&p, addr).await {
-            Err(GetError::Other(e)) => e,
-            Err(other) => panic!("expected an error naming the pin, got {other:?}"),
-            Ok(_) => panic!("an unpinned delve version must not resolve"),
+        let load = |dlv: &str| {
+            let mut opts = hplugin::config::Options::new();
+            for (k, v) in [("gotool", "host"), ("dlv", dlv)] {
+                opts.insert(k.to_string(), serde_yaml::Value::String(v.to_string()));
+            }
+            Provider::from_options(
+                tmp.path().to_path_buf(),
+                &[],
+                &[],
+                &opts,
+                Arc::new(CachedWalker::disabled()),
+                test_runtime(),
+            )
         };
-        let msg = format!("{err:#}");
-        assert!(msg.contains(dlv::DLV_VERSION), "got: {msg}");
+        let p = load("//tools:dlv").expect("a target address loads");
+        assert_eq!(p.inner.dlv.as_deref(), Some("//tools:dlv"));
+        assert_eq!(load("").expect("empty loads").inner.dlv, None);
+        let err = load("tools:dlv").err().expect("refused").to_string();
+        assert!(err.contains("`dlv`"), "{err}");
+
+        let err = Provider::with_config(
+            tmp.path().to_path_buf(),
+            Config {
+                dlv: Some("dlv".to_string()),
+                ..Default::default()
+            },
+            test_runtime(),
+        )
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(err.contains("`dlv`"), "{err}");
     }
 
     /// An explicit `checksums` entry pins the binary of a tag this build knows
@@ -6873,7 +6879,15 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     async fn test_debug_runs_the_debug_tree_binary() {
         require_go!();
         let sandbox = copy_fixture("with_test");
-        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let p = Provider::with_config(
+            sandbox.path().to_path_buf(),
+            Config {
+                dlv: Some("//tools:dlv".to_string()),
+                ..Default::default()
+            },
+            test_runtime(),
+        )
+        .unwrap();
         for (name, binary) in [("test_debug", "build_test"), ("test", "build_test")] {
             let resp = provider_get(&p, make_addr("pkg", name)).await.unwrap();
             let bin = dep_group(&resp.target_spec, "bin");
