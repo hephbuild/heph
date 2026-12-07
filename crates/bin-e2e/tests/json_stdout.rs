@@ -364,8 +364,9 @@ fn jq_ctrl_c_exits_130() {
 }
 
 /// An entrypoint has no `--json` form: refused once the matcher resolves,
-/// before it runs, naming the target and what to do instead; stdout stays
-/// empty. A usage error: exit 2, as the flags' parse-time refusals.
+/// before it runs, naming the target and `--json-out`, the form it does
+/// have; stdout stays empty. A usage error: exit 2, as the flags' parse-time
+/// refusals.
 #[test]
 fn run_json_refuses_an_entrypoint() {
     let dist = Dist::locate();
@@ -382,7 +383,7 @@ fn run_json_refuses_an_entrypoint() {
     assert_eq!(out.status.code(), Some(2), "{}", common::describe(&out));
     assert!(out.stdout.is_empty(), "{}", common::describe(&out));
     assert!(
-        stderr.contains("//p:ep is an entrypoint") && stderr.contains("without `--json`"),
+        stderr.contains("//p:ep is an entrypoint") && stderr.contains("--json-out PATH"),
         "{stderr}"
     );
 }
