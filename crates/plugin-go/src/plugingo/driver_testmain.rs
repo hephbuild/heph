@@ -61,15 +61,17 @@ struct GoTestmainDef {
 /// - 1: comment/string-aware scanner (no longer pulls a commented-out
 ///   `func Test…` into testmain.go); no no-match guard.
 /// - 2: the testmain exits 1 when `-test.run` matches no test in the binary
-///   (D16's `-test.run` guard).
+///   (D16's `-test.run` guard). Retired: it shipped with two outputs.
 /// - 3: the guard covers `-test.bench` too, matched against the benchmarks
 ///   (D16's bench guard).
 ///
 /// A version that reached any release, a PR pre-release included, is never
 /// reused for different bytes: a cache that heph filled serves them.
 ///
-/// `gen_testmain`'s `go_testmain_format_golden` pins the generated output to
-/// this value: changing the output without bumping it fails that test.
+/// `gen_testmain`'s `SHIPPED_TESTMAIN_FORMATS` is the append-only history of
+/// shipped (version, output digest) rows, and `go_testmain_format_golden`
+/// requires this value to be its last row with today's digest: changing the
+/// output fails that test until a bump appends a row.
 pub(crate) const GO_TESTMAIN_FORMAT_VERSION: u32 = 3;
 
 impl Hash for GoTestmainDef {

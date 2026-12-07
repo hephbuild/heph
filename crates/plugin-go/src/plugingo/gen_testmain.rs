@@ -979,30 +979,98 @@ mod tests {
         ]
     }
 
-    /// `generate_testmain`'s output is pinned to `GO_TESTMAIN_FORMAT_VERSION`.
+    /// Every `GO_TESTMAIN_FORMAT_VERSION` that shipped, with the digest of
+    /// what `golden_analyses` rendered under it (`golden_testmain_digest`).
     ///
-    /// The version is what keys the generated testmain (the def hash is
-    /// otherwise the golist input and the mode), so output that changes
-    /// without a bump is served stale from a cache, local or remote, that an
-    /// older heph filled. Asserting the pair means a change to the output
-    /// fails here until the version moves with it; then update both.
-    #[test]
-    fn go_testmain_format_golden() {
+    /// **Append-only.** A row is history: it is never edited or removed, and
+    /// a bump appends `(new version, new digest)`. The current version is the
+    /// last row and has exactly one digest.
+    ///
+    /// A version listed with more than one digest is **retired**: it shipped
+    /// with different bytes under one key, so a cache can hold either, and
+    /// no build may use that version again.
+    ///
+    /// The digests are of `golden_analyses` as it stands: changing that set
+    /// moves every digest, so it is frozen; a new shape gets its own test.
+    const SHIPPED_TESTMAIN_FORMATS: &[(u32, &[&str])] = &[
+        // Comment/string-aware scanner, no no-match guard (master before D16).
+        (1, &["b58f564a5d179f76"]),
+        // Retired: shipped with more than one digest. D16's `-test.run` guard,
+        // then the `-test.bench` guard changed the bytes without a bump.
+        (2, &["559328466f420d53", "b635ed5bfc204601"]),
+        // D16's guard covers `-test.run` and `-test.bench`, naming the pattern.
+        (3, &["c0bdc9e063bb03cc"]),
+    ];
+
+    /// The xxh3 of every golden analysis's generated testmain, each prefixed
+    /// with its length.
+    fn golden_testmain_digest() -> String {
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
         for analysis in golden_analyses() {
             let out = generate_testmain(&analysis);
             hasher.update(&(out.len() as u64).to_le_bytes());
             hasher.update(out.as_bytes());
         }
-        assert_eq!(
-            (
-                crate::plugingo::driver_testmain::GO_TESTMAIN_FORMAT_VERSION,
-                format!("{:016x}", hasher.digest())
-            ),
-            (3, "c0bdc9e063bb03cc".to_string()),
-            "the generated testmain changed: bump GO_TESTMAIN_FORMAT_VERSION and \
-             update this pair together"
+        format!("{:016x}", hasher.digest())
+    }
+
+    /// `generate_testmain`'s output is pinned to `GO_TESTMAIN_FORMAT_VERSION`.
+    ///
+    /// The version is what keys the generated testmain (the def hash is
+    /// otherwise the golist input and the mode), so output that changes
+    /// without a bump is served stale from a cache, local or remote, that an
+    /// older heph filled. The current version must be the last row of
+    /// `SHIPPED_TESTMAIN_FORMATS` and its digest the one rendered now: a
+    /// change to the output fails here until a bump appends a row.
+    #[test]
+    fn go_testmain_format_golden() {
+        let version = crate::plugingo::driver_testmain::GO_TESTMAIN_FORMAT_VERSION;
+        let digest = golden_testmain_digest();
+        let bump = format!(
+            "bump GO_TESTMAIN_FORMAT_VERSION and append a row ({}, [\"{digest}\"]) \
+             to SHIPPED_TESTMAIN_FORMATS",
+            version + 1
         );
+
+        let Some(&(last, shipped)) = SHIPPED_TESTMAIN_FORMATS.last() else {
+            panic!("SHIPPED_TESTMAIN_FORMATS is empty");
+        };
+        assert_eq!(
+            version, last,
+            "GO_TESTMAIN_FORMAT_VERSION is {version} but the last shipped version is \
+             {last}: a version is only ever appended to SHIPPED_TESTMAIN_FORMATS, \
+             never reused"
+        );
+        assert_eq!(
+            shipped.len(),
+            1,
+            "GO_TESTMAIN_FORMAT_VERSION {version} is retired (it shipped with more \
+             than one digest, {shipped:?}): {bump}"
+        );
+        assert_eq!(
+            shipped[0], digest,
+            "the generated testmain changed: version {version} shipped as {}, the \
+             output now digests to {digest}; {bump}",
+            shipped[0]
+        );
+    }
+
+    /// The history only grows: versions strictly increase and every row
+    /// records at least one digest, so a row cannot be rewritten into place
+    /// or a version reused.
+    #[test]
+    fn shipped_testmain_formats_are_append_only() {
+        for row in SHIPPED_TESTMAIN_FORMATS {
+            assert!(!row.1.is_empty(), "version {} records no digest", row.0);
+        }
+        for pair in SHIPPED_TESTMAIN_FORMATS.windows(2) {
+            let ((prev, _), (next, _)) = (pair[0], pair[1]);
+            assert!(
+                next > prev,
+                "SHIPPED_TESTMAIN_FORMATS goes from version {prev} to {next}: versions \
+                 strictly increase, and a row is appended, never inserted"
+            );
+        }
     }
 
     /// D16's guard is in every testmain, called before `testing.MainStart`, and
