@@ -89,7 +89,7 @@ merge` writes the whole one (below); render and the stack reviewer read that one
 | `tests` | TestRef[], optional | Tests that pin it. Each must exist at the layer's head and not be `#[ignore]`d |
 | `board` | BoardNote[], optional | What each board agent said about this code |
 | `weakenings` | string[], optional | Ids of weakenings from the index this card answers. Only on a Scrutinize card counts |
-| `surfaced` | string, optional | The `id` of the surface item this card carries |
+| `surfaced` | string, optional | The qualified `id` of the surface item this card carries; it must name an item of this round's surface |
 | `proposed_by` | string | Who proposed it: a board agent's name, `scout:<agent>`, `decider` |
 | `tiered_by` | string, optional | Defaults to `decider` |
 | `raised_by` | string, optional | Set by render when the stack reviewer promotes the item. Leave it empty |
@@ -154,8 +154,14 @@ stack review" for that layer.
 
 ### surface.json: `heph-review-brief-surface/1`
 
-What the board asked the user to see, written by `/board review` from the final round on the
-pushed SHA.
+What the board asked the user to see. `/board review` writes one file per layer from the final
+round on the pushed SHA, `~/.cache/heph-briefs/surface/pr-<PR>-<short head>.json`, with ids as
+the agents number them. `brief surface --pin pin.json --out surface.json [--dir DIR]` merges the
+files whose head is the layer's pinned head and qualifies every id as
+`<PR>@<short head>/<id>`. The board numbers from 1 again each round, so only a qualified id
+names one finding across rounds. It refuses a file that uses an id twice (two agents' items need
+two ids: `<agent>-<PR>-<n>`), or one with an item of another layer. Carry and render refuse a
+surface with an id that is not qualified with its layer's pinned head, or with an id used twice.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -167,7 +173,7 @@ pushed SHA.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `id` | string | Unique in the file, e.g. `hermeticity-1` |
+| `id` | string | Unique in the file, e.g. `hermeticity-712-1`; `712@<short head>/hermeticity-712-1` once merged |
 | `agent` | string | The board agent |
 | `layer` | int | The PR number |
 | `tier` | Tier | The agent's own call. The carrying card may not go below it |
@@ -178,7 +184,7 @@ pushed SHA.
 | `ranges` | RangeRef[] | The code it is about |
 
 Every surface item must be carried by a triage item whose `surfaced` is its `id`, at no lower
-tier.
+tier, and every `surfaced` must name an item of the surface.
 
 ### scout.json: `heph-review-brief-scout/1`
 
@@ -284,11 +290,13 @@ Agents read them; nobody writes them by hand.
   dropped) is found again in the same layer, where it was or, after a rebase, at the nearest run
   of changed lines with that hash. A carried item keeps every field, its ranges moved to where
   they are now. It is **not carried** when a range changed or is gone, its layer left the stack,
-  last round's page has no card for it, a weakening it answers is no longer found, its board item
-  is not in this round's surface (with `--surface`), a line under it now has a floor above its
-  tier, or render's per-item checks refuse it at the new pins (a test gone, a used_by out of the
-  file). A used_by site found neither by its snippet nor by its cited lines is dropped from the
-  carried card, not a reason to uncarry it.
+  last round's page has no card for it, a weakening it answers is no longer found, a line under
+  it now has a floor above its tier, or render's per-item checks refuse it at the new pins (a
+  test gone, a used_by out of the file). A used_by site found neither by its snippet nor by its
+  cited lines is dropped from the carried card, not a reason to uncarry it. So is a `surfaced`
+  that names no item of this round's surface (with `--surface`, which must be `brief surface`'s
+  output): the ids are qualified with the head, so the link survives only at the same head, and
+  the board item it named, if the board raised it again, is listed open.
 
   | Field | Type | Meaning |
   | --- | --- | --- |
@@ -299,6 +307,7 @@ Agents read them; nobody writes them by hand.
   | `not_carried` | object[] | Each `id`, `layer`, `tier`, `title`, `claim` and `why` (string[]) |
   | `not_in_code_dropped` | object[] | A NotInCode plus `why` |
   | `used_by_dropped` | string[] | used_by sites left off carried cards |
+  | `board_links_dropped` | string[] | `surfaced` links left off carried cards: the id is not in this round's surface |
   | `layers` | object[] | Each `pr`, `carried` (tier to item count), `not_carried`, `last_head` (when the head moved), `description_changed`, `uncovered` (the live ranges no carried item covers, as index's live ranges), `open_weakenings` and `open_board_items` (ids no carried card answers) |
 
   `brief carry merge [--carried carried.json] --triage triage.json --out triage-full.json`

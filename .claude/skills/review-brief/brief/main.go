@@ -7,12 +7,18 @@
 //	brief plan   --index index.json [--last ST] --out SP [--template scout-brief.md]
 //	             [--part-lines 3000] [--rescout PR]...
 //	brief check-scout --pin pin.json --plan plan.json scout.json...
-//	brief carry  --pin pin.json --last ST --out SP [--surface surface.json] [--spec-tests names.txt]
+//	brief surface --pin pin.json --out surface.json [--dir ~/.cache/heph-briefs/surface]
+//	brief carry --pin pin.json --last ST --out SP [--surface surface.json] [--spec-tests names.txt]
 //	brief carry merge [--carried carried.json] --triage triage.json --out triage-full.json
 //	brief render --pin pin.json --triage triage.json [--audit audit.json]
 //	             [--surface surface.json] --scout scout.json... [--spec-tests names.txt]
 //	             --page page.html --out DIR [--allow-untriaged] [--decisions decisions.json]
 //	brief decisions merge --pin pin.json --in block.json --state decisions.json
+//
+// surface merges each layer's board surface file at its pinned head and
+// qualifies every item id as <PR>@<short head>/<id>, since the board
+// numbers its items from 1 again each round; carry and render refuse a
+// surface whose ids are not qualified with the pinned heads.
 //
 // carry (round 2 and later) keeps every item of last round's triage whose
 // ranges all still hash as they did, writes them to SP/carried.json, and
@@ -53,7 +59,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: brief pin|index|plan|check-scout|carry|carry merge|render|decisions merge [flags]")
+		fmt.Fprintln(os.Stderr, "usage: brief pin|index|plan|check-scout|surface|carry|carry merge|render|decisions merge [flags]")
 		os.Exit(64)
 	}
 	var err error
@@ -66,6 +72,8 @@ func main() {
 		err = cmdPlan(os.Args[2:])
 	case "check-scout":
 		err = cmdCheckScout(os.Args[2:])
+	case "surface":
+		err = cmdSurface(os.Args[2:])
 	case "render":
 		err = cmdRender(os.Args[2:])
 	case "carry":
@@ -377,6 +385,33 @@ func cmdRender(args []string) error {
 	return st.Render(in, *page, *out)
 }
 
+func cmdSurface(args []string) error {
+	fs := flag.NewFlagSet("surface", flag.ExitOnError)
+	pinPath := fs.String("pin", "", "this round's pin.json")
+	dir := fs.String("dir", DefaultSurfaceDir(), "where /board review writes pr-<PR>-<short head>.json")
+	out := fs.String("out", "", "the merged surface.json")
+	fs.Parse(args)
+	if *pinPath == "" || *out == "" || *dir == "" {
+		return errors.New("surface: --pin, --out and --dir are required")
+	}
+	st, err := loadStack(*pinPath)
+	if err != nil {
+		return err
+	}
+	s, missing, err := st.LoadSurface(*dir)
+	if err != nil {
+		return err
+	}
+	for _, m := range missing {
+		fmt.Fprintf(os.Stderr, "no surface: %s\n", m)
+	}
+	if err := writeJSON(*out, s); err != nil {
+		return err
+	}
+	fmt.Printf("%d board items from %d of %d layers -> %s\n", len(s.Items), len(st.Layers)-len(missing), len(st.Layers), *out)
+	return nil
+}
+
 func cmdCarry(args []string) error {
 	fs := flag.NewFlagSet("carry", flag.ExitOnError)
 	pinPath := fs.String("pin", "", "this round's pin.json")
@@ -400,6 +435,10 @@ func cmdCarry(args []string) error {
 		in.Surface = &Surface{}
 		if err := readJSON(*surfacePath, in.Surface); err != nil {
 			return err
+		}
+		var ref Refusals
+		if st.checkSurface(in.Surface, &ref); len(ref) > 0 {
+			return fmt.Errorf("carry: %s refused (%d):\n  - %s", *surfacePath, len(ref), strings.Join(ref, "\n  - "))
 		}
 	}
 	if in.SpecTests, err = readNames(*specTests); err != nil {

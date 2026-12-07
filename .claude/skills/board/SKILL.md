@@ -215,7 +215,9 @@ At review, once the round on the pushed SHA is final, write the agents' `surface
 `~/.cache/heph-briefs/surface/pr-<PR>-<git rev-parse --short=9 <head>>.json`, the file
 `/review-brief` reads. It is `heph-review-brief-surface/1` (fields in
 `.claude/skills/review-brief/FORMAT.md`): every agent's items in one `items` list, each with
-`"id": "<agent>-<PR>-<n>"`, `"agent"`, `"layer": <PR>` added; and each agent's vouched ranges as
+`"id": "<agent>-<PR>-<n>"` (unique in the file: `brief surface` refuses an id used twice, and
+qualifies each with the head, so numbering from 1 each round is fine), `"agent"`, `"layer": <PR>`
+added; and each agent's vouched ranges as
 `{"agent": "<agent>", "layer": <PR>, "ranges": [...]}` in `vouched`. Write it with Write, not a
 script. A later round on a new head writes a new file; the brief ignores files whose head is not
 the pinned one.

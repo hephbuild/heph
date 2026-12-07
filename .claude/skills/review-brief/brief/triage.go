@@ -446,6 +446,15 @@ func (st *Stack) Validate(t *Triage, surface *Surface, scouts []Scout, weak map[
 	}
 	// Board items: carried, and never below the board's own call.
 	if surface != nil {
+		board := map[string]bool{}
+		for _, s := range surface.Items {
+			board[s.ID] = true
+		}
+		for _, it := range t.Items {
+			if it.Surfaced != "" && !board[it.Surfaced] {
+				ref.add("item %q carries board item %q, which is not in this round's surface: an earlier round's id names another finding", it.ID, it.Surfaced)
+			}
+		}
 		for _, s := range surface.Items {
 			var carried *Item
 			for i := range t.Items {

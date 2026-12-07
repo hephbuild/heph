@@ -295,17 +295,18 @@ func Test_audit_cannot_demote(t *testing.T) {
 
 func Test_board_item_not_demotable(t *testing.T) {
 	b := basicStack(t)
-	surface := &Surface{Format: surfaceFormat, Items: []SurfaceItem{{ID: "h1", Agent: "hermeticity", Layer: 1, Tier: TierScrutinize,
+	h1 := surfacePrefix(1, b.st.Layers[0].Head) + "h1"
+	surface := &Surface{Format: surfaceFormat, Items: []SurfaceItem{{ID: h1, Agent: "hermeticity", Layer: 1, Tier: TierScrutinize,
 		Reason: "cache-key", Claim: "a key", Ranges: []RangeRef{b.utilAdded}}}}
 	it := item("util", TierGlance, b.utilAdded)
-	it.Surfaced = "h1"
+	it.Surfaced = h1
 	tr, scouts := b.triage(it, item("core", TierGlance, b.coreAdded))
 	_, err := render(t, b.st, RenderInput{Triage: tr, Scouts: scouts, Surface: surface})
-	wantRefusal(t, err, `carries board item "h1" at glance, below the board's call of scrutinize`)
+	wantRefusal(t, err, `carries board item "`+h1+`" at glance, below the board's call of scrutinize`)
 
 	tr, scouts = b.triage(item("core", TierGlance, b.coreAdded), item("util", TierAICleared, b.utilAdded))
 	_, err = render(t, b.st, RenderInput{Triage: tr, Scouts: scouts, Surface: surface})
-	wantRefusal(t, err, `board item "h1" (hermeticity: "a key") has no card`)
+	wantRefusal(t, err, `board item "`+h1+`" (hermeticity: "a key") has no card`)
 }
 
 func manyLines(t *testing.T, n int) (*fixture, *Stack) {

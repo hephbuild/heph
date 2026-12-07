@@ -33,8 +33,11 @@ type Carried struct {
 	NotInCodeDropped []DroppedPoint `json:"not_in_code_dropped"`
 	// UsedByDropped is the used_by sites of carried items that could not
 	// be found again at the layer's head: the card is carried without them.
-	UsedByDropped []string     `json:"used_by_dropped"`
-	Layers        []CarryLayer `json:"layers"`
+	UsedByDropped []string `json:"used_by_dropped"`
+	// BoardLinksDropped is the carried items whose `surfaced` named a board
+	// item this round's surface does not have: they are carried without it.
+	BoardLinksDropped []string     `json:"board_links_dropped"`
+	Layers            []CarryLayer `json:"layers"`
 }
 
 // NotCarried is an item of last round the decider has to look at again.
@@ -304,7 +307,7 @@ func (st *Stack) findUse(d *LayerData, u RangeRef, old PageUse, diffs *PageDiffs
 // Carry computes what is carried from last round into this one.
 func (st *Stack) Carry(in *CarryInput) *Carried {
 	out := &Carried{Format: carriedFormat, Items: []Item{}, NotInCode: []NotInCode{}, Reads: []Read{},
-		NotCarried: []NotCarried{}, NotInCodeDropped: []DroppedPoint{}, UsedByDropped: []string{}}
+		NotCarried: []NotCarried{}, NotInCodeDropped: []DroppedPoint{}, UsedByDropped: []string{}, BoardLinksDropped: []string{}}
 	rl := &relocator{st: st, seqs: map[seqKey]posSeq{}, done: map[carryKey]relocated{}, claimed: map[carryKey]carryKey{}}
 
 	known := map[string]bool{}
@@ -331,6 +334,7 @@ func (st *Stack) Carry(in *CarryInput) *Carried {
 	moves := map[int][]move{}
 	for _, it := range in.Last.Items {
 		var why []string
+		var unlinked string
 		nit := it
 		nit.Ranges = nil
 		nit.UsedBy = nil
@@ -395,8 +399,15 @@ func (st *Stack) Carry(in *CarryInput) *Carried {
 					why = append(why, fmt.Sprintf("it answers weakening %q, which the program no longer finds", w))
 				}
 			}
+			// Board ids are numbered per round and qualified with the
+			// layer's head (surface.go): a link to an id this round's
+			// surface lacks names an earlier round's finding, never one
+			// of this round's. The card's code is unchanged, so it is
+			// carried without the link, and the board item it may have
+			// answered is open below.
 			if in.Surface != nil && it.Surfaced != "" && !board[it.Surfaced] {
-				why = append(why, fmt.Sprintf("it carries board item %q, which is not in this round's surface", it.Surfaced))
+				nit.Surfaced = ""
+				unlinked = fmt.Sprintf("item %q: board item %q is not in this round's surface (an earlier round's id, or the layer's head moved); the card is carried without it", it.ID, it.Surfaced)
 			}
 			var ref Refusals
 			st.checkItem(&nit, &ref)
@@ -410,6 +421,9 @@ func (st *Stack) Carry(in *CarryInput) *Carried {
 			continue
 		}
 		out.Items = append(out.Items, nit)
+		if unlinked != "" {
+			out.BoardLinksDropped = append(out.BoardLinksDropped, unlinked)
+		}
 		moves[it.Layer] = append(moves[it.Layer], mv...)
 	}
 
@@ -673,13 +687,19 @@ func (c *Carried) WriteText(w io.Writer) {
 			fmt.Fprintf(w, "\nWeakenings no carried Scrutinize card answers: %s\n", strings.Join(l.OpenWeakenings, ", "))
 		}
 		if len(l.OpenBoardItems) > 0 {
-			fmt.Fprintf(w, "\nBoard items no carried card carries: %s\n", strings.Join(l.OpenBoardItems, ", "))
+			fmt.Fprintf(w, "\nBoard items no carried card carries (answer each with a card whose `surfaced` is its id, or reopen a carried card and write it with one): %s\n", strings.Join(l.OpenBoardItems, ", "))
 		}
 	}
 	if len(c.NotInCode) > 0 || len(c.NotInCodeDropped) > 0 {
 		fmt.Fprintf(w, "\n## Not in code\n\n%d points carried.\n", len(c.NotInCode))
 		for _, p := range c.NotInCodeDropped {
 			fmt.Fprintf(w, "- not carried: %q (%s): %s\n", clip(p.Text, 120), p.Link, p.Why)
+		}
+	}
+	if len(c.BoardLinksDropped) > 0 {
+		fmt.Fprintf(w, "\n## Board links dropped from carried cards\n\n")
+		for _, s := range c.BoardLinksDropped {
+			fmt.Fprintf(w, "- %s\n", s)
 		}
 	}
 	if len(c.UsedByDropped) > 0 {

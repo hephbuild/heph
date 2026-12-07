@@ -117,22 +117,18 @@ final round's blocks on the pushed SHA to
 `.claude/skills/board/SKILL.md`, "5. Record"). Only a file whose short head matches the layer's
 pinned head counts: an earlier round's items were written about code later fixes changed.
 
-Merge the matching files into one:
+The program merges the matching files into one:
 
 ```bash
-for l in $(jq -r '.layers[] | "\(.pr)-\(.head[0:9])"' "$SP/pin.json"); do
-  f=~/.cache/heph-briefs/surface/pr-$l.json; [ -f "$f" ] && echo "$f" || echo "no surface: $l" >&2
-done > "$SP/surface-files.txt"
-if [ -s "$SP/surface-files.txt" ]; then
-  jq -s '{format: "heph-review-brief-surface/1", items: (map(.items) | add // []), vouched: (map(.vouched // []) | add // [])}' \
-    $(cat "$SP/surface-files.txt") > "$SP/surface.json"
-else
-  echo '{"format": "heph-review-brief-surface/1", "items": []}' > "$SP/surface.json"
-fi
+"$SP/brief" surface --pin "$SP/pin.json" --out "$SP/surface.json"
 ```
 
-The file names use a 9-character short head, as `/board review` writes them. Each surface item becomes a card
-carrying it (`surfaced: <id>`), at no lower tier than the agent's own call (I4).
+It prints `no surface: #<PR> at <short head>` for a layer with no file. It rewrites every id as
+`<PR>@<short head>/<id>`. The board numbers its items from 1 again each round, so a bare id names
+another finding next round; a qualified one names the finding on that code only. Carry and render
+refuse a surface whose ids are not qualified with the pinned heads, so build it only this way,
+never by hand or with `jq`. Each surface item becomes a card carrying it (`surfaced:` its
+qualified id), at no lower tier than the agent's own call (I4).
 
 ## 4. Scouts
 
@@ -210,9 +206,15 @@ One agent per stack writes every tier and every card: `subagent_type: "general-p
 It keeps every item of last round (every tier, cards whole, AI-cleared groups, and the
 `not_in_code` points that still apply) whose every range still hashes as it did, moved to where
 its lines are now, in `$SP/carried.json`. `carry.md` lists, per layer, what was carried, what was
-not and why (a range changed or gone, a test gone, a floor raised, a board item gone), and the
-live ranges no carried item covers, with the weakenings and board items no carried card answers.
-That list is the decider's work. Nobody reads `carried.json`; merge does.
+not and why (a range changed or gone, a test gone, a floor raised), and the live ranges no
+carried item covers, with the weakenings and board items no carried card answers. That list is
+the decider's work. Nobody reads `carried.json`; merge does.
+
+A carried card keeps its board link only when this round's surface has that exact qualified id,
+which means the same finding at the same head. Otherwise carry drops the link ("Board links
+dropped") and carries the card without it. A board item is never answered by an id from an
+earlier round. The decider answers each open board item with a new card, or by reopening a
+carried card and writing it with the new `surfaced`.
 
 Its triage then holds only the new and changed items, and may be empty for a layer everything
 carried. To judge a carried item again, because something new bears on it (a new commit message,
@@ -260,8 +262,9 @@ Its brief states:
 - **Every item has ranges** (I12), and its claim and question are about those lines. A point
   with no code goes in `not_in_code`, with a link to where it was raised.
 - **Every weakening id** in the index needs a Scrutinize card that lists it in `weakenings`.
-- **Every board item** is carried by a card with `surfaced: <id>`, at no lower tier than its
-  `tier`. Its board notes go in `board` with their status.
+- **Every board item** is carried by a card with `surfaced: <id>` (the qualified id, copied
+  from `surface.json`), at no lower tier than its `tier`. A `surfaced` that names no item of
+  this round's surface is refused. Its board notes go in `board` with their status.
 - **Write every card for a reviewer who has not read this code.** Context outweighs a short
   diff. Every Scrutinize card answers three things: what is this for, what reaches it, and what
   would I see. Its `title` (at most 90 characters) says what changed in plain words; its

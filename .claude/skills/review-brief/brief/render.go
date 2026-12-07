@@ -245,8 +245,8 @@ func (st *Stack) Render(in RenderInput, pagePath, outDir string) error {
 			}
 		}
 	}
-	if in.Surface != nil && in.Surface.Format != surfaceFormat {
-		ref.add("surface format %q, want %q", in.Surface.Format, surfaceFormat)
+	if in.Surface != nil {
+		st.checkSurface(in.Surface, &ref)
 	}
 	for i := range in.Scouts {
 		checkScoutFormat(&in.Scouts[i], &ref)

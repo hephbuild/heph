@@ -297,18 +297,155 @@ func Test_carry_and_settled_decisions_agree(t *testing.T) {
 	}
 }
 
-func Test_carry_uncarries_a_board_item_gone_from_the_surface(t *testing.T) {
+func boardItem(id, agent, claim string, tier Tier, r RangeRef) SurfaceItem {
+	return SurfaceItem{ID: id, Agent: agent, Layer: 1, Tier: tier, Reason: "decision", Claim: claim, Ranges: []RangeRef{r}}
+}
+
+// boardRound writes layer 1's surface file at st's head, as /board review
+// does, and loads every layer's as `brief surface` does.
+func boardRound(t *testing.T, st *Stack, dir string, items ...SurfaceItem) *Surface {
+	t.Helper()
+	d := st.Layers[0]
+	if err := writeJSON(surfaceFile(dir, d.PR, d.Head), &Surface{Format: surfaceFormat, Items: items}); err != nil {
+		t.Fatal(err)
+	}
+	s, missing, err := st.LoadSurface(dir)
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("surface: %v, missing %v", err, missing)
+	}
+	return s
+}
+
+func carryText(c *Carried) string {
+	var md strings.Builder
+	c.WriteText(&md)
+	return md.String()
+}
+
+// The board numbers its items from 1 again each round. Before ids were
+// qualified with the head, round 1's card answered round 2's finding with
+// the same id, and render took it.
+func Test_carry_does_not_match_a_board_id_a_later_round_reused(t *testing.T) {
+	b := basicStack(t)
+	_, scouts := b.triage()
+	sdir := t.TempDir()
+	s1 := boardRound(t, b.st, sdir, boardItem("hermeticity-1-1", "hermeticity", "round 1's finding", TierGlance, b.coreAdded))
+	core := item("core", TierGlance, b.coreAdded)
+	core.Surfaced = s1.Items[0].ID
+	tr, _ := b.triage(item("util", TierScrutinize, b.utilAdded), core)
+	mustRender(t, b.st, RenderInput{Triage: tr, Scouts: scouts, Surface: s1})
+	dir := keepBriefRound(t, b.st, tr, scouts, nil)
+
+	// Round 2 at a new head: the same bare id, another finding.
+	st := utilChanged(b)
+	s2 := boardRound(t, st, sdir, boardItem("hermeticity-1-1", "hermeticity", "round 2's finding", TierGlance, b.coreAdded))
+	id2 := s2.Items[0].ID
+	if len(s2.Items) != 1 || id2 == s1.Items[0].ID || id2 != surfacePrefix(1, st.Layers[0].Head)+"hermeticity-1-1" {
+		t.Fatalf("round 2's surface %+v: only its own file, its id qualified with its head", s2.Items)
+	}
+	c := carryFrom(t, st, dir, s2)
+	if it, ok := carriedIDs(c)["core"]; !ok || it.Surfaced != "" {
+		t.Fatalf("core %+v (not carried %+v): its code is unchanged, so it is carried, without round 1's link", it, c.NotCarried)
+	}
+	if open := c.Layers[0].OpenBoardItems; len(open) != 1 || open[0] != id2 {
+		t.Fatalf("open board items %v, want round 2's %s", open, id2)
+	}
+	md := carryText(c)
+	for _, want := range []string{"Board items no carried card carries (answer each", id2, `board item "` + s1.Items[0].ID + `" is not in this round's surface`} {
+		if !strings.Contains(md, want) {
+			t.Errorf("carry.md lacks %q:\n%s", want, md)
+		}
+	}
+
+	// Nothing answers round 2's item: render refuses.
+	util := item("util", TierScrutinize, RangeRef{Path: "src/util.rs", Start: 2, End: 4})
+	full := mustMerge(t, c, &Triage{Format: triageFormat, Items: []Item{util}})
+	_, err := render(t, st, RenderInput{Triage: full, Scouts: scoutsOf(st), Surface: s2})
+	wantRefusal(t, err, `board item "`+id2+`" (hermeticity: "round 2's finding") has no card`)
+	// Round 1's link, kept by hand, is refused too.
+	full.Items[0].Surfaced = s1.Items[0].ID
+	_, err = render(t, st, RenderInput{Triage: full, Scouts: scoutsOf(st), Surface: s2})
+	wantRefusal(t, err, `carries board item "`+s1.Items[0].ID+`", which is not in this round's surface`)
+	// The decider reopens core and points it at round 2's item.
+	core.Surfaced = id2
+	full = mustMerge(t, c, &Triage{Format: triageFormat, Reopen: []string{"core"}, Items: []Item{util, core}})
+	mustRender(t, st, RenderInput{Triage: full, Scouts: scoutsOf(st), Surface: s2})
+}
+
+func Test_carry_keeps_a_board_link_at_the_same_head(t *testing.T) {
+	b := basicStack(t)
+	_, scouts := b.triage()
+	s := boardRound(t, b.st, t.TempDir(), boardItem("hermeticity-1-1", "hermeticity", "a finding", TierGlance, b.coreAdded))
+	core := item("core", TierGlance, b.coreAdded)
+	core.Surfaced = s.Items[0].ID
+	tr, _ := b.triage(item("util", TierScrutinize, b.utilAdded), core)
+	dir := keepBriefRound(t, b.st, tr, scouts, nil)
+	c := carryFrom(t, b.st, dir, s)
+	if it := carriedIDs(c)["core"]; it.Surfaced != s.Items[0].ID || len(c.Layers[0].OpenBoardItems) != 0 || len(c.BoardLinksDropped) != 0 {
+		t.Fatalf("core %+v, open %v, dropped %v: the same head's surface is the same finding", it, c.Layers[0].OpenBoardItems, c.BoardLinksDropped)
+	}
+	mustRender(t, b.st, RenderInput{Triage: mustMerge(t, c, emptyTriage()), Scouts: scouts, Surface: s})
+}
+
+// A state directory from before ids were qualified holds bare ids: they
+// match nothing, even at the same head.
+func Test_carry_never_matches_an_unqualified_board_id(t *testing.T) {
 	b := basicStack(t)
 	_, scouts := b.triage()
 	core := item("core", TierGlance, b.coreAdded)
-	core.Surfaced = "hermeticity-1"
+	core.Surfaced = "hermeticity-1-1"
 	tr, _ := b.triage(item("util", TierScrutinize, b.utilAdded), core)
 	dir := keepBriefRound(t, b.st, tr, scouts, nil)
-	c := carryFrom(t, b.st, dir, &Surface{Format: surfaceFormat, Items: []SurfaceItem{{ID: "hermeticity-2", Agent: "hermeticity", Layer: 1, Tier: TierGlance, Claim: "x", Ranges: []RangeRef{b.coreAdded}}}})
-	if n := notCarried(c, "core"); n == nil || !strings.Contains(n.Why[0], `board item "hermeticity-1", which is not in this round's surface`) {
-		t.Fatalf("core: %+v", n)
+	s := boardRound(t, b.st, t.TempDir(), boardItem("hermeticity-1-1", "hermeticity", "a finding", TierGlance, b.coreAdded))
+	c := carryFrom(t, b.st, dir, s)
+	if it, ok := carriedIDs(c)["core"]; !ok || it.Surfaced != "" || len(c.BoardLinksDropped) != 1 {
+		t.Fatalf("core %+v, dropped %v: carried without the bare link", it, c.BoardLinksDropped)
 	}
-	if got := c.Layers[0].OpenBoardItems; len(got) != 1 || got[0] != "hermeticity-2" {
-		t.Fatalf("open board items %v", got)
+	if open := c.Layers[0].OpenBoardItems; len(open) != 1 || open[0] != s.Items[0].ID {
+		t.Fatalf("open board items %v", open)
 	}
+	_, err := render(t, b.st, RenderInput{Triage: tr, Scouts: scouts, Surface: s})
+	wantRefusal(t, err, `carries board item "hermeticity-1-1", which is not in this round's surface`)
+}
+
+func Test_surface_reads_each_layer_at_its_pinned_head(t *testing.T) {
+	b := basicStack(t)
+	sdir := t.TempDir()
+	d := b.st.Layers[0]
+	// An earlier round's file, at another head, is never read.
+	if err := writeJSON(surfaceFile(sdir, d.PR, "0123456789abcdef"), &Surface{Format: surfaceFormat, Items: []SurfaceItem{boardItem("x", "hermeticity", "old", TierGlance, b.coreAdded)}}); err != nil {
+		t.Fatal(err)
+	}
+	s, missing, err := b.st.LoadSurface(sdir)
+	if err != nil || len(s.Items) != 0 || len(missing) != 1 || missing[0] != "#1 at "+short(d.Head) {
+		t.Fatalf("surface %+v, missing %v, err %v: no file at the pinned head", s, missing, err)
+	}
+
+	// Two agents with one id in a round: refused, not merged into one.
+	write := func(items ...SurfaceItem) error {
+		if err := writeJSON(surfaceFile(sdir, d.PR, d.Head), &Surface{Format: surfaceFormat, Items: items}); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := b.st.LoadSurface(sdir)
+		return err
+	}
+	if err := write(boardItem("1", "hermeticity", "a", TierGlance, b.coreAdded), boardItem("1", "code-quality", "b", TierGlance, b.utilAdded)); err == nil || !strings.Contains(err.Error(), `id "1" is used twice`) {
+		t.Fatalf("err %v, want the reused id refused", err)
+	}
+	other := boardItem("hermeticity-2-1", "hermeticity", "a", TierGlance, b.coreAdded)
+	other.Layer = 2
+	if err := write(other); err == nil || !strings.Contains(err.Error(), `says layer #2, in #1's file`) {
+		t.Fatalf("err %v, want an item of another layer refused", err)
+	}
+	if err := write(boardItem("hermeticity-1-1", "hermeticity", "a", TierGlance, b.coreAdded), boardItem("code-quality-1-1", "code-quality", "b", TierGlance, b.utilAdded)); err != nil {
+		t.Fatal(err)
+	}
+
+	// A surface not built by `brief surface` (bare ids) is refused.
+	core := item("core", TierGlance, b.coreAdded)
+	core.Surfaced = "hermeticity-1-1"
+	tr, scouts := b.triage(item("util", TierScrutinize, b.utilAdded), core)
+	bare := &Surface{Format: surfaceFormat, Items: []SurfaceItem{boardItem("hermeticity-1-1", "hermeticity", "a", TierGlance, b.coreAdded)}}
+	_, err = render(t, b.st, RenderInput{Triage: tr, Scouts: scouts, Surface: bare})
+	wantRefusal(t, err, `board item "hermeticity-1-1" is not qualified with #1's pinned head`)
 }
