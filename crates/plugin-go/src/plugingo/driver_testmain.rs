@@ -64,6 +64,9 @@ struct GoTestmainDef {
 ///   (D16's `-test.run` guard). Retired: it shipped with two outputs.
 /// - 3: the guard covers `-test.bench` too, matched against the benchmarks
 ///   (D16's bench guard).
+/// - 4: the check runs after the run: each entry marks that `testing` called
+///   it, and the flags are read as `testing` parsed them, in place of a guard
+///   that predicted the selection from `os.Args` before `MainStart`.
 ///
 /// A version that reached any release, a PR pre-release included, is never
 /// reused for different bytes: a cache that heph filled serves them.
@@ -72,7 +75,7 @@ struct GoTestmainDef {
 /// shipped (version, output digest) rows, and `go_testmain_format_golden`
 /// requires this value to be its last row with today's digest: changing the
 /// output fails that test until a bump appends a row.
-pub(crate) const GO_TESTMAIN_FORMAT_VERSION: u32 = 3;
+pub(crate) const GO_TESTMAIN_FORMAT_VERSION: u32 = 4;
 
 impl Hash for GoTestmainDef {
     fn hash<H: Hasher>(&self, state: &mut H) {

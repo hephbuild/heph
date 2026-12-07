@@ -673,17 +673,22 @@ async fn plugin_go_test_run_checks_its_filter_beside_a_bench_flag() -> anyhow::R
     let ws = make_workspace(fixture("attached")?)?;
     let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
 
-    // A test that is gone fails, though `-test.bench .` matches a benchmark.
+    // A test that is gone fails, though `-test.bench .` matches a benchmark:
+    // the benchmarks run, no test does, and the run fails.
     let out = out_dir(tmp.path(), "gone")?;
     let exit = invoke_args(
         &ws,
         addr("two", "test_run", &[("test", "TestGone"), ("v", "host")]),
-        &["-test.bench", "."],
+        &["-test.bench", ".", "-test.benchtime", "1x"],
         &[(TEST_OUT, &out)],
     )
     .await?;
     assert_eq!(exit, Exit::Code(1));
-    assert_eq!(ran(&out), Vec::<String>::new(), "nothing ran");
+    let recorded = ran(&out);
+    assert!(
+        recorded.iter().all(|name| name.starts_with("Benchmark")),
+        "no test ran: {recorded:?}"
+    );
 
     // `pre` has no benchmark: the test still runs, and passes.
     let no_wrap = Path::new("");
@@ -1173,9 +1178,17 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         (&["-test.run", "^BenchmarkB$"], "^BenchmarkB$"),
         // The space is rewritten to `_` as testing does; no test is `Test_A`.
         (&["-test.run", "Test A"], "Test A"),
-        // `-test.run` is checked whatever `-test.bench` says.
+        // `-test.run` is checked whatever `-test.bench` says: the benchmarks
+        // run, and the run still fails.
         (
-            &["-test.run", "^TestGone$", "-test.bench", "."],
+            &[
+                "-test.run",
+                "^TestGone$",
+                "-test.bench",
+                ".",
+                "-test.benchtime",
+                "1x",
+            ],
             "^TestGone$",
         ),
         // The wrap the test families use: inside the group a `/` is not a
@@ -1294,6 +1307,10 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         &["-test.run", "^TestA$", "--", "-test.run", "^TestGone$"],
         // ... and at the first argument that is not a flag.
         &["-test.run", "^TestA$", "positional", "-test.run=^TestGone$"],
+        // A `-test.skip` is not checked: one that skips every test the filter
+        // matched leaves nothing run, and the filter is not stale.
+        &["-test.run", "^TestA$", "-test.skip", "^TestA$"],
+        &["-test.run", "^TestA$|^TestB$", "-test.skip", "TestA|TestB"],
     ] {
         let out = run(&bin, args)?;
         assert_eq!(out.code, Some(0), "{args:?}: {}{}", out.stdout, out.stderr);
@@ -1309,6 +1326,129 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         "testing reports the pattern: {}",
         out.stderr
     );
+    Ok(())
+}
+
+/// Writes a package `name` into the fixture copy at `dir`: a one-line
+/// `name.go`, and `test_go` as its `name_test.go`.
+fn write_package(dir: &Path, name: &str, test_go: &str) -> anyhow::Result<()> {
+    let pkg = dir.join(name);
+    std::fs::create_dir_all(&pkg).with_context(|| format!("create {name}"))?;
+    std::fs::write(pkg.join(format!("{name}.go")), format!("package {name}\n"))
+        .with_context(|| format!("write {name}.go"))?;
+    std::fs::write(pkg.join(format!("{name}_test.go")), test_go)
+        .with_context(|| format!("write {name}_test.go"))?;
+    Ok(())
+}
+
+/// Builds `addr`'s test binary and copies it into `dir`.
+async fn test_binary(ws: &htestkit::Workspace, addr: &str, dir: &Path) -> anyhow::Result<PathBuf> {
+    let result = ws.run(addr).await?;
+    extract_test_binary(&result, dir)
+}
+
+// D16 with a `TestMain`: the check runs once it returns, on the code `m.Run()`
+// left. One that calls `os.Exit(m.Run())` itself exits before the check, so
+// its package keeps Go's behaviour, and a filter that matches nothing passes:
+// the gap the user accepted, pinned here so a change to it is deliberate.
+#[tokio::test]
+async fn plugin_go_testmain_checks_after_a_test_main_returns() -> anyhow::Result<()> {
+    require_go!();
+    let dir = fixture("attached")?;
+    write_package(
+        dir.path(),
+        "mainret",
+        "package mainret\n\n\
+         import \"testing\"\n\n\
+         func TestMain(m *testing.M) {\n\
+         \tif code := m.Run(); code != 0 {\n\
+         \t\tprintln(\"mainret: failed\")\n\
+         \t}\n\
+         }\n\n\
+         func TestA(t *testing.T) {}\n",
+    )?;
+    write_package(
+        dir.path(),
+        "mainexit",
+        "package mainexit\n\n\
+         import (\n\t\"os\"\n\t\"testing\"\n)\n\n\
+         func TestMain(m *testing.M) { os.Exit(m.Run()) }\n\n\
+         func TestA(t *testing.T) {}\n",
+    )?;
+    let ws = make_workspace(dir)?;
+    let tmp = tempfile::tempdir().context("tempdir for the test binaries")?;
+
+    let ret_dir = out_dir(tmp.path(), "mainret")?;
+    let ret = test_binary(&ws, "//mainret:build_test@v=host", &ret_dir).await?;
+    let out = run(&ret, &["-test.run", "^TestA$"])?;
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    let out = run(&ret, &["-test.run", "^TestGone$"])?;
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains(
+            "heph: -test.run \"^TestGone$\" matched no test in example.com/attached/mainret; \
+             heph inspect file <file> lists its tests"
+        ),
+        "{}",
+        out.stderr
+    );
+
+    let exit_dir = out_dir(tmp.path(), "mainexit")?;
+    let exit = test_binary(&ws, "//mainexit:build_test@v=host", &exit_dir).await?;
+    for args in [&["-test.run", "^TestA$"][..], &["-test.run", "^TestGone$"]] {
+        let out = run(&exit, args)?;
+        assert_eq!(out.code, Some(0), "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(!out.stderr.contains("heph:"), "{args:?}: {}", out.stderr);
+    }
+    Ok(())
+}
+
+// D16's marks are written by tests that run in parallel and read once the
+// run is over: under the race detector, neither is a race, whether the filter
+// matches (exit 0) or not (exit 1, the check's message and no race report).
+#[tokio::test]
+async fn plugin_go_testmain_marks_are_race_free() -> anyhow::Result<()> {
+    require_go!();
+    let dir = fixture("attached")?;
+    let mut test_go = String::from("package par\n\nimport \"testing\"\n");
+    for i in 0..8 {
+        test_go.push_str(&format!(
+            "\nfunc TestP{i}(t *testing.T) {{\n\
+             \tt.Parallel()\n\
+             \tt.Run(\"sub\", func(t *testing.T) {{ t.Parallel() }})\n\
+             }}\n"
+        ));
+    }
+    write_package(dir.path(), "par", &test_go)?;
+    let ws = make_workspace(dir)?;
+    let tmp = tempfile::tempdir().context("tempdir for the test binary")?;
+    let bin = test_binary(&ws, "//par:build_test@race=1,v=host", tmp.path()).await?;
+
+    for (args, code) in [
+        (&["-test.parallel", "8"][..], 0),
+        (&["-test.run", "^TestP", "-test.parallel", "8"], 0),
+        (&["-test.run", "^TestGone$", "-test.parallel", "8"], 1),
+    ] {
+        let out = run(&bin, args)?;
+        assert_eq!(
+            out.code,
+            Some(code),
+            "{args:?}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        let all = format!("{}{}", out.stdout, out.stderr);
+        assert!(!all.contains("DATA RACE"), "{args:?}: {all}");
+        if code == 1 {
+            assert!(
+                out.stderr.contains(
+                    "heph: -test.run \"^TestGone$\" matched no test in example.com/attached/par"
+                ),
+                "{args:?}: {}",
+                out.stderr
+            );
+        }
+    }
     Ok(())
 }
 

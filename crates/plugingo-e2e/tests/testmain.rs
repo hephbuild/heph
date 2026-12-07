@@ -7,11 +7,12 @@
 //! **pinned** Go SDK.
 //!
 //! The generated runner has two shapes (see `plugingo::gen_testmain`). Without a
-//! `TestMain` it ends in `os.Exit(m.Run())` — plain API, safe across releases.
-//! *With* one it calls `TestMain(m)` and then digs the status out by reflection:
+//! `TestMain` it ends in `hephExit(m.Run(), …)` — plain API, safe across
+//! releases. *With* one it calls `TestMain(m)` and then digs the status out by
+//! reflection:
 //!
 //! ```go
-//! os.Exit(int(reflect.ValueOf(m).Elem().FieldByName("exitCode").Int()))
+//! hephExit(int(reflect.ValueOf(m).Elem().FieldByName("exitCode").Int()), …)
 //! ```
 //!
 //! `exitCode` is an **unexported field of `testing.M`** — not API, and nothing

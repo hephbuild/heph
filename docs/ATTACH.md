@@ -516,9 +516,25 @@ heph: -test.bench "<pattern>" matched no benchmark in <import path>; heph inspec
 So `heph run //pkg:test_run@test=TestA -- -test.bench .` runs `TestA` in a
 package with no benchmark and fails when `TestA` is gone, while `-test.run
 '^$' -test.bench .` fails in a package with no benchmark. A `-test.bench`
-without `-test.run '^$'` is never checked. Both guards match a pattern as
-`testing` does: its top-level element against the top-level names, so a
-bare `-test.bench 'BenchmarkA/sub'` passes when `BenchmarkA` exists.
+without `-test.run '^$'` is never checked.
+
+`testing` does the matching; the check runs after it, on a run that passed.
+Each test, example, fuzz target and benchmark in the generated testmain
+marks that `testing` called it, and once the run is over the testmain reads
+the flags as `testing` parsed them. A failure is "nothing of that kind ran",
+so the check agrees with `testing` on everything a pattern can do: a bare
+`-test.bench 'BenchmarkA/sub'` passes when `BenchmarkA` exists, since
+`testing` runs `BenchmarkA` to look for `sub`. The run happens first, so on a
+`-test.run` that matches nothing the benchmarks a `-test.bench` beside it
+selects still run before the exit 1. No check is made under `-test.list` or
+`-test.fuzz`, which pick their own targets, or under `-test.skip`, which can
+leave nothing to run on purpose.
+
+With a `TestMain`, the check runs once it returns, on the code `m.Run()`
+left. **A `TestMain` that calls `os.Exit(m.Run())` itself exits before the
+check**, so its package keeps Go's behaviour: a filter that matches nothing
+passes. Return from `TestMain` instead (Go exits with `m.Run()`'s code
+either way) to get the check.
 
 **The pattern** that finds a test function is
 `^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)`, a line

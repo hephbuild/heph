@@ -4127,7 +4127,16 @@ impl ProviderInner {
 
 /// The packages a generated testmain.go imports, besides the package under
 /// test: the roots of a testmain lib's direct libs, and part of a test link's.
-const TESTMAIN_IMPORTS: [&str; 4] = ["os", "reflect", "testing", "testing/internal/testdeps"];
+/// `gen_testmain`'s `testmain_imports_are_in_the_importcfg` holds the
+/// generator to it.
+pub(crate) const TESTMAIN_IMPORTS: [&str; 6] = [
+    "flag",
+    "os",
+    "reflect",
+    "sync/atomic",
+    "testing",
+    "testing/internal/testdeps",
+];
 
 fn build_testmain_spec(
     addr: Addr,
