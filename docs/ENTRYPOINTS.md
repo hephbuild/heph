@@ -197,10 +197,12 @@ it would inherit without the flag too; `--raw` also drops the progress, and hold
 on a terminal as well.
 
 With no TUI, an `approval`-gated target in the closure is refused unless you pass
-`--auto-approve`. An entrypoint has no `--json` form: `heph run --json` of
-one is refused before it runs, since its output is the program's (see
-`docs/JSON_OUTPUT.md`). The exception is `--prepare`, which runs nothing and
-has a record of its own (below).
+`--auto-approve`. An entrypoint's stdout is the program's, so its JSON never
+goes there: `heph run --json` of one is refused before it runs (exit 2).
+`--json-out PATH` writes it to a file instead, beside the program's own
+output: a record for each dependency that failed, then the entrypoint's own,
+last (see `docs/JSON_OUTPUT.md`). `--prepare`, which runs nothing, has a
+record of its own (below).
 
 ### Giving a param: `--param`
 
@@ -264,6 +266,13 @@ the run exits:
 
 - **Exit 1, and the record is `failed` with a hint of kind
   `fresh_invocation_id`**: the ID is taken. Retry with a fresh ID.
+- **The file holds no entrypoint record**: heph failed before the run
+  reached the entrypoint (a config it cannot load, say). The file is empty,
+  or a `[` with no `]` when the run was stopped first. This is not
+  `fresh_invocation_id`: show the run's stderr rather than retrying with a
+  fresh ID. A usage error refused before the file is opened (an unknown flag,
+  an address that does not parse; exit 2) leaves `PATH` as it was, so give
+  each run a fresh path, or empty it before the run.
 - **The run exits before its endpoint's port is ready**: the port was taken,
   or the debugger failed to start. Retry with new ports (`--endpoint`) and a
   new ID.

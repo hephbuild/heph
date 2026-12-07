@@ -277,7 +277,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `credential_walk` | yes | on a failed culprit that needed a credential none of whose sources applies here: `{addr, sources, more}`, that credential's address and its chain's walk as `heph auth explain --json` reports it. `sources` is `[{index, source, chosen, skipped, hint}]` in chain order: `index` from 0, `source` as `heph auth status` names it (`env(TOKEN)`, a workspace path relative), `chosen` false on each (none applies), `skipped` why the source does not apply, `hint` what to do about it. At most 16 sources; `more` counts those left out, past 16 or shed to keep the record within its cap (`truncated` is then true), 0 when none were. The texts are facts a probe states (a variable's name, a path, a program), never a value, and their wording is not contract. Null on every other failure (a source that applied and then failed, a sign-in a human must run) and elsewhere. `error` then names the credential once and holds no walk |
 | `error_is_end` | yes | on a failed culprit: its `error` says how its process ended and nothing else (`exit status 1`; `exit_code` and `timed_out` hold that end, typed), so the text box leaves it out under a header that says it; false elsewhere. Known from where the error was made, never read from its words |
 | `error_without_end` | yes | on a failed culprit whose `error` says how its process ended beside other words (what a wrapper said: a remedy, a refused write-back): those words without the end, on one line, as the text box shows them under its header; null elsewhere. Its wording is not contract |
-| `outputs` | no | its output files, the set `--list-out` prints, narrowed by `--output`. Its tier is *free* (no spec, def or hash is added), but selecting it costs what `--list-out` does: a remote hit's outputs are downloaded, which the default fields never do. That is why it is not a default |
+| `outputs` | no | its output files, the set `--list-out` prints, narrowed by `--output`. Its tier is *free* (no spec, def or hash is added), but selecting it costs what `--list-out` does: a remote hit's outputs are downloaded, which the default fields never do. That is why it is not a default. Null on a record that is neither `ran` nor `cached`, and on an entrypoint's own record (it is never built) |
 | `hashin` | no (built) | its input hash |
 
 How the outcome is decided:
@@ -464,14 +464,26 @@ When the list cannot be printed whole for a reason of its own:
 terminal, so with `--json`, `--fields` or `--jq` they exit 2 at parse time.
 `--copy-out` and `--output` combine with it.
 
-`--json-out PATH` writes the same document to `PATH` instead: created or
-truncated before anything builds (a path that cannot be opened exits 2), and
-written as the run goes, compact, under the same rules (a list cut short has
-no `]`). stdout, stderr and the display are what they are without it, so it
-combines with `--shell`, `--cat-out`, `--list-out` and `--raw`, and the TUI
-stays on. `--fields` and `--jq` shape the file; `--json` with it exits 2.
-When the file cannot be written, the run's own failure keeps its exit and the
-write error is logged; otherwise the write error is the command's (exit 1).
+`--json-out PATH` writes the same document to `PATH` instead, as the run
+goes, one record per line, under the same rules (a list cut short has no
+`]`). `PATH` is opened like a shell's `>`: created, or truncated, before
+anything builds, so pointing it at a workspace file empties that file. A
+relative `PATH` is relative to heph's working directory, as `--copy-out`'s
+is, not to `HEPH_CWD`. A path that cannot be opened (a missing directory, a
+directory) exits 2. stdout, stderr and the display are what they are without
+it, so it combines with `--shell`, `--cat-out`, `--list-out` and `--raw`, and
+the TUI stays on. `--fields` and `--jq` shape the file; `--json` with it exits
+2. When the file cannot be written, the run's own failure keeps its exit and
+the write error is logged; otherwise the write error is the command's (exit
+1).
+
+A run that fails before its first record (a config heph cannot load, say)
+leaves the file empty, or holding a `[` with no `]` when the list had started.
+A client reads "no record, list not closed" as an early failure of heph's
+own, whatever the exit code says, and shows the run's stderr. A usage error
+refused before the file is opened (an unknown flag, an address that does not
+parse; exit 2) leaves `PATH` as it was: give each run a fresh path, or empty
+it first.
 
 An entrypoint (`entrypoint = True`) runs a program on your terminal, which
 owns stdout: `heph run <entrypoint> --json` is refused once the selector
@@ -483,8 +495,10 @@ for each dependency that failed, then the entrypoint's own record, last:
 otherwise (`exit_code`, `error` its end, `error_is_end`, `stage: "run"`) or
 heph failed to invoke it (a culprit record, `root` itself); `skipped` naming
 the failed dependency in `root`; `cancelled` when the run was stopped before
-the program exited. The list is closed unless the run was cancelled. The
-program's own stdout and stderr are untouched. `--prepare`, below, also has a
+the program exited. The entrypoint is never built, so its record's `outputs`
+is null, even when `--fields` names it. The list is closed unless the run was
+cancelled. A file with no entrypoint record is an early failure (above), not
+`fresh_invocation_id`. The program's own stdout and stderr are untouched. `--prepare`, below, also has a
 record.
 
 ### `heph run --prepare`
