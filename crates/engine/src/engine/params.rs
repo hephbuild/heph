@@ -51,6 +51,10 @@ pub enum ParamError {
         arg: String,
         /// The params the target declares, sorted.
         declared: Vec<ParamName>,
+        /// The provider whose `get` answered `addr`: whose target refused
+        /// the arg. A `Box<str>`, not a `String`, to keep the error within
+        /// `result_large_err`'s bound.
+        provider: Box<str>,
         /// The args its provider gives it, sorted: the provider's address
         /// args ([`Provider::address_args`]) and those the target is listed
         /// with, less any that is also a param.
@@ -175,20 +179,21 @@ impl fmt::Display for Names<'_> {
     }
 }
 
-/// Check `spec.addr`'s args against `meta`'s params and the provider's
-/// `address_args` (sorted), and substitute `${param:…}` into the config.
-/// `schema` is asked for the driver's schema only once a reference has been
-/// found.
+/// Check `spec.addr`'s args against `meta`'s params and the `address_args`
+/// (sorted) of `provider`, the provider whose `get` answered it, and
+/// substitute `${param:…}` into the config. `schema` is asked for the
+/// driver's schema only once a reference has been found.
 ///
 /// The args are checked for every target. Returns `spec` itself, untouched
 /// and uncopied, when `meta` declares no params.
 pub(crate) fn apply(
     mut spec: TargetSpec,
     meta: Option<&TargetMeta>,
+    provider: &str,
     address_args: &[Box<str>],
     schema: impl FnOnce(&str) -> Option<DriverSchema>,
 ) -> Result<TargetSpec, ParamError> {
-    check_args(&spec.addr, meta, address_args)?;
+    check_args(&spec.addr, meta, provider, address_args)?;
     let Some(meta) = meta.filter(|m| !m.params.is_empty()) else {
         return Ok(spec);
     };
@@ -249,6 +254,7 @@ pub(crate) fn apply(
 fn check_args(
     addr: &Addr,
     meta: Option<&TargetMeta>,
+    provider: &str,
     address_args: &[Box<str>],
 ) -> Result<(), ParamError> {
     for (k, v) in &addr.args {
@@ -266,7 +272,7 @@ fn check_args(
             .is_err()
             && !meta.is_some_and(|m| m.listed_args.contains(k.as_str()))
         {
-            return Err(undeclared_arg(addr, k, meta, address_args));
+            return Err(undeclared_arg(addr, k, meta, provider, address_args));
         }
     }
     Ok(())
@@ -277,6 +283,7 @@ fn undeclared_arg(
     addr: &Addr,
     arg: &str,
     meta: Option<&TargetMeta>,
+    provider: &str,
     address_args: &[Box<str>],
 ) -> ParamError {
     let declared: Vec<ParamName> = meta
@@ -298,6 +305,7 @@ fn undeclared_arg(
         addr: addr.clone(),
         arg: arg.to_owned(),
         declared,
+        provider: provider.into(),
         provider_args,
         required: meta.map(|m| m.unbound_params(addr)).unwrap_or_default(),
     }
@@ -553,8 +561,9 @@ pub(crate) fn refused(err: ParamError) -> anyhow::Error {
     anyhow::Error::new(err).context(d)
 }
 
-/// The arg of `addr` that `e` refuses, when `e` is the refusal of `addr`'s
-/// own args: the target that answers `addr` takes no such arg (a
+/// The arg of `addr` that `e` refuses, and the provider whose target refused
+/// it, when `e` is the refusal of `addr`'s own args: the target that answers
+/// `addr` takes no such arg (a
 /// [`ParamError::UndeclaredArg`] naming this same addr). A refusal naming
 /// another addr came from resolving something else, and is not this one.
 ///
@@ -562,9 +571,14 @@ pub(crate) fn refused(err: ParamError) -> anyhow::Error {
 /// (`skip_unresolvable`): a provider listing a name under args (plugin-go's
 /// `build@v=…`) that another provider's target answers first, declaring no
 /// such param.
-pub(crate) fn refused_arg<'e>(addr: &Addr, e: &'e anyhow::Error) -> Option<&'e str> {
+pub(crate) fn refused_arg<'e>(addr: &Addr, e: &'e anyhow::Error) -> Option<(&'e str, &'e str)> {
     match hcore::hmemoizer::downcast_chain_ref::<ParamError>(e)? {
-        ParamError::UndeclaredArg { addr: a, arg, .. } if a == addr => Some(arg),
+        ParamError::UndeclaredArg {
+            addr: a,
+            arg,
+            provider,
+            ..
+        } if a == addr => Some((arg, &**provider)),
         _ => None,
     }
 }
@@ -681,7 +695,7 @@ mod tests {
         meta: Option<&TargetMeta>,
         schema: impl FnOnce(&str) -> Option<DriverSchema>,
     ) -> Result<TargetSpec, ParamError> {
-        super::apply(spec, meta, &[], schema)
+        super::apply(spec, meta, "static", &[], schema)
     }
 
     fn s(v: &str) -> Value {
@@ -795,18 +809,20 @@ mod tests {
         .expect("listed args");
         let provider: &[Box<str>] = &["f".into()];
         for meta in [None, Some(&doc_only), Some(&listed)] {
-            let err = super::apply(spec("//p:t@goos=linux", &[]), meta, provider, schema)
+            let err = super::apply(spec("//p:t@goos=linux", &[]), meta, "go", provider, schema)
                 .err()
                 .expect("an arg on a target without params");
             match &err {
                 ParamError::UndeclaredArg {
                     arg,
                     declared,
+                    provider: answered_by,
                     provider_args,
                     required,
                     ..
                 } => {
                     assert_eq!(arg, "goos");
+                    assert_eq!(&**answered_by, "go");
                     assert!(declared.is_empty(), "{declared:?}");
                     assert!(required.is_empty(), "{required:?}");
                     let want: &[&str] = if meta.is_some_and(|m| !m.listed_args.is_empty()) {
@@ -818,11 +834,17 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
-            super::apply(spec("//p:t@f=x", &[]), meta, provider, schema)
+            super::apply(spec("//p:t@f=x", &[]), meta, "go", provider, schema)
                 .expect("the provider's own arg");
         }
-        super::apply(spec("//p:t@v=x", &[]), Some(&listed), provider, schema)
-            .expect("a listed arg");
+        super::apply(
+            spec("//p:t@v=x", &[]),
+            Some(&listed),
+            "go",
+            provider,
+            schema,
+        )
+        .expect("a listed arg");
 
         let err = apply(spec("//p:t@x=1", &[]), None, schema)
             .err()
@@ -926,11 +948,17 @@ mod tests {
         .meta
         .expect("params");
         for addr in ["//p:t@f=x", "//p:t@v=x,vp=y", "//p:t@f=a,port=2"] {
-            super::apply(spec(addr, &[]), Some(&listed), provider, schema).expect(addr);
+            super::apply(spec(addr, &[]), Some(&listed), "go", provider, schema).expect(addr);
         }
-        let err = super::apply(spec("//p:t@x=1", &[]), Some(&listed), provider, schema)
-            .err()
-            .expect("undeclared");
+        let err = super::apply(
+            spec("//p:t@x=1", &[]),
+            Some(&listed),
+            "go",
+            provider,
+            schema,
+        )
+        .err()
+        .expect("undeclared");
         match &err {
             ParamError::UndeclaredArg {
                 arg,

@@ -190,7 +190,11 @@ pub enum ListedFactMismatch {
     /// answers (`skip_unresolvable`); named outright, it fails.
     ArgsRefused {
         addr: Addr,
+        /// The provider whose `list` made the claim.
         provider: String,
+        /// The provider whose `get` answered the addr, and whose target
+        /// refused `arg`: `provider` itself, or another one asked first.
+        answered_by: String,
         arg: String,
     },
 }
@@ -233,16 +237,33 @@ impl fmt::Display for ListedFactMismatch {
                  facts equal to what `{resolved_by}` resolves; {KILL_SWITCH_HINT}",
                 addr.format(),
             ),
+            // No `KILL_SWITCH_HINT`: the switch stops the walks trusting
+            // listed facts, but a listing whose target refuses its args is
+            // skipped on its `get` (`skip_unresolvable`) whether or not
+            // facts are trusted, so it would change nothing here.
             Self::ArgsRefused {
                 addr,
                 provider,
+                answered_by,
+                arg,
+            } if answered_by == provider => write!(
+                f,
+                "provider `{provider}` lists {}, but its own target takes no arg `{arg}`, so no \
+                 selection reaches it. Provider `{provider}` must not list it, or its target \
+                 must declare `{arg}` as a param",
+                addr.format(),
+            ),
+            Self::ArgsRefused {
+                addr,
+                provider,
+                answered_by,
                 arg,
             } => write!(
                 f,
-                "provider `{provider}` lists {}, but the target that answers it takes no arg \
-                 `{arg}`, so no selection reaches it. If another provider's target of the same \
-                 name answers it first, rename that target or declare `{arg}` as its param; \
-                 otherwise provider `{provider}` must not list it",
+                "provider `{provider}` lists {}, but provider `{answered_by}` answers it first, \
+                 and its target takes no arg `{arg}`, so no selection reaches it. Rename \
+                 `{answered_by}`'s target or declare `{arg}` as its param, or provider \
+                 `{provider}` must not list it",
                 addr.format(),
             ),
         }
@@ -354,11 +375,12 @@ impl Engine {
             let res = Arc::clone(&self).get_spec(Arc::clone(rs), addr).await;
             // Skipped by every selection, so said here: nothing else would.
             if let Err(e) = &res
-                && let Some(arg) = refused_arg(addr, e)
+                && let Some((arg, answered_by)) = refused_arg(addr, e)
             {
                 out.push(ListedFactMismatch::ArgsRefused {
                     addr: addr.clone(),
                     provider: provider.to_string(),
+                    answered_by: answered_by.to_owned(),
                     arg: arg.to_owned(),
                 });
                 continue;
@@ -469,20 +491,28 @@ mod tests {
     }
 
     /// What `heph validate` prints for a listing selections skip because its
-    /// target refuses its args, pinned: it names the arg and both ways out.
+    /// target refuses its args, pinned: it names the arg, the provider whose
+    /// target answers it, and the ways out — for another provider's target,
+    /// and for the lister's own.
     #[test]
     fn args_refused_display() {
-        let m = ListedFactMismatch::ArgsRefused {
+        let refused = |answered_by: &str| ListedFactMismatch::ArgsRefused {
             addr: hmodel::htaddr::parse_addr("//lib:build@v=host").expect("addr"),
             provider: "go".to_string(),
+            answered_by: answered_by.to_string(),
             arg: "v".to_string(),
         };
         assert_eq!(
-            m.to_string(),
-            "provider `go` lists //lib:build@v=host, but the target that answers it takes no \
-             arg `v`, so no selection reaches it. If another provider's target of the same name \
-             answers it first, rename that target or declare `v` as its param; otherwise \
-             provider `go` must not list it"
+            refused("buildfile").to_string(),
+            "provider `go` lists //lib:build@v=host, but provider `buildfile` answers it first, \
+             and its target takes no arg `v`, so no selection reaches it. Rename `buildfile`'s \
+             target or declare `v` as its param, or provider `go` must not list it"
+        );
+        assert_eq!(
+            refused("go").to_string(),
+            "provider `go` lists //lib:build@v=host, but its own target takes no arg `v`, so no \
+             selection reaches it. Provider `go` must not list it, or its target must declare \
+             `v` as a param"
         );
     }
 

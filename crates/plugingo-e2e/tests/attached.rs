@@ -540,8 +540,13 @@ async fn plugin_go_declares_use_cases() -> anyhow::Result<()> {
             ListedFactMismatch::ArgsRefused {
                 addr,
                 provider,
+                answered_by,
                 arg,
-            } if addr.name == "test_run" && provider == "go" && arg == "v" => {
+            } if addr.name == "test_run"
+                && provider == "go"
+                && answered_by == "buildfile"
+                && arg == "v" =>
+            {
                 reported.push(addr.format());
             }
             // Go's listing of the bare name, if it has one, is the user's.

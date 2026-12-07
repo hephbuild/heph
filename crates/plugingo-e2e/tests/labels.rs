@@ -332,10 +332,12 @@ async fn buildfile_target_shadowing_a_go_listing_is_selected_by_its_own_labels()
             ListedFactMismatch::ArgsRefused {
                 addr,
                 provider,
+                answered_by,
                 arg,
             } if addr.package.as_str() == "lib"
                 && addr.name == "build"
                 && provider == "go"
+                && answered_by == "buildfile"
                 && arg == "v" =>
             {
                 refused += 1;

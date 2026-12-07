@@ -8352,6 +8352,7 @@ impl Engine {
             let spec = crate::engine::params::apply(
                 spec,
                 meta.as_deref(),
+                &provider.name,
                 &provider.address_args,
                 |driver| {
                     let schema = self.drivers_by_name.get(driver).map(|d| d.driver.schema());

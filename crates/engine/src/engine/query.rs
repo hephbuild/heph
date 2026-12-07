@@ -2934,14 +2934,20 @@ mod tests {
                     ListedFactMismatch::ArgsRefused {
                         addr,
                         provider,
+                        answered_by,
                         arg,
-                    } => (addr.format(), provider.as_str(), arg.as_str()),
+                    } => (
+                        addr.format(),
+                        provider.as_str(),
+                        answered_by.as_str(),
+                        arg.as_str(),
+                    ),
                     other => panic!("{other:?}"),
                 })
                 .collect();
             assert_eq!(
                 reported,
-                [("//p:t@v=x".to_owned(), "faulty", "v")],
+                [("//p:t@v=x".to_owned(), "faulty", "faulty", "v")],
                 "facts listed: {}",
                 Arc::ptr_eq(engine, &listed)
             );
