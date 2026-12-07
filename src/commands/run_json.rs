@@ -218,7 +218,8 @@ pub struct RunEntry {
     /// `--output`). Selecting it costs what `--list-out` does: a remote
     /// hit's outputs are downloaded, which the default fields never do.
     /// Neither a spec, a def nor a hash is added, so its tier is `free`, and
-    /// the download is why it is not a default.
+    /// the download is why it is not a default. Null unless it ran or was
+    /// cached, and on an entrypoint's own record (it is never built).
     #[record(opt_in)]
     #[serde(serialize_with = "opt_paths")]
     pub outputs: Option<Vec<PathBuf>>,
@@ -1124,15 +1125,19 @@ pub struct Sources<'a> {
 
 impl Sources<'_> {
     /// The fields of `entry` that read something beyond the event, each only
-    /// when it is printed (I4).
-    async fn complete(&self, entry: &mut RunEntry) -> anyhow::Result<()> {
+    /// when it is printed (I4). `built` is false for an invocation's records
+    /// ([`collect_invocation`]): the only one that ends `ran` is the
+    /// entrypoint's own, which is never built, so it has no outputs to list
+    /// (`outputs` stays null) and reading them would refuse it.
+    async fn complete(&self, entry: &mut RunEntry, built: bool) -> anyhow::Result<()> {
         // A file's record has no target to read anything of (its failure
         // slot is PR 4's).
         let Some(addr) = entry.addr.clone() else {
             return Ok(());
         };
         let failed = entry.outcome == Outcome::Failed;
-        let wants_outputs = matches!(entry.outcome, Outcome::Ran | Outcome::Cached)
+        let wants_outputs = built
+            && matches!(entry.outcome, Outcome::Ran | Outcome::Cached)
             && self.out.wants(RunEntry::OUTPUTS);
         let wants_hashin = self.out.wants(RunEntry::HASHIN);
         if !(failed && self.out.wants(RunEntry::FAILURE)) && !wants_outputs && !wants_hashin {
@@ -1239,6 +1244,21 @@ impl<T> Collected<T> {
     }
 }
 
+/// The document's own error: the write error, else the field error. When
+/// both happened, the field error is logged rather than dropped.
+pub fn doc_error(
+    write_error: Option<anyhow::Error>,
+    field_error: Option<anyhow::Error>,
+) -> Option<anyhow::Error> {
+    match (write_error, field_error) {
+        (Some(w), Some(f)) => {
+            tracing::error!(error = %format!("{f:#}"), "reading a --json entry's fields");
+            Some(w)
+        }
+        (w, f) => w.or(f),
+    }
+}
+
 /// The command's result once `finalized` (what `finalize` made of the
 /// build, its failures already rendered) is known.
 ///
@@ -1257,14 +1277,7 @@ pub fn exit(
     if stopped {
         return Ok(());
     }
-    let doc = match (write_error, field_error) {
-        (Some(w), Some(f)) => {
-            tracing::error!(error = %format!("{f:#}"), "reading a --json entry's fields");
-            Some(w)
-        }
-        (w, f) => w.or(f),
-    };
-    let Some(doc) = doc else {
+    let Some(doc) = doc_error(write_error, field_error) else {
         return finalized;
     };
     match finalized {
@@ -1432,7 +1445,10 @@ async fn collect_with<T, W: Write>(
         }
         res
     };
-    let mut w = Written::default();
+    let mut w = Written {
+        built: !fold.invocation,
+        ..Written::default()
+    };
     let folding = async {
         let mut finished = false;
         loop {
@@ -1487,6 +1503,9 @@ async fn collect_with<T, W: Write>(
 /// What writing the entries has come to.
 #[derive(Default)]
 struct Written {
+    /// The records are of built targets, whose outputs can be read: false
+    /// for an invocation's ([`Sources::complete`]).
+    built: bool,
     stopped: bool,
     write_error: Option<anyhow::Error>,
     field_error: Option<anyhow::Error>,
@@ -1509,7 +1528,7 @@ impl Written {
         for mut entry in entries {
             // An entry whose fields cannot be read is not written, and the
             // list stays open (D10); the build goes on.
-            if let Err(e) = src.complete(&mut entry).await {
+            if let Err(e) = src.complete(&mut entry, self.built).await {
                 if self.field_error.is_none() {
                     self.field_error = Some(e);
                 }

@@ -94,7 +94,8 @@ Exit status:
   0    success (an entrypoint: its tool exited 0)
   1    any failure; an entrypoint's tool status is printed on stderr as
        `✗ //t · exit status: N` or `✗ //t · killed by signal N (NAME)`
-  2    a usage error (an unknown flag, `--json` of an entrypoint)
+  2    a usage error (an unknown flag, `--json` of an entrypoint, a
+       `--json-out` path that cannot be opened)
   130  cancelled: Ctrl-C, TERM or HUP reached heph itself
 
   `--raw` of an entrypoint exits as its tool did: its code, or its signal.
@@ -198,9 +199,9 @@ pub struct RunArgs {
     pub raw: bool,
     #[command(flatten)]
     pub out: output::JsonArgs<crate::commands::run_json::RunEntry>,
-    /// Write `--json`'s document to PATH instead of stdout; stdout and the display stay as without it
+    /// Write the machine-readable document (as --json prints it) to PATH; stdout, stderr and the TUI are unchanged
     ///
-    /// Created or truncated before anything builds (exit 2 when it cannot be). `--fields` and `--jq` shape it. The only JSON an entrypoint has: its own record, last. See docs/JSON_OUTPUT.md.
+    /// For an entrypoint, the file holds its dependencies' failures and its own record, last. Created or truncated before anything builds, relative to the working directory (exit 2 when it cannot be). `--fields` and `--jq` shape it. A run that fails before its first record leaves it empty, or a `[` with no `]`. See docs/JSON_OUTPUT.md.
     #[arg(
         long = "json-out",
         value_name = "PATH",
@@ -1140,11 +1141,11 @@ impl RunApp {
             });
         }
         let invoked = res?;
-        if close && let Err(e) = list.finish(&|| false) {
+        if close && let Err(e) = list.finish(&|| rs.ctoken().is_cancelled()) {
             write_error = Some(e);
         }
         let ended = end_invocation(&ctx, &rs, &shown, invoked).await;
-        run_json::invocation_exit(write_error.or(field_error), ended)
+        run_json::invocation_exit(run_json::doc_error(write_error, field_error), ended)
     }
 
     /// Run the entrypoint `addr` through `Engine::invoke`, the TUI paused
@@ -2003,9 +2004,17 @@ async fn execute_async(
     let (shell, m) = selection(&args, &base_pkg)?;
     let shell = shell_for_selection(shell, &m);
     // Opened (created, truncated) before anything builds: a path it cannot
-    // be is a usage error, exit 2.
+    // be is a usage error, exit 2. Relative to the process's cwd, as
+    // `--copy-out` is, not `HEPH_CWD`. On a blocking thread: opening a FIFO
+    // waits for its reader, which must not park a runtime worker.
     if let Some(path) = args.json_out.clone() {
-        args.out.write_to("--json-out", &path)?;
+        let mut out = std::mem::take(&mut args.out);
+        args.out = tokio::task::spawn_blocking(move || {
+            out.write_to("--json-out", &path)?;
+            anyhow::Ok(out)
+        })
+        .await
+        .context("opening --json-out")??;
     }
     let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
     bootstrap::cancel_on_term_and_hup(&shutdown);
