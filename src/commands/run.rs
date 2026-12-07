@@ -136,7 +136,7 @@ pub struct RunArgs {
     pub param: Vec<String>,
     /// Run the one entrypoint in the sandbox `id-<ID>` instead of a random one: `[a-z0-9_-]{1,64}`
     ///
-    /// A debugger's client names it to know the path before the run. An ID a live run holds is refused (exit 1). See docs/ENTRYPOINTS.md.
+    /// A debugger's client names it to know the path before the run. An ID a live run holds is refused (exit 1; under `--json-out`, a `failed` record a client retries with a fresh ID on). See docs/ENTRYPOINTS.md.
     #[arg(long = "invocation", value_name = "ID")]
     pub invocation: Option<crate::engine::InvocationId>,
     /// Bind an endpoint of the one entrypoint being run to a port (repeatable): `--endpoint debug=41234`
@@ -146,7 +146,7 @@ pub struct RunArgs {
     pub endpoint: Vec<EndpointPort>,
     /// Build what the run needs, print where it will put things, run nothing
     ///
-    /// Needs `--invocation`; `--json` for the machine-readable record. See docs/ENTRYPOINTS.md.
+    /// Needs `--invocation`; `--json` (or `--json-out PATH`, beside the text) for the machine-readable record. See docs/ENTRYPOINTS.md.
     #[arg(
         long = "prepare",
         requires = "invocation",
@@ -198,6 +198,16 @@ pub struct RunArgs {
     pub raw: bool,
     #[command(flatten)]
     pub out: output::JsonArgs<crate::commands::run_json::RunEntry>,
+    /// Write `--json`'s document to PATH instead of stdout; stdout and the display stay as without it
+    ///
+    /// Created or truncated before anything builds (exit 2 when it cannot be). `--fields` and `--jq` shape it. The only JSON an entrypoint has: its own record, last. See docs/JSON_OUTPUT.md.
+    #[arg(
+        long = "json-out",
+        value_name = "PATH",
+        conflicts_with = "json",
+        help_heading = "Output"
+    )]
+    pub json_out: Option<std::path::PathBuf>,
     /// Arguments for an entrypoint that declares `args = True`, after `--`: appended to its command, verbatim
     ///
     /// Exits 0, 1 for any failure (the program's status is printed), 130 when cancelled; under `--raw`, as the program did. See docs/ENTRYPOINTS.md.
@@ -1021,17 +1031,27 @@ impl RunApp {
         let out = &self.args.out;
         crate::commands::errors::finalize(ctx, &rs, res, None, |prepared| {
             let entry = run_json::PrepareEntry::new(addr, prepared, &root);
+            if out.on_stdout() {
+                entry.ensure_utf8()?;
+                return out.record_of(&entry, &output::never_cancelled);
+            }
+            // The text block on stdout; under `--json-out`, the record in
+            // the file as well.
             if out.enabled() {
                 entry.ensure_utf8()?;
-                out.record_of(&entry, &output::never_cancelled)
-            } else {
+            }
+            {
                 use std::io::Write as _;
                 let mut stdout = io::stdout().lock();
                 stdout
                     .write_all(entry.text().as_bytes())
                     .and_then(|()| stdout.flush())
-                    .context("printing --prepare's paths")
+                    .context("printing --prepare's paths")?;
             }
+            if out.enabled() {
+                out.record_of(&entry, &output::never_cancelled)?;
+            }
+            Ok(())
         })
         .await
         .map(|()| None)
@@ -1060,6 +1080,85 @@ impl RunApp {
         addr: crate::htaddr::Addr,
     ) -> anyhow::Result<Option<hcore::process::Exit>> {
         let shown = addr.format();
+        let invoked = self.invoke_tool(&ctx, &rs, addr).await?;
+        end_invocation(&ctx, &rs, &shown, invoked).await
+    }
+
+    /// [`invoke`](Self::invoke) under `--json-out`: the request's `events`
+    /// folded into the document as the run goes (a dependency that fails is
+    /// a culprit record, `selected: false`), then the entrypoint's own
+    /// record, last, read from how the invocation ended while the request's
+    /// failures are still there. Only then is the end rendered, as
+    /// [`invoke`](Self::invoke) does. The program's stdio is untouched.
+    async fn invoke_json(
+        self,
+        ctx: AppContext,
+        rs: Arc<crate::engine::request_state::RequestState>,
+        addr: crate::htaddr::Addr,
+        events: hcore::events::EventReceiver,
+        opts: &ResultOptions,
+    ) -> anyhow::Result<Option<hcore::process::Exit>> {
+        let shown = addr.format();
+        // `invoke_tool` takes `self`: the fold reads its own copies.
+        let engine = Arc::clone(&self.engine);
+        let out = self.args.out.clone();
+        let outputs = self.args.output_matcher();
+        let src = run_json::Sources {
+            engine: &engine,
+            rs: &rs,
+            out: &out,
+            outputs: &outputs,
+            opts,
+        };
+        let mut list = out.printer().start_list()?;
+        let run = {
+            let (ctx, rs) = (&ctx, &rs);
+            let addr = addr.clone();
+            async move { Box::pin(self.invoke_tool(ctx, rs, addr)).await }
+        };
+        let collected =
+            run_json::collect_invocation(run, &addr, events, ctx.event_sender(), &src, &mut list)
+                .await;
+        let run_json::Collected {
+            res,
+            events: mut rest,
+            mut write_error,
+            field_error,
+            ..
+        } = collected;
+        // Background work (cache uploads) still reports to the display.
+        if let Some(tx) = ctx.event_sender() {
+            tokio::spawn(async move {
+                while let Some(ev) = rest.recv().await {
+                    if tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let invoked = res?;
+        // Closed unless the invocation was cancelled or an entry is
+        // missing: the list is whole once the entrypoint's record is in.
+        if !invoked.is_cancelled()
+            && write_error.is_none()
+            && field_error.is_none()
+            && let Err(e) = list.finish(&|| false)
+        {
+            write_error = Some(e);
+        }
+        let ended = end_invocation(&ctx, &rs, &shown, invoked).await;
+        run_json::invocation_exit(write_error.or(field_error), ended)
+    }
+
+    /// Run the entrypoint `addr` through `Engine::invoke`, the TUI paused
+    /// for it: how it ended, not yet rendered ([`end_invocation`]).
+    async fn invoke_tool(
+        self,
+        ctx: &AppContext,
+        rs: &Arc<crate::engine::request_state::RequestState>,
+        addr: crate::htaddr::Addr,
+    ) -> anyhow::Result<run_json::Invoked> {
+        let shown = addr.format();
         self.label.set(format!("Invoking {shown}"));
         let engine = Arc::downgrade(&self.engine);
         let (relay, signals) = bootstrap::signal_relay(move || {
@@ -1081,7 +1180,7 @@ impl RunApp {
         let on_exit = crate::engine::driver::ToolExited::new({
             let held = Arc::clone(&held);
             let cancelled_at_exit = Arc::clone(&cancelled_at_exit);
-            let rs = Arc::clone(&rs);
+            let rs = Arc::clone(rs);
             move || {
                 _ = cancelled_at_exit.set(rs.ctoken().is_cancelled());
                 if let Some(guard) = held.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1215,39 +1314,52 @@ impl RunApp {
         if let Some(guard) = guard {
             hcore::shutdown::tool_exited(guard);
         }
-        match outcome {
-            Ok(InvokeOutcome::Exited(exit)) => {
-                // heph exits 1 or 130 for any unsuccessful end (U15, U19), so
-                // the tool's own status is said here, on stderr, once. The
-                // line's format is documented (ENTRYPOINTS.md): it is the only
-                // carrier of the tool's status.
-                if exit != hcore::process::Exit::Code(0) {
-                    tracing::error!("✗ {shown} · {}", exit.tool_end());
-                }
-                Ok(Some(exit))
+        Ok(run_json::Invoked { outcome, cancelled })
+    }
+}
+
+/// How an entrypoint's run ended ([`RunApp::invoke_tool`]), rendered, and
+/// handed out of the app: the tool's status (which `main` turns into 0, 1 or
+/// 130), [`InvokeFailed`] for heph's own failure after resolution, and an
+/// ordinary error before it.
+async fn end_invocation(
+    ctx: &AppContext,
+    rs: &Arc<crate::engine::request_state::RequestState>,
+    shown: &str,
+    invoked: run_json::Invoked,
+) -> anyhow::Result<Option<hcore::process::Exit>> {
+    let run_json::Invoked { outcome, cancelled } = invoked;
+    match outcome {
+        Ok(InvokeOutcome::Exited(exit)) => {
+            // heph exits 1 or 130 for any unsuccessful end (U15, U19), so
+            // the tool's own status is said here, on stderr, once. The
+            // line's format is documented (ENTRYPOINTS.md): it is the only
+            // carrier of the tool's status.
+            if exit != hcore::process::Exit::Code(0) {
+                tracing::error!("✗ {shown} · {}", exit.tool_end());
             }
-            Ok(InvokeOutcome::Failed(e)) => {
-                // A cancellation reaches here as the driver's bare
-                // "cancelled", not a `CancelledError`: the request's token is
-                // what says whether this was Ctrl-C.
-                let code = if cancelled { EXIT_CANCELLED } else { 1 };
-                let res: anyhow::Result<()> = Err(e);
-                let finalized =
-                    crate::commands::errors::finalize(&ctx, &rs, res, None, |_| Ok(())).await;
-                let error = match finalized {
-                    Err(error) => error,
-                    // `finalize` swallows only a `CancelledError`.
-                    Ok(()) => anyhow::anyhow!("cancelled"),
-                };
-                Err(InvokeFailed { code, error }.into())
-            }
-            Err(e) => {
-                let res: anyhow::Result<()> = Err(e);
-                crate::commands::errors::finalize(&ctx, &rs, res, None, |_| Ok(())).await?;
-                Ok(None)
-            }
-            Ok(other) => Err(anyhow::anyhow!("unknown invocation outcome {other:?}")),
+            Ok(Some(exit))
         }
+        Ok(InvokeOutcome::Failed(e)) => {
+            // A cancellation reaches here as the driver's bare
+            // "cancelled", not a `CancelledError`: the request's token is
+            // what says whether this was Ctrl-C.
+            let code = if cancelled { EXIT_CANCELLED } else { 1 };
+            let res: anyhow::Result<()> = Err(e);
+            let finalized = crate::commands::errors::finalize(ctx, rs, res, None, |_| Ok(())).await;
+            let error = match finalized {
+                Err(error) => error,
+                // `finalize` swallows only a `CancelledError`.
+                Ok(()) => anyhow::anyhow!("cancelled"),
+            };
+            Err(InvokeFailed { code, error }.into())
+        }
+        Err(e) => {
+            let res: anyhow::Result<()> = Err(e);
+            crate::commands::errors::finalize(ctx, rs, res, None, |_| Ok(())).await?;
+            Ok(None)
+        }
+        Ok(other) => Err(anyhow::anyhow!("unknown invocation outcome {other:?}")),
     }
 }
 
@@ -1473,20 +1585,26 @@ impl App for RunApp {
                 }
                 // Only known once the matcher resolved, but before anything
                 // executes: an entrypoint runs a program on the terminal, and
-                // has no entry to report. A usage error (exit 2), as clap's
-                // refusals of the flags are.
-                Ok(true) if json => {
+                // owns stdout. A usage error (exit 2), as clap's refusals of
+                // the flags are. Its record goes to a file (`--json-out`).
+                Ok(true) if self.args.out.on_stdout() => {
                     return Err(output::OutputError::Refused(format!(
-                        "{} is an entrypoint (`entrypoint = True`): it runs a program rather \
-                         than building, so it has no `--json` form; run it without `--json`, \
-                         `--fields` and `--jq`",
+                        "{} is an entrypoint (`entrypoint = True`): it runs a program on \
+                         stdout, so its JSON record cannot go there; pass `--json-out PATH` \
+                         instead of `--json` to have it written to a file",
                         addr.format()
                     ))
                     .into());
                 }
                 Ok(true) => {
                     let addr = addr.clone();
-                    let outcome = self.invoke(ctx, Arc::clone(&rs), addr).await;
+                    let outcome = match json_events {
+                        None => self.invoke(ctx, Arc::clone(&rs), addr).await,
+                        Some(events) => {
+                            Box::pin(self.invoke_json(ctx, Arc::clone(&rs), addr, events, &opts))
+                                .await
+                        }
+                    };
                     if let Some(check) = &shell_check {
                         // `Some(exit)` is a tool that ran: everything it
                         // depends on resolved, whatever its own status.
@@ -1870,7 +1988,7 @@ pub fn execute(
 }
 
 async fn execute_async(
-    args: RunArgs,
+    mut args: RunArgs,
     sink: LogSink,
     session: &Arc<SessionSlot>,
     global: GlobalOptions,
@@ -1887,10 +2005,17 @@ async fn execute_async(
     refuse_misplaced_tool_args(&args, &base_pkg)?;
     let (shell, m) = selection(&args, &base_pkg)?;
     let shell = shell_for_selection(shell, &m);
+    // Opened (created, truncated) before anything builds: a path it cannot
+    // be is a usage error, exit 2.
+    if let Some(path) = args.json_out.clone() {
+        args.out.write_to("--json-out", &path)?;
+    }
     let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
     bootstrap::cancel_on_term_and_hup(&shutdown);
     let raw = args.raw;
-    let json = args.out.enabled();
+    // The document on stdout keeps it to itself (I1); one sent to a file
+    // leaves the display as it was.
+    let json = args.out.on_stdout();
     let dashboard = args.dashboard.dashboard;
     let app = RunApp {
         args,
@@ -1904,7 +2029,8 @@ async fn execute_async(
         approval: tui::ApprovalCenter::new(),
         label: SharedLabel::new(String::new()),
     };
-    // Under `--json` stdout is the document's alone (I1): no TUI.
+    // Under `--json` stdout is the document's alone (I1): no TUI. Under
+    // `--json-out` the document is in a file, and the TUI stays.
     let interactive = tui::should_use_tui(global.no_tui || raw) && !json;
 
     // Stall watchdog. Registered before the run so it observes the whole stream.
@@ -2150,6 +2276,38 @@ mod tests {
         assert!(args.out.enabled());
         assert_eq!(args.output, ["bin"]);
         assert!(!parse(&["//p:t", "--output", "bin"]).out.enabled());
+
+        // `--json-out` sends the document to a file: not with `--json`,
+        // which sends it to stdout, but with every flag that wants stdout or
+        // the terminal, and with `--fields`/`--jq`, which shape the file.
+        let argv = ["run", "//p:t", "--json", "--json-out", "x"];
+        let err = Cli::try_parse_from(argv)
+            .err()
+            .expect("--json --json-out parsed");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
+        assert_eq!(err.exit_code(), 2);
+        for mode in [
+            &["--shell"][..],
+            &["--cat-out"],
+            &["--list-out"],
+            &["--raw"],
+            &["--fields", "addr"],
+            &["--jq", "."],
+            &["--invocation", "i", "--prepare"],
+        ] {
+            let mut argv = vec!["//p:t", "--json-out", "x"];
+            argv.extend(mode);
+            let args = parse(&argv);
+            assert_eq!(
+                args.json_out.as_deref(),
+                Some(std::path::Path::new("x")),
+                "{argv:?}"
+            );
+        }
     }
 
     /// Which flags read the selected targets' outputs, and so fetch a remote

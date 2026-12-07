@@ -258,18 +258,21 @@ and session: pick a fresh ID. A client uses a new one per session. The ID stays
 held until the sandbox is gone, including the teardown of a run that was
 cancelled, so a rerun at once can be refused for a moment.
 
-How a client tells the failures apart, and what it does about each:
+How a client tells the failures apart, and what it does about each. It passes
+`--json-out PATH` and reads the entrypoint's record, the file's last, once
+the run exits:
 
-- **Exit 1, with `is in use by a live invocation` on stderr**: the ID is
-  taken. Retry with a fresh ID.
+- **Exit 1, and the record is `failed` with a hint of kind
+  `fresh_invocation_id`**: the ID is taken. Retry with a fresh ID.
 - **The run exits before its endpoint's port is ready**: the port was taken,
   or the debugger failed to start. Retry with new ports (`--endpoint`) and a
   new ID.
 - After a few retries, stop and show the run's log (its stderr) to the user.
 
-`InvocationInUse` has no `--json` kind: the stderr text is the only signal,
-and it is not a contract either, so a client that cannot match it treats the
-exit like any other early one and retries with a fresh ID.
+The hint's kind is the contract; the stderr text and the record's `error` are
+not. A client without `--json-out` cannot tell `InvocationInUse` from another
+early exit, so it treats the exit like any other early one and retries with a
+fresh ID.
 
 What a killed heph left at `id-<ID>/` is removed by the ID's next run, before it
 starts. Anything else at that path, such as a symlink, a file or a directory
@@ -329,7 +332,8 @@ stderr, and the exit codes are `run`'s (0, 1, 130).
 `--prepare` requires `--invocation`. It is refused with a multi-target
 selection, with an unbound family, and with `--copy-out`. With `--json`, stdout
 holds one `PrepareEntry` record (see [`JSON_OUTPUT.md`](JSON_OUTPUT.md#heph-run---prepare)).
-Without it, stdout holds a short `key: value` block that is not a contract.
+Without it, stdout holds a short `key: value` block that is not a contract;
+with `--json-out PATH`, the block is on stdout and the record in `PATH`.
 The record names the invocation, the sandbox's workspace directory (a plain
 `<home>/sandbox/…` path on every platform), and for each declared endpoint its
 protocol, its address, a source map and the staged path of its `program`.
@@ -399,8 +403,11 @@ heph's exit status does not carry the tool's code or signal, except under
 `N` is the code, or the OS-local signal number; `NAME` is its name (`SIGINT`,
 `SIGTERM`, `SIGKILL`, …), and ` (NAME)` is left out for a signal with no common
 name. A log prefix (`ERROR `) may precede `✗`. A failure of heph's own prints
-its error instead of this line. Without `--raw` there is no machine-readable
-carrier besides it: `heph run --json` of an entrypoint is refused.
+its error instead of this line. Without `--raw`, the machine-readable carrier
+is `--json-out PATH`: the entrypoint's record there holds the tool's
+`exit_code` and its end as `error` (see
+[`JSON_OUTPUT.md`](JSON_OUTPUT.md#heph-run)). `heph run --json` of an
+entrypoint is refused (exit 2): the tool owns stdout.
 
 Before this release the tool's code passed through and a signal death was
 re-raised in every mode (`--raw` still does both), and heph's own failure after

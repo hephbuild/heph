@@ -41,6 +41,7 @@ mod gen_script;
 mod incomplete_cli;
 mod inspect_file_cli;
 mod json_cli;
+mod json_out_cli;
 mod json_print_gate;
 mod lint_gate;
 mod log_cmd;

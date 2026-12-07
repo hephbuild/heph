@@ -8,6 +8,7 @@ it as JSON, through three flags under the `Output` heading of its `--help`:
 | `--json` | prints the result as one JSON document on stdout, and nothing else there |
 | `--fields a,b` | picks the fields to print, and so what heph computes (implies `--json`) |
 | `--jq EXPR` | filters the document through a jq expression (implies `--json`) |
+| `--json-out PATH` | `heph run` only: writes the document to `PATH` instead of stdout, leaving stdout and the display as they are without it; `--fields` and `--jq` shape it, `--json` is refused with it (exit 2) |
 
 ```
 heph query -e '//...' --json
@@ -160,7 +161,7 @@ the document, inside heph: no `jq` needs to be installed.
 | the command's own | the document was printed; a command's exit code is the same with or without the flags (`auth status` is non-zero unless every row is `ok`, `tool codegen … --check` exits 1 on findings and still prints its record) |
 | 0 | `--fields help`; a reader closed the pipe; `inspect failure` of an existing target with no recorded failure, which prints `null` (its text form exits 1, the one command whose code differs) |
 | 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran; an exact address that does not exist, after `[]` or `null` (see "An address that does not exist" under Commands) |
-| 2 | an unknown `--fields` name, or an output flag on a command without JSON (or on a `run` of an entrypoint), all usage errors refused before anything runs |
+| 2 | an unknown `--fields` name, or an output flag on a command without JSON (or `--json`, `--fields` or `--jq` without `--json-out` on a `run` of an entrypoint), a `--json-out` path that cannot be opened, all usage errors refused before anything runs |
 | 130 | Ctrl-C stopped a running `--jq` filter, one that never produces included |
 
 Ctrl-C anywhere else (and SIGTERM or SIGHUP, where they cancel) is the
@@ -461,19 +462,39 @@ When the list cannot be printed whole for a reason of its own:
 
 `--shell`, `--cat-out`, `--list-out` and `--raw` all want stdout or the
 terminal, so with `--json`, `--fields` or `--jq` they exit 2 at parse time.
-`--copy-out` and `--output` combine with it. An entrypoint
-(`entrypoint = True`) runs a program on your terminal instead of building, so
-it has no entry to report: `heph run <entrypoint> --json` is refused once the
-selector resolves, before anything runs, naming the target. It is a usage
-error, exit 2, like the flags refused at parse time. The one exception is
-`--prepare`, below.
+`--copy-out` and `--output` combine with it.
+
+`--json-out PATH` writes the same document to `PATH` instead: created or
+truncated before anything builds (a path that cannot be opened exits 2), and
+written as the run goes, compact, under the same rules (a list cut short has
+no `]`). stdout, stderr and the display are what they are without it, so it
+combines with `--shell`, `--cat-out`, `--list-out` and `--raw`, and the TUI
+stays on. `--fields` and `--jq` shape the file; `--json` with it exits 2.
+When the file cannot be written, the run's own failure keeps its exit and the
+write error is logged; otherwise the write error is the command's (exit 1).
+
+An entrypoint (`entrypoint = True`) runs a program on your terminal, which
+owns stdout: `heph run <entrypoint> --json` is refused once the selector
+resolves, before anything runs, naming the target and `--json-out`. It is a
+usage error, exit 2, like the flags refused at parse time. Its JSON goes to a
+file: under `--json-out`, the list holds a `failed` record (`selected: false`)
+for each dependency that failed, then the entrypoint's own record, last:
+`ran` (`exit_code` 0) when its program exited 0; `failed` when it exited
+otherwise (`exit_code`, `error` its end, `error_is_end`, `stage: "run"`) or
+heph failed to invoke it (a culprit record, `root` itself); `skipped` naming
+the failed dependency in `root`; `cancelled` when the run was stopped before
+the program exited. The list is closed unless the run was cancelled. The
+program's own stdout and stderr are untouched. `--prepare`, below, also has a
+record.
 
 ### `heph run --prepare`
 
 `heph run <addr> --invocation <ID> --prepare --json` of an entrypoint builds
 what the run needs, invokes nothing, and prints one `PrepareEntry` record
 (`docs/ENTRYPOINTS.md`). Without `--json`, `--prepare` prints a short
-`key: value` block, which is not a contract. Every field is printed:
+`key: value` block, which is not a contract. With `--json-out PATH` instead
+of `--json`, the block is printed on stdout and the record written to `PATH`.
+Every field is printed:
 `--fields` names `run`'s own fields, so it is refused with `--prepare`
 (exit 2); `--jq` filters the record as usual.
 
@@ -504,9 +525,10 @@ A path that is not UTF-8 cannot be carried: `--prepare --json` then fails
 
 A failed `--prepare` exits 1, as a failed run does, and with `--json` writes
 nothing to stdout: there is no failure record. Its error text on stderr is
-not a contract. An invocation ID a live run holds (`InvocationInUse`) has no
-JSON kind either: the run started without `--prepare` exits 1 with the reason
-on stderr, which a client cannot tell from other failures by contract, so it
+not a contract. An invocation ID a live run holds (`InvocationInUse`) is
+refused when the run starts without `--prepare`: exit 1, and under
+`--json-out` the entrypoint's record is `failed`, carrying a hint of kind
+`fresh_invocation_id`. A client reads that kind, never the message, and
 retries with a fresh ID (see [`ENTRYPOINTS.md`](ENTRYPOINTS.md#naming-the-sandbox---invocation)).
 
 ### `heph validate`

@@ -9,7 +9,7 @@ belongs to:
 | `-j`, `--resource` | [RESOURCES.md](RESOURCES.md) |
 | `--no-scratch`, `tool clean --scratch`, `tool gc --scratch-*` | [SCRATCH.md](SCRATCH.md) |
 | `--keep-failed-sandboxes`, `tool gc --failure-max-age-days` | [FAILURE_OUTPUTS.md](FAILURE_OUTPUTS.md) |
-| `--json`, `--fields`, `--jq`, `query --candidates` | [JSON_OUTPUT.md](JSON_OUTPUT.md) |
+| `--json`, `--fields`, `--jq`, `run --json-out`, `query --candidates` | [JSON_OUTPUT.md](JSON_OUTPUT.md) |
 | `run --raw`, entrypoint `ARGS`, `--shell` on an entrypoint | [ENTRYPOINTS.md](ENTRYPOINTS.md) |
 | `tool build-lsp --explain` | [LSP.md](LSP.md) |
 | `-e`, `--dangerously-allow-all` | the query-language reference at the end of `heph run --help` |
@@ -22,7 +22,7 @@ The flags with no feature doc of their own are below.
 |---|---|
 | `0` | The command succeeded. |
 | `1` | Any failure: a target, heph's own error, a missing target, an entrypoint's tool that exited non-zero or was killed by a signal heph did not receive. |
-| `2` | A usage error: a flag or argument clap refused, or an output flag the command refuses (`--json` on an entrypoint run, `--fields`). |
+| `2` | A usage error: a flag or argument clap refused, or an output flag the command refuses (`--json` on an entrypoint run, `--fields`), or a `run --json-out` path that cannot be opened. |
 | `130` | The command was cancelled: Ctrl-C, TERM or HUP reached heph itself. |
 
 heph exits `130` only when heph itself received the signal. Three cases differ,

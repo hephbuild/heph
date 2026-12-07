@@ -502,6 +502,10 @@ struct Fold {
     /// Skipped records, written at request end.
     held: Vec<Held>,
     matched_complete: bool,
+    /// One entrypoint's run ([`collect_invocation`]): nothing is selected
+    /// but the entrypoint, whose record is written last, so a `Matched`
+    /// (the closure it builds announces its deps) selects nothing.
+    invocation: bool,
     /// A target ended `cancelled`: the run stopped it before it finished (a
     /// cancel, or `--fail-fast` after a failure), so the list is not whole
     /// however many records it has (RUN-24, JSON_OUTPUT.md).
@@ -625,6 +629,7 @@ impl Fold {
     /// Fold one event; the entries it completes, in order.
     fn on_event(&mut self, ev: &BuildEvent, culprits: &dyn Culprits) -> Vec<RunEntry> {
         match &ev.kind {
+            BuildEventKind::Matched { .. } if self.invocation => Vec::new(),
             BuildEventKind::Matched { addrs, complete } => {
                 let mut ready = Vec::new();
                 for addr in addrs {
@@ -961,6 +966,84 @@ impl Fold {
     fn whole(&self) -> bool {
         self.matched_complete && self.pending.is_empty() && !self.cut
     }
+
+    /// The entrypoint `addr`'s own record ([`collect_invocation`]): `ran`
+    /// when its tool exited 0; `failed` when it exited otherwise, or heph
+    /// failed to invoke it; `skipped` when a dependency failed (its culprit,
+    /// read from the request's failures, which its end has not taken yet);
+    /// `cancelled` when the run was stopped before the tool exited.
+    fn invocation_entry(&self, rs: &RequestState, addr: &Addr, invoked: &Invoked) -> RunEntry {
+        use crate::engine::InvokeOutcome;
+        use hcore::process::Exit;
+        let me = addr.format();
+        let mut entry = blank(Some(addr.clone()), Outcome::Failed);
+        entry.selected = true;
+        let e = match &invoked.outcome {
+            Ok(InvokeOutcome::Exited(Exit::Code(0))) => {
+                entry.outcome = Outcome::Ran;
+                entry.exit_code = Some(0);
+                return entry;
+            }
+            // The tool's own status: its end, said as the stderr line says it.
+            Ok(InvokeOutcome::Exited(exit)) => {
+                entry.exit_code = match *exit {
+                    Exit::Code(c) => Some(c),
+                    Exit::Signal(_) => None,
+                };
+                entry.error = Some(self.line(&exit.tool_end()));
+                entry.error_is_end = true;
+                entry.stage = Some(Stage::Run);
+                entry.root = Some(me.clone());
+                entry.path = Some(vec![me]);
+                return entry;
+            }
+            _ if invoked.is_cancelled() => {
+                entry.outcome = Outcome::Cancelled;
+                return entry;
+            }
+            Ok(InvokeOutcome::Failed(e)) | Err(e) => e,
+            Ok(other) => {
+                entry.error = Some(self.line(&format!("unknown invocation outcome {other:?}")));
+                entry.root = Some(me.clone());
+                entry.path = Some(vec![me]);
+                return entry;
+            }
+        };
+        let text = format!("{e:#}");
+        // Itself a recorded culprit: its record's facts.
+        if let Some(f) = rs.get_culprit_failure(&Culprit::Target(addr.clone())) {
+            entry.root = Some(me.clone());
+            entry.path = Some(vec![me]);
+            self.culprit_facts(&mut entry, Some(&f.record), Some(&text));
+            return entry;
+        }
+        // A dependency failed: skipped, naming its nearest culprit.
+        let failures = rs.failures_unpathed();
+        if let Some(first) = failures.first() {
+            entry.outcome = Outcome::Skipped;
+            let report = rs.skipped_report(failures.iter().map(|f| &**f), std::iter::once(addr));
+            match report.get(addr) {
+                Some(rec) => fill_skipped(&mut entry, rec),
+                // Not in the graph the pass walks: the first culprit.
+                None => {
+                    let of = first.addr.format();
+                    match first.culprit() {
+                        Culprit::File(f) => entry.root_file = Some(f.to_string()),
+                        Culprit::Target(_) => entry.root = Some(of.clone()),
+                    }
+                    entry.path = Some(if of == me { vec![me] } else { vec![me, of] });
+                    entry.more = Some(u64::try_from(failures.len() - 1).unwrap_or(u64::MAX));
+                }
+            }
+            return entry;
+        }
+        // heph's own failure to invoke it (an ID in use, a refused arg).
+        let rec = crate::engine::invocation_failure_record(rs, addr, e);
+        entry.root = Some(me);
+        entry.path = Some(rec.path.clone());
+        self.culprit_facts(&mut entry, Some(&rec), Some(&text));
+        entry
+    }
 }
 
 /// [`Fold::finish`]'s entries, in order: each skipped record's `path` is
@@ -986,18 +1069,7 @@ impl Iterator for Finish {
         self.paths += 1;
         let mut entry = h.entry;
         match addr.as_ref().and_then(|a| self.report.get(a)) {
-            Some(rec) => {
-                match rec.root {
-                    Culprit::Target(a) => entry.root = Some(a.format()),
-                    Culprit::File(f) => entry.root_file = Some(f.to_string()),
-                }
-                // Elided by the text's rule (U23): a skipped record's path
-                // can be as deep as the graph, once per skipped target.
-                let (head, hidden, tail) = crate::tui::failure_rows::path_elision(&rec.path);
-                entry.path = Some(head.iter().chain(tail).map(Addr::format).collect());
-                entry.path_elided = (hidden > 0).then(|| u64::try_from(hidden).unwrap_or(u64::MAX));
-                entry.more = Some(u64::try_from(rec.more).unwrap_or(u64::MAX));
-            }
+            Some(rec) => fill_skipped(&mut entry, rec),
             // Not in the graph the pass walks: what the end named.
             None => {
                 let me = entry.addr.as_ref().map(Addr::format).unwrap_or_default();
@@ -1023,6 +1095,21 @@ impl Iterator for Finish {
 }
 
 impl ExactSizeIterator for Finish {}
+
+/// A skipped record's `root` or `root_file`, `path` and `more`, from its
+/// line in the request-end pass.
+fn fill_skipped(entry: &mut RunEntry, rec: crate::engine::request_state::SkippedRecord) {
+    match rec.root {
+        Culprit::Target(a) => entry.root = Some(a.format()),
+        Culprit::File(f) => entry.root_file = Some(f.to_string()),
+    }
+    // Elided by the text's rule (U23): a skipped record's path can be as
+    // deep as the graph, once per skipped target.
+    let (head, hidden, tail) = crate::tui::failure_rows::path_elision(&rec.path);
+    entry.path = Some(head.iter().chain(tail).map(Addr::format).collect());
+    entry.path_elided = (hidden > 0).then(|| u64::try_from(hidden).unwrap_or(u64::MAX));
+    entry.more = Some(u64::try_from(rec.more).unwrap_or(u64::MAX));
+}
 
 /// What the fold needs to fill the fields an event does not carry.
 pub struct Sources<'a> {
@@ -1210,6 +1297,115 @@ pub fn exit(
 /// winds down and the fold keeps forwarding.
 pub async fn collect<T, W: Write>(
     run: impl Future<Output = anyhow::Result<T>>,
+    events: EventReceiver,
+    forward: Option<EventSender>,
+    src: &Sources<'_>,
+    list: &mut output::ListWriter<'_, RunEntry, W>,
+) -> Collected<T> {
+    let fold = Fold::new(
+        Redact::heph_home(&src.engine.home),
+        src.rs
+            .workspace_root()
+            .as_deref()
+            .map(WorkspaceRel::workspace)
+            .unwrap_or_default(),
+    );
+    collect_with(run, fold, |_, _| None, events, forward, src, list).await
+}
+
+/// How an entrypoint's run ended, before it is rendered: what
+/// [`collect_invocation`] reads its record from.
+#[derive(Debug)]
+pub struct Invoked {
+    /// What `Engine::invoke` returned.
+    pub outcome: anyhow::Result<crate::engine::InvokeOutcome>,
+    /// The request was cancelled as of the tool's exit (or of the run's
+    /// end, when no tool exited).
+    pub cancelled: bool,
+}
+
+impl Invoked {
+    /// It ended cancelled: a Ctrl-C (TERM, HUP) before the tool exited.
+    pub fn is_cancelled(&self) -> bool {
+        match &self.outcome {
+            Ok(crate::engine::InvokeOutcome::Exited(_)) => false,
+            Ok(crate::engine::InvokeOutcome::Failed(e)) | Err(e) => {
+                self.cancelled || crate::commands::errors::is_cancelled(e)
+            }
+            Ok(_) => self.cancelled,
+        }
+    }
+}
+
+/// [`collect`] for one entrypoint, `addr` (`run --json-out`): nothing is
+/// matched, so the fold starts with its matched set complete. A dependency
+/// that fails is written as a culprit, `selected: false`; every other
+/// dependency has no record. Once the run returned and every event is
+/// folded, the entrypoint's own record is written, last, from how it ended
+/// and the request's failures, which are still recorded: the run is the
+/// invocation only, rendering its end comes after.
+pub async fn collect_invocation<W: Write>(
+    run: impl Future<Output = anyhow::Result<Invoked>>,
+    addr: &Addr,
+    events: EventReceiver,
+    forward: Option<EventSender>,
+    src: &Sources<'_>,
+    list: &mut output::ListWriter<'_, RunEntry, W>,
+) -> Collected<Invoked> {
+    let mut fold = Fold::new(
+        Redact::heph_home(&src.engine.home),
+        src.rs
+            .workspace_root()
+            .as_deref()
+            .map(WorkspaceRel::workspace)
+            .unwrap_or_default(),
+    );
+    fold.matched_complete = true;
+    fold.invocation = true;
+    let start = std::time::Instant::now();
+    let last = |res: &anyhow::Result<Invoked>, fold: &Fold| {
+        let invoked = res.as_ref().ok()?;
+        let mut entry = fold.invocation_entry(src.rs, addr, invoked);
+        entry.duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some(entry)
+    };
+    collect_with(run, fold, last, events, forward, src, list).await
+}
+
+/// The document's own end under `--json-out` of an entrypoint, once `ended`
+/// (how the invocation ended, rendered) is known. A document that could not
+/// be written (`doc`) is the command's error when the tool succeeded or the
+/// run was cancelled; any other failure, the tool's own status included,
+/// keeps its exit, and the document's error is logged.
+pub fn invocation_exit(
+    doc: Option<anyhow::Error>,
+    ended: anyhow::Result<Option<hcore::process::Exit>>,
+) -> anyhow::Result<Option<hcore::process::Exit>> {
+    let Some(doc) = doc else {
+        return ended;
+    };
+    let keeps = match &ended {
+        Ok(Some(exit)) => *exit != hcore::process::Exit::Code(0),
+        // `None` is a cancellation `finalize` swallowed.
+        Ok(None) => false,
+        Err(e) => !e
+            .downcast_ref::<crate::commands::run::InvokeFailed>()
+            .is_some_and(|f| f.code == crate::commands::run::EXIT_CANCELLED),
+    };
+    if keeps {
+        tracing::error!(error = %format!("{doc:#}"), "writing the --json-out document");
+        ended
+    } else {
+        Err(doc)
+    }
+}
+
+/// [`collect`] over `fold`; `last` is the record written once the run
+/// returned and every event is folded, after the request-end records.
+async fn collect_with<T, W: Write>(
+    run: impl Future<Output = anyhow::Result<T>>,
+    mut fold: Fold,
+    last: impl FnOnce(&anyhow::Result<T>, &Fold) -> Option<RunEntry>,
     mut events: EventReceiver,
     forward: Option<EventSender>,
     src: &Sources<'_>,
@@ -1225,14 +1421,6 @@ pub async fn collect<T, W: Write>(
         }
         res
     };
-    let mut fold = Fold::new(
-        Redact::heph_home(&src.engine.home),
-        src.rs
-            .workspace_root()
-            .as_deref()
-            .map(WorkspaceRel::workspace)
-            .unwrap_or_default(),
-    );
     let mut w = Written::default();
     let folding = async {
         let mut finished = false;
@@ -1263,13 +1451,18 @@ pub async fn collect<T, W: Write>(
                 drop(tx.send(ev));
             }
         }
-        // Every event the run emitted is folded: what only the request's
-        // end can say (the skipped records' root, path and more).
-        if w.open() {
-            w.write(fold.finish(src.rs), src, list).await;
-        }
     };
     let (res, ()) = tokio::join!(run, folding);
+    // Every event the run emitted is folded: what only the request's end
+    // can say (the skipped records' root, path and more), then `last`.
+    if w.open() {
+        w.write(fold.finish(src.rs), src, list).await;
+    }
+    if w.open()
+        && let Some(entry) = last(&res, &fold)
+    {
+        w.write([entry], src, list).await;
+    }
     Collected {
         res,
         events,
