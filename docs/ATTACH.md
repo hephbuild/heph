@@ -487,10 +487,11 @@ with the workspace's Go toolchain (`//@heph/go/dlv/v1.27.2:dlv`), headless with
 binary is built with `-trimpath`, so the `relative` source-map entry maps its
 files (see "Source maps").
 
-**A test binary keeps its debug info.** Every Go test link takes the
-variant's `ldflags` less `-s` and `-w` (bare, or set to true), the flags that
-remove DWARF, so `test_debug` can run the same binary as `:test` under a
-variant that strips what it ships. A binary's link (`:build`) keeps them.
+**The binary delve runs keeps its debug info.** `test_debug` runs the
+variant's debug tree, whose test link takes the variant's `ldflags` less `-s`
+and `-w` (bare, or set to true), the flags that remove DWARF, so a variant
+that strips what it ships can still be debugged. Every other link, `:test`'s
+and a binary's (`:build`), takes the variant's `ldflags` as written.
 
 **A filter that matches no test fails.** The testmain heph generates exits 1
 with

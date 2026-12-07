@@ -6961,13 +6961,18 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     /// The host variant with `gcflags`.
     fn host_state_with_gcflags(gcflags: &[&str]) -> State {
+        host_state_with_flags("gcflags", gcflags)
+    }
+
+    /// A host variant whose `key` (`gcflags`, `ldflags`) is `flags`.
+    fn host_state_with_flags(key: &str, flags: &[&str]) -> State {
         let variant = Value::Map(HashMap::from([
             ("goos".to_string(), Value::String(current_goos())),
             ("goarch".to_string(), Value::String(current_goarch())),
             (
-                "gcflags".to_string(),
+                key.to_string(),
                 Value::List(
-                    gcflags
+                    flags
                         .iter()
                         .map(|f| Value::String((*f).to_string()))
                         .collect(),
@@ -7006,6 +7011,32 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 .unwrap();
             assert_eq!(config_strs(&plain.target_spec, "gcflags"), plain_want);
         }
+    }
+
+    /// Under a variant that strips (`-s -w`), only the debug tree's test link
+    /// drops the flags, so the binary delve runs keeps its DWARF. `:test`'s
+    /// link takes the variant's ldflags exactly as written, as it did before
+    /// the debug tree existed, so its key does not move.
+    #[tokio::test]
+    async fn only_the_debug_tree_test_link_keeps_dwarf_under_a_stripping_variant() {
+        require_go!();
+        let sandbox = copy_fixture("with_test");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let states = vec![host_state_with_flags(
+            "ldflags",
+            &["-s", "-w", "-X", "main.v=1"],
+        )];
+        let plain = provider_get_with_states(&p, make_addr("pkg", "build_test"), states.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            config_strs(&plain.target_spec, "flags"),
+            ["-s", "-w", "-X", "main.v=1"]
+        );
+        let debug = provider_get_with_states(&p, debug_addr("pkg", "build_test"), states)
+            .await
+            .unwrap();
+        assert_eq!(config_strs(&debug.target_spec, "flags"), ["-X", "main.v=1"]);
     }
 
     /// A spec as stable text: map keys sorted, the host's goos/goarch and the

@@ -27,10 +27,10 @@
 //! append). `goos`/`goarch` may be omitted when inherited. Cycles are rejected.
 
 use crate::plugingo::factors::{
-    BuildMode, Factors, VariantRef, debug_from_args, debug_gcflags, race_from_args,
+    BuildMode, Factors, VariantRef, debug_from_args, debug_gcflags, ldflags_keeping_dwarf,
+    race_from_args,
 };
 use crate::plugingo::pkg_analysis::path_in_prefix;
-use crate::plugingo::target_test::ldflags_keeping_dwarf;
 use anyhow::{Context, bail};
 use hcore::htvalue::{Value, parse_strings};
 use hmodel::htaddr::Addr;
