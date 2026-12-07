@@ -165,10 +165,11 @@ when it has any.
 `heph run --json` carries the refusal typed, as the record's `family_unbound`
 object (`missing`, `attach`), not as text.
 
-A selection skips a family it does not name outright: `//...`, a package, a
+A selection skips a family it does not name: `//...`, a package, a
 label or a query expression builds every other target, and the run's summary
-counts what it skipped (`1 family skipped`, `N families skipped`). Naming the family's address outright (`heph
-run //pkg:t`) is refused as above. `heph query` lists a family, and its
+counts what it skipped (`1 family skipped`, `N families skipped`). Naming the
+family's address (`heph run //pkg:t`, also with a label filter beside it) is
+refused as above. `heph query` lists a family, and its
 `--json` `deps` and `hashin` are null for one the address leaves unbound.
 
 ## `-D`, `--dashboard`

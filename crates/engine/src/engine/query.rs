@@ -973,13 +973,15 @@ impl Engine {
     /// for the same candidate — a cycle back through it, and under
     /// [`Discovery::KeepGoing`] a spec failure, recorded as a skip.
     ///
-    /// A family (I2) the matcher does not name outright is skipped, before
-    /// anything asks whether it is an entrypoint: on its listed `family`
-    /// fact (`listed_family`, from [`Engine::query_families`]) when known,
-    /// else on its spec's meta. A family named outright (`//p:t`, or one of
-    /// `//a //b`) is kept, and its build refuses it with `FamilyUnbound`. A
-    /// spec that does not resolve while only the family question asked for
-    /// it is kept too: its build reports the failure, as before.
+    /// A family (I2) the matcher does not name is skipped, before anything
+    /// asks whether it is an entrypoint: on its listed `family` fact
+    /// (`listed_family`, from [`Engine::query_families`]) when known, else
+    /// on its spec's meta. A family the matcher names (`//p:t`, one of
+    /// `//a //b`, or `//p:t` under an `and` with a label filter) is kept,
+    /// and its build refuses it with `FamilyUnbound` and the bind hint
+    /// rather than the selection running nothing. A spec that does not
+    /// resolve while only the family question asked for it is kept too: its
+    /// build reports the failure, as before.
     pub(crate) async fn confirm_match(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -988,24 +990,16 @@ impl Engine {
         addr: Addr,
         listed_family: Option<bool>,
     ) -> anyhow::Result<Confirmed> {
-        let skips_families = !names_outright(m, &addr);
-        if skips_families && listed_family == Some(true) {
+        // Named, so never dropped nor skipped as a family: its build refuses
+        // an unbound family.
+        if m.names_addr(&addr) {
+            return Ok(Confirmed::Selected(addr));
+        }
+        if listed_family == Some(true) {
             return Ok(Confirmed::Family(addr));
         }
-        let family_of = |spec: &EngineTargetSpec| {
-            skips_families && spec.meta.as_deref().is_some_and(TargetMeta::is_family)
-        };
-        if m.names_addr(&addr) {
-            // Named, so never dropped: only the family question (an `and`
-            // naming it, which does not name it outright) can need its spec.
-            if !skips_families || listed_family.is_some() {
-                return Ok(Confirmed::Selected(addr));
-            }
-            return Ok(match self.get_spec(rs, &addr).await {
-                Ok(spec) if family_of(&spec) => Confirmed::Family(addr),
-                Ok(_) | Err(_) => Confirmed::Selected(addr),
-            });
-        }
+        let family_of =
+            |spec: &EngineTargetSpec| spec.meta.as_deref().is_some_and(TargetMeta::is_family);
         if m.matches_addr(&addr) != MatchResult::MatchYes {
             return Ok(match self.resolve_existing(rs, gaps, &addr).await? {
                 Some(spec) if family_of(&spec) => Confirmed::Family(addr),
@@ -1136,15 +1130,6 @@ pub(crate) enum Confirmed {
     Dropped,
     /// A family the selection skips (I2), counted in its summary.
     Family(Addr),
-}
-
-/// Whether `m` names `addr` outright: an address, or an `or` of them.
-pub(crate) fn names_outright(m: &htmatcher::Matcher, addr: &Addr) -> bool {
-    match m {
-        htmatcher::Matcher::Addr(a) => a == addr,
-        htmatcher::Matcher::Or(ms) => ms.iter().any(|m| names_outright(m, addr)),
-        _ => false,
-    }
 }
 
 /// Drop a [`Engine::query`] candidate that cannot be resolved standalone.

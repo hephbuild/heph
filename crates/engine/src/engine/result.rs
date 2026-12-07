@@ -11,7 +11,7 @@ use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
     TargetSpec,
 };
-use crate::engine::query::{Candidate, FamilyListing, names_outright, reconcile_by_name};
+use crate::engine::query::{Candidate, FamilyListing, reconcile_by_name};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::spec::EngineTargetSpec;
 use async_recursion::async_recursion;
@@ -517,7 +517,7 @@ impl ProviderExecutor for EngineProviderExecutor {
             // sequence is folded in order into the consumer's def hash. No trust
             // marker joins the hash — the dep list already is in it.
             //
-            // A family (I2) the matcher does not name outright is no dep: it
+            // A family (I2) the matcher does not name is no dep: it
             // is skipped as every multi-target selection skips one, on its
             // listed `family` fact when that is trusted and known, else on its
             // spec's meta. Like a listed No, a listed `family: true` only
@@ -566,8 +566,7 @@ impl ProviderExecutor for EngineProviderExecutor {
                             } else {
                                 family_listing.unreconciled()
                             };
-                            let family =
-                                names_outright(m, &addr).then_some(false).or(listed_family);
+                            let family = m.names_addr(&addr).then_some(false).or(listed_family);
                             let family = match family {
                                 Some(family) => family,
                                 None => spec_is_family(&engine, &rs, &addr).await,
@@ -635,9 +634,9 @@ async fn resolved_match(
         .meta
         .as_deref()
         .is_some_and(hplugin::provider::TargetMeta::is_family);
-    // A family the matcher does not name outright is no dep (I2), whatever
-    // its spec matches.
-    if family && !names_outright(m, addr) {
+    // A family the matcher does not name is no dep (I2), whatever its spec
+    // matches; a named one is, and its build refuses it.
+    if family && !m.names_addr(addr) {
         tracing::debug!(addr = %addr.format(), "a family: skipped by a query target");
         return Ok(false);
     }

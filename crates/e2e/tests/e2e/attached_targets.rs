@@ -902,6 +902,37 @@ target(name = "plain", driver = "bash", run = "echo p > $OUT", out = "p.txt", la
     Ok(())
 }
 
+/// A family named by its address under an `and` (`heph run //p:fam` with a
+/// label filter) is refused with `FamilyUnbound`, as the bare address is,
+/// rather than skipped silently and the run doing nothing.
+#[tokio::test]
+async fn family_named_under_an_and_is_refused() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file("p", FAMILIES);
+    let e = &ws.engine;
+    let m = Matcher::And(vec![
+        Matcher::Addr(parse_addr("//p:fam")?),
+        Matcher::Label("ide".to_owned()),
+    ]);
+    let (res, _) = run_drain_events(e, &m).await;
+    let refused = match res {
+        Ok(b) => {
+            assert_eq!(b.families_skipped, 0, "skipped, not refused");
+            b.errors.into_iter().next().map(|(_, e)| e)
+        }
+        Err(e) => Some(e),
+    };
+    let err = refused.expect("refused");
+    let f = heph::engine::refusal::<FamilyUnbound>(&err)
+        .unwrap_or_else(|| panic!("not FamilyUnbound: {err:#}"));
+    assert_eq!(f.addr.format(), "//p:fam");
+    assert_eq!(
+        f.missing.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
+        ["test"]
+    );
+    Ok(())
+}
+
 /// A target whose every param has a default is not a family: a selection
 /// builds it with the defaults and skips nothing, and its bare address builds.
 #[tokio::test]
