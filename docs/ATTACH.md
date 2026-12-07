@@ -573,3 +573,40 @@ fails instead of running nothing and passing.
   family) runs in an invocation sandbox heph removes when it exits. A heph
   killed with SIGKILL cannot, and the sandbox stays until the same address
   runs again or `heph tool gc` sweeps it.
+
+## Upgrading
+
+The repository keeps no release notes file; these are the changes a
+workspace upgrading to strict address args and the Go no-match guard
+notices:
+
+- **`http_fetch` no longer fills `{arg}` in a url from the address.** A url
+  such as `…/tool_{goos}` used to take `goos` from `//p:tool@goos=linux`.
+  No driver reads an address's args any more (see "Params"), so the old
+  form breaks two ways: `//p:tool@goos=linux` is refused at `get` (`` `goos`
+  is not an arg of this target ``), and the bare `//p:tool` fetches the url
+  with `{goos}` in it, as written. Declare the arg as a param and read it as
+  `${param:<name>}`; `url` takes it, as it takes `${read://…}`:
+
+  ```python
+  target(name = "tool", driver = "http_fetch",
+      url = "https://example.com/v1/tool_${param:goos}_${param:goarch}",
+      params = {"goos": heph.core.param(), "goarch": heph.core.param()})
+  ```
+
+  Callers keep their addresses (`//p:tool@goos=linux,goarch=amd64`), and
+  the target keeps its def hash and its cache: the url substitutes to the
+  string the old form rendered. A param without a default is required, so
+  the bare address becomes a family a selection skips; give it
+  `heph.core.param(default = "…")` to keep the bare address buildable.
+- **Every Go test misses the cache once.** The generated testmain's format
+  went from version 1 to 3 (it now carries the no-match guard), and that
+  version is in the testmain's def hash, so the first build after upgrading
+  regenerates every package's testmain and reruns its tests.
+- **A Go test filter that matches nothing exits 1.** A `-test.run` that
+  matches none of the package's tests, and in bench mode a `-test.bench`
+  that matches none of its benchmarks (`bench_run`), fail with the message
+  in "A filter that matches no test fails" above, where they used to pass
+  having run nothing. A stale lens, a renamed test or a script that passed
+  a `-test.run` for a test that no longer exists goes red: fix the name, or
+  pass `-test.run '^$'` to run no test on purpose.
