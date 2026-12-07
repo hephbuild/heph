@@ -300,14 +300,14 @@ impl Lenses {
         let worker = Worker {
             state: Arc::clone(&self.state),
             file,
+            refresh: Arc::clone(&self.refresh),
             finished: false,
         };
         let engine = Arc::clone(&self.engine);
         let runtime = self.runtime.clone();
-        let refresh = Arc::clone(&self.refresh);
         let spawned = std::thread::Builder::new()
             .name("heph-lsp-lens".to_string())
-            .spawn(move || worker.run(&*engine, &runtime, &*refresh));
+            .spawn(move || worker.run(&*engine, &runtime));
         if let Err(error) = spawned {
             tracing::warn!(%error, "lsp: starting a lens worker failed");
         }
@@ -326,17 +326,21 @@ fn lock(state: &State) -> MutexGuard<'_, HashMap<String, Slot>> {
 /// Dropped before it finished (its resolution panicked, or its thread never
 /// started), it releases the slot: not running, and a text it was resolving
 /// answered with no rows, as a failed resolution is. Without it the slot
-/// stayed running forever and the file never got a lens again.
+/// stayed running forever and the file never got a lens again. It also pays
+/// a refresh a request was owed, as a finished run does: the client asks
+/// again and gets the stored answer, and a newer text left queued resolves
+/// on the next request instead of waiting for an edit nobody is making.
 struct Worker {
     state: Arc<State>,
     file: String,
+    refresh: Arc<dyn Fn() + Send + Sync>,
     finished: bool,
 }
 
 impl Worker {
     /// Resolve the file's wanted text until none is left, storing each
     /// answer, then refresh if a request was answered without it.
-    fn run(mut self, engine: &dyn LspEngine, runtime: &tokio::runtime::Handle, refresh: &dyn Fn()) {
+    fn run(mut self, engine: &dyn LspEngine, runtime: &tokio::runtime::Handle) {
         loop {
             let (text, generation) = {
                 let mut slots = lock(&self.state);
@@ -358,7 +362,7 @@ impl Worker {
                         self.finished = true;
                         drop(slots);
                         if owed {
-                            refresh();
+                            (self.refresh)();
                         }
                         return;
                     }
@@ -404,8 +408,10 @@ impl Drop for Worker {
             "lsp: a lens worker stopped before finishing: its resolution panicked, or its thread never started"
         );
         let mut slots = lock(&self.state);
+        let mut owed = false;
         if let Some(slot) = slots.get_mut(&self.file) {
             slot.running = false;
+            owed = std::mem::take(&mut slot.owed);
             if let Some((text, generation)) = slot.in_flight.take() {
                 slot.answer = Some(Answer {
                     text,
@@ -419,6 +425,9 @@ impl Drop for Worker {
         }
         drop(slots);
         self.state.landed.notify_all();
+        if owed {
+            (self.refresh)();
+        }
     }
 }
 
@@ -448,6 +457,8 @@ mod tests {
         opened: Condvar,
         /// `file_targets` panics while set.
         panics: AtomicBool,
+        /// Refreshes the lenses sent the client.
+        refreshes: AtomicUsize,
     }
 
     impl Fake {
@@ -502,15 +513,16 @@ mod tests {
             query: FileTargetsQuery,
         ) -> Result<FileTargetsAnswer, FileTargetsError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            assert!(
-                !self.panics.load(Ordering::SeqCst),
-                "the resolver panicked (on purpose)"
-            );
             let mut gated = self.gated.lock().expect("gate");
             while *gated {
                 gated = self.opened.wait(gated).expect("gate");
             }
             drop(gated);
+            // After the gate, so a test can panic a resolution mid-run.
+            assert!(
+                !self.panics.load(Ordering::SeqCst),
+                "the resolver panicked (on purpose)"
+            );
             let row = Row {
                 addr: hmodel::htaddr::parse_addr("//go/pay:test").expect("addr"),
                 title: Arc::from("Run test"),
@@ -535,11 +547,14 @@ mod tests {
             .build()
             .expect("runtime");
         let engine = Arc::new(Fake::default());
+        let counted = Arc::clone(&engine);
         let lenses = Lenses::new(
             Arc::clone(&engine) as Arc<dyn LspEngine>,
             rt.handle().clone(),
             wait,
-            Arc::new(|| {}),
+            Arc::new(move || {
+                counted.refreshes.fetch_add(1, Ordering::SeqCst);
+            }),
         );
         (lenses, engine, rt)
     }
@@ -680,5 +695,33 @@ mod tests {
             1,
             "the slot stayed running"
         );
+    }
+
+    /// A request answered before its rows landed is owed a refresh, and a
+    /// worker that panics mid-run still sends it: the client asks again and
+    /// gets the stored answer, instead of keeping the stale rows until the
+    /// next edit.
+    #[test]
+    fn a_panicking_resolution_still_sends_the_owed_refresh() {
+        let (lenses, engine, _rt) = lenses(Duration::from_millis(10));
+        engine.gate();
+        assert!(
+            lenses.rows(FILE, text("one")).is_empty(),
+            "the wait ran out"
+        );
+        assert!(eventually(|| engine.calls() == 1), "the worker started");
+        engine.panics.store(true, Ordering::SeqCst);
+        engine.release();
+        assert!(
+            eventually(|| engine.refreshes.load(Ordering::SeqCst) == 1),
+            "the owed refresh was never sent"
+        );
+        engine.panics.store(false, Ordering::SeqCst);
+        assert!(
+            lenses.rows(FILE, text("one")).is_empty(),
+            "the panicked text's stored answer"
+        );
+        assert_eq!(engine.calls(), 1, "the text that panicked ran again");
+        assert_eq!(engine.refreshes.load(Ordering::SeqCst), 1);
     }
 }
