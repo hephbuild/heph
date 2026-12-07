@@ -101,9 +101,6 @@ message DeclaredTarget {
   string doc = 7;
   repeated MetaParam params = 8;
   repeated AttachDecl attach = 9;
-  // `debug` before endpoints replaced it; never reuse.
-  reserved 10;
-  reserved debug;
   repeated EndpointDecl endpoints = 11;
 }
 

@@ -252,9 +252,7 @@ skipped in silence.
   args, which the host reads once at load and checks every address against
   at `get`; empty = none). The host rebuilds a plugin's meta as its
   declaration and checks it at decode with the check BUILD evaluation runs;
-  an invalid one fails the `get` naming the target. `TargetMeta` field 4 and
-  `DeclaredTarget` field 10 (the pre-release `debug`, which `endpoints`
-  replaced) are reserved, never reused. `endpoint` joins the deferred kinds
+  an invalid one fails the `get` naming the target. `endpoint` joins the deferred kinds
   a cdylib's decoder knows: `${endpoint:<name>}` is claimed in a deferrable
   field and rendered at run from `RunRequest.endpoints`. A break rather than a
   patch: an old host would skip `meta` and run a family as an ordinary

@@ -37,9 +37,7 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// declared, listed args and `endpoints` (6, `EndpointDecl`: name, protocol,
 /// port, program)), `ListedFacts.attach_hint` (4) and `family` (5),
 /// `DeclaredTarget`'s `doc`/`params`/`attach` (7–9) and `endpoints` (11),
-/// and `SchemaField.deferred` (5). `TargetMeta` field 4 and `DeclaredTarget`
-/// field 10 (the pre-release `debug`, which `endpoints` replaced) are
-/// reserved. `endpoint` joins the deferred kinds compiled into each
+/// and `SchemaField.deferred` (5). `endpoint` joins the deferred kinds compiled into each
 /// cdylib's decoder (`DEFERRED_KINDS`): `${endpoint:<name>}` is claimed in a
 /// deferrable field and rendered at run from `RunRequest.endpoints`, and a
 /// decoder built before it would not refuse one in a field that takes none.

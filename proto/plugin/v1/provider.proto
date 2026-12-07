@@ -113,10 +113,6 @@ message TargetMeta {
   // In declaration order.
   repeated MetaParam params = 2;
   repeated AttachDecl attach = 3;
-  // `debug` before endpoints replaced it; never reuse, so a stale build's
-  // field is never read as an endpoint.
-  reserved 4;
-  reserved debug;
   // The address args the provider lists the target with (plugin-go's `v`).
   repeated string listed_args = 5;
   // In declaration order; empty = none.

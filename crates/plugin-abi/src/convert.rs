@@ -4608,9 +4608,8 @@ mod tests {
     }
 
     /// `abi_round_trips_endpoints` (I11, ED18): `TargetMeta.endpoints`
-    /// crosses on its own tag (6; `DeclaredTarget.endpoints` on 11), never on
-    /// `debug`'s reserved 4 (10), and decode runs the BUILD file's check on
-    /// it.
+    /// crosses on its own tag (6; `DeclaredTarget.endpoints` on 11), and
+    /// decode runs the BUILD file's check on it.
     #[test]
     fn abi_round_trips_endpoints() {
         let addr = hmodel::htaddr::parse_addr("//parser:test_debug").expect("addr");
