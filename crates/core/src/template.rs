@@ -316,8 +316,8 @@ fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
     // extent is known — an unterminated outer is reported as that instead.
     let mut claimed: Option<(usize, usize)> = None;
     // A reference naming an address (`${src://p:t@test="a}b"}`) may carry a
-    // quoted arg value, whose `}` and `{` are the value's: skipped as the
-    // address parser reads them (`"` after `=`, `\"` and `\\` escaped).
+    // quoted arg value, whose `}` and `{` are the value's: skipped by the
+    // address parser's own span (`"` after `=`, `\"` and `\\` escaped).
     // Every kind heph resolves names an address but the runtime ones.
     let names_addr = DEFERRED_KINDS.iter().filter(|k| names_target(k)).any(|k| {
         s.get(open + 2..)
@@ -327,15 +327,8 @@ fn matching_close(s: &str, open: usize) -> anyhow::Result<usize> {
     let mut j = open + 2;
     while let Some(&b) = bytes.get(j) {
         if names_addr && stack.len() == 1 && b == b'"' && bytes.get(j - 1) == Some(&b'=') {
-            j += 1;
-            while let Some(&q) = bytes.get(j) {
-                match q {
-                    b'"' => break,
-                    b'\\' if matches!(bytes.get(j + 1), Some(b'"' | b'\\')) => j += 2,
-                    _ => j += 1,
-                }
-            }
-            j += 1;
+            // Never closed: nothing closes the reference either.
+            j = hmodel::htaddr::quoted_span_end(s, j).unwrap_or(bytes.len());
             continue;
         }
         match (b, bytes.get(j + 1)) {
