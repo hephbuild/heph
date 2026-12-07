@@ -3143,8 +3143,14 @@ impl ProviderInner {
                     delve::DebugHost::CURRENT,
                     self.dlv.as_deref(),
                 );
-                let meta = target_attached::entrypoint_meta(binary, use_case, pkg_path, files)
-                    .map_err(GetError::Other)?;
+                let meta = target_attached::entrypoint_meta(
+                    binary,
+                    use_case,
+                    pkg_path,
+                    files,
+                    self.dlv.is_some(),
+                )
+                .map_err(GetError::Other)?;
                 Ok(GetResponse::with_meta(spec, meta))
             }
         }

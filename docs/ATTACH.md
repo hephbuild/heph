@@ -506,14 +506,18 @@ whose `go.mod` has `tool github.com/go-delve/delve/cmd/dlv` (and its
 "//tools/dlv/@heph/go/thirdparty/github.com/go-delve/delve@<version>/cmd/dlv:build"`.
 An option that is not an absolute address is refused when the config loads.
 Unset, `test_debug` and `xtest_debug` are still listed, resolve, and keep
-their lens and their `heph inspect file` row; running one fails with exit 1
-and a message showing the option to set, before anything is built.
+their lens and their `heph inspect file` row, but declare no `debug`
+endpoint: nothing would listen on it, so an editor offers the row as a plain
+run, not a Debug attach. Running one fails with exit 1 and a message showing
+the option to set, before anything is built.
 
 **The binary delve runs keeps its debug info.** `test_debug` runs the
-variant's debug tree, whose test link takes the variant's `ldflags` less `-s`
-and `-w` (bare, or set to true), the flags that remove DWARF, so a variant
-that strips what it ships can still be debugged. Every other link, `:test`'s
-and a binary's (`:build`), takes the variant's `ldflags` as written.
+variant's debug tree, built as `dlv test` builds: every compile, the standard
+library's included, takes exactly `-N -l` in place of the variant's
+`gcflags`, and the test link takes the variant's `ldflags` followed by
+`-s=false -w=false`, so a variant that strips what it ships can still be
+debugged. Every other build, `:test`'s and a binary's (`:build`), takes the
+variant's flags as written.
 
 **A filter that matches no test fails.** The testmain heph generates exits 1
 with

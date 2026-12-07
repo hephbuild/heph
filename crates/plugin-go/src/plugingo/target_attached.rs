@@ -312,18 +312,10 @@ fn dlv_unset_spec(addr: Addr, base: &TestRunBase<'_>) -> TargetSpec {
         ("run".to_string(), run),
         (
             "env".to_string(),
-            Value::Map(HashMap::from([
-                (
-                    delve::UNSET_MESSAGE_VAR.to_string(),
-                    Value::String(delve::UNSET_MESSAGE.to_string()),
-                ),
-                // The meta declares the `debug` endpoint, and the engine
-                // refuses a target that declares one no field references.
-                (
-                    DLV_LISTEN_VAR.to_string(),
-                    Value::String(DLV_LISTEN.to_string()),
-                ),
-            ])),
+            Value::Map(HashMap::from([(
+                delve::UNSET_MESSAGE_VAR.to_string(),
+                Value::String(delve::UNSET_MESSAGE.to_string()),
+            )])),
         ),
     ]);
     TargetSpec {
@@ -367,13 +359,18 @@ pub(crate) fn runner_meta(
 }
 
 /// The meta of a family: its doc, its one required param (`test`, or `bench`
-/// for a bench family; and the debug families' `debug` endpoint), and the
-/// pattern entry over `files` that binds it.
+/// for a bench family), and the pattern entry over `files` that binds it.
+///
+/// A debug family declares the `debug` endpoint only when `dlv_set` (the go
+/// plugin's `dlv` option names a delve). Unset, nothing serves a debugger, so
+/// declaring one would send a client to a port nobody listens on (ED9): the
+/// row stays, as a plain run that fails saying how to set the option.
 pub(crate) fn entrypoint_meta(
     binary: TestBinary,
     use_case: UseCase,
     pkg: &str,
     files: &[String],
+    dlv_set: bool,
 ) -> anyhow::Result<Option<Arc<TargetMeta>>> {
     let ci = binary.runner_name();
     let params = vec![(use_case.param().to_string(), None)];
@@ -395,12 +392,14 @@ pub(crate) fn entrypoint_meta(
             "{symbols}",
         ),
         UseCase::Debug => {
-            endpoints.push(EndpointDecl {
-                name: DEBUG_ENDPOINT.to_string(),
-                protocol: DEBUG_PROTOCOL.to_string(),
-                port: DEFAULT_DEBUG_PORT,
-                program: None,
-            });
+            if dlv_set {
+                endpoints.push(EndpointDecl {
+                    name: DEBUG_ENDPOINT.to_string(),
+                    protocol: DEBUG_PROTOCOL.to_string(),
+                    port: DEFAULT_DEBUG_PORT,
+                    program: None,
+                });
+            }
             (
                 format!(
                     "Debug test\n\nRuns one test of //{pkg} under delve, headless, listening on \
@@ -901,7 +900,7 @@ mod tests {
                 "",
             ),
         ] {
-            let meta = entrypoint_meta(binary, use_case, "go/payments", &files())
+            let meta = entrypoint_meta(binary, use_case, "go/payments", &files(), true)
                 .expect("checks")
                 .expect("declares");
             assert!(meta.is_family(), "{binary:?} {use_case:?}");
@@ -977,7 +976,7 @@ mod tests {
             (TestBinary::External, UseCase::Bench),
         ] {
             let decl = |meta: Arc<TargetMeta>| meta.to_decl();
-            let meta = entrypoint_meta(binary, use_case, pkg, &files())
+            let meta = entrypoint_meta(binary, use_case, pkg, &files(), true)
                 .expect("checks")
                 .expect("declares");
             let checked = TargetMeta::check(&decl(meta)).expect("checks");
@@ -1031,13 +1030,13 @@ mod tests {
             "c:d_test.go".to_string(),
             "e*_test.go".to_string(),
         ];
-        let meta = entrypoint_meta(TestBinary::Internal, UseCase::Run, "p", &mixed)
+        let meta = entrypoint_meta(TestBinary::Internal, UseCase::Run, "p", &mixed, true)
             .expect("checks")
             .expect("declares");
         assert_eq!(meta.attach_hint(), ["a_test.go"]);
 
         let none = vec!["b[1]_test.go".to_string()];
-        let meta = entrypoint_meta(TestBinary::Internal, UseCase::Run, "p", &none)
+        let meta = entrypoint_meta(TestBinary::Internal, UseCase::Run, "p", &none, true)
             .expect("checks")
             .expect("declares");
         assert!(meta.attach.is_empty());
@@ -1192,11 +1191,9 @@ mod tests {
                 env.get(delve::UNSET_MESSAGE_VAR).map(String::as_str),
                 Some(delve::UNSET_MESSAGE)
             );
-            // The declared endpoint is referenced, or the def is refused.
-            assert_eq!(
-                env.get(DLV_LISTEN_VAR).map(String::as_str),
-                Some("--listen=${endpoint:debug}")
-            );
+            // No endpoint is declared unset (see `entrypoint_meta`), so the
+            // run references none.
+            assert!(!env.contains_key(DLV_LISTEN_VAR), "{env:?}");
         }
     }
 
@@ -1315,7 +1312,7 @@ mod tests {
     #[test]
     fn plugin_go_debug_declares_delve_endpoint() {
         for binary in [TestBinary::Internal, TestBinary::External] {
-            let meta = entrypoint_meta(binary, UseCase::Debug, "go/payments", &files())
+            let meta = entrypoint_meta(binary, UseCase::Debug, "go/payments", &files(), true)
                 .expect("checks")
                 .expect("declares");
             let [debug] = &meta.endpoints[..] else {
@@ -1341,11 +1338,25 @@ mod tests {
                 "{:?}",
                 doc.body()
             );
-        }
-        for use_case in [UseCase::Run, UseCase::File, UseCase::Bench] {
-            let meta = entrypoint_meta(TestBinary::Internal, use_case, "go/payments", &files())
+            // With the `dlv` option unset nothing serves a debugger, so no
+            // endpoint is declared (ED9); the row and its param stay.
+            let unset = entrypoint_meta(binary, UseCase::Debug, "go/payments", &files(), false)
                 .expect("checks")
                 .expect("declares");
+            assert!(unset.endpoints.is_empty(), "{:?}", unset.endpoints);
+            assert_eq!(unset.params.len(), 1);
+            assert!(!unset.attach.is_empty());
+        }
+        for use_case in [UseCase::Run, UseCase::File, UseCase::Bench] {
+            let meta = entrypoint_meta(
+                TestBinary::Internal,
+                use_case,
+                "go/payments",
+                &files(),
+                true,
+            )
+            .expect("checks")
+            .expect("declares");
             assert!(meta.endpoints.is_empty(), "{use_case:?}");
         }
     }

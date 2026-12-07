@@ -2169,10 +2169,13 @@ async fn go_debug_without_dlv_resolves_and_fails_to_run() -> anyhow::Result<()> 
         let addrs = listed(&ws).await?;
         assert!(families_in(&addrs, pkg).contains("test_debug"), "{pkg}");
         let spec = must_resolve(&ws, &host(pkg, "test_debug")).await?;
-        let [endpoint] = &meta(&spec).endpoints[..] else {
-            panic!("{pkg}: one endpoint: {:?}", meta(&spec).endpoints);
-        };
-        assert_eq!(&*endpoint.protocol, "delve");
+        // Nothing serves a debugger, so no endpoint is declared (ED9): a
+        // client offers the row as a plain run, never a Debug attach.
+        assert!(
+            meta(&spec).endpoints.is_empty(),
+            "{pkg}: {:?}",
+            meta(&spec).endpoints
+        );
         let run = run_text(spec.config.get("run"));
         assert!(!run.contains("${src:"), "{pkg}: {run}");
         assert!(
