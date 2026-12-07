@@ -456,10 +456,17 @@ fn testmain_binary_name(analysis: &Analysis) -> String {
 /// - The last `-test.run` and the last `-test.bench` win. An empty `-test.run`
 ///   matches everything; an empty `-test.bench` (`testing`'s default) runs no
 ///   benchmark, and counts as not given.
-/// - `-test.bench` given checks `-test.bench` against the benchmarks
-///   (`heph: -test.bench matched no benchmark in …`) and not `-test.run`: the
-///   `-run ^$ -bench .` idiom selects no test on purpose. Otherwise
-///   `-test.run` given checks it against the tests, fuzz targets and examples.
+/// - `-test.run` given, and not exactly `^$`, is checked against the tests,
+///   fuzz targets and examples (`heph: -test.run "<pattern>" matched no test
+///   in …`), whatever `-test.bench` says: a `test_run` with `-test.bench .`
+///   passed after `--` still fails when its test is gone, and still runs
+///   its test in a package with no benchmark.
+/// - `-test.run` exactly `^$` selects no test on purpose: that is bench mode
+///   (`bench_run`'s `-test.run ^$ -test.bench ^(?:X)$`, `go test`'s
+///   `-run ^$ -bench .`), and only then is a non-empty `-test.bench` checked,
+///   against the benchmarks (`heph: -test.bench "<pattern>" matched no
+///   benchmark in …`). So `-test.run ^$ -test.bench .` fails in a binary with
+///   no benchmark, and `-test.bench` without `-test.run ^$` is never checked.
 /// - `-test.list` or `-test.fuzz` set skips the check: the list and the fuzzer
 ///   pick their targets themselves.
 /// - Either pattern is split like `testing`'s `splitRegexp`: on `|` and `/` outside
@@ -473,9 +480,9 @@ fn testmain_binary_name(analysis: &Analysis) -> String {
 /// - An element `MatchString` refuses skips the check, so `testing` reports
 ///   the invalid pattern itself.
 const RUN_GUARD_GO: &str = r#"
-// hephCheckFilter exits 1 when -test.bench is given and matches no benchmark
-// in this binary, or, without it, when -test.run is given and matches no
-// test, so a stale filter cannot read as a pass.
+// hephCheckFilter exits 1 when -test.run is given (and not ^$) and matches no
+// test in this binary, or, in bench mode (-test.run ^$), when -test.bench
+// matches no benchmark, so a stale filter cannot read as a pass.
 func hephCheckFilter(binary string) {
 	pattern, bench, ok := hephFilterPattern(os.Args[1:])
 	if !ok {
@@ -499,11 +506,12 @@ func hephCheckFilter(binary string) {
 			return
 		}
 	}
+	flag, kind := "-test.run", "test"
 	if bench {
-		os.Stderr.WriteString("heph: -test.bench matched no benchmark in " + binary + "\n")
-	} else {
-		os.Stderr.WriteString("heph: -test.run matched no test in " + binary + "\n")
+		flag, kind = "-test.bench", "benchmark"
 	}
+	os.Stderr.WriteString("heph: " + flag + " \"" + pattern + "\" matched no " + kind +
+		" in " + binary + "; heph inspect file <file> lists its " + kind + "s\n")
 	os.Exit(1)
 }
 
@@ -518,8 +526,9 @@ func hephMatchesBench(deps testdeps.TestDeps, pat string) bool {
 }
 
 // hephFilterPattern returns the pattern the no-match check applies to, as
-// the flag package will parse it from args: -test.bench when given (and
-// true), else -test.run (and false); and whether the check applies at all.
+// the flag package will parse it from args: -test.run when given and not ^$
+// (and false), else, in bench mode (-test.run ^$), a non-empty -test.bench
+// (and true); and whether the check applies at all.
 func hephFilterPattern(args []string) (string, bool, bool) {
 	var run, bench, list, fuzz string
 flags:
@@ -574,10 +583,12 @@ flags:
 	switch {
 	case list != "" || fuzz != "":
 		return "", false, false
-	case bench != "":
+	case run != "" && run != "^$":
+		return run, false, true
+	case run == "^$" && bench != "":
 		return bench, true, true
 	default:
-		return run, false, run != ""
+		return "", false, false
 	}
 }
 
@@ -988,7 +999,7 @@ mod tests {
                 crate::plugingo::driver_testmain::GO_TESTMAIN_FORMAT_VERSION,
                 format!("{:016x}", hasher.digest())
             ),
-            (3, "b635ed5bfc204601".to_string()),
+            (3, "c0bdc9e063bb03cc".to_string()),
             "the generated testmain changed: bump GO_TESTMAIN_FORMAT_VERSION and \
              update this pair together"
         );
@@ -1013,8 +1024,14 @@ mod tests {
             let call_at = out.find(&call).expect("the guard is called");
             let start_at = out.find("testing.MainStart(").expect("MainStart");
             assert!(call_at < start_at, "the guard runs before MainStart");
-            assert!(out.contains("heph: -test.run matched no test in \" + binary"));
-            assert!(out.contains("heph: -test.bench matched no benchmark in \" + binary"));
+            // The message names the flag, its pattern, the binary and where
+            // to look next, for either guard.
+            assert!(out.contains("flag, kind := \"-test.run\", \"test\"\n"));
+            assert!(out.contains("flag, kind = \"-test.bench\", \"benchmark\"\n"));
+            assert!(out.contains(
+                "\"heph: \" + flag + \" \\\"\" + pattern + \"\\\" matched no \" + kind +\n\
+                 \t\t\" in \" + binary + \"; heph inspect file <file> lists its \" + kind + \"s\\n\""
+            ));
             assert!(out.contains("os.Exit(1)"));
             assert!(out.contains("range tests"));
             assert!(out.contains("range examples"));
@@ -1044,10 +1061,17 @@ mod tests {
         assert!(bench.contains("range benchmarks"), "{bench}");
         let run = go_func(&out, "hephMatchesAny");
         assert!(!run.contains("range benchmarks"), "{run}");
-        // A non-empty `-test.bench` takes the check over from `-test.run`, so
-        // the `-run ^$ -bench X` the bench families run is checked as a bench.
+        // `-test.run` is checked unless it is exactly `^$`; only then, in
+        // the `-run ^$ -bench X` the bench families run, is `-test.bench`.
         let pattern = go_func(&out, "hephFilterPattern");
-        assert!(pattern.contains("case bench != \"\":\n\t\treturn bench, true, true"));
+        assert!(
+            pattern.contains("case run != \"\" && run != \"^$\":\n\t\treturn run, false, true"),
+            "{pattern}"
+        );
+        assert!(
+            pattern.contains("case run == \"^$\" && bench != \"\":\n\t\treturn bench, true, true"),
+            "{pattern}"
+        );
     }
 
     /// The names the attach pattern plugin-go declares for its test

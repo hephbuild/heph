@@ -225,9 +225,10 @@ pub(crate) fn entrypoint_spec(
         UseCase::Run | UseCase::File => {
             vec![Word::Fixed(TEST_BINARY), Word::Fixed("-test.run"), filter]
         }
-        // `-test.run ^$` runs no test, so only the benchmark runs; with
-        // `-test.bench` set, D16's no-match guard checks the benchmark
-        // rather than the tests, so a benchmark that is gone fails the run.
+        // `-test.run ^$` runs no test, so only the benchmark runs. It is also
+        // what puts D16's no-match guard in bench mode: it checks
+        // `-test.bench` against the benchmarks instead of `-test.run` against
+        // the tests, so a benchmark that is gone fails the run.
         UseCase::Bench => vec![
             Word::Fixed(TEST_BINARY),
             Word::Fixed("-test.run"),

@@ -225,16 +225,43 @@ async fn invoke_bound(
     endpoints: hplugin::driver::EndpointBinding,
     invocation: Option<InvocationId>,
 ) -> anyhow::Result<Exit> {
+    let mut req = invoke_request(ws, addr, env).with_endpoints(endpoints);
+    if let Some(id) = invocation {
+        req = req.with_invocation(id, None);
+    }
+    invoke_request_in(ws, rs, req).await
+}
+
+/// [`invoke`] with `args` after the address: `heph run <addr> -- <args>`.
+async fn invoke_args(
+    ws: &htestkit::Workspace,
+    addr: Addr,
+    args: &[&str],
+    env: &[(&str, &Path)],
+) -> anyhow::Result<Exit> {
+    let mut req = invoke_request(ws, addr, env);
+    req.args = args.iter().map(OsString::from).collect();
+    invoke_request_in(ws, ws.engine.new_state(), req).await
+}
+
+/// The request `heph run <addr>` makes from the workspace root, with a
+/// caller environment of `PATH` and `env`.
+fn invoke_request(ws: &htestkit::Workspace, addr: Addr, env: &[(&str, &Path)]) -> InvokeRequest {
     let mut caller: Vec<(OsString, OsString)> = vec![("PATH".into(), "/usr/bin:/bin".into())];
     caller.extend(
         env.iter()
             .map(|(k, v)| (OsString::from(k), v.as_os_str().to_owned())),
     );
-    let shown = addr.format();
-    let mut req = InvokeRequest::new(addr, ws.dir.path(), caller).with_endpoints(endpoints);
-    if let Some(id) = invocation {
-        req = req.with_invocation(id, None);
-    }
+    InvokeRequest::new(addr, ws.dir.path(), caller)
+}
+
+/// Runs `req` in the request `rs`, to the tool's exit.
+async fn invoke_request_in(
+    ws: &htestkit::Workspace,
+    rs: Arc<RequestState>,
+    req: InvokeRequest,
+) -> anyhow::Result<Exit> {
+    let shown = req.addr.format();
     match Arc::clone(&ws.engine)
         .invoke(rs, req)
         .await
@@ -617,13 +644,103 @@ async fn plugin_go_test_run_runs_one_test() -> anyhow::Result<()> {
             "{test}"
         );
         if code == 1 {
-            assert!(
-                stderr.contains("heph: -test.run matched no test in example.com/attached/pre"),
-                "{test}: {stderr}"
+            let said = format!(
+                "heph: -test.run \"^(?:{test})$\" matched no test in example.com/attached/pre; \
+                 heph inspect file <file> lists its tests"
             );
+            assert!(stderr.contains(&said), "{test}: {stderr}");
         }
     }
     assert!(!pwned.exists(), "a shell ran the value");
+    Ok(())
+}
+
+// D16: `-test.run` is checked whenever it is given and is not `^$`, whatever
+// `-test.bench` the caller adds after `--`; `-test.bench` is checked only in
+// bench mode, with `-test.run ^$`.
+#[tokio::test]
+async fn plugin_go_test_run_checks_its_filter_beside_a_bench_flag() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("attached")?)?;
+    let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
+
+    // A test that is gone fails, though `-test.bench .` matches a benchmark.
+    let out = out_dir(tmp.path(), "gone")?;
+    let exit = invoke_args(
+        &ws,
+        addr("two", "test_run", &[("test", "TestGone"), ("v", "host")]),
+        &["-test.bench", "."],
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(1));
+    assert_eq!(ran(&out), Vec::<String>::new(), "nothing ran");
+
+    // `pre` has no benchmark: the test still runs, and passes.
+    let no_wrap = Path::new("");
+    let out = out_dir(tmp.path(), "benchless")?;
+    let exit = invoke_args(
+        &ws,
+        addr("pre", "test_run", &[("test", "TestPre"), ("v", "host")]),
+        &["-test.bench=."],
+        &[(TEST_OUT, &out), ("HEPH_TEST_WRAP", no_wrap)],
+    )
+    .await?;
+    let stderr = std::fs::read_to_string(out.join("stderr")).unwrap_or_default();
+    assert_eq!(exit, Exit::Code(0), "{stderr}");
+    assert!(!stderr.contains("heph:"), "{stderr}");
+
+    // ... and a test that is gone there names `-test.run`, not `-test.bench`.
+    let out = out_dir(tmp.path(), "benchless_gone")?;
+    let exit = invoke_args(
+        &ws,
+        addr("pre", "test_run", &[("test", "TestGone"), ("v", "host")]),
+        &["-test.bench", "."],
+        &[(TEST_OUT, &out), ("HEPH_TEST_WRAP", no_wrap)],
+    )
+    .await?;
+    let stderr = std::fs::read_to_string(out.join("stderr")).unwrap_or_default();
+    assert_eq!(exit, Exit::Code(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "heph: -test.run \"^(?:TestGone)$\" matched no test in example.com/attached/pre; \
+             heph inspect file <file> lists its tests"
+        ),
+        "{stderr}"
+    );
+
+    // Bench mode on a binary with no benchmark fails: the last `-test.run`
+    // wins, so `^$` turns the check over to `-test.bench`.
+    let out = out_dir(tmp.path(), "benchless_bench")?;
+    let exit = invoke_args(
+        &ws,
+        addr("pre", "test_run", &[("test", "TestPre"), ("v", "host")]),
+        &["-test.run", "^$", "-test.bench", "."],
+        &[(TEST_OUT, &out), ("HEPH_TEST_WRAP", no_wrap)],
+    )
+    .await?;
+    let stderr = std::fs::read_to_string(out.join("stderr")).unwrap_or_default();
+    assert_eq!(exit, Exit::Code(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "heph: -test.bench \".\" matched no benchmark in example.com/attached/pre; \
+             heph inspect file <file> lists its benchmarks"
+        ),
+        "{stderr}"
+    );
+
+    // A known limit: the filter is wrapped as `^(?:<test>)$`, so a `/` in it
+    // is not a level separator and a subtest selection reaches nothing. TestA
+    // has a `sub`; `TestA/sub` matches no top-level test and fails.
+    let out = out_dir(tmp.path(), "subtest")?;
+    let exit = invoke(
+        &ws,
+        addr("two", "test_run", &[("test", "TestA/sub"), ("v", "host")]),
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(1));
+    assert_eq!(ran(&out), Vec::<String>::new(), "nothing ran");
     Ok(())
 }
 
@@ -647,8 +764,8 @@ fn two_test_line(name: &str) -> anyhow::Result<u32> {
 
 // D23. `bench_run` runs the one benchmark its address names, anchored
 // (BenchmarkA, not BenchmarkAB), and no test: `-test.run ^$` selects none,
-// and with `-test.bench` given D16's no-match guard checks the benchmark
-// instead, so a benchmark that is gone fails the run. `xbench_run` does
+// and in that bench mode D16's no-match guard checks `-test.bench` against
+// the benchmarks, so a benchmark that is gone fails the run. `xbench_run` does
 // the same over the external test package. In the editor, a Benchmark line
 // gets a `bench_run` row, which `heph inspect file` prints and codeLens shows
 // (the same row, I8), and no `test_run` row; a Test line gets no `bench_run`.
@@ -721,9 +838,43 @@ async fn plugin_go_bench_run_runs_one_benchmark() -> anyhow::Result<()> {
     let stderr = std::fs::read_to_string(out.join("stderr")).unwrap_or_default();
     assert_eq!(exit, Exit::Code(1), "{stderr}");
     assert!(
-        stderr.contains("heph: -test.bench matched no benchmark in example.com/attached/pre"),
+        stderr.contains(
+            "heph: -test.bench \"^(?:BenchmarkGone)$\" matched no benchmark in \
+             example.com/attached/pre; heph inspect file <file> lists its benchmarks"
+        ),
         "{stderr}"
     );
+
+    // An alternation selects each of its benchmarks: the wrap is a group.
+    let out = out_dir(tmp.path(), "bench_alt")?;
+    let exit = invoke(
+        &ws,
+        addr(
+            "two",
+            "bench_run",
+            &[("bench", "BenchmarkA|BenchmarkB"), ("v", "host")],
+        ),
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(0));
+    assert_eq!(ran_once(&out), ["BenchmarkA", "BenchmarkB"]);
+
+    // A known limit: inside `^(?:<bench>)$` a `/` is not a level separator,
+    // so a sub-benchmark selection matches no top-level benchmark and fails.
+    let out = out_dir(tmp.path(), "bench_sub")?;
+    let exit = invoke(
+        &ws,
+        addr(
+            "two",
+            "bench_run",
+            &[("bench", "BenchmarkA/sub"), ("v", "host")],
+        ),
+        &[(TEST_OUT, &out)],
+    )
+    .await?;
+    assert_eq!(exit, Exit::Code(1));
+    assert_eq!(ran_once(&out), Vec::<String>::new(), "nothing ran");
 
     // `heph inspect file two/two_test.go`.
     let file = "two/two_test.go";
@@ -963,8 +1114,22 @@ fn run(bin: &Path, args: &[&str]) -> anyhow::Result<Outcome> {
     })
 }
 
-const NO_MATCH: &str = "heph: -test.run matched no test in example.com/attached/two";
-const NO_BENCH_MATCH: &str = "heph: -test.bench matched no benchmark in example.com/attached/two";
+/// What the guard says when `-test.run` `pattern` matches no test in `two`.
+fn no_match(pattern: &str) -> String {
+    format!(
+        "heph: -test.run \"{pattern}\" matched no test in example.com/attached/two; \
+         heph inspect file <file> lists its tests"
+    )
+}
+
+/// What the guard says when `-test.bench` `pattern` matches no benchmark in
+/// `two`.
+fn no_bench_match(pattern: &str) -> String {
+    format!(
+        "heph: -test.bench \"{pattern}\" matched no benchmark in example.com/attached/two; \
+         heph inspect file <file> lists its benchmarks"
+    )
+}
 
 #[tokio::test]
 async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
@@ -975,50 +1140,80 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir().context("tempdir for the test binary")?;
     let bin = extract_test_binary(&result, tmp.path())?;
 
-    // A filter that matches nothing fails, and says why.
-    for args in [
-        &["-test.run", "^TestGone$"][..],
-        &["-test.run=^TestGone$"],
-        &["--test.run", "TestGone"],
+    // A filter that matches nothing fails, and says why: the flag, the
+    // pattern as given, the binary and where to look next.
+    for (args, pattern) in [
+        (&["-test.run", "^TestGone$"][..], "^TestGone$"),
+        (&["-test.run=^TestGone$"], "^TestGone$"),
+        (&["--test.run", "TestGone"], "TestGone"),
         // The value flags before it are skipped with their values.
-        &["-test.v", "-test.count", "1", "-test.run", "^TestGone$"],
+        (
+            &["-test.v", "-test.count", "1", "-test.run", "^TestGone$"],
+            "^TestGone$",
+        ),
         // The last -test.run wins.
-        &["-test.run", "^TestA$", "-test.run", "^TestGone$"],
+        (
+            &["-test.run", "^TestA$", "-test.run", "^TestGone$"],
+            "^TestGone$",
+        ),
         // Benchmarks are not tests: `-test.run` does not select them.
-        &["-test.run", "^BenchmarkB$"],
+        (&["-test.run", "^BenchmarkB$"], "^BenchmarkB$"),
         // The space is rewritten to `_` as testing does; no test is `Test_A`.
-        &["-test.run", "Test A"],
+        (&["-test.run", "Test A"], "Test A"),
+        // `-test.run` is checked whatever `-test.bench` says.
+        (
+            &["-test.run", "^TestGone$", "-test.bench", "."],
+            "^TestGone$",
+        ),
+        // The wrap the test families use: inside the group a `/` is not a
+        // level separator, so a subtest selection matches no test.
+        (&["-test.run", "^(?:TestA/sub)$"], "^(?:TestA/sub)$"),
     ] {
         let out = run(&bin, args)?;
         assert_eq!(out.code, Some(1), "{args:?}: {}{}", out.stdout, out.stderr);
         assert!(
-            out.stderr.contains(NO_MATCH),
-            "{args:?}: stderr must name the binary: {}",
+            out.stderr.contains(&no_match(pattern)),
+            "{args:?}: stderr must name the pattern and the binary: {}",
             out.stderr
         );
     }
 
-    // A `-test.bench` that matches no benchmark fails the same way.
-    for args in [
-        &["-test.run", "^$", "-test.bench", "^(?:BenchmarkGone)$"][..],
-        &["-test.bench=BenchmarkGone"],
+    // In bench mode (`-test.run ^$`), a `-test.bench` that matches no
+    // benchmark fails the same way.
+    for (args, pattern) in [
+        (
+            &["-test.run", "^$", "-test.bench", "^(?:BenchmarkGone)$"][..],
+            "^(?:BenchmarkGone)$",
+        ),
+        (
+            &["-test.run=^$", "-test.bench=BenchmarkGone"],
+            "BenchmarkGone",
+        ),
         // The last -test.bench wins.
-        &[
-            "-test.bench",
-            "BenchmarkA",
-            "-test.bench",
+        (
+            &[
+                "-test.run",
+                "^$",
+                "-test.bench",
+                "BenchmarkA",
+                "-test.bench",
+                "^BenchmarkGone$",
+            ],
             "^BenchmarkGone$",
-        ],
+        ),
         // Tests are not benchmarks: `-test.bench` does not select them.
-        &["-test.run", "^$", "-test.bench", "^TestA$"],
-        // The test filter matches, but the bench filter is what is checked.
-        &["-test.run", "^TestA$", "-test.bench", "^BenchmarkGone$"],
+        (&["-test.run", "^$", "-test.bench", "^TestA$"], "^TestA$"),
+        // The wrap `bench_run` uses: a sub-benchmark selection matches none.
+        (
+            &["-test.run", "^$", "-test.bench", "^(?:BenchmarkA/sub)$"],
+            "^(?:BenchmarkA/sub)$",
+        ),
     ] {
         let out = run(&bin, args)?;
         assert_eq!(out.code, Some(1), "{args:?}: {}{}", out.stdout, out.stderr);
         assert!(
-            out.stderr.contains(NO_BENCH_MATCH),
-            "{args:?}: stderr must name the binary: {}",
+            out.stderr.contains(&no_bench_match(pattern)),
+            "{args:?}: stderr must name the pattern and the binary: {}",
             out.stderr
         );
     }
@@ -1036,8 +1231,10 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
         // No filter, or an empty one, runs everything.
         &[],
         &["-test.run="],
-        // The benchmark idiom selects no test on purpose: with `-test.bench`
-        // given, the check is the benchmark's, not the test's.
+        // `-test.run ^$` alone selects no test on purpose, and is not checked.
+        &["-test.run", "^$"],
+        // The benchmark idiom selects no test on purpose: in bench mode the
+        // check is the benchmark's, not the test's.
         &[
             "-test.run",
             "^$",
@@ -1063,8 +1260,22 @@ async fn plugin_go_testmain_no_match_exits_1() -> anyhow::Result<()> {
             "-test.benchtime",
             "1x",
         ],
+        // An alternation inside the wrap selects each benchmark it names.
+        &[
+            "-test.run",
+            "^$",
+            "-test.bench",
+            "^(?:BenchmarkA|BenchmarkB)$",
+            "-test.benchtime",
+            "1x",
+        ],
+        // Outside bench mode `-test.run` is what is checked, and it matches:
+        // a `-test.bench` that matches nothing is not checked.
+        &["-test.run", "^TestA$", "-test.bench", "^BenchmarkGone$"],
+        &["-test.bench=BenchmarkGone"],
         // An empty `-test.bench` runs no benchmark and is not checked.
         &["-test.run", "^TestA$", "-test.bench="],
+        &["-test.run", "^$", "-test.bench="],
         &["-test.list", ".", "-test.run", "^TestGone$"],
         // Flags end at `--`: what follows is not a filter.
         &["-test.run", "^TestA$", "--", "-test.run", "^TestGone$"],

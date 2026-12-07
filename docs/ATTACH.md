@@ -492,15 +492,31 @@ remove DWARF, so `test_debug` can run the same binary as `:test` under a
 variant that strips what it ships. A binary's link (`:build`) keeps them.
 
 **A filter that matches no test fails.** The testmain heph generates exits 1
-with `heph: -test.run matched no test in <import path>` when `-test.run`
-matches none of its tests, so a stale lens, a renamed test or a lens the
-pattern below placed wrongly fails instead of passing. Benchmarks get the
-same: with `-test.bench` given (and not empty, which runs none), it exits 1
-with `heph: -test.bench matched no benchmark in <import path>` when the
-pattern matches none of its benchmarks, and `-test.run` is not checked, so
-`bench_run`'s `-test.run '^$'` does not trip it. Both match a pattern as
-`testing` does: its top-level element against the top-level names, so
-`BenchmarkA/sub` passes when `BenchmarkA` exists.
+with
+
+```
+heph: -test.run "<pattern>" matched no test in <import path>; heph inspect file <file> lists its tests
+```
+
+when `-test.run` matches none of its tests, so a stale lens, a renamed test
+or a lens the pattern below placed wrongly fails instead of passing.
+`-test.run` is checked whenever it is given, whatever `-test.bench` says,
+unless it is exactly `^$`. That value selects no test on purpose, and it is
+bench mode: `bench_run`'s `-test.run '^$' -test.bench '^(?:<bench>)$'`, or
+`go test`'s `-run '^$' -bench .`. Only in bench mode is `-test.bench` checked
+(when it is not empty, which runs no benchmark), and a pattern that matches
+none of the binary's benchmarks exits 1 with
+
+```
+heph: -test.bench "<pattern>" matched no benchmark in <import path>; heph inspect file <file> lists its benchmarks
+```
+
+So `heph run //pkg:test_run@test=TestA -- -test.bench .` runs `TestA` in a
+package with no benchmark and fails when `TestA` is gone, while `-test.run
+'^$' -test.bench .` fails in a package with no benchmark. A `-test.bench`
+without `-test.run '^$'` is never checked. Both guards match a pattern as
+`testing` does: its top-level element against the top-level names, so a
+bare `-test.bench 'BenchmarkA/sub'` passes when `BenchmarkA` exists.
 
 **The pattern** that finds a test function is
 `^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(\s*\w+\s+\*testing\.[TF]\)`, a line
@@ -532,6 +548,14 @@ fails instead of running nothing and passing.
 - **Nesting.** A line regex cannot see nesting: subtests (`t.Run("case",
   …)`) get no lens. The same holds for other languages: a pytest method
   inside a class gets a node id without its class.
+- **No sub-test or sub-benchmark through a family.** The families wrap the
+  value as `^(?:<value>)$`, and inside that group a `/` is not the level
+  separator `testing` splits on, so `test_run@test=TestA/sub` and
+  `bench_run@bench=BenchmarkA/sub` match no top-level test or benchmark:
+  nothing runs, and the no-match guard fails the run. An alternation works
+  (`bench=BenchmarkA|BenchmarkB` runs both). To select a sub-test, pass the
+  pattern yourself: `heph run //pkg:test_run@test=TestA -- -test.run
+  'TestA/sub'` (the last `-test.run` wins).
 - **macOS.** delve debugs through Apple's `debugserver`, from the Xcode
   Command Line Tools, a host tool heph does not pin. Without it,
   `test_debug` fails; install it with `xcode-select --install`. On Linux the
