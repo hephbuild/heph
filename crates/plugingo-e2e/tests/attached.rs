@@ -1999,17 +1999,16 @@ fn debugserver_unusable() -> Option<String> {
     }
 }
 
-// `heph run :test_debug --endpoint debug=P --invocation x`: delve listens on
-// the client's port P, not the declared 2345, an editor attaching and
-// continuing runs `TestA` alone, and detaching ends the run with exit 0.
+// Delve's laziness, first half: listing the workspace, resolving the
+// `test_debug` family, running `:test` and invoking `:test_run` never build
+// delve, nor anything of the debug tree. The second half, that running
+// `:test_debug` does build delve, is `go_debug_run_listens_on_client_port`.
 //
-// It is also where delve's laziness is pinned (this test was
-// `go_test_debug_builds_dlv_lazily`; one delve session serves both): delve is
-// built when `:test_debug` runs, and not before. Listing the workspace,
-// resolving the family, running `:test` and invoking `:test_run` never ask
-// for it.
+// Three tests, not one: each is a cold Go build of its own (the ordinary test
+// binary, the debug tree, delve), and on a CI runner the three in one test
+// passed nextest's 10-minute kill.
 #[tokio::test(flavor = "multi_thread")]
-async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
+async fn go_test_run_builds_neither_delve_nor_the_debug_tree() -> anyhow::Result<()> {
     require_go!();
     let ws = dlv_workspace()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2067,9 +2066,16 @@ async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
         !started.iter().any(|a| a.contains("debug=1")),
         "{started:?}"
     );
+    Ok(())
+}
 
-    // The debug tree: the first debug binary of the variant builds it, the
-    // standard library included; a second package's reuses its archives.
+// The debug tree: the first debug binary of the variant builds it, the
+// standard library included; a second package's reuses its archives.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_debug_tree_is_built_once_per_variant() -> anyhow::Result<()> {
+    require_go!();
+    let ws = make_workspace(fixture("attached")?)?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let debug_args = [("debug", "1"), ("v", "host"), ("vp", "")];
     let debug_build = async |pkg: &str| -> anyhow::Result<std::time::Duration> {
         let rs = ws.engine.new_state_with_events(true, Some(tx.clone()));
@@ -2108,6 +2114,22 @@ async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
         "a second debug binary in the variant rebuilt the debug std: {outcomes:?}"
     );
     eprintln!("debug tree, first binary (//two): {first:?}; second binary (//pre): {second:?}");
+    Ok(())
+}
+
+// `heph run :test_debug --endpoint debug=P --invocation x`: delve listens on
+// the client's port P, not the declared 2345, an editor attaching and
+// continuing runs `TestA` alone, and detaching ends the run with exit 0.
+//
+// It is also the second half of delve's laziness (this test was
+// `go_test_debug_builds_dlv_lazily`): running `:test_debug` builds delve.
+// The first half is `go_test_run_builds_neither_delve_nor_the_debug_tree`.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_debug_run_listens_on_client_port() -> anyhow::Result<()> {
+    require_go!();
+    let ws = dlv_workspace()?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tmp = tempfile::tempdir().context("tempdir for the outputs")?;
 
     // Test-only, and the user's decision (D18): on a Mac whose debugserver
     // cannot run, the debug session hangs on a prompt rather than failing, so
