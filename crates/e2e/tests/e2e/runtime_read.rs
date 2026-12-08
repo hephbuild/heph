@@ -190,6 +190,34 @@ async fn runtime_read_producer_failure_fails_a_miss() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A failed read is not remembered: the engine memoizes a producer's value
+/// per hashin, and a later request on the same engine (the LSP's, a watch
+/// loop's) whose producer now succeeds under the same hashin reads it.
+#[tokio::test]
+async fn runtime_read_producer_failure_is_retried_by_the_next_request() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    // The producer fails while a file outside the workspace exists: its
+    // hashin stays the same when the file goes.
+    let flag_dir = hcore::fsutil::tempdir()?;
+    let flag = flag_dir.path().join("broken");
+    std::fs::write(&flag, "")?;
+    ws.write_build_file(
+        "infra",
+        &format!(
+            r#"target(name = "v", driver = "bash", out = "value.txt", run = "if [ -e '{}' ]; then echo 'producer is broken' >&2; exit 1; fi; printf ok > value.txt")
+"#,
+            flag.display()
+        ),
+    );
+    ws.write_build_file("app", CONSUMER);
+    let err = run_err(&ws.engine, "//app:a").await;
+    assert!(err.contains("producer is broken"), "{err}");
+
+    std::fs::remove_file(&flag)?;
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:ok");
+    Ok(())
+}
+
 /// I7: a hit never builds the producer, but input expansion still loads its
 /// definition, so a producer that no longer exists fails a hit too.
 #[tokio::test]

@@ -715,20 +715,29 @@ impl Engine {
         // The producer's own `hashin` identifies its content: two consumers of one
         // producer share a key, and a producer whose inputs moved does not.
         let meta = Arc::clone(self).meta(rs.clone(), &addr.r#ref).await?;
-        self.deferred_values
+        // The producer's `hashin` plus the group, because `|out` and `|meta` on
+        // one producer are two different values.
+        let key = match &addr.output {
+            Some(g) => format!("{}|{g}", meta.hashin),
+            None => meta.hashin,
+        };
+        let value = self
+            .deferred_values
             .once(
-                // The producer's `hashin` plus the group, because `|out` and
-                // `|meta` on one producer are two different values.
-                match &addr.output {
-                    Some(g) => format!("{}|{g}", meta.hashin),
-                    None => meta.hashin,
-                },
+                key.clone(),
                 enclose::enclose!((self => engine, rs, addr) move || async move {
                     engine.read_deferred_value(&rs, &addr).await
                 }),
             )
-            .await
-            .map_err(hcore::hmemoizer::unwrap_arc_err)
+            .await;
+        if value.is_err() {
+            // Only a value is kept: a failed or cancelled read is this
+            // request's, and the next request on this engine reads again.
+            // Within the request, the producer's own result stays memoized, so
+            // its other consumers do not rebuild it.
+            self.deferred_values.evict_if(&key, Result::is_err);
+        }
+        value.map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
     /// The contents of a producer's single output.
