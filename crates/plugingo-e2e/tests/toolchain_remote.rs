@@ -20,7 +20,7 @@
 //!   `local_cache_bytes`.
 //!
 //! The pinned toolchain is a fixture, not a download: a provider registered
-//! ahead of go's serves `//@heph/go/toolchain/<v>:go` as a `bash` target
+//! ahead of go's serves `//@heph/go/toolchain/<v>:go@arch=…,os=…` as a `bash` target
 //! building that tree, shaped as the `go.toolchain` driver's (a `go` output
 //! group, a `gofmt` one, the rest as `support_files`). The SDK URL has no
 //! override, and a real download would make the warm worker fetch ~70 MB
@@ -360,7 +360,12 @@ target(
         ),
     )
     .context("write tools/BUILD")?;
+    open(m, mode, remote, dir)
+}
 
+/// A worker with a fresh engine over `dir`, a workspace [`worker`] laid out:
+/// its home, and so its local cache, is the one in `dir`.
+fn open(m: &Machine, mode: Mode, remote: &RemoteCache, dir: TempDir) -> anyhow::Result<Worker> {
     let prepares = Arc::new(AtomicUsize::new(0));
     let ws = builder(m, dir, mode)?
         .with_remote_cache(remote.uri())
@@ -378,16 +383,32 @@ target(
 /// over the real Go and its support files holding [`PAYLOAD`] bytes.
 fn pinned_fixture(m: &Machine) -> pluginstatictarget::Target {
     use hcore::htvalue::Value;
+    // `go.link` runs the tree's linker itself, not through `go`, so the tree
+    // carries the real one; everything else goes through the counted `go`.
+    let tool_dir = format!(
+        "pkg/tool/{}_{}",
+        hcore::htplatform::os(),
+        hcore::htplatform::arch()
+    );
     let run = format!(
-        "mkdir -p go/bin go/pkg/tool && cp {go} go/bin/go && cp {go} go/bin/gofmt && \
+        "mkdir -p go/bin go/{tool_dir} && cp {go} go/bin/go && cp {go} go/bin/gofmt && \
          chmod +x go/bin/go go/bin/gofmt && cp {fake} go/pkg/fake.bin && \
-         echo tools > go/pkg/tool/README && echo go{v} > go/VERSION",
+         cp {link} go/{tool_dir}/link && echo go{v} > go/VERSION",
         go = sh_quote(&m.path("tree-go")),
         fake = sh_quote(&m.path("fake.bin")),
+        link = sh_quote(&format!("{}/{tool_dir}/link", m.real_goroot)),
         v = HERMETIC_GO,
     );
     pluginstatictarget::Target {
-        addr: format!("//@heph/go/toolchain/{HERMETIC_GO}:go"),
+        // The address a consumer names: the version's package, with this
+        // host's `os`/`arch` args. Without them the consumers resolve the go
+        // provider's own toolchain and download the real SDK, and no `tree`
+        // line is ever logged.
+        addr: format!(
+            "//@heph/go/toolchain/{HERMETIC_GO}:go@arch={},os={}",
+            hcore::htplatform::arch(),
+            hcore::htplatform::os(),
+        ),
         driver: "bash".to_string(),
         run: Some(run),
         out: std::collections::HashMap::from([
@@ -672,10 +693,19 @@ async fn host_launcher_from_another_go_fails_the_probe() -> anyhow::Result<()> {
     );
     assert_eq!(m.count(Tag::Launcher, true)?, 1, "{:?}", m.invocations()?);
 
-    // Nothing was cached: a second request probes, and fails, again.
+    // Nothing was cached: the next heph process on this workspace probes, and
+    // fails, again. A second request on the same engine would not show it:
+    // the go provider memoizes its `_golist` reads for its own lifetime,
+    // errors included (`import_closure_cache`), so that request fails on the
+    // first one's error without resolving the probe. A fresh engine over the
+    // same home and local cache is what "the next request" is here.
+    let Workspace { dir, engine } = cold.ws;
+    drop(engine);
+    let next = open(&m, mode, &remote, dir)?;
     assert!(
-        cold.ws.run_drained(BIN).await.is_err(),
-        "the second request built"
+        next.ws.run_drained(BIN).await.is_err(),
+        "the next process built: {:?}",
+        m.invocations()?
     );
     assert_eq!(
         m.count(Tag::Launcher, true)?,
