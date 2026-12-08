@@ -326,7 +326,7 @@ mod tests {
         // one process and threaded, so cases run under a lock and reset it.
         let _guard = GOLDEN.lock().unwrap_or_else(|e| e.into_inner());
         uucore::error::set_exit_code(0);
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         let dir = tmp.path();
         setup(dir);
         let cwd = std::env::current_dir().unwrap();
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn shim_dir_links_every_applet_at_the_binary() {
-        let home = tempfile::tempdir().unwrap();
+        let home = hcore::fsutil::tempdir().unwrap();
         let exe = home.path().join("heph");
         std::fs::write(&exe, "not really a binary").unwrap();
 
@@ -619,7 +619,7 @@ mod tests {
 
     #[test]
     fn shim_dir_is_idempotent_and_leaves_no_staging_behind() {
-        let home = tempfile::tempdir().unwrap();
+        let home = hcore::fsutil::tempdir().unwrap();
         let exe = home.path().join("heph");
         std::fs::write(&exe, "b").unwrap();
 
@@ -642,7 +642,7 @@ mod tests {
         // so one caller's stale-dir cleanup raced another's symlinks and
         // failed with "Directory not empty". Repeat to make the window likely.
         for _ in 0..20 {
-            let home = tempfile::tempdir().unwrap();
+            let home = hcore::fsutil::tempdir().unwrap();
             let exe = home.path().join("heph");
             std::fs::write(&exe, "b").unwrap();
 
@@ -668,7 +668,7 @@ mod tests {
     fn shim_dir_separates_two_binaries_sharing_a_home() {
         // Two installs sharing a home must not share a shim set — the links
         // point at a specific binary, not at "whichever heph".
-        let home = tempfile::tempdir().unwrap();
+        let home = hcore::fsutil::tempdir().unwrap();
         let a = home.path().join("a-heph");
         let b = home.path().join("b-heph");
         std::fs::write(&a, "a").unwrap();

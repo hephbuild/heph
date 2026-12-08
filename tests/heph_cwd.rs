@@ -11,7 +11,7 @@ use heph::htpkg::PkgBuf;
 
 #[test]
 fn heph_cwd_sets_the_root_and_the_cwd_package_once_per_process() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let root = dir.path().join("ws");
     let sub = root.join("svc/api");
     std::fs::create_dir_all(&sub).expect("create the subdir");

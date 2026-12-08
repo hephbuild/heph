@@ -78,7 +78,7 @@ mod tests {
 
     #[test]
     fn reads_backing_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("log.txt");
         std::fs::write(&path, b"line1\nline2\n").expect("write");
 

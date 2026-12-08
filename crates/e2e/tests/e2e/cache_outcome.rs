@@ -77,7 +77,7 @@ fn fold(events: &[BuildEvent]) -> CacheCounts {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_local_run_is_all_local_hits() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), THREE_TARGETS);
     let engine = build_engine_with_remote(root.path(), None);
 
@@ -97,8 +97,8 @@ async fn warm_local_run_is_all_local_hits() {
 /// is still a hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_hits_are_not_misses() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
     write_pkg(root.path(), THREE_TARGETS);
 
@@ -129,8 +129,8 @@ async fn remote_hits_are_not_misses() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_run_counts_one_miss_per_target() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
     write_pkg(root.path(), THREE_TARGETS);
 
@@ -155,7 +155,7 @@ async fn cold_run_counts_one_miss_per_target() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn miss_without_remote_is_still_a_miss() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(root.path(), THREE_TARGETS);
 
     let engine = build_engine_with_remote(root.path(), None);
@@ -179,7 +179,7 @@ async fn miss_without_remote_is_still_a_miss() {
 /// of its groups, resolved concurrently — are one target and one outcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn variants_share_one_outcome() {
-    let root = tempfile::tempdir().expect("root tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
     write_pkg(
         root.path(),
         r#"target(name = "v", driver = "bash",
@@ -224,8 +224,8 @@ async fn variants_share_one_outcome() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uncacheable_emits_no_outcome() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
     write_pkg(
         root.path(),
@@ -253,8 +253,8 @@ async fn uncacheable_emits_no_outcome() {
 /// exactly one outcome, cold and warm.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn counts_add_up_over_the_real_stream() {
-    let root = tempfile::tempdir().expect("root tempdir");
-    let remote = tempfile::tempdir().expect("remote tempdir");
+    let root = hcore::fsutil::tempdir().expect("root tempdir");
+    let remote = hcore::fsutil::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
     write_pkg(
         root.path(),

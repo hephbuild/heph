@@ -576,7 +576,7 @@ mod tests {
         streams: Streams,
         ctoken: &StdCancellationToken,
     ) -> (std::io::Result<ExitStatus>, String, String) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (spawned, _) = hexecrunner::spawn_io(
             hexecrunner::RunnerRef::local(),
             sh(dir.path(), script),
@@ -694,7 +694,7 @@ mod tests {
     /// before are kept, the redactor's held-back tail included.
     #[tokio::test]
     async fn drive_abandons_a_pipe_left_open_after_exit() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("log.txt");
         let mut log = RunLog::own_file(None, None, path.clone(), Needles::new(["s3cr3t-x"]));
         let script = Script::new([Ok((StreamId::Stderr, "before s3cr"))], true);
@@ -771,7 +771,7 @@ mod tests {
                 .expect("runtime");
             let res = rt.block_on(async {
                 let ctoken = StdCancellationToken::new();
-                let dir = tempfile::tempdir().expect("tempdir");
+                let dir = hcore::fsutil::tempdir().expect("tempdir");
                 let (spawned, _) = hexecrunner::spawn_io(
                     hexecrunner::RunnerRef::local(),
                     sh(dir.path(), FLOOD_AFTER_EXIT),
@@ -1076,7 +1076,7 @@ mod tests {
     /// still running, and a data stream reaches only the observer.
     #[tokio::test]
     async fn pump_streams_log_live_and_keeps_data_out() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let gate = dir.path().join("gate");
         let (out_w, err_w) = (Shared::default(), Shared::default());
         let (mut o, mut e) = (out_w.clone(), err_w.clone());
@@ -1120,7 +1120,7 @@ mod tests {
     /// keeps its `NotFound` in the chain.
     #[tokio::test]
     async fn output_returns_both_streams_and_logs_only_the_log() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (out_w, err_w) = (Shared::default(), Shared::default());
         let (mut o, mut e) = (out_w.clone(), err_w.clone());
         let mut log = RunLog::captured(Some(&mut o), Some(&mut e));
@@ -1174,7 +1174,7 @@ mod tests {
     /// captured path writes no file of its own.
     #[tokio::test]
     async fn pump_keeps_arrival_order_across_streams() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("log.txt");
         let mut log = RunLog::own_file(None, None, path.clone(), None);
         // Each line waits for the previous to be written, so arrival order is
@@ -1200,7 +1200,7 @@ mod tests {
     /// scrubbed by the shared scrubber, including a secret split across writes.
     #[tokio::test]
     async fn own_file_path_is_scrubbed() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("log.txt");
         let secret = "s3cr3t-token-value-0123456789";
         let sink = Shared::default();
@@ -1258,7 +1258,7 @@ mod tests {
     /// last line with no trailing newline is kept as it came.
     #[tokio::test]
     async fn a_refusing_writer_fails_nothing_and_the_own_file_is_whole() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("log.txt");
         let out_w = Shared::default();
         let (mut o, mut refusing) = (out_w.clone(), Refusing);
@@ -1300,7 +1300,7 @@ mod tests {
         drop(log);
         assert_eq!(sink.0.lock().expect("lock").as_slice(), want);
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("log.txt");
         let needles = Needles::new(["a-secret-that-never-appears"]);
         let mut log = RunLog::own_file(None, None, path.clone(), needles);
@@ -1314,7 +1314,7 @@ mod tests {
     /// writer; an empty write is no write.
     #[tokio::test]
     async fn empty_output_writes_nothing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("log.txt");
         let sink = Shared::default();
         let mut s = sink.clone();

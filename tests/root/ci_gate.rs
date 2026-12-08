@@ -605,7 +605,7 @@ struct GateRun {
 fn run_gate(script: &str, env: &[(&str, &str)], lookup: Lookup) -> GateRun {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let output = dir.path().join("github_output");
     let gh_args = dir.path().join("gh_args");
     let bin = dir.path().join("bin");

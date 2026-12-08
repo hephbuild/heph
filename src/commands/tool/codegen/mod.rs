@@ -326,7 +326,7 @@ mod tests {
     /// truncate and its write.
     #[test]
     fn write_gitignore_never_exposes_a_partial_file() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let root = dir.path().to_path_buf();
         let a = "# heph\n".repeat(20_000).into_bytes();
         let b = "/gen/\n".repeat(30_000).into_bytes();
@@ -369,7 +369,7 @@ mod tests {
     fn write_gitignore_keeps_permissions_and_a_symlink() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let root = dir.path();
         std::fs::write(root.join("real"), "old\n")?;
         std::fs::set_permissions(root.join("real"), std::fs::Permissions::from_mode(0o640))?;
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o640);
 
         // No `.gitignore` yet: created, as `std::fs::write` did.
-        let fresh = tempfile::tempdir()?;
+        let fresh = hcore::fsutil::tempdir()?;
         write_gitignore(fresh.path(), b"x\n")?;
         assert_eq!(read_gitignore(fresh.path())?, b"x\n");
         Ok(())

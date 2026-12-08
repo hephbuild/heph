@@ -1713,7 +1713,7 @@ async fn attach_reads_a_pending_notice_from_the_run_home() {
     use crate::tui::{App as _, TUIAppView as _};
 
     const NOTICE: &str = "drop the table";
-    let ws = tempfile::tempdir().expect("tempdir");
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
     std::fs::write(ws.path().join(".hephconfig"), "").expect("write .hephconfig");
     let global = crate::commands::GlobalOptions::default();
     let (_engine, home) =
@@ -1731,8 +1731,8 @@ async fn attach_reads_a_pending_notice_from_the_run_home() {
             hashout: format!("{:x}", hasher.digest()),
         },
     }];
-    let elsewhere = tempfile::tempdir().expect("tempdir");
-    let sessions = tempfile::tempdir().expect("tempdir");
+    let elsewhere = hcore::fsutil::tempdir().expect("tempdir");
+    let sessions = hcore::fsutil::tempdir().expect("tempdir");
 
     for (pid, recorded_home, shows) in [
         (1_u32, home.as_path(), NOTICE),
@@ -2127,7 +2127,7 @@ fn chmod_tree(root: &Path, dir_mode: u32, file_mode: u32) {
 
 #[tokio::test]
 async fn viewers_never_write() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
     let root = tmp.path().join("sessions");
     let done = SessionId::new(T0, 1);
     let live = SessionId::new(T0 + 3_000, 2);
@@ -2175,7 +2175,7 @@ async fn viewers_never_write() {
 
 #[tokio::test]
 async fn list_never_reads_events() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
     let root = tmp.path().join("sessions");
     let id = SessionId::new(T0, 1);
     let dir = write_session(
@@ -2236,7 +2236,7 @@ async fn list_json_says_panicked() {
 
 #[tokio::test]
 async fn list_shows_newer_format_placeholder() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = hcore::fsutil::tempdir().expect("tempdir");
     let root = tmp.path().join("sessions");
     let id = SessionId::new(T0, 1);
     let dir = root.join(id.encode());

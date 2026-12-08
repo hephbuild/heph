@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn root_hint_only_for_a_bare_path_missing_here_and_present_at_the_root() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let root = dir.path();
         let sub = root.join("sub");
         std::fs::create_dir_all(root.join("p"))?;

@@ -468,7 +468,7 @@ pub fn to_run_value(lines: Vec<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
+    use hcore::fsutil::TempDir;
 
     /// A fresh resolver per call, so no test sees another's memo.
     fn decode_package(pkg: &PkgBuf, workspace_root: &Path) -> Option<Arc<GoPackageKind>> {
@@ -480,7 +480,7 @@ mod tests {
     }
 
     fn make_workspace_with_go_mod(module_path: &str) -> TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         std::fs::write(
             dir.path().join("go.mod"),
             format!("module {}\n\ngo 1.21\n", module_path),
@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn test_decode_non_go_returns_none() {
-        let ws = tempfile::tempdir().unwrap();
+        let ws = hcore::fsutil::tempdir().unwrap();
         // No go.mod anywhere
         let subdir = ws.path().join("some/pkg");
         std::fs::create_dir_all(&subdir).unwrap();
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn test_decode_nonexistent_dir_returns_none() {
-        let ws = tempfile::tempdir().unwrap();
+        let ws = hcore::fsutil::tempdir().unwrap();
         let pkg = PkgBuf::from("doesnotexist");
         assert!(decode_package(&pkg, ws.path()).is_none());
     }
@@ -612,7 +612,7 @@ mod tests {
     // what an earlier one saw, here a "not Go" from before the go.mod existed.
     #[test]
     fn test_resolver_memo_is_not_shared() {
-        let ws = tempfile::tempdir().unwrap();
+        let ws = hcore::fsutil::tempdir().unwrap();
         let pkg = PkgBuf::from("lib");
         let first = GoPkgResolver::new(ws.path().to_path_buf());
         assert!(first.decode(&pkg).is_none());
@@ -856,7 +856,7 @@ mod tests {
 
     #[test]
     fn test_encode_firstparty() {
-        let ws = tempfile::tempdir().unwrap();
+        let ws = hcore::fsutil::tempdir().unwrap();
         let src = ws.path().join("mylib");
         std::fs::create_dir_all(&src).unwrap();
         let vref = VariantRef::new("dev", "");

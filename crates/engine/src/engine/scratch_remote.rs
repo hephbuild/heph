@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn pack_and_unpack_round_trip_including_symlinks() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let (src, dst) = (tmp.path().join("s"), tmp.path().join("d"));
         std::fs::create_dir_all(src.join("sub")).expect("mkdir");
         std::fs::write(src.join("sub").join("f"), b"contents").expect("write");
@@ -695,7 +695,7 @@ mod tests {
     /// snapshot's key and meta are what hashing it in memory gave.
     #[test]
     fn the_streamed_digest_is_the_digest_of_the_whole_archive() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let src = tmp.path().join("lineage").join("head");
         std::fs::create_dir_all(src.join("sub")).expect("mkdir");
         for i in 0..64 {
@@ -820,7 +820,7 @@ mod tests {
     /// skipped without hiding the rest.
     #[tokio::test]
     async fn heads_in_reads_metas_concurrently_and_skips_bad_ones() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let mut objects = std::collections::BTreeMap::new();
         let enc = |m: &SnapshotMeta| borsh::to_vec(m).expect("encode");
         for g in 0..16u64 {
@@ -861,7 +861,7 @@ mod tests {
     /// cache, and an empty lineage has no head.
     #[tokio::test]
     async fn best_in_scope_picks_what_better_ranks_first() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let enc = |m: &SnapshotMeta| borsh::to_vec(m).expect("encode");
         let objects = [
             ("0000000000000004.a.meta", enc(&meta("master", 4, 900))),
@@ -896,7 +896,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pull_unpacks_what_it_downloaded() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let body = packed_tree(tmp.path());
         let len = body.len() as u64;
         let set = crate::engine::remote_cache::RemoteCacheSet::with_backend(
@@ -930,7 +930,7 @@ mod tests {
     /// the archive is unpacked only once it is whole.
     #[tokio::test]
     async fn a_download_that_dies_midway_leaves_the_dir_untouched() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let body = packed_tree(tmp.path());
         let half = body.len() / 2;
         let set = crate::engine::remote_cache::RemoteCacheSet::with_backend(
@@ -966,7 +966,7 @@ mod tests {
 
     #[test]
     fn local_meta_round_trips_and_rejects_a_foreign_format() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         write_local_meta(tmp.path(), "s", "master", &meta("master", 3, 10));
         assert_eq!(
             read_local_meta(tmp.path(), "s", "master"),
@@ -994,7 +994,7 @@ mod tests {
 
     #[test]
     fn an_absent_local_meta_is_none_rather_than_an_error() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         assert_eq!(read_local_meta(tmp.path(), "nope", "master"), None);
     }
 }

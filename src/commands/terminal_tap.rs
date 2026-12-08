@@ -200,7 +200,7 @@ mod tests {
     /// wrote.
     #[tokio::test]
     async fn a_file_is_not_a_terminal() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let tap = TerminalTap::new();
         let mut out = Tapped::new(file_in(dir.path(), "out"), &tap);
         let mut err = Tapped::new(file_in(dir.path(), "err"), &tap);
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(told, "\n✗ //p:t · exit status 1 · heph log //p:t\n");
 
         // Failed, but every byte went to files: the box tells it, not a line.
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let tap = TerminalTap::new();
         let mut out = Tapped::new(file_in(dir.path(), "out"), &tap);
         let mut err = Tapped::new(file_in(dir.path(), "err"), &tap);

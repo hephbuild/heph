@@ -1312,7 +1312,7 @@ mod log_tests {
     /// Each of `deps` is an input a failure names as declared in `deps`.
     #[tokio::test]
     async fn deps_are_inputs_declared_in_deps() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let driver = fake(dir.path(), "exit 0");
         let parse = ParseRequest {
             request_id: "test".to_string(),
@@ -1397,7 +1397,7 @@ mod log_tests {
     /// runner config.
     #[tokio::test]
     async fn devenv_progress_reaches_the_log_and_the_environment_never_does() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let driver = fake(
             dir.path(),
             "echo 'building shell' >&2; printf 'APP_CHANNEL=stable\\0TOKEN=env-secret-value\\0'",
@@ -1422,7 +1422,7 @@ mod log_tests {
     /// writers see nothing.
     #[tokio::test]
     async fn a_failed_shell_is_logged_under_log_capture_and_unchanged_without() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let driver = fake(
             dir.path(),
             "echo 'error: devenv.nix is broken' >&2; printf 'PARTIAL=env\\0'; exit 1",
@@ -1600,7 +1600,7 @@ echo '{root}'"#,
     /// placeholder left out.
     #[tokio::test]
     async fn every_store_path_runner_json_names_is_in_the_declared_closure() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (body, exist) = env_naming_store_paths(dir.path());
         let driver = fake(dir.path(), &body);
         fake_nix(dir.path());
@@ -1634,7 +1634,7 @@ echo '{root}'"#,
     /// earlier run left there is replaced, not refused.
     #[tokio::test]
     async fn declares_exactly_the_covering_path_and_roots_it_under_home() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
         let driver = fake(dir.path(), &body);
         fake_nix(dir.path());
@@ -1672,7 +1672,7 @@ echo '{root}'"#,
     /// nothing declared.
     #[tokio::test]
     async fn an_output_naming_no_store_path_roots_nothing_and_runs_no_nix() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let driver = fake(dir.path(), "printf 'APP_CHANNEL=stable\\0PATH=/usr/bin\\0'");
         fake_nix(dir.path());
 
@@ -1686,7 +1686,7 @@ echo '{root}'"#,
     /// environment's store paths are not rooted, and a `bin:` in the store is.
     #[tokio::test]
     async fn a_session_runner_roots_what_its_launch_names_not_the_capture() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
         let mut driver = fake(dir.path(), &body);
         fake_nix(dir.path());
@@ -1712,12 +1712,12 @@ echo '{root}'"#,
     /// whichever `nix` does it.
     #[tokio::test]
     async fn rooting_reaches_neither_the_def_hash_nor_runner_json() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
         let rooting = fake(dir.path(), &body);
         fake_nix(dir.path());
 
-        let other = tempfile::tempdir().expect("tempdir");
+        let other = hcore::fsutil::tempdir().expect("tempdir");
         let mut elsewhere = fake(other.path(), &body);
         // The same `devenv` and store, through another `nix` under another home.
         // (`bin:` is hashed, rightly: it decides what the capture is.)
@@ -1750,7 +1750,7 @@ echo '{root}'"#,
     /// run made is still there: nothing removed it before the build.
     #[tokio::test]
     async fn a_failed_root_fails_the_run_and_writes_no_runner_json() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
         let driver = fake(dir.path(), &body);
         script(
@@ -1788,7 +1788,7 @@ echo '{root}'"#,
     #[tokio::test]
     async fn what_nix_would_refuse_at_the_gcroot_is_cleared() {
         for plant in ["file", "link out of the store"] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let (body, _) = env_naming_store_paths(dir.path());
             let driver = fake(dir.path(), &body);
             fake_nix(dir.path());
@@ -1815,7 +1815,7 @@ echo '{root}'"#,
     /// leaves no `runner.json` to be cached unrooted.
     #[tokio::test]
     async fn missing_nix_fails_with_a_clear_message() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
         // `fake` points `nix` at `dir/nix`, which nothing writes here.
         let driver = fake(dir.path(), &body);
@@ -1890,7 +1890,7 @@ echo '{root}'"#,
     /// `+`) is kept whole; and a path the store does not have is left out.
     #[test]
     fn resolving_trims_an_over_long_read_and_drops_what_the_store_lacks() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let plain = store_dir_path(dir.path(), 0, "python3-3.14.8");
         let with_eq = store_dir_path(dir.path(), 1, "a=b");
         let with_dash = store_dir_path(dir.path(), 3, "foo-bar");

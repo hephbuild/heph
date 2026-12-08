@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 fn heph(args: &[&str]) -> Output {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = tempfile::tempdir().expect("home");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("home");
     Command::new(PathBuf::from(env!("CARGO_BIN_EXE_heph")))
         .arg("version")
         .args(args)

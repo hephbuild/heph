@@ -892,7 +892,7 @@ mod tests {
     /// `target not found`.
     #[tokio::test]
     async fn an_unresolvable_candidate_does_not_fail_the_credential_walk() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -1057,13 +1057,13 @@ mod tests {
     /// or not.
     #[tokio::test]
     async fn status_exits_non_zero_unless_every_row_is_ok() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         // PATH is set wherever a test runs.
         let ok = credential_engine(root.path(), vec![env_source("PATH")])?;
         run_status(Arc::clone(&ok), false).await?;
         run_status(ok, true).await?;
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let unset = || env_source("HEPH_AUTH_TEST_CERTAINLY_UNSET_TOKEN");
         for json in [false, true] {
             let missing = credential_engine(root.path(), vec![unset()])?;
@@ -1092,11 +1092,11 @@ mod tests {
     /// whether a source was chosen is in the document.
     #[tokio::test]
     async fn explain_fails_when_no_source_applies_unless_json() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let ok = credential_engine(root.path(), vec![env_source("PATH")])?;
         run_explain(ok, false).await?;
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let unset = || env_source("HEPH_AUTH_TEST_CERTAINLY_UNSET_TOKEN");
         let err = run_explain(credential_engine(root.path(), vec![unset()])?, false)
             .await
@@ -1176,7 +1176,7 @@ mod tests {
     /// now acquires from the chosen source and signs in when that fails.
     #[tokio::test]
     async fn login_signs_in_when_the_chosen_source_fails_to_acquire() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let marker = root.path().join("signed-in");
         let expired = installed_exec_source("echo 'session expired' >&2; exit 1", &marker);
         run_login(credential_engine(root.path(), vec![expired])?).await?;
@@ -1190,13 +1190,13 @@ mod tests {
     async fn login_leaves_a_working_source_alone_unless_forced() -> anyhow::Result<()> {
         let working = r#"echo '{"t":"tok"}'"#;
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let marker = root.path().join("signed-in");
         let src = installed_exec_source(working, &marker);
         run_login(credential_engine(root.path(), vec![src])?).await?;
         assert!(!marker.exists(), "a working session needs no sign-in");
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let marker = root.path().join("signed-in");
         let src = installed_exec_source(working, &marker);
         run_login_with(credential_engine(root.path(), vec![src])?, true).await?;
@@ -1208,7 +1208,7 @@ mod tests {
     /// its sign-in does not run.
     #[tokio::test]
     async fn login_skips_sources_the_walk_never_reached() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let marker = root.path().join("signed-in");
         let unreached = installed_exec_source("exit 1", &marker);
         run_login(credential_engine(
@@ -1260,7 +1260,7 @@ mod tests {
     /// session the command never sees.
     #[tokio::test]
     async fn a_sign_in_runs_with_its_source_env() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let marker = root.path().join("seen");
         let mut m = match stale_exec_source("unused") {
             Value::Map(m) => m,
@@ -1289,7 +1289,7 @@ mod tests {
     #[tokio::test]
     async fn login_runs_a_shared_sign_in_once() -> anyhow::Result<()> {
         let working = r#"echo '{"t":"tok"}'"#;
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let shared = root.path().join("shared");
         let other = root.path().join("other");
         let by_env = root.path().join("by-env");
@@ -1346,7 +1346,7 @@ mod tests {
     /// once.
     #[tokio::test]
     async fn login_runs_a_sign_in_two_stale_sources_share_once() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let marker = root.path().join("signed-in");
         let stale = || {
             let mut m = match counting_exec_source("exit 1", &marker) {
@@ -1369,14 +1369,14 @@ mod tests {
     /// sign-in fails the command.
     #[tokio::test]
     async fn login_runs_the_stale_sign_in_and_takes_its_exit() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         run_login(credential_engine(
             root.path(),
             vec![stale_exec_source("true")],
         )?)
         .await?;
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let err = run_login(credential_engine(
             root.path(),
             vec![stale_exec_source("false")],
@@ -1386,7 +1386,7 @@ mod tests {
         assert!(err.to_string().contains("`false` exited with"), "{err:#}");
 
         // Nothing stale: nothing runs, and that is a success.
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         run_login(credential_engine(root.path(), vec![env_source("PATH")])?).await?;
         Ok(())
     }

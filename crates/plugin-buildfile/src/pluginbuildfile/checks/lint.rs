@@ -1015,7 +1015,7 @@ def f(k: heph.types.bash.Kwargs):
         // An ordinary target: the same spec with or without the kwargs.
         let src = "target(name = \"a\", driver = \"bash\", run = \"echo\")\n";
         let eval = |kwargs: std::sync::Arc<DriverKwargs>| {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let loader = crate::pluginbuildfile::run_file::tests::source_loader_with(
                 dir.path().to_path_buf(),
                 kwargs,

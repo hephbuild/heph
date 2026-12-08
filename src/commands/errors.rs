@@ -1164,7 +1164,7 @@ mod tests {
     /// box alike.
     #[test]
     fn render_anyhow_relative_and_escaped() {
-        let ws = tempfile::tempdir().unwrap();
+        let ws = hcore::fsutil::tempdir().unwrap();
         let slot = SessionSlot::new();
         slot.set_workspace(ws.path(), ws.path(), &ws.path().join(".heph"));
         let build = ws.path().join("a/BUILD");
@@ -2314,7 +2314,7 @@ mod tests {
     /// failure with no kept log (its tail in memory only) gets none.
     #[test]
     fn ci_report_names_heph_log() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let mut r = exited(dir.path(), "//web:lint", &["line"]);
         let path = r
             .left_behind
@@ -2356,7 +2356,7 @@ mod tests {
     #[test]
     fn failure_box_names_an_unusual_sandbox_fate() {
         use hplugin::error::SandboxFate;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let with = |fate: Option<&SandboxFate>| {
             let mut r = exited(dir.path(), "//p:a", &["line"]);
             if let Some(l) = r.left_behind.as_mut() {
@@ -2409,7 +2409,7 @@ mod tests {
     /// stay in the error for the exit code.
     #[test]
     fn ci_end_leaves_out_a_failure_printed_live() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let failed = |addr: &str| failure(addr, exited(dir.path(), addr, &["first", "last words"]));
         let (live, not_live) = (failed("//web:lint"), failed("//web:test"));
 
@@ -2479,7 +2479,7 @@ mod tests {
     /// does the same through `message` (`report.rs`).
     #[test]
     fn relpath_in_cause_not_in_log_box() {
-        let ws = tempfile::tempdir().unwrap();
+        let ws = hcore::fsutil::tempdir().unwrap();
         let root = ws.path().to_path_buf();
         let build = root.join("a/BUILD");
         let said = format!("{}:1: tool said so", build.display());
@@ -2513,7 +2513,7 @@ mod tests {
     /// numbered under the message.
     #[test]
     fn renders_target_failure_with_log_box() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let mut lines = vec!["stuff"; 8];
         lines.push("not gucci");
         let r = exited(dir.path(), "//simple_fail:d1", &lines);

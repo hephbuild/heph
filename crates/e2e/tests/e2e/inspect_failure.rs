@@ -341,7 +341,7 @@ async fn query_records_the_broken_file_as_culprit() -> anyhow::Result<()> {
 #[tokio::test]
 async fn inspect_failure_finds_the_slot() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     let c = ctl.path().display();
     // Fails while `<ctl>/fail` exists, leaving a trace under `r/`; passes
     // once it is gone. The switch sits outside the workspace, where no hash

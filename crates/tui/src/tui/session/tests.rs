@@ -133,7 +133,7 @@ pub(super) fn start() -> SessionStart {
 /// `End`, a final status carrying the exit, and a released lock.
 #[test]
 fn recorder_round_trip_matches_live_view() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
     let dir = session.dir().to_path_buf();
     let mut live = BuildState::new();
@@ -187,7 +187,7 @@ fn recorder_round_trip_matches_live_view() {
 /// I6: the root, the session directory and every file are user-only.
 #[test]
 fn files_are_user_only() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let sessions = root.path().join("sessions");
     let session = Session::open(&SessionRoot::new(&sessions), start()).expect("open");
     session.tap().event(events().remove(0));
@@ -204,7 +204,7 @@ fn files_are_user_only() {
 /// failed, and leaves no session directory behind — every run, not a leak each.
 #[test]
 fn failed_lock_leaves_no_directory() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let sessions = root.path().join("sessions");
     let faults = Faults {
         fail_lock: true,
@@ -227,7 +227,7 @@ fn failed_lock_leaves_no_directory() {
 /// unreadable, never as having no status (which reads `lost`).
 #[test]
 fn newer_status_is_unreadable_not_missing() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
     session.finish(Some(0), false);
     std::fs::write(
@@ -252,7 +252,7 @@ fn unwritable_root_fails_cleanly() {
         eprintln!("skipped: root ignores directory modes");
         return;
     }
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let dot_heph = home.path().join(".heph");
     std::fs::create_dir(&dot_heph).expect("mkdir");
     std::fs::set_permissions(&dot_heph, std::fs::Permissions::from_mode(0o500)).expect("chmod");
@@ -267,7 +267,7 @@ fn unwritable_root_fails_cleanly() {
 /// its fd (like the events fd) is close-on-exec, so no child keeps it alive.
 #[test]
 fn lock_released_on_exit_and_not_inherited() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let lock = lockfile::acquire_owner_lock(&dir.path().join(files::LOCK)).expect("lock");
     let events = std::fs::OpenOptions::new()
         .create_new(true)
@@ -285,7 +285,7 @@ fn lock_released_on_exit_and_not_inherited() {
     drop(events);
     drop(lock);
 
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
     let lock_path = session.dir().join(files::LOCK);
     assert!(lockfile::is_held(&lock_path).expect("probe"));
@@ -397,7 +397,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
 /// senders keep going without error, and finish still releases the lock.
 #[test]
 fn enospc_warns_once() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let captured = Captured::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(captured.clone())
@@ -432,7 +432,7 @@ fn enospc_warns_once() {
 /// so the pending count cannot underflow into a false "fell behind" stop.
 #[test]
 fn send_after_finish_is_dropped_silently() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let captured = Captured::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(captured.clone())
@@ -460,7 +460,7 @@ fn send_after_finish_is_dropped_silently() {
 /// finisher past its timeout.
 #[test]
 fn recorder_blocked_write_does_not_block_app() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let rec = recorder_with(
         dir.path(),
@@ -493,7 +493,7 @@ fn recorder_blocked_write_does_not_block_app() {
 /// I1: a recorder that panics costs the recording, not the run.
 #[test]
 fn recorder_panic_does_not_fail_app() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let rec = recorder_with(
         dir.path(),
         Box::new(io::sink()),
@@ -515,7 +515,7 @@ fn recorder_panic_does_not_fail_app() {
 /// A10: past the cap, one `Truncated` and nothing else but `End`.
 #[test]
 fn events_cap_truncates() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let file = std::fs::File::create(dir.path().join(files::EVENTS)).expect("events");
     let rec = recorder_with(dir.path(), Box::new(file), Faults::default());
     let tap = rec.tap();
@@ -561,7 +561,7 @@ fn events_cap_truncates() {
 /// log lines (a replay reads them). A build event is not.
 #[test]
 fn events_cap_keeps_the_ending_view_records() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let file = std::fs::File::create(dir.path().join(files::EVENTS)).expect("events");
     let rec = recorder_with(dir.path(), Box::new(file), Faults::default());
     let tap = rec.tap();
@@ -629,7 +629,7 @@ fn events_cap_keeps_the_ending_view_records() {
 #[test]
 fn status_json_is_capped_through_the_recorder() {
     const N: u64 = 50_000;
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = hcore::fsutil::tempdir().expect("tempdir");
     let rec = recorder_with(dir.path(), Box::new(io::sink()), Faults::default());
     let tap = rec.tap();
     let ev = |kind| BuildEvent {
@@ -726,7 +726,7 @@ fn status_json_is_capped_through_the_recorder() {
 /// A12: a taken id is skipped for a fresh draw.
 #[test]
 fn id_collision_retries() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let taken = SessionId::new(1_000, 5);
     std::fs::create_dir(root.path().join(taken.encode())).expect("mkdir");
     let mut draws = [5u8, 5, 6].into_iter();
@@ -811,14 +811,14 @@ fn entries(p: &Path) -> usize {
 /// closes it.
 #[tokio::test]
 async fn run_app_records_through_the_slot() {
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let slot = Arc::new(SessionSlot::new());
     slot.configure(
         SessionRoot::from_env(None, Some(home.path().as_os_str())),
         vec!["heph".into()],
     );
     // The cwd heph resolved (`HEPH_CWD`), not the process's own.
-    let ws = tempfile::tempdir().expect("tempdir");
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
     let cwd = ws.path().join("sub");
     slot.set_workspace(&cwd, ws.path(), &ws.path().join(".heph"));
     assert!(run_in(&slot, true).await);
@@ -842,7 +842,7 @@ async fn run_app_records_through_the_slot() {
 /// A3: a viewer's app records nothing.
 #[tokio::test]
 async fn viewer_does_not_record_itself() {
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let slot = Arc::new(SessionSlot::new());
     slot.configure(
         SessionRoot::from_env(None, Some(home.path().as_os_str())),
@@ -873,7 +873,7 @@ fn killed_private_session(private: &Path) -> std::path::PathBuf {
 /// that run records publicly or privately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_session_private_dir() {
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let slot = Arc::new(SessionSlot::new());
     let root = SessionRoot::from_env(Some("1".as_ref()), Some(home.path().as_os_str()));
     let private = home.path().join(".heph").join(PRIVATE_SESSIONS_DIR);
@@ -922,7 +922,7 @@ async fn home_unset_runs_without_session() {
     assert!(run_in(&slot, true).await);
     assert!(slot.dir().is_none());
     // An unwritable root behaves the same.
-    let ro = tempfile::tempdir().expect("tempdir");
+    let ro = hcore::fsutil::tempdir().expect("tempdir");
     std::fs::set_permissions(ro.path(), std::fs::Permissions::from_mode(0o500)).expect("chmod");
     let slot = Arc::new(SessionSlot::new());
     slot.configure(
@@ -940,7 +940,7 @@ async fn home_unset_runs_without_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_source_follows_until_end() {
     use futures::StreamExt as _;
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
     let tap = session.tap();
     let mut evs = events().into_iter();
@@ -1008,7 +1008,7 @@ async fn until_caught_up(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn follow_sees_an_end_written_mid_follow() {
     use futures::StreamExt as _;
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
     let tap = session.tap();
     let mut evs = events().into_iter();
@@ -1054,7 +1054,7 @@ async fn follow_reads_a_lock_freed_without_end_as_lost() {
     use futures::StreamExt as _;
     // A real session gives a real `meta.json` and a first record; the owner
     // below is hand-made so it can die without writing `End`.
-    let template = tempfile::tempdir().expect("tempdir");
+    let template = hcore::fsutil::tempdir().expect("tempdir");
     let real = Session::open(&SessionRoot::new(template.path()), start()).expect("open");
     real.tap()
         .event(events().into_iter().next().expect("one event"));
@@ -1062,7 +1062,7 @@ async fn follow_reads_a_lock_freed_without_end_as_lost() {
     let events_file = std::fs::read_to_string(real.dir().join(files::EVENTS)).expect("events");
     let first = events_file.lines().next().expect("a first record");
 
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let dir = root.path().join(real.id().encode());
     std::fs::create_dir(&dir).expect("mkdir");
     std::fs::copy(real.dir().join(files::META), dir.join(files::META)).expect("meta");
@@ -1103,7 +1103,7 @@ async fn follow_reads_a_lock_freed_without_end_as_lost() {
 /// writes no request file into it: nobody would ever answer one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inflight_is_refused_without_the_capability() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
     let meta_path = session.dir().join(files::META);
     let mut meta = SessionMeta::decode(&std::fs::read(&meta_path).expect("meta")).expect("meta");
@@ -1143,7 +1143,7 @@ fn lock_wait(addr: &str, pid: u32) -> BuildEvent {
 /// reading only the cache; the second event with the pid is not resolved again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiver_resolves_the_holder_before_the_fold() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let holder = Session::open(&SessionRoot::new(root.path()), start()).expect("holder");
     let pid = std::process::id();
     let names = HolderNames::new(Some(SessionRoot::new(root.path())), None);
@@ -1360,7 +1360,7 @@ async fn receiver_names_two_pids_in_a_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn record_only_takes_the_parked_event_first() {
     use futures::FutureExt as _;
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
     let lookup = GatedLookup::new(false);
     let names = lookup.names(some_session);

@@ -1399,7 +1399,7 @@ mod tests {
     /// the winner would say a build consults something it never reaches.
     #[test]
     fn the_local_walk_stops_at_the_first_warm_lineage() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let warm = |sc: &str| {
             let d = head_dir(home.path(), "s1", sc);
             std::fs::create_dir_all(&d).expect("mkdir");
@@ -1441,7 +1441,7 @@ mod tests {
     /// consulted, so reporting them would invent a restore that cannot happen.
     #[test]
     fn seeding_off_means_the_walk_never_leaves_its_own_lineage() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let d = head_dir(home.path(), "s1", "master");
         std::fs::create_dir_all(&d).expect("mkdir");
         std::fs::write(d.join("f"), b"x").expect("write");
@@ -1456,7 +1456,7 @@ mod tests {
     /// it would read as a second, separate chance at the same directory.
     #[test]
     fn a_fallback_repeating_the_current_scope_is_not_a_second_chance() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let trace = local_trace(
             home.path(),
             "s1",
@@ -1833,7 +1833,7 @@ mod tests {
     /// one they had before they moved behind the progress app.
     #[tokio::test]
     async fn head_and_pull_keep_their_exits_under_the_progress_app() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let engine = one_scratch_engine(root.path())?;
         let session = Arc::new(SessionSlot::new());
         let sink = || LogSink::new_direct_with(Arc::clone(&session));
@@ -1899,7 +1899,7 @@ mod tests {
     /// is a whole, empty list.
     #[tokio::test]
     async fn head_and_pull_json_documents() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let engine = one_scratch_engine(root.path())?;
         let session = Arc::new(SessionSlot::new());
         let sink = LogSink::new_direct_with(Arc::clone(&session));
@@ -1951,7 +1951,7 @@ mod tests {
     /// warmable — and is reported rather than silently dropped.
     #[tokio::test]
     async fn scratch_keeps_going_under_the_default_request_state() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = crate::engine::Engine::new(crate::engine::Config {
             parallelism: None,
             ..crate::engine::Config::for_tests(root.path())

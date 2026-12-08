@@ -3361,10 +3361,10 @@ fn eval_ast(
 pub(crate) mod tests {
     use super::*;
     use crate::pluginbuildfile::provider::FunctionSource;
+    use hcore::fsutil::tempdir;
     use hcore::htvalue::signature::Param;
     use hplugin::function::{DeclaredState, DeclaredTarget, FnOutcome};
     use std::fs;
-    use tempfile::tempdir;
 
     fn named(name: &str, driver: &str) -> OnTargetPayload {
         OnTargetPayload {
@@ -4199,7 +4199,7 @@ target(
         }
     }
 
-    fn make_provider(tmp_dir: &tempfile::TempDir) -> Provider {
+    fn make_provider(tmp_dir: &hcore::fsutil::TempDir) -> Provider {
         let mut p = Provider {
             root: tmp_dir.path().to_path_buf(),
             ..Provider::default()
@@ -6358,7 +6358,11 @@ target(name = "t_in_app", driver = SHARED)
         }
     }
 
-    fn provider_with_fn(tmp_dir: &tempfile::TempDir, name: &str, f: Arc<dyn PluginFn>) -> Provider {
+    fn provider_with_fn(
+        tmp_dir: &hcore::fsutil::TempDir,
+        name: &str,
+        f: Arc<dyn PluginFn>,
+    ) -> Provider {
         let mut provider = Provider {
             root: tmp_dir.path().to_path_buf(),
             ..Provider::default()

@@ -658,7 +658,7 @@ mod tests {
     /// the tar's member order and so the artifact's hashout.
     #[test]
     fn matches_glob_on_a_symlink_free_tree() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         for f in [
             "a",
@@ -722,7 +722,7 @@ mod tests {
     /// A pattern glob does not compile is refused by both.
     #[test]
     fn invalid_patterns_are_refused_like_glob() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for pattern in ["***", "a**", "[", "out/a**/x"] {
             assert!(
                 glob::glob(&dir.path().join(pattern).to_string_lossy()).is_err(),
@@ -743,7 +743,7 @@ mod tests {
     /// by a literal last component is yielded like glob yields it.
     #[test]
     fn links_matched_last_are_yielded_like_glob() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path();
         touch(root, "out/real/b.txt");
         symlink("missing", root.join("out/dangling")).expect("link");
@@ -775,7 +775,7 @@ mod tests {
     /// the link points at.
     #[test]
     fn refuses_to_descend_a_directory_symlink() {
-        let outer = tempfile::tempdir().expect("tempdir");
+        let outer = hcore::fsutil::tempdir().expect("tempdir");
         let root = outer.path().join("ws");
         touch(&root, "out/a.txt");
         touch(outer.path(), "third_party/x/lib.js");
@@ -816,7 +816,7 @@ mod tests {
     /// host it may be a directory.
     #[test]
     fn refuses_foreign_links_whether_or_not_they_resolve() {
-        let outer = tempfile::tempdir().expect("tempdir");
+        let outer = hcore::fsutil::tempdir().expect("tempdir");
         let root = outer.path().join("ws");
         touch(&root, "out/a.txt");
         symlink("/heph-no-such-dir/x", root.join("out/abs")).expect("link");
@@ -854,7 +854,7 @@ mod tests {
     /// directories, matches); other links are not.
     #[test]
     fn descends_stage_links() {
-        let outer = tempfile::tempdir().expect("tempdir");
+        let outer = hcore::fsutil::tempdir().expect("tempdir");
         let stage = outer.path().join("stage");
         let root = outer.path().join("ws");
         touch(&stage, "h1/go/src/a.txt");
@@ -905,7 +905,7 @@ mod tests {
     /// that stays inside, or is only matched last, is as before.
     #[test]
     fn refuses_to_climb_out_of_the_root() {
-        let outer = tempfile::tempdir().expect("tempdir");
+        let outer = hcore::fsutil::tempdir().expect("tempdir");
         let root = outer.path().join("ws");
         touch(&root, "out/a.txt");
         touch(outer.path(), "secret.txt");
@@ -929,7 +929,7 @@ mod tests {
 
     #[test]
     fn refuses_an_absolute_pattern() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let err = ours(dir.path(), "/etc/*").expect_err("absolute");
         assert!(format!("{err:#}").contains("absolute"), "{err:#}");
     }
@@ -939,7 +939,7 @@ mod tests {
     /// matched nothing (`src/[team]` reads as one of `t`, `e`, `a`, `m`).
     #[test]
     fn takes_a_root_holding_metacharacters_literally() {
-        let outer = tempfile::tempdir().expect("tempdir");
+        let outer = hcore::fsutil::tempdir().expect("tempdir");
         for name in ["src/[team]", "ws*", "ws?", "ws]"] {
             let root = outer.path().join(name);
             touch(&root, "a.txt");
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn walks_a_non_utf8_root() {
         use std::os::unix::ffi::OsStrExt as _;
-        let outer = tempfile::tempdir().expect("tempdir");
+        let outer = hcore::fsutil::tempdir().expect("tempdir");
         let root = outer.path().join(std::ffi::OsStr::from_bytes(b"ws\xff"));
         if fs::create_dir(&root).is_err() {
             return;
@@ -984,7 +984,7 @@ mod tests {
     /// and a stage link is followed.
     #[test]
     fn declared_paths_refuse_linked_ancestors() {
-        let outer = tempfile::tempdir().expect("tempdir");
+        let outer = hcore::fsutil::tempdir().expect("tempdir");
         let stage = outer.path().join("stage");
         let root = outer.path().join("ws");
         touch(&root, "out/real/x.js");

@@ -13,8 +13,8 @@ fn heph_bin() -> PathBuf {
 }
 
 /// A shim directory holding a symlink to `heph` for each of `names`.
-fn shims(names: &[&str]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("shim dir");
+fn shims(names: &[&str]) -> hcore::fsutil::TempDir {
+    let dir = hcore::fsutil::tempdir().expect("shim dir");
     for name in names {
         std::os::unix::fs::symlink(heph_bin(), dir.path().join(name)).expect("symlink");
     }
@@ -47,7 +47,7 @@ fn stdout(out: &Output) -> String {
 #[test]
 fn ls_lists_a_directory_one_name_per_line_sorted() {
     let bin = shims(&["ls"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     for name in ["b", "a", "C", ".hidden"] {
         std::fs::write(ws.path().join(name), "").expect("write");
     }
@@ -71,7 +71,7 @@ fn ls_lists_a_directory_one_name_per_line_sorted() {
 #[test]
 fn pwd_prints_the_working_directory() {
     let bin = shims(&["pwd"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let real = ws.path().canonicalize().expect("canonicalize");
     let got = stdout(&run(bin.path(), ws.path(), "pwd", &["-P"]));
     assert_eq!(got, format!("{}\n", real.display()));
@@ -80,7 +80,7 @@ fn pwd_prints_the_working_directory() {
 #[test]
 fn test_answers_through_its_exit_code() {
     let bin = shims(&["test"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     std::fs::write(ws.path().join("f"), "x").expect("write");
     let code = |args: &[&str]| run(bin.path(), ws.path(), "test", args).status.code();
     assert_eq!(code(&["-f", "f"]), Some(0));
@@ -92,7 +92,7 @@ fn test_answers_through_its_exit_code() {
 #[test]
 fn which_answers_for_the_path_it_was_given() {
     let bin = shims(&["which", "ls"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let got = stdout(&run(bin.path(), ws.path(), "which", &["ls"]));
     assert_eq!(got, format!("{}\n", bin.path().join("ls").display()));
     // The host's directories are not on this PATH, so the host's tools are
@@ -104,7 +104,7 @@ fn which_answers_for_the_path_it_was_given() {
 #[test]
 fn printenv_reads_the_environment_it_was_given() {
     let bin = shims(&["printenv"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     let got = stdout(&run(
         bin.path(),
         ws.path(),
@@ -119,7 +119,7 @@ fn printenv_reads_the_environment_it_was_given() {
 #[test]
 fn checksums_and_od_print_known_vectors() {
     let bin = shims(&["cksum", "b2sum", "od"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     std::fs::write(ws.path().join("empty"), "").expect("write");
     std::fs::write(ws.path().join("ab"), "ab").expect("write");
     assert_eq!(
@@ -140,7 +140,7 @@ fn checksums_and_od_print_known_vectors() {
 #[test]
 fn du_counts_apparent_bytes() {
     let bin = shims(&["du"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     std::fs::write(ws.path().join("f"), vec![b'x'; 1000]).expect("write");
     assert_eq!(
         stdout(&run(bin.path(), ws.path(), "du", &["-b", "f"])),
@@ -151,7 +151,7 @@ fn du_counts_apparent_bytes() {
 #[test]
 fn yes_repeats_until_its_reader_stops() {
     let bin = shims(&["yes", "head"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     // `yes | head -n 2`, without a shell: yes must stop on the closed pipe
     // rather than spin, or the `wait` below hangs.
     let mut yes = Command::new(bin.path().join("yes"))
@@ -176,7 +176,7 @@ fn yes_repeats_until_its_reader_stops() {
 #[test]
 fn identity_applets_agree_with_the_process() {
     let bin = shims(&["id", "whoami", "groups"]);
-    let ws = tempfile::tempdir().expect("ws");
+    let ws = hcore::fsutil::tempdir().expect("ws");
     // A file this test creates is owned by the effective uid, which is what
     // `id -u` reports — no libc call needed to know the right answer.
     let probe = ws.path().join("probe");

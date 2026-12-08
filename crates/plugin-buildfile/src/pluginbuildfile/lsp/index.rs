@@ -281,7 +281,7 @@ mod tests {
     /// [`index_for`], with `files` (relative path, text) written under the
     /// workspace root first, for the BUILD to load.
     fn index_with(content: &str, files: &[(&str, &str)]) -> DocIndex {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = hcore::fsutil::tempdir().unwrap();
         for (rel, text) in files {
             let path = tmp.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();

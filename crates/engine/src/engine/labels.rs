@@ -99,10 +99,10 @@ mod tests {
     use super::*;
     use crate::engine::Config;
     use hbuiltins::pluginstatictarget;
+    use hcore::fsutil::tempdir;
     use hmodel::htmatcher::Matcher;
     use hmodel::htpkg::PkgBuf;
     use std::collections::HashMap;
-    use tempfile::tempdir;
 
     fn target(pkg: &str, name: &str, labels: &[&str]) -> pluginstatictarget::Target {
         pluginstatictarget::Target {
@@ -211,7 +211,7 @@ mod tests {
     fn fault_engine(
         targets: impl Fn() -> Vec<pluginstatictarget::Target>,
         providers: Vec<Faults>,
-    ) -> anyhow::Result<(Arc<Engine>, Vec<Arc<GetLog>>, tempfile::TempDir)> {
+    ) -> anyhow::Result<(Arc<Engine>, Vec<Arc<GetLog>>, hcore::fsutil::TempDir)> {
         let root = tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,

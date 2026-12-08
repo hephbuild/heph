@@ -358,8 +358,8 @@ fn remote_object_count(dir: &Path) -> usize {
 /// outcome is a `Miss` that says which path is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_gone_reruns() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     let path = store.path().join("env");
     write_pkg(root.path(), DETERMINISTIC);
     let knobs = Knobs::new(vec![path.clone()]);
@@ -417,8 +417,8 @@ async fn host_path_gone_reruns() -> anyhow::Result<()> {
 /// The path is kept: one run, then a local hit, from a fresh engine too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_present_hits() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     write_pkg(root.path(), DETERMINISTIC);
     let knobs = Knobs::new(vec![store.path().join("env")]);
 
@@ -445,8 +445,8 @@ async fn host_path_present_hits() -> anyhow::Result<()> {
 /// copies the new bytes, never the stale entry's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_gone_dependent_hashout() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     let path = store.path().join("env");
     write_pkg(root.path(), VARYING);
     let knobs = Knobs::new(vec![path.clone()]);
@@ -495,8 +495,8 @@ async fn host_path_gone_dependent_hashout() -> anyhow::Result<()> {
 /// dependent stays a local hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_gone_dependent_stays_hit() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     let path = store.path().join("env");
     write_pkg(root.path(), DETERMINISTIC);
     let knobs = Knobs::new(vec![path.clone()]);
@@ -539,8 +539,8 @@ async fn host_path_gone_dependent_stays_hit() -> anyhow::Result<()> {
 /// the entry or build: it runs nothing and leaves the entry in place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_gone_hash_only() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     let path = store.path().join("env");
     write_pkg(root.path(), DETERMINISTIC);
     let knobs = Knobs::new(vec![path.clone()]);
@@ -599,8 +599,8 @@ async fn host_path_gone_hash_only() -> anyhow::Result<()> {
 /// the write lock finds the rebuilt entry under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_path_gone_concurrent_requests_run_once() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     let path = store.path().join("env");
     write_pkg(
         root.path(),
@@ -644,8 +644,8 @@ target(name = "hp", driver = "hostpaths", run = "sleep 0.5; echo $RANDOM$RANDOM$
 /// manifest is gone after the first failed re-run), and the next run retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_gone_rerun_fails() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     let path = store.path().join("env");
     write_pkg(root.path(), DETERMINISTIC);
     let knobs = Knobs::new(vec![path.clone()]);
@@ -697,8 +697,8 @@ async fn host_path_gone_rerun_fails() -> anyhow::Result<()> {
 /// asserted by the engine's `rerun_hashout_change_logs_info`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_path_gone_hashout_changed_logs() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     let path = store.path().join("env");
     write_pkg(root.path(), VARYING);
     let knobs = Knobs::new(vec![path.clone()]);
@@ -733,9 +733,9 @@ async fn host_path_gone_hashout_changed_logs() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_paths_with_remote_upload_fails() -> anyhow::Result<()> {
     for configured in [true, false] {
-        let root = tempfile::tempdir()?;
-        let store = tempfile::tempdir()?;
-        let remote = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
+        let store = hcore::fsutil::tempdir()?;
+        let remote = hcore::fsutil::tempdir()?;
         let path = store.path().join("env");
         // The default `cache`: on, remote on.
         write_pkg(
@@ -792,9 +792,9 @@ async fn host_paths_with_remote_upload_fails() -> anyhow::Result<()> {
 ///   3. the path deleted, remote on, no paths: the local entry is stale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_entry_skips_remote_pull() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
-    let remote_dir = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
+    let remote_dir = hcore::fsutil::tempdir()?;
     let path = store.path().join("env");
     write_pkg(
         root.path(),
@@ -856,8 +856,8 @@ async fn stale_entry_skips_remote_pull() -> anyhow::Result<()> {
 /// declare different lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_paths_do_not_move_hashes() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     let [a, b, c] = ["a", "b", "c"].map(|n| store.path().join(n));
     write_pkg(root.path(), DETERMINISTIC);
     let knobs = Knobs::new(vec![a.clone()]);
@@ -895,8 +895,8 @@ async fn host_paths_do_not_move_hashes() -> anyhow::Result<()> {
 /// one naming a path that does not exist, and succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_paths_on_uncacheable_target() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let store = hcore::fsutil::tempdir()?;
     write_pkg(
         root.path(),
         r#"target(name = "hp", driver = "hostpaths", run = "echo fixed > $OUT", out = "o.txt",

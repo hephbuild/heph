@@ -898,7 +898,7 @@ mod scope_tests {
 
     #[tokio::test]
     async fn a_cold_lineage_with_no_fallback_resolves_to_its_own_empty_dir() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let (got, prepared) = resolve_scope_dir(tmp.path(), "s", &opts("feat", &[], true), &addr())
             .await
             .expect("resolve");
@@ -910,7 +910,7 @@ mod scope_tests {
     /// `feat` starts from a copy of `master` rather than from nothing.
     #[tokio::test]
     async fn a_new_scope_seeds_from_its_fallback() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let master = head_dir(tmp.path(), "s", "master");
         std::fs::create_dir_all(master.join("sub")).expect("mkdir");
         std::fs::write(master.join("sub").join("f"), b"warm").expect("write");
@@ -934,7 +934,7 @@ mod scope_tests {
     /// advance the cache its base builds from.
     #[tokio::test]
     async fn seeding_leaves_the_fallback_untouched() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let master = head_dir(tmp.path(), "s", "master");
         std::fs::create_dir_all(&master).expect("mkdir");
         std::fs::write(master.join("f"), b"base").expect("write");
@@ -950,7 +950,7 @@ mod scope_tests {
 
     #[tokio::test]
     async fn seed_on_fork_off_starts_cold() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let master = head_dir(tmp.path(), "s", "master");
         std::fs::create_dir_all(&master).expect("mkdir");
         std::fs::write(master.join("f"), b"warm").expect("write");
@@ -966,7 +966,7 @@ mod scope_tests {
     /// An already-warm lineage is used as-is; nothing re-seeds over live work.
     #[tokio::test]
     async fn a_warm_scope_is_never_reseeded() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         for (scope, body) in [("master", b"base".as_slice()), ("feat", b"mine".as_slice())] {
             let d = head_dir(tmp.path(), "s", scope);
             std::fs::create_dir_all(&d).expect("mkdir");
@@ -985,7 +985,7 @@ mod scope_tests {
     /// skipped rather than erroring.
     #[tokio::test]
     async fn fallbacks_are_tried_in_order_and_missing_ones_are_skipped() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let develop = head_dir(tmp.path(), "s", "develop");
         std::fs::create_dir_all(&develop).expect("mkdir");
         std::fs::write(develop.join("f"), b"develop").expect("write");
@@ -1006,7 +1006,7 @@ mod scope_tests {
     /// itself — that is a no-op at best and a self-copy at worst.
     #[tokio::test]
     async fn a_scope_does_not_seed_from_itself() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let (got, prepared) =
             resolve_scope_dir(tmp.path(), "s", &opts("feat", &["feat"], true), &addr())
                 .await
@@ -1017,7 +1017,7 @@ mod scope_tests {
 
     #[test]
     fn copy_tree_recreates_symlinks_rather_than_following_them() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let (src, dst) = (tmp.path().join("a"), tmp.path().join("b"));
         std::fs::create_dir_all(src.join("d")).expect("mkdir");
         std::fs::write(src.join("d").join("f"), b"x").expect("write");
@@ -1169,7 +1169,7 @@ mod tests {
     /// looks idle to both.
     #[tokio::test]
     async fn preparing_a_scratch_emits_a_span_carrying_its_outcome() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let (engine, rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
@@ -1206,7 +1206,7 @@ mod tests {
     /// "this build paid nothing" from "this build refilled the cache".
     #[tokio::test]
     async fn a_warm_lineage_reports_warm() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let (engine, _rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
@@ -1231,7 +1231,7 @@ mod tests {
     /// why.
     #[tokio::test]
     async fn dropping_an_oversized_cache_is_reported_as_an_outcome() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let (engine, _rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
@@ -1257,7 +1257,7 @@ mod tests {
     /// so there is nothing over a cap and nothing to drop.
     #[tokio::test]
     async fn an_audit_is_not_subject_to_the_cap() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let (engine, _rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
@@ -1276,7 +1276,7 @@ mod tests {
     /// cache — the report would read as an outage rather than a deliberate run.
     #[tokio::test]
     async fn the_audit_reports_itself_rather_than_looking_like_a_cold_cache() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let (engine, _rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
@@ -1325,7 +1325,7 @@ mod tests {
         started.recv().expect("the one blocking thread is occupied");
 
         let outcome = rt.block_on(async {
-            let tmp = tempfile::tempdir().expect("tempdir");
+            let tmp = hcore::fsutil::tempdir().expect("tempdir");
             let (engine, rec) = recording_engine(tmp.path());
             let rs = engine.new_state_with_events(true, None);
             let r = resolved(Access::Shared);
@@ -1369,7 +1369,7 @@ mod tests {
     /// two events each saying "nothing was wrong".
     #[tokio::test]
     async fn an_uncontended_slot_emits_no_wait_notice() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let (engine, rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
@@ -1399,7 +1399,7 @@ mod tests {
     /// what it was waiting for.
     #[tokio::test]
     async fn a_contended_slot_announces_the_wait_and_names_the_cache() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let (engine, rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
@@ -1460,7 +1460,7 @@ mod tests {
     /// renderer falls back to naming the access mode instead.
     #[tokio::test]
     async fn self_contention_names_no_holder_process() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let (engine, _rec) = recording_engine(tmp.path());
         let rs = engine.new_state_with_events(true, None);
@@ -1544,7 +1544,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_wedged_remote_starts_the_scratch_cold_instead_of_hanging() {
         for at in [WedgeAt::List, WedgeAt::Meta, WedgeAt::Snapshot] {
-            let tmp = tempfile::tempdir().expect("tempdir");
+            let tmp = hcore::fsutil::tempdir().expect("tempdir");
             let (mut engine, _rec) = recording_engine(tmp.path());
             let meta = borsh::to_vec(&crate::engine::scratch_remote::SnapshotMeta {
                 format: crate::engine::scratch_remote::SNAPSHOT_FORMAT,

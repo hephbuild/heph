@@ -580,7 +580,7 @@ mod tests {
     /// caller's sink instead, and what did resolve is still cleaned.
     #[tokio::test]
     async fn clean_forwards_skips_to_the_callers_request() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(dir.path())
@@ -662,9 +662,9 @@ mod tests {
     /// A clean task announces itself by its `list_target_entries` call, which is
     /// the first thing `clean_addr` does — so the log is a direct read of
     /// "enumeration progress vs work started".
-    fn test_engine_watching_enumeration() -> (Arc<Engine>, Arc<Mutex<Vec<usize>>>, tempfile::TempDir)
-    {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn test_engine_watching_enumeration()
+    -> (Arc<Engine>, Arc<Mutex<Vec<usize>>>, hcore::fsutil::TempDir) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let mut engine = Engine::new(Config {
             // `fan_out` is `2 * parallelism`, so this pins the in-flight cap

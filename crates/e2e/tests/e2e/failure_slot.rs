@@ -261,8 +261,8 @@ fn engine_with_remote(root: &Path, remote_uri: &str) -> Arc<Engine> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_target_log_not_in_cache() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let remote = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     std::fs::create_dir_all(root.path().join("p"))?;
     std::fs::write(
         root.path().join("p/BUILD"),
@@ -348,7 +348,7 @@ fn toggled(ws: &Workspace, ctl: &Path, cache: bool) {
 #[tokio::test]
 async fn failure_slot_cleared_when_target_reruns() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path(), false);
     std::fs::write(ctl.path().join("fail"), "rerun-marker\n")?;
     failures(&ws.engine, "//p:t", &ResultOptions::default()).await?;
@@ -362,7 +362,7 @@ async fn failure_slot_cleared_when_target_reruns() -> anyhow::Result<()> {
 #[tokio::test]
 async fn failure_slot_cleared_on_cache_hit() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path(), true);
     ws.run("//p:t").await?;
     // A forced rerun at the same revision fails, as another process's would.
@@ -395,7 +395,7 @@ async fn failure_slot_cleared_on_cache_hit() -> anyhow::Result<()> {
 #[tokio::test]
 async fn rerun_failing_without_output_replaces_the_slot() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path(), false);
     std::fs::write(ctl.path().join("fail"), "first-marker\n")?;
     failures(&ws.engine, "//p:t", &ResultOptions::default()).await?;
@@ -420,7 +420,7 @@ async fn rerun_failing_without_output_replaces_the_slot() -> anyhow::Result<()> 
 #[tokio::test]
 async fn failure_slot_replaced_on_refailure() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path(), false);
     std::fs::write(ctl.path().join("fail"), "marker-one\n")?;
     failures(&ws.engine, "//p:t", &ResultOptions::default()).await?;
@@ -510,7 +510,7 @@ async fn concurrent_failures_same_target_slot_never_mixed() -> anyhow::Result<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn single_fill_under_concurrent_callers() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     let c = ctl.path().display();
     ws.write_build_file(
         "p",
@@ -753,7 +753,7 @@ async fn strip_fill_id(engine: &Engine, addr: &str) {
 #[tokio::test]
 async fn slot_replaced_says_newer_failed_run() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path(), false);
     std::fs::write(ctl.path().join("fail"), "marker-one\n")?;
     let first = log_ref(
@@ -779,7 +779,7 @@ async fn slot_replaced_says_newer_failed_run() -> anyhow::Result<()> {
 #[tokio::test]
 async fn slot_cleared_says_cleared() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path(), false);
     std::fs::write(ctl.path().join("fail"), "cleared-marker\n")?;
     let log = log_ref(
@@ -847,7 +847,7 @@ async fn slot_without_fill_id_where_record_has_one_reads_replaced() -> anyhow::R
 #[tokio::test]
 async fn slot_replaced_after_open_streams_the_old_fd() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    let ctl = tempfile::tempdir()?;
+    let ctl = hcore::fsutil::tempdir()?;
     toggled(&ws, ctl.path(), false);
     std::fs::write(ctl.path().join("fail"), "marker-one\n")?;
     let log = log_ref(

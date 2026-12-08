@@ -150,7 +150,7 @@ mod tests {
     /// `.hephconfig` at the corpus root, so every `prepare` failed).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_generated_corpus_runs_a_full_hit_rep() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let params = bench_corpus::CorpusParams {
             seed: 1,
             target_count: 8,
@@ -177,7 +177,7 @@ mod tests {
     fn wipe_cache_clears_a_home_holding_read_only_dirs() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(dir.path().join(bench_corpus::CONFIG_FILE), "").expect("write config");
         let home = cache_dir(dir.path()).expect("home dir");
         let locked = home.join("gomodcache/example.com/m@v1.0.0");

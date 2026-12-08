@@ -79,7 +79,7 @@ macro_rules! skip_unless_docker {
 /// Build a trivial image under `tag`, with `marker` as a label so two tags can
 /// be given genuinely different content.
 fn build_image(tag: &str, marker: &str) -> bool {
-    let Ok(dir) = tempfile::tempdir() else {
+    let Ok(dir) = hcore::fsutil::tempdir() else {
         return false;
     };
     if std::fs::write(
@@ -101,7 +101,7 @@ fn build_image(tag: &str, marker: &str) -> bool {
 /// Build the marker image: a real base (the runner needs a shell to hold the
 /// container open) plus a file that only exists inside it.
 fn build_marker_image() -> bool {
-    let Ok(dir) = tempfile::tempdir() else {
+    let Ok(dir) = hcore::fsutil::tempdir() else {
         return false;
     };
     if std::fs::write(
@@ -185,7 +185,7 @@ target(
 async fn the_mounted_home_is_the_resolved_one_even_in_a_package_named_sandbox() -> anyhow::Result<()>
 {
     use std::os::unix::fs::PermissionsExt;
-    let bin = tempfile::tempdir()?;
+    let bin = hcore::fsutil::tempdir()?;
     let docker = bin.path().join("docker");
     std::fs::write(&docker, "#!/bin/sh\necho sha256:stub\n")?;
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755))?;
@@ -265,7 +265,7 @@ fn stub_docker_workspace(bin: &std::path::Path) -> anyhow::Result<htestkit::Work
 #[cfg(unix)]
 #[tokio::test]
 async fn image_can_name_the_target_that_loaded_it() -> anyhow::Result<()> {
-    let bin = tempfile::tempdir()?;
+    let bin = hcore::fsutil::tempdir()?;
     std::fs::write(bin.path().join("digest"), "sha256:one\n")?;
     let ws = stub_docker_workspace(bin.path())?;
     ws.write_build_file(
@@ -317,7 +317,7 @@ async fn a_reload_under_a_fixed_tag_moves_a_reference_runners_fingerprint() -> a
 /// it again: the second build must inspect again and see the new digest.
 #[cfg(unix)]
 async fn reload_moves_the_fingerprint(runner: &str) -> anyhow::Result<()> {
-    let bin = tempfile::tempdir()?;
+    let bin = hcore::fsutil::tempdir()?;
     std::fs::write(bin.path().join("digest"), "sha256:one\n")?;
     let ws = stub_docker_workspace(bin.path())?;
     ws.write_build_file(
@@ -363,7 +363,7 @@ async fn an_image_target_that_wrote_no_ref_is_refused() -> anyhow::Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_absent_target_image_names_the_target() -> anyhow::Result<()> {
-    let bin = tempfile::tempdir()?;
+    let bin = hcore::fsutil::tempdir()?;
     // No `digest` file: the stub's `cat` fails, as `docker image inspect` does
     // for an image the daemon does not hold.
     let ws = stub_docker_workspace(bin.path())?;
@@ -409,7 +409,7 @@ async fn an_image_target_with_no_output_is_refused() -> anyhow::Result<()> {
 /// what `image` expects and the target it named, before docker is asked.
 #[cfg(unix)]
 async fn image_target_is_refused(load: &str) -> anyhow::Result<()> {
-    let bin = tempfile::tempdir()?;
+    let bin = hcore::fsutil::tempdir()?;
     std::fs::write(bin.path().join("digest"), "sha256:one\n")?;
     let ws = stub_docker_workspace(bin.path())?;
     ws.write_build_file(

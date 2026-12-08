@@ -1785,7 +1785,7 @@ mod tests {
     /// own fan-outs keep `2 × parallelism`.
     #[test]
     fn cpu_capacity_defaults_to_the_engines_parallelism() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let engine = Engine::new(Config {
             parallelism: Some(4),
@@ -1813,7 +1813,7 @@ mod tests {
 
     #[test]
     fn the_home_ignores_itself() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let engine = Engine::new(Config::for_tests(dir.path())).expect("engine");
         let ignore = engine.home.join(".gitignore");
@@ -1839,7 +1839,7 @@ mod tests {
     // itself for the sweep's whole duration.
     #[test]
     fn sweep_preserves_a_dir_whose_lock_is_held() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let dir = home.path().join("sandboxfuse1");
         std::fs::create_dir_all(&dir).expect("create sandboxfuse dir");
         let guard = FLock::new(dir.join("lock"))
@@ -1858,7 +1858,7 @@ mod tests {
 
     #[test]
     fn sweep_removes_a_dir_whose_lock_is_not_held() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let dir = home.path().join("sandboxfuse2");
         std::fs::create_dir_all(&dir).expect("create sandboxfuse dir");
         // A lock file can exist without being held (its owner exited without
@@ -1881,7 +1881,7 @@ mod tests {
 
     #[test]
     fn sweep_ignores_entries_that_do_not_match_the_naming_scheme() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let unrelated = home.path().join("sandboxfuse-not-a-pid");
         std::fs::create_dir_all(&unrelated).expect("create dir");
 
@@ -1958,8 +1958,8 @@ mod tests {
             )
         }
 
-        fn engine() -> (tempfile::TempDir, Engine) {
-            let root = tempfile::tempdir().expect("tempdir");
+        fn engine() -> (hcore::fsutil::TempDir, Engine) {
+            let root = hcore::fsutil::tempdir().expect("tempdir");
             let engine = Engine::new(Config::for_tests(root.path())).expect("engine");
             (root, engine)
         }

@@ -692,7 +692,7 @@ mod tests {
     /// as this one's.
     #[test]
     fn run_log_reader_follows_the_newest_run() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let root = tmp.path().join("sessions");
         live_file(&home, "runs/e/1.log", b"second\n");
@@ -750,7 +750,7 @@ mod tests {
     /// backslash, non-ASCII) is still found.
     #[test]
     fn run_log_lookup_prefilter_near_misses_and_escapes() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let root = tmp.path().join("sessions");
         live_file(&home, "runs/e/1.log", b"a\n");
@@ -792,7 +792,7 @@ mod tests {
     /// session of this home with no `RunLog` of the addr says nothing.
     #[test]
     fn run_log_reader_trusts_only_live_sessions_of_this_home() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let other = tmp.path().join("other").join("home");
         let root = tmp.path().join("sessions");
@@ -837,7 +837,7 @@ mod tests {
     /// yet), is "running, nothing written".
     #[test]
     fn a_started_run_that_wrote_nothing_reads_as_started() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let root = tmp.path().join("sessions");
         let sessions = SessionRoot::new(&root);
@@ -904,7 +904,7 @@ mod tests {
     /// home never answers.
     #[test]
     fn attached_dead_session_logs_read_as_absent() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         live_file(&home, "runs/e/0.log", b"left behind\n");
         let id = SessionId::new(1_800_000_000_001, 1);
@@ -934,7 +934,7 @@ mod tests {
     /// and a new start over the ended record is started again.
     #[test]
     fn attached_started_run_reads_as_started() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         live_file(&home, "runs/e/0.log", b"x");
         let id = SessionId::new(1_800_000_000_001, 1);
@@ -975,7 +975,7 @@ mod tests {
     /// it is named.
     #[test]
     fn find_run_log_picks_the_newest_session() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let root = tmp.path().join("sessions");
         live_file(&home, "runs/a/0.log", b"older");
@@ -1010,7 +1010,7 @@ mod tests {
     /// start, or another addr's, says nothing.
     #[test]
     fn a_start_that_does_not_stream_reads_not_streamed_until_a_byte_or_the_end() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let root = tmp.path().join("sessions");
         let sessions = SessionRoot::new(&root);
@@ -1130,7 +1130,7 @@ mod tests {
     /// older run's log, written before the start, does not clear it.
     #[test]
     fn a_run_log_written_before_its_start_still_clears_not_streamed() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let home = tmp.path().join("home");
         let root = tmp.path().join("sessions");
         live_file(&home, "runs/b/0.log", b"early\n");
@@ -1169,7 +1169,7 @@ mod tests {
     /// reader nor reads as a log.
     #[test]
     fn run_log_file_field_cannot_escape_home() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let root = tmp.path().join("sessions");
         let outside = tmp.path().join("outside");
         live_file(&outside, "e/0.log", b"secret");
@@ -1220,8 +1220,8 @@ mod tests {
     /// finds it; once the session ends, it reads as absent.
     #[test]
     fn run_log_record_outlives_cap() {
-        let user = tempfile::tempdir().expect("tempdir");
-        let ws = tempfile::tempdir().expect("tempdir");
+        let user = hcore::fsutil::tempdir().expect("tempdir");
+        let ws = hcore::fsutil::tempdir().expect("tempdir");
         let home = ws.path().join(".heph");
         let slot = Arc::new(SessionSlot::new());
         let root = SessionRoot::from_env(None, Some(user.path().as_os_str()));
@@ -1333,8 +1333,8 @@ mod tests {
     /// fixture's own encoding: an addr JSON has to escape is found.
     #[test]
     fn recorded_run_log_of_an_escaped_addr_is_found() {
-        let user = tempfile::tempdir().expect("tempdir");
-        let ws = tempfile::tempdir().expect("tempdir");
+        let user = hcore::fsutil::tempdir().expect("tempdir");
+        let ws = hcore::fsutil::tempdir().expect("tempdir");
         let home = ws.path().join(".heph");
         let slot = Arc::new(SessionSlot::new());
         let root = SessionRoot::from_env(None, Some(user.path().as_os_str()));

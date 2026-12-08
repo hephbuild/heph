@@ -155,7 +155,7 @@ mod tests {
     /// stubbed to print each group it is handed: its candidates, then the
     /// options it passes to `compadd`.
     fn describe_calls(lines: &str) -> String {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let out = dir.path().join("candidates");
         std::fs::write(&out, lines).expect("write candidates");
         let completer = dir.path().join("completer");

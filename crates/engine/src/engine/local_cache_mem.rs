@@ -395,7 +395,7 @@ mod tests {
     /// residency must not change the answer.
     #[test]
     fn file_path_delegates_to_the_durable_backend() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let inner = Arc::new(
             crate::engine::local_cache_fs::LocalCacheFS::new(dir.path().join("blobs")).expect("fs"),
         );
@@ -421,7 +421,7 @@ mod tests {
     /// for the life of the process.
     #[test]
     fn adopt_invalidates_the_resident_entry() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let inner = Arc::new(
             crate::engine::local_cache_fs::LocalCacheFS::new(dir.path().join("blobs")).expect("fs"),
         );

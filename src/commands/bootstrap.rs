@@ -1094,7 +1094,7 @@ mod tests {
     /// sandbox is removed.
     #[test]
     fn keep_failed_sandboxes_reaches_the_engine_config() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         std::fs::write(root.path().join(".hephconfig"), "").expect("write .hephconfig");
         let config = |global: &super::super::GlobalOptions| {
             engine_config(root.path(), global, BadEnv::Refuse, Vec::new())
@@ -1117,7 +1117,7 @@ mod tests {
     #[test]
     fn no_plugins_warns_only_for_a_command_engine() {
         let load = |text: &str| {
-            let root = tempfile::tempdir().expect("tempdir");
+            let root = hcore::fsutil::tempdir().expect("tempdir");
             std::fs::write(root.path().join(".hephconfig"), text).expect("write .hephconfig");
             config_yaml::load_from_root(root.path()).expect("load .hephconfig")
         };
@@ -1198,7 +1198,9 @@ mod tests {
         }
     }
 
-    fn build_engine_from_yaml(yaml: &str) -> anyhow::Result<(tempfile::TempDir, engine::Engine)> {
+    fn build_engine_from_yaml(
+        yaml: &str,
+    ) -> anyhow::Result<(hcore::fsutil::TempDir, engine::Engine)> {
         // Engine::new captures the ambient runtime for its request memoizers;
         // these are plain #[test]s, so provide one. Static: handles captured
         // from it stay valid for the life of the test process.
@@ -1213,7 +1215,7 @@ mod tests {
             })
             .enter();
         let file: config_yaml::ConfigYaml = serde_yaml::from_str(yaml)?;
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let config = file.resolve(dir.path())?;
         let home_dir = config.home_dir.clone();
         let mut e = engine::Engine::new(config)?;
@@ -1348,8 +1350,9 @@ fs:
     /// Build an engine + a shutdown trigger wired to the consumer state
     /// machine, but skip the SIGINT producer — tests drive the trigger
     /// directly to keep the path hermetic (no real signals).
-    fn build_engine_with_trigger() -> (tempfile::TempDir, Arc<engine::Engine>, ShutdownTrigger) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn build_engine_with_trigger() -> (hcore::fsutil::TempDir, Arc<engine::Engine>, ShutdownTrigger)
+    {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let engine = Arc::new(
             engine::Engine::new(engine::Config {

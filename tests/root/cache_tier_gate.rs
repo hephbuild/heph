@@ -106,7 +106,7 @@ pub(crate) fn non_test(text: &str) -> String {
 /// string literal — an addr such as `"//a:x"` — starts nothing, so the code
 /// after it is still code. Escapes and the `'"'` char literal are honoured;
 /// that is all a line-oriented scan needs.
-fn strip_line_comment(line: &str) -> &str {
+pub(crate) fn strip_line_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut in_str = false;
     let mut i = 0;

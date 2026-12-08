@@ -458,8 +458,8 @@ mod tests {
 
     /// A slot for `addr` under a fresh home, holding a log, an `out/` and,
     /// when `fixes`, a `fixes.txt`.
-    fn slot(addr: &Addr, fixes: bool) -> (tempfile::TempDir, FailureSlots) {
-        let home = tempfile::tempdir().expect("tempdir");
+    fn slot(addr: &Addr, fixes: bool) -> (hcore::fsutil::TempDir, FailureSlots) {
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let slots = FailureSlots::new(home.path());
         let dir = slots.slot_dir(addr);
         std::fs::create_dir_all(dir.join(OUT)).expect("mkdir out");
@@ -583,7 +583,7 @@ mod tests {
             args: Args,
         }
 
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let slots = FailureSlots::new(home.path());
         for (argv, want) in [
             (&["failure", "//web:lint"][..], None),

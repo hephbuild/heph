@@ -1517,8 +1517,8 @@ async fn codegen_import_runs_on_blocking_pool() -> anyhow::Result<()> {
 /// `codegen/` holds A's, and A's db is untouched.
 #[tokio::test]
 async fn shared_home_codegen_import_writes_its_own_db_file() -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
-    let (root_a, root_b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let home = hcore::fsutil::tempdir()?;
+    let (root_a, root_b) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
     if !xattrs_supported(root_b.path()) {
         eprintln!("skipping: this filesystem stores no user xattrs");
         return Ok(());
@@ -1569,7 +1569,7 @@ async fn shared_home_codegen_import_writes_its_own_db_file() -> anyhow::Result<(
 async fn codegen_import_on_read_only_home_exits_2() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let (root, home) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (root, home) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
     let engine = engine_with_home(root.path(), home.path())?;
     let codegen_dir = engine
         .codegen_index()

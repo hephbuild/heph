@@ -625,7 +625,7 @@ struct Lsp {
     client: Connection,
     server: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
     rt: Option<tokio::runtime::Runtime>,
-    dir: tempfile::TempDir,
+    dir: hcore::fsutil::TempDir,
     gate: Option<Arc<Gate>>,
     next_id: i32,
     /// Every `publishDiagnostics` params object received, in order.
@@ -692,7 +692,7 @@ impl Lsp {
         options: plugin_buildfile::pluginbuildfile::LspRunOptions,
         buildfile: hplugin::config::Options,
     ) -> Lsp {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         // Canonical, so macOS `/var` vs `/private/var` never splits a path.
         let root = dir.path().canonicalize().expect("canonical root");
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -4003,7 +4003,7 @@ const INVALID_PARAMS: i32 = -32602;
 #[test]
 fn initialize_warns_on_more_than_one_workspace_folder() {
     let mut lsp = Lsp::new();
-    let other = tempfile::tempdir().expect("tempdir");
+    let other = hcore::fsutil::tempdir().expect("tempdir");
     let root = lsp.root();
     lsp.request(
         "initialize",
@@ -4027,7 +4027,7 @@ fn initialize_warns_on_more_than_one_workspace_folder() {
 #[test]
 fn initialize_refuses_a_folder_outside_the_repo() {
     let mut lsp = Lsp::new();
-    let other = tempfile::tempdir().expect("tempdir");
+    let other = hcore::fsutil::tempdir().expect("tempdir");
     let code = lsp.error_code(
         "initialize",
         json!({
@@ -4042,7 +4042,7 @@ fn initialize_refuses_a_folder_outside_the_repo() {
 #[test]
 fn document_outside_the_root_gets_stock_with_a_reason() {
     let mut lsp = Lsp::start();
-    let other = tempfile::tempdir().expect("tempdir");
+    let other = hcore::fsutil::tempdir().expect("tempdir");
     let path = other
         .path()
         .canonicalize()
@@ -4106,7 +4106,7 @@ fn package_targets_of_a_file_in_a_build_package() {
 #[test]
 fn package_targets_refuses_a_uri_that_names_no_package() {
     let mut lsp = Lsp::start();
-    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let elsewhere = hcore::fsutil::tempdir().expect("tempdir");
     let outside = file_uri(&elsewhere.path().canonicalize().expect("canonical"));
     let missing = lsp.uri("no/such/dir");
     for (uri, says) in [

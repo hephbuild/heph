@@ -375,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn packages_dedups_within_and_across_providers() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -397,7 +397,7 @@ mod tests {
         Ok(())
     }
 
-    fn engine_with_builtins(root: &tempfile::TempDir) -> anyhow::Result<Engine> {
+    fn engine_with_builtins(root: &hcore::fsutil::TempDir) -> anyhow::Result<Engine> {
         Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -417,7 +417,7 @@ mod tests {
     /// the sandbox's list-file line order.
     #[tokio::test]
     async fn packages_sorts_each_providers_listing() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = engine_with_builtins(&root)?;
         // Deliberately reverse-sorted: the engine must impose its own order.
         engine.register_provider(move |_| {
@@ -451,7 +451,7 @@ mod tests {
             p1: &'static [&'static str],
             p2: &'static [&'static str],
         ) -> anyhow::Result<Vec<String>> {
-            let root = tempfile::tempdir()?;
+            let root = hcore::fsutil::tempdir()?;
             let mut engine = engine_with_builtins(&root)?;
             engine.register_provider(move |_| Box::new(ListsPkgs::new("p1", p1)))?;
             engine.register_provider(move |_| Box::new(ListsPkgs::new("p2", p2)))?;
@@ -490,7 +490,7 @@ mod tests {
     /// this would silently degrade into a copy of the test above.
     #[tokio::test]
     async fn packages_is_stable_across_requests_when_a_provider_reorders() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = engine_with_builtins(&root)?;
         let calls = Arc::new(AtomicUsize::new(0));
         engine.register_provider(enclose!((calls) move |_| {
@@ -621,7 +621,7 @@ mod tests {
     async fn packages_overlaps_the_provider_walks() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let inflight = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let delay = std::time::Duration::from_millis(120);
@@ -680,7 +680,7 @@ mod tests {
     /// packages //foo/...` printed all of them.
     #[tokio::test]
     async fn packages_scopes_the_listing_to_the_matcher() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = engine_with_builtins(&root)?;
         engine.register_provider(move |_| {
             Box::new(ListsPkgs::new(
@@ -707,7 +707,7 @@ mod tests {
     /// `And` intersects, so the package arm still decides.
     #[tokio::test]
     async fn packages_scope_survives_an_unprunable_and_arm() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = engine_with_builtins(&root)?;
         engine.register_provider(move |_| {
             Box::new(ListsPkgs::new(
@@ -733,7 +733,7 @@ mod tests {
     /// time; dropping a package here would lose results outright.
     #[tokio::test]
     async fn packages_keeps_everything_for_an_unprunable_matcher() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = engine_with_builtins(&root)?;
         engine.register_provider(move |_| Box::new(ListsPkgs::new("p1", &["bar", "foo"])))?;
         let engine = Arc::new(engine);

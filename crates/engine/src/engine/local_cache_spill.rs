@@ -413,8 +413,8 @@ mod tests {
     use super::*;
     use crate::engine::local_cache::{MANIFEST_V2, MANIFESTS};
     use crate::engine::local_cache_sqlite::{DEFAULT_MAX_CONCURRENT_PIPES, LocalCacheSQLite};
+    use hcore::fsutil::tempdir;
     use std::io::{Read, Write};
-    use tempfile::tempdir;
 
     fn addr() -> Addr {
         Addr::new(

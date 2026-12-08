@@ -563,7 +563,7 @@ mod tests {
     /// failed tool writes the target's own `log.txt` and returns it.
     #[tokio::test]
     async fn an_older_host_keeps_its_own_log_of_a_failure_only() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("log.txt");
         let mut log = ToolLog::OwnFile(path.clone());
         format_outcome(&mut log, &output(0, "rewrote\n", "warn\n"))

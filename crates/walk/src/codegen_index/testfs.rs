@@ -56,7 +56,7 @@ pub fn file_stat(size: u64, mtime_ns: i64, ino: u64, dev: u64) -> FileStat {
 
 /// A temp workspace with an index (and its db) over a [`TestFs`].
 pub struct Ws {
-    _dir: tempfile::TempDir,
+    _dir: hcore::fsutil::TempDir,
     pub root: PathBuf,
     pub fs: Arc<TestFs>,
     pub index: Arc<CodegenIndex>,
@@ -71,7 +71,7 @@ pub fn ws() -> Ws {
 }
 
 pub fn ws_no_db() -> Ws {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hcore::fsutil::tempdir().unwrap();
     let root = dir.path().join("ws");
     std::fs::create_dir_all(&root).unwrap();
     let fs = Arc::new(TestFs::default());

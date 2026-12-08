@@ -1394,7 +1394,7 @@ mod tests {
     /// failure's, then the count.
     #[test]
     fn validation_failed_draws_a_box_per_problem_then_the_count() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let rel = WorkspaceRel::workspace(dir.path());
         let shown = |addr: &str, message: &str| Shown {
             check: Check::ListedFacts,
@@ -1470,7 +1470,7 @@ mod tests {
     /// one line and nothing else.
     #[test]
     fn json_view_lists_every_problem_as_an_object() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+        let dir = hcore::fsutil::tempdir()?;
         let rel = WorkspaceRel::workspace(dir.path());
         let problems = [
             Shown {
@@ -1547,8 +1547,8 @@ mod tests {
     /// The files under `root`, an engine over them with the buildfile plugin
     /// built by the binary's own factory and a declaring `heph.codegen.rule`,
     /// and the shadow record that factory was given.
-    fn shadow_ws(files: &[(&str, &str)]) -> (tempfile::TempDir, Arc<Engine>, ShadowedChecks) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn shadow_ws(files: &[(&str, &str)]) -> (hcore::fsutil::TempDir, Arc<Engine>, ShadowedChecks) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for (path, content) in files {
             let abs = dir.path().join(path);
             std::fs::create_dir_all(abs.parent().expect("parent")).expect("mkdir");
@@ -1645,7 +1645,7 @@ mod tests {
     #[tokio::test]
     async fn validate_engine_reports_shadow() {
         use crate::engine::gitignore::{BEGIN_MARKER, END_MARKER};
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         for (path, content) in [
             (
                 ".hephconfig",

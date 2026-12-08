@@ -94,7 +94,7 @@ target(
 "#;
     let mut seen = Vec::new();
     for jobs in [None, Some(1)] {
-        let ws = tempfile::tempdir()?;
+        let ws = hcore::fsutil::tempdir()?;
         write_build(ws.path(), "p", build);
         let engine = engine(ws.path(), jobs)?;
         let spec = Arc::clone(&engine)
@@ -116,7 +116,7 @@ target(
 /// that is a clamp.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declared_from_core_resource_clamps_under_j() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
+    let ws = hcore::fsutil::tempdir()?;
     write_build(
         ws.path(),
         "p",

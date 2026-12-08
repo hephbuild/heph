@@ -474,7 +474,7 @@ mod tests {
     /// matches across directories; a file two entries match is packed once.
     #[test]
     fn copies_files_dirs_and_globs() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("app/junit.xml"), "j");
         write(&ws.join("app/test-results/a/b/trace.zip"), "t");
@@ -520,7 +520,7 @@ mod tests {
     /// Nothing matched: no artifact, and no tar packed.
     #[test]
     fn nothing_matched_packs_no_tar() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         fs::create_dir_all(&ws).expect("mkdir");
         let sandbox = sandbox(tmp.path(), "sandbox");
@@ -540,7 +540,7 @@ mod tests {
     /// ancestor directory: none hangs, none escapes, none fails the collect.
     #[test]
     fn links_never_escape_or_loop() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         let outside = tmp.path().join("outside");
         write(&outside.join("secret.txt"), "secret");
@@ -600,7 +600,7 @@ mod tests {
     /// never opens a nested directory, `a/*/x.txt` never goes below `a/*/*`.
     #[test]
     fn glob_walk_reads_only_the_depth_it_names() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("top.txt"), "t");
         write(&ws.join("deep/1/2/3/4/5/x.txt"), "d");
@@ -622,7 +622,7 @@ mod tests {
     /// cannot lead to a match.
     #[test]
     fn glob_walk_prunes_what_cannot_match() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("a/b1/z/x.txt"), "x");
         write(&ws.join("a/c/1/2/3/x.txt"), "pruned");
@@ -749,7 +749,7 @@ mod tests {
     /// packs no tar.
     #[test]
     fn write_back_collection_is_lenient() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("app/a.go"), "a");
         write(&ws.join("app/gen/x.go"), "x");
@@ -813,7 +813,7 @@ mod tests {
     /// member holding its bytes, not as the link; without the root it is not.
     #[test]
     fn link_into_a_follow_root_is_copied() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         let stage = tmp.path().join("stage-root");
         write(&stage.join("e/gen.txt"), "staged");
@@ -844,7 +844,7 @@ mod tests {
     /// write-back; the fixes around it still are.
     #[test]
     fn write_back_leaves_out_failure_out_matches() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("app/gen/x.go"), "x");
         write(&ws.join("app/gen/report.log"), "r");
@@ -889,7 +889,7 @@ mod tests {
     /// A stopped write-back packs nothing and reads as a cancellation.
     #[test]
     fn write_back_collection_stops() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("app/a.go"), "a");
         let outputs = vec![in_place(
@@ -942,7 +942,7 @@ mod tests {
     /// anything but a plain relative path.
     #[test]
     fn non_plain_paths_are_skipped() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("app/ok.txt"), "ok");
         write(&ws.join("app/self.txt"), "self-bytes");
@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn unreadable_file_is_skipped() {
         use std::os::unix::fs::PermissionsExt as _;
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("app/r/a.txt"), "a");
         write(&ws.join("app/r/locked.txt"), "l");
@@ -1015,7 +1015,7 @@ mod tests {
     /// whose sandbox is gone fails rather than creating it again.
     #[test]
     fn stopped_or_orphaned_copy_writes_nothing() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("app/a/b.txt"), "b");
         let outputs = out(vec![Content::DirPath("app/a".into())]);
@@ -1068,7 +1068,7 @@ mod tests {
     /// same error and the same files.
     #[tokio::test]
     async fn a_timed_out_token_keeps_failure_out_and_a_cancelled_one_does_not() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
         let ws = tmp.path().join("ws");
         write(&ws.join("app/junit.xml"), "j");
         let outputs = out(vec![Content::FilePath("app/junit.xml".into())]);

@@ -1172,8 +1172,8 @@ async fn index_survives_clean_and_gc() -> anyhow::Result<()> {
 /// own db file by its root.
 #[tokio::test]
 async fn shared_absolute_home_keys_db_by_root() -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
-    let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let home = hcore::fsutil::tempdir()?;
+    let (a, b) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
     for root in [a.path(), b.path()] {
         std::fs::create_dir_all(root.join("p"))?;
         std::fs::write(root.join("p/BUILD"), copy_target("gen", "gen.txt", "v1"))?;
@@ -1211,8 +1211,8 @@ async fn shared_absolute_home_keys_db_by_root() -> anyhow::Result<()> {
 /// renames onto B's own file: A's file and the directory are untouched.
 #[tokio::test]
 async fn shared_home_rename_never_replaces_codegen_dir() -> anyhow::Result<()> {
-    let home = tempfile::tempdir()?;
-    let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let home = hcore::fsutil::tempdir()?;
+    let (a, b) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
     for root in [a.path(), b.path()] {
         std::fs::create_dir_all(root.join("p"))?;
         std::fs::write(root.join("p/BUILD"), copy_target("gen", "gen.txt", "v1"))?;

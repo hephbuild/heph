@@ -858,7 +858,7 @@ mod tests {
     /// sampler-free tests below precisely so this stays the only one.
     #[test]
     fn sampling_a_busy_process_yields_a_profile_without_crashing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("cpu.pb");
 
         let watcher = start(path.clone()).expect("start profiler");

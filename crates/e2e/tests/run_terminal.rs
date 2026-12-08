@@ -70,14 +70,14 @@ fn appending(path: &Path) -> tokio::fs::File {
 
 /// fds 1 and 2 of a run, as files.
 struct Fds {
-    _dir: tempfile::TempDir,
+    _dir: hcore::fsutil::TempDir,
     stdout: PathBuf,
     stderr: PathBuf,
 }
 
 impl Fds {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
         std::fs::write(&stdout, "").expect("create stdout");
         std::fs::write(&stderr, "").expect("create stderr");

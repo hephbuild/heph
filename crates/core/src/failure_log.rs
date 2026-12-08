@@ -547,7 +547,7 @@ mod tests {
     /// `bytes` in a file of its own, and what [`stream_tail`] writes of its
     /// last `n` lines.
     fn streamed(bytes: &[u8], n: usize) -> (Vec<u8>, TailStats) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join(LOG);
         std::fs::write(&path, bytes).expect("write log");
         let file = File::open(&path).expect("open log");
@@ -562,7 +562,7 @@ mod tests {
     fn count_lines_matches_str_lines() {
         let long: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
         for log in ["", "\n", "a", "a\n", "a\nb", "a\n\nb\n", long.as_str()] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = crate::fsutil::tempdir().expect("tempdir");
             let path = dir.path().join(LOG);
             std::fs::write(&path, log).expect("write log");
             let file = File::open(&path).expect("open log");
@@ -678,7 +678,7 @@ mod tests {
         assert!(!stats.cut, "cut at a break: whole lines");
         assert_eq!((stats.start_line, stats.lines), (745, 256));
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join(LOG);
         std::fs::write(&path, "z".repeat(4 * TAIL_MAX_BYTES)).expect("write");
         let file = File::open(&path).expect("open");
@@ -797,7 +797,7 @@ mod tests {
     /// The fill-id reading rule (P28), every row of it.
     #[test]
     fn open_tail_reads_the_fill_id() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = crate::fsutil::tempdir().expect("tempdir");
         let dir = tmp.path().join("k");
         let mine = slot(&dir, Some("a"), "mine\n");
         let TailRead::Stream(open) = open_tail(&mine, 10, TAIL_MAX_BYTES) else {
@@ -836,7 +836,7 @@ mod tests {
     /// first, and nothing for another fill's log or a cleared slot.
     #[test]
     fn read_tail_reads_only_the_records_own_log() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = crate::fsutil::tempdir().expect("tempdir");
         let dir = tmp.path().join("k");
         let mine = slot(&dir, Some("a"), "one\ntwo\nthree\n");
         let tail = read_tail(&mine, 2, TAIL_MAX_BYTES).expect("own log");
@@ -859,7 +859,7 @@ mod tests {
     /// version or for another fill.
     #[test]
     fn diagnostic_reads_only_its_own_fill_and_version() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = crate::fsutil::tempdir().expect("tempdir");
         let dir = tmp.path();
         let mut rec = FailureRecord::new(Diagnostic::new(Stage::Parse, "bad"));
         rec.log = Some(LogRef::default());

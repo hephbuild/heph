@@ -103,9 +103,9 @@ async fn failure_report_points_at_any_log_the_engine_holds() -> anyhow::Result<(
     use heph::commands::errors::FailedTargets;
     use heph::engine::error::TargetFailure;
 
-    let remote = tempfile::tempdir()?;
+    let remote = hcore::fsutil::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
-    let (producer, reader) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (producer, reader) = (hcore::fsutil::tempdir()?, hcore::fsutil::tempdir()?);
     let body = r#"target(name = "t", driver = "bash", out = "t.txt", run = "echo a log line; echo hi > t.txt")"#;
     for ws in [&producer, &reader] {
         crate::log_api::write_build(ws.path(), body)?;
@@ -899,7 +899,7 @@ async fn failure_report_kept_sandbox() -> anyhow::Result<()> {
 /// was left behind, without naming it.
 #[tokio::test]
 async fn failure_report_abandoned_timeout_leaves_sandbox() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = hcore::fsutil::tempdir()?;
     let run = crate::run_timeout::Abandoned::run(root.path(), false).await?;
     let report = ReportContext::gather(
         std::slice::from_ref(&run.failure),

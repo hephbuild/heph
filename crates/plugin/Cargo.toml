@@ -28,4 +28,3 @@ tokio = { version = "1.54.1", features = ["io-util", "sync"] }
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["io-util", "sync", "rt", "macros"] }
 serde_json = "1.0"
-tempfile = "3"

@@ -526,7 +526,7 @@ fn wait_text_is_the_shared_formatter_pending_row() {
     }
 
     // A lock held by another heph: its session, as the spotlight names it.
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let holder = crate::tui::session::Session::open(
         &crate::tui::session::SessionRoot::new(root.path()),
         crate::tui::session::SessionStart::default(),

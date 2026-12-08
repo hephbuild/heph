@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn cgroup_v2_limit_caps_physical() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fsutil::tempdir().unwrap();
         write(
             dir.path(),
             "user.slice/memory.max",
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn cgroup_v2_max_means_physical() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fsutil::tempdir().unwrap();
         write(dir.path(), "user.slice/memory.max", "max\n");
         write(dir.path(), "memory.max", "max\n");
         let limit = cgroup_memory_limit("0::/user.slice\n", dir.path());
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn cgroup_v1_sentinel_means_physical() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fsutil::tempdir().unwrap();
         write(
             dir.path(),
             "memory/docker/abc/memory.limit_in_bytes",
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn garbage_cgroup_file_means_physical() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fsutil::tempdir().unwrap();
         write(dir.path(), "a/memory.max", "lots\n");
         write(dir.path(), "memory.max", "0\n");
         for text in [
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn nested_cgroup_path_is_resolved() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::fsutil::tempdir().unwrap();
         // The leaf's own limit is read from the nested path...
         write(dir.path(), "a/b/c/memory.max", &format!("{}\n", 4 * GIB));
         write(dir.path(), "a/b/memory.max", "max\n");

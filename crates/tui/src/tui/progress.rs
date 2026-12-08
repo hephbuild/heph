@@ -3527,7 +3527,7 @@ mod tests {
     /// the holder's pid, and keep the pid.
     #[test]
     fn lock_waits_name_the_holding_session() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let holder = live_session(root.path());
         let pid = std::process::id();
         let mut s = BuildState::new();
@@ -3565,17 +3565,17 @@ mod tests {
             wait_detail(&s, "//pkg:a")
         };
 
-        let empty = tempfile::tempdir().expect("tempdir");
+        let empty = hcore::fsutil::tempdir().expect("tempdir");
         assert_eq!(render(names_in(empty.path())), pid_only, "no session");
         let missing = empty.path().join("absent");
         assert_eq!(render(names_in(&missing)), pid_only, "no sessions dir");
         assert_eq!(render(HolderNames::default()), pid_only, "no root");
 
-        let ended = tempfile::tempdir().expect("tempdir");
+        let ended = hcore::fsutil::tempdir().expect("tempdir");
         live_session(ended.path()).finish(Some(0), false);
         assert_eq!(render(names_in(ended.path())), pid_only, "ended session");
 
-        let own = tempfile::tempdir().expect("tempdir");
+        let own = hcore::fsutil::tempdir().expect("tempdir");
         let session = live_session(own.path());
         let names = HolderNames::new(
             Some(crate::tui::session::SessionRoot::new(own.path())),
@@ -3589,7 +3589,7 @@ mod tests {
     /// session that appears later does not trigger a second scan.
     #[test]
     fn a_holder_pid_is_resolved_once() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let pid = std::process::id();
         let mut s = BuildState::new();
         s.name_lock_holders(names_in(root.path()));
@@ -4967,7 +4967,7 @@ mod tests {
             ),
         ];
 
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let holder = live_session(root.path());
         let held_by = format!("held by session {} (pid {pid})", holder.id());
         let log = ci_view_log_with(names_in(root.path()), &events);
@@ -5315,7 +5315,7 @@ mod tests {
     /// the slot holds.
     #[test]
     fn ci_view_no_record_fallback_reads_the_slot_with_the_ends_fill() {
-        let ws = tempfile::tempdir().expect("ws");
+        let ws = hcore::fsutil::tempdir().expect("ws");
         let slot = ws.path().join("a_b");
         std::fs::create_dir_all(&slot).expect("slot dir");
         let fill = |id: &str, log: &str| {

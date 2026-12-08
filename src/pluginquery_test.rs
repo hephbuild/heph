@@ -6,9 +6,9 @@ mod tests {
     use crate::htvalue::Value;
     use crate::pluginquery::*;
     use crate::pluginstatictarget;
+    use hcore::fsutil::tempdir;
     use std::collections::HashMap;
     use std::sync::Arc;
-    use tempfile::tempdir;
 
     fn labeled_target(pkg: &str, name: &str, labels: &[&str]) -> pluginstatictarget::Target {
         pluginstatictarget::Target {

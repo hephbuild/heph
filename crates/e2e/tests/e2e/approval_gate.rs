@@ -10,16 +10,15 @@
 //! (`read_notice_from_store`). A `cache = False` input is spilled into the
 //! durable store before the gate asks, so it reads like any other.
 
+use crate::common::Workspace;
 use async_trait::async_trait;
 use hcore::approval_notice::{NoticeOrigin, NoticeRoots, NoticeSource};
 use hcore::hasync::StdCancellationToken;
 use heph::engine::approval::{
     ApprovalHandler, ApprovalRequest, read_notice_capped, read_notice_from_store,
 };
-use heph::engine::{Config, Engine, OutputMatcher, ResultOptions};
+use heph::engine::{Engine, OutputMatcher, ResultOptions};
 use heph::htaddr::parse_addr;
-use heph::{pluginbuildfile, pluginexec};
-use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// What the handler saw: the request, and each notice as it read it from the
@@ -69,22 +68,6 @@ impl ApprovalHandler for Recording {
     }
 }
 
-fn engine(root: &Path) -> anyhow::Result<Arc<Engine>> {
-    let mut e = Engine::new(Config::for_tests(root.to_path_buf()))?;
-    let r = root.to_path_buf();
-    e.register_provider(move |init| {
-        Box::new(pluginbuildfile::Provider::new(
-            r,
-            init.runtime.clone(),
-            Arc::clone(&init.functions),
-        ))
-    })?;
-    e.register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))?;
-    let e = Arc::new(e);
-    e.install_exec_runner_host();
-    Ok(e)
-}
-
 /// `//p:push`, gated on a notice rendered from `//p:plan`, whose target
 /// arguments are `plan_args`.
 fn build_file(plan_args: &str) -> String {
@@ -109,17 +92,12 @@ target(
     )
 }
 
-/// Run `//p:push` in a workspace with `build`, the handler reading notices
-/// capped at `cap` (the default cap when `None`), and return the engine (still
-/// alive, as a running build is while a viewer reads) and what the handler saw.
-async fn gated_run(
-    ws: &Path,
-    build: &str,
-    cap: Option<usize>,
-) -> anyhow::Result<(Arc<Engine>, Seen)> {
-    std::fs::create_dir_all(ws.join("p"))?;
-    std::fs::write(ws.join("p/BUILD"), build)?;
-    let engine = engine(ws)?;
+/// Run `//p:push` in `ws` with `build`, the handler reading notices capped at
+/// `cap` (the default cap when `None`), and return what the handler saw. The
+/// workspace's engine stays alive, as a running build is while a viewer reads.
+async fn gated_run(ws: &Workspace, build: &str, cap: Option<usize>) -> anyhow::Result<Seen> {
+    ws.write_build_file("p", build);
+    let engine = &ws.engine;
     let handler = Arc::new(Recording {
         cap,
         seen: Mutex::new(Vec::new()),
@@ -131,7 +109,7 @@ async fn gated_run(
         Engine::DEFAULT_LOG_TAIL_LINES,
         Some(handler.clone()),
     );
-    Arc::clone(&engine)
+    Arc::clone(engine)
         .result_addr(
             rs,
             &parse_addr("//p:push")?,
@@ -142,7 +120,7 @@ async fn gated_run(
     let mut seen =
         std::mem::take(&mut *handler.seen.lock().unwrap_or_else(PoisonError::into_inner));
     assert_eq!(seen.len(), 1, "one gate, one request");
-    Ok((engine, seen.remove(0)))
+    Ok(seen.remove(0))
 }
 
 /// The handler (the live view) reads the notice from the store while the
@@ -150,13 +128,13 @@ async fn gated_run(
 #[tokio::test]
 async fn the_live_view_reads_the_notice_from_the_store_and_nothing_is_written() -> anyhow::Result<()>
 {
-    let ws = tempfile::tempdir()?;
-    let (engine, seen) = gated_run(ws.path(), &build_file(""), None).await?;
+    let ws = Workspace::new();
+    let seen = gated_run(&ws, &build_file(""), None).await?;
 
     let notice = &seen.req.notices[0];
     assert_eq!(notice.name, "plan");
     assert_eq!(seen.texts, [Some("push api:prod\n".to_owned())]);
-    let approval_dir = engine.home.join("approval");
+    let approval_dir = ws.engine.home.join("approval");
     assert!(
         !approval_dir.exists(),
         "no notice is written to disk: {:?}",
@@ -170,8 +148,8 @@ async fn the_live_view_reads_the_notice_from_the_store_and_nothing_is_written() 
 /// names.
 #[tokio::test]
 async fn a_reader_reads_the_notice_from_the_store() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let (_engine, seen) = gated_run(ws.path(), &build_file(""), None).await?;
+    let ws = Workspace::new();
+    let seen = gated_run(&ws, &build_file(""), None).await?;
 
     let notice = &seen.req.notices[0];
     assert_eq!(notice.sources.len(), 1, "{:?}", notice.sources);
@@ -198,8 +176,8 @@ async fn a_reader_reads_the_notice_from_the_store() -> anyhow::Result<()> {
 /// asserting `read_notice_from_store(..) == None` for the same input.
 #[tokio::test]
 async fn a_cache_false_input_is_readable_while_the_gate_is_pending() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let (_engine, seen) = gated_run(ws.path(), &build_file("\n    cache = False,"), None).await?;
+    let ws = Workspace::new();
+    let seen = gated_run(&ws, &build_file("\n    cache = False,"), None).await?;
 
     assert_eq!(
         seen.texts,
@@ -226,8 +204,8 @@ async fn a_cache_false_input_is_readable_while_the_gate_is_pending() -> anyhow::
 /// how much there was and where to read all of it.
 #[tokio::test]
 async fn an_over_cap_notice_reads_truncated() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    let (_engine, seen) = gated_run(ws.path(), &build_file(""), Some(4)).await?;
+    let ws = Workspace::new();
+    let seen = gated_run(&ws, &build_file(""), Some(4)).await?;
 
     assert_eq!(
         seen.texts,
@@ -244,9 +222,8 @@ async fn an_over_cap_notice_reads_truncated() -> anyhow::Result<()> {
 /// hashes to what the gate saw.
 #[tokio::test]
 async fn a_source_file_notice_reads_from_the_workspace() -> anyhow::Result<()> {
-    let ws = tempfile::tempdir()?;
-    std::fs::create_dir_all(ws.path().join("p"))?;
-    std::fs::write(ws.path().join("p/TERMS"), "terms v1\n")?;
+    let ws = Workspace::new();
+    ws.write_file("p/TERMS", "terms v1\n");
     let build = r#"
 target(
     name = "push",
@@ -257,7 +234,7 @@ target(
     approval = {"required": True, "notice": ["terms"]},
 )
 "#;
-    let (_engine, seen) = gated_run(ws.path(), build, None).await?;
+    let seen = gated_run(&ws, build, None).await?;
 
     assert_eq!(seen.texts, [Some("terms v1\n".to_owned())]);
     let notice = &seen.req.notices[0];
@@ -269,7 +246,7 @@ target(
 
     // The file changed since the gate: what a reader would show is no
     // longer what was approved, so it reads as unavailable.
-    std::fs::write(ws.path().join("p/TERMS"), "terms v2\n")?;
+    ws.write_file("p/TERMS", "terms v2\n");
     let roots = seen.req.roots.clone();
     let sources = notice.sources.clone();
     let read =

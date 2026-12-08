@@ -274,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn completes_packages_with_trailing_colon() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 
@@ -288,7 +288,7 @@ mod tests {
 
     #[tokio::test]
     async fn filters_packages_by_string_prefix() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 
@@ -301,7 +301,7 @@ mod tests {
 
     #[tokio::test]
     async fn completes_targets_in_package() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 
@@ -321,7 +321,7 @@ mod tests {
 
     #[tokio::test]
     async fn filters_targets_by_name_prefix() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 
@@ -334,7 +334,7 @@ mod tests {
 
     #[tokio::test]
     async fn completes_relative_targets_in_base_package() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 
@@ -366,7 +366,7 @@ mod tests {
 
     #[tokio::test]
     async fn completes_bare_target_in_base_package() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 
@@ -379,7 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn completes_descendant_package_path() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture_nested(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 
@@ -392,7 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn completes_relative_target_in_descendant_package() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture_nested(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 
@@ -405,11 +405,11 @@ mod tests {
 
     /// A provider that lists `//foo:test` and `//foo:broken` but cannot
     /// resolve either, beside a real `//foo:bar`.
-    fn engine_with_unresolvable_candidates() -> (tempfile::TempDir, Arc<Engine>) {
+    fn engine_with_unresolvable_candidates() -> (hcore::fsutil::TempDir, Arc<Engine>) {
         use crate::engine::fault_provider::{FaultProvider, Faults};
         use crate::htaddr::parse_addr;
 
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = hcore::fsutil::tempdir().expect("tempdir");
         let mut e = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())
@@ -457,7 +457,7 @@ mod tests {
 
     #[tokio::test]
     async fn completes_sibling_package_path() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         fixture_nested(dir.path());
         let engine = engine_at(dir.path().to_path_buf());
 

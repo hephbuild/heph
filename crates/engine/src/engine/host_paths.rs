@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn liveness_follows_symlinks() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let file = dir.path().join("f");
         std::fs::write(&file, b"").expect("write");
         let good = dir.path().join("good");

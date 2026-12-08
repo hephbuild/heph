@@ -26,7 +26,7 @@ fn median(mut v: Vec<Duration>) -> Duration {
 #[test]
 #[ignore = "instrument: prints timings"]
 fn startup_instrument() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = hcore::fsutil::tempdir().unwrap();
     let root = dir.path().join("ws");
     let home = root.join(".heph");
     std::fs::create_dir_all(&root).unwrap();

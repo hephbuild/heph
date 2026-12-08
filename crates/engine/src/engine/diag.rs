@@ -2577,7 +2577,7 @@ mod tests {
     /// rather than "slow". The stall log appends; this one replaces.
     #[test]
     fn the_inflight_log_is_replaced_not_appended() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let log = InflightLog::new(home.path());
 
         log.write("first report").expect("write");
@@ -3057,7 +3057,7 @@ mod tests {
     /// that directory itself, since nothing else does before the first stall.
     #[test]
     fn stall_log_writes_under_the_home_diag_dir() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let log = StallLog::new(home.path());
         assert_eq!(
             log.path().parent(),
@@ -3076,7 +3076,7 @@ mod tests {
     /// slow — so a truncating write would destroy the signal.
     #[test]
     fn stall_log_appends_rather_than_truncating() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let log = StallLog::new(home.path());
         log.append("oldest 60s\n").expect("append");
         log.append("oldest 512s\n").expect("append");

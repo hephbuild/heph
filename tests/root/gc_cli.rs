@@ -13,9 +13,10 @@ fn heph_bin() -> PathBuf {
 
 /// A workspace (and a `HOME`) holding one recent failure slot for a target
 /// that exists nowhere, the slot's path and its whole footprint in bytes.
-fn workspace_with_a_failure_slot() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, u64) {
-    let ws = tempfile::tempdir().expect("tempdir");
-    let home = tempfile::tempdir().expect("home");
+fn workspace_with_a_failure_slot() -> (hcore::fsutil::TempDir, hcore::fsutil::TempDir, PathBuf, u64)
+{
+    let ws = hcore::fsutil::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("home");
     std::fs::write(
         ws.path().join(".hephconfig2"),
         "plugins:\n  - builtin: buildfile\n  - builtin: exec\n",

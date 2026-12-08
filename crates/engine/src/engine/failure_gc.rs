@@ -563,8 +563,8 @@ mod tests {
 
     /// An engine whose provider resolves `//live:t` and fails to resolve
     /// `//broken:t`; everything else is not found.
-    fn engine() -> (Arc<Engine>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn engine() -> (Arc<Engine>, hcore::fsutil::TempDir) {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
         let mut engine = Engine::new(Config {
             parallelism: None,

@@ -314,8 +314,8 @@ mod tests {
     use crate::htmatcher::Matcher;
 
     /// A tempdir root with `rel` touched as an empty file.
-    fn root_with_file(rel: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn root_with_file(rel: &str) -> hcore::fsutil::TempDir {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "").unwrap();
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn unparseable_missing_path_surfaces_parse_error() {
         // Not an address and not a file on disk → the address parse error wins.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let err = resolve_addr_in("data.txt", &PkgBuf::from("cmd/server"), dir.path()).unwrap_err();
         assert!(format!("{err:#}").contains("parse data.txt"), "{err:#}");
     }
@@ -361,21 +361,21 @@ mod tests {
     fn dot_slash_relative_target_with_explicit_name() {
         // The explicit `:name` form is a target address, parsed before any disk
         // check.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let addr = resolve_addr_in("./sub:thing", &PkgBuf::from("cmd/server"), dir.path()).unwrap();
         assert_eq!(addr, parse_addr("//cmd/server/sub:thing").unwrap());
     }
 
     #[test]
     fn plain_addr_is_parsed_verbatim() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let addr = resolve_addr_in("//lib:core", &PkgBuf::from("cmd/server"), dir.path()).unwrap();
         assert_eq!(addr, parse_addr("//lib:core").unwrap());
     }
 
     #[test]
     fn colon_relative_target_resolves_against_package() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = hcore::fsutil::tempdir().unwrap();
         let addr = resolve_addr_in(":mytarget", &PkgBuf::from("cmd/server"), dir.path()).unwrap();
         assert_eq!(addr, parse_addr("//cmd/server:mytarget").unwrap());
     }

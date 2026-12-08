@@ -17,15 +17,15 @@ target(name = "nodep", driver = "bash", deps = ["//p:nope"], out = "n.txt", run 
 
 /// A workspace with its own `HOME`, on the `bash` driver.
 struct Ws {
-    dir: tempfile::TempDir,
-    home: tempfile::TempDir,
+    dir: hcore::fsutil::TempDir,
+    home: hcore::fsutil::TempDir,
 }
 
 impl Ws {
     fn new() -> Self {
         let ws = Self {
-            dir: tempfile::tempdir().expect("tempdir"),
-            home: tempfile::tempdir().expect("home"),
+            dir: hcore::fsutil::tempdir().expect("tempdir"),
+            home: hcore::fsutil::tempdir().expect("home"),
         };
         std::fs::write(
             ws.root().join(".hephconfig"),

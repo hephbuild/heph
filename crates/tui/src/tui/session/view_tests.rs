@@ -410,7 +410,7 @@ fn draw_line(view: &mut TuiProgressView) -> Vec<String> {
 /// final line.
 #[test]
 fn attached_frames_match_live() {
-    let root = tempfile::tempdir().expect("tempdir");
+    let root = hcore::fsutil::tempdir().expect("tempdir");
     let session_root = SessionRoot::new(root.path());
     // Another session of this process holds the lock, so both views name it.
     let holder = Session::open(&session_root, SessionStart::default()).expect("holder");
@@ -815,7 +815,7 @@ fn assert_no_path(frame: &[String], home: &Path) {
 /// and the view closes.
 #[test]
 fn attached_reads_notice_from_the_store() {
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let center = ApprovalCenter::new();
     let build = center.build();
     let plan = stored(home.path(), "plan", "drop the table");
@@ -880,7 +880,7 @@ fn attached_reads_notice_from_the_store() {
 #[test]
 fn notice_unavailable_never_a_path() {
     use crate::tui::session::{ApprovalPrompt, ApprovalPromptNotice, ApprovalQueued};
-    let home = tempfile::tempdir().expect("tempdir");
+    let home = hcore::fsutil::tempdir().expect("tempdir");
     let center = ApprovalCenter::new();
     let build = center.build();
     let plan = stored(home.path(), "plan", "the plan");

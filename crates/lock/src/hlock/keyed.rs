@@ -521,7 +521,7 @@ mod tests {
     #[tokio::test]
     async fn keyed_fs_lock_derives_path_per_key() {
         // The factory uses the key to build a distinct lock file per key.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let kl: KeyedLock<String, FLock> =
             KeyedLock::new(move |key: &String| FLock::new(root.join(format!("{key}.lock"))));

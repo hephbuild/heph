@@ -81,6 +81,5 @@ stabby = [
 # The guest↔host round-trip test exercises the host adapter too.
 hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
 futures = "0.3.34"
-tempfile = "3"
 # Builds a `log::Record` to check a bridged record keeps its target.
 log = "0.4"

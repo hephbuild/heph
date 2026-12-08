@@ -1172,7 +1172,7 @@ mod tests {
     /// at once rather than retrying (R11).
     #[test]
     fn invoke_sandbox_name_collision_retries() -> anyhow::Result<()> {
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let parent = tmp.path().join("p");
         std::fs::create_dir_all(parent.join("taken"))?;
         std::fs::write(parent.join("taken/mine"), b"someone else's")?;
@@ -1393,7 +1393,7 @@ mod tests {
     /// name. 16 concurrent invocations hit the second case about 1 in 120.
     #[test]
     fn create_survives_a_concurrent_sweep() -> anyhow::Result<()> {
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let parent = tmp.path().join("p");
         std::fs::create_dir_all(&parent)?;
         let done = std::sync::atomic::AtomicBool::new(false);
@@ -1482,7 +1482,7 @@ mod tests {
             return Ok(());
         }
 
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let parent = tmp.path().join("sandbox/pkg/__invoke/t");
 
         // A crash leftover: owned, then the owner went away. Read-only
@@ -1588,7 +1588,7 @@ mod tests {
         if rerun_alone(SWEEP_ALL_TEST)? {
             return Ok(());
         }
-        let tmp = tempfile::tempdir()?;
+        let tmp = hcore::fsutil::tempdir()?;
         let root = tmp.path().join("sandbox");
         let a = InvokeSandbox::create(&root.join("a/__invoke/t"), None)?;
         let b = InvokeSandbox::create(&root.join("a/b/__invoke/u"), None)?;

@@ -268,7 +268,7 @@ mod tests {
     }
 
     fn pack_with_symlink(absolute: bool) -> Vec<u8> {
-        let src = tempfile::tempdir().expect("src tempdir");
+        let src = crate::fsutil::tempdir().expect("src tempdir");
         let target = src.path().join("target.txt");
         std::fs::write(&target, b"hello").unwrap();
         let link = src.path().join("link.txt");
@@ -300,7 +300,7 @@ mod tests {
     fn unpack_relative_symlink() {
         let buf = pack_with_symlink(false);
         let content = TarBytes(buf);
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
         unpack(&content, out.path(), None, None).expect("unpack");
 
         let link_path = out.path().join("link.txt");
@@ -332,7 +332,7 @@ mod tests {
             }
             builder.finish().unwrap();
         }
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
         let list = out.path().join("list.txt");
         std::fs::write(&list, b"prior\n").unwrap();
         let dst = out.path().join("ws");
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn unpack_files_only_skips_a_link() {
         let content = TarBytes(pack_with_symlink(false));
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
         unpack_files_only(&content, out.path(), None).expect("unpack");
         assert_eq!(
             std::fs::read(out.path().join("target.txt")).unwrap(),
@@ -370,7 +370,7 @@ mod tests {
         packer.pack(&mut buf).unwrap();
         let content = TarBytes(buf);
 
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
         unpack(&content, out.path(), None, None).expect("unpack");
 
         let script = out.path().join("script.sh");
@@ -396,7 +396,7 @@ mod tests {
         // symlink must succeed (idempotent), not fail with EEXIST.
         let buf = pack_with_symlink(false);
         let content = TarBytes(buf);
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
 
         unpack(&content, out.path(), None, None).expect("first unpack");
         unpack(&content, out.path(), None, None).expect("second unpack must be idempotent");
@@ -410,7 +410,7 @@ mod tests {
     fn unpack_existing_divergent_symlink_errors() {
         let buf = pack_with_symlink(false);
         let content = TarBytes(buf);
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
 
         // Pre-create link.txt pointing elsewhere; unpack must reject divergence.
         symlink("other.txt", out.path().join("link.txt")).unwrap();
@@ -464,7 +464,7 @@ mod tests {
             trip: std::sync::Arc::clone(&trip),
             data: |_| Box::new(Cursor::new(b"x".to_vec())),
         };
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
         let stop = || trip.load(std::sync::atomic::Ordering::Acquire);
 
         let err = unpack_with_stop(&content, out.path(), None, None, &stop)
@@ -512,7 +512,7 @@ mod tests {
                 })
             },
         };
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
         let stop = || trip.load(std::sync::atomic::Ordering::Acquire);
 
         unpack_with_stop(&content, out.path(), None, None, &stop)
@@ -530,7 +530,7 @@ mod tests {
     fn unpack_absolute_symlink_errors() {
         let buf = pack_with_symlink(true);
         let content = TarBytes(buf);
-        let out = tempfile::tempdir().expect("out tempdir");
+        let out = crate::fsutil::tempdir().expect("out tempdir");
         let err = unpack(&content, out.path(), None, None).expect_err("expected error");
         let msg = format!("{err:#}");
         assert!(

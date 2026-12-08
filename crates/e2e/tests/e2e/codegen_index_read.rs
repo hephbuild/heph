@@ -866,7 +866,7 @@ fn remove_db(ws: &Workspace) -> anyhow::Result<()> {
 async fn copied_workspace_verifies_by_hash_once() -> anyhow::Result<()> {
     let ws = Workspace::new();
     generated(&ws).await?;
-    let copy = tempfile::tempdir()?;
+    let copy = hcore::fsutil::tempdir()?;
     copy_tree(ws.dir.path(), copy.path())?;
     let e2 = engine_over(copy.path())?;
     assert_eq!(

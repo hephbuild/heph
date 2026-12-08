@@ -120,8 +120,8 @@ mod tests {
 
     fn make_engine(
         targets: Vec<pluginstatictarget::Target>,
-    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
-        let root = tempfile::tempdir()?;
+    ) -> anyhow::Result<(Arc<Engine>, hcore::fsutil::TempDir)> {
+        let root = hcore::fsutil::tempdir()?;
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root.path())

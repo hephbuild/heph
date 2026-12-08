@@ -1373,7 +1373,7 @@ mod tests {
     /// for byte, and two writes of one image agree.
     #[test]
     fn the_docker_archive_matches_the_round_trip_through_a_layout_dir() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let layout = docker_fixture(dir.path());
 
         let direct = dir.path().join("direct.tar");
@@ -1439,7 +1439,7 @@ mod tests {
     /// else.
     #[test]
     fn a_layer_is_its_descriptor_and_its_blob() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let paths = produced(
             dir.path(),
             &[
@@ -1531,7 +1531,7 @@ mod tests {
             ),
         ];
         for (case, files, want) in cases {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = hcore::fsutil::tempdir().expect("tempdir");
             let files: Vec<(&str, &str)> = files.iter().map(|(n, b)| (*n, b.as_str())).collect();
             let err = refused(&produced(dir.path(), &files));
             assert!(err.contains(DEP), "{case}: names the dep: {err}");
@@ -1544,7 +1544,7 @@ mod tests {
     /// with `srcs`.
     #[test]
     fn the_refusal_suggests_the_fix_for_what_was_produced() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let mut b = tar::Builder::new(Vec::new());
         let mut h = tar::Header::new_gnu();
         h.set_size(2);

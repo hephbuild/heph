@@ -227,7 +227,6 @@ dependencies = [
  "lzma-rust2",
  "serde",
  "tar",
- "tempfile",
  "wax",
  "xxhash-rust",
  "zip",
@@ -445,7 +444,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "tempfile",
  "tokio",
 ]
 
@@ -454,9 +452,9 @@ name = "bench-corpus"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -727,7 +725,6 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
- "tempfile",
  "template",
  "tokio",
  "tracing",
@@ -1005,7 +1002,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "tempfile",
  "tracing",
 ]
 
@@ -1147,6 +1143,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "archive",
+ "core",
  "findutils",
  "flate2",
  "grep-matcher",
@@ -1155,7 +1152,6 @@ dependencies = [
  "regex",
  "regex-syntax",
  "tar",
- "tempfile",
  "template",
  "uu_b2sum",
  "uu_base64",
@@ -1720,7 +1716,6 @@ dependencies = [
  "rayon",
  "sandboxfuse",
  "telemetry",
- "tempfile",
  "tokio",
 ]
 
@@ -3992,7 +3987,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "plugin",
  "rustc-hash",
- "tempfile",
  "tokio",
  "tracing",
 ]
@@ -5258,7 +5252,6 @@ dependencies = [
  "serde",
  "serde_json",
  "smart-default",
- "tempfile",
  "tokio",
 ]
 
@@ -5293,7 +5286,6 @@ dependencies = [
  "plugin",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "xxhash-rust",
 ]
@@ -5328,7 +5320,6 @@ dependencies = [
  "starlark",
  "starlark_syntax",
  "strsim 0.11.1",
- "tempfile",
  "tokio",
  "tracing",
  "vendored-starlark-lsp",
@@ -5351,7 +5342,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "tempfile",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -5403,7 +5393,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tar",
- "tempfile",
  "template",
  "tokio",
  "tracing",
@@ -5430,7 +5419,6 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_yaml",
- "tempfile",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -5479,7 +5467,6 @@ dependencies = [
  "serde_yaml",
  "sha2 0.11.1",
  "tar",
- "tempfile",
  "tokio",
  "tracing",
  "walk",
@@ -5514,7 +5501,6 @@ dependencies = [
  "model",
  "plugin",
  "serde",
- "tempfile",
  "tokio",
  "tracing",
  "url",
@@ -5535,7 +5521,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
- "tempfile",
  "tokio",
  "xxhash-rust",
 ]
@@ -5568,7 +5553,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tar",
- "tempfile",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -5618,7 +5602,6 @@ dependencies = [
  "proc",
  "serde_json",
  "stabby",
- "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -5646,7 +5629,6 @@ dependencies = [
  "semver",
  "serde_json",
  "stabby",
- "tempfile",
  "tokio",
  "tracing",
  "tracing-core",
@@ -5827,7 +5809,6 @@ dependencies = [
  "core",
  "crossbeam-channel",
  "libc",
- "tempfile",
  "tokio",
  "tracing",
 ]
@@ -6580,7 +6561,6 @@ dependencies = [
  "libc",
  "parking_lot 0.13.0",
  "tar",
- "tempfile",
 ]
 
 [[package]]
@@ -6681,7 +6661,6 @@ dependencies = [
  "config",
  "core",
  "fetch",
- "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -7457,7 +7436,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "tempfile",
  "tokio",
  "tracing",
  "uuid",
@@ -9092,6 +9070,7 @@ dependencies = [
  "anyhow",
  "borsh",
  "config",
+ "core",
  "ignore",
  "model",
  "parking_lot 0.13.0",
@@ -9101,7 +9080,6 @@ dependencies = [
  "rusqlite",
  "rustc-hash",
  "sqlite",
- "tempfile",
  "tracing",
  "unicode-case-mapping",
  "unicode-normalization",

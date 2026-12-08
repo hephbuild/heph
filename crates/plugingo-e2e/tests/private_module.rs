@@ -85,7 +85,7 @@ async fn private_modules_fetched_with_git_under_the_hermetic_sdk() -> anyhow::Re
         return Ok(());
     }
 
-    let scratch = tempfile::tempdir()?;
+    let scratch = hcore::fsutil::tempdir()?;
     let _writable = MakeWritable(scratch.path().to_path_buf());
     let (repos, home) = (scratch.path().join("repos"), scratch.path().join("home"));
     std::fs::create_dir_all(&home)?;

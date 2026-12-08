@@ -2223,7 +2223,7 @@ mod tests {
 
     #[test]
     fn slot_without_manifest_is_absent() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let dir = slots.slot_dir(&a);
@@ -2259,7 +2259,7 @@ mod tests {
     /// version 1, an `"addr": "file:…"` string) reads as no slot.
     #[test]
     fn slot_manifest_round_trips_both_kinds() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let slots = FailureSlots::new(home.path());
         let t = addr("//p:t@os=linux");
         let target = manifest_for(&t);
@@ -2370,7 +2370,7 @@ mod tests {
     /// file at `p:t`, whose path reads like an address, is a file's.
     #[test]
     fn slot_kind_is_the_manifests_not_the_names() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let slots = FailureSlots::new(home.path());
         let t = addr("//file:d");
         let target = SlotManifest {
@@ -2424,7 +2424,7 @@ mod tests {
     /// failure before the run (no `hashin`, no `fill_id`), both read.
     #[test]
     fn slot_manifest_without_hashin_reads() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let dir = slots.slot_dir(&a);
@@ -2448,7 +2448,7 @@ mod tests {
     /// only, and is complete: not read as absent.
     #[test]
     fn slot_with_diagnostic_and_no_log_is_complete() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let dir = slots.slot_dir(&a);
@@ -2474,8 +2474,8 @@ mod tests {
     /// `diagnostic.json` is written (or if none ever is), never as absent.
     #[tokio::test]
     async fn a_run_that_wrote_nothing_fills_a_slot_that_reads_at_once() {
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let err = anyhow::anyhow!("boom");
@@ -2511,7 +2511,7 @@ mod tests {
     /// the slot complete, and reads as no diagnostic.
     #[test]
     fn diagnostic_json_unknown_version_ignored() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let dir = slots.slot_dir(&a);
@@ -2532,7 +2532,7 @@ mod tests {
 
     #[test]
     fn slot_fill_is_atomic() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let root = home.path().join(FAILURES_DIR);
         let a = addr("//p:a");
         let key = addr_key(&a);
@@ -2580,7 +2580,7 @@ mod tests {
 
     #[test]
     fn failure_slot_copies_never_moves() {
-        let home = tempfile::tempdir().expect("tempdir");
+        let home = hcore::fsutil::tempdir().expect("tempdir");
         let src = home.path().join("log.txt");
         std::fs::write(&src, "kept\n").expect("src");
         let a = addr("//p:a");
@@ -2641,9 +2641,9 @@ mod tests {
 
     #[tokio::test]
     async fn failure_artifact_kinds() {
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
-        let outside = tempfile::tempdir().expect("outside");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
+        let outside = hcore::fsutil::tempdir().expect("outside");
         let slots = FailureSlots::new(home.path());
         let in_log = sandbox.path().join("log.txt");
         std::fs::write(&in_log, "in sandbox\n").expect("log");
@@ -2697,7 +2697,7 @@ mod tests {
     /// revision) writes no `hashin`.
     #[tokio::test]
     async fn each_fill_mints_its_fill_id() {
-        let home = tempfile::tempdir().expect("home");
+        let home = hcore::fsutil::tempdir().expect("home");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let mut ids = Vec::new();
@@ -2731,8 +2731,8 @@ mod tests {
     /// Credential material never gets a slot: the tail is read into memory.
     #[tokio::test]
     async fn material_target_keeps_tail_in_memory() {
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
         let log = sandbox.path().join("log.txt");
         std::fs::write(&log, "producer said\n").expect("log");
         let slots = FailureSlots::new(home.path());
@@ -2843,8 +2843,8 @@ mod tests {
             "a".repeat(100),
             "b".repeat(hcore::failure::RECORD_CAP - suffix.len())
         );
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
         let slots = FailureSlots::new(home.path());
         let a = addr("//auth:fetch");
         let err = with_failure_artifacts(
@@ -2878,10 +2878,10 @@ mod tests {
 
     #[tokio::test]
     async fn slot_fill_failure_keeps_target_error() {
-        let home = tempfile::tempdir().expect("home");
+        let home = hcore::fsutil::tempdir().expect("home");
         // `failures` is a file: no slot can be made under it.
         std::fs::write(home.path().join(FAILURES_DIR), "").expect("block");
-        let sandbox = tempfile::tempdir().expect("sandbox");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let err = with_failure_artifacts(
@@ -2981,7 +2981,7 @@ mod tests {
     #[tokio::test]
     async fn fills_fixes_txt() {
         use hplugin::error::{FailureFixes, FixesNotWritten};
-        let home = tempfile::tempdir().expect("home");
+        let home = hcore::fsutil::tempdir().expect("home");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let err = anyhow::anyhow!("boom");
@@ -3083,7 +3083,7 @@ mod tests {
     /// is cleared by any provider's target.
     #[tokio::test]
     async fn clear_takes_the_file_slots_of_the_targets_package() {
-        let home = tempfile::tempdir().expect("home");
+        let home = hcore::fsutil::tempdir().expect("home");
         let root = home.path().join(FAILURES_DIR);
         let d = file_slot_of(&root, "d/BUILD", &["d"], Some("bf"));
         let defs = file_slot_of(&root, "lib/defs.bzl", &["e", "d"], Some("bf"));
@@ -3113,7 +3113,7 @@ mod tests {
     /// own target there clears it.
     #[tokio::test]
     async fn another_providers_target_keeps_the_file_slot() {
-        let home = tempfile::tempdir().expect("home");
+        let home = hcore::fsutil::tempdir().expect("home");
         let root = home.path().join(FAILURES_DIR);
         let d = file_slot_of(&root, "d/BUILD", &["d"], Some("a"));
         let slots = FailureSlots::new(home.path());
@@ -3135,7 +3135,7 @@ mod tests {
     /// whatever package the slot lists: a fixed `.bzl` declaring a target.
     #[tokio::test]
     async fn a_target_declared_in_the_file_clears_its_slot() {
-        let home = tempfile::tempdir().expect("home");
+        let home = hcore::fsutil::tempdir().expect("home");
         let root = home.path().join(FAILURES_DIR);
         let defs = file_slot_of(&root, "lib/defs.bzl", &["e"], Some("bf"));
         let slots = FailureSlots::new(home.path());
@@ -3744,8 +3744,8 @@ mod tests {
     /// `out/` is kept.
     #[tokio::test]
     async fn fills_and_reads_a_slot_without_a_log() {
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let staged_tar = stage(sandbox.path());
@@ -3793,9 +3793,9 @@ mod tests {
     /// anything else is left where it is, and no slot is made.
     #[tokio::test]
     async fn refuses_a_tar_outside_the_sandbox() {
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
-        let outside = tempfile::tempdir().expect("outside");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
+        let outside = hcore::fsutil::tempdir().expect("outside");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let elsewhere = stage(outside.path());
@@ -3831,8 +3831,8 @@ mod tests {
             ..SlotIo::REAL
         };
         for (name, ops) in [("up front", FAIL_UP_FRONT), ("half way", fail_half_way)] {
-            let home = tempfile::tempdir().expect("home");
-            let sandbox = tempfile::tempdir().expect("sandbox");
+            let home = hcore::fsutil::tempdir().expect("home");
+            let sandbox = hcore::fsutil::tempdir().expect("sandbox");
             let slots = FailureSlots::new(home.path());
             let a = addr("//p:a");
             let staged_tar = stage(sandbox.path());
@@ -3882,8 +3882,8 @@ mod tests {
     #[tokio::test]
     async fn failed_unpack_keeps_a_no_log_slots_fixes() {
         use hplugin::error::FailureFixes;
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
         let slots = FailureSlots::new(home.path());
         let a = addr("//auth:fetch");
         let staged_tar = stage(sandbox.path());
@@ -3949,9 +3949,9 @@ mod tests {
     /// is freed; a borrowed one is left alone.
     #[tokio::test]
     async fn failure_out_unpacks_and_frees_the_owned_tar() {
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
-        let links = tempfile::tempdir().expect("links");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
+        let links = hcore::fsutil::tempdir().expect("links");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let link = links.path().join("latest.html");
@@ -4035,7 +4035,7 @@ mod tests {
     /// created.
     #[tokio::test]
     async fn failure_out_never_writes_outside_out() {
-        let root = tempfile::tempdir().expect("root");
+        let root = hcore::fsutil::tempdir().expect("root");
         let home = root.path().join("home");
         let sandbox = root.path().join("sandbox");
         std::fs::create_dir_all(&sandbox).expect("sandbox");
@@ -4121,8 +4121,8 @@ mod tests {
             },
             ..SlotIo::REAL
         };
-        let home = tempfile::tempdir().expect("home");
-        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let sandbox = hcore::fsutil::tempdir().expect("sandbox");
         let slots = FailureSlots::new(home.path());
         let a = addr("//p:a");
         let staged_tar = stage(sandbox.path());

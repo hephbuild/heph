@@ -55,6 +55,7 @@ mod runtime_read_inspect_cli;
 mod scoped_dispatch_gate;
 mod stack_status;
 mod target_dir_script;
+mod tempdir_gate;
 mod test_layout;
 mod tst_script;
 mod version_json;

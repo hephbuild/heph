@@ -2325,7 +2325,7 @@ mod tests {
 
     #[test]
     fn on_close_writes_final_summary_to_path() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("summary.md");
         let hook = hook_writing_to(&path);
         hook.on_event(&ev(
@@ -2383,7 +2383,7 @@ mod tests {
         // `$GITHUB_STEP_SUMMARY` is a per-step *append* target. The previous
         // write-then-rename destroyed whatever an earlier command in the same
         // step had written there.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("summary.md");
         std::fs::write(&path, "## Set up by an earlier step\n").expect("seed");
 
@@ -2413,7 +2413,7 @@ mod tests {
         // The path is a directory, so opening it for append fails. The old code
         // short-circuited on a failed write and logged nothing at all; this must
         // at minimum not panic and not create a file.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let path = dir.path().join("a-directory");
         std::fs::create_dir(&path).expect("mkdir");
 
@@ -2517,7 +2517,7 @@ mod tests {
 
     #[test]
     fn the_summary_carries_a_parseable_embedded_json_document() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let summary = dir.path().join("summary.md");
         let json = dir.path().join("heph.json");
         let hook = hook_with(&summary, &json);
@@ -2579,7 +2579,7 @@ mod tests {
 
     #[test]
     fn a_collateral_cone_does_not_reach_the_json_failure_list() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let json = dir.path().join("heph.json");
         let hook = hook_with(&dir.path().join("s.md"), &json);
         hook.on_event(&ev(

@@ -2427,7 +2427,7 @@ mod tests {
 
     #[test]
     fn disk_input_content_walks_and_tars_listed_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         std::fs::create_dir_all(root.join("sub")).expect("mkdir");
         std::fs::write(root.join("a.txt"), b"alpha").expect("write a");
@@ -4722,7 +4722,7 @@ mod tests {
         use hplugin::error::{Exit, ProcessFailed, process_exit};
         use hplugin_stabby::load_stable::StableRemoteManagedDriver;
 
-        let log_dir = tempfile::tempdir().expect("tempdir");
+        let log_dir = hcore::fsutil::tempdir().expect("tempdir");
         let log_path = log_dir.path().join("log.txt");
         std::fs::write(&log_path, "the tool's output\n").expect("write log");
 
