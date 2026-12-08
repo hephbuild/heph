@@ -692,3 +692,10 @@ fn workspace_builder(
             .with_managed_driver(Box::new(pluginhttp::Driver)),
     )
 }
+
+/// [`make_workspace`] with the go plugin's `gotool` set to `gotool`: a pinned
+/// version, `host`, or a target address (`//tools:go`), as a workspace that
+/// brings its own toolchain configures it.
+pub fn make_workspace_with_gotool(dir: TempDir, gotool: &str) -> anyhow::Result<Workspace> {
+    make_workspace_ordered(dir, false, true, &[], gotool)
+}
