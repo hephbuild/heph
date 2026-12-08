@@ -14,6 +14,9 @@ plugin-go = { path = "../plugin-go" }
 # The `devenv_runner` driver, for the sanity test that builds Go inside a devenv.
 hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }
 htestkit = { package = "testkit", path = "../testkit" }
+# A counting exec runner, for the cold-worker toolchain tests.
+hexecrunner = { package = "execrunner", path = "../execrunner" }
+async-trait = "0.1"
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
 hplugin = { package = "plugin", path = "../plugin" }
