@@ -314,7 +314,7 @@ impl ManagedDriver for GoGolistDriver {
 
         // Parse deps (srcfiles, modfiles). Source deps keep the source-map
         // annotation so golist can map codegen output back to its target.
-        let mut dep_inputs = crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, |_, _| {
+        let dep_inputs = crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, |_, _| {
             DepShape::staged(&[hdriver_support::driver_managed::SOURCE_MAP_ANNOTATION])
         })?;
 
@@ -331,7 +331,6 @@ impl ManagedDriver for GoGolistDriver {
             self.default_runner.as_deref(),
             &pkg,
         )?;
-        dep_inputs.extend(runner_input);
 
         // The shared `GOCACHE`, as a scratch reference. The engine resolves and
         // locks the slot before this driver runs and hands the directory back on
@@ -389,8 +388,11 @@ impl ManagedDriver for GoGolistDriver {
                 addr: req.target_spec.addr.clone(),
                 labels: req.target_spec.labels.clone(),
                 raw_def: Arc::new(def),
+                // The runner joins after the hash: its hashout keys the run, its
+                // address is in no def hash (D35).
                 inputs: dep_inputs
                     .into_iter()
+                    .chain(runner_input)
                     .chain([toolchain, gocache_input])
                     .collect(),
                 outputs,

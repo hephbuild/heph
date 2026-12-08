@@ -167,11 +167,13 @@ async fn golist() {
     // `raw_def` moved when the def stopped carrying a copy of its dep inputs
     // (they are hashed, never read by `run`); `hash` and `inputs` did not.
     // `hash` moved with `GO_GOLIST_FORMAT_VERSION` 19 (portable `Dir`), then
-    // with 20, when the toolchain became the tool `go` (D4).
+    // with 20, when the toolchain became the tool `go` (D4); then again when
+    // the runner input left the hashed dep inputs, since a runner's address is
+    // in no def hash (D35).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "422bfa70aaf78c32",
+            "f54a1d8350c7e3c3",
             3066188732363339961,
             14850982951679174278,
             10067372677690474052
