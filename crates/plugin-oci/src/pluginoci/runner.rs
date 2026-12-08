@@ -308,12 +308,6 @@ impl ManagedDriver for Driver {
                 read_image_ref(&path, addr)?
             }
         };
-        match &def.image {
-            ImageSource::Ref(_) => tracing::info!(image = %image, source = "ref", "inspecting"),
-            ImageSource::Target(addr) => {
-                tracing::info!(image = %image, source = "target", target = %addr, "inspecting");
-            }
-        }
 
         // The digest, from the daemon. Resolved rather than trusted: a tag is a
         // moving pointer, and a fingerprint that recorded the tag would not move
