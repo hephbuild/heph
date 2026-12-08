@@ -2056,20 +2056,7 @@ fn labelled_src_lane(
     Ok(addrs)
 }
 
-/// The toolchain target a consumer stages as its `go` tool, for `gotool`: the
-/// pinned SDK, the host toolchain target, or the named target, canonical.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the switch-over unit wires it into the consumers")
-)]
-pub(crate) fn toolchain_tool_addr(gotool: &str) -> anyhow::Result<Addr> {
-    Ok(match toolchain::classify(gotool) {
-        toolchain::Toolchain::Hermetic(v) => toolchain::toolchain_addr(v),
-        toolchain::Toolchain::Host => toolchain::host_toolchain_addr(),
-        toolchain::Toolchain::Target(raw) => hmodel::htaddr::parse_addr(raw)
-            .with_context(|| format!("go provider: `gotool` {raw:?} is not a target address"))?,
-    })
-}
+pub(crate) use toolchain::toolchain_tool_addr;
 
 /// The probe a consumer reads its launcher GOROOT from (D29): for its
 /// effective toolchain (`gotool`) and its effective `runner` (the raw spec

@@ -1081,6 +1081,7 @@ mod tests {
             "CGO_ENABLED",
             "GOTOOLCHAIN",
             "GOWORK",
+            "GOENV",
         ]
         .into_iter()
         .map(str::to_string)

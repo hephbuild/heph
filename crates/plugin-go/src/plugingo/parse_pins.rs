@@ -157,7 +157,6 @@ async fn golist() {
                 groups(&[
                     ("srcfiles", &["//app/lib:a.go", "//app/lib:b.go"]),
                     ("modfiles", &["//app:go.mod"]),
-                    ("gosdk", &["//@heph/go/sdk:go"]),
                 ]),
             ),
             ("out", groups(&[("", &["golist.json"])])),
@@ -166,14 +165,15 @@ async fn golist() {
     let driver = GoGolistDriver::new().with_default_runner(Some(RUNNER.to_string()));
     // `raw_def` moved when the def stopped carrying a copy of its dep inputs
     // (they are hashed, never read by `run`); `hash` and `inputs` did not.
-    // `hash` moved with `GO_GOLIST_FORMAT_VERSION` 19 (portable `Dir`).
+    // `hash` moved with `GO_GOLIST_FORMAT_VERSION` 19 (portable `Dir`), then
+    // with 20, when the toolchain became the tool `go` (D4).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "1333ebc226df4d91",
-            18258194127413756051,
+            "422bfa70aaf78c32",
+            3066188732363339961,
             14850982951679174278,
-            6272041238485915835
+            10067372677690474052
         )
     );
 }
@@ -300,17 +300,17 @@ async fn download() {
             ("module", s("gopkg.in/yaml.v2")),
             ("version", s("v2.4.0")),
             ("go_version", s("1.26.4")),
-            ("deps", groups(&[("gosdk", &["//@heph/go/sdk:go"])])),
         ],
     );
     let driver = GoDownloadDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    // Moved when the toolchain became the tool `go`, its address in the hash (D4).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "b50bc47169b7d5a",
-            9146695676973023819,
+            "91c3e4e4e6db726b",
+            4048953967782747359,
             15567405449820001154,
-            598820809440565308
+            8900467204921212995
         )
     );
 }
@@ -399,11 +399,12 @@ async fn toolchain() {
     );
     assert_eq!(
         pin(&GoToolchainDriver, spec).await,
+        // Moved when the pinned SDK became tools plus support_files (D7, D4).
         golden(
-            "1f9b01b2ec3ec8ae",
+            "11c569d9ea4b4a56",
             9444422325801888874,
             11215949886407070152,
-            4146145119391290628
+            3845124157220098524
         )
     );
 }

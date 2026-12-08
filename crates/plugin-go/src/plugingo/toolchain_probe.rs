@@ -84,10 +84,6 @@ impl ProbeRecord {
 
     /// Parse a record a consumer read. A malformed one fails naming the probe,
     /// the toolchain and its first 200 bytes (D32).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the switch-over unit reads it in the consumers")
-    )]
     pub(crate) fn parse(raw: &[u8], probe: &str, toolchain: &str) -> anyhow::Result<Self> {
         let checked = serde_json::from_slice::<Self>(raw)
             .map_err(anyhow::Error::from)

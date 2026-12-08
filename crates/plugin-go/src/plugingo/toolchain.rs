@@ -338,6 +338,8 @@ pub(crate) fn scratch_dir(
 ///
 /// - `GOTOOLCHAIN=local` and `GOWORK=off` pin the toolchain to the staged SDK
 ///   and ignore any workspace `go.work`, whatever the host config.
+/// - `GOENV=off`: a `go env -w` file under the host's `HOME` (a `GOFLAGS`, say)
+///   would change what an action builds under the same key (D20).
 /// - `CGO_ENABLED` is pinned rather than autodetected: autodetection is
 ///   `PATH`-dependent and drifts across hosts (an Ubuntu host with gcc on `PATH`
 ///   pulls `runtime/cgo` into the listing, but later link steps run without it,
@@ -363,6 +365,7 @@ pub(crate) fn go_tool_env(
     );
     env.insert("GOTOOLCHAIN".to_string(), "local".to_string());
     env.insert("GOWORK".to_string(), "off".to_string());
+    env.insert("GOENV".to_string(), "off".to_string());
     env.insert(
         "CGO_ENABLED".to_string(),
         crate::plugingo::factors::cgo_enabled_value(goos, race).to_string(),
@@ -826,13 +829,62 @@ impl ToolchainInput {
     }
 }
 
+/// The toolchain target a consumer stages as its `go` tool, for `gotool`: the
+/// pinned SDK, the host toolchain target, or the named target, canonical.
+pub(crate) fn toolchain_tool_addr(gotool: &str) -> anyhow::Result<Addr> {
+    Ok(match classify(gotool) {
+        Toolchain::Hermetic(v) => toolchain_addr(v),
+        Toolchain::Host => host_toolchain_addr(),
+        Toolchain::Target(raw) => hmodel::htaddr::parse_addr(raw)
+            .with_context(|| format!("go provider: `gotool` {raw:?} is not a target address"))?,
+    })
+}
+
+/// The `go` and GOROOT a managed Go driver runs ("Finding `go` and GOROOT"),
+/// shared by `go.golist`, `go.compile`, `go.link` and `go.download`.
+///
+/// Reads the toolchain tool input ([`toolchain_tool_input`]) from `req`'s
+/// inputs and, when the def carries one, the probe record `probe` resolves to
+/// (D27: `${runtime_read://<probe>}`, `None` in pinned mode). The list read
+/// and the tree's `pkg/tool` check run on the blocking pool.
+///
+/// Everything that borrows `req` happens before the returned future is
+/// polled, so the future holds no borrow of it and a caller may take `req`
+/// mutably (a `ToolLog`) while it awaits.
+pub(crate) fn resolve_consumer_toolchain(
+    req: &ManagedRunRequest<'_, '_>,
+    probe: Option<&hplugin::driver::Deferred<String>>,
+) -> impl std::future::Future<Output = anyhow::Result<GoToolchain>> + Send + use<> {
+    use crate::plugingo::toolchain_probe::ProbeRecord;
+    let prepared = (|| -> anyhow::Result<_> {
+        let input = ToolchainInput::from_inputs(&req.inputs, TOOLCHAIN_TOOL_ORIGIN)?;
+        let record = probe
+            .map(|d| -> anyhow::Result<(String, ProbeRecord)> {
+                let raw = req.request.resolve(d).with_context(|| {
+                    format!(
+                        "read the probe {} of Go toolchain {}",
+                        d.raw(),
+                        input.toolchain
+                    )
+                })?;
+                let record = ProbeRecord::parse(raw.as_bytes(), d.raw(), &input.toolchain)?;
+                Ok((d.raw().to_string(), record))
+            })
+            .transpose()?;
+        Ok((input, record))
+    })();
+    async move {
+        let (input, record) = prepared?;
+        let toolchain = input.toolchain.clone();
+        let staged = hcore::blocking::run(move || input.classify()).await?;
+        let (probe, record) = record.unzip();
+        resolve_go_toolchain(&toolchain, probe.as_deref(), staged, record.as_ref())
+    }
+}
+
 /// Combine a consumer's own classification with the probe's record (D32): a
 /// tree's GOROOT is its own arithmetic, a launcher's is the record's. A
 /// disagreement fails naming both; a launcher without a record is a wiring bug.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the switch-over unit wires it into the consumers")
-)]
 pub(crate) fn resolve_go_toolchain(
     toolchain: &str,
     probe: Option<&str>,
@@ -1648,8 +1700,50 @@ mod host_go_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A consumer's def declares exactly one toolchain input: the tool `go`,
+    /// `toolchain` (formatted), hashed, read-only and staged per file (I3).
+    pub(crate) fn assert_declares_toolchain_tool(def: &TargetDef, toolchain: &str) {
+        let mut tools = def
+            .inputs
+            .iter()
+            .filter(|i| i.origin_id == TOOLCHAIN_TOOL_ORIGIN);
+        let (Some(tool), None) = (tools.next(), tools.next()) else {
+            let origins: Vec<_> = def.inputs.iter().map(|i| &i.origin_id).collect();
+            panic!("exactly one toolchain input, among {origins:?}");
+        };
+        assert!(matches!(
+            tool.mode,
+            hplugin::driver::targetdef::InputMode::Tool
+        ));
+        assert_eq!(tool.r#ref.r#ref.format(), toolchain);
+        assert!(tool.hashed && tool.runtime);
+        for key in [
+            hdriver_support::stage::READ_ONLY_ANNOTATION,
+            hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+        ] {
+            assert_eq!(
+                tool.annotations.get(key).map(String::as_str),
+                Some("true"),
+                "{key}"
+            );
+        }
+        assert!(
+            !def.inputs.iter().any(|i| i.origin_id.contains("gosdk")),
+            "no `gosdk` dep (D8)"
+        );
+    }
+
+    /// `(gotool, the toolchain address a consumer stages)` for each mode.
+    pub(crate) fn gotool_cases() -> [(&'static str, String); 3] {
+        [
+            ("1.27.4", toolchain_addr("1.27.4").format()),
+            (HOST, host_toolchain_addr().format()),
+            ("//tools/go:go", "//tools/go:go".to_string()),
+        ]
+    }
 
     #[test]
     fn test_checksum_key_format() {
@@ -2300,6 +2394,7 @@ mod tests {
                 ("CGO_ENABLED", "0"),
                 ("GOARCH", "amd64"),
                 ("GOCACHE", "/gocache"),
+                ("GOENV", "off"),
                 ("GOOS", "linux"),
                 ("GOROOT", "/goroot"),
                 ("GOTOOLCHAIN", "local"),
