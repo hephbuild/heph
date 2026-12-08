@@ -52,6 +52,10 @@ pub use provider::{Config, Provider};
 // warns), so a drifted copy leaves the suite green while it tests an unverified
 // toolchain.
 pub use toolchain::{DEFAULT_GO_VERSION, GoToolchainDriver, HOST, checksum_key};
+// The `std:install` prelude, for the `plugingo-e2e` test that runs it on a
+// staged toolchain beside the managed drivers' GOROOT arithmetic (I7). A copy
+// of the prelude there would test the copy.
+pub use addr_util::{GO_PROBE_ENV_SHELL, go_run_prelude};
 
 pub mod runner;
 

@@ -30,9 +30,11 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 
 # The `ci` profile for the `Test` jobs that do not run all of `plugingo-e2e`
 # (darwin/arm64, linux/arm64): their scope keeps the crate, and this filter
-# keeps only its two Go smoke tests, which prove the Go toolchain resolves and
-# runs on that host. The rest of the crate checks heph's own Go logic, the same
-# on every platform, and runs sharded in `go_e2e` on linux/amd64.
+# keeps only its Go smoke tests, which prove the Go toolchain resolves and
+# runs on that host. `staged_toolchain` is one because how `go` finds its
+# GOROOT differs by OS (Linux resolves symlinks in its own path, macOS does
+# not). The rest of the crate checks heph's own Go logic, the same on every
+# platform, and runs sharded in `go_e2e` on linux/amd64.
 #
 # One pass instead of a second `cargo nextest run -p plugingo-e2e` after it:
 # that invocation resolved features differently from the workspace pass and so
@@ -40,7 +42,7 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # multi-minute tests with nothing beside them.
 [profile.ci-go-smoke]
 inherits = "ci"
-default-filter = 'not package(plugingo-e2e) | binary_id(plugingo-e2e::testmain) | binary_id(plugingo-e2e::devenv_host_toolchain)'
+default-filter = 'not package(plugingo-e2e) | binary_id(plugingo-e2e::testmain) | binary_id(plugingo-e2e::devenv_host_toolchain) | binary_id(plugingo-e2e::staged_toolchain)'
 
 # Tests that measure the process or the machine and must not share it.
 # `failure_memory_slope_bounded` reads peak RSS (`ru_maxrss`) at two points

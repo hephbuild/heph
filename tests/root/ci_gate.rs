@@ -978,7 +978,7 @@ fn test_plus_go_e2e_covers_the_workspace() {
     }
 }
 
-/// The two Go smoke tests run inside the `tst` pass on every leg but
+/// The Go smoke tests run inside the `tst` pass on every leg but
 /// linux/amd64 (which runs all of `plugingo-e2e` in `go_e2e`): the
 /// `ci-go-smoke` nextest profile keeps them and drops the rest of the crate,
 /// and `HEPH_E2E_DEVENV_GO_SMOKE=1` opts `devenv_host_toolchain` in, which
@@ -1024,7 +1024,7 @@ fn go_smoke_runs_inside_tst() {
         smoke.contains("inherits = \"ci\""),
         "ci-go-smoke keeps the ci profile's timeout and no-retry rules: {smoke}"
     );
-    for binary in ["testmain", "devenv_host_toolchain"] {
+    for binary in ["testmain", "devenv_host_toolchain", "staged_toolchain"] {
         assert!(
             smoke.contains(&format!("binary_id(plugingo-e2e::{binary})")),
             "ci-go-smoke keeps plugingo-e2e's {binary}: {smoke}"

@@ -21,6 +21,7 @@ pub struct WorkspaceBuilder {
     fs_skip: Vec<String>,
     keep_failed_sandboxes: bool,
     remote_cache: Option<String>,
+    fuse: bool,
     setups: Vec<SetupFn>,
 }
 
@@ -70,6 +71,7 @@ impl WorkspaceBuilder {
             fs_skip: vec![],
             keep_failed_sandboxes: false,
             remote_cache: None,
+            fuse: false,
             setups: vec![],
         }
     }
@@ -80,6 +82,14 @@ impl WorkspaceBuilder {
     /// its `bg_pending` to reach zero before another workspace reads them.
     pub fn with_remote_cache(mut self, uri: impl Into<String>) -> Self {
         self.remote_cache = Some(uri.into());
+        self
+    }
+
+    /// `fuse: { enabled: true }`: every managed run goes through the FUSE
+    /// sandbox. `build` fails when the mount cannot be made, so check
+    /// `heph::sandboxfuse::support_check()` first.
+    pub fn with_fuse(mut self) -> Self {
+        self.fuse = true;
         self
     }
 
@@ -177,6 +187,11 @@ impl WorkspaceBuilder {
             fs_skip: self.fs_skip,
             keep_failed_sandboxes: self.keep_failed_sandboxes,
             remote_caches,
+            fuse: heph::engine::FuseConfig {
+                enabled: self
+                    .fuse
+                    .then_some(heph::engine::config_yaml::FuseEnabled::On),
+            },
             ..Config::new(
                 self.dir.path().to_path_buf(),
                 HomeDir::resolve(self.dir.path(), None)?,
