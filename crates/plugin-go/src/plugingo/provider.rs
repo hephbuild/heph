@@ -622,6 +622,7 @@ impl ProviderTrait for Provider {
 /// - `os`, `arch`: the toolchain download ([`toolchain`]).
 /// - `go`, `goos`, `goarch`, `mod`, `var`: the shared build cache
 ///   ([`gocache`]). heph-govet's `goos`/`goarch` are params of its own.
+/// - `tool`, `runner`: the toolchain probe ([`toolchain_probe`]).
 const ADDRESS_ARGS: &[&str] = &[
     "v",
     "vp",
@@ -634,6 +635,8 @@ const ADDRESS_ARGS: &[&str] = &[
     "goarch",
     "mod",
     "var",
+    "tool",
+    "runner",
 ];
 
 impl Provider {
