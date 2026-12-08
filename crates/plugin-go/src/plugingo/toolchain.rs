@@ -1513,7 +1513,7 @@ pub(crate) mod tests {
         use tracing_subscriber::layer::SubscriberExt as _;
         let events = Events::default();
         let subscriber = tracing_subscriber::registry().with(events.clone());
-        tracing::subscriber::with_default(subscriber, || {
+        hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), || {
             toolchain_probe_event(
                 "//@heph/go/probe:goroot",
                 "//@heph/go/toolchain/host:go",
