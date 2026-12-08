@@ -541,7 +541,9 @@ fn place_entry(src: &Path, dst: &Path, list: &mut Option<Vec<u8>>) -> anyhow::Re
                 .with_context(|| format!("remove symlink before exploding {:?}", dst))?;
             std::fs::create_dir_all(dst)
                 .with_context(|| format!("create real dir over exploded symlink {:?}", dst))?;
-            merge_dir(&existing, dst, list)?;
+            // The earlier input's entries are re-linked but not listed: they
+            // are its files, not ours, and its own list already names `dst`.
+            merge_dir(&existing, dst, &mut None)?;
             merge_dir(src, dst, list)?;
         }
         // Leaf collision: we're placing a file/symlink and `dst` already holds a
@@ -1055,6 +1057,30 @@ pub fn is_per_file(annotations: &std::collections::BTreeMap<String, String>) -> 
     annotations
         .get(STAGE_PER_FILE_ANNOTATION)
         .is_some_and(|v| v == "true")
+}
+
+/// Whether `target`, read from a staging link at `rel` under its link root,
+/// points into the stage entry of the artifact whose hashout is `hashout`.
+///
+/// A staging link at `<link_root>/<rel>` always points at
+/// `<stage>/<group>/<hashout>/<rel>`: `place_entry` links each `dst` to the
+/// matching `src` under the entry, and an exploded link's children keep that
+/// shape. So in a directory two inputs share after an explode, each link names
+/// the input it belongs to. Staging links are absolute; an artifact's own links
+/// never are. An empty `hashout` matches nothing: such an input was unpacked,
+/// not staged.
+pub fn is_staged_from(target: &Path, hashout: &str, rel: &Path) -> bool {
+    if hashout.is_empty() || !target.is_absolute() {
+        return false;
+    }
+    let mut entry = target;
+    for _ in rel.components() {
+        match entry.parent() {
+            Some(p) => entry = p,
+            None => return false,
+        }
+    }
+    entry.file_name() == Some(std::ffi::OsStr::new(hashout)) && entry.join(rel) == target
 }
 
 /// Path component helper exposed for callers that want to predict where a key
@@ -1958,6 +1984,48 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&link).expect("teardown");
         assert!(stage.join("nodejs24/toolA/tools/heph/bin/node").exists());
         assert!(stage.join("nodejs24/toolB/tools/heph/bin/npm").exists());
+    }
+
+    /// Exploding an earlier input's symlink re-links its entries without
+    /// listing them in the later input's list: each list names only what its
+    /// own input placed.
+    #[tokio::test]
+    async fn exploding_a_symlink_lists_only_the_later_inputs_files() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let stage = tmp.path().join("stage");
+        let link = tmp.path().join("ws");
+        let a = content(
+            "toolA",
+            &[("lib/a.txt", "a", false), ("lib/sub/x.txt", "x", false)],
+        );
+        let b = content("toolB", &[("lib/b.txt", "b", false)]);
+        let (list_a, list_b) = (tmp.path().join("a.list"), tmp.path().join("b.list"));
+
+        let mut la = ListFile::new(list_a.clone());
+        stage_and_link(&a, &stage, "k", &link, Some(&mut la), &[], false, &ct())
+            .await
+            .expect("first input");
+        drop(la);
+        let mut lb = ListFile::new(list_b.clone());
+        stage_and_link(&b, &stage, "k", &link, Some(&mut lb), &[], false, &ct())
+            .await
+            .expect("second input explodes `lib`");
+        drop(lb);
+
+        assert_eq!(
+            listed(&list_a),
+            vec![link.join("lib").display().to_string()]
+        );
+        assert_eq!(
+            listed(&list_b),
+            vec![link.join("lib/b.txt").display().to_string()],
+            "the earlier input's re-linked entries are not the later input's"
+        );
+        assert_eq!(
+            std::fs::read_to_string(link.join("lib/sub/x.txt")).expect("read"),
+            "x",
+            "the earlier input's files stay reachable"
+        );
     }
 
     /// A per-file input placed under a directory an earlier input symlinked
