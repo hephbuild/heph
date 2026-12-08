@@ -47,8 +47,12 @@ impl ManagedRunInput {
 
     /// The paths this Dep input's list file names: one absolute
     /// materialized path per line, blank lines skipped. Every input of one
-    /// origin shares that file. Blocking IO: a driver calls it inside its
-    /// run's blocking job, or reads the list there through [`DepList`].
+    /// origin shares that file. A path is not always a file: an unfiltered
+    /// read-only input that is not `stage_per_file` is listed by its subtree
+    /// roots, each a symlink to a directory (or, once a later input split it,
+    /// a real directory; see [`crate::stage::STAGE_PER_FILE_ANNOTATION`]).
+    /// Blocking IO: a driver calls it inside its run's blocking job, or reads
+    /// the list there through [`DepList`].
     pub fn listed_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
         read_listed_paths(self.require_list_path()?)
             .with_context(|| format!("dep {}", self.input.source_addr.format()))
