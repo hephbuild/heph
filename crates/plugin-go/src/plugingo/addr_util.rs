@@ -361,23 +361,35 @@ pub const GO_PROBE_ENV_SHELL: &str = "unset GOROOT; GOENV=off GOTOOLCHAIN=local 
 /// [`toolchain::TOOLCHAIN_TOOL_GROUP`] ("Finding `go` and GOROOT"): one rule
 /// for every `gotool` mode.
 ///
-/// `$GO` is the `$TOOL_GO` entry named `go` (a toolchain may stage several
-/// files, `go` and `gofmt`; O4), and `GOROOT` is what that `go` reports in the
-/// probe environment ([`GO_PROBE_ENV_SHELL`]). For a tree that is go's own
-/// `../..` rule on its in-tree file; for a launcher it is the install the
+/// `go` is the one on `PATH`: the exec driver puts every tool file on the
+/// target's `PATH` by its file name, ahead of anything else, so a toolchain
+/// that stages several files (`go` and `gofmt`; O4) needs no pick. Per-file
+/// staging makes that `go` resolve into the staged tree. `GOROOT` is what it
+/// reports in the probe environment ([`GO_PROBE_ENV_SHELL`]): for a tree,
+/// go's own `../..` rule on its in-tree file; for a launcher, the install the
 /// launcher runs. A sandbox-local `GOCACHE` keeps the build cache off the host.
 ///
 /// [`toolchain::TOOLCHAIN_TOOL_GROUP`]: crate::plugingo::toolchain::TOOLCHAIN_TOOL_GROUP
 pub fn go_run_prelude() -> Vec<String> {
     vec![
-        "GO=".to_string(),
-        "for t in $TOOL_GO; do case \"${t##*/}\" in go) GO=\"$t\";; esac; done".to_string(),
-        "if [ -z \"$GO\" ]; then echo \"the Go toolchain staged no file named go: \\$TOOL_GO is '$TOOL_GO'\" >&2; exit 1; fi"
+        "command -v go >/dev/null || { echo \"the Go toolchain put no go on PATH: \\$TOOL_GO is '$TOOL_GO'\" >&2; exit 1; }"
             .to_string(),
-        format!("GOROOT=\"$({GO_PROBE_ENV_SHELL} \"$GO\" env GOROOT)\""),
+        format!("GOROOT=\"$({GO_PROBE_ENV_SHELL} go env GOROOT)\""),
         "export GOROOT".to_string(),
         "export GOCACHE=\"$PWD/.heph-gocache\"".to_string(),
     ]
+}
+
+/// `bash` on the test process's own `PATH`, for a prelude test that runs it
+/// under a `PATH` holding only fake tools.
+#[cfg(test)]
+pub(crate) fn host_bash() -> std::path::PathBuf {
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|d| d.join("bash"))
+        .find(|p| p.is_file())
+        .expect("bash on PATH")
 }
 
 /// Wrap a list of shell commands into the `run` config value. The exec driver

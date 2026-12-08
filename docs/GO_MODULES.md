@@ -100,7 +100,9 @@ nothing.
 The Go toolchain is a **tool**, whichever `gotool` you pick. Every Go consumer
 (`go.golist`, `go.compile`, `go.link`, `go.download` and the `std:install`
 target) takes it as a read-only tool staged per file, and finds `go` by name among
-its outputs. Nothing is guessed from the staged layout.
+its outputs; `std:install`'s script runs the `go` on its `PATH`, where the exec
+driver puts that same file, ahead of everything else. Nothing is guessed from the
+staged layout.
 
 ### The contract
 

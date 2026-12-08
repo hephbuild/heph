@@ -46,18 +46,17 @@ pub fn cc_tool(cctool_addr: &str, goos: &str, race: bool) -> Option<(String, Val
 /// Shell lines pointing `go` at the staged compiler, for a script that already
 /// carries the [`cc_tool`] group. Empty when this build needs no compiler.
 ///
-/// `$CC` is the `$TOOL_CC` entry named `cc`, by name like the toolchain's `go`:
-/// the `cctool` target may stage more than the compiler. Each entry is already
-/// an absolute path, which `go` needs since it re-invokes `CC` from various
-/// working directories.
+/// `$CC` is the `cc` on `PATH`, like the toolchain's `go`: the exec driver puts
+/// every file the `cctool` target stages on the target's `PATH` by name, ahead
+/// of anything else, so no pick is needed when it stages more than the
+/// compiler. `command -v` resolves it to an absolute path, which `go` needs
+/// since it re-invokes `CC` from various working directories.
 pub fn cc_prelude(goos: &str, race: bool) -> Vec<String> {
     if !crate::plugingo::factors::cgo_required(goos, race) {
         return Vec::new();
     }
     vec![
-        "CC=".to_string(),
-        "for t in $TOOL_CC; do case \"${t##*/}\" in cc) CC=\"$t\";; esac; done".to_string(),
-        "if [ -z \"$CC\" ]; then echo \"the cctool target staged no file named cc: \\$TOOL_CC is '$TOOL_CC'\" >&2; exit 1; fi"
+        "CC=\"$(command -v cc)\" || { echo \"the cctool target put no cc on PATH: \\$TOOL_CC is '$TOOL_CC'\" >&2; exit 1; }"
             .to_string(),
         "export CC".to_string(),
     ]
@@ -132,9 +131,45 @@ mod tests {
         assert_eq!(group, CC_TOOL_GROUP);
         assert!(matches!(value, Value::List(v) if v.len() == 1));
         let prelude = cc_prelude("linux", true).join("\n");
-        assert!(prelude.contains("$TOOL_CC"), "{prelude}");
+        assert!(prelude.contains(r#"CC="$(command -v cc)""#), "{prelude}");
         assert!(!prelude.contains("$SRC_CC"), "{prelude}");
         assert_eq!(cc_runtime_pass_env("linux", true), vec!["PATH".to_string()]);
+    }
+
+    /// Run by `bash`, the prelude exports the absolute path of the `cc` on
+    /// `PATH`, and names the missing compiler when there is none.
+    #[test]
+    fn cc_prelude_exports_the_cc_on_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let cc = bin.join("cc");
+        std::fs::write(&cc, "#!/bin/sh\nexit 0\n").expect("write");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut script = cc_prelude("linux", true).join("\n");
+        script.push_str("\nprintf '%s' \"$CC\"");
+        let bash = crate::plugingo::addr_util::host_bash();
+        let run = |path: &std::path::Path| {
+            std::process::Command::new(&bash)
+                .args(["-u", "-e", "-c", &script])
+                .env("PATH", path)
+                .env("TOOL_CC", "x")
+                .output()
+                .expect("bash")
+        };
+
+        let out = run(&bin);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            cc.to_str().expect("utf-8")
+        );
+
+        let out = run(dir.path());
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("put no cc on PATH"), "{stderr}");
     }
 
     #[test]

@@ -7575,9 +7575,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
         // Retaken when compile and link stopped carrying the `gosdk` dep (D8),
         // then when golist did, then when std:install took the toolchain as a
-        // tool with `GOENV=off` (D3, D20).
+        // tool with `GOENV=off` (D3, D20), then when its prelude took `go`
+        // from `PATH`.
         assert_eq!(
-            digest, "c89054e239c1e40726f328f4808a502358ff84f168f2fdaae10e7b734320757a",
+            digest, "4b45dfe5e963b75a3334227aea06ae077d7adade2e494798105731f9e0f41748",
             "the ordinary tree changed:\n{text}"
         );
 

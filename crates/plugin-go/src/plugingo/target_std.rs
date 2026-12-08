@@ -342,16 +342,11 @@ mod tests {
             let run = run_str(&spec);
             assert!(
                 run.contains(
-                    r#"for t in $TOOL_GO; do case "${t##*/}" in go) GO="$t";; esac; done"#
+                    r#"GOROOT="$(unset GOROOT; GOENV=off GOTOOLCHAIN=local GOWORK=off go env GOROOT)""#
                 ),
-                "{gotool}: $GO is the `go` entry of $TOOL_GO: {run}"
+                "{gotool}: GOROOT is what the go on PATH reports in the probe env: {run}"
             );
-            assert!(
-                run.contains(
-                    r#"GOROOT="$(unset GOROOT; GOENV=off GOTOOLCHAIN=local GOWORK=off "$GO" env GOROOT)""#
-                ),
-                "{gotool}: GOROOT is what that go reports in the probe env: {run}"
-            );
+            assert!(!run.contains("for t in $TOOL_GO"), "{gotool}: {run}");
             assert!(!run.contains("SRC_GOSDK"), "{gotool}: {run}");
             assert!(!run.contains("[ -d"), "{gotool}: {run}");
             assert!(
@@ -361,31 +356,34 @@ mod tests {
         }
     }
 
-    /// The prelude, run by `bash` against a `$TOOL_GO` holding `gofmt` before
-    /// `go` (O4), picks `go` and exports what it reports for GOROOT, with
-    /// `GOROOT` unset and the probe variables set even when the caller exported
-    /// other values (D30).
+    /// The prelude, run by `bash` with a `PATH` holding the toolchain's `go` and
+    /// `gofmt` (O4), runs that `go` and exports what it reports for GOROOT,
+    /// with `GOROOT` unset and the probe variables set even when the caller
+    /// exported other values (D30).
     #[test]
-    fn std_install_prelude_picks_go_by_name_and_probes_in_the_fixed_env() {
+    fn std_install_prelude_probes_the_go_on_path_in_the_fixed_env() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).expect("bin");
-        let fake = |name: &str, body: &str| {
+        let fake = |bin: &std::path::Path, name: &str, body: &str| {
+            std::fs::create_dir_all(bin).expect("bin");
             let p = bin.join(name);
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
             p.to_str().expect("utf-8").to_string()
         };
-        let gofmt = fake("gofmt", "echo gofmt-was-run; exit 3");
+        let bin = dir.path().join("bin");
+        let gofmt = fake(&bin, "gofmt", "echo gofmt-was-run; exit 3");
         let go = fake(
+            &bin,
             "go",
             r#"echo "/probed|GOROOT=${GOROOT-unset}|$GOENV|$GOTOOLCHAIN|$GOWORK|$*""#,
         );
         let mut script = go_run_prelude().join("\n");
         script.push_str("\nprintf '%s' \"$GOROOT\"");
-        let out = std::process::Command::new("bash")
+        let bash = crate::plugingo::addr_util::host_bash();
+        let out = std::process::Command::new(&bash)
             .args(["-u", "-e", "-c", &script])
+            .env("PATH", &bin)
             .env("TOOL_GO", format!("{gofmt} {go}"))
             .env("GOROOT", "/from/a/runner")
             .env("GOENV", "/home/x/.config/go/env")
@@ -399,16 +397,19 @@ mod tests {
             "/probed|GOROOT=unset|off|local|off|env GOROOT"
         );
 
-        // No `go` among the tool's files: a named error, not a run of `gofmt`.
-        let out = std::process::Command::new("bash")
+        // No `go` on PATH, only `gofmt`: a named error, not a run of `gofmt`.
+        let only_gofmt = dir.path().join("only-gofmt");
+        let gofmt = fake(&only_gofmt, "gofmt", "echo gofmt-was-run; exit 3");
+        let out = std::process::Command::new(&bash)
             .args(["-u", "-e", "-c", &script])
+            .env("PATH", &only_gofmt)
             .env("TOOL_GO", &gofmt)
             .current_dir(dir.path())
             .output()
             .expect("bash");
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("staged no file named go"), "{stderr}");
+        assert!(stderr.contains("put no go on PATH"), "{stderr}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("gofmt-was-run"));
     }
 
@@ -441,7 +442,7 @@ mod tests {
     }
 
     /// A linux race build stages the `cctool` as a tool in the `cc` group
-    /// (D12), and finds its `cc` by name in `$TOOL_CC`.
+    /// (D12), and takes the `cc` its files put on `PATH`.
     #[test]
     fn race_install_takes_cctool_as_a_tool() {
         let spec = install(&race_factors("linux"), V);
@@ -451,10 +452,7 @@ mod tests {
         );
         assert!(!spec.config.contains_key("deps"));
         let run = run_str(&spec);
-        assert!(
-            run.contains(r#"for t in $TOOL_CC; do case "${t##*/}" in cc) CC="$t";; esac; done"#),
-            "{run}"
-        );
+        assert!(run.contains(r#"CC="$(command -v cc)""#), "{run}");
         assert!(!run.contains("SRC_CC"), "{run}");
     }
 
