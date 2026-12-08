@@ -43,6 +43,9 @@ pub use driver_golist::GoGolistDriver;
 pub use driver_link::GoLinkDriver;
 pub use driver_lint::{GoLintDriver, GoLintFixDriver, GoLintGateDriver};
 pub use driver_testmain::GoTestmainDriver;
+// For `plugingo-e2e`, which swaps in one finding a counting `go`
+// (`with_host_path`).
+pub use host_toolchain::GoHostToolchainDriver;
 pub use provider::{Config, Provider};
 // `DEFAULT_GO_VERSION` / `HOST` / `checksum_key` are re-exported for the
 // `plugingo-e2e` harness: it must pin the same toolchain this provider does and

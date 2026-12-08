@@ -124,8 +124,11 @@ impl GoHostToolchainDriver {
         self
     }
 
-    #[cfg(test)]
-    fn with_host_path(mut self, path: OsString) -> Self {
+    /// Find `go` on `path` instead of this process's `PATH`, for a run with
+    /// no runner. A test (here, or `plugingo-e2e`'s counting `go`) hands one
+    /// in rather than mutate the process's environment.
+    #[must_use]
+    pub fn with_host_path(mut self, path: OsString) -> Self {
         self.host_path = Some(path);
         self
     }
