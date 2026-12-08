@@ -306,50 +306,6 @@ pub fn import_path_to_dep_group(import_path: &str) -> String {
     format!("lib_{}", sanitized)
 }
 
-/// Dep group carrying the hermetic Go SDK tree into a build/test sandbox.
-/// Unused as an `$SRC_*` reference — the SDK is reached via the deterministic
-/// [`toolchain::staged_goroot`] path — but the dep edge is what makes the engine
-/// stage the SDK files into the sandbox.
-pub const GO_SDK_DEP_GROUP: &str = "gosdk";
-
-/// `(group, value)` dep entry staging the Go toolchain for `go_version` into the
-/// sandbox via the `gosdk` group. The dep address depends on the toolchain kind:
-/// a hermetic version deps the synthesized `//@heph/go/toolchain/<v>:go`
-/// download (staged at the deterministic [`toolchain::staged_goroot`]); a target
-/// ref (`//pkg:go`) deps that target verbatim (host `go` via hostbin, a nix-built
-/// `go`, …), staged at a path discovered from `$SRC_GOSDK` at runtime. Pair with
-/// [`go_sdk_read_only_config`] on `sh`/exec targets.
-///
-/// Returns `None` for the host toolchain ([`toolchain::HOST`]) — the host `go`
-/// is read from the sandbox's `PATH`/`GOROOT`, not staged as a dep.
-pub fn go_sdk_dep(go_version: &str) -> Option<(String, Value)> {
-    use crate::plugingo::toolchain::{self, Toolchain};
-    let addr = match toolchain::classify(go_version) {
-        Toolchain::Host => return None,
-        Toolchain::Target(t) => t.to_string(),
-        Toolchain::Hermetic(v) => toolchain::toolchain_addr(v).format(),
-    };
-    Some((
-        GO_SDK_DEP_GROUP.to_string(),
-        Value::List(vec![Value::String(addr)]),
-    ))
-}
-
-/// `(key, value)` config entry marking the `gosdk` dep group for read-only
-/// staging on the `sh`/exec driver: the toolchain is materialized once into the
-/// shared stage and exposed to each sandbox via a symlink instead of byte-copied
-/// per consumer. Applies to both the hermetic SDK and a target-ref toolchain.
-/// `None` for the host toolchain (no SDK dep to mark).
-pub fn go_sdk_read_only_config(go_version: &str) -> Option<(String, Value)> {
-    if crate::plugingo::toolchain::is_host(go_version) {
-        return None;
-    }
-    Some((
-        "read_only_deps".to_string(),
-        Value::List(vec![Value::String(GO_SDK_DEP_GROUP.to_string())]),
-    ))
-}
-
 /// Env vars to pass through (at runtime, unhashed) so a non-hermetic toolchain
 /// works inside the sandbox: `PATH`, plus the Go/module cache and proxy knobs
 /// `go` consults. Passed for both the host toolchain and a target-ref toolchain
@@ -357,6 +313,9 @@ pub fn go_sdk_read_only_config(go_version: &str) -> Option<(String, Value)> {
 /// host module cache/proxy, and a hostbin/nix wrapper may consult `PATH`/`HOME`.
 /// Empty for a hermetic toolchain (reads nothing from the host). Insert the
 /// names under the exec `runtime_pass_env` config key.
+///
+/// Never `GOFLAGS` (D20): it carries `-tags=…`, `-mod=…` and the like, which
+/// change what `go` builds while reaching no key.
 pub fn go_host_runtime_pass_env(go_version: &str) -> Vec<String> {
     use crate::plugingo::toolchain::{is_host, is_target_ref};
     if is_host(go_version) || is_target_ref(go_version) {
@@ -366,7 +325,6 @@ pub fn go_host_runtime_pass_env(go_version: &str) -> Vec<String> {
             "GOPATH",
             "GOMODCACHE",
             "GOPROXY",
-            "GOFLAGS",
             "GOPRIVATE",
             "GONOSUMDB",
             "GONOSUMCHECK",
@@ -393,69 +351,33 @@ pub fn go_host_pass_env_config(go_version: &str) -> Option<(String, Value)> {
     ))
 }
 
-/// Put the toolchain's sandbox config on a `sh`/exec target that runs `go`:
-/// the SDK staged read-only ([`go_sdk_read_only_config`]) and the host env a
-/// non-hermetic toolchain needs ([`go_host_pass_env_config`]).
-pub fn insert_toolchain_config(config: &mut HashMap<String, Value>, go_version: &str) {
-    if let Some((ro_k, ro_v)) = go_sdk_read_only_config(go_version) {
-        config.insert(ro_k, ro_v);
-    }
-    if let Some((pe_k, pe_v)) = go_host_pass_env_config(go_version) {
-        config.insert(pe_k, pe_v);
-    }
-}
+/// The probe environment (D15) the GOROOT rule runs `go env GOROOT` in:
+/// `GOROOT` unset, then `GOENV`, `GOTOOLCHAIN` and `GOWORK` fixed. `GOROOT` is
+/// unset inside the shell (D30) because a runner may export one, and a target
+/// cannot remove a variable a runner sets.
+pub const GO_PROBE_ENV_SHELL: &str = "unset GOROOT; GOENV=off GOTOOLCHAIN=local GOWORK=off";
 
-/// Prelude pointing `GOROOT` at the Go toolchain for `go_version` and exposing
-/// its `go` binary on `PATH` and as `$GO`.
+/// Shell prelude for a `bash` target that takes the toolchain in `tools` under
+/// [`toolchain::TOOLCHAIN_TOOL_GROUP`] ("Finding `go` and GOROOT"): one rule
+/// for every `gotool` mode.
 ///
-/// - Hermetic: `GOROOT` is the staged SDK ([`toolchain::staged_goroot`]) — reads
-///   nothing from the host; pair with [`go_sdk_dep`].
-/// - Host ([`toolchain::HOST`]): `GOROOT` is resolved in-shell via the host
-///   `go env GOROOT` (so `go` must be on the passed-through `PATH`, see
-///   [`go_host_runtime_pass_env`]).
-/// - Target (`//pkg:go`): the toolchain target's single output is staged via the
-///   `gosdk` dep and surfaced as `$SRC_GOSDK`. Auto-detect a full GOROOT tree (a
-///   directory, whose `bin/go` we use) vs. a bare `go` binary (a file), then take
-///   `GOROOT` from whatever that `go` reports — a relocated tree, a host install,
-///   or a `/nix/store` path alike.
-pub fn go_goroot_prelude(go_version: &str) -> Vec<String> {
-    use crate::plugingo::toolchain::{self, Toolchain};
-    match toolchain::classify(go_version) {
-        Toolchain::Host => vec![
-            // Host `go` from PATH; pin GOROOT to its own report so `go tool`
-            // invocations resolve the compiler/linker consistently.
-            "export GOROOT=\"$(go env GOROOT)\"".to_string(),
-            "export PATH=\"$GOROOT/bin:$PATH\"".to_string(),
-            "GO=\"$GOROOT/bin/go\"".to_string(),
-        ],
-        Toolchain::Target(_) => vec![
-            "GO=\"$SRC_GOSDK\"".to_string(),
-            // Directory output → a GOROOT tree; file output → the `go` binary.
-            "if [ -d \"$GO\" ]; then GO=\"$GO/bin/go\"; fi".to_string(),
-            "export GOROOT=\"$(\"$GO\" env GOROOT)\"".to_string(),
-            "export PATH=\"$GOROOT/bin:$PATH\"".to_string(),
-        ],
-        Toolchain::Hermetic(v) => vec![
-            format!(
-                "export GOROOT=\"$WORKSPACE_ROOT/{}\"",
-                toolchain::staged_goroot(v)
-            ),
-            "export PATH=\"$GOROOT/bin:$PATH\"".to_string(),
-            "GO=\"$GOROOT/bin/go\"".to_string(),
-        ],
-    }
-}
-
-/// Shell prelude every Go *compile/link/list* script runs first:
-/// [`go_goroot_prelude`] plus a sandbox-local `GOCACHE` so the build cache is
-/// neither read from nor written to the host.
+/// `$GO` is the `$TOOL_GO` entry named `go` (a toolchain may stage several
+/// files, `go` and `gofmt`; O4), and `GOROOT` is what that `go` reports in the
+/// probe environment ([`GO_PROBE_ENV_SHELL`]). For a tree that is go's own
+/// `../..` rule on its in-tree file; for a launcher it is the install the
+/// launcher runs. A sandbox-local `GOCACHE` keeps the build cache off the host.
 ///
-/// Not for glob/tree-output targets (a `**/*` output would capture the cache dir)
-/// — those use [`go_goroot_prelude`] directly.
-pub fn go_run_prelude(go_version: &str) -> Vec<String> {
-    let mut p = go_goroot_prelude(go_version);
-    p.push("export GOCACHE=\"$PWD/.heph-gocache\"".to_string());
-    p
+/// [`toolchain::TOOLCHAIN_TOOL_GROUP`]: crate::plugingo::toolchain::TOOLCHAIN_TOOL_GROUP
+pub fn go_run_prelude() -> Vec<String> {
+    vec![
+        "GO=".to_string(),
+        "for t in $TOOL_GO; do case \"${t##*/}\" in go) GO=\"$t\";; esac; done".to_string(),
+        "if [ -z \"$GO\" ]; then echo \"the Go toolchain staged no file named go: \\$TOOL_GO is '$TOOL_GO'\" >&2; exit 1; fi"
+            .to_string(),
+        format!("GOROOT=\"$({GO_PROBE_ENV_SHELL} \"$GO\" env GOROOT)\""),
+        "export GOROOT".to_string(),
+        "export GOCACHE=\"$PWD/.heph-gocache\"".to_string(),
+    ]
 }
 
 /// Wrap a list of shell commands into the `run` config value. The exec driver
@@ -707,53 +629,25 @@ mod tests {
     }
 
     #[test]
-    fn test_go_sdk_dep_per_toolchain_kind() {
-        // Host: no SDK dep.
-        assert!(go_sdk_dep("host").is_none());
-        // Hermetic: deps the synthesized toolchain download target.
-        let (group, val) = go_sdk_dep("1.27.0").expect("hermetic deps SDK");
-        assert_eq!(group, GO_SDK_DEP_GROUP);
-        match val {
-            Value::List(v) => match &v[0] {
-                Value::String(s) => assert!(s.contains("@heph/go/toolchain/1.27.0")),
-                _ => panic!("addr must be a string"),
-            },
-            _ => panic!("dep value must be a list"),
-        }
-        // Target ref: deps that target verbatim.
-        let (group, val) = go_sdk_dep("//@heph/bin:go").expect("target deps SDK");
-        assert_eq!(group, GO_SDK_DEP_GROUP);
-        match val {
-            Value::List(v) => assert_eq!(v, vec![Value::String("//@heph/bin:go".to_string())]),
-            _ => panic!("dep value must be a list"),
-        }
-    }
-
-    #[test]
-    fn test_target_ref_passes_host_env_and_marks_read_only() {
-        // A target-ref toolchain still consults the host module cache/proxy and
-        // is staged read-only like the hermetic SDK.
+    fn test_target_ref_passes_host_env() {
+        // A target-ref toolchain still consults the host module cache/proxy.
         assert!(go_host_runtime_pass_env("//@heph/bin:go").contains(&"PATH".to_string()));
         assert!(go_host_runtime_pass_env("//@heph/bin:go").contains(&"GOMODCACHE".to_string()));
-        assert!(go_sdk_read_only_config("//@heph/bin:go").is_some());
         // Hermetic passes no host env; host passes the full set.
         assert!(go_host_runtime_pass_env("1.27.0").is_empty());
         assert!(go_host_runtime_pass_env("host").contains(&"PATH".to_string()));
     }
 
+    /// `GOFLAGS` carries `-tags=…`/`-mod=…`, which change what `go` builds
+    /// while reaching no key, so no mode passes it through (D20).
     #[test]
-    fn test_goroot_prelude_target_auto_detects_via_src_gosdk() {
-        let p = go_goroot_prelude("//some/pkg:go").join("\n");
-        // Resolves the toolchain from the staged `gosdk` dep, auto-detecting a
-        // directory (GOROOT tree) vs. a bare `go` binary, and derives GOROOT from
-        // the binary itself.
-        assert!(p.contains("$SRC_GOSDK"), "must read the staged dep: {p}");
-        assert!(p.contains("if [ -d"), "must auto-detect dir vs file: {p}");
-        assert!(p.contains("env GOROOT"), "must derive GOROOT: {p}");
-        // Hermetic instead points at the deterministic staged path.
-        let h = go_goroot_prelude("1.27.0").join("\n");
-        assert!(h.contains("$WORKSPACE_ROOT/@heph/go/toolchain/1.27.0/go"));
-        assert!(!h.contains("$SRC_GOSDK"));
+    fn host_passthrough_has_no_goflags() {
+        for gotool in ["host", "//@heph/bin:go", "1.27.0"] {
+            assert!(
+                !go_host_runtime_pass_env(gotool).contains(&"GOFLAGS".to_string()),
+                "{gotool}"
+            );
+        }
     }
 
     #[test]

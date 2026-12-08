@@ -9,8 +9,8 @@
 //! toolchain as their tool `go`, declared from `go_version` in their own parse,
 //! and find GOROOT through [`resolve_consumer_toolchain`]: a tree's is where it
 //! is staged, reading no `go`/`GOROOT`/`go env` from the host. The stdlib
-//! install still deps the SDK in the `gosdk` group and points `GOROOT` at the
-//! staged tree ([`addr_util::go_sdk_dep`] / [`addr_util::go_run_prelude`]).
+//! install, a `bash` target, names the toolchain in its `tools` the same way
+//! and asks the staged `go` for GOROOT ([`addr_util::go_run_prelude`]).
 //!
 //! With `gotool = "host"` ([`HOST`]) the toolchain is the host toolchain target
 //! (`go.host_toolchain`), a launcher for the `go` the runner's environment
@@ -28,10 +28,9 @@
 //!
 //! The SDK is cached as the full tree (`go` + `pkg/tool` + `lib` + `src` +
 //! version/env metadata; `api/test/doc/misc` excluded — nothing reads them).
-//! Consumers don't copy it: a tool is staged read-only, and the stdlib install
-//! opts its `gosdk` dep into the same ([`addr_util::go_sdk_read_only_config`]),
-//! so its size is irrelevant per consumer — there is nothing to gain from a
-//! trimmed per-consumer subset.
+//! Consumers don't copy it: a tool is staged read-only, so its size is
+//! irrelevant per consumer — there is nothing to gain from a trimmed
+//! per-consumer subset.
 //!
 //! This is the in-Rust analogue of how the `v1` Go plugin builds the standard
 //! library from source in-sandbox — except here the toolchain itself is also
@@ -97,11 +96,9 @@ pub fn is_host(spec: &str) -> bool {
 /// Whether `spec` selects a **target** toolchain: an explicit target address
 /// providing the `go` toolchain, distinguished by a leading `//`. Examples:
 /// `//@heph/bin:go` (host `go` exposed by the hostbin provider) or
-/// `//some/pkg:go` (a `go` built by the nix driver). The build deps that target
-/// in the `gosdk` group, stages its single output, and resolves `go`/`GOROOT`
-/// from it at runtime — auto-detecting a full GOROOT tree (a directory whose
-/// `bin/go` is used) vs. a bare `go` binary (a file), with `GOROOT` taken from
-/// whatever that `go` reports.
+/// `//some/pkg:go` (a `go` built by the nix driver). Every consumer stages that
+/// target as its tool `go`; its shape (a tree when it declares `support_files`,
+/// else a launcher) decides how GOROOT is found.
 pub fn is_target_ref(spec: &str) -> bool {
     spec.starts_with("//")
 }
@@ -140,8 +137,8 @@ pub const TOOLCHAIN_NAME: &str = "go";
 pub const TOOLCHAIN_DRIVER: &str = "go.toolchain";
 
 /// Directory (relative to the toolchain target's package) the SDK extracts to.
-/// The official tarball unpacks a top-level `go/`, so the SDK root — and thus
-/// `GOROOT` for every consumer — is `$WORKSPACE_ROOT/{pkg}/go`.
+/// The official tarball unpacks a top-level `go/`, so the SDK root, and thus a
+/// consumer's GOROOT, is `{pkg}/go` in the tree the tool is staged under.
 pub const SDK_DIR: &str = "go";
 
 /// The SDK's tools (D7): the files a consumer runs, the toolchain target's
@@ -259,13 +256,6 @@ pub fn toolchain_addr(version: &str) -> Addr {
     )
 }
 
-/// Workspace-relative path the SDK for `version` is staged at in every consumer
-/// sandbox, i.e. the value of `GOROOT`. Per-version so multiple toolchains can
-/// coexist in one build graph without colliding.
-pub fn staged_goroot(version: &str) -> String {
-    format!("{}/{SDK_DIR}", toolchain_pkg(version))
-}
-
 /// The directory of the scratch mount the host resolved and locked for `env`
 /// (`GOCACHE`, `GOMODCACHE`). Always present for a target that references the
 /// scratch: `--no-scratch` supplies an empty mount rather than none, so there is
@@ -341,6 +331,10 @@ pub(crate) fn go_tool_env(
 /// The `unpack_root` a Go consumer stages its toolchain tool under (D11):
 /// plugin-go's own, so nothing ties it to plugin-exec's.
 pub(crate) const GO_TOOLS_UNPACK_ROOT: &str = "gotools";
+
+/// The tool group the toolchain is staged in (D8): `$TOOL_GO` on a `bash`
+/// target such as `std:install`.
+pub(crate) const TOOLCHAIN_TOOL_GROUP: &str = "go";
 
 /// The `origin_id` of the toolchain tool input: the tool group `go` (D8).
 pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go|0";
@@ -1623,11 +1617,6 @@ pub(crate) mod tests {
         assert!(!is_target_ref("1.27.0"));
         assert!(!is_target_ref("host"));
         assert!(is_target_ref("//@heph/bin:go"));
-    }
-
-    #[test]
-    fn test_staged_goroot_is_versioned() {
-        assert_eq!(staged_goroot("1.27.0"), "@heph/go/toolchain/1.27.0/go");
     }
 
     #[test]

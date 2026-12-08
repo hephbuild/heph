@@ -17,8 +17,8 @@
 use hcore::htvalue::Value;
 use std::collections::HashMap;
 
-/// Dep group the C compiler is staged under.
-pub const CC_DEP_GROUP: &str = "cc";
+/// Tool group the C compiler is staged under (D12): `$TOOL_CC`.
+pub const CC_TOOL_GROUP: &str = "cc";
 
 /// Default for the `cctool` provider option: the host's C compiler, exposed as a
 /// target by the hostbin provider. Mirrors how `gotool = "//@heph/bin:go"`
@@ -29,30 +29,36 @@ pub fn default_addr() -> String {
     "//@heph/bin:cc".to_string()
 }
 
-/// `(group, value)` dep entry staging the `cctool` target for a race build that
-/// needs cgo. `None` when this build does not — an ordinary build, or a race
-/// build on darwin — so no `cctool` target is ever resolved for them.
-pub fn cc_dep(cctool_addr: &str, goos: &str, race: bool) -> Option<(String, Value)> {
+/// `(group, value)` tool entry staging the `cctool` target for a race build
+/// that needs cgo, as a read-only tool staged per file like the Go toolchain
+/// (D12). `None` when this build does not — an ordinary build, or a race build
+/// on darwin — so no `cctool` target is ever resolved for them.
+pub fn cc_tool(cctool_addr: &str, goos: &str, race: bool) -> Option<(String, Value)> {
     if !crate::plugingo::factors::cgo_required(goos, race) {
         return None;
     }
     Some((
-        CC_DEP_GROUP.to_string(),
+        CC_TOOL_GROUP.to_string(),
         Value::List(vec![Value::String(cctool_addr.to_string())]),
     ))
 }
 
 /// Shell lines pointing `go` at the staged compiler, for a script that already
-/// carries the [`cc_dep`] group. Empty when this build needs no compiler.
+/// carries the [`cc_tool`] group. Empty when this build needs no compiler.
 ///
-/// `$SRC_CC` is the exec driver's auto-injected path for the `cc` dep group.
+/// `$CC` is the `$TOOL_CC` entry named `cc`, by name like the toolchain's `go`:
+/// the `cctool` target may stage more than the compiler. Each entry is already
+/// an absolute path, which `go` needs since it re-invokes `CC` from various
+/// working directories.
 pub fn cc_prelude(goos: &str, race: bool) -> Vec<String> {
     if !crate::plugingo::factors::cgo_required(goos, race) {
         return Vec::new();
     }
     vec![
-        // Absolute: `go` re-invokes CC from various working directories.
-        "CC=\"$(cd \"$(dirname \"$SRC_CC\")\" && pwd)/$(basename \"$SRC_CC\")\"".to_string(),
+        "CC=".to_string(),
+        "for t in $TOOL_CC; do case \"${t##*/}\" in cc) CC=\"$t\";; esac; done".to_string(),
+        "if [ -z \"$CC\" ]; then echo \"the cctool target staged no file named cc: \\$TOOL_CC is '$TOOL_CC'\" >&2; exit 1; fi"
+            .to_string(),
         "export CC".to_string(),
     ]
 }
@@ -106,7 +112,7 @@ mod tests {
 
     #[test]
     fn no_cc_for_an_ordinary_build() {
-        assert!(cc_dep("//@heph/bin:cc", "linux", false).is_none());
+        assert!(cc_tool("//@heph/bin:cc", "linux", false).is_none());
         assert!(cc_prelude("linux", false).is_empty());
         assert!(cc_runtime_pass_env("linux", false).is_empty());
     }
@@ -115,17 +121,19 @@ mod tests {
     fn no_cc_for_a_darwin_race_build() {
         // darwin's runtime/race is pure Go + a syso, so a race build there must
         // stay hermetic — no compiler dep, no PATH passthrough.
-        assert!(cc_dep("//@heph/bin:cc", "darwin", true).is_none());
+        assert!(cc_tool("//@heph/bin:cc", "darwin", true).is_none());
         assert!(cc_prelude("darwin", true).is_empty());
         assert!(cc_runtime_pass_env("darwin", true).is_empty());
     }
 
     #[test]
     fn linux_race_build_stages_the_compiler() {
-        let (group, value) = cc_dep("//@heph/bin:cc", "linux", true).expect("cc dep");
-        assert_eq!(group, CC_DEP_GROUP);
+        let (group, value) = cc_tool("//@heph/bin:cc", "linux", true).expect("cc tool");
+        assert_eq!(group, CC_TOOL_GROUP);
         assert!(matches!(value, Value::List(v) if v.len() == 1));
-        assert!(cc_prelude("linux", true).iter().any(|l| l.contains("CC")));
+        let prelude = cc_prelude("linux", true).join("\n");
+        assert!(prelude.contains("$TOOL_CC"), "{prelude}");
+        assert!(!prelude.contains("$SRC_CC"), "{prelude}");
         assert_eq!(cc_runtime_pass_env("linux", true), vec!["PATH".to_string()]);
     }
 

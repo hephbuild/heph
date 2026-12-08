@@ -81,7 +81,8 @@ pub struct Config {
     /// Set via the optional `cctool` provider option. Defaults to
     /// [`cc_toolchain::default_addr`] — the host `cc` exposed by the hostbin
     /// provider, mirroring `gotool = "//@heph/bin:go"`. Point it at another
-    /// target (a nix-built gcc, say) to stop depending on the host's.
+    /// target (a nix-built gcc, say) to stop depending on the host's. It is
+    /// staged as a tool (D12), and its output file named `cc` is the compiler.
     ///
     /// Nothing references it unless a race target is built, so an ordinary build
     /// — and a darwin race build — never resolves it.
@@ -395,7 +396,7 @@ impl Provider {
         let govet: String = hplugin::config::decode_opt(opts, "go provider", "govet")?
             .unwrap_or_else(govet::default_addr);
         // Optional: `cctool` is the C-toolchain counterpart to `gotool` — the
-        // target producing the `cc` a race build stages where race needs cgo
+        // tool whose outputs hold the `cc` a race build stages where race needs cgo
         // (linux only; see `factors::cgo_required`). Unset → the host `cc` via
         // the hostbin provider, as `gotool = "//@heph/bin:go"` does for `go`.
         // Never resolved unless a race target is actually built.
@@ -2289,7 +2290,8 @@ impl ProviderInner {
                     .await
                     .map_err(GetError::Other)?;
             let spec =
-                target_std::install_spec(addr.clone(), &factors, &self.go_version, &self.cctool);
+                target_std::install_spec(addr.clone(), &factors, &self.go_version, &self.cctool)
+                    .map_err(GetError::Other)?;
             return Ok(GetResponse::new(spec));
         }
 
@@ -7572,9 +7574,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         }
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
         // Retaken when compile and link stopped carrying the `gosdk` dep (D8),
-        // then when golist did.
+        // then when golist did, then when std:install took the toolchain as a
+        // tool with `GOENV=off` (D3, D20).
         assert_eq!(
-            digest, "b4c57be929163a45d1b0f84abbe41078d966d9abb306d5372fc51a5e098b682d",
+            digest, "c89054e239c1e40726f328f4808a502358ff84f168f2fdaae10e7b734320757a",
             "the ordinary tree changed:\n{text}"
         );
 
