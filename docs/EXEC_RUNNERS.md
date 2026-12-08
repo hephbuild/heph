@@ -487,21 +487,30 @@ dependency of every Go target it applies to, so changing the environment re-keys
 the whole Go build; its address is not in any def hash, so turning the option on
 in a workspace that had none invalidates nothing by itself.
 
-It reaches every Go target, not only the ones with a `go_*` driver. Four of
-them are **bash** targets — the std install, the thirdparty download, and the
-binary and test-binary links — and they invoke `go` just as much. A build where
-only half moved into the environment is not half-right: under `gotool: "host"`
-the two halves are different toolchains, and the compiler rejects the objects
-outright with `could not import fmt (object is [… go1.26.2 …] expected
-[… go1.26.5 …])`.
+It reaches every Go target, not only the ones with a `go_*` driver. The one
+**bash** target left, the std install (`std:install`), invokes `go` just as much;
+the thirdparty download and the links are managed drivers, which take the runner
+too. A build where only half moved into the environment is not half-right: under
+`gotool: "host"` the two halves are different toolchains, and the compiler
+rejects the objects outright with `could not import fmt (object is [… go1.26.2 …]
+expected [… go1.26.5 …])`.
 
 `gotool` composes with it. `gotool: "host"` means "the `go` this build's
-environment provides" — so under a runner it is the *runner's* `go`, found on
-the runner's `PATH`, with `GOROOT` asked by running `go env GOROOT` inside that
-environment (once per build, not once per package). Without a runner it is
-heph's own `PATH`, exactly as before. `gotool: "<version>"` and
-`gotool: "//pkg:go"` are unaffected either way: both resolve to a staged path
-inside the sandbox and never probe a host.
+environment provides", and the host toolchain is a target,
+`//@heph/go/toolchain/host:go`, whose launcher names the GOROOT and `GOVERSION`
+of the `go` found on the *runner's* `PATH`. It probes `go env GOROOT GOVERSION`
+through the runner, so under a runner it is the runner's `go`; the launcher's
+bytes key every Go target. Without a runner it is heph's own `PATH` and the
+toolchain target is never cached, so it runs once per request. **Under a runner
+it is cached, keyed by the runner's fingerprint**, and runs only when a Go target
+needs it. A Go changed inside a runner must therefore move the runner's
+fingerprint: a Go inside the environment the fingerprint covers (devenv's nix
+closure, an oci image) does, while one found through a host directory on the
+runner's `PATH` does not. A launcher cached from another Go fails the probe on
+a `GOVERSION` mismatch, naming the fix. `gotool: "<version>"` and
+`gotool: "//pkg:go"` resolve to a staged toolchain inside the sandbox; a launcher
+asks its GOROOT of a probe target running through the same runner. See
+[Your own toolchain target](GO_MODULES.md#your-own-toolchain-target).
 
 One consequence is worth knowing, because it is invisible otherwise: a host
 toolchain normally passes `PATH` through to the sandbox so a non-hermetic `go`

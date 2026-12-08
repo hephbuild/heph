@@ -94,3 +94,132 @@ That has two consequences:
 A private module is fetched twice on a cold build: `go list` fetches it into your own
 module cache, and `go.download` fetches it again into heph's. Warm builds fetch
 nothing.
+
+## Your own toolchain target
+
+The Go toolchain is a **tool**, whichever `gotool` you pick. Every Go consumer
+(`go.golist`, `go.compile`, `go.link`, `go.download` and the `std:install`
+target) takes it as a read-only tool staged per file, and finds `go` by name among
+its outputs. Nothing is guessed from the staged layout.
+
+### The contract
+
+A toolchain target has **exactly one output file named `go`**. It has one of two
+shapes, and what it declares decides which:
+
+- **Tree**: it declares `support_files`. `go` is at `<GOROOT>/bin/go`, beside
+  `<GOROOT>/pkg/tool`, and the support files hold the rest of the GOROOT. GOROOT
+  is that directory as staged in the sandbox, worked out from the path. Nothing
+  runs.
+- **Launcher**: no `support_files`. `go` runs a Go installed elsewhere (a wrapper
+  script, a link into `/nix/store`). GOROOT is what that `go` answers to
+  `go env GOROOT`, asked once by a **probe target**, and cached on this machine.
+  The probe runs with `GOROOT` unset, `GOTOOLCHAIN=local`, `GOWORK=off` and
+  `GOENV=off`, in the run's sandbox directory and through the plugin's `runner`
+  when one is set, so a `go.mod` with a newer `go` line cannot make it download
+  another toolchain.
+
+| `gotool` | Toolchain target | Shape |
+|---|---|---|
+| `"1.27.4"` (a version) | `//@heph/go/toolchain/1.27.4:go`: downloads and verifies the SDK, cached | tree (`bin/go` and `bin/gofmt`, with `pkg/`, `lib/`, `src/`, `go.env` and `VERSION` as support files) |
+| `"host"` | `//@heph/go/toolchain/host:go`: a launcher script naming the host's GOROOT | launcher |
+| `"//pkg:go"` | your target, as declared | tree if it declares `support_files`, else launcher |
+
+### Examples
+
+A nix target that exposes `bin/go`: the file, not the store directory.
+
+```python
+target(
+    name = "go",
+    driver = "nix",
+    nixpkgs = "github:NixOS/nixpkgs/<pinned commit>",
+    packages = ["pkgs.go"],
+    programs = ["go"],  # one output, `go`
+)
+```
+
+A hostbin, which resolves `go` on heph's own `PATH` and is one launcher output
+named `go`:
+
+```yaml
+options:
+  gotool: "//@heph/bin:go"
+```
+
+A custom tree: `go` is a tool, the rest of the GOROOT is `support_files`.
+
+```python
+target(
+    name = "go",
+    driver = "bash",
+    run = "cp -r $SRC/go out/",
+    out = ["go/bin/go"],
+    support_files = ["go/pkg", "go/lib", "go/src", "go/go.env", "go/VERSION"],
+)
+```
+
+```yaml
+options:
+  gotool: "//tools:go"
+```
+
+### Migrating a directory output
+
+A toolchain shipped as **one directory output** stops working: the engine refuses
+a tool output that is not one file, and the error says so and points here.
+Declare `go` as the output and the rest of the tree as `support_files`.
+
+```python
+# before: the whole SDK as one directory
+target(name = "go", driver = "bash", run = "…", out = ["go"])
+
+# after: go is the tool, the rest is support_files
+target(
+    name = "go",
+    driver = "bash",
+    run = "…",
+    out = ["go/bin/go"],
+    support_files = ["go/pkg", "go/lib", "go/src", "go/go.env", "go/VERSION"],
+)
+```
+
+### Host mode
+
+`gotool: "host"` keys every Go target by the host Go: the launcher's bytes name the
+GOROOT and `GOVERSION` it probed, so a moved or upgraded Go re-keys the build. Go
+installed under your home directory (asdf, mise) puts that path in every key, so
+machines with different install paths do not share cache entries.
+
+- **Without a runner** the host toolchain target is never cached. It runs once per
+  request, a local `go env` of a few milliseconds that downloads nothing.
+- **Under a runner** it is cached, keyed by the runner's fingerprint, and runs only
+  when a Go target needs it. It probes through the runner, so it names the
+  runner's Go ([Exec runners](EXEC_RUNNERS.md)).
+
+A Go changed inside a runner must move the runner's fingerprint. If the launcher
+cached from the old Go meets a different `GOVERSION` on a machine that has to
+probe, the probe fails naming the toolchain, the runner, both versions and the fix
+(change the runner's fingerprint) rather than building under the wrong key. A
+target-mode launcher whose host path is moved to another Go keeps its cached
+GOROOT until its bytes or the runner change.
+
+### The environment
+
+`GOFLAGS` is no longer passed through from the host, and every Go invocation heph
+makes runs with `GOENV=off`: a `GOFLAGS` in your shell or a `go env -w` file under
+`HOME` cannot change an archive built under the same key.
+
+### When it goes wrong
+
+The probe is an ordinary target, `//@heph/go/probe:goroot@tool=<toolchain>,runner=<runner|local>`.
+`heph query` lists it, and `heph run` on it shows the GOROOT and `GOVERSION` a
+launcher resolved. It is built only when a Go action actually runs, so a fully
+cached build touches neither the probe nor the toolchain. The host toolchain's
+launcher records its version on a line `# heph-goversion: <GOVERSION>`.
+
+A contract error names the toolchain address, the shape it was read as, why
+("declares `support_files`, so it is read as a GOROOT tree"), and the fix ("drop
+`support_files` to make it a launcher, or put `go` at `<GOROOT>/bin/go` beside
+`pkg/tool`"). A failed probe names the probe address, the toolchain, the shape and
+`go env`'s stderr.
