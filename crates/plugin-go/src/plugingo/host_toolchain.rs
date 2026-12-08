@@ -81,6 +81,9 @@ struct HostToolchainSpec {
     goarch: String,
     /// Exec runner the probe runs under, or `"local"`.
     runner: String,
+    /// What the target reserves from the resource pools while it runs, e.g.
+    /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
+    resources: hplugin::driver::Resources,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -207,6 +210,7 @@ impl ManagedDriver for GoHostToolchainDriver {
                 }],
                 cache,
                 hash,
+                resources: spec.resources,
                 ..Default::default()
             },
         })
@@ -308,6 +312,22 @@ mod tests {
             .await
             .expect("parse")
             .target_def
+    }
+
+    /// A declared `resources` lands on the def and keys nothing.
+    #[tokio::test]
+    async fn declared_resources_reach_the_def_and_not_the_hash() {
+        let d = GoHostToolchainDriver::new();
+        let plain = parse(&d, spec(None)).await;
+        assert!(plain.resources.is_empty(), "undeclared: the engine default");
+        let mut s = spec(None);
+        s.config.insert(
+            "resources".to_string(),
+            Value::Map(HashMap::from([("cpu".to_string(), Value::Int(2))])),
+        );
+        let declared = parse(&d, s).await;
+        assert_eq!(declared.resources.declared("cpu"), Some("2"));
+        assert_eq!(declared.hash, plain.hash);
     }
 
     async fn run(

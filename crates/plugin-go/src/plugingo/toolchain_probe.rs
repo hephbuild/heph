@@ -182,6 +182,9 @@ struct ProbeSpec {
     tool: String,
     /// The consumer's exec runner, or `"local"` for none.
     runner: String,
+    /// What the target reserves from the resource pools while it runs, e.g.
+    /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
+    resources: hplugin::driver::Resources,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -314,6 +317,7 @@ impl ManagedDriver for GoToolchainProbeDriver {
                 // This machine only (D28): the record names a host path.
                 cache: CacheConfig::on(false),
                 hash,
+                resources: spec.resources,
                 ..Default::default()
             },
         })
@@ -595,6 +599,33 @@ pub(crate) mod tests {
                 .any(|i| i.origin_id == crate::plugingo::runner::RUNNER_ORIGIN && i.hashed),
             "the runner keys the probe as a hashed input"
         );
+    }
+
+    /// A declared `resources` lands on the def and keys nothing.
+    #[tokio::test]
+    async fn declared_resources_reach_the_def_and_not_the_hash() {
+        let d = GoToolchainProbeDriver::new();
+        let plain = parse_probe(&d, PROBE_LOCAL_RUNNER).await.expect("plain");
+        assert!(plain.resources.is_empty(), "undeclared: the engine default");
+        let tc = hmodel::htaddr::parse_addr(TC).expect("tc");
+        let mut spec = build_spec(&probe_addr(&tc, None)).expect("spec");
+        spec.config.insert(
+            "resources".to_string(),
+            Value::Map(HashMap::from([("cpu".to_string(), Value::Int(2))])),
+        );
+        let declared = d
+            .parse(
+                ParseRequest {
+                    request_id: "t".to_string(),
+                    target_spec: Arc::new(spec),
+                },
+                &hcore::hasync::StdCancellationToken::new(),
+            )
+            .await
+            .expect("parse")
+            .target_def;
+        assert_eq!(declared.resources.declared("cpu"), Some("2"));
+        assert_eq!(declared.hash, plain.hash);
     }
 
     #[test]
