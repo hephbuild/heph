@@ -140,23 +140,37 @@ pub const TOOLCHAIN_DRIVER: &str = "go.toolchain";
 /// `GOROOT` for every consumer — is `$WORKSPACE_ROOT/{pkg}/go`.
 pub const SDK_DIR: &str = "go";
 
-/// Top-level GOROOT entries the SDK output exposes — everything a consumer ever
-/// reads: the `go` command, the compiler/linker (`pkg/tool`), `lib/`, the std
-/// sources (`src/`, needed by `go list` and std-from-source), and the version/
-/// env metadata. Paths are relative to the toolchain package; a trailing slash
-/// marks a directory tree. `api/`, `test/`, `doc/`, `misc/` are deliberately
-/// omitted — no consumer reads them, so they never reach the stage.
-///
-/// There is a single output group: the SDK is staged read-only and exposed to
-/// each sandbox via a directory symlink (see `hdriver_support::stage`), so its
-/// size is irrelevant to consumers — there is nothing to gain from trimming a
-/// per-consumer subset (an earlier `tool`-vs-full split did, back when the SDK
-/// was byte-copied into every sandbox).
-fn toolchain_entries() -> Vec<String> {
-    ["bin/", "pkg/", "lib/", "src/", "go.env", "VERSION"]
-        .iter()
-        .map(|e| format!("{SDK_DIR}/{e}"))
-        .collect()
+/// The SDK's tools (D7): the files a consumer runs, the toolchain target's
+/// outputs. Exactly one is named `go` (I2); `gofmt` stays for users who reach
+/// the SDK as a tool. Relative to the toolchain package.
+const TOOLCHAIN_TOOLS: [&str; 2] = ["bin/go", "bin/gofmt"];
+
+/// The rest of the GOROOT tree, declared as `support_files` (D2, D7), which is
+/// what makes the SDK a tree (I1): the compiler and linker (`pkg/tool`), `lib/`,
+/// the std sources (`src/`, needed by `go list` and std-from-source), and the
+/// version/env metadata. A trailing slash marks a directory tree. `api/`,
+/// `test/`, `doc/`, `misc/` are deliberately omitted — no consumer reads them,
+/// so they never reach the stage.
+const TOOLCHAIN_SUPPORT: [&str; 5] = ["pkg/", "lib/", "src/", "go.env", "VERSION"];
+
+/// `entries` under [`SDK_DIR`], relative to the toolchain package.
+fn sdk_paths(entries: &[&str]) -> Vec<String> {
+    entries.iter().map(|e| format!("{SDK_DIR}/{e}")).collect()
+}
+
+/// A package-relative output path as a `Path`, a trailing slash marking a tree.
+fn pkg_output_path(pkg: &str, p: &str) -> Path {
+    let full = crate::plugingo::parse_util::pkg_path(pkg, p);
+    let content = if let Some(dir) = full.strip_suffix('/') {
+        Content::DirPath(dir.to_string())
+    } else {
+        Content::FilePath(full)
+    };
+    Path {
+        content,
+        codegen_tree: CodegenMode::None,
+        collect: true,
+    }
 }
 
 /// Lookup key for a tarball SHA-256 in the provider's `checksums` config map:
@@ -1080,13 +1094,19 @@ pub fn build_spec(
     config.insert("goos".to_string(), Value::String(host_goos.to_string()));
     config.insert("goarch".to_string(), Value::String(host_goarch.to_string()));
     config.insert("sha256".to_string(), Value::String(sha256.to_string()));
-    // Single curated output group over the extracted SDK tree (everything a
-    // consumer reads; api/test/doc/misc excluded). Consumers symlink it in
-    // read-only, so there is no per-consumer copy to trim.
-    let entries = Value::List(toolchain_entries().into_iter().map(Value::String).collect());
+    // The tools are the outputs, the rest of the tree is support files (D7):
+    // consumers stage it per file as a tool (I3), so `go` lands inside the tree.
+    let list = |paths: Vec<String>| Value::List(paths.into_iter().map(Value::String).collect());
     config.insert(
         "out".to_string(),
-        Value::Map(HashMap::from([(String::new(), entries)])),
+        Value::Map(HashMap::from([(
+            String::new(),
+            list(sdk_paths(&TOOLCHAIN_TOOLS)),
+        )])),
+    );
+    config.insert(
+        "support_files".to_string(),
+        list(sdk_paths(&TOOLCHAIN_SUPPORT)),
     );
 
     TargetSpec {
@@ -1114,8 +1134,11 @@ struct GoToolchainSpec {
     /// unverified (no `checksums` entry was configured for this version/platform).
     #[spec(required)]
     sha256: String,
-    /// Declared outputs, grouped by name → list of output paths.
+    /// Declared outputs (the SDK's tools), grouped by name → list of
+    /// package-relative paths.
     out: HashMap<String, Vec<String>>,
+    /// The rest of the GOROOT tree, package-relative (D7).
+    support_files: Vec<String>,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
     resources: hplugin::driver::Resources,
@@ -1127,11 +1150,17 @@ struct GoToolchainDef {
     goos: String,
     goarch: String,
     sha256: String,
+    /// The declared partition (D7): output groups and their paths, sorted by
+    /// group, then the support files. Which file is a tool and which a support
+    /// file decides how a consumer reads the SDK, so it is hashed.
+    out: Vec<(String, Vec<String>)>,
+    support_files: Vec<String>,
 }
 
 /// Bump to invalidate cached toolchain artifacts when the extract layout or
 /// output-group partitioning changes. v2: split into `""`/`"tool"` groups.
-const GO_TOOLCHAIN_FORMAT_VERSION: u32 = 3;
+/// v4: tools `go/bin/{go,gofmt}` and the rest of the tree as support files.
+const GO_TOOLCHAIN_FORMAT_VERSION: u32 = 4;
 
 impl Hash for GoToolchainDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -1140,6 +1169,8 @@ impl Hash for GoToolchainDef {
         self.goos.hash(state);
         self.goarch.hash(state);
         self.sha256.hash(state);
+        self.out.hash(state);
+        self.support_files.hash(state);
     }
 }
 
@@ -1168,40 +1199,34 @@ impl ManagedDriver for GoToolchainDriver {
         let spec =
             GoToolchainSpec::from(&req.target_spec.config).context("parse go_toolchain config")?;
 
+        let mut out: Vec<(String, Vec<String>)> = spec.out.into_iter().collect();
+        out.sort();
         let def = GoToolchainDef {
             version: spec.version,
             goos: spec.goos,
             goarch: spec.goarch,
             sha256: spec.sha256,
+            out,
+            support_files: spec.support_files,
         };
 
         let hash =
             crate::plugingo::parse_util::def_hash("go_toolchain", &req.target_spec.addr, &def);
 
         // Output paths are workspace-relative: prepend the owning package, and
-        // classify a trailing-slash entry as a directory tree (the SDK root).
-        let outputs = spec
+        // classify a trailing-slash entry as a directory tree.
+        let outputs = def
             .out
             .iter()
             .map(|(group, paths)| Output {
                 group: group.clone(),
-                paths: paths
-                    .iter()
-                    .map(|p| {
-                        let full = crate::plugingo::parse_util::pkg_path(pkg_str, p);
-                        let content = if let Some(dir) = full.strip_suffix('/') {
-                            Content::DirPath(dir.to_string())
-                        } else {
-                            Content::FilePath(full)
-                        };
-                        Path {
-                            content,
-                            codegen_tree: CodegenMode::None,
-                            collect: true,
-                        }
-                    })
-                    .collect(),
+                paths: paths.iter().map(|p| pkg_output_path(pkg_str, p)).collect(),
             })
+            .collect();
+        let support_files = def
+            .support_files
+            .iter()
+            .map(|p| pkg_output_path(pkg_str, p))
             .collect();
 
         Ok(ParseResponse {
@@ -1212,6 +1237,7 @@ impl ManagedDriver for GoToolchainDriver {
                 // No inputs: the SDK is fetched from the network, not from
                 // other targets or the host filesystem.
                 outputs,
+                support_files,
                 cache: CacheConfig::on(true),
                 hash,
                 resources: spec.resources,
@@ -2062,43 +2088,92 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_build_spec_sets_dirpath_output_and_driver() {
-        let spec = build_spec(
-            toolchain_addr(DEFAULT_GO_VERSION),
-            DEFAULT_GO_VERSION,
-            "linux",
-            "amd64",
-            "deadbeef",
-        );
-        assert_eq!(spec.driver, TOOLCHAIN_DRIVER);
-        // Single group exposes everything a consumer reads.
-        let g = out_group(&spec, "");
-        for needed in ["go/bin/", "go/pkg/", "go/lib/", "go/src/"] {
-            assert!(
-                g.contains(&needed),
-                "SDK output must include {needed}: {g:?}"
-            );
+    async fn parse_toolchain(spec: TargetSpec) -> TargetDef {
+        GoToolchainDriver
+            .parse(
+                ParseRequest {
+                    request_id: "t".to_string(),
+                    target_spec: Arc::new(spec),
+                },
+                &hcore::hasync::StdCancellationToken::new(),
+            )
+            .await
+            .expect("parse")
+            .target_def
+    }
+
+    fn content_str(p: &Path) -> String {
+        match &p.content {
+            Content::FilePath(f) => f.clone(),
+            Content::DirPath(d) => format!("{d}/"),
+            other => panic!("unexpected output content {other:?}"),
         }
     }
 
-    #[test]
-    fn test_output_omits_unused_dirs() {
-        let spec = build_spec(
-            toolchain_addr(DEFAULT_GO_VERSION),
-            DEFAULT_GO_VERSION,
-            "linux",
-            "amd64",
-            "deadbeef",
+    /// D2, D7: the pinned SDK's tools are its outputs and the rest of the
+    /// GOROOT is `support_files`; api/test/doc/misc are in neither; and the
+    /// def hash covers which file is in which half.
+    #[tokio::test]
+    async fn pinned_sdk_is_tools_and_support_files() {
+        let pinned = || {
+            build_spec(
+                toolchain_addr(DEFAULT_GO_VERSION),
+                DEFAULT_GO_VERSION,
+                "linux",
+                "amd64",
+                "deadbeef",
+            )
+        };
+        let spec = pinned();
+        assert_eq!(spec.driver, TOOLCHAIN_DRIVER);
+        assert_eq!(out_group(&spec, ""), vec!["go/bin/go", "go/bin/gofmt"]);
+
+        let def = parse_toolchain(spec).await;
+        let pkg = toolchain_pkg(DEFAULT_GO_VERSION);
+        let outs: Vec<String> = def
+            .outputs
+            .iter()
+            .flat_map(|o| o.paths.iter().map(content_str))
+            .collect();
+        assert_eq!(
+            outs,
+            vec![format!("{pkg}/go/bin/go"), format!("{pkg}/go/bin/gofmt")]
         );
-        // api/test/doc/misc are read by no consumer, so the SDK output never
-        // collects them (keeps the read-only stage entry lean).
+        let support: Vec<String> = def.support_files.iter().map(content_str).collect();
+        assert_eq!(
+            support,
+            ["go/pkg/", "go/lib/", "go/src/", "go/go.env", "go/VERSION"]
+                .iter()
+                .map(|p| format!("{pkg}/{p}"))
+                .collect::<Vec<_>>()
+        );
         for unused in ["go/api", "go/test", "go/doc", "go/misc"] {
             assert!(
-                !out_group(&spec, "").iter().any(|p| p.starts_with(unused)),
-                "SDK output must not collect unused {unused}"
+                !outs.iter().chain(&support).any(|p| p.contains(unused)),
+                "the SDK must not collect unused {unused}"
             );
         }
+
+        // Moving one file across the partition moves the def hash.
+        let mut moved = pinned();
+        moved.config.insert(
+            "out".to_string(),
+            Value::Map(HashMap::from([(
+                String::new(),
+                Value::List(vec![Value::String("go/bin/go".to_string())]),
+            )])),
+        );
+        moved.config.insert(
+            "support_files".to_string(),
+            Value::List(
+                ["bin/gofmt", "pkg/", "lib/", "src/", "go.env", "VERSION"]
+                    .iter()
+                    .map(|p| Value::String(format!("go/{p}")))
+                    .collect(),
+            ),
+        );
+        assert_ne!(def.hash, parse_toolchain(moved).await.hash);
+        assert_eq!(def.hash, parse_toolchain(pinned()).await.hash, "stable");
     }
 
     #[test]
