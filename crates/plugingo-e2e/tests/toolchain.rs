@@ -598,6 +598,30 @@ async fn mixed_toolchains_read_their_own_probe() -> anyhow::Result<()> {
 /// spawns: where it writes the archives `std:install` produced.
 const STD_ARCHIVES_OUT: &str = "HEPH_TOOLCHAIN_E2E_STD_ARCHIVES_OUT";
 
+/// Every `.a` archive in `pkg`, each as its path, a newline and its bytes.
+/// The group's `list.json` is left out: it holds the sandbox's absolute paths,
+/// which differ between two workspaces whatever the environment.
+fn archives(pkg: &heph::engine::EResult) -> anyhow::Result<Vec<u8>> {
+    use heph::hartifactcontent::WalkEntryKind;
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    for artifact in &pkg.artifacts {
+        for entry in artifact.walk().context("walk std:install's pkg")? {
+            let entry = entry.context("read a pkg entry")?;
+            if entry.path.extension().is_none_or(|e| e != "a") {
+                continue;
+            }
+            if let WalkEntryKind::File { mut data, .. } = entry.kind {
+                out.extend_from_slice(entry.path.as_os_str().as_encoded_bytes());
+                out.push(b'\n');
+                data.read_to_end(&mut out)
+                    .with_context(|| format!("read {}", entry.path.display()))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// D20: a host `GOFLAGS=-tags=purego`, and the same in a `go env -w` file
 /// under `HOME`, change no archive `std:install` builds in host mode.
 ///
@@ -618,7 +642,7 @@ async fn host_goflags_and_goenv_do_not_reach_std_install() -> anyhow::Result<()>
             .run_addr_outputs(&install, &["pkg"])
             .await
             .context("std:install")?;
-        let bytes = artifact_bytes(&pkg);
+        let bytes = archives(&pkg)?;
         anyhow::ensure!(!bytes.is_empty(), "std:install wrote no archives");
         std::fs::write(&out, bytes)?;
         return Ok(());
