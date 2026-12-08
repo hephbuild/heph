@@ -339,19 +339,34 @@ pub(crate) const TOOLCHAIN_TOOL_GROUP: &str = "go";
 /// The `origin_id` of the toolchain tool input: the tool group `go` (D8).
 pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go|0";
 
+/// What the engine's error says when a toolchain is not one file (D19, D33):
+/// the migration from a directory output, before and after. The engine
+/// appends it to its own tool-shape error; it is off every hash.
+pub(crate) const TOOLCHAIN_TOOL_HINT: &str = "\
+A Go toolchain is one output file named `go`; a GOROOT tree declares the rest \
+as `support_files` (docs/GO_MODULES.md, \"Migrating a directory output\"):
+  before: out = [\"go\"]
+  after:  out = [\"go/bin/go\"],
+          support_files = [\"go/pkg\", \"go/lib\", \"go/src\", \"go/go.env\", \"go/VERSION\"]";
+
 /// The toolchain as a consumer declares it (I3): a hashed, staged `Tool`
 /// input, read-only and staged per file, so the `go` file is placed inside the
-/// tool tree rather than reached through a link out of it.
+/// tool tree rather than reached through a link out of it. It carries the
+/// migration hint for a toolchain of the wrong shape (D19).
 pub(crate) fn toolchain_tool_input(
     r#ref: hplugin::driver::TargetAddr,
 ) -> hplugin::driver::targetdef::Input {
-    use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
+    use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, TOOL_HINT_ANNOTATION};
     Input {
         r#ref,
         mode: InputMode::Tool,
         origin_id: TOOLCHAIN_TOOL_ORIGIN.to_string(),
         annotations: std::collections::BTreeMap::from([
             ("unpack_root".to_string(), GO_TOOLS_UNPACK_ROOT.to_string()),
+            (
+                TOOL_HINT_ANNOTATION.to_string(),
+                TOOLCHAIN_TOOL_HINT.to_string(),
+            ),
             (
                 hdriver_support::stage::READ_ONLY_ANNOTATION.to_string(),
                 "true".to_string(),
@@ -1218,6 +1233,13 @@ pub(crate) mod tests {
                 "{key}"
             );
         }
+        assert_eq!(
+            tool.annotations
+                .get(hplugin::driver::targetdef::TOOL_HINT_ANNOTATION)
+                .map(String::as_str),
+            Some(TOOLCHAIN_TOOL_HINT),
+            "the migration hint (D19)"
+        );
         assert!(
             !def.inputs.iter().any(|i| i.origin_id.contains("gosdk")),
             "no `gosdk` dep (D8)"
@@ -1231,6 +1253,39 @@ pub(crate) mod tests {
             (HOST, host_toolchain_addr().format()),
             ("//tools/go:go", "//tools/go:go".to_string()),
         ]
+    }
+
+    /// The toolchain input carries the migration (D19, D33): it names
+    /// `support_files`, the doc section and a before and after that match
+    /// `docs/GO_MODULES.md`'s, so the engine's tool-shape error says how to
+    /// fix a directory output.
+    #[test]
+    fn toolchain_tool_input_carries_the_migration_hint() {
+        let input = toolchain_tool_input(hplugin::driver::TargetAddr {
+            r#ref: toolchain_tool_addr("//tools:go").expect("addr"),
+            ..Default::default()
+        });
+        let hint = input
+            .annotations
+            .get(hplugin::driver::targetdef::TOOL_HINT_ANNOTATION)
+            .expect("a tool hint");
+        assert_eq!(hint, TOOLCHAIN_TOOL_HINT);
+        let docs = include_str!("../../../../docs/GO_MODULES.md");
+        for needle in [
+            "support_files",
+            "\"Migrating a directory output\"",
+            "before: out = [\"go\"]",
+            "after:  out = [\"go/bin/go\"]",
+        ] {
+            assert!(hint.contains(needle), "{needle} in {hint}");
+        }
+        assert!(docs.contains("### Migrating a directory output"));
+        assert!(docs.contains(
+            "support_files = [\"go/pkg\", \"go/lib\", \"go/src\", \"go/go.env\", \"go/VERSION\"]"
+        ));
+        assert!(hint.contains(
+            "support_files = [\"go/pkg\", \"go/lib\", \"go/src\", \"go/go.env\", \"go/VERSION\"]"
+        ));
     }
 
     #[test]

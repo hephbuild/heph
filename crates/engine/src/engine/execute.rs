@@ -1007,8 +1007,9 @@ impl Engine {
                     };
                     // Counting reads artifact indexes: off the workers.
                     let (addr, output, filters) = (input.target.addr.clone(), output.clone(), input.filters.clone());
+                    let hint = link::tool_hint(&input.annotations).map(str::to_owned);
                     hcore::blocking::run(move || {
-                        link::check_tool_output_files(&addr, &output, &artifacts, &PathFilter::new(&filters))
+                        link::check_tool_output_files(&addr, &output, &artifacts, &PathFilter::new(&filters), hint.as_deref())
                     })
                     .await?;
                 }

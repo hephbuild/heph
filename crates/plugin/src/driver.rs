@@ -1124,6 +1124,16 @@ pub mod targetdef {
         }
     }
 
+    /// Input annotation on an [`InputMode::Tool`] input: text the engine
+    /// appends to the error it fails the consumer with when the tool does not
+    /// produce exactly one file. It lets a consumer that knows how its tools
+    /// are declared say how to fix one, since the engine's own advice is
+    /// generic.
+    ///
+    /// The text is diagnostic, so it is **off every hash**: [`Input`]'s
+    /// [`Hash`] leaves this key out, so changing the wording re-keys nothing.
+    pub const TOOL_HINT_ANNOTATION: &str = "tool_hint";
+
     #[derive(Clone, Serialize, serde::Deserialize)]
     pub struct Input {
         pub r#ref: TargetAddr,
@@ -1168,7 +1178,16 @@ pub mod targetdef {
             r#ref.hash(state);
             mode.hash(state);
             origin_id.hash(state);
-            annotations.hash(state);
+            // Every annotation but the diagnostic tool hint. This writes what
+            // `BTreeMap`'s own impl writes (the length, then each pair in key
+            // order), so a map without the hint hashes as it always did.
+            let kept = annotations
+                .iter()
+                .filter(|(key, _)| key.as_str() != TOOL_HINT_ANNOTATION);
+            state.write_usize(kept.clone().count());
+            for pair in kept {
+                pair.hash(state);
+            }
             hashed.hash(state);
             runtime.hash(state);
         }
@@ -2472,6 +2491,51 @@ mod input_origin_tests {
         ] {
             assert_eq!(origin.field(), field, "{origin:?}");
         }
+    }
+
+    fn input_hash(input: &super::targetdef::Input) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        input.hash(&mut h);
+        h.finish()
+    }
+
+    /// The tool hint is off the hash, and leaving it out did not move the
+    /// hash of an input that has none: the fields hash as the derived impl
+    /// over the whole `BTreeMap` did.
+    #[test]
+    fn tool_hint_is_off_the_input_hash() {
+        use super::targetdef::{Input, InputMode, TOOL_HINT_ANNOTATION};
+        use std::hash::{Hash, Hasher};
+        let r#ref =
+            super::TargetAddr::parse("//p:tool", &hmodel::htpkg::PkgBuf::from("")).expect("addr");
+        let annotations =
+            std::collections::BTreeMap::from([("read_only".to_owned(), "true".to_owned())]);
+        let plain = Input::standard(r#ref, InputMode::Tool, "tool|0".to_owned(), annotations);
+
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        plain.r#ref.hash(&mut h);
+        plain.mode.hash(&mut h);
+        plain.origin_id.hash(&mut h);
+        plain.annotations.hash(&mut h);
+        plain.hashed.hash(&mut h);
+        plain.runtime.hash(&mut h);
+        assert_eq!(input_hash(&plain), h.finish(), "an unhinted input re-keyed");
+
+        let mut hinted = plain.clone();
+        hinted.annotations.insert(
+            TOOL_HINT_ANNOTATION.to_owned(),
+            "declare one file".to_owned(),
+        );
+        assert_eq!(input_hash(&hinted), input_hash(&plain));
+
+        let mut other = plain.clone();
+        other.annotations.insert("x".to_owned(), String::new());
+        assert_ne!(
+            input_hash(&other),
+            input_hash(&plain),
+            "other keys still count"
+        );
     }
 }
 

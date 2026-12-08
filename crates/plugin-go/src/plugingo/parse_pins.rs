@@ -127,12 +127,13 @@ async fn compile() {
     );
     let driver = GoCompileDriver::new().with_default_runner(Some(RUNNER.to_string()));
     // Moved with `GO_COMPILE_FORMAT_VERSION` 5, when the toolchain became the
-    // tool `go` (D4).
+    // tool `go` (D4). `inputs` moved again when the toolchain input gained its
+    // tool hint (D19), which is off every hash: `hash` did not.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
             "d0dc206ad746cec3",
-            11231665228295797972,
+            7127980785882049792,
             10521890657529364954,
             7256488810276936470
         )
@@ -169,12 +170,13 @@ async fn golist() {
     // `hash` moved with `GO_GOLIST_FORMAT_VERSION` 19 (portable `Dir`), then
     // with 20, when the toolchain became the tool `go` (D4); then again when
     // the runner input left the hashed dep inputs, since a runner's address is
-    // in no def hash (D35).
+    // in no def hash (D35). `inputs` moved when the toolchain input gained its
+    // tool hint (D19), which is off every hash.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
             "f54a1d8350c7e3c3",
-            3066188732363339961,
+            4685651835293278040,
             14850982951679174278,
             10067372677690474052
         )
@@ -307,11 +309,13 @@ async fn download() {
     );
     let driver = GoDownloadDriver::new().with_default_runner(Some(RUNNER.to_string()));
     // Moved when the toolchain became the tool `go`, its address in the hash (D4).
+    // `inputs` moved again when the toolchain input gained its tool hint (D19),
+    // which is off every hash: `hash` did not.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
             "91c3e4e4e6db726b",
-            4048953967782747359,
+            14580170688650920000,
             15567405449820001154,
             8900467204921212995
         )
@@ -348,12 +352,13 @@ async fn link() {
     let driver =
         super::driver_link::GoLinkDriver::new().with_default_runner(Some(RUNNER.to_string()));
     // Moved with `GO_LINK_FORMAT_VERSION` 2, when the toolchain became the
-    // tool `go` (D4).
+    // tool `go` (D4). `inputs` moved again when the toolchain input gained its
+    // tool hint (D19), which is off every hash: `hash` did not.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
             "49c9d9a791191b2e",
-            14344636647844726629,
+            11545066836878044665,
             6768305426914331700,
             5733757540303849327
         )
