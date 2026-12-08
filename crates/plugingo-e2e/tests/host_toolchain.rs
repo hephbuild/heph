@@ -8,9 +8,8 @@
 //! (`docs/GO_TOOLCHAIN.md`; spec "The Go toolchain is a tool", D23 to D36).
 //!
 //! Every test counts runs instead of trusting that something was cached. The
-//! counting is done by [`Fake`]: a GOROOT whose `bin/go` is a script that
-//! appends its argv to a log before running the real host `go`, a host `go`
-//! wrapper that tags its own runs, and an exec runner prefix that tags every
+//! counting is done by [`Fake`]: `go` scripts that append their argv to a log
+//! and `exec` the real host `go`, and an exec runner prefix that logs every
 //! command it runs. A run that the cache was supposed to skip shows up as a
 //! line in that log.
 
@@ -18,117 +17,87 @@ mod common;
 
 use anyhow::Context as _;
 use common::require_go;
+use hcore::events::CacheOutcomeKind;
 use hcore::fsutil::TempDir;
-use heph::engine::driver_managed::ManagedDriver as _;
-use heph::engine::{OutputMatcher, PluginParts, ResultOptions};
+use heph::engine::event::{BuildEvent, BuildEventKind};
+use heph::engine::{Discovery, OutputMatcher, PluginParts, ResultOptions};
 use heph::htaddr::{Addr, parse_addr};
+use heph::htmatcher::Matcher;
+use heph::htpkg::PkgBuf;
 use heph::pluginbuildfile;
 use heph::pluginexec;
-use htestkit::{RemoteCache, Workspace, WorkspaceBuilder};
+use htestkit::{Workspace, WorkspaceBuilder};
 use plugin_go::plugingo;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The exact argv the toolchain probe and the host toolchain run (D30's
-/// script execs `go env GOROOT GOVERSION`).
+/// The argv the toolchain probe and the host toolchain run (D30's script
+/// execs `go env GOROOT GOVERSION`).
 const PROBE_ARGS: &str = "env GOROOT GOVERSION";
 
 /// A counting stand-in for the host's Go, in a tempdir of its own that outlives
-/// every workspace of a test.
+/// every workspace of a test. Every script `exec`s the real host `go`, so the
+/// GOROOT a build sees is the real one.
 ///
-/// - `root/` is a GOROOT: every entry of the real one linked in, except `bin/`,
-///   whose `go` is a script. It logs `goroot <argv>`, answers the probe's
-///   `env GOROOT GOVERSION` itself (so the reported `GOVERSION` is whatever
-///   [`set_goversion`](Self::set_goversion) last wrote, and `GOROOT` follows
-///   go's own rule: the environment's if set, else its own root), and execs
-///   the real `go` for everything else, with `GOROOT` pointing at `root/`.
-/// - `host/go` is what the host toolchain finds: it logs `host <argv>` and
-///   execs `root/bin/go` quietly, so the log tells a host toolchain run from a
-///   probe.
+/// - `host/go` is what the host toolchain finds: it logs `host <argv>`.
+/// - `goroot/bin/go` is what a target-mode launcher runs: it logs
+///   `goroot <argv>`.
+/// - With [`set_goversion`](Self::set_goversion), both answer the probe's
+///   `env GOROOT GOVERSION` themselves: GOROOT `goroot/` and that version. The
+///   host launcher then execs `goroot/bin/go`, which reports the same, so the
+///   launcher probe's GOVERSION check (D36) holds. Nothing but the probe works
+///   in that GOROOT: use it only for input hashes, never to build.
 /// - `runner.sh` is an exec runner prefix: it logs `runner <argv>` and runs it.
 struct Fake {
     dir: TempDir,
-    real_goversion: String,
 }
 
 impl Fake {
     fn new() -> anyhow::Result<Self> {
         let out = std::process::Command::new("go")
-            .args(["env", "GOROOT", "GOVERSION"])
+            .args(["env", "GOROOT"])
             .env_remove("GOROOT")
             .output()
-            .context("run `go env GOROOT GOVERSION` on the host")?;
+            .context("run `go env GOROOT` on the host")?;
         anyhow::ensure!(out.status.success(), "host `go env` failed: {out:?}");
-        let stdout = String::from_utf8(out.stdout)?;
-        let mut lines = stdout.lines();
-        let (Some(real_goroot), Some(real_goversion)) = (lines.next(), lines.next()) else {
-            anyhow::bail!("host `go env GOROOT GOVERSION` printed {stdout:?}");
-        };
-        let real_goroot = PathBuf::from(real_goroot);
-        let dir = hcore::fsutil::tempdir()?;
+        let real_goroot = String::from_utf8(out.stdout)?.trim().to_string();
+        let real_go = Path::new(&real_goroot).join("bin/go");
         let fake = Self {
-            dir,
-            real_goversion: real_goversion.to_string(),
+            dir: hcore::fsutil::tempdir()?,
         };
 
-        let root = fake.root();
-        std::fs::create_dir_all(root.join("bin"))?;
-        for entry in std::fs::read_dir(&real_goroot)
-            .with_context(|| format!("read {}", real_goroot.display()))?
-        {
-            let entry = entry?;
-            if entry.file_name() == "bin" {
-                continue;
-            }
-            std::os::unix::fs::symlink(entry.path(), root.join(entry.file_name()))?;
-        }
-        std::os::unix::fs::symlink(real_goroot.join("bin/gofmt"), root.join("bin/gofmt"))?;
-        fake.set_goversion(&fake.real_goversion)?;
-
-        let log = fake.log();
         let q = |p: &Path| sh_quote(&p.display().to_string());
-        script(
-            &root.join("bin/go"),
-            &format!(
-                r#"if [ -z "$HEPH_E2E_QUIET" ]; then echo "goroot $*" >> {log}; fi
-if [ "$*" = "{PROBE_ARGS}" ]; then
-  if [ -e {broken} ]; then echo 'heph-e2e: this go refuses to be probed' >&2; exit 3; fi
-  while [ -e {hold} ]; do /bin/sleep 0.05; done
-  if [ -n "$GOROOT" ]; then r="$GOROOT"; elif [ -e {report} ]; then read -r r < {report}; else r={root}; fi
+        let counting = |tag: &str| {
+            format!(
+                r#"echo "{tag} $*" >> {log}
+if [ "$*" = "{PROBE_ARGS}" ] && [ -e {version} ]; then
+  echo {goroot}
   read -r v < {version}
-  echo "$r"
   echo "$v"
   exit 0
 fi
-if [ -z "$GOROOT" ]; then GOROOT={root}; export GOROOT; fi
 exec {real} "$@""#,
-                log = q(&log),
-                broken = q(&fake.broken_flag()),
-                hold = q(&fake.hold_flag()),
-                report = q(&fake.report_file()),
-                root = q(&root),
+                log = q(&fake.log()),
                 version = q(&fake.version_file()),
-                real = q(&real_goroot.join("bin/go")),
-            ),
-        )?;
-        script(
-            &fake.host_dir().join("go"),
-            &format!(
-                "echo \"host $*\" >> {log}\nHEPH_E2E_QUIET=1\nexport HEPH_E2E_QUIET\nexec {go} \"$@\"",
-                log = q(&log),
-                go = q(&root.join("bin/go")),
-            ),
-        )?;
+                goroot = q(&fake.goroot()),
+                real = q(&real_go),
+            )
+        };
+        script(&fake.host_dir().join("go"), &counting("host"))?;
+        script(&fake.goroot().join("bin/go"), &counting("goroot"))?;
         script(
             &fake.runner_sh(),
-            &format!("echo \"runner $*\" >> {log}\nexec \"$@\"", log = q(&log)),
+            &format!(
+                "echo \"runner $*\" >> {log}\nexec \"$@\"",
+                log = q(&fake.log())
+            ),
         )?;
         Ok(fake)
     }
 
-    fn root(&self) -> PathBuf {
-        self.dir.path().join("root")
+    fn goroot(&self) -> PathBuf {
+        self.dir.path().join("goroot")
     }
 
     fn host_dir(&self) -> PathBuf {
@@ -143,34 +112,13 @@ exec {real} "$@""#,
         self.dir.path().join("log")
     }
 
-    fn broken_flag(&self) -> PathBuf {
-        self.dir.path().join("broken")
-    }
-
-    fn hold_flag(&self) -> PathBuf {
-        self.dir.path().join("hold")
-    }
-
-    /// When present, the GOROOT the probe reports instead of `root/`.
-    fn report_file(&self) -> PathBuf {
-        self.dir.path().join("report-goroot")
-    }
-
     fn version_file(&self) -> PathBuf {
         self.dir.path().join("goversion")
     }
 
+    /// From now on the probe reports `v`, and GOROOT `goroot/`.
     fn set_goversion(&self, v: &str) -> anyhow::Result<()> {
         std::fs::write(self.version_file(), format!("{v}\n")).context("write the fake GOVERSION")
-    }
-
-    fn set_flag(&self, flag: &Path, on: bool) -> anyhow::Result<()> {
-        if on {
-            std::fs::write(flag, "")?;
-        } else if flag.exists() {
-            std::fs::remove_file(flag)?;
-        }
-        Ok(())
     }
 
     fn lines(&self) -> Vec<String> {
@@ -179,56 +127,52 @@ exec {real} "$@""#,
             .unwrap_or_default()
     }
 
-    /// Host toolchain runs: the host `go` asked for GOROOT and GOVERSION.
+    /// Host toolchain runs, under a runner or not: the host `go` asked for
+    /// GOROOT and GOVERSION.
     fn host_runs(&self) -> usize {
         let want = format!("host {PROBE_ARGS}");
         self.lines().iter().filter(|l| **l == want).count()
     }
 
-    /// Launcher probes: the GOROOT's `go` asked for GOROOT and GOVERSION by
-    /// anything but the host toolchain.
+    /// Target-mode launcher probes: `goroot/bin/go` asked for GOROOT and
+    /// GOVERSION.
     fn probes(&self) -> usize {
         let want = format!("goroot {PROBE_ARGS}");
         self.lines().iter().filter(|l| **l == want).count()
     }
 
-    /// Every other run of the GOROOT's `go`: a consumer (`go list`, `go tool
-    /// compile`, the `std:install` prelude) at work.
-    fn consumer_runs(&self) -> usize {
-        let probe = format!("goroot {PROBE_ARGS}");
-        self.lines()
+    /// Probes run through the runner, as `(host toolchain, launcher probe)`.
+    /// Both run `/bin/sh -c '… env GOROOT GOVERSION' <go>`: the host
+    /// toolchain's `<go>` is a bare `go`, the probe's the staged launcher.
+    fn runner_probes(&self) -> (usize, usize) {
+        let lines = self.lines();
+        let all: Vec<_> = lines
             .iter()
-            .filter(|l| l.starts_with("goroot ") && **l != probe)
-            .count()
+            .filter(|l| l.starts_with("runner /bin/sh -c ") && l.contains(PROBE_ARGS))
+            .collect();
+        let host_n = all.iter().filter(|l| l.ends_with(" go")).count();
+        (host_n, all.len() - host_n)
     }
 
-    /// The body of a target-mode launcher: `bin/go` that runs this GOROOT's
-    /// `go`. `variant` lands in a comment, to change its bytes and nothing else.
+    /// The body of a target-mode launcher: `bin/go` that runs `goroot/bin/go`.
+    /// `variant` lands in a comment, to change its bytes and nothing else.
     fn launcher_script(&self, variant: &str) -> String {
         format!(
             "#!/bin/sh\n# heph-e2e launcher {variant}\nexec {} \"$@\"\n",
-            sh_quote(&self.root().join("bin/go").display().to_string())
+            sh_quote(&self.goroot().join("bin/go").display().to_string())
         )
     }
 
     /// A wrap runner's `runner.json`, logging through [`runner_sh`] and
-    /// putting the host `go` on `PATH`, with `extra_env` on top.
-    fn runner_json(&self, fingerprint: &str, extra_env: &[(&str, &str)]) -> String {
-        let mut env = serde_json::Map::new();
-        env.insert(
-            "PATH".to_string(),
-            format!("{}:/usr/bin:/bin", self.host_dir().display()).into(),
-        );
-        for (k, v) in extra_env {
-            env.insert((*k).to_string(), (*v).into());
-        }
+    /// putting the host `go` on `PATH`.
+    fn runner_json(&self, fingerprint: &str) -> String {
         serde_json::json!({
             "version": 1,
             "fingerprint": fingerprint,
             "runner": "wrap",
             "config": {
                 "prefix": [self.runner_sh().display().to_string()],
-                "env": env,
+                "env": {"PATH": format!("{}:/usr/bin:/bin", self.host_dir().display())},
             },
         })
         .to_string()
@@ -257,7 +201,6 @@ struct Opts {
     runner: Option<String>,
     /// Where the host toolchain looks for `go` with no runner.
     host_path: PathBuf,
-    remote: Option<String>,
 }
 
 impl Opts {
@@ -266,7 +209,6 @@ impl Opts {
             gotool: common::HOST_GO.to_string(),
             runner: None,
             host_path: fake.host_dir(),
-            remote: None,
         }
     }
 
@@ -283,71 +225,64 @@ impl Opts {
             ..self
         }
     }
-
-    fn remote(self, remote: &RemoteCache) -> Self {
-        Self {
-            remote: Some(remote.uri()),
-            ..self
-        }
-    }
 }
 
 /// The target-mode toolchain every launcher test names.
 const LAUNCHER: &str = "//tc:go";
 
+/// The host toolchain target (D5).
+const HOST_TOOLCHAIN: &str = "//@heph/go/toolchain/host:go";
+
 /// A workspace standing up the go plugin as the cdylib does, except that its
 /// host toolchain driver finds `go` in [`Opts::host_path`].
 fn workspace(dir: TempDir, opts: &Opts) -> anyhow::Result<Workspace> {
-    let mut b = WorkspaceBuilder::from_dir(dir);
-    if let Some(uri) = &opts.remote {
-        b = b.with_remote_cache(uri.clone());
-    }
     let o = opts.clone();
-    b.with_provider(|init| {
-        Box::new(pluginbuildfile::Provider::new(
-            init.root.to_path_buf(),
-            init.runtime.clone(),
-            Arc::clone(&init.functions),
-        ))
-    })
-    .with_plugin("go", move |init| {
-        let provider = plugingo::Provider::with_config(
-            init.root.to_path_buf(),
-            plugingo::Config {
-                go_version: o.gotool.clone(),
-                runner: o.runner.clone(),
-                ..Default::default()
-            },
-            init.runtime.clone(),
-        )
-        .context("plugingo provider")?;
-        let parts = PluginParts::default()
-            .with_functions(provider.functions())
-            .with_provider(Box::new(provider));
-        let host_path = o.host_path.clone().into_os_string();
-        Ok(plugingo::managed_drivers(o.runner.clone())
-            .into_iter()
-            .map(|d| {
-                let name = d
-                    .config(hplugin::driver::ConfigRequest {})
-                    .map(|c| c.name)
-                    .unwrap_or_default();
-                if name == "host_toolchain" {
-                    Box::new(
-                        plugingo::GoHostToolchainDriver::new()
-                            .with_default_runner(o.runner.clone())
-                            .with_host_path(host_path.clone()),
-                    )
-                } else {
-                    d
-                }
-            })
-            .fold(parts, PluginParts::with_managed_driver))
-    })
-    .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
-    .with_managed_driver(Box::new(pluginexec::Driver::new_exec().with_host_path()))
-    .build()
-    .context("build the workspace")
+    WorkspaceBuilder::from_dir(dir)
+        .with_provider(|init| {
+            Box::new(pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_plugin("go", move |init| {
+            let provider = plugingo::Provider::with_config(
+                init.root.to_path_buf(),
+                plugingo::Config {
+                    go_version: o.gotool.clone(),
+                    runner: o.runner.clone(),
+                    ..Default::default()
+                },
+                init.runtime.clone(),
+            )
+            .context("plugingo provider")?;
+            let parts = PluginParts::default()
+                .with_functions(provider.functions())
+                .with_provider(Box::new(provider));
+            let host_path = o.host_path.clone().into_os_string();
+            Ok(plugingo::managed_drivers(o.runner.clone())
+                .into_iter()
+                .map(|d| {
+                    let name = d
+                        .config(hplugin::driver::ConfigRequest {})
+                        .map(|c| c.name)
+                        .unwrap_or_default();
+                    if name == "host_toolchain" {
+                        Box::new(
+                            plugingo::GoHostToolchainDriver::new()
+                                .with_default_runner(o.runner.clone())
+                                .with_host_path(host_path.clone()),
+                        )
+                    } else {
+                        d
+                    }
+                })
+                .fold(parts, PluginParts::with_managed_driver))
+        })
+        .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
+        .with_managed_driver(Box::new(pluginexec::Driver::new_exec().with_host_path()))
+        .build()
+        .context("build the workspace")
 }
 
 /// The same workspace and home, under a new engine: heph run again.
@@ -395,9 +330,7 @@ fn write_project(root: &Path, fake: &Fake, libs: &[&str]) -> anyhow::Result<()> 
     for lib in libs {
         w(
             &format!("{lib}/{lib}.go"),
-            &format!(
-                "package {lib}\n\nfunc Name() string {{ return \"{lib}\" }}\n"
-            ),
+            &format!("package {lib}\n\nfunc Name() string {{ return \"{lib}\" }}\n"),
         )?;
         imports.push_str(&format!("\t\"example.com/htc/{lib}\"\n"));
         calls.push_str(&format!("\tprintln({lib}.Name())\n"));
@@ -411,7 +344,7 @@ fn write_project(root: &Path, fake: &Fake, libs: &[&str]) -> anyhow::Result<()> 
         "target(name = \"hello\", driver = \"bash\", run = \"echo hi > $OUT\", out = \"hello.txt\")\n",
     )?;
     write_launcher(root, fake, "a")?;
-    write_runners(root, &[("runner", fake.runner_json("fp-1", &[]))])?;
+    write_runners(root, &[("runner", fake.runner_json("fp-1"))])?;
     Ok(())
 }
 
@@ -458,15 +391,23 @@ JSON""",
     std::fs::write(root.join("rt/BUILD"), body).context("write rt/BUILD")
 }
 
-fn probe_addr(tool: &str, runner: &str) -> Addr {
+/// `//@heph/go/probe:goroot@tool=<tool>,runner=<runner>` (D29).
+fn probe_addr(tool: &str, runner: &str) -> String {
     Addr::new(
-        heph::htpkg::PkgBuf::from("@heph/go/probe"),
+        PkgBuf::from("@heph/go/probe"),
         "goroot".to_string(),
         BTreeMap::from([
             ("tool".to_string(), tool.to_string()),
             ("runner".to_string(), runner.to_string()),
         ]),
     )
+    .format()
+}
+
+/// `pkg`'s `go list` target in the `host` variant: the cheapest consumer of
+/// the toolchain and its probe, with no std build.
+fn golist(pkg: &str) -> String {
+    format!("//{pkg}:_golist@v=host,vp=\"\"")
 }
 
 async fn hashin(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
@@ -474,13 +415,16 @@ async fn hashin(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
         .engine
         .clone()
         .meta(ws.engine.new_state(), &parse_addr(addr)?)
-        .await?
+        .await
+        .with_context(|| format!("hashin of {addr}"))?
         .hashin)
 }
 
-/// Build every address in one request, concurrently.
-async fn run_in_one_request(ws: &Workspace, addrs: &[&str]) -> anyhow::Result<()> {
-    let rs = ws.engine.new_state();
+/// Build every address in one request, concurrently, and return the request's
+/// events once its background work has drained.
+async fn run_in_one_request(ws: &Workspace, addrs: &[&str]) -> anyhow::Result<Vec<BuildEvent>> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = ws.engine.new_state_with_events(false, Some(tx));
     let runs = addrs.iter().map(|a| {
         let e = Arc::clone(&ws.engine);
         let rs = Arc::clone(&rs);
@@ -491,46 +435,309 @@ async fn run_in_one_request(ws: &Workspace, addrs: &[&str]) -> anyhow::Result<()
                 .with_context(|| format!("build {a}"))
         }
     });
-    for r in futures::future::join_all(runs).await {
+    let results = futures::future::join_all(runs).await;
+    drain(rs).await;
+    for r in results {
         r?;
     }
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    Ok(events)
+}
+
+async fn drain(rs: Arc<heph::engine::request_state::RequestState>) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let bg = rs.bg_pending();
+    drop(rs);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bg.load(Ordering::Acquire) > 0 {
+        assert!(Instant::now() < deadline, "background upload never drained");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The cache outcomes `addr` had in `events`.
+fn outcomes(events: &[BuildEvent], addr: &str) -> anyhow::Result<Vec<CacheOutcomeKind>> {
+    let want = parse_addr(addr)?.format();
+    Ok(events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BuildEventKind::CacheOutcome { addr, outcome, .. } if *addr == want => Some(*outcome),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Every address with a cache outcome in `events`, for a failure message.
+fn outcome_addrs(events: &[BuildEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BuildEventKind::CacheOutcome { addr, .. } => Some(addr.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Stage entries (`<home>/stage/<group>/<hash>`) of the host toolchain. Empty
+/// when FUSE serves the stage instead.
+fn host_toolchain_stage_entries(ws: &Workspace) -> Vec<PathBuf> {
+    let Ok(groups) = std::fs::read_dir(ws.engine.home.join("stage")) else {
+        return vec![];
+    };
+    groups
+        .flatten()
+        .filter(|g| {
+            let name = g.file_name().to_string_lossy().into_owned();
+            name.contains("toolchain") && name.contains("host")
+        })
+        .flat_map(|g| std::fs::read_dir(g.path()).into_iter().flatten().flatten())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// I5 / D26: with no runner the host toolchain runs again on the next request,
+/// but its launcher's bytes are the same, so every consumer is a cache hit.
+#[tokio::test]
+async fn host_toolchain_second_build_is_a_cache_hit() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let opts = Opts::host(&fake);
+    let ws = workspace(project(&fake)?, &opts)?;
+    let lib = golist("lib");
+    let probe = probe_addr(HOST_TOOLCHAIN, "local");
+
+    let cold = run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(outcomes(&cold, &lib)?, [CacheOutcomeKind::Miss], "cold");
+    assert_eq!(fake.host_runs(), 1, "cold: {:#?}", fake.lines());
+
+    let warm = run_in_one_request(&ws, &[&lib, &probe]).await?;
+    for a in [&lib, &probe] {
+        assert_eq!(
+            outcomes(&warm, a)?,
+            [CacheOutcomeKind::LocalHit],
+            "warm {a}: {:#?}",
+            outcome_addrs(&warm)
+        );
+    }
+    assert_eq!(
+        fake.host_runs(),
+        2,
+        "the host toolchain runs once per request"
+    );
+
+    // Another heph process: the same.
+    let ws = reopen(ws, &opts)?;
+    let again = run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(
+        outcomes(&again, &lib)?,
+        [CacheOutcomeKind::LocalHit],
+        "reopened"
+    );
+    assert_eq!(fake.host_runs(), 3);
     Ok(())
 }
 
-const BUILD_CMD: &str = "//cmd:build@v=host";
-
+/// I5: N consumers in one request share one host toolchain run; a request
+/// that reaches no Go package runs it zero times; two requests leave at most
+/// one stage entry.
 #[tokio::test]
-async fn discover_addrs() -> anyhow::Result<()> {
+async fn host_toolchain_runs_once_per_request() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let ws = workspace(
+        project_with_libs(&fake, &["a", "b", "c"])?,
+        &Opts::host(&fake),
+    )?;
+
+    // A query and a build that reach no Go package.
+    use futures::TryStreamExt as _;
+    let found: Vec<Addr> = Arc::clone(&ws.engine)
+        .query(
+            ws.engine.new_state(),
+            &Matcher::Package(PkgBuf::from("notgo")),
+            Discovery::Complete,
+        )
+        .try_collect()
+        .await?;
+    assert!(
+        found.iter().any(|a| a.format() == "//notgo:hello"),
+        "{found:?}"
+    );
+    run_in_one_request(&ws, &["//notgo:hello"]).await?;
+    assert_eq!(fake.host_runs(), 0, "no Go package, no toolchain run");
+
+    let consumers = [golist("a"), golist("b"), golist("c"), golist("cmd")];
+    let consumers: Vec<&str> = consumers.iter().map(String::as_str).collect();
+    run_in_one_request(&ws, &consumers).await?;
+    assert_eq!(fake.host_runs(), 1, "{:#?}", fake.lines());
+
+    run_in_one_request(&ws, &consumers).await?;
+    assert_eq!(fake.host_runs(), 2, "{:#?}", fake.lines());
+
+    let entries = host_toolchain_stage_entries(&ws);
+    // Both requests' launchers have the same bytes: one entry, or none under
+    // FUSE.
+    assert!(entries.len() <= 1, "{entries:#?}");
+    Ok(())
+}
+
+/// I5 end to end: a host Go reporting another GOVERSION moves every consumer's
+/// input hash, not only the launcher's bytes.
+#[tokio::test]
+async fn host_toolchain_change_rekeys_consumers() -> anyhow::Result<()> {
     require_go!();
     let fake = Fake::new()?;
     let ws = workspace(project(&fake)?, &Opts::host(&fake))?;
-    use futures::TryStreamExt as _;
-    let m = heph::htmatcher::Matcher::Package(heph::htpkg::PkgBuf::from("lib"));
-    let all: Vec<String> = Arc::clone(&ws.engine)
-        .query(ws.engine.new_state(), &m, heph::engine::Discovery::Complete)
-        .map_ok(|a| a.format())
-        .try_collect()
-        .await?;
-    eprintln!("lib targets: {all:#?}");
-    ws.run(BUILD_CMD).await?;
-    eprintln!("log: {:#?}", fake.lines());
-    for e in walkdir(&ws.engine.home.join("stage")) {
-        eprintln!("stage: {e}");
+    let consumers = [golist("lib"), golist("cmd")];
+
+    fake.set_goversion("go1.98.0")?;
+    let mut before = vec![];
+    for c in &consumers {
+        before.push(hashin(&ws, c).await?);
+    }
+    fake.set_goversion("go1.99.0")?;
+    for (c, old) in consumers.iter().zip(&before) {
+        let new = hashin(&ws, c).await?;
+        assert_ne!(&new, old, "{c}: a changed host Go must re-key it");
+    }
+    // The same Go again: back to the first keys, so the move is the version.
+    fake.set_goversion("go1.98.0")?;
+    for (c, old) in consumers.iter().zip(&before) {
+        assert_eq!(&hashin(&ws, c).await?, old, "{c}");
     }
     Ok(())
 }
 
-fn walkdir(p: &Path) -> Vec<String> {
-    let mut out = vec![];
-    if let Ok(rd) = std::fs::read_dir(p) {
-        for e in rd.flatten() {
-            out.push(e.path().display().to_string());
-            if let Ok(rd2) = std::fs::read_dir(e.path()) {
-                for e2 in rd2.flatten() {
-                    out.push(e2.path().display().to_string());
-                }
-            }
-        }
-    }
-    out
+/// D23 / D28: a second heph process on a warm launcher build runs no probe.
+#[tokio::test]
+async fn launcher_probe_is_cached_across_processes() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let opts = Opts::target(&fake);
+    let ws = workspace(project(&fake)?, &opts)?;
+    let lib = golist("lib");
+
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 1, "cold: {:#?}", fake.lines());
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 1, "second request");
+
+    let ws = reopen(ws, &opts)?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 1, "second process: {:#?}", fake.lines());
+
+    // Asked for directly, the probe is a local hit too.
+    let probe = probe_addr(LAUNCHER, "local");
+    let events = run_in_one_request(&ws, &[&probe]).await?;
+    assert_eq!(
+        outcomes(&events, &probe)?,
+        [CacheOutcomeKind::LocalHit],
+        "{:#?}",
+        outcome_addrs(&events)
+    );
+    assert_eq!(fake.probes(), 1);
+    Ok(())
+}
+
+/// I4's key: another launcher, or another runner fingerprint, probes again.
+#[tokio::test]
+async fn launcher_probe_rekeys_on_runner_and_launcher() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let opts = Opts::target(&fake);
+    let ws = workspace(project(&fake)?, &opts)?;
+    let root = ws.dir.path().to_path_buf();
+    let lib = golist("lib");
+
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 1, "cold");
+
+    write_launcher(&root, &fake, "b")?;
+    let ws = reopen(ws, &opts)?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 2, "another launcher");
+
+    let opts = opts.runner("//rt:runner");
+    let ws = reopen(ws, &opts)?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 3, "under a runner");
+    assert_eq!(fake.runner_probes(), (0, 1), "{:#?}", fake.lines());
+    let ws = reopen(ws, &opts)?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 3, "the same runner, warm");
+
+    write_runners(&root, &[("runner", fake.runner_json("fp-2"))])?;
+    let ws = reopen(ws, &opts)?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 4, "another fingerprint");
+    assert_eq!(fake.runner_probes(), (0, 2));
+    Ok(())
+}
+
+/// D26: under a runner the host toolchain is cached by the runner's
+/// fingerprint, not its address; `runner: "local"` is no runner (D31).
+#[tokio::test]
+async fn host_toolchain_under_runner_is_cached_by_fingerprint() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let opts = Opts::host(&fake).runner("//rt:runner");
+    let ws = workspace(project(&fake)?, &opts)?;
+    let root = ws.dir.path().to_path_buf();
+    let lib = golist("lib");
+
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.runner_probes(), (1, 1), "cold: {:#?}", fake.lines());
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.runner_probes(), (1, 1), "second request: no probe");
+    let ws = reopen(ws, &opts)?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.runner_probes(), (1, 1), "second process: no probe");
+
+    write_runners(&root, &[("runner", fake.runner_json("fp-2"))])?;
+    let ws = reopen(ws, &opts)?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.runner_probes(), (2, 2), "another fingerprint");
+
+    // The same runner.json under another address shares the entries.
+    write_runners(
+        &root,
+        &[
+            ("runner", fake.runner_json("fp-2")),
+            ("other", fake.runner_json("fp-2")),
+        ],
+    )?;
+    let opts = Opts::host(&fake).runner("//rt:other");
+    let ws = reopen(ws, &opts)?;
+    let events = run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(
+        fake.runner_probes(),
+        (2, 2),
+        "the same fingerprint at another address: {:#?}",
+        fake.lines()
+    );
+    assert_eq!(
+        outcomes(&events, HOST_TOOLCHAIN)?,
+        [CacheOutcomeKind::LocalHit],
+        "{:#?}",
+        outcome_addrs(&events)
+    );
+    assert_eq!(fake.host_runs(), 2, "{:#?}", fake.lines());
+
+    // `local` is no runner: uncached, once per request.
+    let opts = Opts::host(&fake).runner("local");
+    let ws = reopen(ws, &opts)?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.host_runs(), 4, "{:#?}", fake.lines());
+    assert_eq!(
+        fake.runner_probes(),
+        (2, 2),
+        "`local` runs nothing through the runner"
+    );
+    Ok(())
 }
