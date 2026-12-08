@@ -5483,6 +5483,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "walk",
  "wax",
  "xxhash-rust",

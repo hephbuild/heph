@@ -182,18 +182,47 @@ pub fn toolchain_pkg(version: &str) -> String {
     format!("{TOOLCHAIN_PKG_PREFIX}/{version}")
 }
 
-/// Parse the Go version out of a toolchain package path, or `None` if `pkg` is
-/// not a toolchain package. `@heph/go/toolchain/1.27.0` → `Some("1.27.0")`; the
-/// bare `@heph/go/toolchain` → `Some(DEFAULT_GO_VERSION)`. Rejects nested paths.
-pub fn version_from_pkg(pkg: &str) -> Option<&str> {
+/// What a package under [`TOOLCHAIN_PKG_PREFIX`] names (D17): the synthesized
+/// host toolchain, or a pinned release. Typed so `host` can never reach
+/// [`sdk_url`] or a version parse as if it were a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolchainPkg<'a> {
+    /// `@heph/go/toolchain/host`: the `go.host_toolchain` launcher target.
+    Host,
+    /// `@heph/go/toolchain/<version>`, or the bare prefix for
+    /// [`DEFAULT_GO_VERSION`]: the pinned SDK download.
+    Pinned(&'a str),
+}
+
+/// Classify a toolchain package path, or `None` if `pkg` is not one.
+/// `@heph/go/toolchain/1.27.0` → `Pinned("1.27.0")`; the bare
+/// `@heph/go/toolchain` → `Pinned(DEFAULT_GO_VERSION)`;
+/// `@heph/go/toolchain/host` → `Host`. Rejects nested paths.
+pub fn version_from_pkg(pkg: &str) -> Option<ToolchainPkg<'_>> {
     if pkg == TOOLCHAIN_PKG_PREFIX {
-        return Some(DEFAULT_GO_VERSION);
+        return Some(ToolchainPkg::Pinned(DEFAULT_GO_VERSION));
     }
     let rest = pkg.strip_prefix(TOOLCHAIN_PKG_PREFIX)?.strip_prefix('/')?;
     if rest.is_empty() || rest.contains('/') {
         return None;
     }
-    Some(rest)
+    if is_host(rest) {
+        return Some(ToolchainPkg::Host);
+    }
+    Some(ToolchainPkg::Pinned(rest))
+}
+
+/// Driver of the synthesized host toolchain target (D5).
+pub const HOST_TOOLCHAIN_DRIVER: &str = "go.host_toolchain";
+
+/// `//@heph/go/toolchain/host:go`: the host toolchain as a target (D5). No
+/// args: its def hash carries the host platform instead.
+pub fn host_toolchain_addr() -> Addr {
+    Addr::new(
+        PkgBuf::from(toolchain_pkg(HOST)),
+        TOOLCHAIN_NAME.to_string(),
+        Default::default(),
+    )
 }
 
 /// The `//@heph/go/toolchain/<version>:go` address. The toolchain runs on (and
@@ -529,6 +558,510 @@ pub(crate) async fn resolve_toolchain_go(
             Ok((goroot, go_bin))
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// The toolchain contract (I1, I2, D6): `go` by name among a tool's outputs,
+// GOROOT by path arithmetic for a tree and from the probe for a launcher.
+// ---------------------------------------------------------------------
+
+/// The `unpack_root` a Go consumer stages its toolchain tool under (D11):
+/// plugin-go's own, so nothing ties it to plugin-exec's.
+pub(crate) const GO_TOOLS_UNPACK_ROOT: &str = "gotools";
+
+/// The `origin_id` of the toolchain tool input: the tool group `go` (D8).
+pub(crate) const TOOLCHAIN_TOOL_ORIGIN: &str = "tool|go|0";
+
+/// The toolchain as a consumer declares it (I3): a hashed, staged `Tool`
+/// input, read-only and staged per file, so the `go` file is placed inside the
+/// tool tree rather than reached through a link out of it.
+pub(crate) fn toolchain_tool_input(
+    r#ref: hplugin::driver::TargetAddr,
+) -> hplugin::driver::targetdef::Input {
+    use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
+    Input {
+        r#ref,
+        mode: InputMode::Tool,
+        origin_id: TOOLCHAIN_TOOL_ORIGIN.to_string(),
+        annotations: std::collections::BTreeMap::from([
+            ("unpack_root".to_string(), GO_TOOLS_UNPACK_ROOT.to_string()),
+            (
+                hdriver_support::stage::READ_ONLY_ANNOTATION.to_string(),
+                "true".to_string(),
+            ),
+            (
+                hdriver_support::stage::STAGE_PER_FILE_ANNOTATION.to_string(),
+                "true".to_string(),
+            ),
+        ]),
+        hashed: true,
+        runtime: true,
+        origin: InputOrigin::Tools,
+    }
+}
+
+/// The two shapes a toolchain is declared as (I1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    /// The origin carries `support_files`: a GOROOT tree.
+    Tree,
+    /// No `support_files`: a `go` that runs a Go installed elsewhere.
+    Launcher,
+}
+
+impl Shape {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Launcher => "launcher",
+        }
+    }
+
+    /// Why the toolchain was read as this shape, for an error.
+    fn why(self) -> &'static str {
+        match self {
+            Self::Tree => "it declares `support_files`, so it is read as a GOROOT tree",
+            Self::Launcher => {
+                "it declares no `support_files`, so it is read as a launcher whose GOROOT \
+                 is what it reports for `go env GOROOT`"
+            }
+        }
+    }
+}
+
+/// What a staged toolchain is, from its list and its declaration alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Staged {
+    /// GOROOT is `go`'s grandparent, as staged in this sandbox.
+    Tree {
+        go: std::path::PathBuf,
+        goroot: std::path::PathBuf,
+    },
+    /// GOROOT is the probe's answer (D23).
+    Launcher { go: std::path::PathBuf },
+}
+
+impl Staged {
+    pub(crate) fn shape(&self) -> Shape {
+        match self {
+            Self::Tree { .. } => Shape::Tree,
+            Self::Launcher { .. } => Shape::Launcher,
+        }
+    }
+}
+
+/// The resolved toolchain a Go action runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GoToolchain {
+    pub(crate) go: std::path::PathBuf,
+    pub(crate) goroot: std::path::PathBuf,
+}
+
+/// How many staged files an error lists before it says how many more.
+const STAGED_LISTED_MAX: usize = 20;
+
+/// `paths` relative to `root` where they are under it, one per line, capped.
+fn staged_listing(paths: &[std::path::PathBuf], root: &std::path::Path) -> String {
+    if paths.is_empty() {
+        return "  (nothing)".to_string();
+    }
+    let mut out = String::new();
+    for p in paths.iter().take(STAGED_LISTED_MAX) {
+        let shown = p.strip_prefix(root).unwrap_or(p);
+        out.push_str(&format!("\n  {}", shown.display()));
+    }
+    if paths.len() > STAGED_LISTED_MAX {
+        out.push_str(&format!(
+            "\n  … and {} more",
+            paths.len() - STAGED_LISTED_MAX
+        ));
+    }
+    out
+}
+
+/// Classify a staged toolchain (I1, I2; "Finding `go` and GOROOT" steps 1–2).
+///
+/// `lines` are the toolchain origin's list lines; `has_support` is whether the
+/// origin carries `Support` artifacts, which is the declaration that makes it a
+/// tree. `root` is where the tool was unpacked, only to shorten paths in an
+/// error. Blocking IO (one `stat` for a tree); spawns nothing.
+pub(crate) fn classify_staged(
+    toolchain: &str,
+    root: &std::path::Path,
+    mut lines: Vec<std::path::PathBuf>,
+    has_support: bool,
+) -> anyhow::Result<Staged> {
+    let shape = if has_support {
+        Shape::Tree
+    } else {
+        Shape::Launcher
+    };
+    lines.sort();
+    lines.dedup();
+    let mut gos = lines
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "go"));
+    let (Some(go), None) = (gos.next(), gos.next()) else {
+        let found = lines
+            .iter()
+            .filter(|p| p.file_name().is_some_and(|n| n == "go"))
+            .count();
+        let what = if found == 0 {
+            "no output file named `go`".to_string()
+        } else {
+            format!("{found} output files named `go`")
+        };
+        anyhow::bail!(
+            "Go toolchain {toolchain} staged {what}; a toolchain must have exactly one \
+             (read as a {shape}: {why}).\n\
+             Fix: make exactly one output of {toolchain} the `go` executable{tree_fix}.\n\
+             It staged:{listing}",
+            shape = shape.as_str(),
+            why = shape.why(),
+            tree_fix = if has_support {
+                ", at `<GOROOT>/bin/go`, with the rest of the tree in `support_files`"
+            } else {
+                ""
+            },
+            listing = staged_listing(&lines, root),
+        );
+    };
+    let go = go.clone();
+    if !has_support {
+        return Ok(Staged::Launcher { go });
+    }
+
+    let fix = "drop `support_files` to make it a launcher, or put `go` at \
+               `<GOROOT>/bin/go` beside `<GOROOT>/pkg/tool`";
+    let shown = go.strip_prefix(root).unwrap_or(&go).display().to_string();
+    let bin = go.parent();
+    if bin.and_then(|b| b.file_name()).is_none_or(|n| n != "bin") {
+        anyhow::bail!(
+            "Go toolchain {toolchain}: its `go` is at {shown}, not in a `bin/` directory \
+             (read as a tree: {why}).\nFix: {fix}.",
+            why = Shape::Tree.why(),
+        );
+    }
+    let Some(goroot) = bin.and_then(std::path::Path::parent) else {
+        anyhow::bail!(
+            "Go toolchain {toolchain}: its `go` at {shown} has no GOROOT above `bin/` \
+             (read as a tree: {why}).\nFix: {fix}.",
+            why = Shape::Tree.why(),
+        );
+    };
+    // `metadata` follows links: a `pkg` staged as a subtree link is a directory.
+    let tool = goroot.join("pkg").join("tool");
+    if !std::fs::metadata(&tool).is_ok_and(|m| m.is_dir()) {
+        let goroot_shown = goroot.strip_prefix(root).unwrap_or(goroot).display();
+        anyhow::bail!(
+            "Go toolchain {toolchain}: its GOROOT {goroot_shown} (the `go` file's \
+             grandparent) has no `pkg/tool` directory (read as a tree: {why}).\nFix: {fix}.",
+            why = Shape::Tree.why(),
+        );
+    }
+    Ok(Staged::Tree {
+        goroot: goroot.to_path_buf(),
+        go,
+    })
+}
+
+/// Where a consumer's toolchain was staged, taken off the async side so a
+/// blocking job can classify it ([`ToolchainInput::classify`]).
+#[derive(Debug, Clone)]
+pub(crate) struct ToolchainInput {
+    /// The toolchain target, formatted, for errors and events.
+    pub(crate) toolchain: String,
+    list: std::path::PathBuf,
+    unpack_root: std::path::PathBuf,
+    has_support: bool,
+}
+
+impl ToolchainInput {
+    /// The toolchain tool input of `origin` in `inputs`. Every member of a
+    /// `group` used as the toolchain shares the origin and its list; any
+    /// member's support files make it a tree (I1).
+    pub(crate) fn from_inputs(inputs: &[ManagedRunInput], origin: &str) -> anyhow::Result<Self> {
+        let mut of_origin = inputs.iter().filter(|m| m.input.origin_id == origin);
+        let has_support = of_origin.clone().any(|m| {
+            matches!(
+                m.input.artifact.r#type,
+                hplugin::driver::inputartifact::Type::Support
+            )
+        });
+        let Some(dep) = of_origin.find(|m| {
+            matches!(
+                m.input.artifact.r#type,
+                hplugin::driver::inputartifact::Type::Dep
+            )
+        }) else {
+            anyhow::bail!("the Go toolchain tool input was not staged in the sandbox");
+        };
+        Ok(Self {
+            toolchain: dep.input.source_addr.format(),
+            list: dep.require_list_path()?.to_path_buf(),
+            unpack_root: dep.unpack_root.clone(),
+            has_support,
+        })
+    }
+
+    /// Read the list and classify (blocking IO).
+    pub(crate) fn classify(&self) -> anyhow::Result<Staged> {
+        let lines = hdriver_support::driver_managed::read_listed_paths(&self.list)
+            .with_context(|| format!("read the files Go toolchain {} staged", self.toolchain))?;
+        classify_staged(&self.toolchain, &self.unpack_root, lines, self.has_support)
+    }
+}
+
+/// Combine a consumer's own classification with the probe's record (D32): a
+/// tree's GOROOT is its own arithmetic, a launcher's is the record's. A
+/// disagreement fails naming both; a launcher without a record is a wiring bug.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the switch-over unit wires it into the consumers")
+)]
+pub(crate) fn resolve_go_toolchain(
+    toolchain: &str,
+    probe: Option<&str>,
+    staged: Staged,
+    record: Option<&crate::plugingo::toolchain_probe::ProbeRecord>,
+) -> anyhow::Result<GoToolchain> {
+    use crate::plugingo::toolchain_probe::ProbeRecord;
+    let probe_name = probe.unwrap_or("(none)");
+    let resolved = match (staged, record) {
+        (Staged::Tree { go, goroot }, None | Some(ProbeRecord::Tree)) => {
+            (GoToolchain { go, goroot }, ToolchainSource::Tree)
+        }
+        (Staged::Launcher { go }, Some(ProbeRecord::Launcher { goroot, .. })) => (
+            GoToolchain {
+                go,
+                goroot: std::path::PathBuf::from(goroot),
+            },
+            ToolchainSource::ProbeTarget,
+        ),
+        (Staged::Launcher { .. }, None) => anyhow::bail!(
+            "Go toolchain {toolchain} is a launcher ({why}), but this target reads no probe \
+             of it, so its GOROOT is unknown",
+            why = Shape::Launcher.why(),
+        ),
+        (staged, Some(record)) => anyhow::bail!(
+            "Go toolchain {toolchain} is staged here as a {ours} ({why}), but its probe \
+             {probe_name} recorded a {theirs}; the two read the same declaration, so one of \
+             them is stale — rebuild the probe ({probe_name})",
+            ours = staged.shape().as_str(),
+            why = staged.shape().why(),
+            theirs = record.shape().as_str(),
+        ),
+    };
+    let (tc, source) = resolved;
+    let shape = match source {
+        ToolchainSource::Tree => Shape::Tree,
+        ToolchainSource::ProbeTarget => Shape::Launcher,
+    };
+    toolchain_resolved_event(toolchain, shape, &tc.goroot, source);
+    Ok(tc)
+}
+
+// ---------------------------------------------------------------------
+// The probe environment (D15, D30) and the probe itself.
+// ---------------------------------------------------------------------
+
+/// The script every GOROOT probe runs under `/bin/sh` (D30): `GOROOT` is unset
+/// *inside* the runner, which a target's env cannot do, then `$0` (the `go` to
+/// ask) reports GOROOT and GOVERSION.
+pub(crate) const PROBE_SCRIPT: &str = r#"unset GOROOT; exec "$0" env GOROOT GOVERSION"#;
+
+/// The fixed probe environment (D15). Never the calling action's: the cached
+/// answer must not depend on which driver probed first.
+pub(crate) fn probe_env() -> HashMap<String, String> {
+    HashMap::from([
+        ("GOTOOLCHAIN".to_string(), "local".to_string()),
+        ("GOWORK".to_string(), "off".to_string()),
+        ("GOENV".to_string(), "off".to_string()),
+    ])
+}
+
+/// What a `go` reported in the probe environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbedGo {
+    pub(crate) goroot: String,
+    pub(crate) goversion: String,
+}
+
+/// A GOROOT a probe may record: absolute, one line, no control bytes (D32).
+pub(crate) fn check_probed_goroot(goroot: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !goroot.is_empty(),
+        "`go env GOROOT` reported an empty GOROOT"
+    );
+    anyhow::ensure!(
+        !goroot.chars().any(char::is_control),
+        "`go env GOROOT` reported a GOROOT with a line break or control byte: {goroot:?}"
+    );
+    anyhow::ensure!(
+        goroot.starts_with('/'),
+        "`go env GOROOT` reported a GOROOT that is not absolute: {goroot:?}"
+    );
+    Ok(())
+}
+
+/// Parse `go env GOROOT GOVERSION`'s stdout: exactly two lines.
+pub(crate) fn parse_probe_output(stdout: Vec<u8>) -> anyhow::Result<ProbedGo> {
+    let text = String::from_utf8(stdout)
+        .map_err(|e| anyhow::anyhow!("`go env GOROOT GOVERSION` printed non-UTF-8 output: {e}"))?;
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    let mut lines = body.split('\n');
+    let (Some(goroot), Some(goversion), None) = (lines.next(), lines.next(), lines.next()) else {
+        anyhow::bail!(
+            "`go env GOROOT GOVERSION` must print two lines, GOROOT then GOVERSION; it printed \
+             {text:?}"
+        );
+    };
+    check_probed_goroot(goroot)?;
+    anyhow::ensure!(
+        !goversion.is_empty() && !goversion.chars().any(char::is_control),
+        "`go env GOVERSION` reported {goversion:?}, not a version"
+    );
+    Ok(ProbedGo {
+        goroot: goroot.to_string(),
+        goversion: goversion.to_string(),
+    })
+}
+
+/// Ask `go` (a path, or a bare `go` the runner's `PATH` resolves) for its
+/// GOROOT and GOVERSION in the probe environment, in `cwd`, through `runner`
+/// (I8). Fails with `go`'s stderr on a non-zero exit.
+pub(crate) async fn probe_go_env(
+    go: &std::path::Path,
+    cwd: &std::path::Path,
+    runner: hexecrunner::RunnerRef<'_>,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<ProbedGo> {
+    let out = crate::plugingo::tool_log::run_captured(
+        std::path::Path::new("/bin/sh"),
+        vec![
+            "-c".into(),
+            PROBE_SCRIPT.into(),
+            go.as_os_str().to_os_string(),
+        ],
+        &probe_env(),
+        cwd,
+        crate::plugingo::tool_log::ProcessGroup::Inherit,
+        runner,
+        ctoken,
+    )
+    .await
+    .with_context(|| format!("run `{} env GOROOT GOVERSION`", go.display()))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "`{} env GOROOT GOVERSION` failed ({}): {}",
+            go.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    parse_probe_output(out.stdout)
+}
+
+// ---------------------------------------------------------------------
+// Events (D33): typed, with a stable `reason`.
+// ---------------------------------------------------------------------
+
+/// Why a toolchain was pulled or probed. Its `as_str` is a stable contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolchainEventReason {
+    /// A consumer missed and ran, so it pulled the toolchain.
+    ConsumerExecuted,
+    /// The probe (or a cached host toolchain) had no entry and ran.
+    ProbeCacheMiss,
+    /// The uncached host toolchain ran, once per request.
+    PerRequestHost,
+}
+
+impl ToolchainEventReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ConsumerExecuted => "consumer_executed",
+            Self::ProbeCacheMiss => "probe_cache_miss",
+            Self::PerRequestHost => "per_request_host",
+        }
+    }
+}
+
+/// Host mode's caching regime (D26, D33).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostRegime {
+    /// No runner: never cached, runs once per request.
+    Uncached,
+    /// Under a runner: cached, keyed by the runner's fingerprint.
+    RunnerFingerprint,
+}
+
+impl HostRegime {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Uncached => "host:uncached",
+            Self::RunnerFingerprint => "host:runner-fingerprint",
+        }
+    }
+
+    /// The regime of a host toolchain under `runner` (`None`: no runner).
+    pub(crate) fn of(runner: Option<&hplugin::driver::TargetAddr>) -> Self {
+        if runner.is_some() {
+            Self::RunnerFingerprint
+        } else {
+            Self::Uncached
+        }
+    }
+}
+
+/// Where a resolved GOROOT came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolchainSource {
+    Tree,
+    ProbeTarget,
+}
+
+impl ToolchainSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::ProbeTarget => "probe target",
+        }
+    }
+}
+
+/// A probe (or the host toolchain) ran. `host` is the regime when the
+/// toolchain is the host one.
+pub(crate) fn toolchain_probe_event(
+    target: &str,
+    toolchain: &str,
+    reason: ToolchainEventReason,
+    host: Option<HostRegime>,
+) {
+    tracing::info!(
+        target = target,
+        toolchain = toolchain,
+        reason = reason.as_str(),
+        regime = host.map(HostRegime::as_str),
+        "go toolchain probe ran"
+    );
+}
+
+/// One per resolved toolchain (D33): pulled because its consumer executed.
+fn toolchain_resolved_event(
+    toolchain: &str,
+    shape: Shape,
+    goroot: &std::path::Path,
+    source: ToolchainSource,
+) {
+    tracing::debug!(
+        toolchain = toolchain,
+        shape = shape.as_str(),
+        goroot = %goroot.display(),
+        source = source.as_str(),
+        reason = ToolchainEventReason::ConsumerExecuted.as_str(),
+        "go toolchain resolved"
+    );
 }
 
 /// Build the `TargetSpec` for the toolchain download target for `version`.
@@ -1128,16 +1661,336 @@ mod tests {
         // the bare-prefix case below asserts.
         assert_eq!(
             version_from_pkg("@heph/go/toolchain/1.25.0"),
-            Some("1.25.0")
+            Some(ToolchainPkg::Pinned("1.25.0"))
         );
         // Bare package defaults.
         assert_eq!(
             version_from_pkg("@heph/go/toolchain"),
-            Some(DEFAULT_GO_VERSION)
+            Some(ToolchainPkg::Pinned(DEFAULT_GO_VERSION))
         );
         // Not a toolchain package, or nested.
         assert_eq!(version_from_pkg("mylib"), None);
         assert_eq!(version_from_pkg("@heph/go/toolchain/1.27.0/extra"), None);
+    }
+
+    /// D17, O3: `host` is classified, never handed out as a release, and the
+    /// probe package is not a toolchain package at all.
+    #[test]
+    fn host_package_is_not_a_version() {
+        assert_eq!(
+            version_from_pkg("@heph/go/toolchain/host"),
+            Some(ToolchainPkg::Host)
+        );
+        assert_eq!(
+            version_from_pkg("@heph/go/toolchain/1.25.0"),
+            Some(ToolchainPkg::Pinned("1.25.0"))
+        );
+        assert_eq!(
+            version_from_pkg("@heph/go/toolchain/host/x"),
+            None,
+            "nested under host is nothing"
+        );
+        assert_eq!(version_from_pkg("@heph/go/probe"), None);
+        assert_eq!(
+            host_toolchain_addr().format(),
+            "//@heph/go/toolchain/host:go"
+        );
+    }
+
+    const TC: &str = "//tc:go";
+
+    fn err_text(r: anyhow::Result<Staged>) -> String {
+        match r {
+            Ok(s) => panic!("expected a contract error, got {s:?}"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    /// D6: `go` is the one listed file named `go`; none and two are errors
+    /// naming the toolchain and what it staged; a duplicated line is one file.
+    #[test]
+    fn go_is_found_by_name_among_tool_outputs() {
+        let root = std::path::Path::new("/sb/exec_gotools");
+        let p = |s: &str| root.join(s);
+        assert_eq!(
+            classify_staged(
+                TC,
+                root,
+                vec![p("bin/gofmt"), p("bin/go"), p("README")],
+                false
+            )
+            .expect("one go"),
+            Staged::Launcher { go: p("bin/go") }
+        );
+        assert_eq!(
+            classify_staged(TC, root, vec![p("bin/go"), p("bin/go")], false).expect("dup"),
+            Staged::Launcher { go: p("bin/go") }
+        );
+        let none = err_text(classify_staged(TC, root, vec![p("bin/gofmt")], false));
+        assert!(none.contains(TC), "{none}");
+        assert!(none.contains("no output file named `go`"), "{none}");
+        assert!(
+            none.contains("\n  bin/gofmt"),
+            "lists what it staged: {none}"
+        );
+        let two = err_text(classify_staged(TC, root, vec![p("a/go"), p("b/go")], false));
+        assert!(two.contains("2 output files named `go`"), "{two}");
+        assert!(two.contains("a/go") && two.contains("b/go"), "{two}");
+    }
+
+    /// I1, I2 for trees: GOROOT is `go`'s grandparent, `bin/` its parent, and
+    /// `<GOROOT>/pkg/tool` a directory, a link to one included. No subprocess:
+    /// the `go` files here are not executable.
+    #[test]
+    fn tree_goroot_is_the_go_files_grandparent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let touch = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&p, "not a program").expect("write");
+            p
+        };
+        let go = touch("sdk/bin/go");
+        std::fs::create_dir_all(root.join("sdk/pkg/tool")).expect("pkg/tool");
+        assert_eq!(
+            classify_staged(TC, root, vec![go.clone()], true).expect("tree"),
+            Staged::Tree {
+                go,
+                goroot: root.join("sdk")
+            }
+        );
+
+        let misplaced = touch("flat/go");
+        std::fs::create_dir_all(root.join("pkg/tool")).expect("pkg/tool");
+        let e = err_text(classify_staged(TC, root, vec![misplaced], true));
+        assert!(e.contains("not in a `bin/` directory"), "{e}");
+
+        let no_tool = touch("bare/bin/go");
+        let e = err_text(classify_staged(TC, root, vec![no_tool], true));
+        assert!(e.contains("no `pkg/tool` directory"), "{e}");
+
+        let linked = touch("linked/bin/go");
+        std::fs::create_dir_all(root.join("elsewhere/tool")).expect("tool");
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join("linked/pkg"))
+            .expect("symlink");
+        assert_eq!(
+            classify_staged(TC, root, vec![linked.clone()], true).expect("pkg a link"),
+            Staged::Tree {
+                go: linked,
+                goroot: root.join("linked")
+            }
+        );
+    }
+
+    /// Diagnosability: every contract error names the toolchain, the shape it
+    /// was read as, why, and the fix.
+    #[test]
+    fn contract_errors_name_shape_reason_and_fix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let tree = err_text(classify_staged(TC, root, vec![root.join("bin/go")], true));
+        for want in [
+            TC,
+            "read as a tree",
+            "declares `support_files`",
+            "Fix: drop `support_files` to make it a launcher",
+            "`<GOROOT>/bin/go`",
+        ] {
+            assert!(tree.contains(want), "{want:?} missing from: {tree}");
+        }
+        let launcher = err_text(classify_staged(TC, root, vec![], false));
+        for want in [
+            TC,
+            "read as a launcher",
+            "declares no `support_files`",
+            "Fix: make exactly one output",
+            "(nothing)",
+        ] {
+            assert!(launcher.contains(want), "{want:?} missing from: {launcher}");
+        }
+        let tree_none = err_text(classify_staged(TC, root, vec![], true));
+        assert!(tree_none.contains("read as a tree"), "{tree_none}");
+        assert!(tree_none.contains("`support_files`"), "{tree_none}");
+    }
+
+    /// Records every event's fields, typed values formatted.
+    #[derive(Clone, Default)]
+    struct Events(
+        std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    );
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct V(std::collections::BTreeMap<String, String>);
+            impl tracing::field::Visit for V {
+                fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                    self.0.insert(f.name().to_string(), v.to_string());
+                }
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0.insert(f.name().to_string(), format!("{v:?}"));
+                }
+            }
+            let mut v = V(std::collections::BTreeMap::new());
+            v.0.insert("level".to_string(), event.metadata().level().to_string());
+            event.record(&mut v);
+            self.0.lock().expect("events").push(v.0);
+        }
+    }
+
+    /// D33: a probe run carries a stable `reason` and, for host, its regime;
+    /// one `debug` event per resolved toolchain names toolchain, shape,
+    /// goroot and source.
+    #[test]
+    fn toolchain_events_name_the_reason() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let events = Events::default();
+        let subscriber = tracing_subscriber::registry().with(events.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            toolchain_probe_event(
+                "//@heph/go/probe:goroot",
+                "//@heph/go/toolchain/host:go",
+                ToolchainEventReason::ProbeCacheMiss,
+                Some(HostRegime::of(None)),
+            );
+            toolchain_probe_event(
+                "//@heph/go/toolchain/host:go",
+                "//@heph/go/toolchain/host:go",
+                ToolchainEventReason::PerRequestHost,
+                Some(HostRegime::RunnerFingerprint),
+            );
+            toolchain_probe_event("//p:p", TC, ToolchainEventReason::ProbeCacheMiss, None);
+            resolve_go_toolchain(
+                TC,
+                Some("//p:p"),
+                Staged::Launcher {
+                    go: "/sb/go".into(),
+                },
+                Some(&crate::plugingo::toolchain_probe::ProbeRecord::Launcher {
+                    goroot: "/opt/go".to_string(),
+                    goversion: "go1.2".to_string(),
+                }),
+            )
+            .expect("resolve");
+            resolve_go_toolchain(
+                "//@heph/go/toolchain/1.27.4:go",
+                None,
+                Staged::Tree {
+                    go: "/sb/sdk/bin/go".into(),
+                    goroot: "/sb/sdk".into(),
+                },
+                None,
+            )
+            .expect("resolve tree");
+        });
+        let got = events.0.lock().expect("events").clone();
+        let field = |i: usize, k: &str| got.get(i).and_then(|e| e.get(k)).cloned();
+        assert_eq!(got.len(), 5, "{got:?}");
+        assert_eq!(field(0, "reason").as_deref(), Some("probe_cache_miss"));
+        assert_eq!(field(0, "regime").as_deref(), Some("host:uncached"));
+        assert_eq!(field(1, "reason").as_deref(), Some("per_request_host"));
+        assert_eq!(
+            field(1, "regime").as_deref(),
+            Some("host:runner-fingerprint")
+        );
+        assert_eq!(field(2, "regime"), None, "no regime outside host mode");
+        for (i, shape, goroot, source) in [
+            (3, "launcher", "/opt/go", "probe target"),
+            (4, "tree", "/sb/sdk", "tree"),
+        ] {
+            assert_eq!(field(i, "level").as_deref(), Some("DEBUG"));
+            assert_eq!(field(i, "shape").as_deref(), Some(shape));
+            assert_eq!(field(i, "goroot").as_deref(), Some(goroot));
+            assert_eq!(field(i, "source").as_deref(), Some(source));
+            assert_eq!(field(i, "reason").as_deref(), Some("consumer_executed"));
+            assert!(field(i, "toolchain").is_some());
+        }
+    }
+
+    /// A runner that exports a caller-ish environment: `GOROOT` (as devenv's
+    /// `languages.go` does) and the knobs the probe pins.
+    struct ExportingRunner {
+        request_id: String,
+    }
+
+    #[async_trait]
+    impl hexecrunner::RunnerHost for ExportingRunner {
+        fn owns(&self, request_id: &str) -> bool {
+            request_id == self.request_id
+        }
+        fn alive(&self) -> bool {
+            true
+        }
+        async fn prepare(
+            &self,
+            _request_id: &str,
+            _addr: &Addr,
+            mut rewrite: hexecrunner::SpecRewrite,
+            _tty: bool,
+            _ctoken: &(dyn Cancellable + Send + Sync),
+        ) -> anyhow::Result<hexecrunner::PrepareOutcome> {
+            for (k, v) in [
+                ("GOROOT", "/exported"),
+                ("GOTOOLCHAIN", "auto"),
+                ("GOENV", "/home/u/.config/go/env"),
+                ("GOWORK", "/w/go.work"),
+            ] {
+                rewrite.env.insert(0, (k.into(), v.into()));
+            }
+            Ok(hexecrunner::PrepareOutcome {
+                rewrite,
+                supplies_environment: true,
+            })
+        }
+    }
+
+    /// D15, D30: the probe sees `GOROOT` unset, `GOTOOLCHAIN=local`,
+    /// `GOWORK=off`, `GOENV=off`, in the given directory, with no runner and
+    /// under one that exports all four.
+    #[tokio::test]
+    async fn launcher_probe_runs_in_the_fixed_environment() {
+        const REQ: &str = "req-fixed-probe-env";
+        hexecrunner::install_host(std::sync::Arc::new(ExportingRunner {
+            request_id: REQ.to_string(),
+        }));
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let rec = dir.path().join("rec");
+        let go = dir.path().join("go");
+        crate::plugingo::toolchain_probe::tests::script(
+            &go,
+            &format!(
+                "printf '%s|%s|%s|%s|%s\\n' \"${{GOROOT-unset}}\" \"${{GOTOOLCHAIN-unset}}\" \
+                 \"${{GOENV-unset}}\" \"${{GOWORK-unset}}\" \"$(pwd -P)\" > '{}'\n\
+                 printf '%s\\n' /g go1.2",
+                rec.display()
+            ),
+        );
+        let cwd = dir.path().join("sandbox");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let want = format!(
+            "unset|local|off|off|{}\n",
+            std::fs::canonicalize(&cwd).expect("canon").display()
+        );
+        let ct = hcore::hasync::StdCancellationToken::new();
+        let runner_addr = hmodel::htaddr::parse_addr("//tools/devenv:runner").expect("addr");
+        for runner in [
+            hexecrunner::RunnerRef::local(),
+            hexecrunner::RunnerRef::target(REQ, &runner_addr),
+        ] {
+            let probed = probe_go_env(&go, &cwd, runner, &ct).await.expect("probe");
+            assert_eq!(
+                probed,
+                ProbedGo {
+                    goroot: "/g".to_string(),
+                    goversion: "go1.2".to_string()
+                }
+            );
+            assert_eq!(std::fs::read_to_string(&rec).expect("rec"), want);
+        }
     }
 
     #[test]

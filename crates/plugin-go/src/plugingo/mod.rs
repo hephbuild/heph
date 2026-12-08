@@ -15,6 +15,7 @@ mod factors;
 mod gen_testmain;
 pub mod gocache;
 mod govet;
+mod host_toolchain;
 mod listed;
 mod module_fetch;
 #[cfg(test)]
@@ -32,6 +33,7 @@ mod target_test;
 mod thirdparty;
 mod tool_log;
 mod toolchain;
+mod toolchain_probe;
 mod variant;
 
 pub use driver_compile::GoCompileDriver;
@@ -66,6 +68,12 @@ pub fn managed_drivers(
         // Hermetic Go toolchain: downloads + extracts the pinned SDK that
         // backs every Go build/list/test target.
         Box::new(GoToolchainDriver),
+        // `gotool = "host"` as a target, probed in the runner's environment.
+        Box::new(host_toolchain::GoHostToolchainDriver::new().with_default_runner(runner.clone())),
+        // A launcher toolchain's GOROOT, cached on this machine.
+        Box::new(
+            toolchain_probe::GoToolchainProbeDriver::new().with_default_runner(runner.clone()),
+        ),
         Box::new(GoCompileDriver::new().with_default_runner(runner.clone())),
         // Binary and test-binary links: importcfg from per-lib groups, a fixed
         // environment, flags as argv.

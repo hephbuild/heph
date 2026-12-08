@@ -9,6 +9,7 @@ use crate::plugingo::errors::NoGoFilesError;
 use crate::plugingo::factors::{self, Factors, VariantRef, current_goarch, current_goos};
 use crate::plugingo::gocache;
 use crate::plugingo::govet;
+use crate::plugingo::host_toolchain;
 use crate::plugingo::listed;
 use crate::plugingo::pkg_analysis::{
     GoPackage, PackageAddrs, decode_go_package, decode_package_addrs, find_module_for_import,
@@ -24,6 +25,7 @@ use crate::plugingo::target_std;
 use crate::plugingo::target_test;
 use crate::plugingo::thirdparty;
 use crate::plugingo::toolchain;
+use crate::plugingo::toolchain_probe;
 use crate::plugingo::variant;
 use anyhow::Context;
 use async_recursion::async_recursion;
@@ -996,9 +998,11 @@ impl PluginFn for BuildAddrFn {
 /// keys, so a blanket apply would turn a generated target into a parse error —
 /// and `go_toolchain` / `http_fetch` / `textfile` fetch or write bytes rather
 /// than run a toolchain, so an environment has nothing to change about them.
-const RUNNER_AWARE_DRIVERS: &[&str] = &[
+pub(crate) const RUNNER_AWARE_DRIVERS: &[&str] = &[
     "bash",
     "exec",
+    toolchain::HOST_TOOLCHAIN_DRIVER,
+    toolchain_probe::PROBE_DRIVER,
     "go.golist",
     "go.compile",
     "go.link",
@@ -2052,6 +2056,52 @@ fn labelled_src_lane(
     Ok(addrs)
 }
 
+/// The toolchain target a consumer stages as its `go` tool, for `gotool`: the
+/// pinned SDK, the host toolchain target, or the named target, canonical.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the switch-over unit wires it into the consumers")
+)]
+pub(crate) fn toolchain_tool_addr(gotool: &str) -> anyhow::Result<Addr> {
+    Ok(match toolchain::classify(gotool) {
+        toolchain::Toolchain::Hermetic(v) => toolchain::toolchain_addr(v),
+        toolchain::Toolchain::Host => toolchain::host_toolchain_addr(),
+        toolchain::Toolchain::Target(raw) => hmodel::htaddr::parse_addr(raw)
+            .with_context(|| format!("go provider: `gotool` {raw:?} is not a target address"))?,
+    })
+}
+
+/// The probe a consumer reads its launcher GOROOT from (D29): for its
+/// effective toolchain (`gotool`) and its effective `runner` (the raw spec
+/// value; absent, empty or `local` is none), resolved against the consumer's
+/// `pkg`. `None` in pinned mode: the SDK is a tree and has no probe.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the switch-over unit wires it into the consumers")
+)]
+pub(crate) fn toolchain_probe_addr(
+    gotool: &str,
+    runner: Option<&str>,
+    pkg: &PkgBuf,
+) -> anyhow::Result<Option<Addr>> {
+    if matches!(
+        toolchain::classify(gotool),
+        toolchain::Toolchain::Hermetic(_)
+    ) {
+        return Ok(None);
+    }
+    let tool = toolchain_tool_addr(gotool)?;
+    let runner = match runner {
+        None | Some("" | toolchain_probe::PROBE_LOCAL_RUNNER) => None,
+        Some(raw) => Some(
+            hplugin::driver::TargetAddr::parse(raw, pkg)
+                .with_context(|| format!("go provider: runner {raw:?}"))?
+                .r#ref,
+        ),
+    };
+    Ok(Some(toolchain_probe::probe_addr(&tool, runner.as_ref())))
+}
+
 /// Address set for the `go_embed_src` lane: targets whose outputs are consumed
 /// *only* via `//go:embed`, never parsed by `go list`.
 ///
@@ -2089,8 +2139,26 @@ impl ProviderInner {
         // Hermetic Go toolchain: `//@heph/go/toolchain/<version>:go` downloads
         // the pinned SDK for the host platform. This replaces the former
         // host-PATH go.
+        // `//@heph/go/toolchain/host:go`: `gotool = "host"` as a target (D5),
+        // classified before any version is parsed (D17).
         if addr.name == toolchain::TOOLCHAIN_NAME
-            && let Some(version) = toolchain::version_from_pkg(addr.package.as_str())
+            && toolchain::version_from_pkg(addr.package.as_str())
+                == Some(toolchain::ToolchainPkg::Host)
+        {
+            let spec = host_toolchain::build_spec(addr.clone(), &current_goos(), &current_goarch());
+            return Ok(GetResponse::new(spec));
+        }
+
+        // A launcher toolchain's GOROOT probe (D23, D29), matched before a
+        // package is decoded: there is no such directory.
+        if toolchain_probe::is_probe(addr) {
+            let spec = toolchain_probe::build_spec(addr).map_err(GetError::Other)?;
+            return Ok(GetResponse::new(spec));
+        }
+
+        if addr.name == toolchain::TOOLCHAIN_NAME
+            && let Some(toolchain::ToolchainPkg::Pinned(version)) =
+                toolchain::version_from_pkg(addr.package.as_str())
         {
             let (goos, goarch) = (current_goos(), current_goarch());
             let key = toolchain::checksum_key(version, &goos, &goarch);
@@ -6492,6 +6560,98 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         )
         .expect("provider");
         Arc::clone(&p.inner)
+    }
+
+    /// D5, I8: `//@heph/go/toolchain/host:go` is the host toolchain target,
+    /// served before any package is decoded, and it takes the plugin's runner
+    /// like every Go target.
+    #[tokio::test]
+    async fn host_toolchain_target_is_synthesized_under_the_plugin_runner() {
+        let p = Provider::with_config(
+            std::path::PathBuf::from("/ws"),
+            Config {
+                go_version: toolchain::HOST.to_string(),
+                runner: Some("//tools/devenv:runner".to_string()),
+                ..Default::default()
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .expect("provider");
+        let resp = provider_get(&p, toolchain::host_toolchain_addr())
+            .await
+            .expect("host toolchain resolves");
+        assert_eq!(resp.target_spec.driver, toolchain::HOST_TOOLCHAIN_DRIVER);
+        assert_eq!(
+            resp.target_spec.config.get("runner"),
+            Some(&Value::String("//tools/devenv:runner".to_string()))
+        );
+        assert!(resp.target_spec.labels.iter().any(|l| l == "go-toolchain"));
+    }
+
+    /// D29: the probe is served from its address alone, and keeps the
+    /// consumer's runner — never the plugin's.
+    #[tokio::test]
+    async fn probe_target_keeps_the_consumers_runner() {
+        let p = Provider::with_config(
+            std::path::PathBuf::from("/ws"),
+            Config {
+                go_version: toolchain::HOST.to_string(),
+                runner: Some("//tools/devenv:runner".to_string()),
+                ..Default::default()
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .expect("provider");
+        let probe = toolchain_probe_addr("//tc:go", Some("local"), &PkgBuf::from("app"))
+            .expect("addr")
+            .expect("target mode has a probe");
+        let resp = provider_get(&p, probe).await.expect("probe resolves");
+        assert_eq!(resp.target_spec.driver, toolchain_probe::PROBE_DRIVER);
+        assert_eq!(
+            resp.target_spec.config.get("runner"),
+            Some(&Value::String("local".to_string()))
+        );
+        assert_eq!(
+            resp.target_spec.config.get("tool"),
+            Some(&Value::String("//tc:go".to_string()))
+        );
+    }
+
+    /// D29: pinned mode has no probe; host and target name one per toolchain
+    /// and effective runner, and every spelling of a pair names one probe.
+    #[test]
+    fn probe_address_follows_toolchain_and_runner() {
+        let pkg = PkgBuf::from("app");
+        assert_eq!(
+            toolchain_probe_addr("1.27.4", Some("//r:r"), &pkg).expect("pinned"),
+            None
+        );
+        let addr = |gotool: &str, runner: Option<&str>| {
+            toolchain_probe_addr(gotool, runner, &pkg)
+                .expect("addr")
+                .expect("a probe")
+                .format()
+        };
+        assert_eq!(
+            addr("host", None),
+            toolchain_probe::probe_addr(&toolchain::host_toolchain_addr(), None).format()
+        );
+        assert_eq!(addr("host", None), addr("host", Some("local")));
+        assert_eq!(addr("host", None), addr("host", Some("")));
+        assert_eq!(addr("//app:r", None), addr("//app:r", None));
+        assert_eq!(
+            addr("//tc:go", Some(":runner")),
+            addr("//tc:go", Some("//app:runner")),
+            "a relative runner resolves against the consumer's package"
+        );
+        assert_ne!(addr("//tc:go", None), addr("//tc:go", Some("//app:runner")));
+        assert_ne!(addr("//tc:go", None), addr("//other:go", None));
+        assert!(
+            toolchain_probe::is_probe(
+                &hmodel::htaddr::parse_addr(&addr("//tc:go", Some("//app:runner"))).expect("parse")
+            ),
+            "the formatted probe parses back to a probe"
+        );
     }
 
     /// The whole point: a bash target this plugin generates — the std install,
