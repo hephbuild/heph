@@ -145,9 +145,11 @@ pub const TOOLCHAIN_DRIVER: &str = "go.toolchain";
 pub const SDK_DIR: &str = "go";
 
 /// The SDK's tools (D7): the files a consumer runs, the toolchain target's
-/// outputs. Exactly one is named `go` (I2); `gofmt` stays for users who reach
-/// the SDK as a tool. Relative to the toolchain package.
-const TOOLCHAIN_TOOLS: [&str; 2] = ["bin/go", "bin/gofmt"];
+/// outputs, as `(output group, path)`. Exactly one is named `go` (I2); `gofmt`
+/// stays for users who reach the SDK as a tool. Each is its own output group,
+/// because a tool reference holds every group it selects to one file, and one
+/// with no `output` selects them all. Paths are relative to [`SDK_DIR`].
+const TOOLCHAIN_TOOLS: [(&str, &str); 2] = [("go", "bin/go"), ("gofmt", "bin/gofmt")];
 
 /// The rest of the GOROOT tree, declared as `support_files` (D2, D7), which is
 /// what makes the SDK a tree (I1): the compiler and linker (`pkg/tool`), `lib/`,
@@ -905,10 +907,12 @@ pub fn build_spec(
     let list = |paths: Vec<String>| Value::List(paths.into_iter().map(Value::String).collect());
     config.insert(
         "out".to_string(),
-        Value::Map(HashMap::from([(
-            String::new(),
-            list(sdk_paths(&TOOLCHAIN_TOOLS)),
-        )])),
+        Value::Map(
+            TOOLCHAIN_TOOLS
+                .iter()
+                .map(|(group, path)| ((*group).to_string(), list(sdk_paths(&[*path]))))
+                .collect(),
+        ),
     );
     config.insert(
         "support_files".to_string(),
@@ -965,7 +969,8 @@ struct GoToolchainDef {
 
 /// Bump to invalidate cached toolchain artifacts when the extract layout or
 /// output-group partitioning changes. v2: split into `""`/`"tool"` groups.
-/// v4: tools `go/bin/{go,gofmt}` and the rest of the tree as support files.
+/// v4: tools `go/bin/go` and `go/bin/gofmt`, each its own group (`go`,
+/// `gofmt`), and the rest of the tree as support files.
 const GO_TOOLCHAIN_FORMAT_VERSION: u32 = 4;
 
 impl Hash for GoToolchainDef {
@@ -1689,19 +1694,26 @@ pub(crate) mod tests {
         };
         let spec = pinned();
         assert_eq!(spec.driver, TOOLCHAIN_DRIVER);
-        assert_eq!(out_group(&spec, ""), vec!["go/bin/go", "go/bin/gofmt"]);
+        assert_eq!(out_group(&spec, "go"), vec!["go/bin/go"]);
+        assert_eq!(out_group(&spec, "gofmt"), vec!["go/bin/gofmt"]);
 
         let def = parse_toolchain(spec).await;
         let pkg = toolchain_pkg(DEFAULT_GO_VERSION);
-        let outs: Vec<String> = def
+        // One file per group: a tool reference with no `output` selects every
+        // group and the engine holds each to exactly one file.
+        let groups: Vec<(&str, Vec<String>)> = def
             .outputs
             .iter()
-            .flat_map(|o| o.paths.iter().map(content_str))
+            .map(|o| (o.group.as_str(), o.paths.iter().map(content_str).collect()))
             .collect();
         assert_eq!(
-            outs,
-            vec![format!("{pkg}/go/bin/go"), format!("{pkg}/go/bin/gofmt")]
+            groups,
+            vec![
+                ("go", vec![format!("{pkg}/go/bin/go")]),
+                ("gofmt", vec![format!("{pkg}/go/bin/gofmt")]),
+            ]
         );
+        let outs: Vec<String> = groups.into_iter().flat_map(|(_, p)| p).collect();
         let support: Vec<String> = def.support_files.iter().map(content_str).collect();
         assert_eq!(
             support,
@@ -1717,12 +1729,26 @@ pub(crate) mod tests {
             );
         }
 
+        // Regrouping the same tool files moves the def hash.
+        let mut regrouped = pinned();
+        regrouped.config.insert(
+            "out".to_string(),
+            Value::Map(HashMap::from([(
+                String::new(),
+                Value::List(vec![
+                    Value::String("go/bin/go".to_string()),
+                    Value::String("go/bin/gofmt".to_string()),
+                ]),
+            )])),
+        );
+        assert_ne!(def.hash, parse_toolchain(regrouped).await.hash);
+
         // Moving one file across the partition moves the def hash.
         let mut moved = pinned();
         moved.config.insert(
             "out".to_string(),
             Value::Map(HashMap::from([(
-                String::new(),
+                "go".to_string(),
                 Value::List(vec![Value::String("go/bin/go".to_string())]),
             )])),
         );
