@@ -1069,6 +1069,12 @@ pub fn is_per_file(annotations: &std::collections::BTreeMap<String, String>) -> 
 /// the input it belongs to. Staging links are absolute; an artifact's own links
 /// never are. An empty `hashout` matches nothing: such an input was unpacked,
 /// not staged.
+///
+/// The stage group is not checked, only the hashout. That is sound because a
+/// hashout covers the artifact's paths as well as its bytes (a tar content
+/// hash, `fs_entry_hashout`): a link of another group with the same hashout
+/// and the same `rel` points at the identical file at the identical path. A
+/// producer whose hashout covers bytes alone would break that.
 pub fn is_staged_from(target: &Path, hashout: &str, rel: &Path) -> bool {
     if hashout.is_empty() || !target.is_absolute() {
         return false;
