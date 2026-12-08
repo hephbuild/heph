@@ -372,14 +372,10 @@ async fn tree_toolchain_with_misplaced_go_names_the_target() -> anyhow::Result<(
 
 /// D19, D33: a toolchain shipped as one directory output stops working, and
 /// the error is the migration: it names the toolchain and says to declare `go`
-/// as the output and the rest of the tree as `support_files`.
-///
-/// Ignored: not implemented. The engine refuses the tool at link/run with its
-/// generic "tool target '//tools:go' must produce exactly 1 file, found 2: …
-/// Narrow it to one file with a group `include` or a `[filter]`", before any
-/// Go driver runs, so nothing on the Go side can add the migration.
+/// as the output and the rest of the tree as `support_files`. The engine
+/// refuses the tool before any Go driver runs; the migration reaches the user
+/// through the hint the toolchain's tool input carries (`TOOL_HINT_ANNOTATION`).
 #[tokio::test]
-#[ignore = "D19/D33 gap: the engine's generic one-file error carries no migration"]
 async fn directory_output_toolchain_error_carries_the_migration() -> anyhow::Result<()> {
     require_go!();
     let goroot = host_goroot()?;

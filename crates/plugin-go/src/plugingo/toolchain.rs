@@ -347,7 +347,7 @@ A Go toolchain is one output file named `go`; a GOROOT tree declares the rest \
 as `support_files` (docs/GO_MODULES.md, \"Migrating a directory output\"):
   before: out = [\"go\"]
   after:  out = [\"go/bin/go\"],
-          support_files = [\"go/pkg\", \"go/lib\", \"go/src\", \"go/go.env\", \"go/VERSION\"]";
+          support_files = [\"go/pkg/\", \"go/lib/\", \"go/src/\", \"go/go.env\", \"go/VERSION\"]";
 
 /// The toolchain as a consumer declares it (I3): a hashed, staged `Tool`
 /// input, read-only and staged per file, so the `go` file is placed inside the
@@ -1281,10 +1281,10 @@ pub(crate) mod tests {
         }
         assert!(docs.contains("### Migrating a directory output"));
         assert!(docs.contains(
-            "support_files = [\"go/pkg\", \"go/lib\", \"go/src\", \"go/go.env\", \"go/VERSION\"]"
+            "support_files = [\"go/pkg/\", \"go/lib/\", \"go/src/\", \"go/go.env\", \"go/VERSION\"]"
         ));
         assert!(hint.contains(
-            "support_files = [\"go/pkg\", \"go/lib\", \"go/src\", \"go/go.env\", \"go/VERSION\"]"
+            "support_files = [\"go/pkg/\", \"go/lib/\", \"go/src/\", \"go/go.env\", \"go/VERSION\"]"
         ));
     }
 
