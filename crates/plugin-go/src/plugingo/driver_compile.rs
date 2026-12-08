@@ -43,13 +43,25 @@ pub struct GoCompileDriver {
     /// option in the config yaml. A target's own `runner` field overrides it,
     /// and `"local"` there opts back out. See [`crate::plugingo::runner`].
     default_runner: Option<String>,
+    /// The platform the pinned SDK runs on (its address's `os`/`arch`).
+    host: crate::plugingo::toolchain::HostPlatform,
 }
 
 impl GoCompileDriver {
     pub fn new() -> Self {
         Self {
             default_runner: None,
+            host: crate::plugingo::toolchain::HostPlatform::current(),
         }
+    }
+
+    /// Parse as though running on `host`, so a pinned def hash holds on any
+    /// machine.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_host(mut self, host: crate::plugingo::toolchain::HostPlatform) -> Self {
+        self.host = host;
+        self
     }
 
     /// Set the driver-wide default runner (the plugin's `runner:` option).
@@ -294,7 +306,7 @@ impl ManagedDriver for GoCompileDriver {
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
         let toolchain = crate::plugingo::toolchain::toolchain_tool_input(TargetAddr {
-            r#ref: crate::plugingo::toolchain::toolchain_tool_addr(&spec.go_version)?,
+            r#ref: crate::plugingo::toolchain::toolchain_tool_addr_on(&spec.go_version, self.host)?,
             output: None,
             filters: vec![],
         });
@@ -1510,8 +1522,9 @@ mod driver_tests {
         assert_eq!(def_hash(&compile_def(false)), NON_RACE_COMPILE_HASH);
     }
 
-    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 5 (the toolchain tool's version).
-    const NON_RACE_COMPILE_HASH: u64 = 12541381524654526016;
+    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 5 (the toolchain tool's version),
+    /// for a linux/amd64 SDK.
+    const NON_RACE_COMPILE_HASH: u64 = 2427300971540332469;
 
     fn compile_def(race: bool) -> GoCompileDef {
         GoCompileDef {
@@ -1521,8 +1534,13 @@ mod driver_tests {
             goos: "linux".to_string(),
             goarch: "amd64".to_string(),
             go_version: crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION.to_string(),
-            toolchain: crate::plugingo::toolchain::toolchain_addr(
+            // A fixed SDK platform: the host's would pin one machine's hash.
+            toolchain: crate::plugingo::toolchain::toolchain_addr_on(
                 crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION,
+                crate::plugingo::toolchain::HostPlatform {
+                    goos: "linux",
+                    goarch: "amd64",
+                },
             )
             .format(),
             toolchain_probe: None,

@@ -41,13 +41,25 @@ pub struct GoDownloadDriver {
     /// Default exec runner for `go`, from the plugin's `runner:` option. A
     /// target's own `runner` field overrides it. See [`crate::plugingo::runner`].
     default_runner: Option<String>,
+    /// The platform the pinned SDK runs on (its address's `os`/`arch`).
+    host: crate::plugingo::toolchain::HostPlatform,
 }
 
 impl GoDownloadDriver {
     pub fn new() -> Self {
         Self {
             default_runner: None,
+            host: crate::plugingo::toolchain::HostPlatform::current(),
         }
+    }
+
+    /// Parse as though running on `host`, so a pinned def hash holds on any
+    /// machine.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_host(mut self, host: crate::plugingo::toolchain::HostPlatform) -> Self {
+        self.host = host;
+        self
     }
 
     /// Set the driver-wide default runner (the plugin's `runner:` option).
@@ -383,7 +395,7 @@ impl ManagedDriver for GoDownloadDriver {
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
         let toolchain = crate::plugingo::toolchain::toolchain_tool_input(TargetAddr {
-            r#ref: crate::plugingo::toolchain::toolchain_tool_addr(&spec.go_version)?,
+            r#ref: crate::plugingo::toolchain::toolchain_tool_addr_on(&spec.go_version, self.host)?,
             output: None,
             filters: vec![],
         });

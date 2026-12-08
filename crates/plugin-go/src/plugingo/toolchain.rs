@@ -36,7 +36,6 @@
 //! library from source in-sandbox — except here the toolchain itself is also
 //! hermetic, so the build depends on nothing host-installed.
 
-use crate::plugingo::factors::{current_goarch, current_goos};
 use anyhow::Context;
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
@@ -245,15 +244,40 @@ pub fn host_toolchain_addr() -> Addr {
 /// The `//@heph/go/toolchain/<version>:go` address. The toolchain runs on (and
 /// is keyed by) the *host* platform — Go cross-compiles to any GOOS/GOARCH from
 /// one SDK, so target factors never enter here.
-pub fn toolchain_addr(version: &str) -> Addr {
+pub(crate) fn toolchain_addr_on(version: &str, host: HostPlatform) -> Addr {
     Addr::new(
         PkgBuf::from(toolchain_pkg(version)),
         TOOLCHAIN_NAME.to_string(),
         std::collections::BTreeMap::from([
-            ("os".to_string(), current_goos()),
-            ("arch".to_string(), current_goarch()),
+            ("os".to_string(), host.goos.to_string()),
+            ("arch".to_string(), host.goarch.to_string()),
         ]),
     )
+}
+
+/// [`toolchain_addr_on`] this machine.
+#[cfg(test)]
+pub(crate) fn toolchain_addr(version: &str) -> Addr {
+    toolchain_addr_on(version, HostPlatform::current())
+}
+
+/// The platform a pinned SDK runs on, and so the `os`/`arch` its address
+/// carries (and, through the address, every consumer's def hash).
+/// [`HostPlatform::current`] outside tests; a test that pins a def hash fixes
+/// it, or the pin would hold only on the machine that computed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostPlatform {
+    pub(crate) goos: &'static str,
+    pub(crate) goarch: &'static str,
+}
+
+impl HostPlatform {
+    pub(crate) fn current() -> Self {
+        Self {
+            goos: hcore::htplatform::os(),
+            goarch: hcore::htplatform::arch(),
+        }
+    }
 }
 
 /// The directory of the scratch mount the host resolved and locked for `env`
@@ -597,8 +621,13 @@ impl ToolchainInput {
 /// The toolchain target a consumer stages as its `go` tool, for `gotool`: the
 /// pinned SDK, the host toolchain target, or the named target, canonical.
 pub(crate) fn toolchain_tool_addr(gotool: &str) -> anyhow::Result<Addr> {
+    toolchain_tool_addr_on(gotool, HostPlatform::current())
+}
+
+/// [`toolchain_tool_addr`], a pinned SDK being the one that runs on `host`.
+pub(crate) fn toolchain_tool_addr_on(gotool: &str, host: HostPlatform) -> anyhow::Result<Addr> {
     Ok(match classify(gotool) {
-        Toolchain::Hermetic(v) => toolchain_addr(v),
+        Toolchain::Hermetic(v) => toolchain_addr_on(v, host),
         Toolchain::Host => host_toolchain_addr(),
         Toolchain::Target(raw) => hmodel::htaddr::parse_addr(raw)
             .with_context(|| format!("go provider: `gotool` {raw:?} is not a target address"))?,
