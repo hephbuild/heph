@@ -1,4 +1,3 @@
-use crate::plugingo::addr_util::go_sdk_dep;
 use crate::plugingo::factors::Factors;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
@@ -106,12 +105,6 @@ fn build_spec_inner(
             group.to_string(),
             Value::List(dep_addrs.iter().map(|a| Value::String(a.clone())).collect()),
         );
-    }
-    // Hermetic toolchain: stage the SDK into the golist sandbox; the driver
-    // derives GOROOT from its staged path. Host toolchain (`gotool = "host"`):
-    // no SDK dep — the driver resolves the host `go`/GOROOT at run time.
-    if let Some((sdk_group, sdk_val)) = go_sdk_dep(go_version) {
-        deps.insert(sdk_group, sdk_val);
     }
 
     let mut config: HashMap<String, Value> = HashMap::new();
@@ -360,26 +353,25 @@ mod tests {
             !spec.config.contains_key("goroot"),
             "golist spec must not carry a host goroot"
         );
+        // The toolchain is the driver's tool, declared from `go_version` in its
+        // own parse, never a dep the spec carries.
         let deps = match spec.config.get("deps").unwrap() {
             Value::Map(m) => m,
             _ => panic!("expected deps map"),
         };
-        let sdk = deps
-            .get(crate::plugingo::addr_util::GO_SDK_DEP_GROUP)
-            .expect("golist must dep on the hermetic SDK");
-        // `go list` resolves std imports against GOROOT/src — must take the full
-        // (default, unsuffixed) toolchain group, not the trimmed `tool` group.
-        let sdk_ref = match sdk {
-            Value::List(v) => match &v[0] {
-                Value::String(s) => s.as_str(),
-                _ => panic!("sdk dep entry not a string"),
-            },
-            _ => panic!("sdk dep not a list"),
-        };
-        assert!(
-            !sdk_ref.contains('|'),
-            "golist needs GOROOT/src — must select the full SDK group: {sdk_ref}"
-        );
+        let sdk = crate::plugingo::toolchain::toolchain_tool_addr(V).expect("addr");
+        for value in deps.values() {
+            let Value::List(entries) = value else {
+                panic!("dep group not a list: {value:?}");
+            };
+            for entry in entries {
+                let Value::String(dep) = entry else {
+                    panic!("dep not a string: {entry:?}");
+                };
+                let dep = hmodel::htaddr::parse_addr(dep).expect("dep addr");
+                assert_ne!(dep.package, sdk.package, "golist must not dep on the SDK");
+            }
+        }
     }
 
     /// `-test` makes `go list` load the package a second time in its test

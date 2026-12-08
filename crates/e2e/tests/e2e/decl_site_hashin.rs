@@ -57,12 +57,17 @@ fn fixture(driver: &str) -> Option<&'static str> {
             r#"version = "1.22.0", goos = "linux", goarch = "amd64", "#,
             r#"sha256 = "0000000000000000000000000000000000000000000000000000000000000000""#
         ),
-        "go.download" => r#"module = "example.com/m", version = "v1.0.0""#,
+        "go.download" => concat!(
+            r#"module = "example.com/m", version = "v1.0.0", "#,
+            r#"go_version = "1.22.0""#
+        ),
         "go.link" => concat!(
             r#"goos = "linux", goarch = "amd64", go_version = "1.22.0", "#,
             r#"deps = {"testmain": "//base:txt"}, out = {"bin": ["x"]}"#
         ),
         "go.testmain" => r#"deps = {"golist": "//base:txt"}"#,
+        "go.host_toolchain" => r#"goos = "linux", goarch = "amd64""#,
+        "go.toolchain_probe" => r#"tool = "//base:txt", runner = "local""#,
         "go.format" | "go.format_check" | "go.lint_fix" | "go.lint_gate" => "",
         "group" => r#"deps = ["//base:txt"]"#,
         "hostbin" => "",

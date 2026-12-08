@@ -1,4 +1,3 @@
-use crate::plugingo::addr_util::go_sdk_dep;
 use crate::plugingo::driver_compile::{CompileParams, build_compile_spec};
 use crate::plugingo::factors::Factors;
 use crate::plugingo::pkg_analysis::GoPackage;
@@ -8,22 +7,21 @@ use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
 use std::collections::HashMap;
 
+/// The thirdparty module download's driver.
+pub(crate) const DRIVER_DOWNLOAD: &str = "go.download";
+
 /// Build the `download` target for a single `(module, version)`. See
-/// [`crate::plugingo::GoDownloadDriver`].
+/// [`crate::plugingo::GoDownloadDriver`]. The driver stages the toolchain
+/// `go_version` names as its tool `go`; the provider adds its probe.
 pub fn build_download_spec(
     addr: Addr,
     module: &str,
     version: &str,
     go_version: &str,
 ) -> TargetSpec {
-    let mut deps: HashMap<String, Value> = HashMap::new();
-    if let Some((sdk_group, sdk_val)) = go_sdk_dep(go_version) {
-        deps.insert(sdk_group, sdk_val);
-    }
-
     TargetSpec {
         addr,
-        driver: "go.download".to_string(),
+        driver: DRIVER_DOWNLOAD.to_string(),
         config: HashMap::from([
             ("module".to_string(), Value::String(module.to_string())),
             ("version".to_string(), Value::String(version.to_string())),
@@ -31,7 +29,6 @@ pub fn build_download_spec(
                 "go_version".to_string(),
                 Value::String(go_version.to_string()),
             ),
-            ("deps".to_string(), Value::Map(deps)),
         ]),
         ..Default::default()
     }
@@ -191,28 +188,15 @@ mod tests {
         );
     }
 
+    /// The toolchain is the driver's tool, declared from `go_version` in its
+    /// own parse: the spec deps on no SDK, in any mode.
     #[test]
-    fn test_download_spec_uses_hermetic_sdk() {
-        let spec = build_download_spec(download_addr(), "github.com/go-logr/logr", "v1.4.2", V);
-        let deps = match spec.config.get("deps").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!("expected deps map"),
-        };
-        assert!(
-            deps.contains_key(crate::plugingo::addr_util::GO_SDK_DEP_GROUP),
-            "download must dep on the hermetic SDK so `go` is staged: {deps:?}"
-        );
-    }
-
-    #[test]
-    fn test_download_spec_host_toolchain_stages_no_sdk() {
-        let spec = build_download_spec(
-            download_addr(),
-            "github.com/go-logr/logr",
-            "v1.4.2",
-            crate::plugingo::toolchain::HOST,
-        );
-        assert_eq!(spec.config.get("deps"), Some(&Value::Map(HashMap::new())));
+    fn test_download_spec_deps_on_no_sdk() {
+        for gotool in [V, crate::plugingo::toolchain::HOST, "//tc:go"] {
+            let spec =
+                build_download_spec(download_addr(), "github.com/go-logr/logr", "v1.4.2", gotool);
+            assert_eq!(spec.config.get("deps"), None, "{gotool}");
+        }
     }
 
     // ---- build_lib_spec ----

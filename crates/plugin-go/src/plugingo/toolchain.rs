@@ -4,30 +4,34 @@
 //! pinned version (e.g. `gotool = "1.27.0"`) the provider is fully hermetic: it
 //! synthesizes a `//@heph/go/toolchain/<version>:go` target that downloads that
 //! Go SDK tarball for the host platform from `go.dev/dl`, verifies its SHA-256,
-//! and extracts the SDK tree as a cacheable directory output; every
-//! build/list/test target deps that SDK and points `GOROOT` at the staged tree
-//! (see [`addr_util::go_sdk_dep`] / [`addr_util::go_run_prelude`]) — reading no
-//! `go`/`GOROOT`/`go env` from the host.
+//! and extracts the SDK as the tool `go` plus its `support_files`. The managed
+//! drivers (`go.golist`, `go.compile`, `go.link`, `go.download`) stage the
+//! toolchain as their tool `go`, declared from `go_version` in their own parse,
+//! and find GOROOT through [`resolve_consumer_toolchain`]: a tree's is where it
+//! is staged, reading no `go`/`GOROOT`/`go env` from the host. The stdlib
+//! install still deps the SDK in the `gosdk` group and points `GOROOT` at the
+//! staged tree ([`addr_util::go_sdk_dep`] / [`addr_util::go_run_prelude`]).
 //!
-//! With `gotool = "host"` ([`HOST`]) the provider instead uses the host `go`
-//! (resolved from `PATH` / `go env GOROOT` inside the sandbox): no SDK target,
-//! no `gosdk` dep, host env passed through. Non-hermetic by construction.
+//! With `gotool = "host"` ([`HOST`]) the toolchain is the host toolchain target
+//! (`go.host_toolchain`), a launcher for the `go` the runner's environment
+//! finds. Non-hermetic by construction.
 //!
 //! With `gotool = "//pkg:go"` ([`is_target_ref`]) the toolchain comes from
 //! another *target* — e.g. `//@heph/bin:go` (host `go` exposed by the hostbin
-//! provider) or a `//some/pkg:go` built by the nix driver. The build deps that
-//! target in the `gosdk` group exactly like the hermetic SDK, but its staged
-//! path is not known ahead of time, so `go`/`GOROOT` are resolved from the
-//! staged output at runtime (auto-detecting a GOROOT directory vs. a bare `go`
-//! binary; see [`addr_util::go_goroot_prelude`] and the golist driver). How
-//! hermetic the result is then depends entirely on what that target produces.
+//! provider) or a `//some/pkg:go` built by the nix driver. How hermetic the
+//! result is then depends entirely on what that target produces.
 //!
-//! The SDK is one cacheable output (the full tree: `go` + `pkg/tool` + `lib` +
-//! `src` + version/env metadata; `api/test/doc/misc` excluded — nothing reads
-//! them). Consumers don't copy it: it is staged read-only once and exposed to
-//! each sandbox via a directory symlink (`hdriver_support::stage`, opted in via
-//! [`addr_util::go_sdk_read_only_config`]), so its size is irrelevant per
-//! consumer — there is nothing to gain from a trimmed per-consumer subset.
+//! A launcher's GOROOT (host mode, or a target-mode launcher) is the output of
+//! its probe target (`go.toolchain_probe`), which each managed consumer reads
+//! through `toolchain_probe = "${runtime_read://…}"`, named for its own
+//! effective runner; the go provider writes it on every managed spec it emits.
+//!
+//! The SDK is cached as the full tree (`go` + `pkg/tool` + `lib` + `src` +
+//! version/env metadata; `api/test/doc/misc` excluded — nothing reads them).
+//! Consumers don't copy it: a tool is staged read-only, and the stdlib install
+//! opts its `gosdk` dep into the same ([`addr_util::go_sdk_read_only_config`]),
+//! so its size is irrelevant per consumer — there is nothing to gain from a
+//! trimmed per-consumer subset.
 //!
 //! This is the in-Rust analogue of how the `v1` Go plugin builds the standard
 //! library from source in-sandbox — except here the toolchain itself is also

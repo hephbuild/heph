@@ -74,6 +74,7 @@ struct GoDownloadSpec {
     version: String,
     /// Go toolchain selector: a version, `host`, or a target address. Names the
     /// toolchain target staged as the tool `go`.
+    #[spec(required)]
     go_version: String,
     /// A launcher toolchain's probe record, `${runtime_read://<probe>}` (D27).
     /// Absent for the pinned SDK, which is a tree.
