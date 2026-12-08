@@ -588,35 +588,14 @@ fn workspace_builder(
             init.runtime.clone(),
         )
         .context("plugingo provider")?;
-        Ok(PluginParts::default()
+        let parts = PluginParts::default()
             // `heph.go.*`, exported beside the provider as the cdylib does.
             .with_functions(provider.functions())
-            .with_provider(Box::new(provider))
-            .with_managed_driver(Box::new(
-                plugingo::GoGolistDriver::new().with_default_runner(r.clone()),
-            ))
-            .with_managed_driver(Box::new(plugingo::GoToolchainDriver))
-            .with_managed_driver(Box::new(
-                plugingo::GoCompileDriver::new().with_default_runner(r.clone()),
-            ))
-            .with_managed_driver(Box::new(
-                plugingo::GoLinkDriver::new().with_default_runner(r.clone()),
-            ))
-            .with_managed_driver(Box::new(
-                plugingo::GoDownloadDriver::new().with_default_runner(r.clone()),
-            ))
-            .with_managed_driver(Box::new(plugingo::GoTestmainDriver))
-            .with_managed_driver(Box::new(
-                plugingo::GoLintDriver::new().with_default_runner(r.clone()),
-            ))
-            .with_managed_driver(Box::new(plugingo::GoLintGateDriver::new()))
-            .with_managed_driver(Box::new(plugingo::GoLintFixDriver::new()))
-            .with_managed_driver(Box::new(
-                plugingo::GoFormatDriver::fix().with_default_runner(r.clone()),
-            ))
-            .with_managed_driver(Box::new(
-                plugingo::GoFormatDriver::check().with_default_runner(r),
-            )))
+            .with_provider(Box::new(provider));
+        // The drivers are the list the cdylib exports, not a copy of it.
+        Ok(plugingo::managed_drivers(r.clone())
+            .into_iter()
+            .fold(parts, PluginParts::with_managed_driver))
     };
     let mut go_plugin = Some(go_plugin);
 
