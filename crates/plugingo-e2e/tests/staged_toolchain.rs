@@ -118,6 +118,7 @@ emit arithmetic_raw "$TOOL_GO_ROOT/go"
 emit arithmetic "$(canon "$TOOL_GO_ROOT/go")"
 emit tree_go_is_symlink "$(if [ -L "$tree" ]; then echo yes; else echo no; fi)"
 emit tree_go_is_file "$(if [ -f "$tree" ]; then echo yes; else echo no; fi)"
+emit pkg_tool_is_dir "$(if [ -d "$TOOL_GO_ROOT/go/pkg/tool" ]; then echo yes; else echo no; fi)"
 emit link "$link"
 emit on_path "$(command -v go)"
 raw="$({probe_env} "$tree" env GOROOT)"
@@ -191,9 +192,11 @@ async fn assert_goroot_agrees(ws: &Workspace, goroot: &Path, leg: &str) -> anyho
         "{leg}: `go` on PATH is the staged tool\n{report}"
     );
 
+    // Checked inside the run: the sandbox may be gone by the time the test
+    // reads the report (it is on linux).
     let arithmetic = get("arithmetic");
     assert!(
-        !arithmetic.starts_with("missing:") && Path::new(arithmetic).join("pkg/tool").is_dir(),
+        !arithmetic.starts_with("missing:") && get("pkg_tool_is_dir") == "yes",
         "{leg}: the staged tree is no GOROOT\n{report}"
     );
     for spelling in ["by_tree", "by_link", "by_path", "prelude"] {
