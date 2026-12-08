@@ -2010,38 +2010,57 @@ struct DiskInputContent {
 impl DiskInputContent {
     /// Absolute paths of this input's materialized files.
     fn files(&self) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
         if let Some(lp) = &self.list_path {
             let data = std::fs::read_to_string(lp)
                 .with_context(|| format!("read input list file {}", lp.display()))?;
-            return Ok(data
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
-                .collect());
-        }
-        // Support inputs carry no list file; walk the materialized tree.
-        let mut out = Vec::new();
-        let mut stack = vec![self.unpack_root.clone()];
-        while let Some(dir) = stack.pop() {
-            let rd = match std::fs::read_dir(&dir) {
-                Ok(rd) => rd,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    return Err(e).with_context(|| format!("read dir {}", dir.display()));
-                }
-            };
-            for entry in rd {
-                let entry = entry?;
-                let ft = entry.file_type()?;
-                if ft.is_dir() {
-                    stack.push(entry.path());
+            for line in data.lines().filter(|l| !l.is_empty()) {
+                let path = PathBuf::from(line);
+                // A read-only input staged as subtree symlinks lists each
+                // subtree's root (`<root>/bin`), not the files under it: the
+                // link stands for its whole tree. `metadata` follows the link;
+                // the walk below it does not, so a symlink inside the tree
+                // stays one entry.
+                if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    collect_files(path, &mut out)?;
                 } else {
-                    out.push(entry.path());
+                    out.push(path);
                 }
             }
+            return Ok(out);
         }
+        // Support inputs carry no list file; walk the materialized tree.
+        collect_files(self.unpack_root.clone(), &mut out)?;
         Ok(out)
     }
+}
+
+/// Every non-directory under `root`, as paths through `root`, appended to
+/// `out`. Symlinks below `root` are entries, not followed; a missing directory
+/// contributes nothing.
+fn collect_files(root: PathBuf, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("read dir {}", dir.display()));
+            }
+        };
+        for entry in rd {
+            let entry = entry.with_context(|| format!("read entry under {}", dir.display()))?;
+            let ft = entry
+                .file_type()
+                .with_context(|| format!("file type of {}", entry.path().display()))?;
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else {
+                out.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Content for DiskInputContent {
@@ -2484,6 +2503,92 @@ mod tests {
         assert_eq!(entries.get("a.txt").map(String::as_str), Some("alpha"));
         assert_eq!(entries.get("sub/b.txt").map(String::as_str), Some("beta"));
         assert!(!entries.contains_key("other.txt"));
+    }
+
+    /// A tar artifact held in memory, with a fixed hashout so staging keys it.
+    struct TarBytes(Vec<u8>);
+
+    impl Content for TarBytes {
+        fn reader(&self) -> Result<Box<dyn Read>> {
+            Ok(Box::new(std::io::Cursor::new(self.0.clone())))
+        }
+        fn walk(&self) -> Result<Box<dyn Iterator<Item = Result<WalkEntry>> + '_>> {
+            Ok(Box::new(hcore::hartifactcontent::tar::TarWalker::new(
+                self.reader()?,
+            )?))
+        }
+        fn hashout(&self) -> Result<String> {
+            Ok("cafe".to_string())
+        }
+    }
+
+    /// The `gotool = "//pkg:go"` bug: a read-only dep is staged as subtree
+    /// symlinks, so its list names the subtree's root (`<root>/bin`), not the
+    /// files under it. The guest's content must still enumerate `bin/go`, as the
+    /// artifact itself does in-process.
+    #[test]
+    fn disk_input_content_lists_the_files_under_a_symlinked_subtree() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let stage = tmp.path().join("stage");
+        let root = tmp.path().join("ws");
+        let list_path = tmp.path().join("input.list");
+
+        let mut packer = TarPacker::new();
+        packer.create_raw(b"#!/bin/sh\n".to_vec(), "bin/go", true);
+        packer.create_raw(b"readme".to_vec(), "share/doc/README", false);
+        let mut bytes = Vec::new();
+        packer.pack(&mut bytes).expect("pack");
+        let content: Arc<dyn Content> = Arc::new(TarBytes(bytes));
+
+        let mut list = hdriver_support::stage::ListFile::new(list_path.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(hdriver_support::stage::stage_and_link(
+            &content,
+            &stage,
+            "//:go",
+            &root,
+            Some(&mut list),
+            &[],
+            false,
+            &StdCancellationToken::new(),
+        ))
+        .expect("stage");
+        drop(list);
+        assert!(
+            std::fs::symlink_metadata(root.join("bin"))
+                .expect("lstat")
+                .file_type()
+                .is_symlink(),
+            "precondition: `bin` is staged as one subtree symlink"
+        );
+
+        let disk = DiskInputContent {
+            unpack_root: root.clone(),
+            list_path: Some(list_path),
+            hashout: String::new(),
+        };
+        let mut paths = disk.entry_paths().expect("entry paths");
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("bin/go"), PathBuf::from("share/doc/README")],
+        );
+
+        // The files are read through the link, with their bytes and mode.
+        let mut go = None;
+        for e in disk.walk().expect("walk") {
+            let mut e = e.expect("entry");
+            if e.path == Path::new("bin/go")
+                && let WalkEntryKind::File { data, x, .. } = &mut e.kind
+            {
+                let mut s = String::new();
+                data.read_to_string(&mut s).expect("read");
+                go = Some((s, *x));
+            }
+        }
+        assert_eq!(go, Some(("#!/bin/sh\n".to_string(), true)));
     }
 
     use hcore::hasync::Cancellable;
