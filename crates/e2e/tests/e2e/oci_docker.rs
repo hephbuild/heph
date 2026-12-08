@@ -24,6 +24,7 @@
 //! the registry protocol in-process and load goes through the daemon API.
 
 use crate::common;
+use anyhow::Context as _;
 
 use hplugin_oci::pluginoci;
 use htestkit::WorkspaceBuilder;
@@ -374,7 +375,6 @@ impl Registry {
     /// Raw HTTP over a socket: one request to a plain-HTTP registry on loopback
     /// does not justify an HTTP client dependency.
     fn manifest_status(&self, repo: &str, reference: &str) -> anyhow::Result<String> {
-        use anyhow::Context as _;
         use std::io::{BufRead as _, Write as _};
         let host = self.host();
         let timeout = std::time::Duration::from_secs(30);
@@ -962,6 +962,187 @@ target(name = "load", driver = "oci.load", image = ":img", tag = "{tag}")
         "the tag {tag} must exist in the daemon after loading an OCI archive"
     );
     Ok(())
+}
+
+/// The daemon's own clock, for a `docker events` window that cannot be
+/// skewed by the host's (Docker Desktop and OrbStack run the daemon in a VM).
+fn daemon_now() -> anyhow::Result<String> {
+    let out = Command::new("docker")
+        .args(["info", "--format", "{{.SystemTime}}"])
+        .output()
+        .context("ask the daemon for its time")?;
+    anyhow::ensure!(out.status.success(), "docker info failed: {out:?}");
+    Ok(String::from_utf8(out.stdout)
+        .context("decode the daemon's time")?
+        .trim()
+        .to_string())
+}
+
+/// How many times the daemon tagged `name` between `since` and `until`.
+///
+/// Every load ends by tagging its ref, so this counts the loads of a ref that
+/// no other test uses — and a run that found the image already there tags
+/// nothing.
+fn tag_events(name: &str, since: &str, until: &str) -> anyhow::Result<usize> {
+    let out = Command::new("docker")
+        .args([
+            "events",
+            "--since",
+            since,
+            "--until",
+            until,
+            "--filter",
+            "type=image",
+            "--filter",
+            "event=tag",
+            "--format",
+            "{{.Actor.Attributes.name}}",
+        ])
+        .output()
+        .context("read the daemon's events")?;
+    anyhow::ensure!(out.status.success(), "docker events failed: {out:?}");
+    Ok(String::from_utf8(out.stdout)
+        .context("decode the daemon's events")?
+        .lines()
+        .filter(|l| l.trim() == name)
+        .count())
+}
+
+fn image_id(name: &str) -> Option<String> {
+    let out = Command::new("docker")
+        .args(["image", "inspect", "--format", "{{.Id}}", name])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A rerun of a load whose tag already names the image loads nothing, and one
+/// whose tag went stale — moved onto another image, or removed — loads again.
+///
+/// The skip is what makes a rerun cheap: converting and uploading a large
+/// image takes tens of seconds to change nothing. The reloads are what make it
+/// safe: an explicit tag is a name anyone can move, so the check has to be by
+/// content. Seen through the daemon's events, since only the daemon knows
+/// whether it was asked to load.
+#[tokio::test]
+async fn test_real_docker_load_reloads_only_a_stale_tag() -> anyhow::Result<()> {
+    require_docker!();
+    let builder = require_builder!();
+    let tag = format!("heph-e2e-oci-reload:{}", std::process::id());
+
+    let ws = workspace();
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "payload", driver = "bash", run = "echo payload > $OUT", out = "payload.txt")
+target(name = "other_payload", driver = "bash", run = "echo other > $OUT", out = "other.txt")
+target(
+    name = "dockerfile",
+    driver = "bash",
+    run = "printf 'FROM scratch\nCOPY app/payload.txt /payload.txt\n' > $OUT",
+    out = "Dockerfile",
+)
+target(
+    name = "other_dockerfile",
+    driver = "bash",
+    run = "printf 'FROM scratch\nCOPY app/other.txt /other.txt\n' > $OUT",
+    out = "Other.dockerfile",
+)
+target(name = "img", driver = "oci.docker_build", context = [":dockerfile", ":payload"], {builder})
+target(
+    name = "other_img",
+    driver = "oci.docker_build",
+    dockerfile = ":other_dockerfile",
+    context = [":other_payload"],
+    {builder}
+)
+target(name = "load", driver = "oci.load", image = ":img", tag = "{tag}")
+target(name = "load_other", driver = "oci.load", image = ":other_img", tag = "{tag}")
+"#,
+            builder = builder_attr(&builder),
+        ),
+    );
+
+    // The daemon is shared: whatever the test leaves in it goes, however the
+    // test ends.
+    let mut cleanup = DaemonCleanup {
+        tag: tag.clone(),
+        images: Vec::new(),
+    };
+
+    let first = ws.run("//app:load").await?;
+    let loaded_id = image_id(&tag).context("the first load must leave the tag in the daemon")?;
+
+    let t0 = daemon_now()?;
+    let again = ws.run("//app:load").await?;
+    assert_eq!(
+        tag_events(&tag, &t0, &daemon_now()?)?,
+        0,
+        "a rerun with the tag already on this image must not load it again"
+    );
+    assert_eq!(
+        common::artifact_bytes(&again),
+        common::artifact_bytes(&first),
+        "a skipped load writes the same ref a load does"
+    );
+
+    ws.run("//app:load_other").await?;
+    let moved_id = image_id(&tag).context("the other load must leave the tag in the daemon")?;
+    cleanup.images.push(moved_id.clone());
+    assert_ne!(
+        moved_id, loaded_id,
+        "the other image must have taken the tag, or the next step tests nothing"
+    );
+    let t1 = daemon_now()?;
+    ws.run("//app:load").await?;
+    assert_eq!(
+        tag_events(&tag, &t1, &daemon_now()?)?,
+        1,
+        "a tag moved onto another image is loaded over"
+    );
+    assert_eq!(image_id(&tag).as_deref(), Some(loaded_id.as_str()));
+
+    let removed = Command::new("docker")
+        .args(["rmi", "-f", &tag])
+        .output()
+        .context("remove the tag")?;
+    assert!(removed.status.success(), "docker rmi failed: {removed:?}");
+    assert_eq!(
+        image_id(&tag),
+        None,
+        "the tag must be gone, or the next step tests nothing"
+    );
+    ws.run("//app:load").await?;
+    assert_eq!(
+        image_id(&tag).as_deref(),
+        Some(loaded_id.as_str()),
+        "a removed tag is loaded again"
+    );
+    Ok(())
+}
+
+/// Removes a test's tag, and the untagged images it names, from the shared
+/// daemon when the test ends — passed, failed or panicked.
+struct DaemonCleanup {
+    tag: String,
+    /// Removed without `-f`, so an image some other name still holds stays.
+    images: Vec<String>,
+}
+
+impl Drop for DaemonCleanup {
+    fn drop(&mut self) {
+        drop(
+            Command::new("docker")
+                .args(["rmi", "-f", &self.tag])
+                .output(),
+        );
+        for id in &self.images {
+            drop(Command::new("docker").args(["rmi", id]).output());
+        }
+    }
 }
 
 /// The multi-arch story end to end, against a real registry: a two-platform
