@@ -7298,8 +7298,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             text.push('\n');
         }
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
+        // Retaken when compile and link stopped carrying the `gosdk` dep (D8).
         assert_eq!(
-            digest, "88abb60c2f5c7f4215bd0c14a1ce9e59a1e31d9ffa5741e77f165cfaf1e292a5",
+            digest, "2552c3c029dae66b9d59ca6b679b67adc222aa57d028b574a24ca081c6319a30",
             "the ordinary tree changed:\n{text}"
         );
 
@@ -9066,8 +9067,6 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         for (name, reserved) in [
             ("lib_example_com_foo", "lib_*"),
             ("Lib-fmt", "lib_*"),
-            ("gosdk", "gosdk"),
-            ("GoSdk", "gosdk"),
             ("testmain", "testmain"),
             ("link_deps", "link_deps"),
             ("link-deps", "link_deps"),

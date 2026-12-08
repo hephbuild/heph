@@ -281,10 +281,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_build_lib_uses_hermetic_sdk() {
+    #[tokio::test]
+    async fn test_build_lib_stages_its_toolchain_as_the_tool_go() {
         let s = lib_spec(&test_pkg(vec!["logr.go".into()]), &[], None, &[]);
-        assert!(deps_map(&s).contains_key(crate::plugingo::addr_util::GO_SDK_DEP_GROUP));
+        let def = crate::plugingo::driver_compile::parse_for_test(s)
+            .await
+            .expect("parse");
+        crate::plugingo::toolchain::tests::assert_declares_toolchain_tool(
+            &def,
+            &crate::plugingo::toolchain::toolchain_addr(V).format(),
+        );
     }
 
     #[test]

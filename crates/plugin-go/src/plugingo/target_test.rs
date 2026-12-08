@@ -905,8 +905,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_build_test_spec_uses_hermetic_sdk() {
+    #[tokio::test]
+    async fn the_test_link_stages_its_toolchain_as_the_tool_go() {
         let testmain_lib = mk_addr("pkg", "build_testmain_lib");
         let spec = build_test_spec(
             mk_addr("pkg", "build_test"),
@@ -915,19 +915,17 @@ mod tests {
             &[],
             V,
         );
-        let deps = match spec.config.get("deps").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!("expected deps map"),
-        };
-        assert!(
-            deps.contains_key(crate::plugingo::addr_util::GO_SDK_DEP_GROUP),
-            "test link must dep on the hermetic SDK: {:?}",
-            deps.keys().collect::<Vec<_>>()
-        );
         assert!(
             matches!(spec.config.get("go_version"), Some(Value::String(s)) if s == V),
             "the link names its toolchain: {:?}",
             spec.config.get("go_version")
+        );
+        let def = crate::plugingo::driver_link::parse_for_test(spec)
+            .await
+            .expect("parse");
+        crate::plugingo::toolchain::tests::assert_declares_toolchain_tool(
+            &def,
+            &crate::plugingo::toolchain::toolchain_addr(V).format(),
         );
     }
 

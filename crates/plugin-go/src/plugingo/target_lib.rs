@@ -132,10 +132,16 @@ mod tests {
         assert_eq!(deps_map(&s).get("").unwrap(), &src_addrs());
     }
 
-    #[test]
-    fn includes_hermetic_sdk() {
+    #[tokio::test]
+    async fn stages_its_toolchain_as_the_tool_go() {
         let s = lib_spec(&[], None, &[], &[], "mylib");
-        assert!(deps_map(&s).contains_key(crate::plugingo::addr_util::GO_SDK_DEP_GROUP));
+        let def = crate::plugingo::driver_compile::parse_for_test(s)
+            .await
+            .expect("parse");
+        crate::plugingo::toolchain::tests::assert_declares_toolchain_tool(
+            &def,
+            &crate::plugingo::toolchain::toolchain_addr(V).format(),
+        );
     }
 
     #[test]

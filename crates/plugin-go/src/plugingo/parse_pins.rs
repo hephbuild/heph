@@ -117,7 +117,6 @@ async fn compile() {
                 "deps",
                 groups(&[
                     ("", &["//app/lib:a.go", "//app/lib:b.go"]),
-                    ("gosdk", &["//@heph/go/sdk:go"]),
                     ("embed_src", &["//app/lib:assets", "//app/lib:more"]),
                     ("golist", &["//app/lib:_golist"]),
                     ("lib", &["//app/dep:build_lib"]),
@@ -127,13 +126,15 @@ async fn compile() {
         ],
     );
     let driver = GoCompileDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    // Moved with `GO_COMPILE_FORMAT_VERSION` 5, when the toolchain became the
+    // tool `go` (D4).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "9bc2ca945bf9d0c0",
-            1171191965469363763,
+            "d0dc206ad746cec3",
+            11231665228295797972,
             10521890657529364954,
-            7455536168786717017
+            7256488810276936470
         )
     );
 }
@@ -333,7 +334,6 @@ async fn link() {
             (
                 "deps",
                 groups(&[
-                    ("gosdk", &["//@heph/go/sdk:go"]),
                     ("testmain", &["//app/lib:testmain_lib"]),
                     ("lib_fmt", &["//@heph/go/std:fmt"]),
                     ("lib_example_com_app_dep", &["//app/dep:build_lib"]),
@@ -345,13 +345,15 @@ async fn link() {
     );
     let driver =
         super::driver_link::GoLinkDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    // Moved with `GO_LINK_FORMAT_VERSION` 2, when the toolchain became the
+    // tool `go` (D4).
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "1b1f646130ead063",
-            10555673561633937476,
+            "49c9d9a791191b2e",
+            14344636647844726629,
             6768305426914331700,
-            13065895942879681666
+            5733757540303849327
         )
     );
 }

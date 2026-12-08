@@ -61,16 +61,12 @@ pub struct GoLinkDriver {
     /// option. A target's own `runner` field overrides it, and `"local"` there
     /// opts back out. See [`crate::plugingo::runner`].
     default_runner: Option<String>,
-    /// Host `go` resolved in whatever environment the runner names. Only ever
-    /// touched by `gotool = "host"`.
-    host_go: crate::plugingo::toolchain::HostGoCache,
 }
 
 impl GoLinkDriver {
     pub fn new() -> Self {
         Self {
             default_runner: None,
-            host_go: Default::default(),
         }
     }
 
@@ -98,10 +94,14 @@ struct GoLinkSpec {
     /// Target GOARCH.
     #[spec(required)]
     goarch: String,
-    /// Go release whose staged hermetic SDK provides GOROOT + the `go` binary
-    /// (or `host`, or a toolchain target address).
+    /// Go toolchain selector: a version, `host`, or a target address. Names the
+    /// toolchain target staged as the tool `go`, whose linker runs.
     #[spec(required)]
     go_version: String,
+    /// A launcher toolchain's probe record, `${runtime_read://<probe>}` (D27).
+    /// Absent for the pinned SDK, which is a tree.
+    #[spec(ty = hcore::htvalue::signature::ParamType::String)]
+    toolchain_probe: Option<Deferred<String>>,
     /// `GOEXPERIMENT` values from the variant. Empty → unset.
     goexperiment: Vec<String>,
     /// `-buildmode=` for the link (`exe`/`pie`); empty → `exe`. Must agree with
@@ -153,6 +153,11 @@ struct GoLinkDef {
     goos: String,
     goarch: String,
     go_version: String,
+    /// The toolchain tool's address, formatted.
+    toolchain: String,
+    /// See [`GoLinkSpec::toolchain_probe`]. Only whether it is set reaches the
+    /// hash (D35).
+    toolchain_probe: Option<Deferred<String>>,
     /// Sorted at parse: `GOEXPERIMENT` is a set.
     goexperiment: Vec<String>,
     buildmode: BuildMode,
@@ -191,12 +196,18 @@ fn main_group(main_import_path: &str) -> String {
 
 /// Bump to invalidate every cached `go.link` binary whenever the link command
 /// shape changes.
-const GO_LINK_FORMAT_VERSION: u32 = 1;
+const GO_LINK_FORMAT_VERSION: u32 = 2;
 
 impl Hash for GoLinkDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         GO_LINK_FORMAT_VERSION.hash(state);
         self.go_version.hash(state);
+        // The toolchain's content reaches the key through its tool input's
+        // hashout. Never the probe reference's text: it names the runner,
+        // whose address is in no def hash (D35). The engine adds the
+        // runtime-read marker.
+        self.toolchain.hash(state);
+        self.toolchain_probe.is_some().hash(state);
         self.goos.hash(state);
         self.goarch.hash(state);
         // Sorted at parse.
@@ -279,14 +290,17 @@ impl ManagedDriver for GoLinkDriver {
         let pkg = req.target_spec.addr.package.clone();
         let spec = GoLinkSpec::from(&req.target_spec.config).context("parse go.link config")?;
 
-        // The SDK is read-only, staged once and hardlinked in; archives and
-        // `link.deps` files are staged as they are.
-        let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| match group {
-            crate::plugingo::addr_util::GO_SDK_DEP_GROUP => {
-                DepShape::staged(&[hdriver_support::stage::READ_ONLY_ANNOTATION])
-            }
-            _ => DepShape::staged(&[]),
-        })?;
+        // Archives and `link.deps` files are staged as they are.
+        let mut inputs = dep_inputs(&spec.deps, &pkg, |_, _| DepShape::staged(&[]))?;
+
+        // The toolchain, as the tool `go`: read-only and staged per file (I3).
+        let toolchain = crate::plugingo::toolchain::toolchain_tool_input(TargetAddr {
+            r#ref: crate::plugingo::toolchain::toolchain_tool_addr(&spec.go_version)?,
+            output: None,
+            filters: vec![],
+        });
+        let toolchain_name = toolchain.r#ref.r#ref.format();
+        inputs.push(toolchain);
 
         let main_addr = single_dep(
             &spec.deps,
@@ -350,6 +364,8 @@ impl ManagedDriver for GoLinkDriver {
             goos: spec.goos,
             goarch: spec.goarch,
             go_version: spec.go_version,
+            toolchain: toolchain_name,
+            toolchain_probe: spec.toolchain_probe,
             goexperiment,
             buildmode: spec.buildmode,
             race: spec.race,
@@ -538,16 +554,13 @@ impl GoLinkDriver {
 
         use crate::plugingo::toolchain::Toolchain;
         let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
-        let (goroot, _go_bin) = crate::plugingo::toolchain::resolve_toolchain_go(
-            &def.go_version,
-            &req.inputs,
-            &req.sandbox_ws_dir,
-            listed::DRIVER_LINK,
-            runner,
-            &self.host_go,
-            ctoken,
-        )
-        .await?;
+        // The linker is found under GOROOT; `go` itself is never run here.
+        let crate::plugingo::toolchain::GoToolchain { goroot, .. } =
+            crate::plugingo::toolchain::resolve_consumer_toolchain(
+                req,
+                def.toolchain_probe.as_ref(),
+            )
+            .await?;
 
         // Outside the workspace dir, so neither can collide with a declared
         // output. GOCACHE is sandbox-local rather than a shared scratch: `go tool
@@ -635,8 +648,8 @@ impl GoLinkDriver {
 pub(crate) const LINK_DEPS_GROUP: &str = "link_deps";
 
 /// A user `link.deps` group name, refused when it lands on one of the
-/// plugin's own groups on a link: a `lib_*` archive group, `gosdk`,
-/// `testmain`, or [`LINK_DEPS_GROUP`]. Names are compared as the exec driver
+/// plugin's own groups on a link: a `lib_*` archive group, `testmain`, or
+/// [`LINK_DEPS_GROUP`]. Names are compared as the exec driver
 /// names a group's variables (upper case, anything outside `[A-Z0-9_]` as
 /// `_`), so `Lib-x` is refused as `lib_x` would be.
 pub(crate) fn check_link_group(group: &str) -> anyhow::Result<()> {
@@ -656,13 +669,9 @@ pub(crate) fn check_link_group(group: &str) -> anyhow::Result<()> {
     let reserved = if k.starts_with("LIB_") {
         Some("lib_*")
     } else {
-        [
-            crate::plugingo::addr_util::GO_SDK_DEP_GROUP,
-            TESTMAIN_DEP_GROUP,
-            LINK_DEPS_GROUP,
-        ]
-        .into_iter()
-        .find(|r| key(r) == k)
+        [TESTMAIN_DEP_GROUP, LINK_DEPS_GROUP]
+            .into_iter()
+            .find(|r| key(r) == k)
     };
     if let Some(reserved) = reserved {
         anyhow::bail!(
@@ -718,9 +727,6 @@ pub fn build_link_spec(p: LinkParams) -> TargetSpec {
             )
         })
         .collect();
-    if let Some((sdk_group, sdk_val)) = crate::plugingo::addr_util::go_sdk_dep(p.go_version) {
-        deps.insert(sdk_group, sdk_val);
-    }
     for (group, addrs) in p.link_deps {
         if addrs.is_empty() {
             continue;
@@ -945,9 +951,10 @@ mod tests {
         }
     }
 
-    /// A sandbox with a hermetic SDK whose fake linker records its env, argv
-    /// and GOROOT, or runs `body` instead when given. Its `go` fails: a link
-    /// that ran it would not get the linker's records.
+    /// A sandbox with a tree toolchain staged as the tool `go`, whose fake
+    /// linker records its env, argv and GOROOT, or runs `body` instead when
+    /// given. Its `go` fails: a link that ran it would not get the linker's
+    /// records.
     struct Sandbox {
         dir: tempfile::TempDir,
     }
@@ -956,7 +963,7 @@ mod tests {
         fn new(body: Option<&str>) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let ws = dir.path().join("ws");
-            let goroot = ws.join(crate::plugingo::toolchain::staged_goroot(V));
+            let goroot = Self::goroot_in(dir.path());
             let go = goroot.join("bin").join("go");
             let link = Self::linker_in(&goroot);
             std::fs::create_dir_all(ws.join("app")).expect("mkdir pkg");
@@ -988,6 +995,14 @@ mod tests {
                 .join("link")
         }
 
+        fn goroot_in(dir: &Path) -> std::path::PathBuf {
+            dir.join("tools").join("go")
+        }
+
+        fn goroot(&self) -> std::path::PathBuf {
+            Self::goroot_in(self.dir.path())
+        }
+
         fn ws(&self) -> std::path::PathBuf {
             self.dir.path().join("ws")
         }
@@ -1006,13 +1021,20 @@ mod tests {
                 })
                 .collect();
             groups.push((def.main_group(), "main".to_string()));
-            groups
+            let mut inputs: Vec<ManagedRunInput> = groups
                 .into_iter()
                 .map(|(group, name)| {
                     let archive = self.ws().join("archives").join(format!("{name}.a"));
                     staged(&lists, &dep_origin(&group, 0), &archive)
                 })
-                .collect()
+                .collect();
+            let goroot = self.goroot();
+            inputs.extend(crate::plugingo::toolchain_probe::tests::staged(
+                goroot.parent().expect("tools dir"),
+                &[goroot.join("bin").join("go")],
+                true,
+            ));
+            inputs
         }
 
         async fn run(
@@ -1114,8 +1136,7 @@ mod tests {
     #[tokio::test]
     async fn a_toolchain_without_a_linker_says_where_it_looked() {
         let sb = Sandbox::new(None);
-        let goroot = sb.ws().join(crate::plugingo::toolchain::staged_goroot(V));
-        let link = Sandbox::linker_in(&goroot);
+        let link = Sandbox::linker_in(&sb.goroot());
         std::fs::remove_file(&link).expect("rm link");
         let e = sb
             .run(&parse(spec(1, &[])).await, &[])
@@ -1419,5 +1440,36 @@ mod tests {
         let a = parse(with("goexperiment", list(&["a", "b"]))).await.hash;
         let b = parse(with("goexperiment", list(&["b", "a"]))).await.hash;
         assert_eq!(a, b, "goexperiment is a set");
+    }
+
+    #[tokio::test]
+    async fn link_parse_declares_the_toolchain_tool() {
+        let mut hashes = std::collections::HashSet::new();
+        for (gotool, toolchain) in crate::plugingo::toolchain::tests::gotool_cases() {
+            let mut sp = spec(1, &[]);
+            sp.config.insert("go_version".to_string(), s(gotool));
+            let def = parse(sp).await;
+            crate::plugingo::toolchain::tests::assert_declares_toolchain_tool(&def, &toolchain);
+            hashes.insert(def.hash);
+        }
+        assert_eq!(hashes.len(), 3, "each toolchain keys its own binary");
+    }
+
+    /// D35: whether a probe is read keys the link; the reference's text, which
+    /// names the runner, does not.
+    #[tokio::test]
+    async fn link_hashes_whether_it_reads_a_probe_not_the_reference() {
+        let hash = |probe: Option<&str>| {
+            let mut sp = spec(1, &[]);
+            if let Some(p) = probe {
+                sp.config.insert("toolchain_probe".to_string(), s(p));
+            }
+            async move { parse(sp).await.hash }
+        };
+        let none = hash(None).await;
+        let a = hash(Some("${runtime_read://@heph/go/probe:a}")).await;
+        let b = hash(Some("${runtime_read://@heph/go/probe:b}")).await;
+        assert_eq!(a, b);
+        assert_ne!(none, a);
     }
 }
