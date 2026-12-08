@@ -7591,6 +7591,7 @@ dependencies = [
  "core",
  "execrunner",
  "heph",
+ "tokio",
 ]
 
 [[package]]
