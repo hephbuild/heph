@@ -36,6 +36,9 @@ mod toolchain;
 mod toolchain_probe;
 mod variant;
 
+// For the `plugingo-e2e` harness, which runs `std:install`'s GOROOT rule in a
+// small target under a runner instead of building std (I7, D30).
+pub use addr_util::go_run_prelude;
 pub use driver_compile::GoCompileDriver;
 pub use driver_download::GoDownloadDriver;
 pub use driver_format::{GoFormatDriver, format_sources_pattern};

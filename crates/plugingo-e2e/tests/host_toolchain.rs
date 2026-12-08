@@ -26,7 +26,7 @@ use heph::htmatcher::Matcher;
 use heph::htpkg::PkgBuf;
 use heph::pluginbuildfile;
 use heph::pluginexec;
-use htestkit::{Workspace, WorkspaceBuilder};
+use htestkit::{RemoteCache, Workspace, WorkspaceBuilder};
 use plugin_go::plugingo;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,10 +48,20 @@ const PROBE_ARGS: &str = "env GOROOT GOVERSION";
 ///   host launcher then execs `goroot/bin/go`, which reports the same, so the
 ///   launcher probe's GOVERSION check (D36) holds. Nothing but the probe works
 ///   in that GOROOT: use it only for input hashes, never to build.
+/// - [`set_probe_goroot`](Self::set_probe_goroot) moves the GOROOT that answer
+///   names.
+/// - [`hold`](Self::hold) makes the probe's `env GOROOT GOVERSION` wait, once
+///   it has logged, until [`release`](Self::release);
+///   [`break_probe`](Self::break_probe) makes it fail with [`BROKEN_STDERR`].
 /// - `runner.sh` is an exec runner prefix: it logs `runner <argv>` and runs it.
 struct Fake {
     dir: TempDir,
+    /// What the host's real `go` reports as GOROOT.
+    real_goroot: String,
 }
+
+/// What a broken fake prints on stderr when probed.
+const BROKEN_STDERR: &str = "heph-e2e fake go is broken";
 
 impl Fake {
     fn new() -> anyhow::Result<Self> {
@@ -63,23 +73,44 @@ impl Fake {
         anyhow::ensure!(out.status.success(), "host `go env` failed: {out:?}");
         let real_goroot = String::from_utf8(out.stdout)?.trim().to_string();
         let real_go = Path::new(&real_goroot).join("bin/go");
+        // A target sees no host directory on `PATH`: the hold loop names
+        // `sleep` by its path.
+        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .context("no sleep binary on this host")?;
         let fake = Self {
             dir: hcore::fsutil::tempdir()?,
+            real_goroot,
         };
 
         let q = |p: &Path| sh_quote(&p.display().to_string());
         let counting = |tag: &str| {
             format!(
                 r#"echo "{tag} $*" >> {log}
-if [ "$*" = "{PROBE_ARGS}" ] && [ -e {version} ]; then
-  echo {goroot}
-  read -r v < {version}
-  echo "$v"
-  exit 0
+if [ "$*" = "{PROBE_ARGS}" ]; then
+  if [ -e {hold} ]; then
+    : > {held}
+    while [ -e {hold} ]; do {sleep} 0.05; done
+  fi
+  if [ -e {broken} ]; then
+    echo "{BROKEN_STDERR}" >&2
+    exit 3
+  fi
+  if [ -e {version} ]; then
+    if [ -e {probe_goroot} ]; then read -r g < {probe_goroot}; echo "$g"; else echo {goroot}; fi
+    read -r v < {version}
+    echo "$v"
+    exit 0
+  fi
 fi
 exec {real} "$@""#,
                 log = q(&fake.log()),
+                hold = q(&fake.flag("hold")),
+                held = q(&fake.flag("held")),
+                broken = q(&fake.flag("broken")),
                 version = q(&fake.version_file()),
+                probe_goroot = q(&fake.flag("probe_goroot")),
                 goroot = q(&fake.goroot()),
                 real = q(&real_go),
             )
@@ -119,6 +150,53 @@ exec {real} "$@""#,
     /// From now on the probe reports `v`, and GOROOT `goroot/`.
     fn set_goversion(&self, v: &str) -> anyhow::Result<()> {
         std::fs::write(self.version_file(), format!("{v}\n")).context("write the fake GOVERSION")
+    }
+
+    /// A file under the fake's dir whose existence (or content) steers it.
+    fn flag(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// With [`set_goversion`](Self::set_goversion), the probe reports GOROOT
+    /// `p` instead of `goroot/`.
+    fn set_probe_goroot(&self, p: &Path) -> anyhow::Result<()> {
+        std::fs::write(self.flag("probe_goroot"), format!("{}\n", p.display()))
+            .context("write the fake probe GOROOT")
+    }
+
+    fn break_probe(&self) -> anyhow::Result<()> {
+        std::fs::write(self.flag("broken"), "").context("break the fake")
+    }
+
+    fn fix_probe(&self) -> anyhow::Result<()> {
+        std::fs::remove_file(self.flag("broken")).context("fix the fake")
+    }
+
+    fn hold(&self) -> anyhow::Result<()> {
+        std::fs::write(self.flag("hold"), "").context("hold the fake")
+    }
+
+    fn release(&self) -> anyhow::Result<()> {
+        match std::fs::remove_file(self.flag("hold")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).context("release the fake")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Wait until a held probe is waiting for [`release`](Self::release).
+    async fn wait_held(&self) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !self.flag("held").exists() {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the probe never started: {:#?}",
+                self.lines()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok(())
     }
 
     fn lines(&self) -> Vec<String> {
@@ -166,13 +244,30 @@ exec {real} "$@""#,
     /// A wrap runner's `runner.json`, logging through [`runner_sh`] and
     /// putting the host `go` on `PATH`.
     fn runner_json(&self, fingerprint: &str) -> String {
+        self.runner_json_env(fingerprint, BTreeMap::new())
+    }
+
+    /// [`runner_json`](Self::runner_json), also exporting `GOROOT=goroot`, as
+    /// devenv's `languages.go` does (D30).
+    fn runner_json_exporting_goroot(&self, fingerprint: &str, goroot: &str) -> String {
+        self.runner_json_env(
+            fingerprint,
+            BTreeMap::from([("GOROOT".to_string(), goroot.to_string())]),
+        )
+    }
+
+    fn runner_json_env(&self, fingerprint: &str, mut env: BTreeMap<String, String>) -> String {
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", self.host_dir().display()),
+        );
         serde_json::json!({
             "version": 1,
             "fingerprint": fingerprint,
             "runner": "wrap",
             "config": {
                 "prefix": [self.runner_sh().display().to_string()],
-                "env": {"PATH": format!("{}:/usr/bin:/bin", self.host_dir().display())},
+                "env": env,
             },
         })
         .to_string()
@@ -201,6 +296,8 @@ struct Opts {
     runner: Option<String>,
     /// Where the host toolchain looks for `go` with no runner.
     host_path: PathBuf,
+    /// A remote cache's URI ([`htestkit::RemoteCache::uri`]).
+    remote: Option<String>,
 }
 
 impl Opts {
@@ -209,6 +306,14 @@ impl Opts {
             gotool: common::HOST_GO.to_string(),
             runner: None,
             host_path: fake.host_dir(),
+            remote: None,
+        }
+    }
+
+    fn remote(self, remote: &RemoteCache) -> Self {
+        Self {
+            remote: Some(remote.uri()),
+            ..self
         }
     }
 
@@ -237,7 +342,11 @@ const HOST_TOOLCHAIN: &str = "//@heph/go/toolchain/host:go";
 /// host toolchain driver finds `go` in [`Opts::host_path`].
 fn workspace(dir: TempDir, opts: &Opts) -> anyhow::Result<Workspace> {
     let o = opts.clone();
-    WorkspaceBuilder::from_dir(dir)
+    let builder = match &opts.remote {
+        Some(uri) => WorkspaceBuilder::from_dir(dir).with_remote_cache(uri.clone()),
+        None => WorkspaceBuilder::from_dir(dir),
+    };
+    builder
         .with_provider(|init| {
             Box::new(pluginbuildfile::Provider::new(
                 init.root.to_path_buf(),
@@ -423,6 +532,16 @@ async fn hashin(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
 /// Build every address in one request, concurrently, and return the request's
 /// events once its background work has drained.
 async fn run_in_one_request(ws: &Workspace, addrs: &[&str]) -> anyhow::Result<Vec<BuildEvent>> {
+    let (events, mut errors) = run_collecting(ws, addrs).await;
+    match errors.drain(..).next() {
+        Some(e) => Err(e),
+        None => Ok(events),
+    }
+}
+
+/// [`run_in_one_request`], keeping the events of a request that failed: its
+/// events and each failed address's error.
+async fn run_collecting(ws: &Workspace, addrs: &[&str]) -> (Vec<BuildEvent>, Vec<anyhow::Error>) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let rs = ws.engine.new_state_with_events(false, Some(tx));
     let runs = addrs.iter().map(|a| {
@@ -437,14 +556,28 @@ async fn run_in_one_request(ws: &Workspace, addrs: &[&str]) -> anyhow::Result<Ve
     });
     let results = futures::future::join_all(runs).await;
     drain(rs).await;
-    for r in results {
-        r?;
-    }
+    let errors = results.into_iter().filter_map(Result::err).collect();
     let mut events = Vec::new();
     while let Ok(ev) = rx.try_recv() {
         events.push(ev);
     }
-    Ok(events)
+    (events, errors)
+}
+
+/// The errors `addr`'s `ResultEnd` events carried.
+fn result_errors(events: &[BuildEvent], addr: &str) -> anyhow::Result<Vec<String>> {
+    let want = parse_addr(addr)?;
+    Ok(events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BuildEventKind::ResultEnd {
+                addr,
+                error: Some(error),
+                ..
+            } if *addr == want => Some(error.clone()),
+            _ => None,
+        })
+        .collect())
 }
 
 async fn drain(rs: Arc<heph::engine::request_state::RequestState>) {
@@ -739,5 +872,290 @@ async fn host_toolchain_under_runner_is_cached_by_fingerprint() -> anyhow::Resul
         (2, 2),
         "`local` runs nothing through the runner"
     );
+    Ok(())
+}
+
+/// Build the probe at `addr` and return its record (D32).
+async fn probe_record(ws: &Workspace, addr: &str) -> anyhow::Result<serde_json::Value> {
+    let res = ws
+        .run(addr)
+        .await
+        .with_context(|| format!("build {addr}"))?;
+    let raw = htestkit::artifact_string(&res);
+    serde_json::from_str(&raw).with_context(|| format!("{addr}'s record: {raw:?}"))
+}
+
+/// D27: consumers that miss together in one request share one probe run, even
+/// while that probe is still running.
+#[tokio::test]
+async fn probe_runs_once_for_parallel_misses() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let ws = workspace(
+        project_with_libs(&fake, &["a", "b", "c"])?,
+        &Opts::target(&fake),
+    )?;
+    let consumers = [golist("a"), golist("b"), golist("c"), golist("cmd")];
+    let consumer_refs: Vec<&str> = consumers.iter().map(String::as_str).collect();
+
+    fake.hold()?;
+    let (events, while_held) = tokio::join!(run_in_one_request(&ws, &consumer_refs), async {
+        let held = fake.wait_held().await;
+        // Give every other consumer time to reach the probe while it runs.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let n = fake.probes();
+        fake.release()?;
+        held.map(|()| n)
+    });
+    let events = events?;
+    assert_eq!(while_held?, 1, "while held: {:#?}", fake.lines());
+    for c in &consumers {
+        assert_eq!(
+            outcomes(&events, c)?,
+            [CacheOutcomeKind::Miss],
+            "{c}: {:#?}",
+            outcome_addrs(&events)
+        );
+    }
+    assert_eq!(fake.probes(), 1, "{:#?}", fake.lines());
+    Ok(())
+}
+
+/// D27 / I4: a probe cancelled while a consumer waits on it leaves nothing in
+/// the cache, neither the probe's entry nor the consumer's read of it, so the
+/// next request on the same engine runs it again.
+#[tokio::test]
+async fn cancelled_probe_caches_nothing() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let ws = workspace(project(&fake)?, &Opts::target(&fake))?;
+    let probe = probe_addr(LAUNCHER, "local");
+    let lib = golist("lib");
+    let addr = parse_addr(&lib)?;
+
+    fake.hold()?;
+    let rs = ws.engine.new_state();
+    let engine = Arc::clone(&ws.engine);
+    let ropts = ResultOptions::default();
+    let run = engine.result_addr(Arc::clone(&rs), &addr, OutputMatcher::All, &ropts);
+    let both = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        tokio::join!(run, async {
+            let held = fake.wait_held().await;
+            rs.ctoken().cancel();
+            held
+        })
+    })
+    .await;
+    fake.release()?;
+    let (res, held) = both.context("a cancelled probe never returned")?;
+    held?;
+    let res_err = res.map(drop).err();
+    assert!(res_err.is_some(), "a cancelled build must not succeed");
+    drop(rs);
+    assert_eq!(fake.probes(), 1, "{:#?}", fake.lines());
+
+    let events = run_in_one_request(&ws, &[&lib]).await?;
+    for a in [&lib, &probe] {
+        assert_eq!(
+            outcomes(&events, a)?,
+            [CacheOutcomeKind::Miss],
+            "{a}: nothing was cached: {:#?}",
+            outcome_addrs(&events)
+        );
+    }
+    assert_eq!(fake.probes(), 2, "{:#?}", fake.lines());
+    Ok(())
+}
+
+/// D30 / I7 under a runner: a runner exporting a bogus `GOROOT` changes
+/// neither the probed GOROOT nor the one `std:install`'s prelude finds.
+#[tokio::test]
+async fn probe_unsets_goroot_inside_the_runner() -> anyhow::Result<()> {
+    require_go!();
+    const BOGUS: &str = "/heph-e2e/bogus/goroot";
+    let fake = Fake::new()?;
+    let dir = project(&fake)?;
+    write_runners(
+        dir.path(),
+        &[(
+            "bogus",
+            fake.runner_json_exporting_goroot("fp-bogus", BOGUS),
+        )],
+    )?;
+    // `std:install`'s prelude, verbatim, between two reads of `$GOROOT`.
+    let mut run = vec!["echo \"$GOROOT\" > \"$OUT\"".to_string()];
+    run.extend(plugingo::go_run_prelude());
+    run.push("echo \"$GOROOT\" >> \"$OUT\"".to_string());
+    std::fs::create_dir_all(dir.path().join("pre"))?;
+    std::fs::write(
+        dir.path().join("pre/BUILD"),
+        format!(
+            r#"target(
+    name = "goroot",
+    driver = "bash",
+    runner = "//rt:bogus",
+    tools = {{"go": ["{LAUNCHER}"]}},
+    run = {},
+    out = "goroot.txt",
+)
+"#,
+            serde_json::to_string(&run)?
+        ),
+    )?;
+    let ws = workspace(dir, &Opts::target(&fake).runner("//rt:bogus"))?;
+
+    let record = probe_record(&ws, &probe_addr(LAUNCHER, "//rt:bogus")).await?;
+    assert_eq!(record["shape"], "launcher", "{record}");
+    assert_eq!(
+        record["goroot"].as_str(),
+        Some(fake.real_goroot.as_str()),
+        "{record}"
+    );
+    assert_eq!(fake.runner_probes(), (0, 1), "{:#?}", fake.lines());
+
+    let res = ws.run("//pre:goroot").await.context("build //pre:goroot")?;
+    let seen = htestkit::artifact_string(&res);
+    drop(res);
+    let seen: Vec<&str> = seen.lines().collect();
+    assert_eq!(
+        seen,
+        [BOGUS, fake.real_goroot.as_str()],
+        "the runner exports GOROOT; the prelude finds the real one"
+    );
+
+    // A consumer under that runner builds with the probed GOROOT.
+    let lib = golist("lib");
+    run_in_one_request(&ws, &[&lib]).await?;
+    assert_eq!(fake.probes(), 1, "{:#?}", fake.lines());
+    Ok(())
+}
+
+/// D28 / D34: the probe never comes from a remote, and with no runner a
+/// recorded GOROOT that vanished turns its hit into a miss.
+#[tokio::test]
+async fn probe_is_local_only_and_rechecks_its_goroot() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let remote = RemoteCache::new()?;
+    let opts = Opts::target(&fake).remote(&remote);
+    let probe = probe_addr(LAUNCHER, "local");
+    // The probe reports a GOROOT the test can remove. Nothing builds with it:
+    // only the probe itself is asked for.
+    let first = fake.flag("goroot-first");
+    let second = fake.flag("goroot-second");
+    std::fs::create_dir_all(&first)?;
+    std::fs::create_dir_all(&second)?;
+    fake.set_goversion("go1.98.0")?;
+    fake.set_probe_goroot(&first)?;
+
+    let ws1 = workspace(project(&fake)?, &opts)?;
+    let events = run_in_one_request(&ws1, &[&probe]).await?;
+    assert_eq!(outcomes(&events, &probe)?, [CacheOutcomeKind::Miss]);
+    assert_eq!(fake.probes(), 1);
+    let key = hashin(&ws1, &probe).await?;
+
+    // Another machine on the same remote: the launcher is pulled, the probe
+    // runs again under the same key.
+    let ws2 = workspace(project(&fake)?, &opts)?;
+    let events = run_in_one_request(&ws2, &[&probe]).await?;
+    assert_eq!(hashin(&ws2, &probe).await?, key, "the same probe key");
+    assert_eq!(
+        outcomes(&events, LAUNCHER)?,
+        [CacheOutcomeKind::RemoteHit],
+        "{:#?}",
+        outcome_addrs(&events)
+    );
+    assert_eq!(
+        outcomes(&events, &probe)?,
+        [CacheOutcomeKind::Miss],
+        "{:#?}",
+        outcome_addrs(&events)
+    );
+    assert_eq!(fake.probes(), 2, "{:#?}", fake.lines());
+
+    let events = run_in_one_request(&ws2, &[&probe]).await?;
+    assert_eq!(outcomes(&events, &probe)?, [CacheOutcomeKind::LocalHit]);
+    assert_eq!(fake.probes(), 2);
+
+    // The recorded GOROOT vanishes (a Homebrew cleanup): the hit is stale.
+    std::fs::remove_dir(&first)?;
+    fake.set_probe_goroot(&second)?;
+    let events = run_in_one_request(&ws2, &[&probe]).await?;
+    assert_eq!(
+        outcomes(&events, &probe)?,
+        [CacheOutcomeKind::Miss],
+        "a vanished GOROOT re-probes"
+    );
+    assert_eq!(fake.probes(), 3, "{:#?}", fake.lines());
+    let record = probe_record(&ws2, &probe).await?;
+    assert_eq!(
+        record["goroot"].as_str(),
+        Some(second.display().to_string().as_str()),
+        "{record}"
+    );
+    assert_eq!(fake.probes(), 3, "the new entry is a hit");
+    Ok(())
+}
+
+/// D25 / D33: a broken probe costs nothing while consumers hit; a consumer
+/// that misses fails naming the probe and the toolchain, and caches nothing.
+#[tokio::test]
+async fn broken_probe_is_harmless_until_a_consumer_runs() -> anyhow::Result<()> {
+    require_go!();
+    let fake = Fake::new()?;
+    let remote = RemoteCache::new()?;
+    let opts = Opts::target(&fake).remote(&remote);
+    let lib = golist("lib");
+    let cmd = golist("cmd");
+    let probe = probe_addr(LAUNCHER, "local");
+
+    let ws1 = workspace(project(&fake)?, &opts)?;
+    run_in_one_request(&ws1, &[&lib]).await?;
+    assert_eq!(fake.probes(), 1);
+
+    // A cold machine on the same remote, whose Go is broken.
+    fake.break_probe()?;
+    let ws2 = workspace(project(&fake)?, &opts)?;
+    let events = run_in_one_request(&ws2, &[&lib]).await?;
+    assert_eq!(
+        outcomes(&events, &lib)?,
+        [CacheOutcomeKind::RemoteHit],
+        "{:#?}",
+        outcome_addrs(&events)
+    );
+    assert_eq!(fake.probes(), 1, "a consumer hit runs no probe");
+
+    let (events, errors) = run_collecting(&ws2, &[&cmd]).await;
+    let [err] = errors.as_slice() else {
+        panic!("a consumer miss over a broken probe fails: {errors:#?}");
+    };
+    // The consumer names the probe as the root; the probe's own failure names
+    // itself, the toolchain and what `go env` said (D33).
+    let msg = format!("{err:#}");
+    assert!(msg.contains(probe.as_str()), "{msg}");
+    let probe_errors = result_errors(&events, &probe)?;
+    let [probe_err] = probe_errors.as_slice() else {
+        panic!("one failure for {probe}: {probe_errors:#?}");
+    };
+    for want in [probe.as_str(), LAUNCHER, BROKEN_STDERR] {
+        assert!(probe_err.contains(want), "{want:?} not in: {probe_err}");
+    }
+    assert_eq!(fake.probes(), 2, "{:#?}", fake.lines());
+
+    fake.fix_probe()?;
+    let (events, errors) = run_collecting(&ws2, &[&cmd]).await;
+    assert!(
+        errors.is_empty(),
+        "the retry succeeds: {errors:#?}\nprobe: {:#?}\nlog: {:#?}",
+        result_errors(&events, &probe)?,
+        fake.lines()
+    );
+    assert_eq!(
+        outcomes(&events, &cmd)?,
+        [CacheOutcomeKind::Miss],
+        "{:#?}",
+        outcome_addrs(&events)
+    );
+    assert_eq!(fake.probes(), 3, "the failed probe cached nothing");
     Ok(())
 }
