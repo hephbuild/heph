@@ -155,9 +155,12 @@ target(
     driver = "bash",
     run = "cp -r $SRC/go out/",
     out = ["go/bin/go"],
-    support_files = ["go/pkg", "go/lib", "go/src", "go/go.env", "go/VERSION"],
+    support_files = ["go/pkg/", "go/lib/", "go/src/", "go/go.env", "go/VERSION"],
 )
 ```
+
+A directory in `support_files` ends with `/`; without it the entry is a file,
+and a directory there fails the toolchain's build.
 
 ```yaml
 options:
@@ -180,7 +183,7 @@ target(
     driver = "bash",
     run = "…",
     out = ["go/bin/go"],
-    support_files = ["go/pkg", "go/lib", "go/src", "go/go.env", "go/VERSION"],
+    support_files = ["go/pkg/", "go/lib/", "go/src/", "go/go.env", "go/VERSION"],
 )
 ```
 
