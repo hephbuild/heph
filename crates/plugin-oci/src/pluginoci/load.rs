@@ -2,14 +2,16 @@
 //! target) into the local docker daemon.
 //!
 //! An *action*, not an artifact: it mutates the host daemon's image store and is
-//! therefore **not cached** — it runs every time.
+//! therefore **not cached** — it runs every time. A run first asks the daemon
+//! what the ref names, and when that is already this image (by content, not by
+//! name) it loads nothing: only the ref file is written.
 //!
 //! Talks to the daemon's API directly (`bollard`, `/images/load`), so there is
 //! no skopeo and no `docker` CLI on the path. What skopeo used to do invisibly
 //! and is done here instead is the *conversion*: `docker load` accepts an OCI
 //! archive only on a daemon with the containerd image store, which is still not
 //! the default everywhere, so the image is rewritten into a docker-format
-//! archive with uncompressed layers first (see
+//! archive first, its layers still compressed (see
 //! [`super::archive::write_docker_archive`]).
 //!
 //! # Tagging
@@ -348,6 +350,120 @@ fn current_context_host() -> Option<String> {
     host.strip_prefix("unix://").map(str::to_string)
 }
 
+/// Whether the daemon's answer to inspecting `image` says that ref already
+/// names this exact image.
+///
+/// Which digest is the image's id depends on the daemon's image store: the
+/// config digest on the classic one, the manifest's on the containerd one.
+/// Either is a content address covering every layer (the config lists their
+/// uncompressed digests), so a ref resolving to either is already this image.
+/// Taking the ref's word for it alone would not do: an explicit `tag` is a name
+/// anyone moves, and a stale one must be loaded over.
+///
+/// One state a load would repair and a skip leaves: on the containerd store,
+/// an image record whose layer blobs were removed out of band (e.g. pulled back
+/// from a registry after a `docker rmi`). It still runs, since its snapshots
+/// are there; only a `docker save` or `push` of it would fail. Accepted: the
+/// check exists to make the common rerun cheap, not to audit the content store.
+///
+/// The check is only a shortcut, so an answer it cannot read is "not held" and
+/// the load goes ahead: the ref missing (404) is the ordinary "not loaded yet",
+/// and any other response — a socket proxy refusing the inspect, a broken
+/// record a load would overwrite — must not fail a run that would have loaded
+/// fine. Only a daemon that cannot be reached is an error, since the upload
+/// would fail the same way after converting the whole image.
+fn holds_image(
+    inspected: Result<bollard::models::ImageInspect, bollard::errors::Error>,
+    image: &str,
+    config_digest: &str,
+    manifest_digest: &str,
+) -> anyhow::Result<bool> {
+    match inspected {
+        Ok(found) => Ok(found
+            .id
+            .is_some_and(|id| id == config_digest || id == manifest_digest)),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message,
+        }) => {
+            if status_code != 404 {
+                tracing::debug!(%image, status_code, %message, "the daemon would not say what the ref names; loading it");
+            }
+            Ok(false)
+        }
+        Err(e) => Err(e).with_context(|| format!("look up {image} in the docker daemon")),
+    }
+}
+
+/// Load one image instance into the daemon and tag it `repo:tag`, converting
+/// it to a docker-format archive at `docker_tar` on the way.
+async fn load_and_tag(
+    docker: &bollard::Docker,
+    docker_tar: &std::path::Path,
+    layout: &Layout,
+    manifest: &oci_client::manifest::OciImageManifest,
+    manifest_digest: &str,
+    repo: &str,
+    tag: &str,
+) -> anyhow::Result<()> {
+    let image = format!("{repo}:{tag}");
+    super::archive::write_docker_archive(docker_tar, layout, manifest, manifest_digest, &image)
+        .context("convert the image to a docker-format archive")?;
+
+    // Mapped, not read: the archive is the whole image, and reading it would
+    // make the image's size the driver's peak heap.
+    let bytes = super::registry::blob_body(&Blob::File(docker_tar.to_path_buf()))
+        .with_context(|| format!("read {docker_tar:?}"))?;
+
+    use futures::StreamExt as _;
+    let mut stream = docker.import_image(
+        bollard::query_parameters::ImportImageOptions::default(),
+        bollard::body_full(bytes),
+        None,
+    );
+    // The daemon narrates the load and names what it loaded; that name is
+    // the only reliable handle on the new image. Its id is not the config
+    // digest under the containerd image store, so guessing gets a 404.
+    let mut narration = String::new();
+    while let Some(item) = stream.next().await {
+        let info = item.context("load image into the docker daemon")?;
+        // A rejected image arrives in-band, as a frame on an otherwise
+        // successful stream — not as a transport error.
+        if let Some(err) = info.error_detail {
+            anyhow::bail!(
+                "docker rejected the image: {}",
+                err.message.unwrap_or_default()
+            );
+        }
+        if let Some(line) = info.stream {
+            narration.push_str(&line);
+        }
+    }
+    let loaded = super::parse_docker_load_ref(&narration)
+        .context("the daemon accepted the archive but did not say what it loaded")?;
+
+    // Tag explicitly rather than trusting `manifest.json`'s `RepoTags`: with
+    // both an `index.json` and a `manifest.json` in the archive, a
+    // containerd-backed daemon takes the OCI path and ignores RepoTags,
+    // leaving a `<none>:<none>` image the user cannot run.
+    //
+    // The two halves are handed over as `parse` separated them, never
+    // re-split out of `image`: the last `:` of `localhost:5000/app` is a
+    // registry port, and splitting there would tag a repository called
+    // `localhost` with `5000/app`.
+    docker
+        .tag_image(
+            &loaded,
+            Some(bollard::query_parameters::TagImageOptions {
+                repo: Some(repo.to_string()),
+                tag: Some(tag.to_string()),
+            }),
+        )
+        .await
+        .with_context(|| format!("tag the loaded image as {image}"))?;
+    Ok(())
+}
+
 /// Stateless: the daemon connection is made per load from the ambient docker
 /// environment, and there is no host binary left to point anywhere.
 #[derive(Default)]
@@ -474,68 +590,36 @@ impl ManagedDriver for Driver {
         let tag = def.tag.as_deref().unwrap_or(req.request.hashin);
         let image = format!("{}:{}", def.repo, tag);
 
-        let docker_tar = req.sandbox_dir.join("oci-load-docker.tar");
-        super::archive::write_docker_archive(
-            &docker_tar,
-            &layout,
-            &manifest,
-            &manifest_digest,
-            &image,
-        )
-        .context("convert the image to a docker-format archive")?;
-
         let docker = connect_daemon()?;
-        // Mapped, not read: the archive is the whole image, and reading it would
-        // make the image's size the driver's peak heap.
-        let bytes = super::registry::blob_body(&Blob::File(docker_tar.clone()))
-            .with_context(|| format!("read {docker_tar:?}"))?;
-
-        use futures::StreamExt as _;
-        let mut stream = docker.import_image(
-            bollard::query_parameters::ImportImageOptions::default(),
-            bollard::body_full(bytes),
-            None,
-        );
-        // The daemon narrates the load and names what it loaded; that name is
-        // the only reliable handle on the new image. Its id is not the config
-        // digest under the containerd image store, so guessing gets a 404.
-        let mut narration = String::new();
-        while let Some(item) = stream.next().await {
-            let info = item.context("load image into the docker daemon")?;
-            // A rejected image arrives in-band, as a frame on an otherwise
-            // successful stream — not as a transport error.
-            if let Some(err) = info.error_detail {
-                anyhow::bail!(
-                    "docker rejected the image: {}",
-                    err.message.unwrap_or_default()
-                );
-            }
-            if let Some(line) = info.stream {
-                narration.push_str(&line);
-            }
-        }
-        let loaded = super::parse_docker_load_ref(&narration)
-            .context("the daemon accepted the archive but did not say what it loaded")?;
-
-        // Tag explicitly rather than trusting `manifest.json`'s `RepoTags`: with
-        // both an `index.json` and a `manifest.json` in the archive, a
-        // containerd-backed daemon takes the OCI path and ignores RepoTags,
-        // leaving a `<none>:<none>` image the user cannot run.
-        //
-        // The two halves are handed over as `parse` separated them, never
-        // re-split out of `image`: the last `:` of `localhost:5000/app` is a
-        // registry port, and splitting there would tag a repository called
-        // `localhost` with `5000/app`.
-        docker
-            .tag_image(
-                &loaded,
-                Some(bollard::query_parameters::TagImageOptions {
-                    repo: Some(def.repo.clone()),
-                    tag: Some(tag.to_string()),
-                }),
+        // The run is uncached, so a rerun lands here with the image usually
+        // already in the daemon under this very ref. Converting and uploading
+        // it again costs a full copy of the image twice over (the archive on
+        // disk, then the socket) plus the daemon re-reading every layer: tens
+        // of seconds for a large image, to change nothing.
+        let held = holds_image(
+            docker.inspect_image(&image).await,
+            &image,
+            &manifest.config.digest,
+            &manifest_digest,
+        )?;
+        if held {
+            tracing::debug!(
+                target_addr = %req.request.target.addr.format(),
+                %image,
+                "the daemon already holds this image under the ref; not loading it again"
+            );
+        } else {
+            load_and_tag(
+                &docker,
+                &req.sandbox_dir.join("oci-load-docker.tar"),
+                &layout,
+                &manifest,
+                &manifest_digest,
+                &def.repo,
+                tag,
             )
-            .await
-            .with_context(|| format!("tag the loaded image as {image}"))?;
+            .await?;
+        }
 
         // Written only once the tag is in the daemon: the output is a promise
         // that this ref resolves, and a file naming an image that failed to tag
@@ -590,6 +674,70 @@ mod tests {
             .parse(parse_req(addr, config), &StdCancellationToken::new())
             .await
             .expect("parse")
+    }
+
+    const CONFIG: &str = "sha256:c0f1";
+    const MANIFEST: &str = "sha256:3a71";
+
+    fn inspected(
+        id: Option<&str>,
+    ) -> Result<bollard::models::ImageInspect, bollard::errors::Error> {
+        Ok(bollard::models::ImageInspect {
+            id: id.map(str::to_string),
+            ..Default::default()
+        })
+    }
+
+    fn daemon_error(
+        status_code: u16,
+    ) -> Result<bollard::models::ImageInspect, bollard::errors::Error> {
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: "boom".to_string(),
+        })
+    }
+
+    fn held(
+        inspected: Result<bollard::models::ImageInspect, bollard::errors::Error>,
+    ) -> anyhow::Result<bool> {
+        holds_image(inspected, "app:dev", CONFIG, MANIFEST)
+    }
+
+    /// Either store's id for this image means the load would change nothing:
+    /// the classic store reports the config digest, containerd the manifest's.
+    #[test]
+    fn a_ref_naming_this_image_on_either_store_is_held() {
+        for id in [CONFIG, MANIFEST] {
+            assert!(held(inspected(Some(id))).expect("answer"), "{id}");
+        }
+    }
+
+    /// A tag is a name anyone moves: one pointing at another image is loaded
+    /// over, never trusted because the name matches.
+    #[test]
+    fn a_ref_naming_another_image_is_not_held() {
+        assert!(!held(inspected(Some("sha256:0the"))).expect("answer"));
+        assert!(!held(inspected(None)).expect("answer"));
+    }
+
+    /// The check is a shortcut: the ref missing, or any answer the daemon
+    /// gives that is not the image (a proxy refusing the inspect, a broken
+    /// record), means load — never a failed run that would have loaded fine.
+    #[test]
+    fn an_unreadable_answer_is_not_held() {
+        for status in [404, 403, 500] {
+            assert!(!held(daemon_error(status)).expect("answer"), "{status}");
+        }
+    }
+
+    /// A daemon that cannot be reached fails here, naming the ref, rather
+    /// than after converting the whole image for an upload that fails the same
+    /// way.
+    #[test]
+    fn an_unreachable_daemon_is_an_error_naming_the_ref() {
+        let err = held(Err(bollard::errors::Error::RequestTimeoutError))
+            .expect_err("a timeout is not an answer");
+        assert!(format!("{err:#}").contains("app:dev"), "{err:#}");
     }
 
     /// An implicit load records a concrete instance, so a multi-arch archive
