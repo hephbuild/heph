@@ -840,12 +840,17 @@ struct LoginKey {
     /// The runner's address, resolved: `:runner` in two packages is two.
     runner: Option<Addr>,
     env: Vec<(String, String)>,
+    /// The tools argv[0] is looked up in, resolved: `:aws` in two packages is
+    /// two programs, so two sign-ins.
+    tools: Vec<String>,
 }
 
 impl LoginKey {
     fn new(addr: &Addr, src: &SourceDecl, argv: &[String]) -> anyhow::Result<Self> {
-        let (runner, env) = match &src.kind {
-            SourceKind::Exec { runner, env, .. } => (
+        let (runner, env, tools) = match &src.kind {
+            SourceKind::Exec {
+                runner, env, tools, ..
+            } => (
                 runner
                     .as_deref()
                     .map(|r| {
@@ -854,13 +859,22 @@ impl LoginKey {
                     })
                     .transpose()?,
                 env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                tools
+                    .iter()
+                    .map(|t| {
+                        hplugin::driver::TargetAddr::parse(t, &addr.package)
+                            .map(|ta| ta.to_string())
+                            .with_context(|| format!("{addr}: tool {t:?}"))
+                    })
+                    .collect::<anyhow::Result<_>>()?,
             ),
-            _ => (None, Vec::new()),
+            _ => (None, Vec::new(), Vec::new()),
         };
         Ok(Self {
             argv: argv.to_vec(),
             runner,
             env,
+            tools,
         })
     }
 }
