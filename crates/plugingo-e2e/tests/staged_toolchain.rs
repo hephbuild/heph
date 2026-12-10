@@ -95,7 +95,7 @@ fn toolchain_build(goroot: &Path) -> anyhow::Result<String> {
 /// resolves symlinks, because Linux reports GOROOT that way and macOS does not
 /// (its temp directory is under `/var`, a link to `/private/var`).
 fn consumer_build() -> String {
-    let probe_env = plugin_go::plugingo::GO_PROBE_ENV_SHELL;
+    let probe_env = plugin_go::plugingo::go_probe_env_shell();
     let prelude = plugin_go::plugingo::go_run_prelude().join("\n");
     format!(
         r#"target(

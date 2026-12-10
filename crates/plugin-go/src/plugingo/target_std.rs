@@ -484,7 +484,7 @@ mod tests {
                 );
             }
             assert!(
-                run_str(&spec).contains(crate::plugingo::addr_util::GO_PROBE_ENV_SHELL),
+                run_str(&spec).contains(&toolchain::go_probe_env_shell()),
                 "{gotool}"
             );
         }

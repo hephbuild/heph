@@ -351,12 +351,6 @@ pub fn go_host_pass_env_config(go_version: &str) -> Option<(String, Value)> {
     ))
 }
 
-/// The probe environment (D15) the GOROOT rule runs `go env GOROOT` in:
-/// `GOROOT` unset, then `GOENV`, `GOTOOLCHAIN` and `GOWORK` fixed. `GOROOT` is
-/// unset inside the shell (D30) because a runner may export one, and a target
-/// cannot remove a variable a runner sets.
-pub const GO_PROBE_ENV_SHELL: &str = "unset GOROOT; GOENV=off GOTOOLCHAIN=local GOWORK=off";
-
 /// Shell prelude for a `bash` target that takes the toolchain in `tools` under
 /// [`toolchain::TOOLCHAIN_TOOL_GROUP`] ("Finding `go` and GOROOT"): one rule
 /// for every `gotool` mode.
@@ -365,7 +359,7 @@ pub const GO_PROBE_ENV_SHELL: &str = "unset GOROOT; GOENV=off GOTOOLCHAIN=local 
 /// target's `PATH` by its file name, ahead of anything else, so a toolchain
 /// that stages several files (`go` and `gofmt`; O4) needs no pick. Per-file
 /// staging makes that `go` resolve into the staged tree. `GOROOT` is what it
-/// reports in the probe environment ([`GO_PROBE_ENV_SHELL`]): for a tree,
+/// reports in the probe environment ([`go_probe_env_shell`]): for a tree,
 /// go's own `../..` rule on its in-tree file; for a launcher, the install the
 /// launcher runs. A sandbox-local `GOCACHE` keeps the build cache off the host.
 ///
@@ -379,10 +373,14 @@ pub const GO_PROBE_ENV_SHELL: &str = "unset GOROOT; GOENV=off GOTOOLCHAIN=local 
 /// (`staged_toolchain.rs` in `plugingo-e2e` checks they agree).
 ///
 /// [`toolchain::TOOLCHAIN_TOOL_GROUP`]: crate::plugingo::toolchain::TOOLCHAIN_TOOL_GROUP
+/// [`go_probe_env_shell`]: crate::plugingo::toolchain::go_probe_env_shell
 pub fn go_run_prelude() -> Vec<String> {
     vec![
         staged_tool_on_path_check("go", "TOOL_GO", "Go toolchain"),
-        format!("GOROOT=\"$({GO_PROBE_ENV_SHELL} go env GOROOT)\""),
+        format!(
+            "GOROOT=\"$({} go env GOROOT)\"",
+            crate::plugingo::toolchain::go_probe_env_shell()
+        ),
         "export GOROOT".to_string(),
         "export GOCACHE=\"$PWD/.heph-gocache\"".to_string(),
     ]

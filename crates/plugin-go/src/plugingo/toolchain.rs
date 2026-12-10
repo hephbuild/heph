@@ -725,19 +725,45 @@ pub(crate) fn resolve_go_toolchain(
 // The probe environment (D15, D30) and the probe itself.
 // ---------------------------------------------------------------------
 
-/// The script every GOROOT probe runs under `/bin/sh` (D30): `GOROOT` is unset
-/// *inside* the runner, which a target's env cannot do, then `$0` (the `go` to
-/// ask) reports GOROOT and GOVERSION.
-pub(crate) const PROBE_SCRIPT: &str = r#"unset GOROOT; exec "$0" env GOROOT GOVERSION"#;
+/// The fixed probe environment (D15), the one table both the probe target and
+/// std:install's prelude ([`go_probe_env_shell`]) read. Never the calling
+/// action's: the cached answer must not depend on which driver probed first.
+const PROBE_ENV: [(&str, &str); 3] = [
+    ("GOENV", "off"),
+    ("GOTOOLCHAIN", "local"),
+    ("GOWORK", "off"),
+];
 
-/// The fixed probe environment (D15). Never the calling action's: the cached
-/// answer must not depend on which driver probed first.
+/// Unset in the probe's shell (D30), *inside* the runner, because a runner may
+/// export it and a target's env cannot remove a variable a runner sets.
+const PROBE_UNSET: &str = "GOROOT";
+
+/// The script every GOROOT probe runs under `/bin/sh`: [`PROBE_UNSET`] unset,
+/// then `$0` (the `go` to ask) reports GOROOT and GOVERSION.
+fn probe_script() -> String {
+    format!(r#"unset {PROBE_UNSET}; exec "$0" env GOROOT GOVERSION"#)
+}
+
+/// [`PROBE_ENV`] as a process environment, for the probe target.
 pub(crate) fn probe_env() -> HashMap<String, String> {
-    HashMap::from([
-        ("GOTOOLCHAIN".to_string(), "local".to_string()),
-        ("GOWORK".to_string(), "off".to_string()),
-        ("GOENV".to_string(), "off".to_string()),
-    ])
+    PROBE_ENV
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+/// The probe environment as a shell command prefix,
+/// `unset GOROOT; GOENV=off GOTOOLCHAIN=local GOWORK=off`: put before a `go`
+/// command, it runs that command as the probe target runs its own.
+pub fn go_probe_env_shell() -> String {
+    let mut s = format!("unset {PROBE_UNSET};");
+    for (k, v) in PROBE_ENV {
+        s.push(' ');
+        s.push_str(k);
+        s.push('=');
+        s.push_str(v);
+    }
+    s
 }
 
 /// What a `go` reported in the probe environment.
@@ -800,7 +826,7 @@ pub(crate) async fn probe_go_env(
         std::path::Path::new("/bin/sh"),
         vec![
             "-c".into(),
-            PROBE_SCRIPT.into(),
+            probe_script().into(),
             go.as_os_str().to_os_string(),
         ],
         &probe_env(),
