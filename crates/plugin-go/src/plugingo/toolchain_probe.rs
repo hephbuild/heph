@@ -847,6 +847,22 @@ pub(crate) mod tests {
         assert!(msg.contains("//probe:p") && msg.contains(TC), "{msg}");
     }
 
+    /// A launcher read by a target that names no probe (a hand-written Go
+    /// action) fails saying only generated targets read one.
+    #[test]
+    fn launcher_without_a_probe_names_the_generated_targets_rule() {
+        let staged = Staged::Launcher {
+            go: "/sb/bin/go".into(),
+        };
+        let err = resolve_go_toolchain(TC, None, staged, None).expect_err("no probe");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(TC) && msg.contains("reads no probe"), "{msg}");
+        assert!(
+            msg.contains("Only the targets the Go provider generates read a probe"),
+            "{msg}"
+        );
+    }
+
     // ---- D36: the host launcher's GOVERSION marker ----
 
     fn marker(bytes: &[u8]) -> anyhow::Result<Option<String>> {

@@ -716,7 +716,9 @@ pub(crate) fn resolve_go_toolchain(
         ),
         (Staged::Launcher { .. }, None) => anyhow::bail!(
             "Go toolchain {toolchain} is a launcher ({why}), but this target reads no probe \
-             of it, so its GOROOT is unknown",
+             of it, so its GOROOT is unknown. Only the targets the Go provider generates read \
+             a probe: a hand-written `go.golist`/`go.compile`/`go.link`/`go.download` target \
+             is not supported with a launcher toolchain",
             why = Shape::Launcher.why(),
         ),
         (staged, Some(record)) => anyhow::bail!(
