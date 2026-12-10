@@ -25,6 +25,7 @@ mod attached_targets;
 mod blame;
 mod buildfile_checks;
 mod cache_credential;
+mod cache_credential_closure;
 mod cache_load;
 mod cache_outcome;
 mod clean;

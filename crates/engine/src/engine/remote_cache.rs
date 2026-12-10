@@ -1421,6 +1421,19 @@ impl RemoteCacheSet {
             .map(|cell| cell.state())
     }
 
+    /// How many lookups skipped the named cache while its credential could
+    /// not serve, by reason; `None` for a cache that names no credential.
+    pub fn credential_skips(
+        &self,
+        cache: &str,
+    ) -> Option<crate::engine::cache_credential::CacheCredentialSkips> {
+        self.caches
+            .iter()
+            .find(|c| c.def.name == cache)
+            .and_then(|c| c.credential.as_ref())
+            .map(|cell| cell.skips())
+    }
+
     pub(crate) fn has_writable(&self) -> bool {
         self.caches.iter().any(|c| c.def.write)
     }
