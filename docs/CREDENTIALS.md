@@ -902,9 +902,13 @@ edges, and a second fetch finds the material the first one stored, so the
 credential's command still runs once. A cancelled walk or fetch is not
 remembered, and the next lookup walks or fetches again.
 
-**Which material fits which cache.** The cache's scheme decides the kind of
-material its client takes. The fields are read from the credential's
-material by name:
+**Which material fits which cache.** The cache's scheme decides which
+[material kinds](#material-kinds-what-a-source-yields-meets-what-a-presenter-reads)
+its client takes, the same kinds a presenter accepts. A presenter is checked
+against its sources when the declaration is parsed. A cache's scheme lives in
+the config, not in the declaration, so a cache is checked at its first fetch,
+against the material the credential acquired, and on every refresh. The
+fields are read by name, a kind's canonical spelling first:
 
 | `uri` scheme | Takes | Fields |
 |---|---|---|
