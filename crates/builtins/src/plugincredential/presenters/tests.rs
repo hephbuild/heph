@@ -756,3 +756,11 @@ fn shell_join_quotes_what_a_shell_would_otherwise_split() {
         "'/Applications/My Tools/heph' //auth:aws"
     );
 }
+
+#[test]
+fn an_aws_config_value_cannot_end_its_line() {
+    ini_line("role_arn", "arn:aws:iam::1:role/r").expect("an ARN");
+    for bad in ["a\nb", "a\rb", "arn\n[profile evil]"] {
+        ini_line("role_arn", bad).expect_err(bad);
+    }
+}

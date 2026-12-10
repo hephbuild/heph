@@ -646,6 +646,105 @@ pub fn aws_profile_clash(name: &str) -> String {
     }
 }
 
+/// The netrc and AWS clashes between one consumer's credentials, refused on
+/// the declarations: `creds` is each credential with every presentation it
+/// could use (each source's override and its own), since which one wins is
+/// not known until acquisition.
+///
+/// - one netrc machine in two credentials (compared lowercased);
+/// - a hand-written `NETRC` beside another credential's netrc, which would
+///   shadow the merged file;
+/// - one AWS profile in two credentials (an identity in the environment
+///   claims `[default]`);
+/// - an AWS identity in the environment beside another AWS credential, which
+///   an SDK reads before any profile.
+pub fn check_presentation_clashes(
+    consumer: &str,
+    creds: &[(String, Vec<&super::present::Presentation>)],
+) -> anyhow::Result<()> {
+    use std::collections::BTreeSet;
+
+    // netrc presentations merge into one file `NETRC` names, so they share
+    // the variable; a machine is what two of them may not share.
+    let mut machines: BTreeMap<String, &str> = BTreeMap::new();
+    for (addr, presentations) in creds {
+        let claimed: BTreeSet<String> = presentations
+            .iter()
+            .filter_map(|p| p.netrc.as_ref())
+            .flat_map(|n| n.machine_keys())
+            .collect();
+        for m in claimed {
+            if let Some(other) = machines.get(&m)
+                && *other != addr.as_str()
+            {
+                anyhow::bail!(
+                    "{consumer} declares both {other} and {addr}, and {}",
+                    netrc_machine_clash(&m)
+                );
+            }
+            machines.insert(m, addr);
+        }
+    }
+    for (a, own) in creds {
+        if !own.iter().any(|p| p.env.contains_key(NETRC_ENV)) {
+            continue;
+        }
+        let merged = creds
+            .iter()
+            .find(|(o, ps)| o != a && ps.iter().any(|p| p.netrc.is_some()));
+        if let Some((b, _)) = merged {
+            anyhow::bail!(
+                "{consumer} declares both {a} and {b}, and {a} presents `{NETRC_ENV}` itself, \
+                 which would shadow the netrc heph merges for {b}. Present {a} with \
+                 `heph.auth.netrc([...])` too, so the two merge"
+            );
+        }
+    }
+
+    // The AWS profiles each credential could claim, by the same rule: every
+    // presentation, so a clash that only one environment's source would hit
+    // is refused in all of them. One credential claiming a profile through
+    // two sources (its CI web identity and its laptop callback) is the point.
+    let mut profiles: BTreeMap<&str, &str> = BTreeMap::new();
+    for (addr, presentations) in creds {
+        let claimed: BTreeSet<&str> = presentations
+            .iter()
+            .flat_map(|p| p.aws_profiles())
+            .collect();
+        for name in claimed {
+            if let Some(other) = profiles.insert(name, addr)
+                && other != addr.as_str()
+            {
+                anyhow::bail!(
+                    "{consumer} declares both {other} and {addr}, and {}",
+                    aws_profile_clash(name)
+                );
+            }
+        }
+    }
+
+    // An identity in the environment beside any other AWS credential. SDKs
+    // read `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` before any
+    // profile, so `aws --profile ecr` would assume the variables' role
+    // instead of `ecr`'s, with nothing to say so.
+    for (a, own) in creds {
+        let Some(var) = own.iter().find_map(|p| p.aws_identity_env()) else {
+            continue;
+        };
+        let other = creds
+            .iter()
+            .find(|(o, ps)| o != a && ps.iter().any(|p| !p.aws_profiles().is_empty()));
+        if let Some((b, _)) = other {
+            anyhow::bail!(
+                "{consumer} declares both {a} and {b}, and {a} presents `{var}`, which an AWS SDK \
+                 reads before any profile: a tool selecting {b}'s profile would still use {a}'s \
+                 identity. Present both as named profiles — `profile = …` on each"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// One `key = value` line of an AWS config section.
 ///
 /// A value that could end the line is refused: everything here is either
