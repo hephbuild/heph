@@ -29,6 +29,7 @@ pub mod functions;
 pub mod present;
 pub mod presenters;
 pub mod source;
+pub mod sources;
 
 use anyhow::Context as _;
 use async_trait::async_trait;

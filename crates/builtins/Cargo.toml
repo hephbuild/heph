@@ -28,6 +28,9 @@ parking_lot = "0.13"
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 rustc-hash = "2"
 which = "8.0.6"
+# The `oidc` source's call to the CI provider's token endpoint; the same
+# version and features as the engine's, so nothing new resolves.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "http2", "stream"] }
 tracing = "0.1"
 htemplate = { package = "template", path = "../template" }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "io-util", "macros", "sync", "fs", "process"] }

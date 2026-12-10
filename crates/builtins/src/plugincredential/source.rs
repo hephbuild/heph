@@ -61,6 +61,33 @@ impl When {
         })
     }
 
+    /// `Some(reason)` when this `when` does not hold here, reading the host
+    /// environment through `env` (empty is unset).
+    pub fn unmet(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        match self {
+            When::Ci => (detected_ci_provider(env).is_none())
+                .then(|| "not running in a CI provider heph recognizes".to_string()),
+            When::CiProvider(p) => {
+                let got = detected_ci_provider(env);
+                (got != Some(p.as_str())).then(|| match got {
+                    Some(other) => format!("running in {other}, not {p}"),
+                    None => format!("not running in {p}"),
+                })
+            }
+            When::Interactive => (!std::io::IsTerminal::is_terminal(&std::io::stderr()))
+                .then(|| "no terminal is attached".to_string()),
+            When::Env(n) => env(n).is_none().then(|| format!("{n} unset")),
+            When::Os(o) => {
+                let here = if cfg!(target_os = "macos") {
+                    "darwin"
+                } else {
+                    "linux"
+                };
+                (here != o).then(|| format!("running on {here}, not {o}"))
+            }
+        }
+    }
+
     pub fn as_str(&self) -> String {
         match self {
             Self::Ci => "ci".to_string(),
@@ -234,6 +261,77 @@ pub struct SourceDecl {
 }
 
 impl SourceDecl {
+    /// The source component that probes and acquires this source
+    /// (`<plugin>.<local>`), or `None` for a target, which core handles.
+    pub fn component(&self) -> Option<&'static str> {
+        match &self.kind {
+            SourceKind::Env { .. } => Some("auth.env"),
+            SourceKind::File { .. } => Some("auth.file"),
+            SourceKind::Exec { .. } => Some("auth.exec"),
+            SourceKind::Passthrough { .. } => Some("auth.passthrough"),
+            SourceKind::Oidc { .. } => Some("auth.oidc"),
+            SourceKind::Target { .. } => None,
+        }
+    }
+
+    /// The source's slice of the declaration, as its component reads it:
+    /// the kind's fields, plus what the resolution key leaves out (an exec
+    /// source's `timeout`, in milliseconds).
+    pub fn config(&self) -> anyhow::Result<serde_json::Value> {
+        use anyhow::Context as _;
+        let tagged = serde_json::to_value(&self.kind).context("serialize the source")?;
+        let mut inner = match tagged {
+            serde_json::Value::Object(m) => m
+                .into_iter()
+                .next()
+                .map(|(_, v)| v)
+                .unwrap_or(serde_json::Value::Null),
+            other => other,
+        };
+        if let (SourceKind::Exec { timeout, .. }, serde_json::Value::Object(m)) =
+            (&self.kind, &mut inner)
+        {
+            m.insert(
+                "timeout_ms".to_string(),
+                serde_json::Value::from(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+            );
+        }
+        Ok(inner)
+    }
+
+    /// A target source's address, which core resolves.
+    pub fn target(&self) -> Option<&str> {
+        match &self.kind {
+            SourceKind::Target { addr } => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// The runner its command and sign-in run under.
+    pub fn runner(&self) -> Option<&str> {
+        match &self.kind {
+            SourceKind::Exec { runner, .. } => runner.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The sign-in argvs `heph auth login` runs for it.
+    pub fn login(&self) -> &[Vec<String>] {
+        match &self.kind {
+            SourceKind::Exec { login, .. } | SourceKind::Passthrough { login, .. } => login,
+            _ => &[],
+        }
+    }
+
+    /// The variables its command and sign-in get over the allowlist, with
+    /// `${workspace}` rendered.
+    pub fn own_env(&self, root: &std::path::Path) -> anyhow::Result<Vec<(String, String)>> {
+        match &self.kind {
+            SourceKind::Exec { env, .. } if !env.is_empty() => render_exec_env(env, root),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// A one-line label for `heph auth status` / `heph auth explain`.
     pub fn label(&self) -> String {
         match &self.kind {
