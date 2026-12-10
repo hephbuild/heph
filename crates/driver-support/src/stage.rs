@@ -205,6 +205,42 @@ async fn hold_entry(
     )
 }
 
+/// The entry's exclusive lock, or `None` once its `.ready` witness appears
+/// while waiting for it.
+///
+/// A waiter must not wait for the lock alone. The materializer that wins takes
+/// a shared hold right after publishing, and a hold lasts as long as its owner
+/// keeps the links: a run, or a credential's kept fetch sandbox, which is the
+/// engine's whole life. A consumer that checked `.ready` just before it was
+/// written would otherwise wait on that hold until the engine exits.
+async fn lock_unless_ready(
+    lock: &FLock,
+    ready: &Path,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<Option<hlock::hlock::FWriteGuard>> {
+    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+    let mut backoff = std::time::Duration::from_millis(1);
+    loop {
+        if ctoken.is_cancelled() {
+            return Err(anyhow::Error::new(hplugin::error::CancelledError));
+        }
+        if let Some(guard) = lock.try_lock()? {
+            return Ok(Some(guard));
+        }
+        if ready.exists() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            () = ctoken.cancelled() => {
+                return Err(anyhow::Error::new(hplugin::error::CancelledError));
+            }
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
 /// Materialize `content` as the stage entry `<group_dir>/<hashout>` unless its
 /// `.ready` witness already says it is complete.
 async fn ensure_materialized(
@@ -222,10 +258,13 @@ async fn ensure_materialized(
         std::fs::create_dir_all(group_dir)
             .with_context(|| format!("create stage group dir {:?}", group_dir))?;
         let lock = FLock::new(&lock_path);
-        let guard = lock
-            .lock(ctoken)
+        let Some(guard) = lock_unless_ready(&lock, &ready, ctoken)
             .await
-            .with_context(|| format!("acquire stage lock {:?}", lock_path))?;
+            .with_context(|| format!("acquire stage lock {:?}", lock_path))?
+        else {
+            // Published while we waited: go take the shared hold.
+            return Ok(());
+        };
 
         // Materialization reads the artifact's every byte out of the cache and
         // writes the whole tree to disk, and the cache read parks the calling
@@ -1259,6 +1298,44 @@ pub(crate) mod tests {
 
     fn ct() -> StdCancellationToken {
         StdCancellationToken::new()
+    }
+
+    /// A consumer that saw no `.ready` and then waits for the entry's lock
+    /// stops waiting once the entry is published, though a holder keeps its
+    /// shared hold: the hold may be a credential's kept sandbox, held until the
+    /// engine exits (D29).
+    #[tokio::test]
+    async fn a_lock_waiter_takes_an_entry_published_and_held_meanwhile() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let stage = tmp.path().join("stage");
+        let c = content("cafe", &[("pkg/tool", "x", true)]);
+        let hold = stage_and_link(
+            &c,
+            &stage,
+            "//pkg:t",
+            &tmp.path().join("a"),
+            None,
+            &[],
+            true,
+            &ct(),
+        )
+        .await
+        .expect("stage")
+        .expect("hold");
+        let group = stage_group_for(&stage, "//pkg:t");
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            lock_unless_ready(
+                &FLock::new(group.join("cafe.lock")),
+                &group.join("cafe.ready"),
+                &ct(),
+            ),
+        )
+        .await
+        .expect("does not wait on the hold")
+        .expect("lock");
+        assert!(got.is_none(), "published: no exclusive lock to take");
+        drop(hold);
     }
 
     #[tokio::test]
