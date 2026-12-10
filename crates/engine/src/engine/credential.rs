@@ -3576,6 +3576,7 @@ mod tests {
                 expires: None,
                 login: vec![],
                 runner: None,
+                tools: vec![],
                 env,
                 timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
             },
