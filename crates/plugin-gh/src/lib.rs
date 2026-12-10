@@ -1118,6 +1118,9 @@ impl CommentClient {
 
     /// Upsert this process's section and write the merged comment.
     ///
+    /// A comment is created with [`PLACEHOLDER`] and the status PATCHed in, so
+    /// the notification GitHub sends on creation is not a partial status.
+    ///
     /// `render` is called **under the comment lock**, not before it. That is the
     /// fix for a silent race: the live thread used to render (taking and
     /// releasing the tally lock) and only then take the comment lock, so if
@@ -1173,51 +1176,83 @@ impl CommentClient {
         upsert_section(&mut own.sections, &self.cfg.section_key, &markdown);
         let body = assemble_body(&self.container_marker, &self.cfg.repo_url, &st.groups);
 
-        let timeout = self
-            .request_timeout(deadline)
-            .unwrap_or_default()
-            .max(WRITE_FLOOR.min(self.cfg.timeout));
-        let payload = serde_json::json!({ "body": body });
-        let result = match st.id {
-            Some(cid) => self
-                .http()
-                .patch(self.comment_url(cid))
-                .headers(gh_headers(&self.cfg.token))
-                .timeout(timeout)
-                .json(&payload)
-                .send()
-                .and_then(|r| r.error_for_status())
-                .map(|r| st.etag = response_etag(&r)),
-            None => self
-                .http()
-                .post(format!(
-                    "{}/repos/{}/issues/{}/comments",
-                    self.cfg.api_url, self.cfg.repo, self.cfg.pr
-                ))
-                .headers(gh_headers(&self.cfg.token))
-                .timeout(timeout)
-                .json(&payload)
-                .send()
-                .and_then(|r| r.error_for_status())
-                .and_then(|r| {
-                    let etag = response_etag(&r);
-                    r.json::<serde_json::Value>().map(|v| (etag, v))
-                })
-                .map(|(etag, v)| {
-                    if let Some(new_id) = v.get("id").and_then(serde_json::Value::as_u64) {
-                        st.id = Some(new_id);
-                        st.etag = etag;
-                    }
-                    if let Some(url) = v.get("html_url").and_then(serde_json::Value::as_str) {
-                        tracing::info!("status comment {url}");
-                    }
-                }),
+        let cid = match st.id {
+            Some(cid) => cid,
+            None => match self.create_placeholder(&mut st, self.write_timeout(deadline)) {
+                Ok(cid) => cid,
+                Err(e) => {
+                    tracing::warn!("creating the status comment failed: {e}");
+                    return;
+                }
+            },
         };
+        let payload = serde_json::json!({ "body": body });
+        let result = self
+            .http()
+            .patch(self.comment_url(cid))
+            .headers(gh_headers(&self.cfg.token))
+            .timeout(self.write_timeout(deadline))
+            .json(&payload)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map(|r| st.etag = response_etag(&r));
         if let Err(e) = result {
             tracing::warn!("status-comment update failed: {e}");
         }
     }
+
+    /// The timeout for a write: what is left of `deadline`, but never less
+    /// than [`WRITE_FLOOR`] (capped by the per-request timeout).
+    fn write_timeout(&self, deadline: Option<Instant>) -> Duration {
+        self.request_timeout(deadline)
+            .unwrap_or_default()
+            .max(WRITE_FLOOR.min(self.cfg.timeout))
+    }
+
+    /// Create the comment with [`PLACEHOLDER`] as its body and return its id;
+    /// the caller then PATCHes the status in.
+    ///
+    /// GitHub notifies (by email, among others) on a comment's **creation**
+    /// only, with the body it was created with. Created with the first render,
+    /// that notification was a snapshot of a build a few seconds in ("⏳ 3 of
+    /// 20,000 targets…"), stale before anyone read it. The placeholder says
+    /// where the status will be instead. It carries the container marker, so
+    /// the comment is found even if the PATCH that follows fails.
+    fn create_placeholder(&self, st: &mut CommentState, timeout: Duration) -> anyhow::Result<u64> {
+        let body = format!("{}\n{PLACEHOLDER}", self.container_marker);
+        let resp = self
+            .http()
+            .post(format!(
+                "{}/repos/{}/issues/{}/comments",
+                self.cfg.api_url, self.cfg.repo, self.cfg.pr
+            ))
+            .headers(gh_headers(&self.cfg.token))
+            .timeout(timeout)
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .context("posting the comment")?;
+        let etag = response_etag(&resp);
+        let v = resp
+            .json::<serde_json::Value>()
+            .context("reading the created comment")?;
+        let cid = v
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .context("the created comment has no id")?;
+        if let Some(url) = v.get("html_url").and_then(serde_json::Value::as_str) {
+            tracing::info!("status comment {url}");
+        }
+        st.id = Some(cid);
+        st.etag = etag;
+        Ok(cid)
+    }
 }
+
+/// The body a status comment is created with, before the first PATCH puts the
+/// status in. It is what GitHub's notification (and its email) shows, so it
+/// must read as complete on its own; see [`CommentClient::create_placeholder`].
+const PLACEHOLDER: &str = "⏳ **heph** will report build status here.";
 
 /// A response's `ETag`, if it has a usable one.
 fn response_etag(resp: &reqwest::blocking::Response) -> Option<String> {

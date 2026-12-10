@@ -996,5 +996,9 @@ seam. Do not put summary-content assertions there.
   It waits for the first event rather than the hook's load because the hook loads for every
   command: one that runs no build (`heph tool cache measure-latency`) emits nothing and, from a
   cdylib, never gets `on_close`, so a comment posted at load read "⏳ heph tool" forever.
+- The comment is **created with a placeholder** ("heph will report build status here.")
+  and the status is PATCHed in straight after. GitHub notifies, and emails, on creation only, with
+  the body the comment was created with; created with the first render, every notification was a
+  status from a few seconds into the build.
 - Diagrams: **one gantt, step summary only.** No SVG, no badges, no cone flowchart.
 - The hook **never** influences `fail_fast`; it reports the mode.
