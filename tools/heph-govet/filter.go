@@ -575,7 +575,7 @@ func withFilter(a *analysis.Analyzer, linter string, s *suppressor) *analysis.An
 	w.Run = func(pass *analysis.Pass) (any, error) {
 		shim := *pass
 		shim.Report = func(d analysis.Diagnostic) {
-			pos := pass.Fset.Position(d.Pos)
+			pos := filePosition(pass.Fset, d.Pos)
 			if s.suppressed(linter, pos.Filename, pos.Line, matchText(linter, a.Name, d.Message)) {
 				return
 			}
@@ -584,6 +584,25 @@ func withFilter(a *analysis.Analyzer, linter string, s *suppressor) *analysis.An
 		return orig(&shim)
 	}
 	return &w
+}
+
+// filePosition is the position every filter judges a finding at, as
+// golangci's goanalysis computes it (GetFilePositionFor): adjusted by `//line`
+// directives, unless they point outside Go — a parser generated from
+// `parser.y` — in which case it is the real .go file's. Without this, a
+// goyacc file's findings were judged at `parser.y`: neither its generated
+// header nor its `//nolint` directives were ever read, since no `.y` file
+// parses as Go.
+//
+// golangci then drops every finding whose file, so computed, is not a .go
+// file (its InvalidIssue processor) — an asmdecl finding in a `.s` file, for
+// one. heph-govet does not, and still reports it.
+func filePosition(fset *token.FileSet, p token.Pos) token.Position {
+	pos := fset.PositionFor(p, true)
+	if filepath.Ext(pos.Filename) != ".go" {
+		return fset.PositionFor(p, false)
+	}
+	return pos
 }
 
 // matchText renders the message form that `exclusions.rules[].text` (and preset
