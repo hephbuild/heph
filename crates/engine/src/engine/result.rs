@@ -10499,6 +10499,7 @@ mod tests {
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             }],
             ..Config::for_tests(root.path())
         })?;
@@ -10722,6 +10723,7 @@ mod tests {
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             }],
             ..Config::for_tests(root.path())
         })?;

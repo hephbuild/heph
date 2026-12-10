@@ -408,6 +408,10 @@ pub struct RemoteCacheDef {
     pub endpoint: Option<String>,
     /// Region to sign S3 requests for. `s3://` caches only.
     pub region: Option<String>,
+    /// The credential whose material signs this cache's requests, in place of
+    /// the environment. Fetched lazily at the cache's first remote lookup; see
+    /// `cache_credential`.
+    pub credential: Option<Addr>,
 }
 
 impl RemoteCacheDef {
@@ -571,7 +575,7 @@ const WARNING_DETAIL_MAX_CHARS: usize = 300;
 
 /// `text` on one line, cut to [`WARNING_DETAIL_MAX_CHARS`] with a trailing `…`;
 /// and whether anything was cut.
-fn one_line(text: &str) -> (String, bool) {
+pub(crate) fn one_line(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len().min(WARNING_DETAIL_MAX_CHARS * 4));
     let mut chars = 0;
     for word in text.split_whitespace() {
@@ -694,17 +698,28 @@ struct ConfiguredCache {
     /// The rest of the budget. Blob transfers draw only from here; metadata
     /// borrows from here first, so idle bulk capacity is usable.
     shared_slots: Semaphore,
+    /// Set when the cache names a credential: the cache is skipped until the
+    /// credential's first fetch enables it.
+    credential: Option<Arc<crate::engine::cache_credential::CacheCredentialCell>>,
 }
 
 impl ConfiguredCache {
     fn new(def: RemoteCacheDef, backend: Arc<dyn RemoteCacheBackend>) -> Self {
         let (reserve, shared) = split_request_budget(def.concurrency);
+        let credential = def.credential.as_ref().map(|addr| {
+            crate::engine::cache_credential::CacheCredentialCell::new(
+                &def.name,
+                addr,
+                def.backend_kind(),
+            )
+        });
         Self {
             def,
             backend,
             health: CacheHealth::default(),
             meta_reserve: Semaphore::new(reserve),
             shared_slots: Semaphore::new(shared),
+            credential,
         }
     }
 
@@ -796,6 +811,11 @@ impl ConfiguredCache {
     /// Whether the cache's breaker is currently open and it should be skipped.
     fn broken(&self) -> bool {
         if self.health.auth_failed.load(Ordering::Relaxed) {
+            return true;
+        }
+        // Not yet enabled is a skip, not an error: nothing here reaches
+        // `note_err`, so it never counts toward the breaker.
+        if self.credential.as_ref().is_some_and(|c| !c.enabled()) {
             return true;
         }
         let until = self.health.disabled_until_ms.load(Ordering::Relaxed);
@@ -1284,6 +1304,7 @@ impl RemoteCacheSet {
                     concurrency: 4,
                     endpoint: None,
                     region: None,
+                    credential: None,
                 },
                 backend,
             )],
@@ -1340,6 +1361,30 @@ impl RemoteCacheSet {
 
     pub fn is_empty(&self) -> bool {
         self.caches.is_empty()
+    }
+
+    /// The credential cells of the caches that name a credential.
+    #[expect(
+        dead_code,
+        reason = "stage 3 U3a in progress: the pre-lock point calls it next"
+    )]
+    pub(crate) fn credential_cells(
+        &self,
+    ) -> impl Iterator<Item = &Arc<crate::engine::cache_credential::CacheCredentialCell>> {
+        self.caches.iter().filter_map(|c| c.credential.as_ref())
+    }
+
+    /// Where the named cache's credential stands; `None` for a cache that
+    /// names none (or no such cache). What `heph auth explain` reports (D28).
+    pub fn credential_state(
+        &self,
+        cache: &str,
+    ) -> Option<crate::engine::cache_credential::CacheCredentialState> {
+        self.caches
+            .iter()
+            .find(|c| c.def.name == cache)
+            .and_then(|c| c.credential.as_ref())
+            .map(|cell| cell.state())
     }
 
     pub(crate) fn has_writable(&self) -> bool {
@@ -2528,6 +2573,7 @@ mod tests {
             concurrency: DEFAULT_CACHE_CONCURRENCY,
             endpoint: None,
             region: None,
+            credential: None,
         }
     }
 

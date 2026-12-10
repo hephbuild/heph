@@ -162,6 +162,7 @@ fn engine(root: &Path, knobs: &Arc<Knobs>, remote: Option<&Path>) -> anyhow::Res
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             })
             .into_iter()
             .collect(),

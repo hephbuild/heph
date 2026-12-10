@@ -53,6 +53,7 @@ pub fn build_engine_with_remote(root: &std::path::Path, remote_uri: Option<&str>
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             })
             .into_iter()
             .collect(),
