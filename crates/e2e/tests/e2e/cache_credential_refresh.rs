@@ -10,7 +10,8 @@
 //! `(n - 1) / 2` and `n / 2` seconds after the source ran.
 //!
 //! Not here: the helper halves of the lapse, busy and failed-refresh tests
-//! (a helper exits 1 naming the credential) need stage 1's helper socket.
+//! (a helper exits 1 naming the credential) are in `credential_refresh` and
+//! the socket's unit tests (`credential_socket_tests.rs`).
 
 use super::*;
 use heph::engine::LockBackend;
@@ -258,8 +259,8 @@ async fn a_lapse_hands_the_cache_back_to_the_same_request() -> anyhow::Result<()
 
 /// D33: material from the store, no sandbox in this engine; a lapse
 /// mid-upload skips the upload with `lapsed_under_lock`: no command runs, no
-/// tool builds, and the stale material is not sent. (The helper half, a
-/// helper exiting 1 naming the credential, is stage 1's.)
+/// tool builds, and the stale material is not sent. (The helper half is
+/// `credential_refresh::a_helper_refresh_with_no_kept_sandbox_fails_naming_the_credential`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock() -> anyhow::Result<()> {
     let server = KvServer::open()?;
@@ -289,7 +290,7 @@ async fn a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock() -> anyhow::R
 /// D37: a refresh that fails disables the cache once: the source runs once
 /// for every operation that found the material lapsed, in this request and
 /// the next, which skip it as `disabled`. (The helper half, 100 helper calls,
-/// is stage 1's.)
+/// is the socket's unit test of the same name.)
 #[tokio::test]
 async fn a_failed_refresh_is_not_rerun_per_call() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
@@ -382,7 +383,8 @@ async fn a_login_clears_the_remembered_failure() -> anyhow::Result<()> {
 /// D33: a sign-in holds the credential lock; a lapse under a target's lock
 /// waits for it at most the source's `timeout` (here 2s, under D25's 20s),
 /// then skips with `credential_busy`: no command runs, the cache stays
-/// enabled. (The helper half is stage 1's.)
+/// enabled. (The helper half is
+/// `credential_refresh::a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_lock()
 -> anyhow::Result<()> {
