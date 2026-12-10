@@ -9,7 +9,6 @@
 //!
 //! [`SourceDecl::config`]: super::SourceDecl::config
 
-use super::presenters::urlencode;
 use super::source::{env_fields, reads_raw, text_raw_field};
 use anyhow::Context as _;
 use hplugin::credential::Material;
@@ -23,8 +22,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const GHA_OIDC_URL: &str = "ACTIONS_ID_TOKEN_REQUEST_URL";
-const GHA_OIDC_TOKEN: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
 const GENERIC_OIDC_TOKEN: &str = "HEPH_OIDC_TOKEN";
 const GENERIC_OIDC_TOKEN_FILE: &str = "HEPH_OIDC_TOKEN_FILE";
 
@@ -399,7 +396,6 @@ struct Oidc;
 #[derive(Deserialize)]
 struct OidcConfig {
     provider: String,
-    audience: String,
 }
 
 #[async_trait::async_trait]
@@ -420,7 +416,6 @@ impl CredentialSource for Oidc {
         let cfg: OidcConfig = self::config("oidc", config)?;
         let unset = |n: &str| ctx.env(n).is_none();
         let reason = match cfg.provider.as_str() {
-            "github_actions" => unset(GHA_OIDC_URL).then(|| format!("{GHA_OIDC_URL} unset")),
             "generic" => (unset(GENERIC_OIDC_TOKEN) && unset(GENERIC_OIDC_TOKEN_FILE)).then(|| {
                 format!("neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set")
             }),
@@ -435,7 +430,7 @@ impl CredentialSource for Oidc {
         config: &serde_json::Value,
     ) -> anyhow::Result<Acquired> {
         let cfg: OidcConfig = self::config("oidc", config)?;
-        let token = mint_oidc_token(ctx, &cfg.provider, &cfg.audience).await?;
+        let token = mint_oidc_token(ctx, &cfg.provider)?;
         // Minted from the job's environment, so never persisted (D22).
         let env_digest = Some(env_digest([&token]));
         Ok(Acquired::Material(Material {
@@ -446,52 +441,11 @@ impl CredentialSource for Oidc {
     }
 }
 
-/// Mint a workload-identity token from the CI provider's own endpoint.
-async fn mint_oidc_token(
-    ctx: &dyn SourceContext,
-    provider: &str,
-    audience: &str,
-) -> anyhow::Result<String> {
+/// The workload-identity token the CI provider left for heph. GitHub
+/// Actions' minting is the `gh` plugin's `actions_id_token`, an `http`
+/// source (D7, I16).
+fn mint_oidc_token(ctx: &dyn SourceContext, provider: &str) -> anyhow::Result<String> {
     match provider {
-        "github_actions" => {
-            let url = ctx.env(GHA_OIDC_URL).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "{GHA_OIDC_URL} is unset — add `permissions: {{ id-token: write }}` to the job"
-                )
-            })?;
-            let token = ctx.env(GHA_OIDC_TOKEN).ok_or_else(|| {
-                anyhow::anyhow!("{GHA_OIDC_TOKEN} is unset — the OIDC endpoint needs it")
-            })?;
-            let url = if audience.is_empty() {
-                url
-            } else {
-                format!(
-                    "{url}{}audience={}",
-                    if url.contains('?') { "&" } else { "?" },
-                    urlencode(audience)
-                )
-            };
-            let body: String = hcore::blocking::run(move || {
-                let resp = reqwest::blocking::Client::new()
-                    .get(&url)
-                    .bearer_auth(&token)
-                    .send()
-                    .context("call the OIDC endpoint")?;
-                let status = resp.status();
-                let text = resp.text().context("read the OIDC response")?;
-                if !status.is_success() {
-                    anyhow::bail!("the OIDC endpoint answered {status}");
-                }
-                anyhow::Ok(text)
-            })
-            .await?;
-            let doc: serde_json::Value = serde_json::from_str(&body)
-                .context("the OIDC endpoint did not answer with JSON")?;
-            doc.get("value")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("the OIDC response carried no `value`"))
-        }
         // A token some other CI provider already put where heph can find it.
         // Deliberately generic: the alternative is a provider list with no end.
         "generic" => {

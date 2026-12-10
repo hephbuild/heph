@@ -579,7 +579,7 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
         "auth/BUILD",
         r#"target(name = "t", driver = "auth.credential",
        sources = [
-           heph.auth.oidc("github_actions", audience = "x"),
+           heph.auth.oidc("generic", audience = "x"),
            heph.auth.env(["HEPH_BIN_E2E_SURELY_UNSET"]),
        ],
        present = {"env": {"T": "${id_token}"}})"#,
@@ -590,10 +590,12 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
         .expect("run");
     assert!(!out.status.success(), "{}", describe(&out));
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(stdout.contains("oidc(github_actions)"), "{stdout}");
+    // `generic`, not `github_actions`: that one is the `gh` plugin's
+    // `actions_id_token` now (D7), which this workspace does not configure.
+    assert!(stdout.contains("oidc(generic)"), "{stdout}");
     assert!(stdout.contains("skipped:"), "{stdout}");
     assert!(
-        stdout.contains("id-token: write"),
+        stdout.contains("no generic OIDC endpoint is present"),
         "the fix rides on the line that failed: {stdout}"
     );
 }

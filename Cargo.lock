@@ -1927,6 +1927,7 @@ dependencies = [
  "plugin-buildfile",
  "plugin-exec",
  "plugin-gcp",
+ "plugin-gh",
  "plugin-k8s",
  "plugin-oci",
  "plugin-query",

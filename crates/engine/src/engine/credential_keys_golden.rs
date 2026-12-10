@@ -33,11 +33,36 @@ pub(super) fn map(pairs: &[(&str, Value)]) -> Value {
 
 /// `heph.auth.<name>(...)`, as a BUILD file calls it.
 pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> Value {
-    let defs = hbuiltins::plugincredential::functions::definitions();
-    let d = defs
-        .iter()
-        .find(|d| d.name == name)
-        .unwrap_or_else(|| panic!("no function heph.auth.{name}"));
+    call_fn("auth", name, positional, named)
+}
+
+/// `heph.<plugin>.<name>(...)`, from a sealed registry holding `auth`'s
+/// functions and `gh`'s: `heph.auth.oidc("github_actions")` calls
+/// `heph.gh.actions_id_token` through it (D7).
+pub(super) fn call_fn(
+    plugin: &str,
+    name: &str,
+    positional: Vec<Value>,
+    named: &[(&str, Value)],
+) -> Value {
+    let slot = hplugin::function::FunctionSlot::new();
+    let mut registry = hplugin::function::FunctionRegistry::default();
+    registry
+        .insert(
+            "auth",
+            hbuiltins::plugincredential::functions::definitions(Arc::clone(&slot)),
+        )
+        .expect("auth functions");
+    registry
+        .insert("gh", hplugin_gh::credential::functions())
+        .expect("gh functions");
+    let registry = Arc::new(registry);
+    slot.seal(&registry);
+    let f = registry
+        .get(plugin, name)
+        .unwrap_or_else(|| panic!("no function heph.{plugin}.{name}"))
+        .func
+        .clone();
     let args = FnArgs {
         positional,
         named: named
@@ -45,8 +70,7 @@ pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
     };
-    let f = d.func.clone();
-    futures::executor::block_on(async move {
+    let out = futures::executor::block_on(async move {
         f.call(
             &FnCallContext {
                 pkg: "auth",
@@ -56,8 +80,9 @@ pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
         )
         .await
         .and_then(FnOutcome::into_value_only)
-    })
-    .unwrap_or_else(|e| panic!("heph.auth.{name}: {e:#}"))
+    });
+    drop(registry);
+    out.unwrap_or_else(|e| panic!("heph.{plugin}.{name}: {e:#}"))
 }
 
 /// The key the store files a source's material under, for `//auth:cred` in
@@ -178,26 +203,68 @@ fn auth_source_resolution_keys_are_unchanged() {
             "oidc_github_actions",
             call(
                 "oidc",
-                vec![],
-                &[
-                    ("provider", s("github_actions")),
-                    ("audience", s("sts.amazonaws.com")),
-                ],
+                vec![s("github_actions")],
+                &[("audience", s("sts.amazonaws.com"))],
             ),
         ),
         (
             "oidc_generic",
-            call(
-                "oidc",
-                vec![],
-                &[("provider", s("generic")), ("audience", s("aud"))],
-            ),
+            call("oidc", vec![s("generic")], &[("audience", s("aud"))]),
         ),
-        // No provider-less case: `heph.auth.oidc` detects the CI it runs
-        // under at call time, so its key depends on the host by design.
         ("target", s("//auth:minted")),
     ];
     check(cases, GOLDEN_SOURCES);
+}
+
+/// D7, D3: `heph.auth.oidc("github_actions", audience = a)` is
+/// `heph.gh.actions_id_token(audience = a)`, and both are the `heph.auth.http`
+/// source a BUILD file could write by hand: one declaration, one key.
+#[test]
+fn oidc_github_actions_maps_to_the_gh_http_source() {
+    let aud = s("api://a b/$x");
+    let legacy = call(
+        "oidc",
+        vec![s("github_actions")],
+        &[("audience", aud.clone())],
+    );
+    let default = call("oidc", vec![], &[("audience", aud.clone())]);
+    let gh = call_fn("gh", "actions_id_token", vec![], &[("audience", aud)]);
+    let by_hand = call(
+        "http",
+        vec![s(
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api%3A%2F%2Fa%20b%2F%24x",
+        )],
+        &[
+            (
+                "headers",
+                map(&[("Authorization", s("Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"))]),
+            ),
+            ("fields", map(&[("id_token", s("value"))])),
+            ("kind", s("id_token")),
+            ("when", s("env:GITHUB_ACTIONS")),
+            (
+                "hint",
+                s("add `permissions: { id-token: write }` to the job"),
+            ),
+        ],
+    );
+    assert_eq!(legacy, gh);
+    assert_eq!(default, gh);
+    assert_eq!(key_of(&legacy), key_of(&by_hand));
+    assert_eq!(key_of(&gh), key_of(&by_hand));
+}
+
+/// Q1 (b): `heph.gh.present()` is `heph.auth.github()`, so a credential
+/// that switches spelling keeps its key.
+#[test]
+fn gh_present_keys_like_auth_github() {
+    let gh = call_fn("gh", "present", vec![], &[]);
+    let auth = call("github", vec![], &[]);
+    assert_eq!(gh, auth);
+    assert_eq!(
+        key_of(&with_present(exec_source(), gh)),
+        key_of(&with_present(exec_source(), auth))
+    );
 }
 
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
@@ -636,8 +703,16 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
     ("exec_full", "5f861db876f3ad0c"),
     ("exec_env", "810b9ced79eca5ec"),
     ("passthrough", "00ab9c5bb809bf9d"),
-    ("oidc_github_actions", "6f2347c38ce69880"),
-    ("oidc_generic", "5714be054c837ca6"),
+    // Moved once in stage 4 (D7, D21, Q7): `oidc("github_actions")` is now
+    // `heph.gh.actions_id_token`'s `http` source, so its declaration (and so
+    // its key) is the request itself. Was 6f2347c38ce69880. The material is
+    // minted from the job's environment and never stored (D22), so the move
+    // costs nothing beyond the mint every run does anyway.
+    ("oidc_github_actions", "e9e00ce01d424d15"),
+    // Before stage 4 this row passed `provider` by name, which the function
+    // ignores, so it keyed `github_actions` with audience `aud`
+    // (5714be054c837ca6). It now passes it positionally and keys `generic`.
+    ("oidc_generic", "8af5a27e27625a2f"),
     ("target", "f263b37676e3ca98"),
 ];
 

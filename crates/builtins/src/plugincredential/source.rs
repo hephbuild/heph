@@ -230,7 +230,7 @@ fn field_map(v: &Value, what: &str) -> anyhow::Result<FieldMap> {
 pub enum When {
     /// Any CI provider heph can detect.
     Ci,
-    /// One named CI provider (`ci:github_actions`).
+    /// One named CI provider (`ci:gitlab_ci`).
     CiProvider(String),
     /// A terminal is attached, so a human could answer a prompt.
     Interactive,
@@ -584,8 +584,8 @@ impl InlineKind {
 pub const EXEC_DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// The `provider` spellings an `oidc` source accepts; the parser checks against
-/// this list.
-pub(crate) const OIDC_PROVIDERS: &[&str] = &["github_actions", "generic"];
+/// this list. GitHub Actions' minting is the `gh` plugin's (D7, I16).
+pub(crate) const OIDC_PROVIDERS: &[&str] = &["generic"];
 
 impl SourceKind {
     pub fn kind_name(&self) -> &'static str {
@@ -811,9 +811,6 @@ impl SourceDecl {
                 let mut ps: Vec<&str> = paths.values().map(String::as_str).collect();
                 ps.sort_unstable();
                 format!("sign in with the tool that writes {}", ps.join(", "))
-            }
-            SourceKind::Oidc { provider, .. } if provider == "github_actions" => {
-                "add `permissions: { id-token: write }` to the job".to_string()
             }
             SourceKind::Oidc { provider, .. } => {
                 format!("no {provider} OIDC endpoint is present in this environment")
@@ -1084,15 +1081,30 @@ impl SourceDecl {
                 SourceKind::Passthrough { paths, login }
             }
             InlineKind::Oidc => {
+                use super::functions::{LEGACY_FN, LEGACY_PLUGIN, LEGACY_PROVIDER};
                 let provider = m
                     .get("provider")
                     .map(|v| string(v, "provider"))
                     .transpose()?
-                    .unwrap_or_else(|| "github_actions".to_string());
+                    .unwrap_or_default();
+                // D7: GitHub's minting is the `gh` plugin's now. The function
+                // `heph.auth.oidc` maps the legacy name onto it; a hand-written
+                // dict cannot, so it is pointed at the function.
+                if provider.is_empty() || provider == LEGACY_PROVIDER {
+                    anyhow::bail!(
+                        "an inline `oidc` source with provider {LEGACY_PROVIDER:?} (the old \
+                         default) is the `{LEGACY_PLUGIN}` plugin's \
+                         `heph.{LEGACY_PLUGIN}.{LEGACY_FN}`: write \
+                         `heph.auth.oidc({LEGACY_PROVIDER:?})` or \
+                         `heph.{LEGACY_PLUGIN}.{LEGACY_FN}(…)` instead, with the \
+                         `{LEGACY_PLUGIN}` plugin's entry in `plugins:` in `.hephconfig`; an \
+                         inline `oidc` source names `provider = \"generic\"`"
+                    );
+                }
                 if !OIDC_PROVIDERS.contains(&provider.as_str()) {
                     anyhow::bail!(
-                        "unknown oidc `provider` {provider:?} — heph knows `github_actions` and \
-                         `generic` (a token named by variable or file)"
+                        "unknown oidc `provider` {provider:?} — the builtin knows `generic` (a \
+                         token named by variable or file)"
                     );
                 }
                 let audience = m
@@ -2011,6 +2023,54 @@ mod tests {
         }
     }
 
+    /// D7: an inline `oidc` dict cannot reach the `gh` plugin, so the legacy
+    /// provider (and the old default, no provider) is refused, pointing at
+    /// the function and the plugin entry.
+    #[test]
+    fn an_inline_github_actions_oidc_points_at_the_gh_function() {
+        for pairs in [
+            vec![("kind", s("oidc")), ("provider", s("github_actions"))],
+            vec![("kind", s("oidc"))],
+            vec![("kind", s("oidc")), ("audience", s("a"))],
+        ] {
+            let msg = parse_err(&pairs);
+            for want in [
+                "heph.gh.actions_id_token",
+                "heph.auth.oidc(\"github_actions\")",
+                "plugins:",
+                "provider = \"generic\"",
+            ] {
+                assert!(msg.contains(want), "{want:?} missing from: {msg}");
+            }
+        }
+    }
+
+    /// An `http` URL that starts with a host variable is the whole endpoint
+    /// from the host (`heph.gh.actions_id_token`'s): its scheme is checked
+    /// once expanded. A literal start must still be http or https, and a
+    /// `$$` is a literal `$`, not a variable.
+    #[test]
+    fn an_http_url_may_start_with_a_host_variable() {
+        let http = |url: &str| SourceDecl::parse(&map(&[("kind", s("http")), ("url", s(url))]));
+        for ok in [
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=a",
+            "$URL",
+            "https://example.test/$PATH",
+            "http://127.0.0.1:1/t",
+        ] {
+            http(ok).unwrap_or_else(|e| panic!("{ok:?} must parse: {e:#}"));
+        }
+        for bad in [
+            "ftp://example.test/",
+            "$$URL",
+            "example.test/$URL",
+            "",
+            "${URL}",
+        ] {
+            http(bad).expect_err(bad);
+        }
+    }
+
     #[test]
     fn a_product_named_source_kind_is_refused_with_the_reason() {
         let err = SourceDecl::parse(&map(&[("kind", s("vault"))])).expect_err("must fail");
@@ -2079,7 +2139,7 @@ mod tests {
                 login: vec![],
             },
             SourceKind::Oidc {
-                provider: "github_actions".to_string(),
+                provider: "generic".to_string(),
                 audience: "a".to_string(),
             },
             SourceKind::Target {

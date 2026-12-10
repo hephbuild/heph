@@ -72,6 +72,14 @@ fn presenter_plugin_parts(
         .with_functions(functions))
 }
 
+/// The `gh` plugin's credential functions (`heph.gh.*`), which a
+/// [`Workspace`] configures: `heph.auth.oidc("github_actions")` is
+/// `heph.gh.actions_id_token` (D7).
+pub const GH_PLUGIN: &str = "gh";
+pub fn gh_credential_functions(_: &heph::engine::PluginInit) -> Result<PluginParts> {
+    Ok(PluginParts::default().with_functions(hplugin_gh::credential::functions()))
+}
+
 /// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
 /// to a single read+write remote cache at `remote_uri`. Each call gets its own
 /// empty in-memory cache tier, so two calls over one root are two `heph`
@@ -331,6 +339,7 @@ impl Workspace {
                         presenter_plugin_parts(name, presenters, functions)
                     })
                 });
+        let builder = builder.with_plugin(GH_PLUGIN, gh_credential_functions);
         let builder = if let Some(p) = p {
             builder.with_parallelism(p)
         } else {
@@ -429,6 +438,9 @@ impl Workspace {
                 })
                 .with_context(|| format!("reopen: register the {name} presenters"))?;
         }
+        engine
+            .register_plugin(GH_PLUGIN, gh_credential_functions)
+            .context("reopen: register the gh credential functions")?;
         let engine = Arc::new(engine);
         engine.install_exec_runner_host();
         Ok(engine)

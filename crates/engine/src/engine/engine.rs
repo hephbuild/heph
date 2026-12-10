@@ -1142,10 +1142,14 @@ impl Engine {
         })?;
         // `auth.credential` plus the `heph.auth.*` functions — no provider: the
         // functions are the plugin's, so nothing has to stand in for one.
-        engine.register_plugin("auth", |_| {
+        // `heph.auth.oidc("github_actions")` calls `heph.gh.actions_id_token`
+        // through the slot (D7).
+        engine.register_plugin("auth", |init| {
             Ok(PluginParts::default()
                 .with_driver(Box::new(hbuiltins::plugincredential::Driver))
-                .with_functions(hbuiltins::plugincredential::functions::definitions())
+                .with_functions(hbuiltins::plugincredential::functions::definitions(
+                    Arc::clone(&init.functions),
+                ))
                 .with_presenters(hbuiltins::plugincredential::presenters::presenters())
                 .with_sources(hbuiltins::plugincredential::sources::sources()))
         })?;

@@ -26,11 +26,12 @@
 //! the set is small and known, and a hand-typed one fails silently inside somebody
 //! else's SDK. That asymmetry is the whole rule.
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use hplugin::credential::source::MaterialKind;
-use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionSlot, PluginFn, PluginFnDef};
 use hplugin::htspec::FromSpecValue;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -355,7 +356,110 @@ fn present_def(
 // The functions
 // ---------------------------------------------------------------------------
 
-pub fn definitions() -> Vec<PluginFnDef> {
+/// `heph.auth.oidc`'s legacy provider name, kept so a declaration written
+/// before GitHub's minting moved into the `gh` plugin still parses (D7).
+pub(super) const LEGACY_PROVIDER: &str = "github_actions";
+
+/// Where [`LEGACY_PROVIDER`] now lives: `heph.gh.actions_id_token`.
+pub(super) const LEGACY_PLUGIN: &str = "gh";
+pub(super) const LEGACY_FN: &str = "actions_id_token";
+
+/// `heph.auth.oidc`. `generic` is the builtin `oidc` source.
+/// `github_actions` (also the default) is the `gh` plugin's
+/// `heph.gh.actions_id_token`, called through the engine's function
+/// registry with the same arguments (D7): the `auth` plugin names no GitHub
+/// endpoint itself (I16), and a workspace without the `gh` plugin is told
+/// which entry to add.
+struct Oidc {
+    functions: Arc<FunctionSlot>,
+}
+
+#[async_trait]
+impl PluginFn for Oidc {
+    async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
+        let provider = match args.positional.first() {
+            Some(Value::String(p)) if !p.is_empty() => p.clone(),
+            _ => LEGACY_PROVIDER.to_string(),
+        };
+        if provider != LEGACY_PROVIDER {
+            let mut out = HashMap::from([
+                ("kind".to_string(), s("oidc")),
+                ("provider".to_string(), s(provider)),
+            ]);
+            if let Some(a) = opt_str(&args, "audience") {
+                out.insert("audience".to_string(), s(a));
+            }
+            apply_common(&mut out, &args);
+            return Ok(Value::Map(out).into());
+        }
+        let registry = self.functions.get()?;
+        let Some(target) = registry.get(LEGACY_PLUGIN, LEGACY_FN) else {
+            anyhow::bail!(
+                "heph.auth.oidc({LEGACY_PROVIDER:?}) is the `{LEGACY_PLUGIN}` plugin's \
+                 `heph.{LEGACY_PLUGIN}.{LEGACY_FN}`, and this workspace does not configure the \
+                 `{LEGACY_PLUGIN}` plugin: add its entry (`path:` or `url:` of its manifest) to \
+                 `plugins:` in `.hephconfig`"
+            );
+        };
+        let named = ["audience", "when", "credentials", "present", "hint"]
+            .into_iter()
+            .filter_map(|k| {
+                args.named
+                    .get(k)
+                    .filter(|v| !matches!(v, Value::Null()))
+                    .map(|v| (k.to_string(), v.clone()))
+            })
+            .collect();
+        let func = Arc::clone(&target.func);
+        drop(registry);
+        func.call(
+            ctx,
+            FnArgs {
+                positional: Vec::new(),
+                named,
+            },
+        )
+        .await
+        .with_context(|| {
+            format!("heph.auth.oidc({LEGACY_PROVIDER:?}) calling heph.{LEGACY_PLUGIN}.{LEGACY_FN}")
+        })
+    }
+}
+
+fn oidc_def(functions: Arc<FunctionSlot>) -> PluginFnDef {
+    let mut named = vec![Param::optional(
+        "audience",
+        ParamType::String,
+        Value::Null(),
+    )];
+    named.extend(common_source_params());
+    named.sort_by_key(|p| p.name);
+    PluginFnDef {
+        name: "oidc".to_string(),
+        signature: FnSignature {
+            // `""` is listed because the body takes it for the default — the
+            // schema says what the call accepts, not only what is documented.
+            positional: vec![Param::optional(
+                "provider",
+                ParamType::one_of([LEGACY_PROVIDER, "generic", ""]),
+                s(LEGACY_PROVIDER),
+            )],
+            named,
+            variadic: None,
+            returns: source_ty(),
+        },
+        doc: "A source minting a workload-identity token from the CI provider heph \
+              detects. Probes that the provider is present — on a laptop that probe \
+              fails cleanly, which is what lets this sit above the vendor-CLI source in \
+              a chain that serves both. Yields `${id_token}`. `provider` is `generic` \
+              or `github_actions`; `github_actions` (the default) is the `gh` plugin's \
+              `heph.gh.actions_id_token`, so the workspace must configure that plugin."
+            .to_string(),
+        func: Arc::new(Oidc { functions }),
+    }
+}
+
+pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
     vec![
         // ---- field values ----
         def(
@@ -561,41 +665,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Ok(Value::Map(out))
             },
         ),
-        source_def(
-            "oidc",
-            // `""` is listed because the body takes it for the default — the
-            // schema says what the call accepts, not only what is documented.
-            vec![Param::optional(
-                "provider",
-                ParamType::union(vec![oidc_provider_ty(), ParamType::literal("")]),
-                s("github_actions"),
-            )],
-            vec![Param::optional(
-                "audience",
-                ParamType::String,
-                Value::Null(),
-            )],
-            "A source minting a workload-identity token from the CI provider heph \
-             detects. Probes that the provider is present — on a laptop that probe \
-             fails cleanly, which is what lets this sit above the vendor-CLI source in \
-             a chain that serves both. Yields `${id_token}`. `provider` is \
-             `github_actions` or `generic`.",
-            |args| {
-                let provider = match args.positional.first() {
-                    Some(Value::String(p)) if !p.is_empty() => p.clone(),
-                    _ => "github_actions".to_string(),
-                };
-                let mut out = HashMap::from([
-                    ("kind".to_string(), s("oidc")),
-                    ("provider".to_string(), s(provider)),
-                ]);
-                if let Some(a) = opt_str(args, "audience") {
-                    out.insert("audience".to_string(), s(a));
-                }
-                apply_common(&mut out, args);
-                Ok(Value::Map(out))
-            },
-        ),
+        oidc_def(functions),
         source_def(
             "http",
             vec![Param::required("url", ParamType::String)],
@@ -1001,12 +1071,78 @@ mod tests {
     /// One case: the function name, its positionals, and its named arguments.
     type Case = (&'static str, Vec<Value>, Vec<(&'static str, Value)>);
 
+    /// Stands in for `heph.gh.actions_id_token`: an http source whose URL
+    /// carries the named arguments it was given, sorted, so a test sees what
+    /// `oidc("github_actions")` forwarded.
+    struct StubIdToken;
+
+    #[async_trait]
+    impl PluginFn for StubIdToken {
+        async fn call(&self, _: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
+            let mut seen: Vec<String> = args
+                .named
+                .iter()
+                .map(|(k, v)| match v {
+                    Value::String(v) => format!("{k}={v}"),
+                    _ => k.clone(),
+                })
+                .collect();
+            seen.sort();
+            assert!(args.positional.is_empty(), "forwarded positionals");
+            Ok(Value::Map(HashMap::from([
+                ("kind".to_string(), s("http")),
+                ("url".to_string(), s(&format!("$U&{}", seen.join("&")))),
+                ("yields".to_string(), s("id_token")),
+            ]))
+            .into())
+        }
+    }
+
+    /// `auth`'s functions in a sealed registry, with the stub as
+    /// `heph.gh.actions_id_token` when `with_gh`.
+    fn registry(with_gh: bool) -> (Arc<hplugin::function::FunctionRegistry>, Arc<FunctionSlot>) {
+        let slot = FunctionSlot::new();
+        let mut reg = hplugin::function::FunctionRegistry::default();
+        reg.insert("auth", definitions(Arc::clone(&slot)))
+            .expect("auth");
+        if with_gh {
+            reg.insert(
+                LEGACY_PLUGIN,
+                vec![PluginFnDef {
+                    name: LEGACY_FN.to_string(),
+                    signature: FnSignature {
+                        positional: vec![],
+                        named: vec![],
+                        variadic: None,
+                        returns: source_ty(),
+                    },
+                    doc: String::new(),
+                    func: Arc::new(StubIdToken),
+                }],
+            )
+            .expect("gh");
+        }
+        let reg = Arc::new(reg);
+        slot.seal(&reg);
+        (reg, slot)
+    }
+
     fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> anyhow::Result<Value> {
-        let defs = definitions();
-        let d = defs
-            .iter()
-            .find(|d| d.name == name)
-            .ok_or_else(|| anyhow::anyhow!("no such function {name}"))?;
+        call_in(true, name, positional, named)
+    }
+
+    fn call_in(
+        with_gh: bool,
+        name: &str,
+        positional: Vec<Value>,
+        named: &[(&str, Value)],
+    ) -> anyhow::Result<Value> {
+        let (reg, _slot) = registry(with_gh);
+        let f = reg
+            .get("auth", name)
+            .ok_or_else(|| anyhow::anyhow!("no such function {name}"))?
+            .func
+            .clone();
         let args = FnArgs {
             positional,
             named: named
@@ -1014,7 +1150,6 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
         };
-        let f = d.func.clone();
         futures::executor::block_on(async move {
             f.call(
                 &FnCallContext {
@@ -1196,7 +1331,7 @@ mod tests {
         );
         assert_eq!(
             field_ty(&source, "provider"),
-            ParamType::one_of(["github_actions", "generic"])
+            ParamType::one_of(["generic"])
         );
         // A dialect name or the dict: the names splice into the union flat,
         // the dict is its last member.
@@ -1208,7 +1343,7 @@ mod tests {
         let dict = members.last().expect("helper has members");
         assert_eq!(field_ty(dict, "dialect"), dialects);
 
-        let defs = definitions();
+        let defs = definitions(FunctionSlot::new());
         let oidc = defs.iter().find(|d| d.name == "oidc").expect("oidc");
         let provider = &oidc.signature.positional[0].ty;
         for ok in ["github_actions", "generic", ""] {
@@ -1216,6 +1351,61 @@ mod tests {
             call("oidc", vec![s(ok)], &[]).unwrap_or_else(|e| panic!("{ok:?}: {e:#}"));
         }
         assert!(!provider.matches(&s("github")));
+    }
+
+    /// D7: `oidc("github_actions")`, and the default, is the `gh` plugin's
+    /// `actions_id_token`, called with every non-null named argument and no
+    /// positional. `generic` stays the builtin `oidc` source.
+    #[test]
+    fn oidc_github_actions_calls_the_gh_function_with_its_arguments() {
+        let want = s("$U&audience=sts.amazonaws.com&hint=h&when=ci");
+        for provider in [vec![s("github_actions")], vec![s("")], vec![]] {
+            let got = call(
+                "oidc",
+                provider.clone(),
+                &[
+                    ("audience", s("sts.amazonaws.com")),
+                    ("when", s("ci")),
+                    ("hint", s("h")),
+                    ("credentials", Value::Null()),
+                ],
+            )
+            .expect("call");
+            let Value::Map(m) = got else {
+                panic!("not a dict: {got:?}");
+            };
+            assert_eq!(m.get("kind"), Some(&s("http")), "{provider:?}");
+            assert_eq!(m.get("url"), Some(&want), "{provider:?}");
+        }
+        let generic = call("oidc", vec![s("generic")], &[("audience", s("a"))]).expect("generic");
+        assert_eq!(
+            generic,
+            Value::Map(HashMap::from([
+                ("kind".to_string(), s("oidc")),
+                ("provider".to_string(), s("generic")),
+                ("audience".to_string(), s("a")),
+            ]))
+        );
+    }
+
+    /// D7: without the `gh` plugin the legacy name fails at the call, naming
+    /// the function it is and the `.hephconfig` entry that supplies it.
+    /// `generic` needs no plugin.
+    #[test]
+    fn oidc_github_actions_without_the_gh_plugin_names_the_entry_to_add() {
+        for provider in [vec![s("github_actions")], vec![]] {
+            let err = call_in(false, "oidc", provider, &[]).expect_err("refused");
+            let msg = format!("{err:#}");
+            for want in [
+                "heph.gh.actions_id_token",
+                "`gh` plugin",
+                "plugins:",
+                ".hephconfig",
+            ] {
+                assert!(msg.contains(want), "{want:?} missing from: {msg}");
+            }
+        }
+        call_in(false, "oidc", vec![s("generic")], &[]).expect("generic needs no plugin");
     }
 
     /// Hand-written source dicts in each shape the parser takes match the
@@ -1636,7 +1826,7 @@ mod tests {
 
     #[test]
     fn there_is_no_source_preset_for_any_product() {
-        let names: Vec<&str> = definitions()
+        let names: Vec<&str> = definitions(FunctionSlot::new())
             .iter()
             .map(|d| d.name.clone())
             .map(|n| Box::leak(n.into_boxed_str()) as &str)
@@ -1652,7 +1842,7 @@ mod tests {
 
     #[test]
     fn every_function_is_documented() {
-        for d in definitions() {
+        for d in definitions(FunctionSlot::new()) {
             assert!(!d.doc.is_empty(), "heph.auth.{} has no doc", d.name);
         }
     }

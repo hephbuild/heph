@@ -112,13 +112,14 @@ aws = target(
     name    = "aws",
     driver  = "auth.credential",
     sources = [
-        # CI. Probe: the runner's OIDC endpoint is in the environment. heph mints
-        # the token and writes it to a file; the AWS SDK performs the exchange
-        # itself and re-reads that file on every refresh, so heph contains no AWS
-        # code at all — not even the exchange.
-        heph.auth.oidc("github_actions", audience = "sts.amazonaws.com",
-                       present = heph.auth.aws_web_identity(
-                           role = "arn:aws:iam::123456789012:role/deployer")),
+        # CI. Applies inside GitHub Actions, where the job's OIDC endpoint is in
+        # the environment. heph mints the token and writes it to a file; the AWS
+        # SDK performs the exchange itself and re-reads that file on every
+        # refresh, so heph contains no AWS code at all — not even the exchange.
+        # A `gh` plugin function: the workspace lists `gh` in `plugins:`.
+        heph.gh.actions_id_token(audience = "sts.amazonaws.com",
+                                 present = heph.auth.aws_web_identity(
+                                     role = "arn:aws:iam::123456789012:role/deployer")),
 
         # Laptop. Probe: `aws` is on PATH. Login: the vendor's own SSO flow,
         # which is where Okta actually happens.
@@ -174,10 +175,10 @@ ecr = target(
     name    = "ecr",
     driver  = "auth.credential",
     sources = [
-        heph.auth.oidc("github_actions", audience = "sts.amazonaws.com",
-                       present = heph.auth.aws_web_identity(
-                           role = "arn:aws:iam::111111111111:role/ecr-push",
-                           profile = "ecr")),
+        heph.gh.actions_id_token(audience = "sts.amazonaws.com",
+                                 present = heph.auth.aws_web_identity(
+                                     role = "arn:aws:iam::111111111111:role/ecr-push",
+                                     profile = "ecr")),
         # The repository commits tools/aws/config: an `sso-session` block and
         # one profile per account. Nobody writes profiles into ~/.aws, and the
         # SSO session cache under ~/.aws/sso/cache is the CLI's own, shared.
@@ -256,7 +257,7 @@ have, which is precisely the class of accident this feature exists to prevent.
 | `file` | path exists | read raw, or pick fields out of JSON | — |
 | `exec` | program resolves (inside `runner`), or, with `tools`, every tool's def resolves | run argv with its `env`; parse stdout through a field map | a *list* of argvs, with the same `env` (and `tools`) |
 | `passthrough` | host paths exist | expose them in place | optional |
-| `oidc` | the named CI provider is detected | mint a token for `audience` | — |
+| `oidc` | `generic`: `HEPH_OIDC_TOKEN` or `HEPH_OIDC_TOKEN_FILE` is set | read the token the CI left there | — |
 | `http` | every `$NAME` its request reads is set; with `probe = "connect"`, also a TCP connect within 5s | one `GET`; parse the body as `exec` parses stdout | — |
 | `socket` | every `$NAME` is set and the path is a Unix socket | one HTTP request over the socket; parse the body likewise | — |
 | *an address* | selected by `when` | build it, or delegate to it | delegates |
@@ -748,7 +749,7 @@ A helper runs **inside the target's sandbox**, where the environment is cleared,
 `PATH` is the sandbox's, and there is no `HOME`. A callback that re-walked the
 chain would therefore probe a different environment and could pick a *different
 source* — on a GitHub Actions runner, concretely: the host wins on
-`oidc(github_actions)`, the callback finds no OIDC endpoint, falls through to
+`heph.gh.actions_id_token`'s request, the callback finds no OIDC endpoint, falls through to
 `exec(aws)`, and the build runs against whatever ambient identity the runner
 happened to have. That is the exact accident the chain exists to prevent, arriving
 by the back door.
@@ -879,10 +880,45 @@ or string names a kind, a dialect or a vendor, outside a short allowlist that
 gives each entry's reason.
 
 **Sources.** `auth` registers the generic kinds as `auth.env`, `auth.file`,
-`auth.exec`, `auth.passthrough`, `auth.oidc`, `auth.http` and `auth.socket`. Minting a CI OIDC token is
-`auth.oidc`'s, not the engine's. The BUILD surface is unchanged:
-`heph.auth.exec(...)` is still how a source is written, and a source's
-resolution key keeps its bytes (a golden test pins every kind and preset).
+`auth.exec`, `auth.passthrough`, `auth.oidc` (`generic` only), `auth.http`
+and `auth.socket`. It names no vendor's endpoint or environment:
+`auth_plugin_names_no_vendor_source_namespace` in the same gate file fails on
+one. A vendor's source is a function of the vendor's plugin that expands to
+these. The BUILD surface is unchanged: `heph.auth.exec(...)` is still how a
+source is written, and a source's resolution key keeps its bytes (a golden
+test pins every kind and preset), except `heph.auth.oidc("github_actions")`'s,
+which moved once (below).
+
+**GitHub's functions** are the `gh` plugin's (`heph-gh-plugin`), pure, and
+each returns the same dict as the `heph.auth.*` source it stands for, so it
+keys like the hand-written one:
+
+| Function | Expands to | Yields | Applies |
+|---|---|---|---|
+| `heph.gh.cli_token(tool, bin = "gh", hostname = None)` | `heph.auth.exec([bin, "auth", "token"], tools = [tool])`, `login` `gh auth login` | `bearer`, no expiry: never written to disk | wherever `bin` runs |
+| `heph.gh.job_token()` | `heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")` | `bearer` | `when = "env:GITHUB_ACTIONS"` |
+| `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"})` | `id_token`, read from the job's environment: never written to disk | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
+| `heph.gh.present(hosts = "github.com")` | `heph.auth.github(hosts)`: `GH_TOKEN` and the `git` helper | — | — |
+
+Each source function takes `when`, `credentials`, `present` and `hint` like
+the `heph.auth.*` constructors; a given `when` or `hint` replaces the default.
+
+`heph.auth.oidc("github_actions", …)`, and `heph.auth.oidc(…)` with no
+provider, is `heph.gh.actions_id_token(…)`: the function calls it through the
+function registry with the same arguments. Without the `gh` plugin it fails
+at BUILD evaluation:
+
+```
+heph.auth.oidc("github_actions") is the `gh` plugin's `heph.gh.actions_id_token`, and this
+workspace does not configure the `gh` plugin: add its entry (`path:` or `url:` of its
+manifest) to `plugins:` in `.hephconfig`
+```
+
+A hand-written `{"kind": "oidc"}` dict cannot reach a plugin, so one naming
+`github_actions`, or no provider, is refused at parse and pointed at the
+function. The mapping moved that source's resolution key once: it is the
+`http` request's now. The token was minted from the job's environment and
+never stored, so nothing re-acquires that was not already minted every run.
 
 **Presenters.** Each wire format belongs to the plugin that owns the format:
 
@@ -898,7 +934,8 @@ resolution key keeps its bytes (a golden test pins every kind and preset).
 
 `heph.auth.github` stays `auth`'s (a `GH_TOKEN` template plus `auth.git`): its
 presentation is part of its source's resolution key, so routing it elsewhere
-would move every key it made.
+would move every key it made. `heph.gh.present()` returns the same
+presentation, so the two spellings key alike.
 
 **A presentation needs its plugin configured.** The host does not link the
 vendor presenters. `aws`, `gcp` and `k8s` ship as cdylibs of their own
