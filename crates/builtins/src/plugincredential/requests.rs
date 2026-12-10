@@ -119,15 +119,18 @@ fn check_header_names(headers: &BTreeMap<String, String>, kind: &str) -> anyhow:
 }
 
 /// Parse-time checks on an `http` source: the templates are well formed,
-/// the header names are names, and the URL (with each `$NAME` standing in)
-/// is http or https.
+/// the header names are names, and a URL that starts with a literal is
+/// http or https. One that starts with a `$NAME` (the whole endpoint comes
+/// from the host, as GitHub Actions' token URL does) is checked once
+/// expanded, at acquire (`Http::url`).
 pub(crate) fn check_http(url: &str, headers: &BTreeMap<String, String>) -> anyhow::Result<()> {
     let mut vars = BTreeSet::new();
     for t in templates(url, headers, None) {
         vars_of(t, &mut vars).context("an `http` source's request")?;
     }
     check_header_names(headers, "http")?;
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let from_host = url.starts_with('$') && !url.starts_with("$$");
+    if !from_host && !(url.starts_with("http://") || url.starts_with("https://")) {
         anyhow::bail!("an `http` source's `url` must start with http:// or https://, got {url:?}");
     }
     Ok(())
