@@ -33,7 +33,12 @@ impl HelperHost for FakeHost {
         Ok(format!("answer:{token}:{}", req.stdin).into_bytes())
     }
 
-    async fn refresh(&self, _credential: &Addr, _source_index: usize) -> anyhow::Result<Material> {
+    async fn refresh(
+        &self,
+        _credential: &Addr,
+        _source_index: usize,
+        _chain: &Chain,
+    ) -> anyhow::Result<Material> {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
         self.refreshing.notify_one();
         if let Some(gate) = &self.gate {
@@ -79,6 +84,7 @@ fn entry(component: &str, cell: Arc<CredentialCell>, held: Material) -> NewEntry
         component: component.to_string(),
         config: serde_json::Value::Null,
         cell,
+        chain: Chain::root(),
         acquired: acquired(held),
     }
 }

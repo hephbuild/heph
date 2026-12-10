@@ -999,7 +999,26 @@ impl Engine {
             }
             .into());
         };
-        let index = step.index;
+        self.acquire_source(rs, addr, def, step.index, &step.label, chain)
+            .await
+    }
+
+    /// Acquire from the source at `index` in `def`'s chain, under `chain`.
+    ///
+    /// What a chain walk's winner and a helper refresh share, so the two key
+    /// the material alike and give it the declared `ttl` alike: the source's
+    /// own credentials first, whose keys make this one's identity-specific;
+    /// then the store; then the source itself under the cross-process lock,
+    /// checked for its kind, bounded by `ttl` and stored.
+    async fn acquire_source(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        def: &CredentialDef,
+        index: usize,
+        label: &str,
+        chain: &Chain,
+    ) -> anyhow::Result<Acquired> {
         let source = def.sources.get(index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
         })?;
@@ -1021,7 +1040,7 @@ impl Engine {
                     if e.is::<CredentialLoop>() {
                         e
                     } else {
-                        e.context(format!("{addr} source {} needs {cred_addr}", step.label))
+                        e.context(format!("{addr} source {label} needs {cred_addr}"))
                     }
                 })?;
             inner = inner.with_key(got.key);
@@ -1030,7 +1049,7 @@ impl Engine {
         let key = crate::engine::credential_store::resolution_key(
             &addr.format(),
             &source_config_key(source, &self.cfg.root)
-                .with_context(|| format!("credential {addr} via {}", step.label))?,
+                .with_context(|| format!("credential {addr} via {label}"))?,
             inner.keys(),
         );
 
@@ -1085,7 +1104,7 @@ impl Engine {
                     && hcore::hmemoizer::downcast_chain_ref::<CommandFailedError>(&e).is_some();
                 e.context(AcquireFailed {
                     addr: addr.clone(),
-                    source: step.label.clone(),
+                    source: label.to_owned(),
                     sign_in,
                 })
             })?;
@@ -1131,12 +1150,12 @@ impl Engine {
             }
         }
         store
-            .put(&key, &addr.format(), &step.label, &material, acquired_at)
+            .put(&key, &addr.format(), label, &material, acquired_at)
             .with_context(|| format!("cache credential {addr}"))?;
 
         Ok(Acquired {
             material,
-            source: step.label.clone(),
+            source: label.to_owned(),
             source_index: index,
             acquired_at,
             key,
@@ -1152,11 +1171,18 @@ impl Engine {
     /// fails saying why it cannot — never silently from another. It runs in the
     /// main heph process, in the host's environment, never in the target's
     /// sandbox.
+    ///
+    /// Otherwise it is that source's acquire, under the `chain` the presented
+    /// material was acquired under: the same key, the source's own credentials
+    /// folded in, so it reads and writes the store entry the first acquire
+    /// did; the same `ttl` for material that reports no expiry; the same
+    /// cross-process lock (unbounded until D33 bounds it).
     pub async fn refresh_credential_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         source_index: usize,
+        chain: &Chain,
     ) -> anyhow::Result<Material> {
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
         let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
@@ -1177,20 +1203,14 @@ impl Engine {
                 source.label()
             );
         }
-        let key = crate::engine::credential_store::resolution_key(
-            &addr.format(),
-            &source_config_key(source, &self.cfg.root)?,
-            &[],
-        );
-        let material = self
-            .acquire_from(rs, addr, source, &key, &Chain::root())
+        // The E2 check included: a source that now yields what the presenter
+        // cannot read is refused here rather than handed to the helper.
+        let label = source.label();
+        let acquired = self
+            .acquire_source(rs, addr, &def, source_index, &label, chain)
             .await
-            .with_context(|| format!("refresh credential {addr} via {}", source.label()))?;
-        // The same E2 check the chain makes: a refresh is an acquire, and a
-        // source that now yields what the presenter cannot read is refused
-        // here rather than handed to the helper.
-        self.check_acquired_kind(addr, &def, source_index, source, &material, &key)?;
-        Ok(material)
+            .with_context(|| format!("refresh credential {addr} via {label}"))?;
+        Ok(acquired.material)
     }
 
     /// Run one sign-in command, in the environment its source runs in.
@@ -2030,6 +2050,7 @@ impl Engine {
                     component: call.component.to_string(),
                     config: call.config.clone(),
                     cell: self.credential_cache.cell(&credential, slot.chain.keys()),
+                    chain: slot.chain.clone(),
                     acquired: acquired.clone(),
                 });
                 Some(HelperCall {
@@ -2245,9 +2266,14 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
         self.engine.presenter(component)?.respond(req)
     }
 
-    async fn refresh(&self, credential: &Addr, source_index: usize) -> anyhow::Result<Material> {
+    async fn refresh(
+        &self,
+        credential: &Addr,
+        source_index: usize,
+        chain: &Chain,
+    ) -> anyhow::Result<Material> {
         self.engine
-            .refresh_credential_source(&self.rs, credential, source_index)
+            .refresh_credential_source(&self.rs, credential, source_index, chain)
             .await
     }
 }

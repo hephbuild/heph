@@ -233,8 +233,12 @@ async fn a_helper_refresh_checks_the_kind() -> anyhow::Result<()> {
     let ws = target_source_workspace();
     let res = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        ws.engine
-            .refresh_credential_source(&ws.engine.new_state(), &parse_addr(CRED)?, 0),
+        ws.engine.refresh_credential_source(
+            &ws.engine.new_state(),
+            &parse_addr(CRED)?,
+            0,
+            &Chain::root(),
+        ),
     )
     .await?;
     let Err(e) = res else {
