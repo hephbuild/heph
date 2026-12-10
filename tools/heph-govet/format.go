@@ -217,8 +217,9 @@ func formatBytes(filename string, src []byte, enabled []string, fc formattersCon
 		for _, r := range fc.Settings.Gofmt.RewriteRules {
 			rules = append(rules, golangcigofmt.RewriteRule{Pattern: r.Pattern, Replacement: r.Replacement})
 		}
+		simplify := fc.Settings.Gofmt.Simplify
 		res, err := golangcigofmt.Source(filename, out, golangcigofmt.Options{
-			NeedSimplify: fc.Settings.Gofmt.Simplify,
+			NeedSimplify: simplify == nil || *simplify,
 			RewriteRules: rules,
 		})
 		if err != nil {

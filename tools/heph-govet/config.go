@@ -109,7 +109,8 @@ type formattersConfig struct {
 	} `yaml:"exclusions"`
 	Settings struct {
 		Gofmt struct {
-			Simplify     bool `yaml:"simplify"`
+			// Simplify is gofmt's -s. Unset means true, golangci's default.
+			Simplify     *bool `yaml:"simplify"`
 			RewriteRules []struct {
 				Pattern     string `yaml:"pattern"`
 				Replacement string `yaml:"replacement"`

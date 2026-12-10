@@ -144,25 +144,28 @@ func TestFormatBytesGofmtReformats(t *testing.T) {
 	}
 }
 
+// gofmt's -s is on unless the config turns it off: golangci's default for
+// `formatters.settings.gofmt.simplify` is true.
 func TestFormatBytesGofmtSimplify(t *testing.T) {
 	// `s[a:len(s)]` simplifies to `s[a:]` only under -s.
 	src := []byte("package p\n\nfunc f(s []int, a int) []int { return s[a:len(s)] }\n")
-	plain, err := formatBytes("f.go", src, []string{"gofmt"}, formattersConfig{})
-	if err != nil {
-		t.Fatalf("plain: %v", err)
-	}
-	if !bytes.Contains(plain, []byte("s[a:len(s)]")) {
-		t.Fatalf("without simplify the slice expr should be untouched: %s", plain)
-	}
-
-	var fc formattersConfig
-	fc.Settings.Gofmt.Simplify = true
-	simplified, err := formatBytes("f.go", src, []string{"gofmt"}, fc)
+	simplified, err := formatBytes("f.go", src, []string{"gofmt"}, formattersConfig{})
 	if err != nil {
 		t.Fatalf("simplify: %v", err)
 	}
 	if !bytes.Contains(simplified, []byte("s[a:]")) {
-		t.Fatalf("simplify should rewrite s[a:len(s)] -> s[a:]: %s", simplified)
+		t.Fatalf("simplify is the default, and rewrites s[a:len(s)] -> s[a:]: %s", simplified)
+	}
+
+	var fc formattersConfig
+	off := false
+	fc.Settings.Gofmt.Simplify = &off
+	plain, err := formatBytes("f.go", src, []string{"gofmt"}, fc)
+	if err != nil {
+		t.Fatalf("plain: %v", err)
+	}
+	if !bytes.Contains(plain, []byte("s[a:len(s)]")) {
+		t.Fatalf("with simplify: false the slice expr should be untouched: %s", plain)
 	}
 }
 
