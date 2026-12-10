@@ -40,6 +40,7 @@ mod credential_kinds;
 mod credential_presenter;
 mod credential_refresh;
 mod credential_store_sweep;
+mod credential_tools;
 mod credential_walk;
 mod cycles;
 mod decl_site_hashin;

@@ -801,6 +801,13 @@ pub struct RequestStateData {
     /// write-back guard and the fixpoint registration ride inside it, for the same
     /// reason: one write, one guard, one fixpoint.
     pub(crate) mem_codegen_tree: Memoizer<AddrKey, Result<(), ArcErr>>,
+    /// Single-flights a credential's first fetch sandbox within the request
+    /// (D34), keyed by the credential's address and its source's config key:
+    /// concurrent first fetches build the tools and stage them once, on edges
+    /// in this request's DepDag. The value is the sandbox the engine kept,
+    /// which another request may have installed first.
+    pub(crate) mem_credential_sandbox:
+        Memoizer<String, Result<Arc<crate::engine::credential_sandbox::KeptSandbox>, ArcErr>>,
     /// Single-flights the lazy pull of one remote blob, keyed by
     /// `(addr, hashin, blob name)`. Two `outputs` cells of the same addr both need
     /// its support files, so without this they would download and write the same
@@ -2732,6 +2739,10 @@ impl Engine {
             mem_execute_cache: Memoizer::with_tag_task("execute_cache", self.runtime.clone()),
             mem_locked_result: Memoizer::with_tag_task("locked_result", self.runtime.clone()),
             mem_codegen_tree: Memoizer::with_tag_task("codegen_tree", self.runtime.clone()),
+            mem_credential_sandbox: Memoizer::with_tag_task(
+                "credential_sandbox",
+                self.runtime.clone(),
+            ),
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),

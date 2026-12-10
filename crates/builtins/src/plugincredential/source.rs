@@ -368,6 +368,15 @@ impl SourceDecl {
         }
     }
 
+    /// The targets its command runs from (`tools`), as declared: empty for a
+    /// source whose command is looked up on the host's PATH or its runner's.
+    pub fn tools(&self) -> &[String] {
+        match &self.kind {
+            SourceKind::Exec { tools, .. } => tools,
+            _ => &[],
+        }
+    }
+
     /// The sign-in argvs `heph auth login` runs for it.
     pub fn login(&self) -> &[Vec<String>] {
         match &self.kind {

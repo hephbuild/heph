@@ -16,14 +16,6 @@
 //! second Ctrl-C skips that, so the next engine's start sweeps the directories
 //! of dead pids ([`sweep_dead_fetch_sandboxes`]); the kernel already dropped
 //! their flocks.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "stage 2 lands in parts: the fetch flow that calls this (unit A3) is the next \
-                  commit of this layer, which removes this attribute"
-    )
-)]
 
 use crate::engine::result::EResult;
 use anyhow::Context as _;
@@ -75,16 +67,19 @@ pub(crate) struct KeptSandbox {
 
 impl KeptSandbox {
     /// The sandbox directory.
+    #[cfg(test)]
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// `<dir>/bin`, the directory prepended to the command's `PATH`.
+    #[cfg(test)]
     pub(crate) fn bin(&self) -> &Path {
         &self.bin
     }
 
     /// The tools' addresses, in declaration order.
+    #[cfg(test)]
     pub(crate) fn tools(&self) -> &[String] {
         &self.tools
     }
