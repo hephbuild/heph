@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::present::Dialect;
-use super::source::{InlineKind, OIDC_PROVIDERS};
+use super::source::{InlineKind, LITERAL_KEY, OIDC_PROVIDERS};
 
 // ---------------------------------------------------------------------------
 // Signature helpers
@@ -49,6 +49,16 @@ pub(crate) fn strs() -> ParamType {
 
 fn str_map() -> ParamType {
     ParamType::map(ParamType::String)
+}
+
+/// What `heph.auth.literal(v)` returns: `{"literal": v}`.
+fn literal_ty() -> ParamType {
+    ParamType::strukt(vec![(LITERAL_KEY, ParamType::String)])
+}
+
+/// A source's `fields`: material field → a JSON path, or a literal (D21).
+fn field_map_ty() -> ParamType {
+    ParamType::map(ParamType::union(vec![ParamType::String, literal_ty()]))
 }
 
 /// `oidc`'s `provider`: one of [`OIDC_PROVIDERS`], the list the parser checks.
@@ -135,7 +145,7 @@ pub(crate) fn source_ty() -> ParamType {
         ("names", strs()),
         ("path", ParamType::String),
         ("run", strs()),
-        ("fields", str_map()),
+        ("fields", field_map_ty()),
         ("expires", ParamType::String),
         // One argv, or a list of argvs each of which may be a bare string —
         // `parse_login`'s two shapes.
@@ -284,6 +294,27 @@ fn present_def(
 
 pub fn definitions() -> Vec<PluginFnDef> {
     vec![
+        // ---- field values ----
+        def(
+            "literal",
+            vec![Param::required("value", ParamType::String)],
+            vec![],
+            literal_ty(),
+            "A fixed value in a `file` or `exec` source's `fields`, inserted as written \
+             rather than read from the source's output: `fields = {\"token\": \"Token\", \
+             \"username\": heph.auth.literal(\"AWS\")}`. Not material: it is not \
+             redacted, and it is part of the resolution key.",
+            |args| {
+                let value = match args.positional.first() {
+                    Some(Value::String(v)) => v.clone(),
+                    _ => anyhow::bail!("heph.auth.literal: `value` must be a string"),
+                };
+                Ok(Value::Map(HashMap::from([(
+                    LITERAL_KEY.to_string(),
+                    Value::String(value),
+                )])))
+            },
+        ),
         // ---- source constructors ----
         source_def(
             "env",
@@ -309,12 +340,13 @@ pub fn definitions() -> Vec<PluginFnDef> {
             "file",
             vec![Param::required("path", ParamType::String)],
             vec![
-                Param::optional("fields", str_map(), Value::Null()),
+                Param::optional("fields", field_map_ty(), Value::Null()),
                 Param::optional("expires", ParamType::String, Value::Null()),
             ],
             "A source reading a file on the host. Probes that the path exists. With \
              `fields` the file is parsed as JSON and each field is picked out by a \
-             (possibly dotted) key; without it the whole file becomes `${value}`. \
+             (possibly dotted) key; without it the whole file becomes `${value}`. A \
+             field may instead be `heph.auth.literal(\"…\")`, a fixed value. \
              `expires` names the JSON key carrying the expiry — an absolute timestamp \
              or a duration in seconds, told apart by type, since vendors do both.",
             |args| {
@@ -341,7 +373,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
             "exec",
             vec![Param::required("run", strs())],
             vec![
-                Param::optional("fields", str_map(), Value::Null()),
+                Param::optional("fields", field_map_ty(), Value::Null()),
                 Param::optional("expires", ParamType::String, Value::Null()),
                 Param::optional("login", ParamType::list(strs()), Value::Null()),
                 Param::optional("runner", ParamType::String, Value::Null()),
@@ -350,8 +382,9 @@ pub fn definitions() -> Vec<PluginFnDef> {
             ],
             "A source running one command whose **stdout** is the credential. Probes \
              that `run[0]` resolves inside `runner`, then runs it there. Stdout is JSON \
-             and `fields` maps material field → JSON key (keys may be dotted paths). \
-             `login` is a *list* of argvs, because some tools keep more than one login \
+             and `fields` maps material field → JSON key (keys may be dotted paths), \
+             or → `heph.auth.literal(\"…\")`, a fixed value; with literals only, \
+             stdout stays raw as `${value}`. `login` is a *list* of argvs, because some tools keep more than one login \
              store; `heph auth login` runs them when the probe skips this source or \
              acquiring from it fails, and `--force` runs them regardless. `env` sets \
              variables for the command and its `login` — the command's environment, \

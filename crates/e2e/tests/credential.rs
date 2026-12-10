@@ -367,7 +367,7 @@ async fn changing_the_declaration_does_not_rebuild_consumers() -> anyhow::Result
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["B"]), heph.auth.env(["C"])],
+       sources = [heph.auth.env(["B"]), heph.auth.env(["B", "C"])],
        ttl     = "10m",
        present = {"env": {"TOTALLY_DIFFERENT": "${b}"}})"#,
     );
@@ -580,11 +580,11 @@ target(
 /// feature exists to prevent.
 #[tokio::test]
 async fn an_acquire_failure_does_not_fall_through_to_the_next_source() -> anyhow::Result<()> {
-    let _fallback = EnvVar::set("HEPH_E2E_FALLBACK_TOKEN", "the-wrong-identity");
     let ws = Workspace::new();
     // A `file` source whose path exists — so it is applicable — but whose
     // contents are not the JSON its `fields` map promises. The probe passes, the
-    // acquire fails, and the chain must stop.
+    // acquire fails, and the chain must stop. The fallback yields `token` too:
+    // a source whose fields never meet the presentation is refused at parse.
     ws.write_file("secrets/creds.json", "this is not json");
     let root = ws.dir.path().display().to_string();
     ws.write_build_file(
@@ -596,7 +596,8 @@ target(
     driver  = "auth.credential",
     sources = [
         heph.auth.file("{root}/secrets/creds.json", fields = {{"token": "access_token"}}),
-        heph.auth.env(["HEPH_E2E_FALLBACK_TOKEN"]),
+        heph.auth.exec(["sh", "-c", "printf '{{\"t\":\"the-wrong-identity\"}}'"],
+            fields = {{"token": "t"}}),
     ],
     present = {{"env": {{"T": "${{token}}"}}}},
 )
@@ -1083,12 +1084,12 @@ fn cat_target(var: &str) -> String {
 /// and points `AWS_CONFIG_FILE` at it.
 #[tokio::test]
 async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_AWS_TOKEN", "aws-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_AWS_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"aws-material\",\"s\":\"x\"}'"],
+           fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process())"#,
     );
     ws.write_build_file("app", &cat_target("AWS_CONFIG_FILE"));
@@ -1109,14 +1110,14 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
 /// two accounts works under OIDC too, not only on a laptop.
 #[tokio::test]
 async fn two_aws_credentials_are_two_profiles_in_one_config() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_AWS_ECR", "ecr-material");
     let _guard2 = EnvVar::set("HEPH_E2E_AWS_JWT", "jwt-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"
 target(name = "ecr", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_AWS_ECR"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"ecr-material\",\"s\":\"x\"}'"],
+           fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process(profile = "ecr"))
 target(name = "env", driver = "auth.credential",
        sources = [heph.auth.env(["HEPH_E2E_AWS_JWT"])],
@@ -1187,10 +1188,10 @@ async fn two_aws_credentials_claiming_one_profile_are_refused() -> anyhow::Resul
         "auth",
         r#"
 target(name = "a", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_NEVER_SET_A"])],
+       sources = [heph.auth.exec(["false"], fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process(profile = "shared"))
 target(name = "b", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_NEVER_SET_B"])],
+       sources = [heph.auth.exec(["false"], fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process(profile = "shared"))
 "#,
     );
@@ -1280,13 +1281,13 @@ target(name = "t", driver = "auth.credential",
 #[tokio::test]
 async fn an_exec_source_env_colliding_with_a_credential_it_names_is_refused() -> anyhow::Result<()>
 {
-    let _guard = EnvVar::set("HEPH_E2E_AWS_SRC_ENV", "src-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"
 target(name = "aws", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_AWS_SRC_ENV"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"a\":\"src-material\",\"s\":\"x\"}'"],
+           fields = {"access_key_id": "a", "secret_access_key": "s"})],
        present = heph.auth.aws_process())
 target(name = "t", driver = "auth.credential",
        sources = [heph.auth.exec(["sh", "-c", "echo '{\"t\":\"x\"}'"],
@@ -1315,12 +1316,11 @@ target(name = "t", driver = "auth.credential",
 /// without which no Google SDK will run an executable credential source at all.
 #[tokio::test]
 async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_GCP_TOKEN", "gcp-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_GCP_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf gcp-material"])],
        present = {"helper": {"dialect": "gcp",
                              "audience": "//iam.googleapis.com/projects/1/x",
                              "impersonate": "d@p.iam.gserviceaccount.com"}})"#,
@@ -1356,12 +1356,11 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
 /// that touches `PATH`, because Docker resolves a helper by executable name.
 #[tokio::test]
 async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_REG_TOKEN", "registry-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_REG_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf registry-material"])],
        present = heph.auth.docker(["ghcr.io"]))"#,
     );
     ws.write_build_file(
@@ -1384,12 +1383,11 @@ async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result
 /// written and the developer's own is never touched.
 #[tokio::test]
 async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_GIT_TOKEN", "git-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_GIT_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf git-material"])],
        present = heph.auth.git(["git.corp.example"]))"#,
     );
     ws.write_build_file(
@@ -1419,12 +1417,11 @@ async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
 /// kubeconfig and places the callback with `${helper:command}` / `${helper:args}`.
 #[tokio::test]
 async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_K8S_TOKEN", "k8s-material");
     let ws = Workspace::new();
     ws.write_build_file(
         "auth",
         r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_K8S_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf k8s-material"])],
        present = {"helper": "kubernetes",
                   "files":  {"kubeconfig": "command: ${helper:command}\nargs: ${helper:args}\n"},
                   "env":    {"KUBECONFIG": "${file:kubeconfig}"}})"#,
