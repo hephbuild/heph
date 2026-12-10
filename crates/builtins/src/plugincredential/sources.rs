@@ -10,11 +10,12 @@
 //! [`SourceDecl::config`]: super::SourceDecl::config
 
 use super::presenters::urlencode;
+use super::source::{env_fields, reads_raw, text_raw_field};
 use anyhow::Context as _;
 use hplugin::credential::Material;
 use hplugin::credential::source::{
-    Acquired, CommandRequest, CredentialSource, FieldMap, FieldRef, ProbeOutcome, SourceContext,
-    Yield,
+    Acquired, CommandRequest, CredentialSource, FieldMap, FieldRef, MaterialKind, ProbeOutcome,
+    SourceContext, Yield,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,32 +60,56 @@ fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Whether the text is read raw, as `${value}`: no field map names a JSON
-/// path and nothing names an expiry. Literals alone leave it raw (D21), so
-/// `fields = {"username": heph.auth.literal("AWS")}` over a command printing
-/// a bare token yields `value` and `username`.
-fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
-    expires.is_none() && !fields.values().any(|r| matches!(r, FieldRef::Path(_)))
+/// How a text source reads what it got: its field map, the JSON key of its
+/// expiry, and the material kind it declares (D4).
+#[derive(Clone, Copy)]
+pub struct TextShape<'a> {
+    pub fields: &'a FieldMap,
+    pub expires: Option<&'a str>,
+    pub declared: Option<MaterialKind>,
 }
 
-/// What a raw text or a field map yields: its keys, plus `value` when the
-/// text is read raw.
-fn text_yield(fields: &FieldMap, expires: Option<&String>) -> Yield {
-    let mut out: BTreeSet<String> = fields.keys().cloned().collect();
-    if reads_raw(fields, expires.map(String::as_str)) {
-        out.insert(RAW_FIELD.to_string());
+impl TextShape<'_> {
+    /// The field a raw text lands in, `None` when the text is JSON.
+    fn raw_field(&self) -> anyhow::Result<Option<&'static str>> {
+        text_raw_field(
+            self.declared,
+            self.fields,
+            reads_raw(self.fields, self.expires),
+        )
     }
-    Yield::Fields(out)
+
+    /// What it yields: the field map's keys, plus the field a raw text
+    /// lands in.
+    fn yields(&self) -> anyhow::Result<Yield> {
+        let mut out: BTreeSet<String> = self.fields.keys().cloned().collect();
+        if let Some(raw) = self.raw_field()? {
+            out.insert(raw.to_string());
+        }
+        Ok(Yield::Fields(out))
+    }
 }
 
-/// The field a raw text lands in.
-const RAW_FIELD: &str = "value";
+/// A source's `ttl` (whole seconds) for material that reports no expiry,
+/// counted from now.
+fn fill_in_ttl(mut material: Material, ttl_secs: Option<u64>) -> Material {
+    if material.expires_at.is_none()
+        && let Some(ttl) = ttl_secs
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        material.expires_at = Some(now.saturating_add(ttl));
+    }
+    material
+}
 
 struct Env;
 
 #[derive(Deserialize)]
 struct EnvConfig {
     names: Vec<String>,
+    yields: Option<MaterialKind>,
 }
 
 #[async_trait::async_trait]
@@ -96,7 +121,7 @@ impl CredentialSource for Env {
     fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
         let cfg: EnvConfig = self::config("env", config)?;
         Ok(Yield::Fields(
-            cfg.names.iter().map(|n| env_field_name(n)).collect(),
+            env_fields(&cfg.names, cfg.yields)?.into_iter().collect(),
         ))
     }
 
@@ -122,11 +147,11 @@ impl CredentialSource for Env {
     ) -> anyhow::Result<Acquired> {
         let cfg: EnvConfig = self::config("env", config)?;
         let mut fields = BTreeMap::new();
-        for n in &cfg.names {
+        for (n, field) in cfg.names.iter().zip(env_fields(&cfg.names, cfg.yields)?) {
             let v = ctx
                 .env(n)
                 .ok_or_else(|| anyhow::anyhow!("{n} is unset — the probe said it was set"))?;
-            fields.insert(env_field_name(n), v);
+            fields.insert(field, v);
         }
         Ok(Acquired::Material(Material {
             fields,
@@ -143,6 +168,18 @@ struct FileConfig {
     #[serde(default)]
     fields: FieldMap,
     expires: Option<String>,
+    yields: Option<MaterialKind>,
+    ttl: Option<u64>,
+}
+
+impl FileConfig {
+    fn shape(&self) -> TextShape<'_> {
+        TextShape {
+            fields: &self.fields,
+            expires: self.expires.as_deref(),
+            declared: self.yields,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -153,7 +190,7 @@ impl CredentialSource for File {
 
     fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
         let cfg: FileConfig = self::config("file", config)?;
-        Ok(text_yield(&cfg.fields, cfg.expires.as_ref()))
+        cfg.shape().yields()
     }
 
     async fn probe(
@@ -178,7 +215,8 @@ impl CredentialSource for File {
         let cfg: FileConfig = self::config("file", config)?;
         let p = expand_home(ctx, &cfg.path);
         let body = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-        material_from_text(&body, &cfg.fields, cfg.expires.as_deref()).map(Acquired::Material)
+        let material = material_from_text(&body, cfg.shape())?;
+        Ok(Acquired::Material(fill_in_ttl(material, cfg.ttl)))
     }
 }
 
@@ -194,6 +232,18 @@ struct ExecConfig {
     #[serde(default)]
     env: BTreeMap<String, String>,
     timeout_ms: u64,
+    yields: Option<MaterialKind>,
+    ttl: Option<u64>,
+}
+
+impl ExecConfig {
+    fn shape(&self) -> TextShape<'_> {
+        TextShape {
+            fields: &self.fields,
+            expires: self.expires.as_deref(),
+            declared: self.yields,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -204,7 +254,7 @@ impl CredentialSource for Exec {
 
     fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
         let cfg: ExecConfig = self::config("exec", config)?;
-        Ok(text_yield(&cfg.fields, cfg.expires.as_ref()))
+        cfg.shape().yields()
     }
 
     async fn probe(
@@ -236,8 +286,8 @@ impl CredentialSource for Exec {
                 timeout: Duration::from_millis(cfg.timeout_ms),
             })
             .await?;
-        material_from_stdout(&program, out.stdout, &cfg.fields, cfg.expires.as_deref())
-            .map(Acquired::Material)
+        let material = material_from_stdout(&program, out.stdout, cfg.shape())?;
+        Ok(Acquired::Material(fill_in_ttl(material, cfg.ttl)))
     }
 }
 
@@ -249,8 +299,7 @@ impl CredentialSource for Exec {
 fn material_from_stdout(
     program: &str,
     stdout: Vec<u8>,
-    fields: &FieldMap,
-    expires: Option<&str>,
+    shape: TextShape<'_>,
 ) -> anyhow::Result<Material> {
     let stdout = String::from_utf8(stdout).map_err(|e| {
         anyhow::anyhow!(
@@ -264,7 +313,7 @@ fn material_from_stdout(
     if stdout.trim().is_empty() {
         anyhow::bail!("`{program}` printed nothing");
     }
-    material_from_text(&stdout, fields, expires)
+    material_from_text(&stdout, shape)
 }
 
 struct Passthrough;
@@ -446,20 +495,19 @@ async fn mint_oidc_token(
 /// With no field map the whole text is `${value}` — which is what a command
 /// printing a bare token means. With one, the text is JSON and each field is
 /// a dotted path into it.
-pub fn material_from_text(
-    text: &str,
-    fields: &FieldMap,
-    expires: Option<&str>,
-) -> anyhow::Result<Material> {
+pub fn material_from_text(text: &str, shape: TextShape<'_>) -> anyhow::Result<Material> {
+    let TextShape {
+        fields, expires, ..
+    } = shape;
     // A literal is inserted as written: it is the declaration's, not the
     // source's output.
     let literals = fields.iter().filter_map(|(field, r)| match r {
         FieldRef::Literal { literal } => Some((field.clone(), literal.clone())),
         FieldRef::Path(_) => None,
     });
-    if reads_raw(fields, expires) {
+    if let Some(raw) = shape.raw_field()? {
         let mut out: BTreeMap<String, String> = literals.collect();
-        out.insert(RAW_FIELD.to_string(), text.trim().to_string());
+        out.insert(raw.to_string(), text.trim().to_string());
         return Ok(Material {
             fields: out,
             ..Material::default()
@@ -573,6 +621,23 @@ mod tests {
         }
     }
 
+    /// An undeclared source's shape.
+    fn shape<'a>(fields: &'a FieldMap, expires: Option<&'a str>) -> TextShape<'a> {
+        TextShape {
+            fields,
+            expires,
+            declared: None,
+        }
+    }
+
+    fn declared(fields: &FieldMap, kind: MaterialKind) -> TextShape<'_> {
+        TextShape {
+            fields,
+            expires: None,
+            declared: Some(kind),
+        }
+    }
+
     #[test]
     fn a_stdout_parse_error_never_quotes_stdout() {
         const CANARY: &str = "STDOUT-CANARY-SECRET-42";
@@ -608,13 +673,14 @@ mod tests {
             ),
             ("not UTF-8", non_utf8.clone(), None),
         ] {
-            let err = material_from_stdout("cli", stdout, &fields, expires).expect_err(what);
+            let err = material_from_stdout("cli", stdout, shape(&fields, expires)).expect_err(what);
             for text in [format!("{err:#}"), format!("{err:?}")] {
                 assert!(!text.contains(CANARY), "{what}: {text}");
             }
         }
         // The non-UTF-8 case names the offset, not the bytes.
-        let err = material_from_stdout("cli", non_utf8, &fields, None).expect_err("not UTF-8");
+        let err =
+            material_from_stdout("cli", non_utf8, shape(&fields, None)).expect_err("not UTF-8");
         assert!(
             format!("{err:#}").contains(&format!("from byte {}", CANARY.len())),
             "{err:#}"
@@ -623,8 +689,59 @@ mod tests {
 
     #[test]
     fn no_field_map_means_the_whole_text_is_one_field() {
-        let m = material_from_text("  tok-123\n", &FieldMap::new(), None).expect("parse");
+        let m = material_from_text("  tok-123\n", shape(&FieldMap::new(), None)).expect("parse");
         assert_eq!(m.fields.get("value").map(String::as_str), Some("tok-123"));
+    }
+
+    /// D4: a declared kind puts a raw text in the kind's one field, not in
+    /// `value`, and yields that field, so the kind is the one checked.
+    #[test]
+    fn a_declared_kind_reads_raw_text_into_its_field() {
+        let none = FieldMap::new();
+        for (kind, field) in [
+            (MaterialKind::Bearer, "token"),
+            (MaterialKind::IdToken, "id_token"),
+        ] {
+            let m = material_from_text("  tok-123\n", declared(&none, kind)).expect("parse");
+            assert_eq!(
+                m.fields,
+                BTreeMap::from([(field.to_string(), "tok-123".to_string())]),
+                "{kind}"
+            );
+            let y = declared(&none, kind).yields().expect("yields");
+            assert_eq!(y.kind(), Some(kind), "{kind}");
+        }
+        // basic with a literal username: the text is the password.
+        let fields = FieldMap::from([("username".to_string(), literal("AWS"))]);
+        let m = material_from_text("pw\n", declared(&fields, MaterialKind::Basic)).expect("parse");
+        assert_eq!(m.fields.get("password").map(String::as_str), Some("pw"));
+        assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
+        assert!(!m.fields.contains_key("value"));
+        // JSON paths that name the kind's field are read as JSON, as always.
+        let fields = paths(&[("token", "t")]);
+        let m = material_from_text(r#"{"t":"x"}"#, declared(&fields, MaterialKind::Bearer))
+            .expect("parse");
+        assert_eq!(m.fields.get("token").map(String::as_str), Some("x"));
+    }
+
+    /// A source's `ttl` fills in only for material that reports no expiry.
+    #[test]
+    fn a_source_ttl_fills_in_only_a_missing_expiry() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("epoch")
+            .as_secs();
+        let filled = fill_in_ttl(Material::default(), Some(60)).expires_at;
+        assert!(
+            filled.is_some_and(|at| (now + 60..=now + 61).contains(&at)),
+            "{filled:?}"
+        );
+        let reported = Material {
+            expires_at: Some(7),
+            ..Material::default()
+        };
+        assert_eq!(fill_in_ttl(reported, Some(60)).expires_at, Some(7));
+        assert_eq!(fill_in_ttl(Material::default(), None).expires_at, None);
     }
 
     /// D21: a literal is inserted as written; with literals only, the text
@@ -632,17 +749,17 @@ mod tests {
     #[test]
     fn a_literal_is_inserted_as_written() {
         let fields = FieldMap::from([("username".to_string(), literal("AWS"))]);
-        let m = material_from_text("  tok-123\n", &fields, None).expect("parse");
+        let m = material_from_text("  tok-123\n", shape(&fields, None)).expect("parse");
         assert_eq!(m.fields.get("value").map(String::as_str), Some("tok-123"));
         assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
         assert_eq!(
-            text_yield(&fields, None),
+            shape(&fields, None).yields().expect("yields"),
             Yield::Fields(BTreeSet::from(["username".into(), "value".into()]))
         );
 
         let mut fields = paths(&[("token", "Token")]);
         fields.insert("username".to_string(), literal("AWS"));
-        let m = material_from_text(r#"{"Token":"t"}"#, &fields, None).expect("parse");
+        let m = material_from_text(r#"{"Token":"t"}"#, shape(&fields, None)).expect("parse");
         assert_eq!(m.fields.get("token").map(String::as_str), Some("t"));
         assert_eq!(m.fields.get("username").map(String::as_str), Some("AWS"));
         assert!(!m.fields.contains_key("value"), "{:?}", m.fields.keys());
@@ -652,8 +769,7 @@ mod tests {
     fn a_field_map_picks_dotted_json_paths() {
         let m = material_from_text(
             r#"{"data":{"token":"t"},"lease_duration":3600}"#,
-            &paths(&[("token", "data.token")]),
-            Some("lease_duration"),
+            shape(&paths(&[("token", "data.token")]), Some("lease_duration")),
         )
         .expect("parse");
         assert_eq!(m.fields.get("token").map(String::as_str), Some("t"));
@@ -689,7 +805,7 @@ mod tests {
             ("n", "a number that is not a whole number"),
             ("s", "a string that is neither Unix seconds nor an RFC 3339"),
         ] {
-            let err = material_from_text(doc, &paths(&[("token", "s")]), Some(expires))
+            let err = material_from_text(doc, shape(&paths(&[("token", "s")]), Some(expires)))
                 .expect_err("not an expiry");
             let err = format!("{err:#}");
             assert!(err.contains(wants), "{expires}: {err}");
@@ -701,8 +817,7 @@ mod tests {
     fn a_missing_field_names_what_the_source_did_yield() {
         let err = material_from_text(
             r#"{"AccessKeyId":"a"}"#,
-            &paths(&[("secret", "SecretAccessKey")]),
-            None,
+            shape(&paths(&[("secret", "SecretAccessKey")]), None),
         )
         .expect_err("must fail");
         assert!(format!("{err:#}").contains("SecretAccessKey"), "{err:#}");
@@ -717,7 +832,7 @@ mod tests {
             (r#"{"creds":["s3cr3t-arr"]}"#, "an array"),
             (r#"{"creds":null}"#, "null"),
         ] {
-            let err = material_from_text(doc, &paths(&[("token", "creds")]), None)
+            let err = material_from_text(doc, shape(&paths(&[("token", "creds")]), None))
                 .expect_err("a subtree is not a field");
             let err = format!("{err:#}");
             assert!(

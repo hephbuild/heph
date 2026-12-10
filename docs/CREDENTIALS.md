@@ -364,8 +364,8 @@ optional `session_token`), `bearer` (`token`), `id_token` (`id_token`), `basic`
 
 | Kind | Fields |
 |---|---|
-| `env` | one per variable, named in lower case: `env(["GH_TOKEN"])` yields `gh_token` |
-| `file`, `exec` | the keys of `fields`; with no field map naming a JSON path and no `expires`, the raw text as `value` |
+| `env` | one per variable, named in lower case: `env(["GH_TOKEN"])` yields `gh_token`; with a declared `kind`, see below |
+| `file`, `exec` | the keys of `fields`; with no field map naming a JSON path and no `expires`, the raw text as `value`, or as the declared `kind`'s field |
 | `oidc` | `id_token` |
 | `passthrough`, *an address* | not known until it is acquired |
 
@@ -396,6 +396,35 @@ the output: `fields = {"username": heph.auth.literal("AWS"), "password":
 source's resolution key, tagged so that a literal `"token"` and a path `token`
 never share a key. A field map holding only literals and no `expires` still
 reads the raw text, as `value`, beside them.
+
+**A declared kind.** `env`, `file` and `exec` take `kind = "bearer"` (or
+`id_token`, `basic`, `aws`) to state what they yield instead of leaving it to
+the field names. The kind is then checked **by name** when the declaration is
+parsed:
+
+- a raw text lands in the kind's one field nothing else supplies, not in
+  `value`: `heph.auth.exec(["gh", "auth", "token"], kind = "bearer")` yields
+  `token`, and `kind = "basic"` with `fields = {"username":
+  heph.auth.literal("AWS")}` makes the output the `password`;
+- an `env` source with one variable puts it in the kind's field:
+  `env(["GITHUB_TOKEN"], kind = "bearer")` yields `token`;
+- a JSON field map must name each field the kind holds, spelled as the kind
+  spells it (`access_key_id`, not `AccessKeyId`);
+- a field that belongs to another kind, `kind = "files"`, and a kind whose
+  fields a raw text cannot fill (`aws`, or `basic` with no literal) are
+  refused, saying which.
+
+A source with no `kind` is typed from its field names, exactly as before, and
+keeps its resolution key: `kind` reaches the key only when it is set. In the
+dict form of a source the declared kind is spelled `yields`, since the dict's
+own `kind` names the source kind.
+
+**A source's `ttl`.** `exec` and `file` take `ttl = "45m"`, which gives
+material that reports no expiry one, counted from the acquire. It comes before
+the credential's `ttl` (see [Caching acquired material](#caching-acquired-material)),
+which then fills in only for sources that set none, so a chain can bound each
+source by its own token's life. Like the credential's, set it under the real
+lifetime. It reaches the resolution key, in whole seconds, only when set.
 
 `heph auth explain` shows both sides of the check under each source: `yields
 <kind>` (or the fields, when they make no single kind, or "a kind known at

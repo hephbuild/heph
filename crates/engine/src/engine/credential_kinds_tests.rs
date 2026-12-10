@@ -190,6 +190,51 @@ fn kind_matching() {
             env_present("${token}"),
             Refused(1, "exec(sh)", vec!["token"]),
         ),
+        // D4: a declared kind, checked by name.
+        (
+            "a raw exec declared bearer, to ${token}",
+            vec![call("exec", vec![list(&["sh"])], &[("kind", s("bearer"))])],
+            env_present("${token}"),
+            Accepted,
+        ),
+        (
+            "the same raw exec undeclared, to ${token}",
+            vec![call("exec", vec![list(&["sh"])], &[])],
+            env_present("${token}"),
+            Refused(1, "exec(sh)", vec!["token"]),
+        ),
+        (
+            "env(GITHUB_TOKEN) declared bearer, to github",
+            vec![call(
+                "env",
+                vec![list(&["GITHUB_TOKEN"])],
+                &[("kind", s("bearer"))],
+            )],
+            call("github", vec![], &[]),
+            Accepted,
+        ),
+        (
+            "a raw exec declared basic with a literal username, to git",
+            vec![call(
+                "exec",
+                vec![list(&["sh"])],
+                &[
+                    ("kind", s("basic")),
+                    (
+                        "fields",
+                        map(&[("username", map(&[("literal", s("AWS"))]))]),
+                    ),
+                ],
+            )],
+            git(),
+            Accepted,
+        ),
+        (
+            "a raw exec declared bearer, to aws_process",
+            vec![call("exec", vec![list(&["sh"])], &[("kind", s("bearer"))])],
+            aws(),
+            Refused(1, "exec(sh)", vec!["access_key_id", "secret_access_key"]),
+        ),
     ];
     for (row, sources, present, want) in rows {
         let got = check(&engine, sources, present);

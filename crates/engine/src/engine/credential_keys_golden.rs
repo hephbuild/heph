@@ -271,6 +271,54 @@ fn golden_keys_for_every_preset_and_kind() {
     check(cases, GOLDEN_PRESETS);
 }
 
+/// D4, D8: a declared `kind` and a source `ttl` are part of the key, each
+/// pinned here, and each moves the key from the same source without it
+/// (whose own bytes [`auth_source_resolution_keys_are_unchanged`] pins).
+#[test]
+fn golden_keys_for_declared_kinds_and_source_ttls() {
+    let gh = || list(&["gh", "auth", "token"]);
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "exec_bearer",
+            call("exec", vec![gh()], &[("kind", s("bearer"))]),
+        ),
+        ("exec_ttl", call("exec", vec![gh()], &[("ttl", s("45m"))])),
+        (
+            "exec_bearer_ttl",
+            call(
+                "exec",
+                vec![gh()],
+                &[("kind", s("bearer")), ("ttl", s("45m"))],
+            ),
+        ),
+        (
+            "env_bearer",
+            call(
+                "env",
+                vec![list(&["GITHUB_TOKEN"])],
+                &[("kind", s("bearer"))],
+            ),
+        ),
+        (
+            "file_id_token_ttl",
+            call(
+                "file",
+                vec![s("~/.svc/token")],
+                &[("kind", s("id_token")), ("ttl", s("10m"))],
+            ),
+        ),
+    ];
+    let bare = [
+        key_of(&call("exec", vec![gh()], &[])),
+        key_of(&call("env", vec![list(&["GITHUB_TOKEN"])], &[])),
+        key_of(&call("file", vec![s("~/.svc/token")], &[])),
+    ];
+    for (name, source) in &cases {
+        assert!(!bare.contains(&key_of(source)), "{name} keys as undeclared");
+    }
+    check(cases, GOLDEN_DECLARED);
+}
+
 /// `heph.auth.exec(["sh"], fields = fields)`.
 fn exec_with(fields: Value) -> Value {
     call("exec", vec![list(&["sh"])], &[("fields", fields)])
@@ -411,4 +459,13 @@ const GOLDEN_PRESETS: &[(&str, &str)] = &[
     ("netrc", "f1105a47eb7da1ec"),
     ("kubernetes_template", "b37986b4ce8985ca"),
     ("template", "7a170d1f65a9017b"),
+];
+
+// Captured when `kind` and the source `ttl` were added (stage 4, U1).
+const GOLDEN_DECLARED: &[(&str, &str)] = &[
+    ("exec_bearer", "2dfba2051ea7e82b"),
+    ("exec_ttl", "7dcf7e91f58a0faa"),
+    ("exec_bearer_ttl", "b2757d7b1b37b8e0"),
+    ("env_bearer", "0415e1e20cc03e80"),
+    ("file_id_token_ttl", "d00c55c92e44284c"),
 ];

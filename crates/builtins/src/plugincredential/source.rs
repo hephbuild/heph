@@ -15,12 +15,181 @@
 
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
-use hplugin::credential::source::{FieldMap, FieldRef};
+use hplugin::credential::source::{FieldMap, FieldRef, MaterialKind};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// The key `heph.auth.literal(v)` returns its value under, and the one a
 /// literal serializes under in the resolution key (D21).
 pub const LITERAL_KEY: &str = "literal";
+
+/// The field a text read raw lands in when its source declares no kind.
+pub const RAW_FIELD: &str = "value";
+
+/// Whether a text source reads its text raw: no field map names a JSON path
+/// and nothing names an expiry. Literals alone leave it raw (D21), so
+/// `fields = {"username": heph.auth.literal("AWS")}` over a command printing
+/// a bare token yields the token and `username`.
+pub fn reads_raw(fields: &FieldMap, expires: Option<&str>) -> bool {
+    expires.is_none() && !fields.values().any(|r| matches!(r, FieldRef::Path(_)))
+}
+
+/// The fields material of a declared kind must hold: its canonical fields,
+/// less AWS's optional `session_token`.
+fn required_fields(kind: MaterialKind) -> impl Iterator<Item = &'static str> {
+    kind.fields()
+        .iter()
+        .copied()
+        .filter(move |f| !(kind == MaterialKind::Aws && *f == "session_token"))
+}
+
+/// `kind` against the field names a source declares, by name (D4, I14):
+/// `files` is not a text source's kind, and a field that belongs to another
+/// kind would make the material two kinds at once. Returns the required
+/// fields `named` lacks.
+fn declared_kind_missing(kind: MaterialKind, named: &[&str]) -> anyhow::Result<Vec<&'static str>> {
+    if kind == MaterialKind::Files {
+        anyhow::bail!(
+            "`kind = \"files\"` is what a target or a passthrough yields; a source that reads \
+             text yields fields — declare one of {}",
+            text_kinds()
+        );
+    }
+    if let Some((field, other)) = named.iter().find_map(|f| {
+        MaterialKind::ALL
+            .into_iter()
+            .find(|k| *k != kind && k.fields().contains(f))
+            .map(|k| (*f, k))
+    }) {
+        anyhow::bail!(
+            "the source declares `kind = \"{kind}\"`, but its field `{field}` is {other}'s; \
+             material of kind {kind} holds {}",
+            kind.fields().join(", ")
+        );
+    }
+    Ok(required_fields(kind)
+        .filter(|f| !named.contains(f))
+        .collect())
+}
+
+/// The field a raw text lands in for a source that declares `kind` and names
+/// `named` itself (its literals): the one field of the kind nothing else
+/// supplies. `kind = "bearer"` puts a bare token in `token`; `kind =
+/// "basic"` with a literal `username` puts it in `password`.
+pub fn declared_raw_field(kind: MaterialKind, named: &[&str]) -> anyhow::Result<&'static str> {
+    match declared_kind_missing(kind, named)?.as_slice() {
+        [one] => Ok(one),
+        [] => anyhow::bail!(
+            "the source declares `kind = \"{kind}\"` and already names each of its fields ({}), \
+             so nothing would read its output",
+            required_fields(kind).collect::<Vec<_>>().join(", ")
+        ),
+        many => anyhow::bail!(
+            "the source declares `kind = \"{kind}\"`, which needs {}, but its output is read \
+             raw and fills only one: map the fields out of JSON with `fields`, or give all but \
+             one as `heph.auth.literal(\"…\")`",
+            many.join(", ")
+        ),
+    }
+}
+
+/// A source that declares `kind` and names its fields: each field the kind
+/// requires must be among them, by name (D4, I14).
+pub fn declared_fields_cover(kind: MaterialKind, named: &[&str]) -> anyhow::Result<()> {
+    let missing = declared_kind_missing(kind, named)?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "the source declares `kind = \"{kind}\"`, but names no {}: material of kind {kind} \
+         holds {}",
+        missing.join(", "),
+        kind.fields().join(", ")
+    )
+}
+
+/// The field a text source's raw text lands in, or `None` when it reads JSON
+/// (`raw` false). Undeclared: `value`, as always. Declared: the kind's field
+/// ([`declared_raw_field`]), and a JSON source must name every required
+/// field ([`declared_fields_cover`]).
+pub fn text_raw_field(
+    declared: Option<MaterialKind>,
+    fields: &FieldMap,
+    raw: bool,
+) -> anyhow::Result<Option<&'static str>> {
+    let Some(kind) = declared else {
+        return Ok(raw.then_some(RAW_FIELD));
+    };
+    let named: Vec<&str> = fields.keys().map(String::as_str).collect();
+    if raw {
+        declared_raw_field(kind, &named).map(Some)
+    } else {
+        declared_fields_cover(kind, &named).map(|()| None)
+    }
+}
+
+/// The material field each of an env source's variables lands in, in
+/// `names`' order. Undeclared: the name, lowercased. Declared: the same when
+/// the lowercased names already are the kind's fields (`AWS_ACCESS_KEY_ID`,
+/// …); otherwise one variable is the kind's one field, so
+/// `env(["GITHUB_TOKEN"], kind = "bearer")` yields `token`.
+pub fn env_fields(names: &[String], declared: Option<MaterialKind>) -> anyhow::Result<Vec<String>> {
+    let lowered: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let Some(kind) = declared else {
+        return Ok(lowered);
+    };
+    let named: Vec<&str> = lowered.iter().map(String::as_str).collect();
+    let missing = declared_kind_missing(kind, &named)?;
+    match (missing.is_empty(), lowered.len()) {
+        (true, _) => Ok(lowered),
+        (false, 1) => declared_raw_field(kind, &[]).map(|f| vec![f.to_string()]),
+        (false, _) => declared_fields_cover(kind, &named).map(|()| lowered),
+    }
+}
+
+/// A declared material kind, by its name.
+fn parse_material_kind(v: &Value) -> anyhow::Result<MaterialKind> {
+    let name = string(v, "kind")?;
+    MaterialKind::ALL
+        .into_iter()
+        .find(|k| k.as_str() == name)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown material kind {name:?} — a source's `kind` is one of {}",
+                text_kinds()
+            )
+        })
+}
+
+/// The kinds a text source may declare, for a message.
+fn text_kinds() -> String {
+    MaterialKind::ALL
+        .into_iter()
+        .filter(|k| *k != MaterialKind::Files)
+        .map(MaterialKind::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A source's `ttl`: a duration (whole seconds, as the grammar is), at
+/// least one second.
+fn parse_source_ttl(v: &Value) -> anyhow::Result<Duration> {
+    use anyhow::Context as _;
+    let raw = string(v, "ttl")?;
+    let d = hcore::units::parse_duration(&raw).context("a source's `ttl`")?;
+    if d.is_zero() {
+        anyhow::bail!("a source's `ttl` must be at least 1s; leave it out for none");
+    }
+    Ok(d)
+}
+
+/// A source `ttl`, in the resolution key, as whole seconds.
+fn ser_ttl_secs<S: serde::Serializer>(v: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(d) => s.serialize_some(&d.as_secs()),
+        None => s.serialize_none(),
+    }
+}
 
 /// A `fields` map: each value a JSON path (a string) or a literal
 /// (`heph.auth.literal(v)`, the dict `{"literal": v}`).
@@ -157,7 +326,13 @@ pub fn detected_ci_provider(env: &dyn Fn(&str) -> Option<String>) -> Option<&'st
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum SourceKind {
     /// Host environment variables. Probes that each is set.
-    Env { names: Vec<String> },
+    Env {
+        names: Vec<String>,
+        /// The material kind it declares (D4), as [`SourceKind::Exec`]'s;
+        /// one variable then lands in the kind's field ([`env_fields`]).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+    },
     /// A file on the host, read raw or picked apart as JSON.
     File {
         path: String,
@@ -166,6 +341,15 @@ pub enum SourceKind {
         /// maps keep their resolution keys.
         fields: FieldMap,
         expires: Option<String>,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "ser_ttl_secs"
+        )]
+        ttl: Option<Duration>,
     },
     /// One command whose **stdout** is the credential.
     ///
@@ -216,6 +400,21 @@ pub enum SourceKind {
         /// resolution key, and a source that sets it keeps its cached material.
         #[serde(skip)]
         timeout: std::time::Duration,
+        /// The material kind it declares (D4): the kind is then checked by
+        /// name, and a raw stdout lands in the kind's one field instead of
+        /// `value` ([`text_raw_field`]). Left out of the serialization when
+        /// unset, so an undeclared source keeps its resolution key (D8).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+        /// How long material that reports no expiry lives, set when it is
+        /// acquired, before the credential's own `ttl`, which then fills in
+        /// only for sources that set none. Whole seconds in the key, and left
+        /// out of it when unset.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "ser_ttl_secs"
+        )]
+        ttl: Option<Duration>,
     },
     /// Host paths and variables exposed in place — `~/.aws`, `~/.config/gcloud`.
     /// Nothing is copied into the credential store.
@@ -405,7 +604,7 @@ impl SourceDecl {
     /// A one-line label for `heph auth status` / `heph auth explain`.
     pub fn label(&self) -> String {
         match &self.kind {
-            SourceKind::Env { names } => format!("env({})", names.join(",")),
+            SourceKind::Env { names, .. } => format!("env({})", names.join(",")),
             SourceKind::File { path, .. } => format!("file({path})"),
             SourceKind::Exec { run, tools, .. } => {
                 let program = run.first().map(String::as_str).unwrap_or("");
@@ -439,7 +638,7 @@ impl SourceDecl {
     /// `login` only then, never for a program that is not there.
     pub fn default_hint(&self, sign_in_repairs: bool) -> String {
         match &self.kind {
-            SourceKind::Env { names } => format!(
+            SourceKind::Env { names, .. } => format!(
                 "set {} in this environment, or add it to the job's secrets",
                 names.join(", ")
             ),
@@ -552,6 +751,11 @@ impl SourceDecl {
             .map(parse_login)
             .transpose()?
             .unwrap_or_default();
+        // `kind` names the source kind in the dict, so the material kind a
+        // source declares (D4) travels as `yields`; the constructors take it
+        // as `kind`.
+        let yields = m.get("yields").map(parse_material_kind).transpose()?;
+        let ttl = m.get("ttl").map(parse_source_ttl).transpose()?;
 
         let Some(inline_kind) = InlineKind::parse(&kind_name) else {
             anyhow::bail!(
@@ -574,10 +778,19 @@ impl SourceDecl {
                 }
                 reject(
                     m,
-                    &["kind", "when", "credentials", "present", "hint", "names"],
+                    &[
+                        "kind",
+                        "when",
+                        "credentials",
+                        "present",
+                        "hint",
+                        "names",
+                        "yields",
+                    ],
                     "env",
                 )?;
-                SourceKind::Env { names }
+                env_fields(&names, yields)?;
+                SourceKind::Env { names, yields }
             }
             InlineKind::File => {
                 let path = string(
@@ -597,13 +810,18 @@ impl SourceDecl {
                         "path",
                         "fields",
                         "expires",
+                        "yields",
+                        "ttl",
                     ],
                     "file",
                 )?;
+                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::File {
                     path,
                     fields,
                     expires,
+                    yields,
+                    ttl,
                 }
             }
             InlineKind::Exec => {
@@ -662,9 +880,12 @@ impl SourceDecl {
                         "tools",
                         "env",
                         "timeout",
+                        "yields",
+                        "ttl",
                     ],
                     "exec",
                 )?;
+                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::Exec {
                     run,
                     fields,
@@ -677,6 +898,8 @@ impl SourceDecl {
                     tools,
                     env,
                     timeout,
+                    yields,
+                    ttl,
                 }
             }
             InlineKind::Passthrough => {
@@ -1066,6 +1289,254 @@ mod tests {
         );
     }
 
+    /// D8: a declared `kind` and a source `ttl` reach the resolution key
+    /// (`yields`, and the ttl in whole seconds), each only when set: the
+    /// declaration above, with neither, keeps its bytes.
+    #[test]
+    fn a_declared_kind_and_ttl_reach_the_key_only_when_set() {
+        let d = SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", list(&["gh", "auth", "token"])),
+            ("yields", s("bearer")),
+            ("ttl", s("45m")),
+        ]))
+        .expect("parse");
+        assert_eq!(
+            serde_json::to_string(&d.kind).expect("serialize"),
+            r#"{"Exec":{"run":["gh","auth","token"],"fields":{},"expires":null,"login":[],"runner":null,"yields":"bearer","ttl":2700}}"#
+        );
+        let e = SourceDecl::parse(&map(&[
+            ("kind", s("env")),
+            ("names", list(&["GITHUB_TOKEN"])),
+            ("yields", s("bearer")),
+        ]))
+        .expect("parse");
+        assert_eq!(
+            serde_json::to_string(&e.kind).expect("serialize"),
+            r#"{"Env":{"names":["GITHUB_TOKEN"],"yields":"bearer"}}"#
+        );
+    }
+
+    fn parse_err(pairs: &[(&str, Value)]) -> String {
+        format!("{:#}", SourceDecl::parse(&map(pairs)).expect_err("refused"))
+    }
+
+    /// D4, I14: a declared kind is checked by name when the declaration is
+    /// parsed. A raw text fills the kind's one field nothing else supplies;
+    /// a JSON field map must name each field the kind holds; a field of
+    /// another kind, `files`, and an unknown kind are refused.
+    #[test]
+    fn a_declared_kind_checks_by_name_not_structure() {
+        let raw = FieldMap::new();
+        let lit = |f: &str| {
+            FieldMap::from([(
+                f.to_string(),
+                FieldRef::Literal {
+                    literal: "x".to_string(),
+                },
+            )])
+        };
+        let path = |fs: &[&str]| -> FieldMap {
+            fs.iter()
+                .map(|f| ((*f).to_string(), FieldRef::Path((*f).to_string())))
+                .collect()
+        };
+        use MaterialKind::{Aws, Basic, Bearer, IdToken};
+        // Accepted, and where a raw text lands.
+        for (kind, fields, is_raw, want) in [
+            (Bearer, raw.clone(), true, Some("token")),
+            (IdToken, raw.clone(), true, Some("id_token")),
+            (Basic, lit("username"), true, Some("password")),
+            (Basic, lit("password"), true, Some("username")),
+            (Bearer, path(&["token"]), false, None),
+            (
+                Aws,
+                path(&["access_key_id", "secret_access_key"]),
+                false,
+                None,
+            ),
+            (
+                Aws,
+                path(&["access_key_id", "secret_access_key", "session_token"]),
+                false,
+                None,
+            ),
+            // A field no kind owns rides along.
+            (Bearer, lit("registry"), true, Some("token")),
+        ] {
+            assert_eq!(
+                text_raw_field(Some(kind), &fields, is_raw).expect("accepted"),
+                want,
+                "{kind} {fields:?}"
+            );
+        }
+        // Refused, each naming what is wrong.
+        for (kind, fields, is_raw, wants) in [
+            (Basic, raw.clone(), true, "needs username, password"),
+            (Aws, raw.clone(), true, "access_key_id, secret_access_key"),
+            (Bearer, lit("token"), true, "nothing would read its output"),
+            (
+                Bearer,
+                path(&["id_token"]),
+                false,
+                "`id_token` is id_token's",
+            ),
+            (Bearer, lit("password"), true, "`password` is basic's"),
+            (
+                Aws,
+                path(&["access_key_id"]),
+                false,
+                "names no secret_access_key",
+            ),
+            // By name: the PascalCase spellings an undeclared source may use
+            // are not the kind's fields.
+            (
+                Aws,
+                path(&["AccessKeyId", "SecretAccessKey"]),
+                false,
+                "names no access_key_id",
+            ),
+            (
+                MaterialKind::Files,
+                raw.clone(),
+                true,
+                "a source that reads text yields fields",
+            ),
+        ] {
+            let err = format!(
+                "{:#}",
+                text_raw_field(Some(kind), &fields, is_raw).expect_err("refused")
+            );
+            assert!(err.contains(wants), "{kind} {fields:?}: {err}");
+        }
+
+        // Through the parser: an unknown kind, `files`, and a mismatch.
+        let exec = |yields: &str, fields: Option<Value>| {
+            let mut pairs = vec![
+                ("kind", s("exec")),
+                ("run", list(&["sh"])),
+                ("yields", s(yields)),
+            ];
+            if let Some(f) = fields {
+                pairs.push(("fields", f));
+            }
+            parse_err(&pairs)
+        };
+        assert!(
+            exec("Bearer", None).contains("unknown material kind \"Bearer\""),
+            "case-sensitive"
+        );
+        assert!(exec("files", None).contains("yields fields"));
+        assert!(
+            exec("aws", Some(map(&[("token", s("t"))]))).contains("`token` is bearer's"),
+            "a JSON field of another kind"
+        );
+        // A kind on a source that reads no text is not a key it takes.
+        assert!(
+            parse_err(&[
+                ("kind", s("passthrough")),
+                ("paths", map(&[("c", s("~/.aws"))])),
+                ("yields", s("bearer")),
+            ])
+            .contains("does not take `yields`")
+        );
+    }
+
+    /// D4: an env source with a declared kind puts one variable in the
+    /// kind's field; variables that already are the kind's fields stay as
+    /// they are; anything else is refused at parse.
+    #[test]
+    fn a_declared_env_kind_maps_one_variable() {
+        let names = |ns: &[&str]| ns.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            env_fields(&names(&["GITHUB_TOKEN"]), Some(MaterialKind::Bearer)).expect("one"),
+            ["token"]
+        );
+        assert_eq!(
+            env_fields(
+                &names(&["ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN"]),
+                Some(MaterialKind::Aws)
+            )
+            .expect("the kind's own names"),
+            ["access_key_id", "secret_access_key", "session_token"]
+        );
+        for (ns, kind, wants) in [
+            // By name: `aws_access_key_id` is not the kind's field.
+            (
+                &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"][..],
+                MaterialKind::Aws,
+                "names no access_key_id, secret_access_key",
+            ),
+            (&["A", "B"][..], MaterialKind::Bearer, "names no token"),
+            (
+                &["PASS"][..],
+                MaterialKind::Basic,
+                "needs username, password",
+            ),
+            (
+                &["ID_TOKEN"][..],
+                MaterialKind::Bearer,
+                "`id_token` is id_token's",
+            ),
+        ] {
+            let err = format!(
+                "{:#}",
+                env_fields(&names(ns), Some(kind)).expect_err("refused")
+            );
+            assert!(err.contains(wants), "{ns:?} {kind}: {err}");
+        }
+    }
+
+    /// D4: a source with no declared kind is typed from its fields as
+    /// before: a raw text is `value`, a JSON map its keys, an env variable
+    /// its name lowercased — none of them refused for being no kind.
+    #[test]
+    fn an_undeclared_source_is_still_typed_from_its_fields() {
+        assert_eq!(
+            text_raw_field(None, &FieldMap::new(), true).expect("raw"),
+            Some(RAW_FIELD)
+        );
+        let fields = FieldMap::from([("tokén".to_string(), FieldRef::Path("t".to_string()))]);
+        assert_eq!(text_raw_field(None, &fields, false).expect("json"), None);
+        assert_eq!(
+            env_fields(&["ID_TOKEN".to_string(), "X".to_string()], None).expect("env"),
+            ["id_token", "x"]
+        );
+    }
+
+    /// A source's `ttl` is a duration of at least a second, on `exec` and
+    /// `file` only; it parses into whole seconds.
+    #[test]
+    fn a_source_ttl_parses_on_exec_and_file() {
+        for kind in ["exec", "file"] {
+            let mut pairs = vec![
+                ("kind", s(kind)),
+                ("run", list(&["sh"])),
+                ("path", s("~/t")),
+            ];
+            pairs.retain(|(k, _)| !matches!((kind, *k), ("exec", "path") | ("file", "run")));
+            pairs.push(("ttl", s("1h")));
+            let d = SourceDecl::parse(&map(&pairs)).expect("parse");
+            let ttl = match d.kind {
+                SourceKind::Exec { ttl, .. } | SourceKind::File { ttl, .. } => ttl,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(ttl, Some(Duration::from_secs(3600)), "{kind}");
+        }
+        let exec_ttl =
+            |t: &str| parse_err(&[("kind", s("exec")), ("run", list(&["sh"])), ("ttl", s(t))]);
+        assert!(exec_ttl("0s").contains("at least 1s"));
+        assert!(exec_ttl("soon").contains("a source's `ttl`"));
+        assert!(
+            parse_err(&[
+                ("kind", s("env")),
+                ("names", list(&["T"])),
+                ("ttl", s("1h"))
+            ])
+            .contains("does not take `ttl`")
+        );
+    }
+
     /// `tools` parses as a list of addresses (`|output` allowed), labels the
     /// source by where its program comes from, and is refused with a `runner`
     /// (which owns PATH) or when an entry is not an address.
@@ -1263,11 +1734,14 @@ mod tests {
         let kinds = [
             SourceKind::Env {
                 names: vec!["A".to_string()],
+                yields: None,
             },
             SourceKind::File {
                 path: "~/x".to_string(),
                 fields: BTreeMap::new(),
                 expires: None,
+                yields: None,
+                ttl: None,
             },
             SourceKind::Exec {
                 run: vec!["aws".to_string()],
@@ -1278,6 +1752,8 @@ mod tests {
                 tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             SourceKind::Passthrough {
                 paths: BTreeMap::from([("c".to_string(), "~/.aws".to_string())]),
@@ -1322,6 +1798,8 @@ mod tests {
                 tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             when: None,
             credentials: vec![],
@@ -1360,6 +1838,8 @@ mod tests {
                 tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             when: None,
             credentials: vec![],

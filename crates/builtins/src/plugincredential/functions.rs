@@ -29,6 +29,7 @@
 use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
+use hplugin::credential::source::MaterialKind;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use hplugin::htspec::FromSpecValue;
 use std::collections::HashMap;
@@ -154,10 +155,40 @@ pub(crate) fn source_ty() -> ParamType {
         ("tools", strs()),
         ("env", str_map()),
         ("timeout", ParamType::String),
+        ("yields", material_kind_ty()),
+        ("ttl", ParamType::String),
         ("paths", str_map()),
         ("provider", oidc_provider_ty()),
         ("audience", ParamType::String),
     ])
+}
+
+/// The material kinds a text source may declare (D4): every kind but
+/// `files`, which a target or a passthrough yields.
+fn material_kind_ty() -> ParamType {
+    ParamType::one_of(
+        MaterialKind::ALL
+            .into_iter()
+            .filter(|k| *k != MaterialKind::Files)
+            .map(MaterialKind::as_str),
+    )
+}
+
+/// A source constructor's `kind` (D4) and, where `with_ttl`, its `ttl`, put
+/// into the source dict: `kind` travels as `yields`, since the dict's own
+/// `kind` names the source kind.
+fn apply_declared(out: &mut HashMap<String, Value>, args: &FnArgs, with_ttl: bool) {
+    if let Some(k) = args.named.get("kind")
+        && !matches!(k, Value::Null())
+    {
+        out.insert("yields".to_string(), k.clone());
+    }
+    if with_ttl
+        && let Some(t) = args.named.get("ttl")
+        && !matches!(t, Value::Null())
+    {
+        out.insert("ttl".to_string(), t.clone());
+    }
 }
 
 /// One entry of a credential's `sources`: a target address, or an inline
@@ -320,10 +351,13 @@ pub fn definitions() -> Vec<PluginFnDef> {
         source_def(
             "env",
             vec![Param::required("names", strs())],
-            vec![],
+            vec![Param::optional("kind", material_kind_ty(), Value::Null())],
             "A source reading host environment variables. Probes that each is set. \
              Yields one material field per name, lowercased: `env([\"GITHUB_TOKEN\"])` \
-             yields `${github_token}`.",
+             yields `${github_token}`. `kind` declares the material kind it yields \
+             (bearer, id_token, basic, aws), checked by name against the presenter: \
+             one variable then lands in the kind's field, so \
+             `env([\"GITHUB_TOKEN\"], kind = \"bearer\")` yields `${token}`.",
             |args| {
                 let names = positional_strings(args, "env", "`names`")?;
                 let mut out = HashMap::from([
@@ -333,6 +367,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         Value::List(names.into_iter().map(Value::String).collect()),
                     ),
                 ]);
+                apply_declared(&mut out, args, false);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
             },
@@ -343,13 +378,16 @@ pub fn definitions() -> Vec<PluginFnDef> {
             vec![
                 Param::optional("fields", field_map_ty(), Value::Null()),
                 Param::optional("expires", ParamType::String, Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+                Param::optional("ttl", ParamType::String, Value::Null()),
             ],
             "A source reading a file on the host. Probes that the path exists. With \
              `fields` the file is parsed as JSON and each field is picked out by a \
              (possibly dotted) key; without it the whole file becomes `${value}`. A \
              field may instead be `heph.auth.literal(\"…\")`, a fixed value. \
              `expires` names the JSON key carrying the expiry — an absolute timestamp \
-             or a duration in seconds, told apart by type, since vendors do both.",
+             or a duration in seconds, told apart by type, since vendors do both. \
+             `kind` and `ttl` as on `heph.auth.exec`.",
             |args| {
                 let path = match args.positional.first() {
                     Some(Value::String(p)) if !p.is_empty() => p.clone(),
@@ -366,6 +404,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         out.insert(k.to_string(), v.clone());
                     }
                 }
+                apply_declared(&mut out, args, true);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
             },
@@ -381,6 +420,8 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::optional("tools", strs(), Value::Null()),
                 Param::optional("env", str_map(), Value::Null()),
                 Param::optional("timeout", ParamType::String, Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+                Param::optional("ttl", ParamType::String, Value::Null()),
             ],
             "A source running one command whose **stdout** is the credential. Probes \
              that `run[0]` resolves inside `runner`, then runs it there. With `tools` \
@@ -401,7 +442,15 @@ pub fn definitions() -> Vec<PluginFnDef> {
              the CLI at a config the repository commits. `PATH` is refused: the probe \
              looks the program up on this host's. `timeout` (default `5m`) stops a \
              command that has not exited by then and fails the source with \
-             \"`<program>` timed out after <timeout>\"; it reaches no key. A command \
+             \"`<program>` timed out after <timeout>\"; it reaches no key. `kind` \
+             declares the material kind it yields (bearer, id_token, basic, aws), \
+             checked by name against the presenter: a raw stdout then lands in the \
+             kind's one field instead of `${value}` (`kind = \"bearer\"` over \
+             `gh auth token` yields `${token}`; `kind = \"basic\"` with a literal \
+             `username` makes stdout the `password`), and a JSON one must name every \
+             field the kind holds. `ttl` (e.g. `45m`) bounds material that reports no \
+             expiry, set under the token's real life; it comes before the \
+             credential's `ttl`. A command \
              that writes files is a target, not a source — there is deliberately no \
              way to name output files here.",
             |args| {
@@ -422,6 +471,7 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         out.insert(k.to_string(), v.clone());
                     }
                 }
+                apply_declared(&mut out, args, true);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
             },

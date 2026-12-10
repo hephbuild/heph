@@ -90,6 +90,45 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
+/// A source's own `ttl` bounds material that reports no expiry, and comes
+/// before the credential's: the acquire and a helper refresh both give it
+/// the source's 45 minutes, not the credential's 10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_ttl_fills_in_for_material_with_no_expiry() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf raw-tok"], kind = "bearer", ttl = "45m")],
+       ttl = "10m",
+       present = {"env": {"T": "${token}"}})
+"#,
+    );
+    let before = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let acquired = tokio::time::timeout(
+        Duration::from_secs(60),
+        ws.engine
+            .acquire_credential(&ws.engine.new_state(), &parse_addr(CRED)?, &Chain::root()),
+    )
+    .await??;
+    let refreshed = refresh(&ws).await?;
+    let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    for (what, material) in [("acquire", acquired.material), ("refresh", refreshed)] {
+        assert_eq!(
+            material.fields.get("token").map(String::as_str),
+            Some("raw-tok"),
+            "{what}"
+        );
+        let expires_at = material.expires_at.unwrap_or_default();
+        assert!(
+            (before + 2700..=after + 2700).contains(&expires_at),
+            "{what}: expires_at {expires_at} is not the source's ttl ({before}..={after})"
+        );
+    }
+    Ok(())
+}
+
 /// A credential whose source needs another credential: its key folds the
 /// inner credential's key in. A refresh writes under the key the first
 /// acquire used, so the next acquire finds it, and no second entry is left
