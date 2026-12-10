@@ -41,3 +41,6 @@ enclose = "1"
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
 tokio = { version = "1.54.1", features = ["time"] }
 tempfile = "3"
+# Captures every log line a credential request writes, to show none quotes
+# a header (`requests.rs` tests).
+tracing-subscriber = "0.3"
