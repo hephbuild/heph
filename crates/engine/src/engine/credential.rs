@@ -262,6 +262,18 @@ pub struct Acquired {
     pub from_disk: bool,
 }
 
+/// What [`Engine::rerun_without_engine`] came to.
+#[derive(Debug)]
+pub(crate) enum Rerun {
+    Acquired(Acquired),
+    /// The source cannot re-run without resolving something through the
+    /// engine: its tools have no kept sandbox in this engine, or it is a kind
+    /// that resolves (a target, nested credentials, a runner target).
+    NoSandbox,
+    /// Another process held the credential lock past the bound.
+    Busy,
+}
+
 /// What one chain walk under the cell's lock came to.
 enum Walked {
     Acquired(Acquired),
@@ -535,6 +547,28 @@ impl std::fmt::Display for AcquireFailed {
 }
 
 impl std::error::Error for AcquireFailed {}
+
+/// A bounded re-acquire (a refresh under a target's lock, D33) gave up
+/// waiting for the cross-process credential lock: another process held it,
+/// likely a sign-in waiting on a browser.
+#[derive(Debug)]
+pub struct CredentialLockBusy {
+    pub addr: Addr,
+    pub waited: std::time::Duration,
+}
+
+impl std::fmt::Display for CredentialLockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another process held credential {}'s lock for more than {}s (a sign-in in progress?)",
+            self.addr,
+            self.waited.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for CredentialLockBusy {}
 
 impl AcquireFailed {
     /// What to run about it, when a sign-in may repair it.
@@ -1272,7 +1306,7 @@ impl Engine {
             }
             .into());
         };
-        self.acquire_source(rs, addr, def, step.index, &step.label, chain)
+        self.acquire_source(rs, addr, def, step.index, &step.label, chain, None)
             .await
     }
 
@@ -1288,6 +1322,14 @@ impl Engine {
     /// comes back as [`Walked::NeedsSandbox`] after a store miss and before
     /// the cross-process lock: preparing the sandbox builds targets, which the
     /// caller does outside every lock (D19), or refuses (a refresh, D29).
+    ///
+    /// `lock_wait` bounds the wait for the cross-process lock; past it, a
+    /// typed [`CredentialLockBusy`]. `None` waits as long as it takes (a
+    /// first fetch, outside every result lock).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one source of one chain, as walked"
+    )]
     async fn acquire_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1296,6 +1338,7 @@ impl Engine {
         index: usize,
         label: &str,
         chain: &Chain,
+        lock_wait: Option<std::time::Duration>,
     ) -> anyhow::Result<Walked> {
         let source = def.sources.get(index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
@@ -1371,10 +1414,17 @@ impl Engine {
 
         // Cross-process lock, so two concurrent `heph` invocations do not both
         // drive an interactive vendor CLI for the same credential.
-        let _guard = self
-            .credential_lock_guard(&key)
-            .await
-            .with_context(|| format!("lock credential {addr}"))?;
+        let guard = self.credential_lock_guard(&key);
+        let guard = match lock_wait {
+            None => guard.await,
+            Some(waited) => tokio::time::timeout(waited, guard)
+                .await
+                .map_err(|_elapsed| CredentialLockBusy {
+                    addr: addr.clone(),
+                    waited,
+                })?,
+        };
+        let _guard = guard.with_context(|| format!("lock credential {addr}"))?;
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
         if let Some(hit) = store.get(&key, SystemTime::now()) {
@@ -1530,7 +1580,7 @@ impl Engine {
         // cannot read is refused here rather than handed to the helper.
         let label = source.label();
         match self
-            .acquire_source(rs, addr, &def, source_index, &label, chain)
+            .acquire_source(rs, addr, &def, source_index, &label, chain, None)
             .await
             .with_context(|| format!("refresh credential {addr} via {label}"))?
         {
@@ -1543,6 +1593,61 @@ impl Engine {
                  cannot be re-run here: this engine kept no fetch sandbox for its tools, and a \
                  refresh never builds one"
             ),
+        }
+    }
+
+    /// Re-run the source a cache credential's first fetch chose, for a cache
+    /// client whose material lapsed mid-operation (D11, D29, D33).
+    ///
+    /// Resolves nothing through the engine: no spec, no tool, no result lock,
+    /// no edge. A source with tools runs in the sandbox this engine kept for
+    /// it. One whose re-run would resolve something (a target source, a source
+    /// that names credentials of its own, one behind a runner target), or
+    /// whose tools have no kept sandbox here, is [`Rerun::NoSandbox`]. The
+    /// cross-process credential lock is waited on for at most `lock_wait`, or
+    /// the source's own `timeout` when shorter: past it, [`Rerun::Busy`].
+    pub(crate) async fn rerun_without_engine(
+        self: &Arc<Self>,
+        addr: &Addr,
+        def: &CredentialDef,
+        source_index: usize,
+        lock_wait: std::time::Duration,
+    ) -> anyhow::Result<Rerun> {
+        let source = def.sources.get(source_index).ok_or_else(|| {
+            anyhow::anyhow!("credential {addr}: no source at position {source_index}")
+        })?;
+        // What would resolve through the engine to re-run: a target source,
+        // credentials of its own, a runner target.
+        if source.target().is_some() || source.runner().is_some() || !source.credentials.is_empty()
+        {
+            return Ok(Rerun::NoSandbox);
+        }
+        let lock_wait = source.timeout().map_or(lock_wait, |t| lock_wait.min(t));
+        // A request of its own: the operation that found the lapse belongs to
+        // no request this code can see, and this one resolves nothing. The
+        // first fetch's acquire, so the store key, the `ttl`, the kind check
+        // (E2) and the live log redaction (D14) are the same; the first fetch
+        // walked under the root chain too.
+        let rs = self.new_state();
+        let label = source.label();
+        match self
+            .acquire_source(
+                &rs,
+                addr,
+                def,
+                source_index,
+                &label,
+                &Chain::root(),
+                Some(lock_wait),
+            )
+            .await
+        {
+            Ok(Walked::Acquired(acquired)) => Ok(Rerun::Acquired(acquired)),
+            // A store miss whose tools have no kept sandbox here: a refresh
+            // never builds one (D29).
+            Ok(Walked::NeedsSandbox { .. }) => Ok(Rerun::NoSandbox),
+            Err(e) if e.is::<CredentialLockBusy>() => Ok(Rerun::Busy),
+            Err(e) => Err(e),
         }
     }
 

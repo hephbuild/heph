@@ -368,6 +368,14 @@ impl SourceDecl {
         }
     }
 
+    /// How long its command may run (`timeout`), for a source that runs one.
+    pub fn timeout(&self) -> Option<std::time::Duration> {
+        match &self.kind {
+            SourceKind::Exec { timeout, .. } => Some(*timeout),
+            _ => None,
+        }
+    }
+
     /// The targets its command runs from (`tools`), as declared: empty for a
     /// source whose command is looked up on the host's PATH or its runner's.
     pub fn tools(&self) -> &[String] {

@@ -809,8 +809,10 @@ pub struct RequestStateData {
     pub(crate) mem_credential_sandbox:
         Memoizer<String, Result<Arc<crate::engine::credential_sandbox::KeptSandbox>, ArcErr>>,
     /// Single-flights a cache credential's first fetch within the request
-    /// (D34), keyed by the credential's address: every target outside the
-    /// credential's closure set that misses at once waits on one fetch.
+    /// (D34), keyed by the credential's address and how many times a lapse
+    /// handed its caches back: every target outside the credential's closure
+    /// set that misses at once waits on one fetch, and a lapse lets the
+    /// request fetch again (D33).
     pub(crate) mem_cache_fetch: Memoizer<String, Result<(), ArcErr>>,
     /// Each cache credential's closure set on this request (D36), keyed by
     /// the credential. Per request, so a long-lived engine (the LSP's) walks
