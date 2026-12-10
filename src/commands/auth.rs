@@ -646,12 +646,7 @@ async fn explain_body(
     }
     let def = parse_declaration(&spec)?;
     let steps = explain_steps(&engine, &rs, &addr, &def).await?;
-    let caches: Vec<ExplainCache> = engine
-        .remote_caches()
-        .caches_naming(&addr)
-        .into_iter()
-        .map(|(name, state)| ExplainCache::of(name, state))
-        .collect();
+    let caches = explain_caches(&engine, &addr);
 
     if json.enabled() {
         // `--json` reports the walk and exits 0 either way: whether a source
@@ -727,6 +722,18 @@ async fn explain_steps(
                 program: ProgramFrom::of(source),
             })
         })
+        .collect()
+}
+
+/// [`ExplainView::caches`]: every remote cache that names `addr`, in config
+/// order, with where it stands in this process. Reads the cache set only, so
+/// it never starts a fetch.
+fn explain_caches(engine: &Engine, addr: &Addr) -> Vec<ExplainCache> {
+    engine
+        .remote_caches()
+        .caches_naming(addr)
+        .into_iter()
+        .map(|(name, state)| ExplainCache::of(name, state))
         .collect()
 }
 
@@ -2092,6 +2099,54 @@ mod tests {
                 crate::engine::cache_credential::CacheCredentialState::NotBootstrapped,
             )),
             "  remote cache \"shared\": acquired lazily, at the cache's first remote lookup\n"
+        );
+        Ok(())
+    }
+
+    /// D28: `explain --json` lists each remote cache whose `credential`
+    /// names the credential, from the engine's own cache set, with where it
+    /// stands in this process. Acquisition is lazy, so a fresh process
+    /// reports `not_bootstrapped`; a cache naming another credential, or
+    /// none, is left out.
+    #[tokio::test]
+    async fn explain_json_shows_cache_credential_state() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let cache = |name: &str, credential: Option<&str>| -> anyhow::Result<_> {
+            Ok(crate::engine::RemoteCacheDef {
+                name: name.to_owned(),
+                uri: format!("https://cache.invalid/{name}"),
+                read: true,
+                write: true,
+                concurrency: 1,
+                endpoint: None,
+                region: None,
+                credential: credential.map(hmodel::htaddr::parse_addr).transpose()?,
+            })
+        };
+        let engine = Engine::new(Config {
+            parallelism: None,
+            remote_caches: vec![
+                cache("plain", None)?,
+                cache("shared", Some("//auth:token"))?,
+                cache("theirs", Some("//auth:other"))?,
+            ],
+            ..Config::for_tests(root.path())
+        })?;
+        let mut out = Vec::new();
+        json_args::<ExplainView>(true)
+            .printer_to(&mut out, output::Style::Compact)
+            .record(
+                &ExplainView {
+                    addr: token().format(),
+                    sources: Vec::new(),
+                    caches: explain_caches(&engine, &token()),
+                },
+                &output::never_cancelled,
+            )?;
+        assert_eq!(
+            String::from_utf8(out)?,
+            "{\"addr\":\"//auth:token\",\"sources\":[],\
+             \"caches\":[{\"name\":\"shared\",\"state\":\"not_bootstrapped\"}]}\n"
         );
         Ok(())
     }
