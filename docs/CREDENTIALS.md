@@ -642,10 +642,20 @@ material that reports no expiry. Reading the cell never waits on another frame's
 material is served while a fetch runs. A refresh is a fetch, though: it takes
 the cell's fetch lock as a chain walk does, so one fetch of a credential runs
 in the process at a time, and a refresh that arrives while a walk is in flight
-waits for it and answers with what it stored. The presenter the helper names renders
-the answer and matches the request (the git host, the Docker registry)
-against the declaration; a socket refuses a helper naming any other
-presenter than the one the credential is presented through.
+waits for it and answers with what it stored. A refresh runs while the target
+holds its lock, so it never builds anything: a source with `tools` refreshes
+only in the fetch sandbox this process kept for them, and with none (the
+material came from the store) the helper fails naming the credential. It waits
+on another process holding the credential lock (a `heph auth login` waiting on
+a browser) for 20 seconds at most, or the source's `timeout` when shorter, then
+fails the same way. A refresh that fails is **remembered**: every later call to
+that helper fails at once with the same reason and the `heph auth login`
+remedy, without running the source again, until the material store changes, as
+a sign-in changes it. A cancelled refresh, or one that gave up on the
+credential lock, is not remembered. The presenter the helper names renders the
+answer and matches the request (the git host, the Docker registry) against the
+declaration; a socket refuses a helper naming any other presenter than the one
+the credential is presented through.
 
 **Nothing on disk.** No file anywhere — sandbox, workspace, `<home>` — holds
 material for a helper presentation. What the helper prints goes to the calling
