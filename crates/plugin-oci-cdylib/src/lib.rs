@@ -9,7 +9,9 @@
 //! uses (`BUILD` files). The one thing this plugin's own provider contributes is
 //! `//@heph/oci:platform` — the builder-platform probe a `docker_build` without
 //! explicit `platforms` depends on, so that platform reaches the cache key as an
-//! input hash rather than as a parse-time side effect. No hooks.
+//! input hash rather than as a parse-time side effect. No hooks. It also
+//! exports its credential presenter, `oci.docker`, which the host registers
+//! exactly as a builtin's.
 //!
 //! Two things are read from [`CreateConfig`]: the plugin's `name` (its
 //! manifest's), under which the platform probe target names its driver, and the
@@ -22,7 +24,7 @@ use hplugin_oci::pluginoci;
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedRunner, PluginComponents};
 use plugin_sdk::stabby::{
     CreateConfig, create_entry, make_dyn_plugin_provider, make_dyn_runner,
-    named_boxed_managed_driver,
+    named_boxed_managed_driver, named_presenters,
 };
 use std::sync::Arc;
 
@@ -82,6 +84,8 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         provider: stabby::option::Option::Some(make_dyn_plugin_provider(&plugin, provider)),
         drivers,
         runners,
+        // `oci.docker`: a registry credential as a docker config (D7).
+        presenters: named_presenters(pluginoci::credential::presenters()),
         ..PluginComponents::empty()
     })
 }

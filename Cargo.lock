@@ -5322,6 +5322,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-aws-cdylib"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "plugin-aws",
+ "plugin-sdk",
+ "stabby",
+]
+
+[[package]]
 name = "plugin-buildfile"
 version = "0.1.0"
 dependencies = [
@@ -5446,6 +5456,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-gcp-cdylib"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "plugin-gcp",
+ "plugin-sdk",
+ "stabby",
+]
+
+[[package]]
 name = "plugin-gh"
 version = "0.1.0"
 dependencies = [
@@ -5562,6 +5582,16 @@ dependencies = [
  "anyhow",
  "plugin",
  "serde_json",
+]
+
+[[package]]
+name = "plugin-k8s-cdylib"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "plugin-k8s",
+ "plugin-sdk",
+ "stabby",
 ]
 
 [[package]]

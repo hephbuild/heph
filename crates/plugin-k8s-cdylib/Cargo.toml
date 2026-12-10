@@ -1,0 +1,19 @@
+[package]
+name = "plugin-k8s-cdylib"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+# Loadable plugin artifact: the k8s plugin's credential presenter behind the
+# stable ABI, loaded in-process by the host via `hplugin_stabby::load_stable::load`.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hplugin-k8s = { package = "plugin-k8s", path = "../plugin-k8s" }
+# Opt into the stabby cdylib transport — the SDK is transport-agnostic by default.
+plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
+stabby = "72.1.16"
+anyhow = "1.0.104"
