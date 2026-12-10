@@ -368,6 +368,14 @@ impl CacheCredentialCell {
         }
     }
 
+    /// Whether the cell is turned off: a failed fetch or a kind mismatch.
+    fn is_disabled(&self) -> bool {
+        matches!(
+            self.state.lock().state,
+            CacheCredentialState::Disabled { .. }
+        )
+    }
+
     /// Whether a lookup of root request `request` has a first fetch to make:
     /// the cell is not enabled, and not disabled by a failure this request
     /// cannot retry (D37). Read again under the state lock by `claim`.
@@ -899,7 +907,15 @@ impl Engine {
         let mut done: Vec<&Addr> = Vec::new();
         for cell in self.remote_caches.credential_cells() {
             let credential = &cell.credential;
-            if done.contains(&credential) || !cell.needs_fetch(rs.request_id(), &self.home) {
+            if done.contains(&credential) {
+                continue;
+            }
+            if !cell.needs_fetch(rs.request_id(), &self.home) {
+                // Turned off: this target's lookup skips the cache, counted
+                // for the end-of-run summary (D28).
+                if cell.is_disabled() {
+                    cell.count_skip(CacheSkipReason::Disabled);
+                }
                 continue;
             }
             done.push(credential);
@@ -951,6 +967,13 @@ impl Engine {
                     // the lookup goes on without the cache.
                     if let Err(e) = fetched {
                         tracing::debug!(credential = %credential, error = %e, "cache credential fetch abandoned");
+                    }
+                    // A fetch that turned the cache off: this target's lookup
+                    // skips it too, as every later one does above.
+                    for cell in self.remote_caches.credential_cells() {
+                        if cell.credential == *credential && cell.is_disabled() {
+                            cell.count_skip(CacheSkipReason::Disabled);
+                        }
                     }
                 }
             }
