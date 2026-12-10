@@ -222,37 +222,49 @@ func coerceFlag(v any) string {
 	}
 }
 
-// applyHonnefConfig overrides honnef's `config.Analyzer.Run` in place so its
-// checks (ST1001/ST1003/ST1013 via config.For) see initialisms + whitelists
-// from `.golangci.yml` instead of a `staticcheck.conf` on disk. Fields left
-// unset in the config fall back to honnef's defaults so we never drop the
-// standard initialisms. Only installed when at least one field is set, so the
-// default (file-based, or DefaultConfig) behavior is otherwise untouched.
+// applyHonnefConfig replaces honnef's `config.Analyzer.Run` — always, as
+// golangci's staticcheck linter does — with one returning the config built
+// from `linters.settings.staticcheck` (see honnefConfig).
 //
-// `checks` is NOT applied here — honnef checks do not self-disable on
-// Config.Checks (only honnef's own runner does); check selection is handled by
-// filterChecks narrowing the analyzer set.
+// honnef's own Run walks up from the package's directory reading every
+// `staticcheck.conf` it finds. Those files lie outside the sandbox's declared
+// inputs and are not hashed, so left in place it would make ST1003's
+// initialisms (and every other config-driven check) depend on whatever
+// happens to sit in a parent directory of the staged sources. golangci never
+// reads them either: its config is the only source.
+//
+// `checks` is in the config for fidelity, but no check reads it — honnef
+// checks do not self-disable on Config.Checks (only honnef's own runner does);
+// check selection is filterChecks narrowing the analyzer set.
 func applyHonnefConfig(s linterSettings) {
-	merged := config.DefaultConfig
-	set := false
-	hs := s.Staticcheck
-	if len(hs.Initialisms) > 0 {
-		merged.Initialisms = hs.Initialisms
-		set = true
-	}
-	if len(hs.DotImportWhitelist) > 0 {
-		merged.DotImportWhitelist = hs.DotImportWhitelist
-		set = true
-	}
-	if len(hs.HTTPStatusCodeWhitelist) > 0 {
-		merged.HTTPStatusCodeWhitelist = hs.HTTPStatusCodeWhitelist
-		set = true
-	}
-	if !set {
-		return
-	}
+	cfg := honnefConfig(s.Staticcheck)
 	config.Analyzer.Run = func(*analysis.Pass) (any, error) {
-		cfg := merged
-		return &cfg, nil
+		c := cfg
+		return &c, nil
 	}
+}
+
+// honnefConfig is golangci's `createConfig`: each field the settings leave
+// unset (nil) takes honnef's DefaultConfig value, `checks` golangci's own
+// default, and every list has consecutive duplicates collapsed as honnef's
+// config loader does.
+func honnefConfig(hs honnefSettings) config.Config {
+	orDefault := func(v, def []string) []string {
+		if v == nil {
+			return def
+		}
+		return v
+	}
+	return config.Config{
+		Checks:                  dedupAdjacent(orDefault(hs.Checks, golangciDefaultChecks)),
+		Initialisms:             dedupAdjacent(orDefault(hs.Initialisms, config.DefaultConfig.Initialisms)),
+		DotImportWhitelist:      dedupAdjacent(orDefault(hs.DotImportWhitelist, config.DefaultConfig.DotImportWhitelist)),
+		HTTPStatusCodeWhitelist: dedupAdjacent(orDefault(hs.HTTPStatusCodeWhitelist, config.DefaultConfig.HTTPStatusCodeWhitelist)),
+	}
+}
+
+// dedupAdjacent is golangci's (and honnef's) normalizeList: a copy of list
+// with runs of equal elements collapsed to one.
+func dedupAdjacent(list []string) []string {
+	return slices.Compact(slices.Clone(list))
 }
