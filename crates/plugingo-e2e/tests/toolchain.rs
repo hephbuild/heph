@@ -272,12 +272,42 @@ fn golist_target(name: &str, toolchain: &str) -> anyhow::Result<String> {
 async fn gotool_target_launcher_installs_std_and_builds() -> anyhow::Result<()> {
     require_go!();
     let goroot = host_goroot()?;
+    launcher_builds(&launcher_target("go", &goroot, None)).await
+}
+
+/// A `bash` target `name` writing each `(path, program)` of `files` as a
+/// launcher script `exec`ing `<goroot>/bin/<program>`, with `out` (Starlark)
+/// as its outputs.
+fn launcher_files_target(name: &str, goroot: &str, files: &[(&str, &str)], out: &str) -> String {
+    let mut lines = Vec::new();
+    for (path, program) in files {
+        if let Some((dir, _)) = path.rsplit_once('/') {
+            lines.push(format!("mkdir -p {dir}"));
+        }
+        lines.extend([
+            format!("cat > {path} <<'EOF'"),
+            "#!/bin/sh".to_string(),
+            format!("exec '{goroot}/bin/{program}' \"$@\""),
+            "EOF".to_string(),
+            format!("chmod +x {path}"),
+        ]);
+    }
+    format!(
+        "target(name = {}, driver = \"bash\", out = {out}, run = {})\n",
+        star(name),
+        star_list(&lines)
+    )
+}
+
+/// `std:install` alone (where the reported bug failed), then a binary built
+/// and run, through the launcher toolchain `toolchain` (a BUILD file body for
+/// `//tools`), and its probe's record.
+async fn launcher_builds(toolchain: &str) -> anyhow::Result<()> {
+    let goroot = host_goroot()?;
     let dir = hcore::fsutil::tempdir()?;
     write_app(dir.path())?;
-    write_build(dir.path(), "tools", &launcher_target("go", &goroot, None))?;
+    write_build(dir.path(), "tools", toolchain)?;
     let ws = make_workspace_with_gotool(dir, TOOLS_GO)?;
-
-    // `std:install` alone first: it is where the bug failed.
     let std = ws
         .run_addr(std_install_addr())
         .await
@@ -287,11 +317,49 @@ async fn gotool_target_launcher_installs_std_and_builds() -> anyhow::Result<()> 
         "std:install wrote nothing"
     );
     assert_eq!(run_binary(&ws, BUILD).await?, GREETING);
-
     let record = probe_record(&ws, TOOLS_GO).await?;
-    assert_eq!(record["shape"], "launcher", "{record}");
-    assert_eq!(record["goroot"], goroot.as_str(), "{record}");
+    assert_eq!(
+        record.get("shape").and_then(|v| v.as_str()),
+        Some("launcher"),
+        "{record}"
+    );
+    assert_eq!(
+        record.get("goroot").and_then(|v| v.as_str()),
+        Some(goroot.as_str()),
+        "{record}"
+    );
     Ok(())
+}
+
+/// The reported bug's family: a launcher whose one output is a flat `go` at
+/// the package root (`out = "go"`), not under `bin/`.
+#[tokio::test]
+async fn gotool_target_flat_go_launcher_installs_std_and_builds() -> anyhow::Result<()> {
+    require_go!();
+    let goroot = host_goroot()?;
+    launcher_builds(&launcher_files_target(
+        "go",
+        &goroot,
+        &[("go", "go")],
+        "\"go\"",
+    ))
+    .await
+}
+
+/// The reported bug's family: a launcher staging `bin/go` and `bin/gofmt`,
+/// each its own output group. `go` is found by name among the files, and
+/// `gofmt` is never taken for it.
+#[tokio::test]
+async fn gotool_target_go_and_gofmt_launcher_installs_std_and_builds() -> anyhow::Result<()> {
+    require_go!();
+    let goroot = host_goroot()?;
+    launcher_builds(&launcher_files_target(
+        "go",
+        &goroot,
+        &[("bin/go", "go"), ("bin/gofmt", "gofmt")],
+        "{\"go\": [\"bin/go\"], \"gofmt\": [\"bin/gofmt\"]}",
+    ))
+    .await
 }
 
 /// Target mode, tree shape: `gotool` names the pinned SDK target, which
