@@ -209,10 +209,24 @@ impl Chain {
 /// acquiring anything after it, a later source's command quoting it
 /// included, is recorded scrubbed. Every field, as `present_material`'s
 /// `redact`, whose floor `add_scrub` applies.
+///
+/// Also adds it to the plugins' live redaction set, which a value already in
+/// it costs a read lock.
 fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
+    redact_plugin_logs(&acquired.material);
     if let Some(consumer) = &chain.consumer {
         rs.add_scrub(consumer, acquired.material.secrets().map(str::to_owned));
     }
+}
+
+/// Scrub `material`'s secrets out of every line a plugin logs from now on
+/// (D14): a cdylib's tracing reaches the host unredacted. Called wherever
+/// material comes into this process, before any plugin is handed it: read
+/// from the store, freshly acquired (a chain walk's winner and a helper's
+/// refresh both), and on every hand-out (`scrub_for_consumer`). The floor
+/// (`REDACT_MIN_LEN`) applies there as it does to the run log.
+fn redact_plugin_logs(material: &Material) {
+    hplugin_stabby::host::add_log_redaction(material.secrets());
 }
 
 /// Material plus everything a human needs to know about how it got here.
@@ -1061,6 +1075,7 @@ impl Engine {
         // read with seventy seconds left would be handed out with a 35-second
         // margin instead of the sixty it was written to have.
         if let Some(hit) = store.get(&key, now) {
+            redact_plugin_logs(&hit.material);
             return Ok(Acquired {
                 material: hit.material,
                 source: hit.source,
@@ -1080,6 +1095,7 @@ impl Engine {
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
         if let Some(hit) = store.get(&key, SystemTime::now()) {
+            redact_plugin_logs(&hit.material);
             return Ok(Acquired {
                 material: hit.material,
                 source: hit.source,
@@ -1108,6 +1124,8 @@ impl Engine {
                     sign_in,
                 })
             })?;
+        // Before anything else can log it: a presenter will be handed it.
+        redact_plugin_logs(&material);
         // E2: a target's or a deferred kind's yield is known only now. Checked
         // before anything is stored or presented; a producer's staged files go
         // with the refusal.

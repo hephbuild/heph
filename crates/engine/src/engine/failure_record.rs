@@ -21,7 +21,7 @@ use hcore::failure::{
     FailureRecord, LogRef, RECORD_CAP, WALK_SOURCES_CAP,
 };
 use hcore::hmemoizer::{MultiError, downcast_chain_ref};
-use hdriver_support::redact::{Needles, Redactor};
+use hdriver_support::redact::{Needles, redact_str};
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{
     Diagnostic, Stage, StageFrame, diagnostic_causes_bounded, find_diagnostic, member_cause,
@@ -110,15 +110,7 @@ fn scrub_text<'s>(needles: Option<&Arc<Needles>>, s: &'s str) -> Cow<'s, str> {
     let Some(needles) = needles else {
         return Cow::Borrowed(s);
     };
-    let mut r = Redactor::new(Arc::clone(needles));
-    let mut out = r.push(s.as_bytes());
-    out.extend(r.finish());
-    // A needle is a whole `str` and the marker is ASCII, so the bytes stay
-    // UTF-8; lossy only as a guard.
-    Cow::Owned(match String::from_utf8(out) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    })
+    Cow::Owned(redact_str(needles, s))
 }
 
 /// What a `warn` or louder log line on a target's failure path prints for

@@ -17,10 +17,16 @@
 //! The other direction: [`set_plugin_log_filter`] records the host's filter as a
 //! portable `pb::LogFilter`, which the loader hands each plugin so it can drop what
 //! the host would discard before formatting and forwarding it.
+//!
+//! A plugin's lines reach the host unredacted, so the host scrubs each one of
+//! the credential material this process holds ([`add_log_redaction`], D14).
 
+use hdriver_support::redact::{Needles, redact_str};
+use hplugin::driver::REDACT_MIN_LEN;
 use plugin_abi::pb;
-use std::collections::HashMap;
-use std::sync::{OnceLock, PoisonError, RwLock};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use tracing::field::{FieldSet, Value, display};
 use tracing::level_filters::LevelFilter;
 use tracing::subscriber::Interest;
@@ -146,12 +152,19 @@ fn intern(target: &str, level: Level) -> Option<&'static Metadata<'static>> {
     Some(meta)
 }
 
-/// Re-emit one plugin event on the host's current dispatcher under `target`.
+/// Re-emit one plugin event on the host's current dispatcher under `target`,
+/// scrubbed of the [live redaction set](add_log_redaction).
 pub(crate) fn emit(level: Level, target: &str, message: &str) {
     // Cheap global reject before interning: nothing is listening at this level.
     if level > LevelFilter::current() {
         return;
     }
+    // Both of the event's fields: the message carries the plugin's own fields,
+    // which its SDK renders into the line before sending it, and the target is
+    // re-emitted as the `plugin` field and the callsite's target.
+    let needles = live_needles();
+    let target = &*scrub(needles.as_ref(), target);
+    let message = &*scrub(needles.as_ref(), message);
     let Some(meta) = intern(target, level) else {
         match level {
             Level::ERROR => tracing::error!(target: FALLBACK_TARGET, plugin = %target, "{message}"),
@@ -179,6 +192,113 @@ pub(crate) fn emit(level: Level, target: &str, message: &str) {
         ];
         dispatch.event(&Event::new(meta, &fields.value_set(&values)));
     });
+}
+
+/// Most values the live redaction set holds. Past it the oldest is dropped:
+/// a set that only grew would hold every token a long-lived host (the
+/// editor's language server) ever refreshed. A refresh replaces a value,
+/// so the one dropped is the one longest replaced. Each value is a secret of
+/// a kilobyte or so, so the set stays within a few megabytes.
+const MAX_LOG_REDACTIONS: usize = 1024;
+
+/// The secret values every plugin log line is scrubbed of: the credential
+/// material this process has acquired or read from its store (D14).
+///
+/// Process-global, because a plugin's log sink is: a cdylib installs its
+/// forwarding subscriber once, and its lines carry no request or engine to
+/// look a request-scoped set up from. Nothing is removed when an engine is
+/// dropped, since another engine in the process may hold the same material;
+/// [`MAX_LOG_REDACTIONS`] is the bound instead.
+#[derive(Default)]
+struct LiveRedactions {
+    /// Oldest first, for eviction.
+    order: VecDeque<Arc<str>>,
+    known: HashSet<Arc<str>>,
+    /// The scrubber over `order`; `None` when it is empty. Rebuilt on each
+    /// change, which is an acquire, never a log line.
+    needles: Option<Arc<Needles>>,
+}
+
+impl LiveRedactions {
+    /// Add `values` at or over the floor ([`REDACT_MIN_LEN`]); a shorter one
+    /// cannot be scrubbed without corrupting ordinary output. Returns whether
+    /// the set changed.
+    fn add<'a>(&mut self, values: impl IntoIterator<Item = &'a str>, max: usize) -> bool {
+        let mut changed = false;
+        for v in values {
+            if v.len() < REDACT_MIN_LEN || self.known.contains(v) {
+                continue;
+            }
+            let v: Arc<str> = v.into();
+            self.known.insert(Arc::clone(&v));
+            self.order.push_back(v);
+            changed = true;
+        }
+        while self.order.len() > max {
+            if let Some(old) = self.order.pop_front() {
+                self.known.remove(&old);
+            }
+        }
+        if changed {
+            self.needles = Needles::new(&self.order);
+        }
+        changed
+    }
+
+    /// Whether every value in `values` is already held, or under the floor.
+    fn holds<'a>(&self, values: impl IntoIterator<Item = &'a str>) -> bool {
+        values
+            .into_iter()
+            .all(|v| v.len() < REDACT_MIN_LEN || self.known.contains(v))
+    }
+}
+
+fn live_redactions() -> &'static RwLock<LiveRedactions> {
+    static SET: OnceLock<RwLock<LiveRedactions>> = OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Scrub `values` out of every plugin log line forwarded from now on.
+///
+/// The engine calls this with each credential material's secrets as it
+/// acquires one or reads it from its store, before any plugin is handed it.
+///
+/// Best-effort, as the run log's tee is: each event is scrubbed whole, so a
+/// secret a plugin splits across two events, or transforms (base64, a
+/// URL-encoding, the `Debug` escaping the SDK renders a field with), passes
+/// through; so does a line forwarded before the value was added, such as a
+/// source plugin logging the material it is about to return.
+pub fn add_log_redaction<'a>(values: impl IntoIterator<Item = &'a str>) {
+    let values: Vec<&str> = values.into_iter().collect();
+    let set = live_redactions();
+    // The common case is a store or cell hit on material added before: a read
+    // lock, and no rebuild.
+    if set
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .holds(values.iter().copied())
+    {
+        return;
+    }
+    set.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .add(values, MAX_LOG_REDACTIONS);
+}
+
+fn live_needles() -> Option<Arc<Needles>> {
+    live_redactions()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .needles
+        .clone()
+}
+
+/// `s` scrubbed of `needles`; `s` itself when there are none.
+fn scrub<'s>(needles: Option<&Arc<Needles>>, s: &'s str) -> Cow<'s, str> {
+    match needles {
+        Some(n) => Cow::Owned(redact_str(n, s)),
+        None => Cow::Borrowed(s),
+    }
 }
 
 /// The host's log filter as encoded `pb::LogFilter`, handed to each plugin at load
@@ -539,5 +659,120 @@ mod tests {
             log(4, "plugtest_reuse", "c");
         });
         assert_eq!(off, vec![]);
+    }
+
+    // The live redaction set is process-global, so each test below scrubs
+    // values of its own: tests run as threads of one process under `cargo
+    // test`.
+
+    /// The messages `capture` saw, in order.
+    fn messages(seen: Vec<(String, Level, String)>) -> Vec<String> {
+        seen.into_iter().map(|(_, _, m)| m).collect()
+    }
+
+    /// A value added after a plugin logged is scrubbed from its next line on:
+    /// the set is live, not fixed when the plugin loaded (E3).
+    #[test]
+    fn a_secret_in_a_message_is_scrubbed_from_when_it_is_added() {
+        let seen = capture("plugtest_redact_msg=info", || {
+            log(3, "plugtest_redact_msg", "before tok-msg-0123456789");
+            super::add_log_redaction(["tok-msg-0123456789"]);
+            log(3, "plugtest_redact_msg", "after tok-msg-0123456789 end");
+        });
+        assert_eq!(
+            messages(seen),
+            vec![
+                "before tok-msg-0123456789 plugin=plugtest_redact_msg",
+                "after [redacted] end plugin=plugtest_redact_msg",
+            ]
+        );
+    }
+
+    /// A plugin's fields reach the host rendered into its line (` key=value`,
+    /// by the SDK's forwarding layer), and the target is re-emitted as the
+    /// `plugin` field and the callsite's target: both are scrubbed.
+    #[test]
+    fn a_secret_in_a_field_is_scrubbed() {
+        super::add_log_redaction(["tok-field-0123456789"]);
+        let seen = capture("info", || {
+            log(
+                3,
+                "plugtest_redact_field",
+                "presenting token=\"tok-field-0123456789\" user=\"me\"",
+            );
+            log(3, "plugtest_tok-field-0123456789", "in the target");
+        });
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    "plugtest_redact_field".to_string(),
+                    Level::INFO,
+                    "presenting token=\"[redacted]\" user=\"me\" plugin=plugtest_redact_field"
+                        .to_string()
+                ),
+                (
+                    "plugtest_[redacted]".to_string(),
+                    Level::INFO,
+                    "in the target plugin=plugtest_[redacted]".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// One event whose message spans lines is scrubbed whole. A secret split
+    /// across two *events* is not: each is scrubbed on its own (best-effort,
+    /// as the run log's tee is for a value the tool split).
+    #[test]
+    fn a_secret_on_the_second_line_of_an_event_is_scrubbed() {
+        super::add_log_redaction(["tok-line2-0123456789"]);
+        let seen = capture("plugtest_redact_lines=info", || {
+            log(
+                3,
+                "plugtest_redact_lines",
+                "material:\n  token: tok-line2-0123456789\n  done",
+            );
+        });
+        assert_eq!(
+            messages(seen),
+            vec!["material:\n  token: [redacted]\n  done plugin=plugtest_redact_lines"]
+        );
+    }
+
+    /// A value under `REDACT_MIN_LEN` is never added: scrubbing it would
+    /// corrupt ordinary output that merely contains those bytes.
+    #[test]
+    fn a_secret_under_the_floor_is_not_scrubbed() {
+        let short = "tok7sh";
+        assert!(short.len() < hplugin::driver::REDACT_MIN_LEN);
+        super::add_log_redaction([short]);
+        let seen = capture("plugtest_redact_short=info", || {
+            log(3, "plugtest_redact_short", "value tok7sh stays");
+        });
+        assert_eq!(
+            messages(seen),
+            vec!["value tok7sh stays plugin=plugtest_redact_short"]
+        );
+    }
+
+    /// Past its bound the set drops its oldest value, and stops scrubbing it;
+    /// a value added again is not a second entry.
+    #[test]
+    fn the_set_is_bounded_and_drops_its_oldest_value() {
+        let mut set = super::LiveRedactions::default();
+        assert!(set.add(["value-one-0123", "value-two-0123"], 2));
+        assert!(!set.add(["value-one-0123", "short"], 2));
+        assert!(set.holds(["value-one-0123", "short"]));
+        assert!(set.add(["value-three-0123"], 2));
+        assert!(!set.holds(["value-one-0123"]));
+        assert!(set.holds(["value-two-0123", "value-three-0123"]));
+        let needles = set.needles.as_ref().expect("needles");
+        assert_eq!(
+            hdriver_support::redact::redact_str(
+                needles,
+                "value-one-0123 value-two-0123 value-three-0123"
+            ),
+            "value-one-0123 [redacted] [redacted]"
+        );
     }
 }
