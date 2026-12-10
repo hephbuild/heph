@@ -15,10 +15,6 @@
 //! Everything that maps a credential's material onto a cache client lives in
 //! [`client_material`] and the providers below it: the one place that knows the
 //! field names of each material kind.
-#![expect(
-    dead_code,
-    reason = "stage 3 U3a in progress: the providers and the pre-lock call are wired next"
-)]
 
 use crate::engine::Engine;
 use crate::engine::credential::{Chain, Material};
@@ -212,8 +208,11 @@ impl CacheCredentialCell {
         })
     }
 
-    pub(crate) fn credential(&self) -> &Addr {
-        &self.credential
+    /// The cell for `def`, when it names a credential.
+    pub(crate) fn for_def(def: &crate::engine::RemoteCacheDef) -> Option<Arc<Self>> {
+        def.credential
+            .as_ref()
+            .map(|addr| Self::new(&def.name, addr, def.backend_kind()))
     }
 
     /// The sign-in command, for an auth failure after the cache was enabled.
