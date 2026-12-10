@@ -14,6 +14,7 @@
 //! Every type that crosses the seam is plain data (`serde` both ways), so the
 //! same calls can later be encoded across a cdylib boundary unchanged.
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -510,7 +511,8 @@ pub fn check_declaration(component: &str, decl: &PresenterDecl) -> anyhow::Resul
         .chain(&decl.shims)
         .chain(&decl.subdir)
     {
-        validate_file_name(name)?;
+        validate_file_name(name)
+            .with_context(|| format!("presenter `{component}` declares the name {name:?}"))?;
     }
     if let Some(sub) = &decl.subdir
         && !owned.contains(&sub.as_str())
@@ -563,7 +565,8 @@ pub fn check_rendered(
     }
     let owned = owned_host_names(component);
     for name in rendered.files.keys() {
-        validate_file_name(name)?;
+        validate_file_name(name)
+            .with_context(|| format!("presenter `{component}` rendered the file {name:?}"))?;
         if !decl.templated && !decl.files.iter().any(|d| d == name) {
             anyhow::bail!(
                 "presenter `{component}` rendered the file `{name}`, which it does not declare"
@@ -609,7 +612,8 @@ pub fn check_merged(component: &str, decl: &PresenterDecl, merged: &Merged) -> a
         }
     }
     for name in merged.files.keys() {
-        validate_file_name(name)?;
+        validate_file_name(name)
+            .with_context(|| format!("presenter `{component}` merged the file {name:?}"))?;
         if !decl.merged_files.contains(name) {
             anyhow::bail!(
                 "presenter `{component}` merged the file `{name}`, which it does not declare"
@@ -631,7 +635,6 @@ pub fn guarded<T>(component: &str, f: impl FnOnce() -> anyhow::Result<T>) -> any
 /// Read a helper request body, bounded to [`HELPER_STDIN_MAX`] bytes and
 /// decoded as UTF-8. Both refusals say which.
 pub fn read_request(r: impl std::io::Read) -> anyhow::Result<String> {
-    use anyhow::Context as _;
     use std::io::Read as _;
     let mut buf = Vec::new();
     let limit = u64::try_from(HELPER_STDIN_MAX).unwrap_or(u64::MAX) + 1;
