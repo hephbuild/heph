@@ -877,8 +877,9 @@ async fn a_disabled_cache_is_a_typed_event_and_in_the_summary() -> anyhow::Resul
     let last = skips
         .last()
         .context("the batch reports the cache's skips")?;
-    // The other targets skipped it while the walk ran or after the turn-off;
-    // which, depends on timing.
+    // Every target skipped it, while the walk ran (`closure_pending`) or
+    // after the turn-off (`disabled`), the one whose fetch turned it off
+    // included; which reason, depends on timing.
     assert!(
         last.values().sum::<u64>() >= 1,
         "the other targets skipped it: {last:?}"
