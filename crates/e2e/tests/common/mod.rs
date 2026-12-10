@@ -17,21 +17,60 @@ use heph::pluginexec;
 use heph::pluginhttp;
 use heph::pluginstatictarget;
 use hplugin::credential::CredentialPresenter;
+use hplugin::function::PluginFnDef;
 use htestkit::WorkspaceBuilder;
 use std::sync::Arc;
 
 pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
 
-/// The plugins whose presenters a [`Workspace`] configures beside auth's (D7):
-/// a workspace presenting through aws, gcp, kubernetes or docker names these
-/// plugin entries, so the harness does too. `oci` here is its presenters only.
-pub type PresenterPlugin = (&'static str, fn() -> Vec<Arc<dyn CredentialPresenter>>);
+/// The plugins whose presenters and BUILD functions a [`Workspace`] configures
+/// beside auth's (D7, D3): a workspace presenting through aws, gcp, kubernetes
+/// or docker, or calling `heph.aws.*`, names these plugin entries, so the
+/// harness does too. `oci` here is its presenters only.
+pub type PresenterPlugin = (
+    &'static str,
+    fn() -> Vec<Arc<dyn CredentialPresenter>>,
+    fn(&str) -> Vec<PluginFnDef>,
+);
 pub const PRESENTER_PLUGINS: [PresenterPlugin; 4] = [
-    (hplugin_aws::PLUGIN, hplugin_aws::presenters),
-    (hplugin_gcp::PLUGIN, hplugin_gcp::presenters),
-    (hplugin_k8s::PLUGIN, hplugin_k8s::presenters),
-    ("oci", hplugin_oci::pluginoci::credential::presenters),
+    (
+        hplugin_aws::PLUGIN,
+        hplugin_aws::presenters,
+        hplugin_aws::functions::functions,
+    ),
+    (
+        hplugin_gcp::PLUGIN,
+        hplugin_gcp::presenters,
+        hplugin_gcp::functions::functions,
+    ),
+    (
+        hplugin_k8s::PLUGIN,
+        hplugin_k8s::presenters,
+        hplugin_k8s::functions::functions,
+    ),
+    (
+        "oci",
+        hplugin_oci::pluginoci::credential::presenters,
+        |_| vec![],
+    ),
 ];
+
+/// A [`PresenterPlugin`]'s parts. Its functions go through the stable ABI and
+/// back, as the plugin's cdylib hands them to the host, so a call crosses the
+/// seam a real workspace's does.
+fn presenter_plugin_parts(
+    name: &str,
+    presenters: fn() -> Vec<Arc<dyn CredentialPresenter>>,
+    functions: fn(&str) -> Vec<PluginFnDef>,
+) -> Result<PluginParts> {
+    let (named, handle) = hplugin_sdk::stabby::make_plugin_functions(name, functions(name))?;
+    let functions =
+        hplugin_stabby::load_stable::decode_functions(name, named.into_iter().collect(), handle)
+            .with_context(|| format!("the {name} plugin's functions across the ABI"))?;
+    Ok(PluginParts::default()
+        .with_presenters(presenters())
+        .with_functions(functions))
+}
 
 /// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
 /// to a single read+write remote cache at `remote_uri`. Each call gets its own
@@ -284,13 +323,14 @@ impl Workspace {
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .with_managed_driver(Box::new(pluginhttp::Driver))
             .with_driver(Box::new(heph::plugintemplate::Driver));
-        let builder = PRESENTER_PLUGINS
-            .into_iter()
-            .fold(builder, |b, (name, presenters)| {
-                b.with_plugin(name, move |_| {
-                    Ok(PluginParts::default().with_presenters(presenters()))
-                })
-            });
+        let builder =
+            PRESENTER_PLUGINS
+                .into_iter()
+                .fold(builder, |b, (name, presenters, functions)| {
+                    b.with_plugin(name, move |_| {
+                        presenter_plugin_parts(name, presenters, functions)
+                    })
+                });
         let builder = if let Some(p) = p {
             builder.with_parallelism(p)
         } else {
@@ -382,10 +422,10 @@ impl Workspace {
         engine
             .register_driver(|_| Box::new(heph::plugintemplate::Driver))
             .context("reopen: register template driver")?;
-        for (name, presenters) in PRESENTER_PLUGINS {
+        for (name, presenters, functions) in PRESENTER_PLUGINS {
             engine
                 .register_plugin(name, |_| {
-                    Ok(PluginParts::default().with_presenters(presenters()))
+                    presenter_plugin_parts(name, presenters, functions)
                 })
                 .with_context(|| format!("reopen: register the {name} presenters"))?;
         }

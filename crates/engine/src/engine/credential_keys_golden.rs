@@ -481,6 +481,152 @@ fn resolution_key_adversarial() {
     }
 }
 
+/// `heph.<plugin>.<name>(...)` of a vendor plugin, as a BUILD file calls it:
+/// the arguments checked against its signature, defaults filled in.
+fn vendor_call(
+    defs: Vec<hplugin::function::PluginFnDef>,
+    name: &str,
+    named: &[(&str, Value)],
+) -> Value {
+    let d = defs
+        .into_iter()
+        .find(|d| d.name == name)
+        .unwrap_or_else(|| panic!("no vendor function {name}"));
+    let (positional, named) = d
+        .signature
+        .validate_args(
+            name,
+            vec![],
+            named
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+    futures::executor::block_on(d.func.call(
+        &FnCallContext {
+            pkg: "auth",
+            root: Path::new("/ws"),
+        },
+        FnArgs { positional, named },
+    ))
+    .and_then(FnOutcome::into_value_only)
+    .unwrap_or_else(|e| panic!("{name}: {e:#}"))
+}
+
+/// D3: a vendor function expands to the `heph.auth.exec(...)` an author
+/// would write by hand (docs/CREDENTIALS.md writes each one out), "and so does
+/// its key": the dicts are equal and the resolution keys are the same bytes.
+#[test]
+fn vendor_functions_key_as_the_hand_written_exec() {
+    let aws = || hplugin_aws::functions::functions("aws");
+    let cases: Vec<(&str, Value, Value)> = vec![
+        (
+            "aws.sso_profile",
+            vendor_call(
+                aws(),
+                "sso_profile",
+                &[("profile", s("main")), ("tool", s("//tools:aws"))],
+            ),
+            call(
+                "exec",
+                vec![list(&[
+                    "aws",
+                    "configure",
+                    "export-credentials",
+                    "--profile",
+                    "main",
+                    "--format",
+                    "process",
+                ])],
+                &[
+                    (
+                        "fields",
+                        map(&[
+                            ("access_key_id", s("AccessKeyId")),
+                            ("secret_access_key", s("SecretAccessKey")),
+                            ("session_token", s("SessionToken")),
+                        ]),
+                    ),
+                    ("expires", s("Expiration")),
+                    ("kind", s("aws")),
+                    (
+                        "login",
+                        Value::List(vec![list(&["aws", "sso", "login", "--profile", "main"])]),
+                    ),
+                    ("tools", list(&["//tools:aws"])),
+                    (
+                        "present",
+                        call("aws_process", vec![], &[("profile", s("main"))]),
+                    ),
+                ],
+            ),
+        ),
+        (
+            "aws.ecr_login",
+            vendor_call(
+                aws(),
+                "ecr_login",
+                &[
+                    ("tool", s("//tools:aws")),
+                    (
+                        "registry",
+                        s("111111111111.dkr.ecr.eu-west-1.amazonaws.com"),
+                    ),
+                ],
+            ),
+            call(
+                "exec",
+                vec![list(&[
+                    "aws",
+                    "ecr",
+                    "get-login-password",
+                    "--region",
+                    "eu-west-1",
+                ])],
+                &[
+                    ("fields", map(&[("username", literal("AWS"))])),
+                    ("kind", s("basic")),
+                    ("ttl", s("11h")),
+                    ("tools", list(&["//tools:aws"])),
+                ],
+            ),
+        ),
+        (
+            "gcp.access_token",
+            vendor_call(
+                hplugin_gcp::functions::functions("gcp"),
+                "access_token",
+                &[("tool", s("//tools:gcloud"))],
+            ),
+            call(
+                "exec",
+                vec![list(&[
+                    "gcloud",
+                    "config",
+                    "config-helper",
+                    "--format=json",
+                ])],
+                &[
+                    ("fields", map(&[("token", s("credential.access_token"))])),
+                    ("expires", s("credential.token_expiry")),
+                    ("kind", s("bearer")),
+                    ("ttl", s("45m")),
+                    (
+                        "login",
+                        Value::List(vec![list(&["gcloud", "auth", "login"])]),
+                    ),
+                    ("tools", list(&["//tools:gcloud"])),
+                ],
+            ),
+        ),
+    ];
+    for (name, vendor, by_hand) in cases {
+        assert_eq!(vendor, by_hand, "{name}: the expansion");
+        assert_eq!(key_of(&vendor), key_of(&by_hand), "{name}: the key");
+    }
+}
+
 // Captured at 432ef87b4, before the presenter seam.
 const GOLDEN_SOURCES: &[(&str, &str)] = &[
     ("env", "14b1c4850f85ad6a"),
