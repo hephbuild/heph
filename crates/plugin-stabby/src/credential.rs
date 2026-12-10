@@ -194,17 +194,18 @@ impl PluginSource {
         let component = self.component();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CtxCall>();
         let env = Arc::new(EnvSlot::default());
-        // Declared before the plugin's future, so it drops after it: the
-        // pointer it holds is never read once this call is over.
-        let _clear = env.fill(ctx);
         let handle = HostSourceContext::wrap(ctx.root().to_path_buf(), Arc::clone(&env), tx);
         let body = request(config)?;
-        let fut = self.handle.invoke(method, body, handle);
+        // `ctx` is lent to the slot only inside these two calls (the entry
+        // point and each poll), never across an await: see `EnvSlot`.
+        let fut = env.lend(ctx, || self.handle.invoke(method, body, handle));
         let mut fut = std::pin::pin!(fut);
+        let guest = std::future::poll_fn(|cx| env.lend(ctx, || fut.as_mut().poll(cx)));
+        let mut guest = std::pin::pin!(guest);
         let mut serving = futures::stream::FuturesUnordered::new();
         let reply = loop {
             tokio::select! {
-                reply = &mut fut => break reply,
+                reply = &mut guest => break reply,
                 Some(call) = rx.recv() => serving.push(serve(ctx, call)),
                 Some(()) = serving.next(), if !serving.is_empty() => {}
             }
@@ -255,6 +256,11 @@ impl CredentialSource for PluginSource {
 /// A context call the plugin made that waits, answered by the source call
 /// that handed the context out.
 enum CtxCall {
+    /// An `env` lookup made outside the host's poll (`EnvSlot`).
+    Env {
+        name: String,
+        reply: tokio::sync::oneshot::Sender<SVec<u8>>,
+    },
     Resolves {
         program: String,
         runner: Option<String>,
@@ -271,6 +277,7 @@ enum CtxCall {
 /// over, so the answer has nowhere to go.
 async fn serve(ctx: &dyn SourceContext, call: CtxCall) {
     let (answer, reply) = match call {
+        CtxCall::Env { name, reply } => (host_reply(Ok(ctx.env(&name))), reply),
         CtxCall::Resolves {
             program,
             runner,
@@ -295,8 +302,19 @@ fn host_reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
     }
 }
 
-/// The engine's context, for the synchronous `env` lookup, for exactly as
-/// long as the source call that handed it out.
+/// The engine's context, lent for the synchronous `env` lookup while the host
+/// is inside the plugin's entry point or a poll of its future, and only then.
+///
+/// The lend is scoped to a stack frame (`lend`), not to the call's future: a
+/// guard owned by the future would be skipped if that future were leaked
+/// (`mem::forget`, a leaked box), which safe code may do, and a plugin task
+/// still holding the context would then read a dangling pointer. A stack
+/// frame's guard runs on return and on unwind alike, and no poll is in
+/// progress once the future is leaked.
+///
+/// A lookup made outside a lend (the SDK runs a source on the plugin's own
+/// runtime, so most are) goes to the loop serving the call instead
+/// (`CtxCall::Env`), and waits for it.
 #[derive(Default)]
 struct EnvSlot(Mutex<Option<CtxPtr>>);
 
@@ -307,34 +325,36 @@ struct CtxPtr(*const (dyn SourceContext + 'static));
 // is only dereferenced under `EnvSlot`'s lock, while it is valid.
 unsafe impl Send for CtxPtr {}
 
-/// Clears the slot when the call ends, however it ends.
-struct ClearOnDrop(Arc<EnvSlot>);
+/// Empties the slot when `EnvSlot::lend`'s frame ends, by return or unwind.
+struct Unlend<'s>(&'s EnvSlot);
 
-impl Drop for ClearOnDrop {
+impl Drop for Unlend<'_> {
     fn drop(&mut self) {
         *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
 impl EnvSlot {
-    fn fill(self: &Arc<Self>, ctx: &dyn SourceContext) -> ClearOnDrop {
+    /// `f`, with `ctx` lent to the slot for exactly its duration.
+    fn lend<R>(&self, ctx: &dyn SourceContext, f: impl FnOnce() -> R) -> R {
         let ptr: *const (dyn SourceContext + '_) = ctx;
-        // SAFETY: only the trait object's lifetime bound changes. The pointer
-        // is read under the lock (`env`), and the guard returned here empties
-        // the slot, under the same lock, before `ctx`'s borrow ends.
+        // SAFETY: only the trait object's lifetime bound changes. `ctx` is
+        // borrowed for this whole frame; the pointer is read only under the
+        // lock (`env`), and `Unlend`, a local of this frame that nothing can
+        // forget, empties the slot under the same lock before the frame ends,
+        // waiting out a read in progress on another thread.
         let ptr: *const (dyn SourceContext + 'static) = unsafe { std::mem::transmute(ptr) };
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(CtxPtr(ptr));
-        ClearOnDrop(Arc::clone(self))
+        let _unlend = Unlend(self);
+        f()
     }
 
-    fn env(&self, name: &str) -> anyhow::Result<Option<String>> {
+    /// The lent context's answer for `name`; `None` when nothing is lent.
+    fn env(&self, name: &str) -> Option<Option<String>> {
         let slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ptr) = slot.as_ref() else {
-            anyhow::bail!("a credential source's context was used after its call ended");
-        };
-        // SAFETY: the slot holds the pointer only while the borrow it came
-        // from is alive (`fill`), and the lock is held for this read.
-        Ok(unsafe { &*ptr.0 }.env(name))
+        // SAFETY: the slot holds the pointer only inside `lend`, while the
+        // borrow it came from is alive, and the lock is held for this read.
+        slot.as_ref().map(|ptr| unsafe { &*ptr.0 }.env(name))
     }
 }
 
@@ -385,9 +405,21 @@ impl StableSourceContext for HostSourceContext {
     extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8> {
         match method {
             CONTEXT_ROOT => host_reply(Ok(self.root.to_string_lossy().into_owned())),
-            CONTEXT_ENV => {
-                host_reply(decode_req::<String>(&req).and_then(|name| self.env.env(&name)))
-            }
+            CONTEXT_ENV => match decode_req::<String>(&req) {
+                Err(e) => host_reply::<()>(Err(e)),
+                Ok(name) => match self.env.env(&name) {
+                    Some(value) => host_reply(Ok(value)),
+                    // Not inside the host's poll: wait for the loop serving
+                    // the call. A lookup from the thread that loop polls on
+                    // is inside a lend, so this wait is always on another
+                    // thread (the SDK's runtime) and cannot block the loop
+                    // it waits for. A call already over answers at once
+                    // (`Waiting::reply`).
+                    None => futures::executor::block_on(
+                        self.ask(|reply| CtxCall::Env { name, reply }).reply(),
+                    ),
+                },
+            },
             other => host_reply::<()>(Err(anyhow::anyhow!(
                 "unknown credential context call {other}"
             ))),
@@ -416,5 +448,239 @@ impl StableSourceContext for HostSourceContext {
             }
         };
         dynify(stabby::boxed::Box::new(fut))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The host end of a source's context, against a hand-written guest: the
+    //! SDK's guest (`hplugin_sdk`'s round-trip tests) always runs its body on
+    //! its own runtime, so a lookup inside the host's poll and a handle kept
+    //! past its call are only reachable from here.
+    use super::*;
+    use crate::abi::{StableCredentialSource, StableSourceContextDyn as _};
+    use hplugin::credential::source::CommandOutput;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    struct FakeCtx {
+        root: PathBuf,
+        env: BTreeMap<String, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl SourceContext for FakeCtx {
+        fn root(&self) -> &Path {
+            &self.root
+        }
+        fn env(&self, name: &str) -> Option<String> {
+            self.env.get(name).cloned()
+        }
+        async fn resolves(&self, _: &str, _: Option<&str>) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        async fn run_command(&self, _: CommandRequest) -> anyhow::Result<CommandOutput> {
+            anyhow::bail!("no commands here")
+        }
+    }
+
+    fn fake_ctx() -> FakeCtx {
+        FakeCtx {
+            root: PathBuf::from("/ws"),
+            env: BTreeMap::from([("TOKEN".to_owned(), "t0k".to_owned())]),
+        }
+    }
+
+    /// The host's context handle as a test guest holds it.
+    struct Kept(DynSourceContext);
+    // SAFETY: as for `PluginSource`: an owned `Send + Sync` box on the far side.
+    unsafe impl Send for Kept {}
+    // SAFETY: as above.
+    unsafe impl Sync for Kept {}
+
+    impl Kept {
+        fn env(&self, name: &str) -> anyhow::Result<Option<String>> {
+            let reply = self.0.call(CONTEXT_ENV, request(name)?);
+            answer(&reply, Stage::Run, "test", "env")
+        }
+    }
+
+    /// Where a test guest makes its `env` lookup.
+    #[derive(Clone, Copy)]
+    enum Mode {
+        /// Synchronously, inside the host's poll of its future.
+        InPoll,
+        /// From a thread of its own while its future is pending: the SDK's
+        /// shape (a body on the plugin's runtime).
+        OtherThread,
+        /// Not at all: it keeps the handle past the call.
+        Keep,
+    }
+
+    struct TestSource {
+        mode: Mode,
+        kept: Arc<Mutex<Option<Kept>>>,
+    }
+
+    /// `env`'s answer as a probe's reply, so the test reads it back.
+    fn probe_reply(env: anyhow::Result<Option<String>>) -> SVec<u8> {
+        host_reply(env.map(|v| ProbeOutcome::skip(v.unwrap_or_else(|| "<unset>".to_owned()))))
+    }
+
+    impl StableCredentialSource for TestSource {
+        extern "C" fn call(&self, method: u32, _: SVec<u8>) -> SVec<u8> {
+            host_reply::<()>(Err(anyhow::anyhow!("no sync method {method}")))
+        }
+
+        extern "C" fn invoke<'a>(
+            &'a self,
+            _: u32,
+            _: SVec<u8>,
+            ctx: DynSourceContext,
+        ) -> DynFuture<'a, SVec<u8>> {
+            let ctx = Kept(ctx);
+            match self.mode {
+                Mode::InPoll => dynify(stabby::boxed::Box::new(async move {
+                    probe_reply(ctx.env("TOKEN"))
+                })),
+                Mode::OtherThread => {
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        // A probe already over has no one to answer.
+                        let _sent = tx.send(ctx.env("TOKEN"));
+                    });
+                    dynify(stabby::boxed::Box::new(async move {
+                        probe_reply(rx.await.unwrap_or_else(|e| Err(e.into())))
+                    }))
+                }
+                Mode::Keep => {
+                    *self.kept.lock().unwrap() = Some(ctx);
+                    // Never ready: the host decides when the call ends.
+                    dynify(stabby::boxed::Box::new(futures::future::pending()))
+                }
+            }
+        }
+    }
+
+    fn source(mode: Mode) -> (PluginSource, Arc<Mutex<Option<Kept>>>) {
+        let kept = Arc::new(Mutex::new(None));
+        let handle: DynCredentialSource = dynify(stabby::boxed::Box::new(TestSource {
+            mode,
+            kept: Arc::clone(&kept),
+        }));
+        (PluginSource::new("test", "src".to_owned(), handle), kept)
+    }
+
+    /// Starts a `Keep` source's call, polls it once (the guest keeps its
+    /// handle and stays pending), and returns the call, still in flight.
+    fn started<'a>(
+        src: &'a PluginSource,
+        ctx: &'a FakeCtx,
+    ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<ProbeOutcome>> + Send + 'a>> {
+        let mut call = src.probe(ctx, &serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let pending = call
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_pending();
+        assert!(pending, "a `Keep` guest never answers");
+        call
+    }
+
+    fn assert_ended(err: &anyhow::Error) {
+        assert!(
+            format!("{err:#}").contains("after its call ended"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn env_inside_the_hosts_poll_is_answered_from_the_lent_context() {
+        let (src, _) = source(Mode::InPoll);
+        let out = src.probe(&fake_ctx(), &serde_json::Value::Null).await;
+        assert_eq!(out.unwrap(), ProbeOutcome::skip("t0k"));
+    }
+
+    #[tokio::test]
+    async fn env_from_another_thread_is_answered_by_the_serving_loop() {
+        let (src, _) = source(Mode::OtherThread);
+        let out = src.probe(&fake_ctx(), &serde_json::Value::Null).await;
+        assert_eq!(out.unwrap(), ProbeOutcome::skip("t0k"));
+    }
+
+    #[tokio::test]
+    async fn a_context_used_after_its_call_was_dropped_is_an_error() {
+        let (src, kept) = source(Mode::Keep);
+        let ctx = fake_ctx();
+        drop(started(&src, &ctx));
+        drop(ctx);
+        let kept = kept
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the guest kept its context");
+        assert_ended(&kept.env("TOKEN").unwrap_err());
+        let req = request(&CommandRequest {
+            argv: vec!["true".to_owned()],
+            env: Vec::new(),
+            runner: None,
+            timeout: std::time::Duration::from_secs(1),
+        })
+        .unwrap();
+        let reply = kept.0.invoke(CONTEXT_RUN_COMMAND, req).await;
+        assert_ended(
+            &answer::<CommandOutput>(&reply, Stage::Run, "test", "run_command").unwrap_err(),
+        );
+    }
+
+    /// The soundness case a guard owned by the call's future misses: the
+    /// call leaked (safe code may `mem::forget` it), so no destructor runs,
+    /// and its context freed under it. With the guard, the slot still held
+    /// the pointer and this lookup read freed memory. Now nothing is lent
+    /// outside a poll, so the lookup goes to the leaked call's loop and waits
+    /// on it for good: a leak's hang, which is safe, never a dangling read.
+    #[tokio::test]
+    async fn a_context_used_after_its_call_was_leaked_never_reads_it() {
+        let (src, kept) = source(Mode::Keep);
+        let ctx = fake_ctx();
+        let _leaked: &mut _ = Box::leak(Box::new(started(&src, &ctx)));
+        drop(ctx);
+        let kept = kept
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the guest kept its context");
+        let lookup = std::thread::spawn(move || kept.env("TOKEN"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !lookup.is_finished(),
+            "the lookup answered: {:?}",
+            lookup.join().map(|r| r.map_err(|e| format!("{e:#}")))
+        );
+        // The thread stays parked on the leaked call; the process ends it.
+    }
+
+    #[tokio::test]
+    async fn an_unknown_context_call_is_an_error_naming_it() {
+        let (src, kept) = source(Mode::Keep);
+        let ctx = fake_ctx();
+        let _call = started(&src, &ctx);
+        let kept = kept
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the guest kept its context");
+        let handle = &kept.0;
+        let sync = answer::<()>(&handle.call(99, SVec::new()), Stage::Run, "t", "x").unwrap_err();
+        assert!(
+            format!("{sync:#}").contains("unknown credential context call 99"),
+            "{sync:#}"
+        );
+        let reply = handle.invoke(98, SVec::new()).await;
+        let waiting = answer::<()>(&reply, Stage::Run, "t", "x").unwrap_err();
+        assert!(
+            format!("{waiting:#}").contains("unknown credential context call 98"),
+            "{waiting:#}"
+        );
     }
 }
