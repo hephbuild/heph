@@ -37,6 +37,7 @@ use hbuiltins::plugincredential::{
 };
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::Matcher;
+use hplugin::credential::source::Yield;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -435,6 +436,45 @@ pub struct ExplainStep {
     skipped: Option<String>,
     /// What to do about the skip.
     hint: String,
+    /// The material kind it yields (`aws`, `bearer`, `id_token`, `basic`,
+    /// `files`), known from its declaration. Absent when it is known only
+    /// once the source acquires (`yields_at_acquire`), or when the fields it
+    /// yields fit no single kind (`yields_fields` lists them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    yields: Option<String>,
+    /// The fields (or, for `files`, the file names) it yields, sorted; empty
+    /// when known only at acquire.
+    yields_fields: Vec<String>,
+    /// Whether what it yields is known only once it acquires (a target or a
+    /// passthrough source): the kind check runs then, not at parse.
+    yields_at_acquire: bool,
+    /// The presenters of the presentation it uses, in call order, each with
+    /// the kinds it accepts.
+    presenters: Vec<ExplainPresenter>,
+}
+
+/// One presenter in [`ExplainStep::presenters`].
+#[derive(Debug, serde::Serialize, output::Shape)]
+pub struct ExplainPresenter {
+    /// The presenter component, `<plugin>.<local>` (`auth.template`).
+    presenter: String,
+    /// The material kinds whose fields meet every field it requires.
+    accepts: Vec<String>,
+    /// Whether it requires no material field, so any kind meets it
+    /// (`accepts` is then empty).
+    accepts_any: bool,
+}
+
+impl ExplainStep {
+    /// What the source yields, for the text form.
+    fn yields_text(&self) -> String {
+        match &self.yields {
+            _ if self.yields_at_acquire => "a kind known at acquire".to_string(),
+            Some(kind) => kind.clone(),
+            None if self.yields_fields.is_empty() => "nothing".to_string(),
+            None => format!("{} (no single kind)", self.yields_fields.join(", ")),
+        }
+    }
 }
 
 async fn explain(
@@ -477,17 +517,7 @@ async fn explain_body(
         );
     }
     let def = parse_declaration(&spec)?;
-    let walk = engine.walk_chain(&rs, &addr, &def).await;
-    let steps: Vec<ExplainStep> = walk
-        .iter()
-        .map(|s| ExplainStep {
-            index: s.index,
-            source: s.label.clone(),
-            chosen: s.skipped.is_none(),
-            skipped: s.skipped.clone(),
-            hint: s.hint.clone(),
-        })
-        .collect();
+    let steps = explain_steps(&engine, &rs, &addr, &def).await?;
 
     if json.enabled() {
         // `--json` reports the walk and exits 0 either way: whether a source
@@ -506,6 +536,56 @@ async fn explain_body(
         anyhow::bail!("no source applies here");
     }
     Ok(())
+}
+
+/// The chain walk of `def`, each source with what it yields and what its
+/// presenters accept (I14).
+async fn explain_steps(
+    engine: &Arc<Engine>,
+    rs: &Arc<crate::engine::request_state::RequestState>,
+    addr: &Addr,
+    def: &CredentialDef,
+) -> anyhow::Result<Vec<ExplainStep>> {
+    let walk = engine.walk_chain(rs, addr, def).await;
+    walk.iter()
+        .map(|s| {
+            let source = def
+                .sources
+                .get(s.index)
+                .with_context(|| format!("{addr} has no source {}", s.index + 1))?;
+            let kinds = engine
+                .source_kinds(def, source)
+                .with_context(|| format!("{addr}: source {} ({})", s.index + 1, s.label))?;
+            let (yields_fields, yields_at_acquire) = match &kinds.yields {
+                Yield::Fields(f) | Yield::Files(f) => (f.iter().cloned().collect(), false),
+                Yield::Deferred => (Vec::new(), true),
+            };
+            Ok(ExplainStep {
+                index: s.index,
+                source: s.label.clone(),
+                chosen: s.skipped.is_none(),
+                skipped: s.skipped.clone(),
+                hint: s.hint.clone(),
+                yields: kinds.yields.kind().map(|k| k.as_str().to_string()),
+                yields_fields,
+                yields_at_acquire,
+                presenters: kinds
+                    .presenters
+                    .into_iter()
+                    .map(|p| ExplainPresenter {
+                        presenter: p.component,
+                        accepts_any: p.accepts.is_none(),
+                        accepts: p
+                            .accepts
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|k| k.as_str().to_string())
+                            .collect(),
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// What `explain` prints on stdout.
@@ -534,6 +614,22 @@ fn render_explain(addr: &Addr, steps: &[ExplainStep]) -> anyhow::Result<String> 
                 ))?;
                 line(format_args!("{:28}→ {}", "", s.hint))?;
             }
+        }
+        // The kind check's two sides (I14), after the lines above so those
+        // keep their order.
+        line(format_args!("{:28}yields {}", "", s.yields_text()))?;
+        for p in &s.presenters {
+            let accepts = if p.accepts_any {
+                "any kind".to_string()
+            } else if p.accepts.is_empty() {
+                "no material kind".to_string()
+            } else {
+                p.accepts.join(", ")
+            };
+            line(format_args!(
+                "{:28}presented by {}, which accepts {accepts}",
+                "", p.presenter
+            ))?;
         }
     }
     Ok(out)
@@ -1106,6 +1202,78 @@ mod tests {
         Ok(())
     }
 
+    /// `explain` shows the kind check's two sides (I14), in the text and in
+    /// `--json`: what each source yields (known at parse, or only at acquire)
+    /// and what each presenter of its presentation accepts. The fields it had
+    /// before stay as they were.
+    #[tokio::test]
+    async fn explain_shows_yielded_and_accepted_kinds() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let passthrough = Value::Map(
+            [
+                ("kind".to_string(), s("passthrough")),
+                (
+                    "paths".to_string(),
+                    Value::Map(
+                        [("token".to_string(), s("/heph-auth-test/certainly/not/here"))].into(),
+                    ),
+                ),
+            ]
+            .into(),
+        );
+        let engine = credential_engine(root.path(), vec![env_source("TOKEN"), passthrough])?;
+        let rs = engine.new_state();
+        let addr = token();
+        let spec = Arc::clone(&engine).get_spec(rs.clone(), &addr).await?;
+        let def = parse_declaration(&spec)?;
+        let steps = explain_steps(&engine, &rs, &addr, &def).await?;
+
+        let text = render_explain(&addr, &steps)?;
+        assert!(text.contains("yields bearer\n"), "{text}");
+        assert!(text.contains("yields a kind known at acquire\n"), "{text}");
+        assert!(
+            text.contains("presented by auth.template, which accepts bearer\n"),
+            "{text}"
+        );
+        // A skipped source's hint is still the line right after it.
+        let lines: Vec<&str> = text.lines().collect();
+        let skipped = lines
+            .iter()
+            .position(|l| l.contains("skipped:"))
+            .expect("the passthrough is skipped");
+        assert!(
+            lines
+                .get(skipped + 1)
+                .is_some_and(|l| l.trim_start().starts_with("→ ")),
+            "{text}"
+        );
+
+        let json = serde_json::to_value(ExplainView {
+            addr: addr.format(),
+            sources: steps,
+        })?;
+        let template = serde_json::json!([{
+            "presenter": "auth.template",
+            "accepts": ["bearer"],
+            "accepts_any": false,
+        }]);
+        let env = &json["sources"][0];
+        assert_eq!(env["source"], "env(TOKEN)", "{json:#}");
+        assert_eq!(env["index"], 0);
+        assert!(env["hint"].is_string(), "{json:#}");
+        assert_eq!(env["yields"], "bearer", "{json:#}");
+        assert_eq!(env["yields_fields"], serde_json::json!(["token"]));
+        assert_eq!(env["yields_at_acquire"], false);
+        assert_eq!(env["presenters"], template, "{json:#}");
+        let pass = &json["sources"][1];
+        assert_eq!(pass["chosen"], false, "{json:#}");
+        assert!(pass.get("yields").is_none(), "{json:#}");
+        assert_eq!(pass["yields_fields"], serde_json::json!([]));
+        assert_eq!(pass["yields_at_acquire"], true);
+        assert_eq!(pass["presenters"], template, "{json:#}");
+        Ok(())
+    }
+
     async fn run_login(engine: Arc<Engine>) -> anyhow::Result<()> {
         run_login_with(engine, false).await
     }
@@ -1137,7 +1305,21 @@ mod tests {
         output::check_keys(&aws)?;
         output::check_keys(&ExplainView {
             addr: "//auth:token".to_string(),
-            sources: Vec::new(),
+            sources: vec![ExplainStep {
+                index: 0,
+                source: "env(TOKEN)".to_string(),
+                chosen: false,
+                skipped: Some("TOKEN unset".to_string()),
+                hint: "set TOKEN".to_string(),
+                yields: Some("bearer".to_string()),
+                yields_fields: vec!["token".to_string()],
+                yields_at_acquire: false,
+                presenters: vec![ExplainPresenter {
+                    presenter: "auth.template".to_string(),
+                    accepts: vec!["bearer".to_string()],
+                    accepts_any: false,
+                }],
+            }],
         })?;
         output::check_keys(&LogoutRecord {
             cleared: "/home/.heph/auth".into(),
@@ -1476,6 +1658,14 @@ mod tests {
                 chosen: false,
                 skipped: Some("TOKEN unset".to_string()),
                 hint: "export TOKEN".to_string(),
+                yields: Some("bearer".to_string()),
+                yields_fields: vec!["token".to_string()],
+                yields_at_acquire: false,
+                presenters: vec![ExplainPresenter {
+                    presenter: "auth.template".to_string(),
+                    accepts: vec!["bearer".to_string()],
+                    accepts_any: false,
+                }],
             },
             ExplainStep {
                 index: 1,
@@ -1483,14 +1673,28 @@ mod tests {
                 chosen: true,
                 skipped: None,
                 hint: String::new(),
+                yields: None,
+                yields_fields: Vec::new(),
+                yields_at_acquire: true,
+                presenters: vec![ExplainPresenter {
+                    presenter: "auth.template".to_string(),
+                    accepts: Vec::new(),
+                    accepts_any: true,
+                }],
             },
         ];
+        // The lines it printed before the kinds keep their text and order; the
+        // kinds follow each source's.
         assert_eq!(
             render_explain(&token(), &steps)?,
             "//auth:token\n  \
              1. env(TOKEN)               skipped: TOKEN unset\n                            \
-             → export TOKEN\n  \
-             2. exec(gh)                 applies here\n"
+             → export TOKEN\n                            \
+             yields bearer\n                            \
+             presented by auth.template, which accepts bearer\n  \
+             2. exec(gh)                 applies here\n                            \
+             yields a kind known at acquire\n                            \
+             presented by auth.template, which accepts any kind\n"
         );
         let json = json_args::<ExplainView>(true);
         let mut out = Vec::new();
@@ -1504,8 +1708,12 @@ mod tests {
         assert_eq!(
             String::from_utf8(out)?,
             "{\"addr\":\"//auth:token\",\"sources\":[\
-             {\"index\":0,\"source\":\"env(TOKEN)\",\"chosen\":false,\"skipped\":\"TOKEN unset\",\"hint\":\"export TOKEN\"},\
-             {\"index\":1,\"source\":\"exec(gh)\",\"chosen\":true,\"hint\":\"\"}]}\n"
+             {\"index\":0,\"source\":\"env(TOKEN)\",\"chosen\":false,\"skipped\":\"TOKEN unset\",\"hint\":\"export TOKEN\",\
+             \"yields\":\"bearer\",\"yields_fields\":[\"token\"],\"yields_at_acquire\":false,\
+             \"presenters\":[{\"presenter\":\"auth.template\",\"accepts\":[\"bearer\"],\"accepts_any\":false}]},\
+             {\"index\":1,\"source\":\"exec(gh)\",\"chosen\":true,\"hint\":\"\",\
+             \"yields_fields\":[],\"yields_at_acquire\":true,\
+             \"presenters\":[{\"presenter\":\"auth.template\",\"accepts\":[],\"accepts_any\":true}]}]}\n"
         );
         Ok(())
     }
