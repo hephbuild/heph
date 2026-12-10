@@ -28,10 +28,11 @@
 //! skips ADC parsing entirely. Every other scheme and credential type is left on
 //! object_store's native path.
 
-use crate::engine::cache_credential::{
-    CacheCredentialCell, CellAwsProvider, CellAzureProvider, CellGcpProvider, CellHttpConnector,
-};
+use crate::engine::cache_credential::CacheCredentialCell;
 use crate::engine::remote_cache::{AuthError, RemoteCacheBackend};
+use crate::engine::remote_cache_credential::{
+    CellAwsProvider, CellAzureProvider, CellGcpProvider, CellHttpConnector,
+};
 use anyhow::Context;
 use async_trait::async_trait;
 use enclose::enclose;
