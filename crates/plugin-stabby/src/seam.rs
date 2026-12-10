@@ -100,6 +100,8 @@ impl PluginComponents {
             function_handle: stabby::option::Option::None(),
             hooks: SVec::new(),
             runners: SVec::new(),
+            presenters: SVec::new(),
+            sources: SVec::new(),
             meta: SVec::new(),
         }
     }

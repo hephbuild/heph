@@ -34,6 +34,8 @@ semver = { version = "1", optional = true }
 async-trait = { version = "0.1.92", optional = true }
 # Host side encodes BuildEvents as serde-JSON to stream into a hook plugin.
 serde_json = { version = "1", optional = true }
+# Credential presenter and source requests cross as serde-JSON of their own types.
+serde = { version = "1", optional = true }
 # Host spawns one background task per hook to drive its client-stream RPC to the
 # plugin (it runs concurrently with event production).
 tokio = { version = "1.54", features = ["rt", "sync", "io-util", "macros"], optional = true }
@@ -47,7 +49,7 @@ tracing-core = { version = "0.1", optional = true }
 # the libloading-based cdylib loader. The shared ABI contract (`abi`) is always
 # compiled (needs only stabby and the model's `Addr`) so the guest SDK can
 # depend on it feature-free.
-host = ["dep:hplugin", "dep:hcore", "dep:hdriver-support", "dep:hproc", "dep:hexecrunner", "dep:plugin-abi", "dep:semver", "dep:async-trait", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:tracing-core"]
+host = ["dep:hplugin", "dep:hcore", "dep:hdriver-support", "dep:hproc", "dep:hexecrunner", "dep:plugin-abi", "dep:semver", "dep:async-trait", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tracing", "dep:tracing-core"]
 
 [dev-dependencies]
 futures = "0.3.34"

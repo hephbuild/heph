@@ -442,6 +442,104 @@ pub struct NamedRunner {
     pub runner: DynRunner,
 }
 
+/// A credential presenter (`hplugin::credential::CredentialPresenter`) as a
+/// FROZEN dispatch (since 0.25.0): `method` is one of the `PRESENTER_*` ids,
+/// `req` the method's request as serde-JSON (the `hplugin::credential`
+/// request types, already the shape the host checks), and the reply a
+/// [`crate::credential_wire`] envelope: the JSON answer, or a
+/// `plugin.v1.Error`. Synchronous, like the trait: a presenter is pure and
+/// spawns nothing (D25), so a call pays no future. An unknown id answers an
+/// error naming it; a new method is a new id, the vtable is untouched.
+#[stabby::stabby]
+pub trait StableCredentialPresenter {
+    extern "C" fn invoke(&self, method: u32, req: SVec<u8>) -> SVec<u8>;
+}
+
+/// `declaration()`: empty request, a `PresenterDecl`. Read once, at load.
+pub const PRESENTER_DECLARATION: u32 = 1;
+/// `present(&PresentRequest)` → `Rendered`.
+pub const PRESENTER_PRESENT: u32 = 2;
+/// `requires(&config)` → `Vec<AcceptedField>`.
+pub const PRESENTER_REQUIRES: u32 = 3;
+/// `merge(&MergeRequest)` → `Merged`.
+pub const PRESENTER_MERGE: u32 = 4;
+/// `respond(&RespondRequest)` → the helper's stdout bytes, as a JSON array.
+pub const PRESENTER_RESPOND: u32 = 5;
+
+/// An owned, ABI-stable handle to a plugin's credential presenter.
+pub type DynCredentialPresenter =
+    stabby::dynptr!(stabby::boxed::Box<dyn StableCredentialPresenter + Send + Sync>);
+
+/// A named credential presenter in a plugin's component bundle: reachable as
+/// `<plugin>.<name>`.
+#[stabby::stabby]
+pub struct NamedPresenter {
+    pub name: SString,
+    pub presenter: DynCredentialPresenter,
+}
+
+/// What a credential source calls back into the host for (since 0.25.0),
+/// `hplugin::credential::source::SourceContext` across the seam. Same frozen
+/// dispatch as [`StableCredentialPresenter`]: `call` for the synchronous
+/// lookups (`CONTEXT_ROOT`, `CONTEXT_ENV`), `invoke` for the ones that wait
+/// (`CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`). A cdylib source never spawns a
+/// process of its own and never reads the process environment: both come
+/// from here, so a command runs through the host's exec runner (D25).
+#[stabby::stabby]
+pub trait StableSourceContext {
+    extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8>;
+    extern "C" fn invoke<'a>(&'a self, method: u32, req: SVec<u8>) -> DynFuture<'a, SVec<u8>>;
+}
+
+/// `root()`: empty request, the workspace root as a JSON string.
+pub const CONTEXT_ROOT: u32 = 1;
+/// `env(name)`: a JSON string, an optional JSON string.
+pub const CONTEXT_ENV: u32 = 2;
+/// `resolves(program, runner)`: a JSON `[program, runner]`, an optional path.
+pub const CONTEXT_RESOLVES: u32 = 3;
+/// `run_command(&CommandRequest)` → `CommandOutput`.
+pub const CONTEXT_RUN_COMMAND: u32 = 4;
+
+/// An owned, ABI-stable handle to the host's source context, handed into
+/// each `probe` / `acquire`.
+pub type DynSourceContext =
+    stabby::dynptr!(stabby::boxed::Box<dyn StableSourceContext + Send + Sync>);
+
+/// A credential source kind (since 0.25.0),
+/// `hplugin::credential::source::CredentialSource` across the seam. `call` for
+/// `SOURCE_YIELDS` (synchronous, read at parse); `invoke` for `SOURCE_PROBE`
+/// and `SOURCE_ACQUIRE`, which get the host's context. Requests are the
+/// source's `config` as JSON; replies a [`crate::credential_wire`] envelope.
+#[stabby::stabby]
+pub trait StableCredentialSource {
+    extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8>;
+    extern "C" fn invoke<'a>(
+        &'a self,
+        method: u32,
+        req: SVec<u8>,
+        ctx: DynSourceContext,
+    ) -> DynFuture<'a, SVec<u8>>;
+}
+
+/// `yields(&config)` → `Yield`.
+pub const SOURCE_YIELDS: u32 = 1;
+/// `probe(ctx, &config)` → `ProbeOutcome`.
+pub const SOURCE_PROBE: u32 = 2;
+/// `acquire(ctx, &config)` → `Acquired`.
+pub const SOURCE_ACQUIRE: u32 = 3;
+
+/// An owned, ABI-stable handle to a plugin's credential source kind.
+pub type DynCredentialSource =
+    stabby::dynptr!(stabby::boxed::Box<dyn StableCredentialSource + Send + Sync>);
+
+/// A named credential source kind in a plugin's component bundle: reachable
+/// as `<plugin>.<name>`.
+#[stabby::stabby]
+pub struct NamedSource {
+    pub name: SString,
+    pub source: DynCredentialSource,
+}
+
 /// What a cdylib's create entry returns: an optional provider + named drivers +
 /// functions + named hooks + runners, all as owned ABI-stable handles that the
 /// host wraps with [`crate::load_stable`]. A plugin populates only what it
@@ -474,6 +572,11 @@ pub struct PluginComponents {
     /// Exec runners the plugin *implements*. Empty for a plugin that only names
     /// a builtin in its `runner.json` — see [`StableRunner`] for which is which.
     pub runners: SVec<NamedRunner>,
+    /// Credential presenters the plugin exports (since 0.25.0). The host
+    /// holds each to the declaration it reads at load, as it does a builtin.
+    pub presenters: SVec<NamedPresenter>,
+    /// Credential source kinds the plugin exports (since 0.25.0).
+    pub sources: SVec<NamedSource>,
     pub meta: SVec<u8>,
 }
 

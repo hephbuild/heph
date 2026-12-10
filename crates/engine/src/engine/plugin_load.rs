@@ -149,6 +149,8 @@ fn load_dylib_plugins(
                 functions,
                 hooks,
                 runners,
+                presenters,
+                sources,
             } = hplugin_stabby::load_stable::load(
                 dylib,
                 &hplugin_abi::convert::CreateConfig::new(
@@ -172,6 +174,10 @@ fn load_dylib_plugins(
                     })
                     .collect(),
                 runners,
+                // Registered exactly as a builtin's: the registry checks each
+                // declaration, and every render against it.
+                presenters,
+                sources,
                 ..Default::default()
             };
             for (_local, drv) in drivers {
