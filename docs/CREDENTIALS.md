@@ -841,6 +841,78 @@ stays readable and writable by an older heph, but an entry an older heph writes
 or compacts has no write time, so going back to an older heph and forward again
 re-runs `max_age_local` targets early, once.
 
+## Remote caches
+
+A remote cache can name a credential. Its material then signs every request
+the cache's client makes, in place of the environment:
+
+```yaml
+# .hephconfig
+caches:
+  shared:
+    uri: https://cache.example.com/heph
+    credential: //auth:cache
+```
+
+`credential` is the absolute address of an `auth.credential` target; a
+malformed address fails config load, like a bad `uri`. A profile can set or
+change it like any other cache field.
+
+**The fetch is lazy.** Nothing is acquired at startup. The credential is
+fetched at the first remote lookup of a target that missed locally, before
+that target takes its write lock, so a credential whose source builds tools
+builds them before anything waits on them. What never fetches it:
+
+- a run in which every target is a local hit;
+- a target that does not look in the remote cache: `cache = False`,
+  `cache = {"remote": False}`, or `max_age_local`.
+
+One fetch serves the whole run. A lookup that comes while the fetch is
+running does not wait for it: it skips that cache, which can cost a remote
+hit and nothing else. A tool the credential's own source runs is therefore
+never read from the cache that credential unlocks; it is built locally.
+A cancelled fetch is not remembered, and the next lookup fetches again.
+
+**Which material fits which cache.** The cache's scheme decides the kind of
+material its client takes. The fields are read from the credential's
+material by name:
+
+| `uri` scheme | Takes | Fields |
+|---|---|---|
+| `s3://`, `s3a://` | aws | `access_key_id` and `secret_access_key` (or `AccessKeyId`, `SecretAccessKey`), optional `session_token` (`SessionToken`) |
+| `gs://` | bearer | `token` |
+| `az://`, `adl://`, `azure://`, `abfs://`, `abfss://` | bearer | `token` |
+| `http://`, `https://` | bearer or basic | `token`, else `username` and `password` |
+| `file://`, `memory://`, any other | nothing | refused: this kind of cache takes no credential |
+
+With `credential:` set, the client reads no credential from the environment:
+neither the ambient one (`AWS_ACCESS_KEY_ID`, Application Default
+Credentials) nor heph's `HEPH_<KIND>_*` and `HEPH_CACHE_<NAME>_*` namespaces.
+`endpoint` and `region` still apply.
+
+**A credentialed cache is never latency-probed.** A probe would have to fetch
+the credential, or would fail without it. The caches without a credential are
+probed and ordered as usual; the credentialed ones are read after them, in
+config order, once enabled. Until then the cache is neither read nor written.
+
+**A failure disables the cache, never the build.** When the credential cannot
+be acquired, or its material does not fit the cache's scheme, the cache is
+skipped for the rest of the run and every target builds without it. The
+warning is logged once per run, however many targets missed, and names the
+command that signs in again:
+
+```
+remote cache "shared": credential //auth:cache could not be acquired (<reason>);
+builds continue without it for the rest of this run. To sign in again, run
+`heph auth login //auth:cache`
+```
+
+A kind mismatch reads `does not fit the cache: the cache takes bearer or basic
+material; the credential yielded fields [...]`: it names fields, never their
+values. The next invocation tries again. A request the cache refuses after it
+was enabled (an expired token, a 401 or 403) goes through the cache's usual
+error handling, and its remedy is the same `heph auth login` command.
+
 ## Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
 
 These speak the registry protocol in-process rather than spawning a tool, so
