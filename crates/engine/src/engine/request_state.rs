@@ -977,6 +977,11 @@ pub struct RequestStateData {
     /// `resolve_locked_inner`'s `skip_lock`) still execute normally — re-reading
     /// the tree is the entire point of these requests.
     pub hash_only: bool,
+    /// When the root request started, as unix milliseconds on the engine's
+    /// wall clock: the `R` a `max_age_local` entry's age is measured to (D27),
+    /// so an entry is fresh or expired for the whole of one run. A nested
+    /// hash-only request carries its enclosing request's.
+    pub(crate) started_at_ms: i64,
     /// What `--force` / `--no-scratch` on a selector run reach. Set at most once,
     /// by `Engine::result` before its walk starts; see [`Selection`].
     ///
@@ -2575,6 +2580,9 @@ struct RequestMode {
     listed_facts_trust: crate::engine::listed::ListedFactsTrust,
     /// See [`RequestStateData::shell`].
     shell: Option<ShellTarget>,
+    /// The root request's start, for a request nested in one; `None` starts
+    /// the clock now. See [`RequestStateData::started_at_ms`].
+    started_at_ms: Option<i64>,
 }
 
 impl Engine {
@@ -2658,6 +2666,7 @@ impl Engine {
                 hash_only: false,
                 listed_facts_trust: self.cfg.listed_facts_trust,
                 shell,
+                started_at_ms: None,
             },
         )
     }
@@ -2678,6 +2687,7 @@ impl Engine {
                 hash_only: false,
                 listed_facts_trust: trust,
                 shell: None,
+                started_at_ms: None,
             },
         )
     }
@@ -2696,10 +2706,38 @@ impl Engine {
     ///
     /// `listed_facts_trust` is the enclosing request's: a query target the
     /// nested request re-resolves must see the dep set the outer one did.
+    ///
+    /// Its clock starts now; a request nested inside a running one takes
+    /// [`new_nested_hash_only_state`](Self::new_nested_hash_only_state).
     pub fn new_hash_only_state(
         self: &Arc<Self>,
         parent: Addr,
         listed_facts_trust: crate::engine::listed::ListedFactsTrust,
+    ) -> Arc<RequestState> {
+        self.hash_only_state(parent, listed_facts_trust, None)
+    }
+
+    /// [`new_hash_only_state`](Self::new_hash_only_state) inside `outer`: its
+    /// listed-facts trust, and its start
+    /// ([`RequestStateData::started_at_ms`]), so a `max_age_local` entry the
+    /// outer request found fresh does not read as expired here.
+    pub(crate) fn new_nested_hash_only_state(
+        self: &Arc<Self>,
+        outer: &RequestState,
+        parent: Addr,
+    ) -> Arc<RequestState> {
+        self.hash_only_state(
+            parent,
+            outer.listed_facts_trust(),
+            Some(outer.data.started_at_ms),
+        )
+    }
+
+    fn hash_only_state(
+        self: &Arc<Self>,
+        parent: Addr,
+        listed_facts_trust: crate::engine::listed::ListedFactsTrust,
+        started_at_ms: Option<i64>,
     ) -> Arc<RequestState> {
         self.new_state_inner(
             true,
@@ -2712,6 +2750,7 @@ impl Engine {
                 listed_facts_trust,
                 // A hash-only request never builds, so it never enters anything.
                 shell: None,
+                started_at_ms,
             },
         )
         .with_parent(parent)
@@ -2728,8 +2767,10 @@ impl Engine {
             hash_only,
             listed_facts_trust,
             shell,
+            started_at_ms,
         }: RequestMode,
     ) -> Arc<RequestState> {
+        let started_at_ms = started_at_ms.unwrap_or_else(|| self.wall_clock.now_ms());
         // A request is past registration by construction (the engine is
         // shared), so every request starts with the function registry sealed —
         // whichever provider path it takes to a source file's evaluation.
@@ -2788,6 +2829,7 @@ impl Engine {
             fail_fast_log: Mutex::default(),
             approval,
             hash_only,
+            started_at_ms,
             selection: std::sync::OnceLock::new(),
             run_param: std::sync::atomic::AtomicBool::new(false),
             shell,
