@@ -2329,11 +2329,15 @@ impl Engine {
         }
         let out = out.with_context(|| format!("run {program}"))?;
         if let Some(exit) = CommandExit::of(out.status) {
-            // stderr, never stdout: stdout is the credential.
+            // stderr, never stdout: stdout is the credential. A command that
+            // printed its material and then failed may have said it on
+            // stderr too, so the tail is scrubbed of it, and of every value
+            // this request scrubs, before any sink sees it (D35).
+            let stderr = scrubbed_stderr(&out.stderr, &out.stdout, &rs.scrub_all());
             return Err(CommandFailedError {
                 program: program.clone(),
                 exit,
-                stderr: StderrTail::of(&out.stderr),
+                stderr: StderrTail::of(stderr.as_bytes()),
             }
             .into());
         }
@@ -3036,6 +3040,45 @@ pub(crate) async fn bounded_probe(
     }
 }
 
+/// A failed credential command's stderr, scrubbed of whatever its stdout
+/// holds and of `request`'s values, before the tail is kept (D35).
+///
+/// The command failed, so its stdout was never made into material, and
+/// what it would have been is unknown: a mapping can fail on a document it
+/// half printed. So every value stdout holds is scrubbed: each string and
+/// number in it when it is JSON, else the whole text and each of its lines.
+/// A value under [`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN) is
+/// left, as everywhere.
+fn scrubbed_stderr(
+    stderr: &[u8],
+    stdout: &[u8],
+    request: &crate::engine::failure_record::Scrub,
+) -> String {
+    fn leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Number(n) => out.push(n.to_string()),
+            serde_json::Value::Array(a) => a.iter().for_each(|v| leaves(v, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|v| leaves(v, out)),
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+        }
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    let printed = String::from_utf8_lossy(stdout);
+    let printed = printed.trim();
+    let mut values = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(printed) {
+        Ok(doc) => leaves(&doc, &mut values),
+        Err(_) => {
+            values.push(printed.to_owned());
+            values.extend(printed.lines().map(|l| l.trim().to_owned()));
+        }
+    }
+    let mut scrub = request.clone();
+    scrub.extend(values);
+    scrub.apply(&stderr).into_owned()
+}
+
 /// The host side of a source's context: the environment, the program lookup
 /// and `run_command` through the exec runner, with the source's nested
 /// credentials presented (D25).
@@ -3310,6 +3353,28 @@ mod tests {
         let cred = hdriver_support::credential::inputs(&["//infra:version".to_string()], &pkg)
             .expect("credential inputs");
         assert!(is_credential_input(&cred[0]));
+    }
+
+    #[test]
+    fn a_fetch_stderr_is_scrubbed_of_its_material() {
+        const TOKEN: &str = "FETCH-TOKEN-SECRET-77";
+        const HELD: &str = "HELD-BY-THE-REQUEST-88";
+        let request = crate::engine::failure_record::Scrub::new([HELD.to_owned()]);
+        let stderr = format!("got {TOKEN}\nand {HELD}\n");
+        // JSON on stdout, the field the mapping wanted or not.
+        for stdout in [
+            format!(r#"{{"t":"{TOKEN}"}}"#),
+            format!(r#"{{"nested":{{"list":["{TOKEN}"]}}}}"#),
+            // Not JSON: a bare token, and one line of several.
+            format!("{TOKEN}\n"),
+            format!("header line\n  {TOKEN}  \n"),
+        ] {
+            let kept = scrubbed_stderr(stderr.as_bytes(), stdout.as_bytes(), &request);
+            let tail = StderrTail::of(kept.as_bytes());
+            assert!(tail.text.contains("got [redacted]"), "{stdout:?}: {tail:?}");
+            assert!(!tail.text.contains(TOKEN), "{stdout:?}: {tail:?}");
+            assert!(!tail.text.contains(HELD), "{stdout:?}: {tail:?}");
+        }
     }
 
     #[test]

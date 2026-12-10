@@ -37,6 +37,7 @@ mod credential_errors;
 mod credential_kinds;
 mod credential_presenter;
 mod credential_refresh;
+mod credential_secret_output;
 mod credential_tools;
 mod credential_walk;
 mod cycles;

@@ -236,16 +236,35 @@ impl CredentialSource for Exec {
                 timeout: Duration::from_millis(cfg.timeout_ms),
             })
             .await?;
-        let stdout = String::from_utf8(out.stdout)
-            .with_context(|| format!("{program} printed something that is not UTF-8"))?;
-        // A command that succeeded and printed nothing has no credential to
-        // give: refused here, rather than presented as an empty value a
-        // consumer finds out about from a server's refusal.
-        if stdout.trim().is_empty() {
-            anyhow::bail!("`{program}` printed nothing");
-        }
-        material_from_text(&stdout, &cfg.fields, cfg.expires.as_deref()).map(Acquired::Material)
+        material_from_stdout(&program, out.stdout, &cfg.fields, cfg.expires.as_deref())
+            .map(Acquired::Material)
     }
+}
+
+/// Build material from a credential command's stdout.
+///
+/// No error quotes stdout or holds it (D35, E8): text that is not UTF-8 is
+/// reported by the offset it stops being UTF-8 at, never by its bytes (a
+/// `FromUtf8Error` holds them).
+fn material_from_stdout(
+    program: &str,
+    stdout: Vec<u8>,
+    fields: &FieldMap,
+    expires: Option<&str>,
+) -> anyhow::Result<Material> {
+    let stdout = String::from_utf8(stdout).map_err(|e| {
+        anyhow::anyhow!(
+            "`{program}` printed something that is not UTF-8 (from byte {})",
+            e.utf8_error().valid_up_to()
+        )
+    })?;
+    // A command that succeeded and printed nothing has no credential to
+    // give: refused here, rather than presented as an empty value a
+    // consumer finds out about from a server's refusal.
+    if stdout.trim().is_empty() {
+        anyhow::bail!("`{program}` printed nothing");
+    }
+    material_from_text(&stdout, fields, expires)
 }
 
 struct Passthrough;
@@ -552,6 +571,54 @@ mod tests {
         FieldRef::Literal {
             literal: v.to_string(),
         }
+    }
+
+    #[test]
+    fn a_stdout_parse_error_never_quotes_stdout() {
+        const CANARY: &str = "STDOUT-CANARY-SECRET-42";
+        let fields = paths(&[("t", "t")]);
+        let mut non_utf8 = CANARY.as_bytes().to_vec();
+        non_utf8.extend_from_slice(&[0xff, 0xfe]);
+        non_utf8.extend_from_slice(CANARY.as_bytes());
+        for (what, stdout, expires) in [
+            (
+                "malformed JSON",
+                format!(r#"{{"t":"{CANARY}""#).into_bytes(),
+                None,
+            ),
+            (
+                "trailing text",
+                format!(r#"{{"t":"x"}} {CANARY}"#).into_bytes(),
+                None,
+            ),
+            (
+                "a missing field",
+                format!(r#"{{"other":"{CANARY}"}}"#).into_bytes(),
+                None,
+            ),
+            (
+                "a field that is an object",
+                format!(r#"{{"t":{{"k":"{CANARY}"}}}}"#).into_bytes(),
+                None,
+            ),
+            (
+                "a bad expiry",
+                format!(r#"{{"t":"x","e":"{CANARY}"}}"#).into_bytes(),
+                Some("e"),
+            ),
+            ("not UTF-8", non_utf8.clone(), None),
+        ] {
+            let err = material_from_stdout("cli", stdout, &fields, expires).expect_err(what);
+            for text in [format!("{err:#}"), format!("{err:?}")] {
+                assert!(!text.contains(CANARY), "{what}: {text}");
+            }
+        }
+        // The non-UTF-8 case names the offset, not the bytes.
+        let err = material_from_stdout("cli", non_utf8, &fields, None).expect_err("not UTF-8");
+        assert!(
+            format!("{err:#}").contains(&format!("from byte {}", CANARY.len())),
+            "{err:#}"
+        );
     }
 
     #[test]

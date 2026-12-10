@@ -1822,6 +1822,7 @@ dependencies = [
  "tracing-subscriber",
  "xattr",
  "zip",
+ "zstd",
 ]
 
 [[package]]
