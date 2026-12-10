@@ -1,12 +1,17 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/printf"
-	"golang.org/x/tools/go/analysis/passes/shadow"
 	"golang.org/x/tools/go/analysis/suite/vet"
 	"honnef.co/go/tools/config"
 )
@@ -447,14 +452,111 @@ func TestApplyHonnefConfigOverridesInitialisms(t *testing.T) {
 	}
 }
 
-func TestApplyHonnefConfigNoopWhenUnset(t *testing.T) {
+// honnef's own config.Analyzer.Run reads every `staticcheck.conf` from the
+// package's directory up — files outside the sandbox's inputs, never hashed.
+// golangci always replaces it, and so must heph-govet, settings or none: with
+// no settings, a broken staticcheck.conf in a parent directory must not be
+// read, and the checks see honnef's defaults.
+func TestApplyHonnefConfigNeverReadsStaticcheckConf(t *testing.T) {
 	orig := config.Analyzer.Run
 	t.Cleanup(func() { config.Analyzer.Run = orig })
-	applyHonnefConfig(linterSettings{})
-	// Run pointer must be unchanged (still the honnef default).
-	if config.Analyzer.Run == nil {
-		t.Fatal("run should be untouched")
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, config.ConfigName), []byte("checks = [ not toml"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	// shadow import kept meaningful: ensure the analyzer exists (compile guard).
-	_ = shadow.Analyzer
+	file := filepath.Join(root, "pkg", "a.go")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, file, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass := &analysis.Pass{Fset: fset, Files: []*ast.File{f}}
+
+	// The fixture is what it claims: honnef's own Run reads the broken file.
+	if _, err := orig(pass); err == nil {
+		t.Fatal("honnef's Run should fail on the broken staticcheck.conf above the package")
+	}
+
+	applyHonnefConfig(linterSettings{})
+	res, err := config.Analyzer.Run(pass)
+	if err != nil {
+		t.Fatalf("staticcheck.conf was read: %v", err)
+	}
+	got := res.(*config.Config)
+	if !slices.Equal(got.Initialisms, config.DefaultConfig.Initialisms) ||
+		!slices.Equal(got.DotImportWhitelist, config.DefaultConfig.DotImportWhitelist) ||
+		!slices.Equal(got.HTTPStatusCodeWhitelist, config.DefaultConfig.HTTPStatusCodeWhitelist) {
+		t.Errorf("unset settings take honnef's defaults, got %+v", got)
+	}
+	if !slices.Equal(got.Checks, golangciDefaultChecks) {
+		t.Errorf("unset checks are golangci's default, got %v", got.Checks)
+	}
+}
+
+// golangci's createConfig: a list the settings set is used as written, less
+// adjacent duplicates; an unset one is honnef's default.
+func TestHonnefConfigIsGolangcisCreateConfig(t *testing.T) {
+	got := honnefConfig(honnefSettings{
+		Checks:             []string{"SA1000", "SA1000", "ST1003"},
+		DotImportWhitelist: []string{},
+	})
+	if !slices.Equal(got.Checks, []string{"SA1000", "ST1003"}) {
+		t.Errorf("checks: %v", got.Checks)
+	}
+	if got.DotImportWhitelist == nil || len(got.DotImportWhitelist) != 0 {
+		t.Errorf("an explicitly empty list stays empty: %v", got.DotImportWhitelist)
+	}
+	if !slices.Equal(got.Initialisms, config.DefaultConfig.Initialisms) {
+		t.Errorf("unset initialisms take the default: %v", got.Initialisms)
+	}
+}
+
+// `checks: []` in the YAML is an explicit empty list, an absent `checks` is
+// nil: the decoder keeps them apart, and check selection (filterChecks) and
+// the honnef config (honnefConfig) read them alike — nothing selected and an
+// empty Checks, against golangci's default for both.
+func TestStaticcheckChecksEmptyVsUnset(t *testing.T) {
+	in := []*analysis.Analyzer{{Name: "SA1000"}, {Name: "ST1000"}}
+	load := func(staticcheck string) []string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), ".golangci.yml")
+		yml := "version: \"2\"\nlinters:\n  settings:\n    staticcheck:\n" + staticcheck
+		if err := os.WriteFile(p, []byte(yml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Linters.Settings.Staticcheck.Checks
+	}
+
+	empty := load("      checks: []\n")
+	if empty == nil {
+		t.Fatal("`checks: []` decodes to an empty, non-nil list")
+	}
+	if got := filterChecks(in, empty); len(got) != 0 {
+		t.Errorf("`checks: []` selects nothing, got %v", names(got))
+	}
+	if got := honnefConfig(honnefSettings{Checks: empty}).Checks; got == nil || len(got) != 0 {
+		t.Errorf("`checks: []` stays empty in the honnef config, got %v", got)
+	}
+
+	unset := load("      initialisms: [ID]\n")
+	if unset != nil {
+		t.Fatalf("an absent `checks` decodes to nil, got %v", unset)
+	}
+	if got := names(filterChecks(in, unset)); !got["SA1000"] || got["ST1000"] {
+		t.Errorf("an absent `checks` is golangci's default, got %v", got)
+	}
+	if got := honnefConfig(honnefSettings{Checks: unset}).Checks; !slices.Equal(got, golangciDefaultChecks) {
+		t.Errorf("an absent `checks` is golangci's default in the honnef config, got %v", got)
+	}
 }
