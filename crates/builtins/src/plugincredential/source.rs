@@ -184,6 +184,21 @@ pub enum SourceKind {
         /// host for a program that lives in a devenv shell answers the wrong
         /// question.
         runner: Option<String>,
+        /// Targets whose outputs provide the program: built by the engine at
+        /// the credential's first fetch, staged into a sandbox the credential
+        /// keeps for the engine's life, and put first on `PATH`. With tools,
+        /// `run[0]` and every `login` argv[0] must name a file a tool provides,
+        /// compared byte for byte; a host binary of the same name is never run.
+        /// Each entry is an address, optionally `|output`, relative to the
+        /// credential's package. Refused together with `runner`, which owns its
+        /// own `PATH`.
+        ///
+        /// Left out of the serialization when empty, so a source without tools
+        /// keeps the resolution key it had before `tools` existed. A tool's
+        /// *content* never reaches the key: an upgraded CLI does not force a
+        /// re-acquire.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
         /// Variables set for the command and its `login`, over the acquire
         /// allowlist. `${workspace}` in a value is the workspace root, so a
         /// source can point a vendor CLI at a config the repository commits
@@ -375,8 +390,16 @@ impl SourceDecl {
         match &self.kind {
             SourceKind::Env { names } => format!("env({})", names.join(",")),
             SourceKind::File { path, .. } => format!("file({path})"),
-            SourceKind::Exec { run, .. } => {
-                format!("exec({})", run.first().map(String::as_str).unwrap_or(""))
+            SourceKind::Exec { run, tools, .. } => {
+                let program = run.first().map(String::as_str).unwrap_or("");
+                // Where the program comes from is part of what the source is:
+                // a tool target's, or whatever this host's PATH (or the
+                // runner's) resolves. Without tools the label is as it was.
+                if tools.is_empty() {
+                    format!("exec({program})")
+                } else {
+                    format!("exec({program} from {})", tools.join(","))
+                }
             }
             SourceKind::Passthrough { paths, .. } => {
                 let mut names: Vec<&str> = paths.keys().map(String::as_str).collect();
@@ -406,9 +429,15 @@ impl SourceDecl {
             SourceKind::File { path, .. } => {
                 format!("create {path}, or sign in with the tool that writes it")
             }
-            // An exec source has no `tools`: its program is looked up where it
-            // runs, on this host's PATH or in its runner. A name with a `/` is
-            // a path, as `execvp` reads it, and is never looked up.
+            // With `tools`, the probe skips only when a tool does not resolve,
+            // and its reason names the address: the fix is the BUILD file.
+            SourceKind::Exec { tools, .. } if !tools.is_empty() => format!(
+                "declare the tool targets {} (and check the addresses), or remove them from `tools`",
+                tools.join(", ")
+            ),
+            // Without `tools`, the program is looked up where it runs, on this
+            // host's PATH or in its runner. A name with a `/` is a path, as
+            // `execvp` reads it, and is never looked up.
             SourceKind::Exec {
                 run, login, runner, ..
             } => {
@@ -571,6 +600,12 @@ impl SourceDecl {
                     anyhow::bail!("an `exec` credential source needs a non-empty `run` argv");
                 }
                 let runner = m.get("runner").map(|v| string(v, "runner")).transpose()?;
+                let tools = m
+                    .get("tools")
+                    .map(|v| strings(v, "tools"))
+                    .transpose()?
+                    .unwrap_or_default();
+                validate_exec_tools(&tools, runner.as_deref().filter(|r| *r != "local"))?;
                 let env = m
                     .get("env")
                     .map(|v| str_map(v, "env"))
@@ -607,6 +642,7 @@ impl SourceDecl {
                         "expires",
                         "login",
                         "runner",
+                        "tools",
                         "env",
                         "timeout",
                     ],
@@ -621,6 +657,7 @@ impl SourceDecl {
                     // in heph (the exec driver's `runner`), so it means the same
                     // here rather than naming a target called `local`.
                     runner: runner.filter(|r| r != "local"),
+                    tools,
                     env,
                     timeout,
                 }
@@ -699,6 +736,31 @@ impl SourceDecl {
 /// The one template token an `exec` source's `env` values understand.
 pub const WORKSPACE_TOKEN: &str = "workspace";
 
+/// Check an `exec` source's `tools` on the declaration, where its author sees it.
+///
+/// Each entry must parse as a dependency address (`//pkg:name`, `:name`,
+/// optionally `|output`); the package it is relative to is the credential's,
+/// which the engine supplies when it resolves it. `tools` with a `runner` is
+/// refused: the runner owns the command's `PATH`, so the tools would not be
+/// where the command looks.
+fn validate_exec_tools(tools: &[String], runner: Option<&str>) -> anyhow::Result<()> {
+    if tools.is_empty() {
+        return Ok(());
+    }
+    if let Some(runner) = runner {
+        anyhow::bail!(
+            "an `exec` credential source may not set both `tools` and `runner` ({runner}): the \
+             runner owns the command's PATH, so the tools would not be on it. Drop one"
+        );
+    }
+    for tool in tools {
+        hplugin::driver::TargetAddr::parse(tool, &hmodel::htpkg::PkgBuf::from("")).map_err(
+            |e| anyhow::anyhow!("an `exec` source's tool {tool:?} is not an address: {e:#}"),
+        )?;
+    }
+    Ok(())
+}
+
 /// Check an `exec` source's `env` on the declaration, where its author sees it.
 ///
 /// `PATH` is refused because the probe answers "does `run[0]` resolve" against
@@ -719,7 +781,8 @@ fn validate_exec_env(env: &BTreeMap<String, String>) -> anyhow::Result<()> {
             anyhow::bail!(
                 "an `exec` source may not set `PATH` in its `env`: the probe looks `run[0]` up \
                  on the host's `PATH` (or the runner's), so a source that replaced it would run \
-                 a different program from the one the probe found. Put the tool in a `runner`"
+                 a different program from the one the probe found. Declare the program's target \
+                 in `tools`, or put it in a `runner`"
             );
         }
         if value.contains('\0') {
@@ -986,6 +1049,47 @@ mod tests {
         );
     }
 
+    /// `tools` parses as a list of addresses (`|output` allowed), labels the
+    /// source by where its program comes from, and is refused with a `runner`
+    /// (which owns PATH) or when an entry is not an address.
+    #[test]
+    fn an_exec_source_parses_its_tools() {
+        let exec = |extra: Vec<(&str, Value)>| {
+            let mut m = vec![("kind", s("exec")), ("run", list(&["aws"]))];
+            m.extend(extra);
+            SourceDecl::parse(&map(&m))
+        };
+        let d = exec(vec![("tools", list(&["//tools:aws", ":gh|bin"]))]).expect("parse");
+        let SourceKind::Exec { tools, .. } = &d.kind else {
+            panic!("expected exec")
+        };
+        assert_eq!(tools, &["//tools:aws".to_string(), ":gh|bin".to_string()]);
+        assert_eq!(d.label(), "exec(aws from //tools:aws,:gh|bin)");
+        assert_eq!(
+            exec(vec![]).expect("no tools").label(),
+            "exec(aws)",
+            "E1: a source without tools labels as before"
+        );
+        // `runner = "local"` is this host, not a runner: no conflict.
+        exec(vec![
+            ("tools", list(&["//tools:aws"])),
+            ("runner", s("local")),
+        ])
+        .expect("local runner");
+
+        let err = exec(vec![
+            ("tools", list(&["//tools:aws"])),
+            ("runner", s("//tools:devenv")),
+        ])
+        .expect_err("tools with a runner");
+        assert!(
+            format!("{err:#}").contains("both `tools` and `runner`"),
+            "{err:#}"
+        );
+        let err = exec(vec![("tools", list(&["//a:b|c|d"]))]).expect_err("bad address");
+        assert!(format!("{err:#}").contains("is not an address"), "{err:#}");
+    }
+
     /// Two exec sources differing only in `env` are two declarations, so they
     /// key two different stores of material.
     #[test]
@@ -1154,6 +1258,7 @@ mod tests {
                 expires: None,
                 login: vec![],
                 runner: None,
+                tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
             },
@@ -1197,6 +1302,7 @@ mod tests {
                 expires: None,
                 login: vec![],
                 runner: runner.map(str::to_string),
+                tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
             },
@@ -1234,6 +1340,7 @@ mod tests {
                 expires: None,
                 login: vec![vec!["vault".to_string(), "login".to_string()]],
                 runner: None,
+                tools: vec![],
                 env: BTreeMap::new(),
                 timeout: EXEC_DEFAULT_TIMEOUT,
             },
