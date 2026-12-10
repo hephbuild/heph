@@ -1243,7 +1243,7 @@ fn only_release_promotes_to_mainline() {
 }
 
 /// Every asset family the old single `Pre-release` job published still has an
-/// upload step: the CLI in both flavours, heph-bench, the four plugin cdylibs,
+/// upload step: the CLI in both flavours, heph-bench, the seven plugin cdylibs,
 /// their manifests and checksums, and heph-govet — which the go plugin
 /// downloads from `releases/download/<version>/heph-govet_<os>_<arch>`.
 #[test]
@@ -1263,7 +1263,7 @@ fn every_release_asset_has_an_uploader() {
         "\"heph-bench_${OS}_${ARCH}\"".to_string(),
         "dist/heph-govet_*".to_string(),
     ];
-    for plugin in ["go", "gh", "oci", "devenv"] {
+    for plugin in ["go", "gh", "oci", "aws", "gcp", "k8s", "devenv"] {
         families.push(format!(
             "\"heph-{plugin}-plugin_${{OS}}_${{ARCH}}.${{EXT}}\""
         ));

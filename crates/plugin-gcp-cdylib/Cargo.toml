@@ -1,0 +1,19 @@
+[package]
+name = "plugin-gcp-cdylib"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+# Loadable plugin artifact: the gcp plugin's credential presenter behind the
+# stable ABI, loaded in-process by the host via `hplugin_stabby::load_stable::load`.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hplugin-gcp = { package = "plugin-gcp", path = "../plugin-gcp" }
+# Opt into the stabby cdylib transport — the SDK is transport-agnostic by default.
+plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
+stabby = "72.1.16"
+anyhow = "1.0.104"
