@@ -36,6 +36,8 @@ pub fn sources() -> Vec<Arc<dyn CredentialSource>> {
         Arc::new(Exec),
         Arc::new(Passthrough),
         Arc::new(Oidc),
+        Arc::new(super::requests::Http),
+        Arc::new(super::requests::Socket),
     ]
 }
 
@@ -51,7 +53,7 @@ pub fn env_field_name(name: &str) -> String {
 /// `~` expansion, because every vendor CLI writes under it and a declaration
 /// that had to spell out `/Users/x` would not be portable between a laptop
 /// and CI.
-fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
+pub(super) fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Some(home) = ctx.env("HOME")
     {
@@ -81,7 +83,7 @@ impl TextShape<'_> {
 
     /// What it yields: the field map's keys, plus the field a raw text
     /// lands in.
-    fn yields(&self) -> anyhow::Result<Yield> {
+    pub(super) fn yields(&self) -> anyhow::Result<Yield> {
         let mut out: BTreeSet<String> = self.fields.keys().cloned().collect();
         if let Some(raw) = self.raw_field()? {
             out.insert(raw.to_string());
@@ -92,7 +94,7 @@ impl TextShape<'_> {
 
 /// A source's `ttl` (whole seconds) for material that reports no expiry,
 /// counted from now.
-fn fill_in_ttl(mut material: Material, ttl_secs: Option<u64>) -> Material {
+pub(super) fn fill_in_ttl(mut material: Material, ttl_secs: Option<u64>) -> Material {
     if material.expires_at.is_none()
         && let Some(ttl) = ttl_secs
     {
@@ -102,6 +104,17 @@ fn fill_in_ttl(mut material: Material, ttl_secs: Option<u64>) -> Material {
         material.expires_at = Some(now.saturating_add(ttl));
     }
     material
+}
+
+/// A digest of host environment values a source's material derives from
+/// ([`Material::env_digest`], D22).
+pub(super) fn env_digest<'a>(values: impl IntoIterator<Item = &'a String>) -> String {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    for v in values {
+        h.update(&u64::try_from(v.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(v.as_bytes());
+    }
+    format!("{:032x}", h.digest128())
 }
 
 struct Env;
@@ -153,8 +166,11 @@ impl CredentialSource for Env {
                 .ok_or_else(|| anyhow::anyhow!("{n} is unset — the probe said it was set"))?;
             fields.insert(field, v);
         }
+        // Read from the host environment, so never persisted (D22).
+        let env_digest = Some(env_digest(fields.values()));
         Ok(Acquired::Material(Material {
             fields,
+            env_digest,
             ..Material::default()
         }))
     }
@@ -420,8 +436,11 @@ impl CredentialSource for Oidc {
     ) -> anyhow::Result<Acquired> {
         let cfg: OidcConfig = self::config("oidc", config)?;
         let token = mint_oidc_token(ctx, &cfg.provider, &cfg.audience).await?;
+        // Minted from the job's environment, so never persisted (D22).
+        let env_digest = Some(env_digest([&token]));
         Ok(Acquired::Material(Material {
             fields: BTreeMap::from([("id_token".to_string(), token)]),
+            env_digest,
             ..Material::default()
         }))
     }
@@ -542,8 +561,8 @@ pub fn material_from_text(text: &str, shape: TextShape<'_>) -> anyhow::Result<Ma
         .transpose()?;
     Ok(Material {
         fields: out,
-        files: BTreeMap::new(),
         expires_at,
+        ..Material::default()
     })
 }
 

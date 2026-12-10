@@ -424,6 +424,63 @@ pub enum SourceKind {
     },
     /// A CI provider's OIDC endpoint. Yields `${id_token}`.
     Oidc { provider: String, audience: String },
+    /// One `GET` whose response is the credential, read as [`SourceKind::Exec`]
+    /// reads stdout: a cloud metadata server, a local token endpoint.
+    ///
+    /// `$NAME` in `url` and in a header value is a host variable, read at
+    /// acquire ([`super::requests`]); material fetched with one is never
+    /// persisted (D22). The declaration, templates unexpanded, is the key:
+    /// with no `$NAME`, it is the request.
+    Http {
+        url: String,
+        /// Header name → value template. Sorted, so a map's iteration order
+        /// never reaches the key; left out of it when empty.
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        /// As [`SourceKind::File`]'s.
+        fields: FieldMap,
+        expires: Option<String>,
+        /// What the probe does beyond checking each `$NAME` is set. It does
+        /// not decide which material the request yields: never in the key.
+        #[serde(skip)]
+        probe: HttpProbe,
+        /// How long the request may take: [`REQUEST_DEFAULT_TIMEOUT`] unless
+        /// set. Never in the key, as [`SourceKind::Exec`]'s.
+        #[serde(skip)]
+        timeout: Duration,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "ser_ttl_secs"
+        )]
+        ttl: Option<Duration>,
+    },
+    /// One HTTP request over a Unix socket, whose response is the credential:
+    /// a SPIFFE Workload API sidecar, a local broker. No network.
+    Socket {
+        /// The socket file; `~/` is the home directory, a relative path is
+        /// from the workspace root. Under [`SUN_PATH_MAX`] bytes.
+        path: String,
+        request: SocketRequest,
+        /// As [`SourceKind::File`]'s.
+        fields: FieldMap,
+        expires: Option<String>,
+        /// As [`SourceKind::Http`]'s.
+        #[serde(skip)]
+        timeout: Duration,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yields: Option<MaterialKind>,
+        /// As [`SourceKind::Exec`]'s.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "ser_ttl_secs"
+        )]
+        ttl: Option<Duration>,
+    },
     /// A target address.
     ///
     /// The driver of the referenced target decides what this means, so it needs
@@ -431,6 +488,49 @@ pub enum SourceKind {
     /// is a producer whose outputs become material.
     Target { addr: String },
 }
+
+/// What an `http` source's probe does beyond checking that each `$NAME` it
+/// reads is set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpProbe {
+    /// Nothing: no request, no connection. The source applies where its
+    /// `when` and its variables say it does.
+    #[default]
+    None,
+    /// A TCP connect to the URL's host and port, bounded
+    /// ([`super::requests::CONNECT_PROBE_BOUND`]): for a metadata server that
+    /// exists on one host and not another.
+    Connect,
+}
+
+/// The request a `socket` source sends.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SocketRequest {
+    /// `GET` or `POST`.
+    pub method: String,
+    /// The request path, from `/`.
+    pub path: String,
+    /// As [`SourceKind::Http`]'s.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// A `POST` body; `$NAME` is a host variable here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// The methods a `socket` source's request may use.
+pub(crate) const SOCKET_METHODS: &[&str] = &["GET", "POST"];
+
+/// The longest Unix socket path a `socket` source may name: `sun_path` is 104
+/// bytes on macOS (with its terminating NUL) and 108 on Linux, and the
+/// smaller is the budget, so a declaration that works on one works on both.
+pub const SUN_PATH_MAX: usize = 104;
+
+/// How long an `http` or `socket` source's request may take when the source
+/// sets no `timeout`: a token endpoint answers in milliseconds, and a hung
+/// one must fail the source rather than the build's patience.
+pub const REQUEST_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The `kind` of an inline source. [`SourceDecl::parse_inline`] matches on this,
 /// exhaustively, and a spelling becomes one only through [`InlineKind::ALL`] —
@@ -443,16 +543,20 @@ pub(crate) enum InlineKind {
     Exec,
     Passthrough,
     Oidc,
+    Http,
+    Socket,
 }
 
 impl InlineKind {
     /// Every kind, in the order the schema lists them.
-    pub(crate) const ALL: [InlineKind; 5] = [
+    pub(crate) const ALL: [InlineKind; 7] = [
         InlineKind::Env,
         InlineKind::File,
         InlineKind::Exec,
         InlineKind::Passthrough,
         InlineKind::Oidc,
+        InlineKind::Http,
+        InlineKind::Socket,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -462,6 +566,8 @@ impl InlineKind {
             InlineKind::Exec => "exec",
             InlineKind::Passthrough => "passthrough",
             InlineKind::Oidc => "oidc",
+            InlineKind::Http => "http",
+            InlineKind::Socket => "socket",
         }
     }
 
@@ -488,6 +594,8 @@ impl SourceKind {
             Self::Exec { .. } => "exec",
             Self::Passthrough { .. } => "passthrough",
             Self::Oidc { .. } => "oidc",
+            Self::Http { .. } => "http",
+            Self::Socket { .. } => "socket",
             Self::Target { .. } => "target",
         }
     }
@@ -522,13 +630,16 @@ impl SourceDecl {
             SourceKind::Exec { .. } => Some("auth.exec"),
             SourceKind::Passthrough { .. } => Some("auth.passthrough"),
             SourceKind::Oidc { .. } => Some("auth.oidc"),
+            SourceKind::Http { .. } => Some("auth.http"),
+            SourceKind::Socket { .. } => Some("auth.socket"),
             SourceKind::Target { .. } => None,
         }
     }
 
     /// The source's slice of the declaration, as its component reads it:
-    /// the kind's fields, plus what the resolution key leaves out (an exec
-    /// source's `timeout`, in milliseconds).
+    /// the kind's fields, plus what the resolution key leaves out (an exec,
+    /// http or socket source's `timeout`, in milliseconds; an http source's
+    /// `probe`).
     pub fn config(&self) -> anyhow::Result<serde_json::Value> {
         use anyhow::Context as _;
         let tagged = serde_json::to_value(&self.kind).context("serialize the source")?;
@@ -540,13 +651,25 @@ impl SourceDecl {
                 .unwrap_or(serde_json::Value::Null),
             other => other,
         };
-        if let (SourceKind::Exec { timeout, .. }, serde_json::Value::Object(m)) =
-            (&self.kind, &mut inner)
-        {
-            m.insert(
-                "timeout_ms".to_string(),
-                serde_json::Value::from(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
-            );
+        let timeout = match &self.kind {
+            SourceKind::Exec { timeout, .. }
+            | SourceKind::Http { timeout, .. }
+            | SourceKind::Socket { timeout, .. } => Some(*timeout),
+            _ => None,
+        };
+        if let serde_json::Value::Object(m) = &mut inner {
+            if let Some(timeout) = timeout {
+                m.insert(
+                    "timeout_ms".to_string(),
+                    serde_json::Value::from(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+                );
+            }
+            if let SourceKind::Http { probe, .. } = &self.kind {
+                m.insert(
+                    "probe".to_string(),
+                    serde_json::to_value(probe).context("serialize the `http` probe")?,
+                );
+            }
         }
         Ok(inner)
     }
@@ -623,6 +746,15 @@ impl SourceDecl {
                 format!("passthrough({})", names.join(","))
             }
             SourceKind::Oidc { provider, .. } => format!("oidc({provider})"),
+            // No query: a label is printed by status, explain and every
+            // failure, and a query is where a URL carries a key.
+            SourceKind::Http { url, .. } => {
+                format!(
+                    "http({})",
+                    url.split_once('?').map_or(url.as_str(), |(u, _)| u)
+                )
+            }
+            SourceKind::Socket { path, .. } => format!("socket({path})"),
             SourceKind::Target { addr } => format!("target({addr})"),
         }
     }
@@ -685,6 +817,27 @@ impl SourceDecl {
             SourceKind::Oidc { provider, .. } => {
                 format!("no {provider} OIDC endpoint is present in this environment")
             }
+            SourceKind::Http { .. } | SourceKind::Socket { .. } => {
+                let vars = super::requests::template_vars(self);
+                if vars.is_empty() {
+                    let what = match &self.kind {
+                        SourceKind::Socket { path, .. } => {
+                            format!("start the service that listens on {path}")
+                        }
+                        _ => "check that the endpoint is reachable from this host".to_string(),
+                    };
+                    format!(
+                        "{what}, or give the source a `when` that selects the hosts where it \
+                         applies"
+                    )
+                } else {
+                    format!(
+                        "set {} in this environment, or give the source a `when` that selects \
+                         the hosts where it applies",
+                        vars.into_iter().collect::<Vec<_>>().join(", ")
+                    )
+                }
+            }
             SourceKind::Target { .. } => {
                 "this source is selected by `when`, and no `when` matched here".to_string()
             }
@@ -723,7 +876,7 @@ impl SourceDecl {
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "an inline credential source needs a `kind` — one of env, file, exec, \
-                     passthrough, oidc. Normally you write `heph.auth.exec([...])` rather than \
+                     passthrough, oidc, http, socket. Normally you write `heph.auth.exec([...])` rather than \
                      the dict"
                 )
             })
@@ -760,7 +913,7 @@ impl SourceDecl {
         let Some(inline_kind) = InlineKind::parse(&kind_name) else {
             anyhow::bail!(
                 "unknown credential source kind {kind_name:?} — core knows env, file, exec, \
-                 passthrough and oidc, and nothing else. There is deliberately no per-product \
+                 passthrough, oidc, http and socket, and nothing else. There is deliberately no per-product \
                  source: a secret manager is `exec` with a field map, or a target when its tool \
                  lives in an environment"
             );
@@ -961,6 +1114,106 @@ impl SourceDecl {
                 )?;
                 SourceKind::Oidc { provider, audience }
             }
+            InlineKind::Http => {
+                let url = string(
+                    m.get("url").ok_or_else(|| {
+                        anyhow::anyhow!("an `http` credential source needs a `url`")
+                    })?,
+                    "url",
+                )?;
+                let headers = m
+                    .get("headers")
+                    .map(|v| str_map(v, "headers"))
+                    .transpose()?
+                    .unwrap_or_default();
+                let probe = match m.get("probe").map(|v| string(v, "probe")).transpose()? {
+                    None => HttpProbe::None,
+                    Some(p) if p == "connect" => HttpProbe::Connect,
+                    Some(p) => anyhow::bail!(
+                        "an `http` source's `probe` is `connect` or left out, not {p:?}: \
+                         left out, the probe makes no request"
+                    ),
+                };
+                let timeout = parse_request_timeout(m, "http")?;
+                reject(
+                    m,
+                    &[
+                        "kind",
+                        "when",
+                        "credentials",
+                        "present",
+                        "hint",
+                        "url",
+                        "headers",
+                        "fields",
+                        "expires",
+                        "probe",
+                        "timeout",
+                        "yields",
+                        "ttl",
+                    ],
+                    "http",
+                )?;
+                super::requests::check_http(&url, &headers)?;
+                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
+                SourceKind::Http {
+                    url,
+                    headers,
+                    fields,
+                    expires,
+                    probe,
+                    timeout,
+                    yields,
+                    ttl,
+                }
+            }
+            InlineKind::Socket => {
+                let path = string(
+                    m.get("path").ok_or_else(|| {
+                        anyhow::anyhow!("a `socket` credential source needs a `path`")
+                    })?,
+                    "path",
+                )?;
+                let request = match m.get("request") {
+                    None => SocketRequest {
+                        method: "GET".to_string(),
+                        path: "/".to_string(),
+                        headers: BTreeMap::new(),
+                        body: None,
+                    },
+                    Some(v) => parse_socket_request(v)?,
+                };
+                let timeout = parse_request_timeout(m, "socket")?;
+                reject(
+                    m,
+                    &[
+                        "kind",
+                        "when",
+                        "credentials",
+                        "present",
+                        "hint",
+                        "path",
+                        "request",
+                        "fields",
+                        "expires",
+                        "timeout",
+                        "yields",
+                        "ttl",
+                    ],
+                    "socket",
+                )?;
+                super::requests::check_socket(&path, &request)?;
+                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
+                SourceKind::Socket {
+                    path,
+                    request,
+                    fields,
+                    expires,
+                    timeout,
+                    yields,
+                    ttl,
+                }
+            }
         };
 
         Ok(Self {
@@ -1098,6 +1351,71 @@ fn parse_login(v: &Value) -> anyhow::Result<Vec<Vec<String>>> {
 /// A silently-ignored `login` on an `oidc` source is a workflow the author
 /// believes exists and does not, which surfaces much later as an expiry nobody
 /// can repair.
+/// An `http` or `socket` source's `timeout`, [`REQUEST_DEFAULT_TIMEOUT`]
+/// when unset.
+fn parse_request_timeout(
+    m: &std::collections::HashMap<String, Value>,
+    kind: &str,
+) -> anyhow::Result<Duration> {
+    use anyhow::Context as _;
+    let Some(v) = m.get("timeout") else {
+        return Ok(REQUEST_DEFAULT_TIMEOUT);
+    };
+    let d = hcore::units::parse_duration(&string(v, "timeout")?)
+        .with_context(|| format!("a `{kind}` source's `timeout`"))?;
+    if d.is_zero() {
+        anyhow::bail!(
+            "a `{kind}` source's `timeout` must be longer than zero; leave it out for the \
+             default ({})",
+            hcore::units::format_duration(REQUEST_DEFAULT_TIMEOUT)
+        );
+    }
+    Ok(d)
+}
+
+/// A `socket` source's `request`: a path (`"/token"`), or a dict of
+/// `method`, `path`, `headers` and `body`.
+fn parse_socket_request(v: &Value) -> anyhow::Result<SocketRequest> {
+    let m = match v {
+        Value::String(path) => {
+            return Ok(SocketRequest {
+                method: "GET".to_string(),
+                path: path.clone(),
+                headers: BTreeMap::new(),
+                body: None,
+            });
+        }
+        Value::Map(m) => m,
+        _ => anyhow::bail!(
+            "a `socket` source's `request` is a path or a dict of method, path, headers and body"
+        ),
+    };
+    let mut unknown: Vec<&str> = m
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !["method", "path", "headers", "body"].contains(k))
+        .collect();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "a `socket` source's `request` does not take {}: it accepts `method`, `path`, \
+             `headers` and `body`",
+            unknown.join(", ")
+        );
+    }
+    let opt = |k: &str| m.get(k).map(|v| string(v, k)).transpose();
+    Ok(SocketRequest {
+        method: opt("method")?.unwrap_or_else(|| "GET".to_string()),
+        path: opt("path")?.unwrap_or_else(|| "/".to_string()),
+        headers: m
+            .get("headers")
+            .map(|v| str_map(v, "headers"))
+            .transpose()?
+            .unwrap_or_default(),
+        body: opt("body")?,
+    })
+}
+
 fn reject(
     m: &std::collections::HashMap<String, Value>,
     allowed: &[&str],

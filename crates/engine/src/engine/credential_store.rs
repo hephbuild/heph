@@ -372,6 +372,7 @@ mod tests {
             fields: BTreeMap::from([("token".to_string(), "s3cr3t".to_string())]),
             files: BTreeMap::new(),
             expires_at: expires_in.map(|d| unix_secs(now) + d),
+            env_digest: None,
         }
     }
 

@@ -160,7 +160,38 @@ pub(crate) fn source_ty() -> ParamType {
         ("paths", str_map()),
         ("provider", oidc_provider_ty()),
         ("audience", ParamType::String),
+        ("url", ParamType::String),
+        ("headers", str_map()),
+        ("probe", ParamType::one_of(["connect"])),
+        ("request", socket_request_ty()),
     ])
+}
+
+/// A `socket` source's `request`: a path, or the full request.
+fn socket_request_ty() -> ParamType {
+    ParamType::union(vec![
+        ParamType::String,
+        ParamType::strukt(vec![
+            (
+                "method",
+                ParamType::one_of(super::source::SOCKET_METHODS.iter().copied()),
+            ),
+            ("path", ParamType::String),
+            ("headers", str_map()),
+            ("body", ParamType::String),
+        ]),
+    ])
+}
+
+/// Copy each named argument that is set into the source dict.
+fn copy_named(out: &mut HashMap<String, Value>, args: &FnArgs, keys: &[&str]) {
+    for k in keys {
+        if let Some(v) = args.named.get(*k)
+            && !matches!(v, Value::Null())
+        {
+            out.insert((*k).to_string(), v.clone());
+        }
+    }
 }
 
 /// The material kinds a text source may declare (D4): every kind but
@@ -561,6 +592,78 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 if let Some(a) = opt_str(args, "audience") {
                     out.insert("audience".to_string(), s(a));
                 }
+                apply_common(&mut out, args);
+                Ok(Value::Map(out))
+            },
+        ),
+        source_def(
+            "http",
+            vec![Param::required("url", ParamType::String)],
+            vec![
+                Param::optional("headers", str_map(), Value::Null()),
+                Param::optional("fields", field_map_ty(), Value::Null()),
+                Param::optional("expires", ParamType::String, Value::Null()),
+                Param::optional("probe", ParamType::one_of(["connect"]), Value::Null()),
+                Param::optional("timeout", ParamType::String, Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+                Param::optional("ttl", ParamType::String, Value::Null()),
+            ],
+            "A source making one GET whose response is the credential, read as \
+             `heph.auth.exec` reads stdout (`fields`, `expires`, `kind`, `ttl` alike): a \
+             cloud metadata server, a local token endpoint. `$NAME` in `url` or a header \
+             value is a host variable, read when the credential is acquired (`$$` is a \
+             literal `$`); material fetched with one is never kept on disk, since the next \
+             job's environment may be another identity. Redirects are not followed, no \
+             proxy is used, the body is bounded, and `timeout` (default `30s`) fails a \
+             request that has not answered. The probe makes no request: the source applies \
+             where its `when` says and every `$NAME` it reads is set; `probe = \"connect\"` \
+             also opens a TCP connection to the URL's host, bounded at 5s.",
+            |args| {
+                let url = match args.positional.first() {
+                    Some(Value::String(u)) if !u.is_empty() => u.clone(),
+                    _ => anyhow::bail!("heph.auth.http: `url` is required"),
+                };
+                let mut out =
+                    HashMap::from([("kind".to_string(), s("http")), ("url".to_string(), s(url))]);
+                copy_named(
+                    &mut out,
+                    args,
+                    &["headers", "fields", "expires", "probe", "timeout"],
+                );
+                apply_declared(&mut out, args, true);
+                apply_common(&mut out, args);
+                Ok(Value::Map(out))
+            },
+        ),
+        source_def(
+            "socket",
+            vec![Param::required("path", ParamType::String)],
+            vec![
+                Param::optional("request", socket_request_ty(), Value::Null()),
+                Param::optional("fields", field_map_ty(), Value::Null()),
+                Param::optional("expires", ParamType::String, Value::Null()),
+                Param::optional("timeout", ParamType::String, Value::Null()),
+                Param::optional("kind", material_kind_ty(), Value::Null()),
+                Param::optional("ttl", ParamType::String, Value::Null()),
+            ],
+            "A source making one HTTP request over a Unix socket, whose response is the \
+             credential, read as `heph.auth.http` reads it: a SPIFFE Workload API sidecar, \
+             a local broker. No network. `path` is the socket (`~/` is the home directory, \
+             a relative path is from the workspace root), shorter than 104 bytes. \
+             `request` is the request path (default `\"/\"`) or a dict of `method` (GET or \
+             POST), `path`, `headers` and `body`, in which `$NAME` is a host variable as in \
+             `heph.auth.http`. The probe checks that the socket exists.",
+            |args| {
+                let path = match args.positional.first() {
+                    Some(Value::String(p)) if !p.is_empty() => p.clone(),
+                    _ => anyhow::bail!("heph.auth.socket: `path` is required"),
+                };
+                let mut out = HashMap::from([
+                    ("kind".to_string(), s("socket")),
+                    ("path".to_string(), s(path)),
+                ]);
+                copy_named(&mut out, args, &["request", "fields", "expires", "timeout"]);
+                apply_declared(&mut out, args, true);
                 apply_common(&mut out, args);
                 Ok(Value::Map(out))
             },
@@ -1036,7 +1139,15 @@ mod tests {
         let source = source_ty();
         assert_eq!(
             field_ty(&source, "kind"),
-            ParamType::one_of(["env", "file", "exec", "passthrough", "oidc"])
+            ParamType::one_of([
+                "env",
+                "file",
+                "exec",
+                "passthrough",
+                "oidc",
+                "http",
+                "socket"
+            ])
         );
         assert_eq!(
             field_ty(&source, "provider"),

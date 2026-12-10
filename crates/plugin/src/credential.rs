@@ -47,6 +47,22 @@ pub struct Material {
     /// Absolute expiry, in Unix seconds. `None` means the source reported none
     /// and the declaration set no `ttl`.
     pub expires_at: Option<u64>,
+    /// Set by a source whose material, or the request that fetched it, was
+    /// derived from host environment values its declaration names (an `env`
+    /// source's names, a `$VAR` in an http template; D22): a digest of those
+    /// values. The `HOME` an acquire is handed and `~` expansion do not count.
+    ///
+    /// The host never persists such material to the disk tier, whatever its
+    /// expiry: on a reused machine the next job's environment is another
+    /// identity. It folds the digest into the key the material was acquired
+    /// under, so a credential acquired through it keys apart when the values
+    /// change, and strips it before the material goes anywhere else.
+    ///
+    /// Serde-defaulted and left out when unset: material from a source that
+    /// predates it reads as derived from nothing, and the disk format of every
+    /// entry the host may write is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_digest: Option<String>,
 }
 
 /// Names only. A `{material:?}` in a log line, a span field or a panic message
@@ -58,6 +74,7 @@ impl std::fmt::Debug for Material {
             .field("fields", &self.fields.keys().collect::<Vec<_>>())
             .field("files", &self.files.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
+            .field("env_derived", &self.env_digest.is_some())
             .finish()
     }
 }
@@ -941,6 +958,7 @@ mod tests {
             fields: BTreeMap::from([("token".to_string(), "s3cr3t-value".to_string())]),
             files: BTreeMap::new(),
             expires_at: None,
+            env_digest: None,
         };
         let text = format!("{m:?}");
         assert!(text.contains("token") && !text.contains("s3cr3t"), "{text}");

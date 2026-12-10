@@ -310,6 +310,7 @@ pub mod testing {
                 .collect(),
             files: BTreeMap::new(),
             expires_at,
+            env_digest: None,
         }
     }
 
