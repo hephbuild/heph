@@ -120,6 +120,55 @@ fn no_workspace_member_spawns_outside_the_exec_runner_seam() {
     );
 }
 
+/// A credential source starts no process itself (D25): it asks the
+/// `SourceContext` it is handed, whose `run_command` the engine implements
+/// over `hexecrunner`. The member scan above already refuses a direct spawn in
+/// any crate; this holds the stronger rule for the sources, which no other
+/// process API (std, tokio, the runner seam itself) may reach either, and
+/// checks the engine's side of the context still goes through the seam.
+#[test]
+fn run_command_goes_through_execrunner() {
+    let root = repo_root();
+    const SPAWNS: &[&str] = &[
+        "proc_exec::",
+        "hexecrunner::",
+        "std::process",
+        "tokio::process",
+        "Command::new(",
+    ];
+    let sources = root.join("crates/builtins/src/plugincredential/sources.rs");
+    let text = std::fs::read_to_string(&sources).expect("read the auth plugin's sources");
+    let code: String = text
+        .lines()
+        .map(|l| l.split_once("//").map_or(l, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let spawns: Vec<&&str> = SPAWNS.iter().filter(|p| code.contains(**p)).collect();
+    assert!(
+        spawns.is_empty(),
+        "crates/builtins/src/plugincredential/sources.rs reaches a process API \
+         ({spawns:?}); a source runs its command through `SourceContext::run_command`"
+    );
+    assert!(
+        code.contains(".run_command("),
+        "the exec source no longer asks `run_command`; this check now proves nothing"
+    );
+
+    // The engine's `SourceContext::run_command` runs the command it is asked
+    // for through the seam, with the source's runner.
+    let engine = std::fs::read_to_string(root.join("crates/engine/src/engine/credential.rs"))
+        .expect("read the engine's credential module");
+    let body = engine
+        .split_once("async fn run_acquire_command(")
+        .map(|(_, rest)| rest.split_once("\n    }\n").map_or(rest, |(b, _)| b))
+        .expect("the engine's run_acquire_command");
+    assert!(
+        body.contains("hexecrunner::output(") && body.contains("RunnerRef::"),
+        "run_acquire_command, behind the sources' `run_command`, no longer goes \
+         through hexecrunner"
+    );
+}
+
 /// The allowlist must not rot into a list of crates that merely happen to
 /// mention `proc_exec`. Both entries exist for a stated reason; if one stops
 /// spawning, it should leave the list.
