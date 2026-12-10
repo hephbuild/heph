@@ -331,12 +331,8 @@ impl ManagedDriver for GoGolistDriver {
         })?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
-        let toolchain = crate::plugingo::toolchain::toolchain_tool_input(TargetAddr {
-            r#ref: crate::plugingo::toolchain::toolchain_tool_addr_on(&spec.go_version, self.host)?,
-            output: None,
-            filters: vec![],
-        });
-        let toolchain_name = toolchain.r#ref.r#ref.format();
+        let (toolchain, toolchain_name) =
+            crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
 
         let (runner, runner_input) = super::runner::parse_runner_with_default(
             &spec.runner,

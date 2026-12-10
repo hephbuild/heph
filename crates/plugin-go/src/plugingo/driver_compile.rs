@@ -305,12 +305,8 @@ impl ManagedDriver for GoCompileDriver {
         })?;
 
         // The toolchain, as the tool `go`: read-only and staged per file (I3).
-        let toolchain = crate::plugingo::toolchain::toolchain_tool_input(TargetAddr {
-            r#ref: crate::plugingo::toolchain::toolchain_tool_addr_on(&spec.go_version, self.host)?,
-            output: None,
-            filters: vec![],
-        });
-        let toolchain_name = toolchain.r#ref.r#ref.format();
+        let (toolchain, toolchain_name) =
+            crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
         inputs.push(toolchain);
         let deps = DepGroups::of(&spec.deps);
         let golist_origin_id = deps.origins("golist").next();

@@ -373,6 +373,22 @@ as `support_files` (docs/GO_MODULES.md, \"Migrating a directory output\"):
   after:  out = [\"go/bin/go\"],
           support_files = [\"go/pkg/\", \"go/lib/\", \"go/src/\", \"go/go.env\", \"go/VERSION\"]";
 
+/// The toolchain input of a Go action (`go.golist`, `go.compile`, `go.link`,
+/// `go.download`) for its `gotool` config on `host`, with the toolchain's
+/// address formatted for errors and events.
+pub(crate) fn action_toolchain_input(
+    gotool: &str,
+    host: HostPlatform,
+) -> anyhow::Result<(hplugin::driver::targetdef::Input, String)> {
+    let input = toolchain_tool_input(hplugin::driver::TargetAddr {
+        r#ref: toolchain_tool_addr_on(gotool, host)?,
+        output: None,
+        filters: vec![],
+    });
+    let name = input.r#ref.r#ref.format();
+    Ok((input, name))
+}
+
 /// The toolchain as a consumer declares it (I3): a hashed, staged `Tool`
 /// input, read-only and staged per file, so the `go` file is placed inside the
 /// tool tree rather than reached through a link out of it. It carries the
