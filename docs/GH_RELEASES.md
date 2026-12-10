@@ -35,7 +35,7 @@ gh = heph.gh.release_asset(
 | `credentials` | none | Credential targets (`docs/CREDENTIALS.md`) for a private repository: the asset is fetched through the API. See [Private repositories](#private-repositories). |
 | `server_url` | `https://github.com` | The GitHub server the release is on. See [`server_url` and `api_url`](#server_url-and-api_url). |
 | `api_url` | derived from `server_url` | Its REST API, where a private asset is looked up and fetched. |
-| `cache` | local and remote; the release JSON local only | Caching for the asset (fetched, and unpacked with `extract`) and, with `credentials`, the release JSON. The shape every driver's `cache` takes: `False` turns off both tiers, `{"remote": False}` keeps them local-only. The release JSON takes its `enabled` and `history` (`False` turns it off too) but stays local-only unless this is a dict that says `"remote": True`. See [Private repositories](#private-repositories). |
+| `cache` | local and remote; the release JSON local only | Caching for the asset (fetched, and unpacked with `extract`) and, with `credentials`, the release JSON. The shape every driver's `cache` takes: `False` turns off both tiers, `{"remote": False}` keeps them local-only, `{"max_age_local": "24h"}` makes an older local entry a miss and turns the remote off (see [CREDENTIALS.md](CREDENTIALS.md#live-state-cachemax_age_local)). The release JSON takes its `enabled` and `history` (`False` turns it off too) but stays local-only unless this is a dict that says `"remote": True`. See [Private repositories](#private-repositories). |
 
 ## What it declares
 
