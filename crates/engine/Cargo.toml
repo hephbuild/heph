@@ -13,7 +13,8 @@ test-support = ["hconfig/test-support"]
 
 [dependencies]
 hcore = { package = "core", path = "../core" }
-hfetch = { package = "fetch", path = "../fetch" }
+# `zstd`: plugin artifacts a manifest lists a compressed copy of.
+hfetch = { package = "fetch", path = "../fetch", features = ["zstd"] }
 hconfig = { package = "config", path = "../config" }
 hmodel = { package = "model", path = "../model" }
 hattach = { package = "attach", path = "../attach" }

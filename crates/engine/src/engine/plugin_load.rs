@@ -77,7 +77,41 @@ struct ManifestArtifact {
     /// check. Applies to both `path:` and `url:` artifacts.
     #[serde(default)]
     checksum: Option<String>,
+    /// Compressed copies of the `url` artifact. The first whose `encoding` this
+    /// binary decodes is fetched in place of `url`; one it does not know is
+    /// skipped, so a manifest may list encodings a later heph adds. A 404 for
+    /// it falls back to `url`. Ignored for a `path` artifact. `checksum` above
+    /// still checks the decoded bytes.
+    #[serde(default)]
+    compressed: Vec<CompressedArtifact>,
 }
+
+/// A compressed copy of a manifest artifact (see `ManifestArtifact::compressed`).
+#[cfg(unix)]
+#[derive(Debug, serde::Deserialize)]
+struct CompressedArtifact {
+    /// How `url`'s body is encoded; `zstd` is the one heph decodes.
+    encoding: String,
+    url: String,
+    /// The checksum of the compressed bytes (`sha256:<hex>`), checked before
+    /// they are decoded.
+    #[serde(default)]
+    checksum: Option<String>,
+}
+
+/// The compressed copy to fetch in place of the plain artifact: the first one
+/// in an encoding heph decodes.
+#[cfg(unix)]
+fn pick_compressed(compressed: &[CompressedArtifact]) -> Option<&CompressedArtifact> {
+    compressed
+        .iter()
+        .find(|c| c.encoding == hfetch::decompress::ZSTD_ENCODING)
+}
+
+/// The most a compressed plugin artifact may decode to: far above any cdylib
+/// heph ships, and a bound on what a hostile stream can write to disk.
+#[cfg(unix)]
+const MAX_PLUGIN_BYTES: u64 = 2 << 30;
 
 /// Resolve each manifest to a host dylib, load it (parallel — loading constructs
 /// the plugin, which isn't free), and register its exported components directly.
@@ -235,7 +269,8 @@ fn resolve_manifest_dylib(
             // refused before it is cached, so a re-run fetches it again.
             // The plugin's name is in the manifest, so the line names its file.
             let file = u.rsplit('/').next().unwrap_or(u);
-            let mp = download_plugin(downloads, &format!("plugin manifest {file}"), u, |tmp| {
+            let label = format!("plugin manifest {file}");
+            let mp = download_plugin(downloads, &label, u, None, |tmp| {
                 let bytes = std::fs::read(tmp).with_context(|| {
                     format!("read downloaded plugin manifest {}", tmp.display())
                 })?;
@@ -274,7 +309,8 @@ fn resolve_manifest_dylib(
         (Some(p), None) => resolve_path(p, &manifest_dir),
         (None, Some(u)) => {
             let label = format!("plugin {}", manifest.name);
-            download_plugin(downloads, &label, u, |_| Ok(()))?
+            let compressed = pick_compressed(&art.compressed);
+            download_plugin(downloads, &label, u, compressed, |_| Ok(()))?
         }
         _ => anyhow::bail!(
             "plugin `{}` artifact for {os}/{arch} must set exactly one of `path`/`url`",
@@ -772,15 +808,28 @@ fn cache_entry_name(url: &str) -> String {
 /// and nothing is left behind for the next run to reuse.
 ///
 /// A file that is fetched shows on `downloads` as `label` while it downloads.
+///
+/// With `compressed`, that copy is fetched and decoded instead of `url` (see
+/// [`fetch_artifact`]); the cache entry is still named for `url`, so a cached
+/// file serves both.
 #[cfg(unix)]
 fn download_plugin(
     downloads: &hfetch::progress::DownloadUi,
     label: &str,
     url: &str,
+    compressed: Option<&CompressedArtifact>,
     accept: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<std::path::PathBuf> {
     let dir = plugin_cache_dir()?;
-    download_plugin_in(&dir, downloads, label, url, DOWNLOAD_BACKOFF, accept)
+    download_plugin_in(
+        &dir,
+        downloads,
+        label,
+        url,
+        compressed,
+        DOWNLOAD_BACKOFF,
+        accept,
+    )
 }
 
 /// The wait before each retry of a plugin download that failed transiently
@@ -800,6 +849,7 @@ fn download_plugin_in(
     downloads: &hfetch::progress::DownloadUi,
     label: &str,
     url: &str,
+    compressed: Option<&CompressedArtifact>,
     backoff: &[std::time::Duration],
     accept: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<std::path::PathBuf> {
@@ -825,7 +875,8 @@ fn download_plugin_in(
     let tmp = dir.join(format!(".{name}.download"));
     let fetched = {
         let dl = downloads.start(label);
-        download_retrying(&dl, url, &tmp, backoff)
+        let scratch = dir.join(format!(".{name}.compressed.download"));
+        fetch_artifact(&dl, url, compressed, &tmp, &scratch, backoff)
     };
     if let Err(err) = fetched.and_then(|()| accept(&tmp)) {
         // Best effort: a leftover is truncated by the next attempt anyway.
@@ -839,6 +890,61 @@ fn download_plugin_in(
     std::fs::rename(&tmp, &dest)
         .with_context(|| format!("install plugin to {}", dest.display()))?;
     Ok(dest)
+}
+
+/// Fetch the artifact at `url` into `dest`. With `compressed`, its copy is
+/// downloaded to `scratch`, checked against its own checksum, and only then
+/// decoded into `dest`; `scratch` is removed either way. A 404 for the
+/// compressed copy falls back to `url`; any other failure is the download's.
+#[cfg(unix)]
+fn fetch_artifact(
+    dl: &hfetch::progress::Download<'_>,
+    url: &str,
+    compressed: Option<&CompressedArtifact>,
+    dest: &std::path::Path,
+    scratch: &std::path::Path,
+    backoff: &[std::time::Duration],
+) -> anyhow::Result<()> {
+    let Some(c) = compressed else {
+        return download_retrying(dl, url, dest, backoff);
+    };
+    let decoded = download_retrying(dl, &c.url, scratch, backoff).and_then(|()| {
+        if let Some(expected) = c.checksum.as_deref() {
+            verify_file_checksum(scratch, expected)
+                .with_context(|| format!("verify checksum of {}", c.url))?;
+        }
+        let src =
+            std::fs::File::open(scratch).with_context(|| format!("open {}", scratch.display()))?;
+        let out =
+            std::fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
+        let mut out = std::io::BufWriter::new(out);
+        hfetch::decompress::zstd_decode(std::io::BufReader::new(src), &mut out, MAX_PLUGIN_BYTES)
+            .with_context(|| format!("decompress {}", c.url))?;
+        std::io::Write::flush(&mut out).with_context(|| format!("write {}", dest.display()))
+    });
+    if let Err(e) = std::fs::remove_file(scratch) {
+        tracing::debug!(path = %scratch.display(), error = %e, "remove compressed plugin download");
+    }
+    match decoded {
+        Err(e) if hfetch::http_status(&e) == Some(404) => {
+            tracing::debug!(url = %c.url, "compressed plugin artifact missing; fetching the plain one");
+            dl.restart();
+            download_retrying(dl, url, dest, backoff)
+        }
+        other => other,
+    }
+}
+
+/// Check the file at `path` against an `algo:hex` checksum spec.
+#[cfg(unix)]
+fn verify_file_checksum(path: &std::path::Path, expected: &str) -> anyhow::Result<()> {
+    let want = hex::encode(parse_checksum(expected)?);
+    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let got = sha256_hex(&mut f).with_context(|| format!("hash {}", path.display()))?;
+    if got != want {
+        anyhow::bail!("checksum mismatch: expected sha256:{want}, got sha256:{got}");
+    }
+    Ok(())
 }
 
 /// [`download_to`], tried again after each wait in `backoff` while the failure
@@ -890,7 +996,9 @@ fn download_to(
 /// failures retried, and a body that is not a manifest named and never cached.
 #[cfg(all(test, unix))]
 mod download_tests {
-    use super::{download_plugin_in, parse_manifest};
+    use super::{
+        CompressedArtifact, cache_entry_name, download_plugin_in, parse_manifest, pick_compressed,
+    };
     use hfetch::progress::DownloadUi;
     use std::io::{Read, Write};
     use std::sync::Arc;
@@ -937,7 +1045,7 @@ mod download_tests {
         dir: &std::path::Path,
         url: &str,
     ) -> anyhow::Result<std::path::PathBuf> {
-        download_plugin_in(dir, ui, "plugin demo", url, NO_WAIT, |tmp| {
+        download_plugin_in(dir, ui, "plugin demo", url, None, NO_WAIT, |tmp| {
             parse_manifest(&std::fs::read(tmp)?, None, url).map(drop)
         })
     }
@@ -1062,6 +1170,173 @@ mod download_tests {
         assert!(msg.contains("503"), "{msg}");
         assert!(msg.contains("gave up after 4 attempts"), "{msg}");
         assert_eq!(served.load(Ordering::SeqCst), 4);
+    }
+
+    /// Answer one request per entry of `responses` (status line, then body), in
+    /// order, recording the path each request asked for. Returns the base URL.
+    fn serve_bytes(
+        responses: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+                let path = req
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                log.lock().expect("log").push(path);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(&body);
+            }
+        });
+        (format!("http://{addr}"), asked)
+    }
+
+    const DYLIB: &[u8] = b"\x7fELF not really a cdylib, but bytes all the same";
+
+    fn zst(data: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(data, 19).expect("compress")
+    }
+
+    fn sha(data: &[u8]) -> String {
+        format!("sha256:{}", hfetch::sha256_hex_of(data).expect("hash").0)
+    }
+
+    /// Download `<base>/p.so`, whose manifest lists `<base>/p.so.zst`.
+    fn fetch_compressed(
+        dir: &std::path::Path,
+        base: &str,
+        checksum: Option<String>,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let c = CompressedArtifact {
+            encoding: "zstd".to_string(),
+            url: format!("{base}/p.so.zst"),
+            checksum,
+        };
+        let url = format!("{base}/p.so");
+        download_plugin_in(
+            dir,
+            &DownloadUi::new(None),
+            "plugin demo",
+            &url,
+            Some(&c),
+            NO_WAIT,
+            |_| Ok(()),
+        )
+    }
+
+    /// The compressed copy is all that is fetched; it is decoded, and cached
+    /// under the plain URL's name, executable, with nothing else left behind.
+    #[test]
+    fn a_compressed_copy_is_fetched_decoded_and_cached_as_the_plain_artifact() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = zst(DYLIB);
+        let sum = sha(&body);
+        let (base, asked) = serve_bytes(vec![("200 OK", body)]);
+
+        let path = fetch_compressed(dir.path(), &base, Some(sum)).expect("loads");
+        assert_eq!(std::fs::read(&path).expect("read"), DYLIB);
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(cache_entry_name(&format!("{base}/p.so")).as_str())
+        );
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
+        assert_eq!(*asked.lock().expect("log"), ["/p.so.zst"]);
+        assert_eq!(
+            cached_files(dir.path()),
+            [cache_entry_name(&format!("{base}/p.so"))]
+        );
+    }
+
+    /// A release whose compressed copy is missing still loads: the plain
+    /// artifact is fetched after the 404.
+    #[test]
+    fn a_404_for_the_compressed_copy_falls_back_to_the_plain_artifact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (base, asked) = serve_bytes(vec![
+            ("404 Not Found", b"nope".to_vec()),
+            ("200 OK", DYLIB.to_vec()),
+        ]);
+        let path = fetch_compressed(dir.path(), &base, None).expect("falls back");
+        assert_eq!(std::fs::read(&path).expect("read"), DYLIB);
+        assert_eq!(*asked.lock().expect("log"), ["/p.so.zst", "/p.so"]);
+    }
+
+    /// Compressed bytes that do not match their checksum are refused before
+    /// they reach the decoder, and nothing is cached or fetched in their place.
+    #[test]
+    fn a_compressed_checksum_mismatch_fails_and_caches_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (base, asked) = serve_bytes(vec![("200 OK", zst(DYLIB)), ("200 OK", DYLIB.to_vec())]);
+        let err = fetch_compressed(dir.path(), &base, Some(sha(b"something else")))
+            .expect_err("mismatch fails");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("checksum mismatch") && msg.contains("p.so.zst"),
+            "{msg}"
+        );
+        assert_eq!(
+            asked.lock().expect("log").len(),
+            1,
+            "no fallback on a mismatch"
+        );
+        assert!(
+            cached_files(dir.path()).is_empty(),
+            "{:?}",
+            cached_files(dir.path())
+        );
+    }
+
+    /// A body that is not zstd (an error page served as a 200) fails naming
+    /// the compressed URL, and leaves nothing for the next run to reuse.
+    #[test]
+    fn a_corrupt_compressed_copy_fails_and_caches_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (base, _asked) = serve_bytes(vec![("200 OK", b"<html>Unicorn!</html>".to_vec())]);
+        let err = fetch_compressed(dir.path(), &base, None).expect_err("not zstd");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("decompress") && msg.contains("p.so.zst"),
+            "{msg}"
+        );
+        assert!(
+            cached_files(dir.path()).is_empty(),
+            "{:?}",
+            cached_files(dir.path())
+        );
+    }
+
+    /// `compressed` is optional, and an encoding heph does not decode is
+    /// skipped for the next one rather than failing the manifest.
+    #[test]
+    fn the_first_compressed_copy_in_a_known_encoding_is_picked() {
+        let plain = r#"{"name":"demo","artifacts":[{"os":"linux","arch":"amd64","url":"u"}]}"#;
+        let m = parse_manifest(plain.as_bytes(), None, "m").expect("parses");
+        assert!(pick_compressed(&m.artifacts[0].compressed).is_none());
+
+        let listed = r#"{"name":"demo","artifacts":[{"os":"linux","arch":"amd64","url":"u",
+            "compressed":[{"encoding":"brotli","url":"u.br"},
+                          {"encoding":"zstd","url":"u.zst","checksum":"sha256:00"}]}]}"#;
+        let m = parse_manifest(listed.as_bytes(), None, "m").expect("parses");
+        let c = pick_compressed(&m.artifacts[0].compressed).expect("zstd listed");
+        assert_eq!(c.url, "u.zst");
+        assert_eq!(c.checksum.as_deref(), Some("sha256:00"));
     }
 
     /// An error page served as a 200 fails naming the URL and showing how the

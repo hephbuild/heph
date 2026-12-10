@@ -207,6 +207,10 @@ in
     # from source, a cold build of minutes on a CI runner. It must support the
     # Go above: this nixpkgs has 1.27.2, the release for Go 1.27.
     pkgs.delve
+    # The build legs compress every release asset (`<asset>.zst`, see
+    # "Compress release assets" in heph.yml); pinned here rather than relying
+    # on whatever the runner image ships.
+    pkgs.zstd
     pkgs.buf
     (buffaPlugin "protoc-gen-buffa" buffaAsset.gen)
     (buffaPlugin "protoc-gen-buffa-packaging" buffaAsset.packaging)

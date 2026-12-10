@@ -40,7 +40,23 @@ type artifact struct {
 	// Checksum of the artifact bytes (`sha256:<hex>`), matched by heph's resolver
 	// against the downloaded/local cdylib before it is loaded.
 	Checksum string `json:"checksum,omitempty"`
+	// Compressed copies of the artifact. A heph that decodes an encoding fetches
+	// that copy instead of `url` (falling back to `url` on a 404); an older heph
+	// ignores the field and fetches `url`.
+	Compressed []compressed `json:"compressed,omitempty"`
 }
+
+// compressed is one compressed copy of an artifact. Its checksum is of the
+// compressed bytes, checked before they are decoded; the artifact's own
+// checksum still checks the decoded ones.
+type compressed struct {
+	Encoding string `json:"encoding"`
+	URL      string `json:"url"`
+	Checksum string `json:"checksum"`
+}
+
+// zstdSuffix is the suffix CI gives the zstd-compressed copy of an artifact.
+const zstdSuffix = ".zst"
 
 type manifest struct {
 	Name      string     `json:"name"`
@@ -163,12 +179,26 @@ func scan(dir, prefix, base string) []artifact {
 		if !ok || goos == "" || arch == "" {
 			continue
 		}
-		arts = append(arts, artifact{OS: goos, Arch: arch, URL: base + "/" + fn, Checksum: checksumFile(filepath.Join(dir, fn))})
+		art := artifact{OS: goos, Arch: arch, URL: base + "/" + fn, Checksum: checksumFile(filepath.Join(dir, fn))}
+		// A `<artifact>.zst` beside it is published too: list it as a compressed
+		// copy. Absent (a local build, an older pipeline), the artifact is plain only.
+		if zst := filepath.Join(dir, fn+zstdSuffix); fileExists(zst) {
+			art.Compressed = []compressed{{Encoding: "zstd", URL: base + "/" + fn + zstdSuffix, Checksum: checksumFile(zst)}}
+		}
+		arts = append(arts, art)
 	}
 	sort.Slice(arts, func(i, j int) bool {
 		return arts[i].OS+"/"+arts[i].Arch < arts[j].OS+"/"+arts[j].Arch
 	})
 	return arts
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil && !os.IsNotExist(err) {
+		fatal("stat %s: %v", path, err)
+	}
+	return err == nil && info.Mode().IsRegular()
 }
 
 func fatal(format string, a ...any) {
