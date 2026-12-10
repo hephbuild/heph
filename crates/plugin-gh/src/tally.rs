@@ -1066,6 +1066,7 @@ mod tests {
 
     fn ev(at: u64, kind: BuildEventKind) -> BuildEvent {
         BuildEvent {
+            fetch: None,
             at_unix_ms: at,
             kind,
         }

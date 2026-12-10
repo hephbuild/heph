@@ -1112,8 +1112,10 @@ impl Engine {
         if claims.is_empty() {
             return;
         }
+        // Under the fetch's scope (D30): the tools it builds report as the
+        // fetch's work, on the requester's stream and cancel token.
         let fetched = self
-            .acquire_credential(rs, credential, &Chain::root())
+            .acquire_credential(&rs.for_cache_fetch(credential), credential, &Chain::root())
             .await;
         // What a lapse re-runs, installed with the material (D29).
         let refresher = match &fetched {

@@ -18,6 +18,7 @@ const CPU: u64 = hcore::capacity::MICROS_PER_CPU;
 
 fn at(ms: u64, kind: BuildEventKind) -> BuildEvent {
     BuildEvent {
+        fetch: None,
         at_unix_ms: T0 + ms,
         kind,
     }

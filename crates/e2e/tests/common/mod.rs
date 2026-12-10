@@ -263,6 +263,14 @@ impl Workspace {
         Self::build(None, false, caches)
     }
 
+    /// [`with_remote_caches`](Self::with_remote_caches) under `-j <parallelism>`.
+    pub fn with_remote_caches_and_parallelism(
+        caches: Vec<heph::engine::RemoteCacheDef>,
+        parallelism: usize,
+    ) -> Self {
+        Self::build(Some(parallelism), false, caches)
+    }
+
     fn build(
         p: Option<usize>,
         keep_failed_sandboxes: bool,

@@ -77,6 +77,7 @@ mod tests {
             t += 100;
             m.apply(
                 &BuildEvent {
+                    fetch: None,
                     at_unix_ms: 1_000 + t,
                     kind,
                 },

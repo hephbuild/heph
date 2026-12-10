@@ -1231,6 +1231,7 @@ mod tests {
         for (i, kind) in events.into_iter().enumerate() {
             m.apply(
                 &BuildEvent {
+                    fetch: None,
                     at_unix_ms: 1_000 + i as u64,
                     kind,
                 },
@@ -1411,6 +1412,7 @@ mod tests {
                 let slots_before: usize = m.buckets.iter().map(|b| b.slots().len()).sum();
                 m.apply(
                     &BuildEvent {
+                        fetch: None,
                         at_unix_ms: 1_000 + step,
                         kind: kind.clone(),
                     },

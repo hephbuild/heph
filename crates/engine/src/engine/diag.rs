@@ -1889,6 +1889,7 @@ mod tests {
 
     fn ev(kind: BuildEventKind) -> BuildEvent {
         BuildEvent {
+            fetch: None,
             kind,
             at_unix_ms: 0,
         }

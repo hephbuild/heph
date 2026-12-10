@@ -1918,6 +1918,7 @@ mod tests {
                 let addr = format!("//a:t{i}");
                 event_tx
                     .send(BuildEvent {
+                        fetch: None,
                         at_unix_ms: 1,
                         kind: BuildEventKind::ResultStart { addr },
                     })

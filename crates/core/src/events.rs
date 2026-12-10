@@ -254,6 +254,20 @@ pub struct BuildEvent {
     /// Server-stamped at emit time (`SystemTime::now()` since epoch, milliseconds).
     pub at_unix_ms: u64,
     pub kind: BuildEventKind,
+    /// Set on every event emitted under a remote cache credential's first
+    /// fetch (the build of its tools, D30): the work belongs to the fetch,
+    /// not to the targets the user asked for, and a failure there turns the
+    /// cache off rather than failing the run. `None` for everything else, and
+    /// from a host that predates it; left off the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<FetchScope>,
+}
+
+/// The fetch an event's work ran under: see [`BuildEvent::fetch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchScope {
+    /// The credential being fetched (`//auth:cache`).
+    pub credential: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1502,7 +1516,11 @@ pub mod test_support {
     /// and an outcome kind from a newer host that must be ignored.
     pub fn cache_stream() -> Vec<BuildEvent> {
         fn ev(at_unix_ms: u64, kind: BuildEventKind) -> BuildEvent {
-            BuildEvent { at_unix_ms, kind }
+            BuildEvent {
+                fetch: None,
+                at_unix_ms,
+                kind,
+            }
         }
         let a = |s: &str| s.to_string();
         let outcome = |addr: &str, outcome| BuildEventKind::CacheOutcome {
@@ -1777,6 +1795,7 @@ mod tests {
                 std::collections::BTreeMap::from([("f".to_owned(), path.to_owned())]),
             );
             let ev = BuildEvent {
+                fetch: None,
                 at_unix_ms: 1,
                 kind: BuildEventKind::ResultEnd {
                     left_behind: None,
@@ -1956,6 +1975,7 @@ mod tests {
 
         // What a new host puts on the wire.
         let new_start = serde_json::to_string(&BuildEvent {
+            fetch: None,
             at_unix_ms: 2,
             kind: BuildEventKind::ExecuteStart {
                 addr: "//a:x".into(),
@@ -1972,6 +1992,7 @@ mod tests {
         .expect("encode");
         assert!(new_start.contains(r#""admitted":"handoff""#), "{new_start}");
         let new_wait = serde_json::to_string(&BuildEvent {
+            fetch: None,
             at_unix_ms: 2,
             kind: BuildEventKind::AdmissionWaitStart {
                 addr: "//a:x".into(),
@@ -2213,6 +2234,7 @@ mod tests {
         }
 
         let new = BuildEvent {
+            fetch: None,
             at_unix_ms: 2,
             kind: BuildEventKind::ExecuteStart {
                 addr: "//a:x".into(),
@@ -2413,6 +2435,7 @@ mod tests {
     #[test]
     fn structured_failure_detail_round_trips() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
@@ -2472,6 +2495,7 @@ mod tests {
     #[test]
     fn duplicate_end_with_file_round_trips() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
@@ -2527,6 +2551,7 @@ mod tests {
             },
         ];
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 4,
             kind: BuildEventKind::ResultOutputs {
                 addr: "//a:x".into(),
@@ -2550,6 +2575,7 @@ mod tests {
 
         let start = |output_groups: Vec<String>| {
             serde_json::to_string(&BuildEvent {
+                fetch: None,
                 at_unix_ms: 2,
                 kind: BuildEventKind::ExecuteStart {
                     addr: "//a:x".into(),
@@ -2656,6 +2682,7 @@ mod tests {
     fn execute_start_log_not_streamed_is_additive() {
         let start = |log_not_streamed: bool| {
             serde_json::to_string(&BuildEvent {
+                fetch: None,
                 at_unix_ms: 2,
                 kind: BuildEventKind::ExecuteStart {
                     addr: "//a:x".into(),
@@ -2713,6 +2740,7 @@ mod tests {
     #[test]
     fn pool_usage_round_trips_and_old_decoders_see_unknown() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 4,
             kind: BuildEventKind::PoolUsage {
                 pool: "sandbox".into(),
@@ -2790,6 +2818,7 @@ mod tests {
     #[test]
     fn older_consumer_decodes_file_culprit_as_unknown() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 4,
             kind: BuildEventKind::FileFailed {
                 file: "d/BUILD".into(),
@@ -2883,6 +2912,7 @@ mod tests {
             memory_tail: None,
         });
         let end = BuildEvent {
+            fetch: None,
             at_unix_ms: 7,
             kind: BuildEventKind::ResultEnd {
                 left_behind: None,
@@ -2907,6 +2937,7 @@ mod tests {
         let mut file_rec = FailureRecord::new(Diagnostic::new(Stage::Eval, "bad"));
         file_rec.file = Some("d/BUILD".into());
         let file = BuildEvent {
+            fetch: None,
             at_unix_ms: 8,
             kind: BuildEventKind::FileFailed {
                 file: "d/BUILD".into(),
@@ -3009,6 +3040,7 @@ mod tests {
             }],
         }];
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 9,
             kind: BuildEventKind::SelectionIncomplete {
                 skipped: 412,
@@ -3164,6 +3196,7 @@ mod tests {
             rebuilt(CacheHitKind::Local),
         ] {
             let ev = BuildEvent {
+                fetch: None,
                 at_unix_ms: 3,
                 kind,
             };
@@ -3234,6 +3267,7 @@ mod tests {
         assert_eq!(addr, "//a:x");
         assert_eq!(cache, None);
         let json = serde_json::to_string(&BuildEvent {
+            fetch: None,
             at_unix_ms: 1,
             kind: BuildEventKind::RemoteCacheHit {
                 addr: "//a:x".into(),

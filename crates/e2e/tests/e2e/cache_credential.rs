@@ -17,6 +17,7 @@
 use crate::common::{self, Workspace};
 use anyhow::Context as _;
 use heph::engine::cache_credential::CacheCredentialState;
+use heph::engine::event::BuildEventKind;
 use heph::engine::{Engine, HomeDir, OutputMatcher, RemoteCacheDef, ResultOptions};
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -361,7 +362,15 @@ async fn run(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
 
 /// Run every `addrs` concurrently in one request, under [`BOUND`].
 async fn run_together(engine: &Arc<Engine>, addrs: &[&str]) -> anyhow::Result<Vec<String>> {
-    let rs = engine.new_state();
+    run_together_in(engine, engine.new_state(), addrs).await
+}
+
+/// [`run_together`] in `rs`, which it drains.
+async fn run_together_in(
+    engine: &Arc<Engine>,
+    rs: Arc<heph::engine::request_state::RequestState>,
+    addrs: &[&str],
+) -> anyhow::Result<Vec<String>> {
     let runs = addrs.iter().map(|addr| {
         let rs = Arc::clone(&rs);
         async move {
@@ -727,16 +736,30 @@ async fn a_failed_first_fetch_disables_once() -> anyhow::Result<()> {
     let ran = write_credential(&ws, "exit 3", r#""token": "token""#);
     write_targets(&ws, &["t0", "t1", "t2", "t3"]);
 
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (outs, log) = capture_warnings(async {
-        let together = run_together(&ws.engine, &["//pkg:t0", "//pkg:t1", "//pkg:t2"]).await?;
-        let next = run(&ws.engine, "//pkg:t3").await?;
+        let first = ws.engine.new_state_with_events(false, Some(tx.clone()));
+        let together =
+            run_together_in(&ws.engine, first, &["//pkg:t0", "//pkg:t1", "//pkg:t2"]).await?;
+        let second = ws.engine.new_state_with_events(false, Some(tx));
+        let next = run_together_in(&ws.engine, second, &["//pkg:t3"]).await?;
         anyhow::Ok((together, next))
     })
     .await;
     let (together, next) = outs?;
-    assert!(together.iter().chain([&next]).all(|o| !o.trim().is_empty()));
+    assert!(together.iter().chain(&next).all(|o| !o.trim().is_empty()));
     assert_eq!(lines(&ran), 1, "one command run");
     assert_eq!(log.matches(DISABLED).count(), 1, "one warning: {log}");
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert_eq!(
+        disabled_events(&events).len(),
+        1,
+        "one D28 event over both requests: {:?}",
+        disabled_events(&events)
+    );
     assert!(
         matches!(
             state(&ws.engine),
@@ -789,5 +812,97 @@ async fn a_cache_kind_mismatch_is_reported_once() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Every `RemoteCacheDisabled` in `events`, as `(cache, credential, phase,
+/// remedy)`.
+fn disabled_events(
+    events: &[heph::engine::event::BuildEvent],
+) -> Vec<(String, String, &'static str, Vec<String>)> {
+    events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BuildEventKind::RemoteCacheDisabled {
+                cache,
+                credential,
+                phase,
+                remedy,
+                ..
+            } => Some((
+                cache.clone(),
+                credential.clone(),
+                phase.as_str(),
+                remedy.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// D28: on the batch path (what `heph run` drives), a turned-off cache is
+/// one typed event naming the cache, the credential, the phase and the
+/// sign-in argv; the batch ends with the cache's skips by reason; and the
+/// end-of-run summary, built from those events, names the cache and the
+/// remedy.
+#[tokio::test]
+async fn a_disabled_cache_is_a_typed_event_and_in_the_summary() -> anyhow::Result<()> {
+    let server = KvServer::requiring_bearer(401)?;
+    let ws = Workspace::with_remote_caches(vec![server.cache(true)]);
+    write_credential(&ws, "echo 'signed out' >&2; exit 3", r#""token": "token""#);
+    write_targets(&ws, &["t0", "t1", "t2"]);
+
+    let pkg = heph::htmatcher::Matcher::Package(heph::htpkg::PkgBuf::from("pkg"));
+    let (res, events) = tokio::time::timeout(BOUND, common::run_drain_events(&ws.engine, &pkg))
+        .await
+        .context("the run hung")?;
+    res.context("the batch builds locally")?;
+
+    let login = ["heph", "auth", "login", CREDENTIAL]
+        .map(str::to_owned)
+        .to_vec();
+    assert_eq!(
+        disabled_events(&events),
+        [(CACHE.to_owned(), CREDENTIAL.to_owned(), "acquire", login)],
+        "one typed turn-off"
+    );
+    let skips: Vec<&BTreeMap<String, u64>> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            BuildEventKind::RemoteCacheSkips {
+                cache,
+                credential,
+                skips,
+            } if cache == CACHE && credential == CREDENTIAL => Some(skips),
+            _ => None,
+        })
+        .collect();
+    let last = skips
+        .last()
+        .context("the batch reports the cache's skips")?;
+    // The other targets skipped it while the walk ran or after the turn-off;
+    // which, depends on timing.
+    assert!(
+        last.values().sum::<u64>() >= 1,
+        "the other targets skipped it: {last:?}"
+    );
+
+    let mut summary = heph::tui::progress::BuildState::new();
+    for e in &events {
+        summary.apply(e);
+    }
+    let lines = summary.cache_credential_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "remote cache \"{CACHE}\" off: credential {CREDENTIAL} could not be acquired"
+        )) && lines[0].contains(&format!("sign in: heph auth login {CREDENTIAL}"))
+            && lines[0].contains(" skipped ("),
+        "{lines:?}"
+    );
+    assert!(server.seen().is_empty(), "{:?}", server.seen());
+    Ok(())
+}
+
 #[path = "cache_credential_refresh.rs"]
 mod refresh;
+
+#[path = "cache_credential_fetch.rs"]
+mod fetch;

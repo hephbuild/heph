@@ -1385,6 +1385,11 @@ pub struct RequestState {
     /// under the walk's state, so it inherits this and joins those
     /// credentials' closure sets. `None` almost always.
     closure_walks: Option<Arc<[Addr]>>,
+    /// The remote cache credential whose first fetch this subtree runs
+    /// under (D30): every event it emits carries it, so a consumer tells the
+    /// fetch's tool builds from the requested work. Inherited by every fork.
+    /// `None` almost always.
+    fetch: Option<Arc<crate::engine::event::FetchScope>>,
     /// Children this state has already committed to the shared [`DepDag`].
     ///
     /// Resolving one target walks its input list three times — `link` calls
@@ -1594,6 +1599,13 @@ impl RequestState {
     /// targets), the existing one is kept. Whether this call was the one
     /// that recorded it: the claim to announce the failure.
     pub fn record_failure(&self, culprit: impl Into<Culprit>, failure: Arc<TargetFailure>) -> bool {
+        // A failure under a remote cache credential's fetch is the fetch's:
+        // it turns the cache off with its own report (I12, D28) and stays
+        // out of the run's failure report (D30). Unclaimed, its end is
+        // neither boxed nor counted.
+        if self.fetch.is_some() {
+            return false;
+        }
         match self.data.failures.lock().entry(culprit.into()) {
             indexmap::map::Entry::Occupied(_) => false,
             indexmap::map::Entry::Vacant(v) => {
@@ -2162,6 +2174,7 @@ impl RequestState {
         let event = crate::engine::event::BuildEvent {
             at_unix_ms: crate::engine::event::now_unix_ms(),
             kind,
+            fetch: self.fetch_scope(),
         };
         self.data.dispatch(event);
     }
@@ -2196,6 +2209,7 @@ impl RequestState {
             };
             for kind in sampler.sample() {
                 data.dispatch(crate::engine::event::BuildEvent {
+                    fetch: None,
                     at_unix_ms: crate::engine::event::now_unix_ms(),
                     kind,
                 });
@@ -2298,8 +2312,32 @@ impl RequestState {
             crumbs,
             speculative: self.speculative,
             closure_walks: self.closure_walks.clone(),
+            fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
+    }
+
+    /// The same state, its events scoped to `credential`'s first fetch as a
+    /// remote cache credential (D30): what the fetch resolves (its tools)
+    /// reports under [`BuildEvent::fetch`](crate::engine::event::BuildEvent).
+    pub(crate) fn for_cache_fetch(&self, credential: &Addr) -> Arc<RequestState> {
+        Arc::new(RequestState {
+            data: Arc::clone(&self.data),
+            skip_providers: Arc::clone(&self.skip_providers),
+            crumbs: self.crumbs.clone(),
+            speculative: self.speculative,
+            closure_walks: self.closure_walks.clone(),
+            fetch: Some(Arc::new(crate::engine::event::FetchScope {
+                credential: credential.format(),
+            })),
+            tracked: Mutex::new(FxHashSet::default()),
+        })
+    }
+
+    /// The remote cache credential fetch this subtree runs under, if any:
+    /// what its events carry as [`BuildEvent::fetch`](crate::engine::event::BuildEvent).
+    pub(crate) fn fetch_scope(&self) -> Option<crate::engine::event::FetchScope> {
+        self.fetch.as_deref().cloned()
     }
 
     /// A state for a cache credential's closure walk (D36): no parent, so the
@@ -2317,6 +2355,7 @@ impl RequestState {
             crumbs: None,
             speculative: self.speculative,
             closure_walks: Some(walks),
+            fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
     }
@@ -2338,6 +2377,7 @@ impl RequestState {
             crumbs: self.crumbs.clone(),
             speculative: self.speculative,
             closure_walks: self.closure_walks.clone(),
+            fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
     }
@@ -2358,6 +2398,7 @@ impl RequestState {
             crumbs: self.crumbs.clone(),
             speculative: true,
             closure_walks: self.closure_walks.clone(),
+            fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
     }
@@ -2518,6 +2559,7 @@ impl RequestStateData {
                     for kind in kinds {
                         // Best-effort, as every send on this stream.
                         drop(tx.send(crate::engine::event::BuildEvent {
+                            fetch: None,
                             at_unix_ms: crate::engine::event::now_unix_ms(),
                             kind,
                         }));
@@ -2535,6 +2577,7 @@ impl Drop for RequestStateData {
         if let Some(sampler) = self.pool_sampler.get().cloned() {
             for kind in sampler.finish() {
                 self.dispatch(crate::engine::event::BuildEvent {
+                    fetch: None,
                     at_unix_ms: crate::engine::event::now_unix_ms(),
                     kind,
                 });
@@ -2896,6 +2939,7 @@ impl Engine {
             crumbs: None,
             speculative: false,
             closure_walks: None,
+            fetch: None,
             tracked: Mutex::new(FxHashSet::default()),
         });
 

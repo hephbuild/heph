@@ -379,6 +379,7 @@ fn replay_after_the_recorder_stopped() {
     let (tap, _) = slot.replay_source().expect("a session");
     tap.flush(WAIT).expect("on disk");
     tap.event(BuildEvent {
+        fetch: None,
         at_unix_ms: 1,
         kind: BuildEventKind::ResultStart {
             addr: "//a:x".into(),
