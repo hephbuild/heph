@@ -754,6 +754,10 @@ pub(crate) fn is_credential_input(i: &Input) -> bool {
 #[derive(Default)]
 pub struct CredentialCache {
     cells: parking_lot::Mutex<std::collections::HashMap<String, Arc<CredentialCell>>>,
+    /// The kept fetch sandboxes of sources with `tools` (D29). Apart from the
+    /// cells: neither `clear` nor `forget` touches them, since material lapses
+    /// and a sandbox stays until engine exit.
+    sandboxes: crate::engine::credential_sandbox::KeptSandboxes,
 }
 
 /// One credential's slot in the [`CredentialCache`].
@@ -798,6 +802,35 @@ impl CredentialCell {
 }
 
 impl CredentialCache {
+    /// The kept fetch sandbox of `addr`'s source whose `source_config_key` is
+    /// `source_key`, if this engine installed one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the fetch flow, unit A3 of stage 2")
+    )]
+    pub(crate) fn kept_sandbox(
+        &self,
+        addr: &str,
+        source_key: &str,
+    ) -> Option<Arc<crate::engine::credential_sandbox::KeptSandbox>> {
+        self.sandboxes.get(addr, source_key)
+    }
+
+    /// Install `sb` as the kept sandbox unless one is installed already, and
+    /// return the installed one; a losing `sb` is removed before this returns.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the fetch flow, unit A3 of stage 2")
+    )]
+    pub(crate) fn install_sandbox(
+        &self,
+        addr: &str,
+        source_key: &str,
+        sb: crate::engine::credential_sandbox::KeptSandbox,
+    ) -> Arc<crate::engine::credential_sandbox::KeptSandbox> {
+        self.sandboxes.install(addr, source_key, sb)
+    }
+
     /// The cell for one credential *under one root identity*.
     ///
     /// Keyed on the address **and** the parents' resolution keys, not the address
