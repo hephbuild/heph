@@ -133,7 +133,8 @@ async fn lint_gate_keeps_its_report() -> anyhow::Result<()> {
         panic!("the gate fails on the report's finding");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("lint found 1 issue(s)"), "{msg}");
+    // govet's printf and staticcheck's SA5009, as golangci's `standard` reports.
+    assert!(msg.contains("lint found 2 issue(s)"), "{msg}");
 
     ws.write_file(
         "lib/lib.go",
