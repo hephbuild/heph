@@ -1940,13 +1940,17 @@ impl Engine {
         // argv points here. Nothing without a helper needs the material on
         // disk.
         let pin_path = dir.join(HELPER_PIN_FILE);
-        if present.helper.is_some() {
+        if let Some(helper) = &present.helper {
             let pin = HelperPin {
                 addr: addr.format(),
                 root: self.cfg.root.clone(),
                 source_index: acquired.source_index,
                 acquired_at: unix_secs(acquired.acquired_at),
                 material: material.clone(),
+                dialect: Some(helper.dialect()?.as_str().to_string()),
+                config: Some(
+                    serde_json::to_value(helper).context("serialize the credential helper")?,
+                ),
             };
             crate::engine::credential_store::write_private_file(
                 &pin_path,
@@ -2350,6 +2354,15 @@ pub struct HelperPin {
     /// Unix seconds, so `Material::usable_at` means the same thing here.
     pub acquired_at: u64,
     pub material: Material,
+    /// The helper dialect this pin was written for. Absent from a pin an older
+    /// heph wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<String>,
+    /// That dialect's presenter config (the serialized `helper`), which a
+    /// presenter matches requests against. Absent from a pin an older heph
+    /// wrote, and then nothing is matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
 }
 
 /// The file a [`HelperPin`] is written to, beside the presented files.
