@@ -653,6 +653,7 @@ fn engine_with_remote(root: &Path, remote: &Path) -> anyhow::Result<Arc<Engine>>
             concurrency: 4,
             endpoint: None,
             region: None,
+            credential: None,
         }],
         ..Config::for_tests(root)
     })?;
