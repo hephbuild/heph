@@ -189,8 +189,10 @@ struct ProbeSpec {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ProbeDef {
-    /// The toolchain target, formatted, for errors and events.
-    toolchain: String,
+    /// The toolchain target, for errors and events, and to tell the host
+    /// toolchain apart. Off the hash, like `runner`: the toolchain input's
+    /// hashout keys the probe.
+    toolchain: Addr,
     /// Off the hash: it keys the probe through the runner input's hashout.
     runner: Option<TargetAddr>,
 }
@@ -293,7 +295,7 @@ impl ManagedDriver for GoToolchainProbeDriver {
         let mut inputs = vec![toolchain::toolchain_tool_input(tool.clone())];
         inputs.extend(runner_input);
         let def = ProbeDef {
-            toolchain: tool.r#ref.format(),
+            toolchain: tool.r#ref.clone(),
             runner,
         };
         let hash = crate::plugingo::parse_util::def_hash("go_toolchain_probe", addr, &def);
@@ -344,8 +346,9 @@ impl ManagedDriver for GoToolchainProbeDriver {
             .runner
             .as_ref()
             .map_or_else(|| PROBE_LOCAL_RUNNER.to_string(), |r| r.r#ref.format());
+        let toolchain_name = def.toolchain.format();
         let input = ToolchainInput::from_inputs(&req.inputs, TOOLCHAIN_TOOL_ORIGIN)
-            .with_context(|| format!("probe {probe} of Go toolchain {}", def.toolchain))?;
+            .with_context(|| format!("probe {probe} of Go toolchain {toolchain_name}"))?;
         let (staged, marker) = hcore::blocking::run(move || {
             let staged = input.classify()?;
             let marker = match &staged {
@@ -361,16 +364,16 @@ impl ManagedDriver for GoToolchainProbeDriver {
             anyhow::Ok((staged, marker))
         })
         .await
-        .with_context(|| format!("probe {probe} of Go toolchain {}", def.toolchain))?;
+        .with_context(|| format!("probe {probe} of Go toolchain {toolchain_name}"))?;
 
         let record = match staged {
             Staged::Tree { .. } => ProbeRecord::Tree,
             Staged::Launcher { go } => {
-                let host = (def.toolchain == toolchain::host_toolchain_addr().format())
+                let host = (def.toolchain == toolchain::host_toolchain_addr())
                     .then(|| HostRegime::of(def.runner.as_ref()));
                 toolchain::toolchain_probe_event(
                     &probe,
-                    &def.toolchain,
+                    &toolchain_name,
                     ToolchainEventReason::ProbeCacheMiss,
                     host,
                 );
@@ -383,21 +386,20 @@ impl ManagedDriver for GoToolchainProbeDriver {
                         .await
                         .with_context(|| {
                             format!(
-                                "probe {probe} of Go toolchain {} (a launcher) under runner \
-                                 {runner_name}",
-                                def.toolchain
+                                "probe {probe} of Go toolchain {toolchain_name} (a launcher) \
+                                 under runner {runner_name}"
                             )
                         })?;
                 if let Some(recorded) = marker
                     && recorded != goversion
                 {
                     anyhow::bail!(
-                        "probe {probe}: Go toolchain {} was made by a Go reporting GOVERSION \
-                         {recorded}, but the Go found under runner {runner_name} reports \
-                         {goversion}. The runner's Go changed without its fingerprint moving.\n\
+                        "probe {probe}: Go toolchain {toolchain_name} was made by a Go reporting \
+                         GOVERSION {recorded}, but the Go found under runner {runner_name} \
+                         reports {goversion}. The runner's Go changed without its fingerprint \
+                         moving.\n\
                          Fix: change the fingerprint of runner {runner_name} so the host \
-                         toolchain is probed again.",
-                        def.toolchain
+                         toolchain is probed again."
                     );
                 }
                 ProbeRecord::Launcher { goroot, goversion }
