@@ -13,3 +13,5 @@ hexecrunner = { package = "execrunner", path = "../execrunner" }
 heph = { path = "../.." }
 hcore = { package = "core", path = "../core" }
 anyhow = "1"
+# `Workspace::run_drained` polls the request's background work.
+tokio = { version = "1.54.1", features = ["time"] }

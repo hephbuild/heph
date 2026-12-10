@@ -2111,6 +2111,146 @@ pub(crate) mod tests {
         assert!(stage.join("k/support/t/sdk/lib/data.txt").exists());
     }
 
+    /// Every file under `dir`, relative to it and sorted; links not followed.
+    fn files_under(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if entry.file_type().expect("file type").is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let rel = path.strip_prefix(root).expect("under root");
+                    out.push(rel.display().to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A Go toolchain tree as a consumer stages it (go-toolchain-tool spec,
+    /// I3): the tool output `go/bin/go` is a per-file input, its
+    /// `support_files` (the rest of the GOROOT, `go/bin/gofmt` included) a
+    /// subtree input, both read-only and into one unpack root — the shape
+    /// `driver_managed_os` stages for an exec tool with `support_files`.
+    /// Whichever is staged first, `go/bin` ends up a real directory, `go` in
+    /// it a regular file inside the tree (so `go` finds its GOROOT by its own
+    /// path), and neither stage entry gains a file from the other.
+    #[tokio::test]
+    async fn tool_and_support_sharing_bin_stage_in_either_order() {
+        const SUPPORT: &[(&str, &str, bool)] = &[
+            ("go/bin/gofmt", "GOFMT", true),
+            ("go/pkg/tool/os_arch/compile", "COMPILE", true),
+            ("go/src/fmt/print.go", "package fmt", false),
+            ("go/VERSION", "go1.99", false),
+        ];
+        for tool_first in [true, false] {
+            let tmp = hcore::fsutil::tempdir().expect("tempdir");
+            let stage = tmp.path().join("stage");
+            let link = tmp.path().join("ws/tools");
+            let tool = content("gotool", &[("go/bin/go", "GO", true)]);
+            let support = content("gosupport", SUPPORT);
+            let list_path = tmp.path().join("go.list");
+
+            let stage_tool = async {
+                let mut list = ListFile::new(list_path.clone());
+                stage_and_link(
+                    &tool,
+                    &stage,
+                    "//go:toolchain",
+                    &link,
+                    Some(&mut list),
+                    &[],
+                    true,
+                    &ct(),
+                )
+                .await
+                .expect("stage the tool")
+            };
+            // A Support artifact has no list, so it is never per-file.
+            let stage_support = async {
+                stage_and_link(
+                    &support,
+                    &stage,
+                    "//go:toolchain",
+                    &link,
+                    None,
+                    &[],
+                    false,
+                    &ct(),
+                )
+                .await
+                .expect("stage the support files")
+            };
+            let holds = if tool_first {
+                let t = stage_tool.await;
+                (t, stage_support.await)
+            } else {
+                let s = stage_support.await;
+                (stage_tool.await, s)
+            };
+
+            let order = if tool_first {
+                "tool first"
+            } else {
+                "support first"
+            };
+            let root = link.join("go");
+            for dir in [&root, &root.join("bin")] {
+                assert!(
+                    std::fs::symlink_metadata(dir)
+                        .expect("lstat")
+                        .file_type()
+                        .is_dir(),
+                    "{order}: {dir:?} is a real directory"
+                );
+            }
+            let go = root.join("bin/go");
+            let md = std::fs::symlink_metadata(&go).expect("lstat go");
+            assert!(
+                md.file_type().is_file(),
+                "{order}: go is a regular file, not a link out of the tree"
+            );
+            assert_eq!(std::fs::read_to_string(&go).expect("read go"), "GO");
+            let real_root = std::fs::canonicalize(&root).expect("canonicalize root");
+            assert!(
+                std::fs::canonicalize(&go)
+                    .expect("canonicalize go")
+                    .starts_with(&real_root),
+                "{order}: go resolves inside the tree root {real_root:?}"
+            );
+            for (rel, body, _) in SUPPORT {
+                assert_eq!(
+                    std::fs::read_to_string(link.join(rel)).expect("read support file"),
+                    *body,
+                    "{order}: {rel} is reachable"
+                );
+            }
+            assert_eq!(
+                listed(&list_path),
+                vec![go.display().to_string()],
+                "{order}: the tool's list names only go"
+            );
+
+            assert_eq!(
+                files_under(&stage.join("__go_toolchain/gotool")),
+                vec!["go/bin/go"],
+                "{order}: the tool's stage entry holds only its own file"
+            );
+            let mut support_files: Vec<&str> = SUPPORT.iter().map(|(rel, _, _)| *rel).collect();
+            support_files.sort_unstable();
+            assert_eq!(
+                files_under(&stage.join("__go_toolchain/gosupport")),
+                support_files,
+                "{order}: the support entry holds only its own files"
+            );
+            drop(holds);
+        }
+    }
+
     #[tokio::test]
     async fn two_inputs_sharing_an_identical_leaf_file_coexist() {
         // Two read-only variants of the same tool carry a byte-identical

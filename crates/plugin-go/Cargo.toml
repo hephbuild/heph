@@ -49,6 +49,9 @@ tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+# `toolchain_events_name_the_reason` records the typed fields of the toolchain
+# events through a `Layer`.
+tracing-subscriber = "0.3"
 # `hplugin::config::Options` is a map of `serde_yaml::Value`, so building one to
 # exercise the provider's option parsing needs the same crate hconfig uses.
 serde_yaml = "0.9"

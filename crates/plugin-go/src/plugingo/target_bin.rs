@@ -290,15 +290,17 @@ mod tests {
         check_race_binary(&test_addr(), &test_factors()).expect("ordinary linux binary");
     }
 
-    #[test]
-    fn test_deps_include_hermetic_sdk() {
+    #[tokio::test]
+    async fn the_binary_link_stages_its_toolchain_as_the_tool_go() {
         let spec = spec();
-        assert!(
-            deps(&spec).contains_key(crate::plugingo::addr_util::GO_SDK_DEP_GROUP),
-            "bin link must dep on the hermetic SDK: {:?}",
-            deps(&spec)
-        );
         assert_eq!(str_of(&spec, "go_version"), V);
+        let def = crate::plugingo::driver_link::parse_for_test(spec)
+            .await
+            .expect("parse");
+        crate::plugingo::toolchain::tests::assert_declares_toolchain_tool(
+            &def,
+            &crate::plugingo::toolchain::toolchain_addr(V).format(),
+        );
     }
 
     #[test]

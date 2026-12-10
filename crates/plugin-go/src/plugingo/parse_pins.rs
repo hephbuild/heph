@@ -18,7 +18,7 @@ use super::driver_format::GoFormatDriver;
 use super::driver_golist::GoGolistDriver;
 use super::driver_lint::{GoLintDriver, GoLintFixDriver, GoLintGateDriver};
 use super::driver_testmain::GoTestmainDriver;
-use super::toolchain::GoToolchainDriver;
+use super::toolchain::{GoToolchainDriver, HostPlatform};
 use hcore::htvalue::Value;
 use hdriver_support::driver_managed::ManagedDriver;
 use hmodel::htaddr::Addr;
@@ -29,6 +29,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const RUNNER: &str = "//tools/devenv:runner";
+
+/// The platform the pinned SDK runs on. Its address, `os`/`arch` included,
+/// reaches the def hash, the inputs and the raw def of every driver that stages
+/// the toolchain, so a pin computed on the host's would hold on one platform.
+const HOST: HostPlatform = HostPlatform {
+    goos: "linux",
+    goarch: "amd64",
+};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Pin {
@@ -117,7 +125,6 @@ async fn compile() {
                 "deps",
                 groups(&[
                     ("", &["//app/lib:a.go", "//app/lib:b.go"]),
-                    ("gosdk", &["//@heph/go/sdk:go"]),
                     ("embed_src", &["//app/lib:assets", "//app/lib:more"]),
                     ("golist", &["//app/lib:_golist"]),
                     ("lib", &["//app/dep:build_lib"]),
@@ -126,14 +133,21 @@ async fn compile() {
             ("out", groups(&[("a", &["lib.a"])])),
         ],
     );
-    let driver = GoCompileDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    let driver = GoCompileDriver::new()
+        .with_default_runner(Some(RUNNER.to_string()))
+        .with_host(HOST);
+    // Moved with `GO_COMPILE_FORMAT_VERSION` 5, when the toolchain became the
+    // tool `go` (D4). `inputs` moved again when the toolchain input gained its
+    // tool hint (D19), which is off every hash: `hash` did not. All but
+    // `outputs` moved when the pin stopped taking the SDK's platform from the
+    // machine running it (`HOST`); no production hash did.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "9bc2ca945bf9d0c0",
-            1171191965469363763,
+            "a1ca490c05df63ef",
+            13766703830203519830,
             10521890657529364954,
-            7455536168786717017
+            18129361438480219581
         )
     );
 }
@@ -157,23 +171,30 @@ async fn golist() {
                 groups(&[
                     ("srcfiles", &["//app/lib:a.go", "//app/lib:b.go"]),
                     ("modfiles", &["//app:go.mod"]),
-                    ("gosdk", &["//@heph/go/sdk:go"]),
                 ]),
             ),
             ("out", groups(&[("", &["golist.json"])])),
         ],
     );
-    let driver = GoGolistDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    let driver = GoGolistDriver::new()
+        .with_default_runner(Some(RUNNER.to_string()))
+        .with_host(HOST);
     // `raw_def` moved when the def stopped carrying a copy of its dep inputs
     // (they are hashed, never read by `run`); `hash` and `inputs` did not.
-    // `hash` moved with `GO_GOLIST_FORMAT_VERSION` 19 (portable `Dir`).
+    // `hash` moved with `GO_GOLIST_FORMAT_VERSION` 19 (portable `Dir`), then
+    // with 20, when the toolchain became the tool `go` (D4); then again when
+    // the runner input left the hashed dep inputs, since a runner's address is
+    // in no def hash (D35). `inputs` moved when the toolchain input gained its
+    // tool hint (D19), which is off every hash. `hash` and `inputs` moved when
+    // the pin stopped taking the SDK's platform from the machine running it
+    // (`HOST`); no production hash did.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "1333ebc226df4d91",
-            18258194127413756051,
+            "1b202e3d2dc3c805",
+            2414018511364007198,
             14850982951679174278,
-            6272041238485915835
+            10067372677690474052
         )
     );
 }
@@ -300,17 +321,24 @@ async fn download() {
             ("module", s("gopkg.in/yaml.v2")),
             ("version", s("v2.4.0")),
             ("go_version", s("1.26.4")),
-            ("deps", groups(&[("gosdk", &["//@heph/go/sdk:go"])])),
         ],
     );
-    let driver = GoDownloadDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    let driver = GoDownloadDriver::new()
+        .with_default_runner(Some(RUNNER.to_string()))
+        .with_host(HOST);
+    // Moved when the toolchain became the tool `go`, its address in the hash (D4).
+    // `inputs` moved again when the toolchain input gained its tool hint (D19),
+    // which is off every hash: `hash` did not. All but `outputs` moved when the
+    // pin stopped taking the SDK's platform from the machine running it
+    // (`HOST`); no production hash did. `hash` moved with
+    // GO_DOWNLOAD_FORMAT_VERSION 2, which makes the toolchain change explicit.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "b50bc47169b7d5a",
-            9146695676973023819,
+            "fb6dd787db4c9bb6",
+            1492208509732696999,
             15567405449820001154,
-            598820809440565308
+            2403700923670545465
         )
     );
 }
@@ -333,7 +361,6 @@ async fn link() {
             (
                 "deps",
                 groups(&[
-                    ("gosdk", &["//@heph/go/sdk:go"]),
                     ("testmain", &["//app/lib:testmain_lib"]),
                     ("lib_fmt", &["//@heph/go/std:fmt"]),
                     ("lib_example_com_app_dep", &["//app/dep:build_lib"]),
@@ -343,15 +370,21 @@ async fn link() {
             ("out", groups(&[("bin", &["test_binary"])])),
         ],
     );
-    let driver =
-        super::driver_link::GoLinkDriver::new().with_default_runner(Some(RUNNER.to_string()));
+    let driver = super::driver_link::GoLinkDriver::new()
+        .with_default_runner(Some(RUNNER.to_string()))
+        .with_host(HOST);
+    // Moved with `GO_LINK_FORMAT_VERSION` 2, when the toolchain became the
+    // tool `go` (D4). `inputs` moved again when the toolchain input gained its
+    // tool hint (D19), which is off every hash: `hash` did not. All but
+    // `outputs` moved when the pin stopped taking the SDK's platform from the
+    // machine running it (`HOST`); no production hash did.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "1b1f646130ead063",
-            10555673561633937476,
+            "747838461db719c7",
+            9290822630863787891,
             6768305426914331700,
-            13065895942879681666
+            8555262861495075733
         )
     );
 }
@@ -399,11 +432,12 @@ async fn toolchain() {
     );
     assert_eq!(
         pin(&GoToolchainDriver, spec).await,
+        // Moved when the pinned SDK became tools plus support_files (D7, D4).
         golden(
-            "1f9b01b2ec3ec8ae",
+            "11c569d9ea4b4a56",
             9444422325801888874,
             11215949886407070152,
-            4146145119391290628
+            3845124157220098524
         )
     );
 }

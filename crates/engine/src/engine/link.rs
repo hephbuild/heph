@@ -1,5 +1,7 @@
 use crate::engine::Engine;
-use crate::engine::driver::targetdef::{Input, InputMode, TargetDef, path::Content};
+use crate::engine::driver::targetdef::{
+    Input, InputMode, TOOL_HINT_ANNOTATION, TargetDef, path::Content,
+};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hcore::hartifactcontent::{Content as ArtifactContent, PathFilter};
@@ -109,7 +111,7 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
             }
             if file_count != 1 {
                 anyhow::bail!(
-                    "tool target '{}'{} must produce exactly 1 file, found {file_count}{}",
+                    "tool target '{}'{} must produce exactly 1 file, found {file_count}{}{}",
                     input.r#ref.r#ref,
                     output_clause(&output.group),
                     if file_count == 0 {
@@ -117,6 +119,7 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
                     } else {
                         ": select one with a `group` whose `include` keeps only it"
                     },
+                    hint_line(tool_hint(&input.annotations)),
                 );
             }
         }
@@ -137,6 +140,8 @@ fn link_input(input: &Input, input_def: &Arc<TargetDef>) -> anyhow::Result<Linke
 /// that output's, hold exactly 1 file the reference's `filter` exposes — the
 /// files staging will place.
 ///
+/// `hint` is the consumer's [`tool_hint`], appended to the error.
+///
 /// Reads artifact indexes (a cache blob, a zstd frame): call it off the
 /// async workers.
 pub(crate) fn check_tool_output_files(
@@ -144,6 +149,7 @@ pub(crate) fn check_tool_output_files(
     output: &str,
     artifacts: &[Arc<dyn ArtifactContent>],
     filter: &PathFilter,
+    hint: Option<&str>,
 ) -> anyhow::Result<()> {
     let files = exposed_entry_paths(artifacts, filter)
         .with_context(|| format!("listing the files of tool '{}'", tool.format()))?;
@@ -151,7 +157,7 @@ pub(crate) fn check_tool_output_files(
         return Ok(());
     }
     let tool = tool.format();
-    let hint = if files.is_empty() {
+    let advice = if files.is_empty() {
         "the tool selected no file. For a `group`, its `include` matched nothing: it matches \
          a dep's paths as the dep's definition writes them (`<out>/…`) or workspace-relative \
          (`<package>/<out>/…`), and `heph inspect outputs` on the dep lists them"
@@ -174,10 +180,25 @@ pub(crate) fn check_tool_output_files(
         )
     };
     anyhow::bail!(
-        "tool target '{tool}'{} must produce exactly 1 file, found {}: {hint}",
+        "tool target '{tool}'{} must produce exactly 1 file, found {}: {advice}{}",
         output_clause(output),
         files.len(),
+        hint_line(hint),
     )
+}
+
+/// What the consuming input says about fixing a tool of the wrong shape: its
+/// [`TOOL_HINT_ANNOTATION`], when it set a non-empty one.
+pub(crate) fn tool_hint(annotations: &std::collections::BTreeMap<String, String>) -> Option<&str> {
+    annotations
+        .get(TOOL_HINT_ANNOTATION)
+        .map(String::as_str)
+        .filter(|hint| !hint.is_empty())
+}
+
+/// A consumer's hint as the last line of a tool error, empty without one.
+fn hint_line(hint: Option<&str>) -> String {
+    hint.map(|hint| format!("\n{hint}")).unwrap_or_default()
 }
 
 /// The ` output '<name>'` clause of a tool error, empty for the default
@@ -321,6 +342,15 @@ mod tests {
         output: &str,
         filters: &[&str],
     ) -> anyhow::Result<()> {
+        count_hinted(artifacts, output, filters, None)
+    }
+
+    fn count_hinted(
+        artifacts: Vec<Vec<&'static str>>,
+        output: &str,
+        filters: &[&str],
+        hint: Option<&str>,
+    ) -> anyhow::Result<()> {
         let artifacts: Vec<Arc<dyn ArtifactContent>> = artifacts
             .into_iter()
             .map(|paths| Arc::new(Listed(paths)) as Arc<dyn ArtifactContent>)
@@ -331,7 +361,61 @@ mod tests {
             output,
             &artifacts,
             &PathFilter::new(&filters),
+            hint,
         )
+    }
+
+    /// The consuming input's tool hint ends the error on both paths, after
+    /// the engine's own advice; an empty one, or none, adds nothing.
+    #[test]
+    fn a_tool_hint_ends_the_error_at_link_and_at_run() {
+        const HINT: &str = "declare the tool as one file";
+        let hinted = |value: &str| {
+            let mut input = tool_input();
+            input
+                .annotations
+                .insert(TOOL_HINT_ANNOTATION.to_owned(), value.to_owned());
+            input
+        };
+        let two_files = || {
+            def_with(vec![
+                Content::FilePath("p/a".into()),
+                Content::FilePath("p/b".into()),
+            ])
+        };
+
+        let at_link = link_input(&hinted(HINT), &two_files())
+            .err()
+            .expect("refused at link")
+            .to_string();
+        assert!(
+            at_link.ends_with(&format!("keeps only it\n{HINT}")),
+            "{at_link}"
+        );
+
+        let at_run = count_hinted(vec![vec!["p/a", "p/b"]], "", &[], Some(HINT))
+            .expect_err("2 files")
+            .to_string();
+        assert!(at_run.ends_with(&format!("lists them\n{HINT}")), "{at_run}");
+        let none_left = count_hinted(vec![vec!["p/a"]], "", &["p/z"], Some(HINT))
+            .expect_err("0 files")
+            .to_string();
+        assert!(
+            none_left.ends_with(&format!("lists them\n{HINT}")),
+            "{none_left}"
+        );
+
+        for unhinted in [
+            link_input(&hinted(""), &two_files())
+                .err()
+                .expect("refused"),
+            { count(vec![vec!["p/a", "p/b"]], "", &[]).expect_err("2 files") },
+        ] {
+            assert!(!unhinted.to_string().contains('\n'), "{unhinted}");
+        }
+
+        // A tool of the right shape never shows it.
+        count_hinted(vec![vec!["p/a"]], "", &[], Some(HINT)).expect("one file");
     }
 
     /// Too many files: the first three, sorted across artifacts, and how

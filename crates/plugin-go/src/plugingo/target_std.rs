@@ -1,9 +1,8 @@
-use crate::plugingo::addr_util::{
-    go_run_prelude, go_sdk_dep, insert_toolchain_config, to_run_value,
-};
+use crate::plugingo::addr_util::{go_host_pass_env_config, go_run_prelude, to_run_value};
 use crate::plugingo::cc_toolchain;
 use crate::plugingo::factors::{DEBUG_GCFLAGS, Factors, VariantRef};
 use crate::plugingo::listed;
+use crate::plugingo::toolchain::{TOOLCHAIN_TOOL_GROUP, toolchain_tool_addr};
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
@@ -55,16 +54,19 @@ fn pkg_subdir(factors: &Factors) -> String {
 /// `stdInstall`. A fresh Go SDK ships no precompiled `pkg/*.a`, so we copy
 /// `$GOROOT` to a writable tree and `go install std` into it (with
 /// `installgoroot=all`), then dump `go list -json std` for downstream metadata.
-/// Reads nothing from the host — `$GOROOT` is the staged toolchain.
+///
+/// The toolchain is a tool (D3), in the group `go`, staged per file and
+/// read-only like every other Go consumer's: `$GOROOT` is what its `go`
+/// reports ([`go_run_prelude`]), in every `gotool` mode.
 pub fn install_spec(
     addr: Addr,
     factors: &Factors,
     go_version: &str,
     cctool_addr: &str,
-) -> TargetSpec {
+) -> anyhow::Result<TargetSpec> {
     let subdir = pkg_subdir(factors);
 
-    let mut run = go_run_prelude(go_version);
+    let mut run = go_run_prelude();
     // A race build that needs cgo compiles C here (`runtime/cgo`, and the cgo
     // half of `runtime/race`), so point `go` at the staged compiler. No-op for
     // every other build — see `cc_toolchain`.
@@ -114,19 +116,24 @@ pub fn install_spec(
         ),
     ]);
 
-    let mut deps: HashMap<String, Value> = HashMap::new();
-    if let Some((sdk_group, sdk_val)) = go_sdk_dep(go_version) {
-        deps.insert(sdk_group, sdk_val);
-    }
-    if let Some((cc_group, cc_val)) = cc_toolchain::cc_dep(cctool_addr, &factors.goos, factors.race)
+    let mut tools: HashMap<String, Value> = HashMap::from([(
+        TOOLCHAIN_TOOL_GROUP.to_string(),
+        Value::List(vec![Value::String(
+            toolchain_tool_addr(go_version)?.format(),
+        )]),
+    )]);
+    if let Some((cc_group, cc_val)) =
+        cc_toolchain::cc_tool(cctool_addr, &factors.goos, factors.race)
     {
-        deps.insert(cc_group, cc_val);
+        tools.insert(cc_group, cc_val);
     }
 
     let mut config: HashMap<String, Value> = HashMap::new();
     config.insert("run".to_string(), to_run_value(run));
-    config.insert("deps".to_string(), Value::Map(deps));
-    insert_toolchain_config(&mut config, go_version);
+    config.insert("tools".to_string(), Value::Map(tools));
+    if let Some((pe_k, pe_v)) = go_host_pass_env_config(go_version) {
+        config.insert(pe_k, pe_v);
+    }
     // A staged C compiler still needs `PATH` to reach its own subprograms (`as`,
     // `ld`); without it cgo fails with `cannot execute 'as'`. Merged rather than
     // set so a non-hermetic toolchain's passthrough above survives. No-op unless
@@ -147,6 +154,8 @@ pub fn install_spec(
     );
     // Hashed env pins the target platform + cgo so std archives don't bleed
     // across factor variants. GODEBUG forces `go install std` to write pkg/.
+    // GOENV=off: a `go env -w` file under the host's `HOME` (a `GOFLAGS`,
+    // say) would change the archives under the same key (D20).
     config.insert(
         "env".to_string(),
         Value::Map(HashMap::from([
@@ -161,6 +170,7 @@ pub fn install_spec(
                 Value::String("local".to_string()),
             ),
             ("GOWORK".to_string(), Value::String("off".to_string())),
+            ("GOENV".to_string(), Value::String("off".to_string())),
             (
                 "GODEBUG".to_string(),
                 Value::String("installgoroot=all".to_string()),
@@ -168,13 +178,13 @@ pub fn install_spec(
         ])),
     );
 
-    TargetSpec {
+    Ok(TargetSpec {
         addr,
         driver: "bash".to_string(),
         config,
         labels: vec!["go-build".to_string(), "go-std-install".to_string()],
         ..Default::default()
-    }
+    })
 }
 
 /// Dep group (and `read_only_deps` entry) of a std `build_lib`'s `install` dep.
@@ -281,6 +291,221 @@ mod tests {
         VariantRef::new("dev", "")
     }
 
+    fn install(factors: &Factors, go_version: &str) -> TargetSpec {
+        install_spec(install_addr(&test_vref()), factors, go_version, CC).expect("install spec")
+    }
+
+    fn string_map(spec: &TargetSpec, key: &str) -> HashMap<String, Value> {
+        match spec.config.get(key) {
+            Some(Value::Map(m)) => m.clone(),
+            other => panic!("expected a {key} map: {other:?}"),
+        }
+    }
+
+    fn tool_addrs(spec: &TargetSpec, group: &str) -> Vec<String> {
+        match string_map(spec, "tools").get(group) {
+            Some(Value::List(v)) => v
+                .iter()
+                .map(|x| match x {
+                    Value::String(s) => s.clone(),
+                    other => panic!("tool entry not a string: {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected tool group {group:?}: {other:?}"),
+        }
+    }
+
+    /// Every `gotool` mode names its toolchain target in the `go` tool group,
+    /// never as a dep (D3, D8), and the prelude takes the `go` entry by name
+    /// and asks it for GOROOT in the probe environment (D15, D30): no
+    /// `$SRC_GOSDK` guess, no staged-path arithmetic.
+    #[test]
+    fn std_install_takes_the_toolchain_as_a_tool() {
+        use crate::plugingo::toolchain;
+        for (gotool, want) in [
+            (V, toolchain::toolchain_addr(V).format()),
+            (toolchain::HOST, toolchain::host_toolchain_addr().format()),
+            ("//tools:go", "//tools:go".to_string()),
+        ] {
+            let spec = install(&test_factors(), gotool);
+            assert_eq!(
+                tool_addrs(&spec, TOOLCHAIN_TOOL_GROUP),
+                vec![want],
+                "{gotool}"
+            );
+            assert!(
+                !spec.config.contains_key("deps"),
+                "{gotool}: the toolchain is a tool, not a dep: {:?}",
+                spec.config.get("deps")
+            );
+            assert!(!spec.config.contains_key("read_only_deps"), "{gotool}");
+            let run = run_str(&spec);
+            assert!(
+                run.contains(
+                    r#"GOROOT="$(unset GOROOT; GOENV=off GOTOOLCHAIN=local GOWORK=off go env GOROOT)""#
+                ),
+                "{gotool}: GOROOT is what the go on PATH reports in the probe env: {run}"
+            );
+            assert!(!run.contains("for t in $TOOL_GO"), "{gotool}: {run}");
+            assert!(!run.contains("SRC_GOSDK"), "{gotool}: {run}");
+            assert!(!run.contains("[ -d"), "{gotool}: {run}");
+            assert!(
+                !run.contains("$WORKSPACE_ROOT/@heph/go/toolchain"),
+                "{gotool}: {run}"
+            );
+        }
+    }
+
+    /// The prelude, run by `bash` with a `PATH` holding the toolchain's `go` and
+    /// `gofmt` (O4), runs that `go` and exports what it reports for GOROOT,
+    /// with `GOROOT` unset and the probe variables set even when the caller
+    /// exported other values (D30).
+    #[test]
+    fn std_install_prelude_probes_the_go_on_path_in_the_fixed_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = |bin: &std::path::Path, name: &str, body: &str| {
+            std::fs::create_dir_all(bin).expect("bin");
+            let p = bin.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            p.to_str().expect("utf-8").to_string()
+        };
+        let bin = dir.path().join("bin");
+        let gofmt = fake(&bin, "gofmt", "echo gofmt-was-run; exit 3");
+        let go = fake(
+            &bin,
+            "go",
+            r#"echo "/probed|GOROOT=${GOROOT-unset}|$GOENV|$GOTOOLCHAIN|$GOWORK|$*""#,
+        );
+        let mut script = go_run_prelude().join("\n");
+        script.push_str("\nprintf '%s' \"$GOROOT\"");
+        let bash = crate::plugingo::addr_util::host_bash();
+        let out = std::process::Command::new(&bash)
+            .args(["-u", "-e", "-c", &script])
+            .env("PATH", &bin)
+            .env("TOOL_GO", format!("{gofmt} {go}"))
+            .env("GOROOT", "/from/a/runner")
+            .env("GOENV", "/home/x/.config/go/env")
+            .env("GOTOOLCHAIN", "auto")
+            .current_dir(dir.path())
+            .output()
+            .expect("bash");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "/probed|GOROOT=unset|off|local|off|env GOROOT"
+        );
+
+        // No `go` on PATH, only `gofmt`: a named error, not a run of `gofmt`.
+        let only_gofmt = dir.path().join("only-gofmt");
+        let gofmt = fake(&only_gofmt, "gofmt", "echo gofmt-was-run; exit 3");
+        let out = std::process::Command::new(&bash)
+            .args(["-u", "-e", "-c", &script])
+            .env("PATH", &only_gofmt)
+            .env("TOOL_GO", &gofmt)
+            .current_dir(dir.path())
+            .output()
+            .expect("bash");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("no staged go is on PATH"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("gofmt-was-run"));
+    }
+
+    /// A launcher whose file is named `go1.27` stages no `go`, so `PATH` falls
+    /// through to a host `go` later on it (host and target modes pass the host
+    /// `PATH` through). The prelude refuses that `go` instead of probing it,
+    /// names what it found, and says what the toolchain target must output.
+    #[test]
+    fn std_install_prelude_refuses_a_host_go_behind_the_staged_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = |bin: &std::path::Path, name: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(bin).expect("bin");
+            let p = bin.join(name);
+            std::fs::write(&p, "#!/bin/sh\necho host-go-was-run\n").expect("write");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            p.to_str().expect("utf-8").to_string()
+        };
+        let staged = dir.path().join("sandbox/bin");
+        let launcher = fake(&staged, "go1.27");
+        let host = dir.path().join("host/bin");
+        let host_go = fake(&host, "go");
+        let mut script = go_run_prelude().join("\n");
+        script.push_str("\nprintf '%s' \"$GOROOT\"");
+        let out = std::process::Command::new(crate::plugingo::addr_util::host_bash())
+            .args(["-u", "-e", "-c", &script])
+            .env(
+                "PATH",
+                std::env::join_paths([&staged, &host]).expect("PATH"),
+            )
+            .env("TOOL_GO", &launcher)
+            .current_dir(dir.path())
+            .output()
+            .expect("bash");
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("host-go-was-run"),
+            "{out:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("no staged go is on PATH"), "{stderr}");
+        assert!(stderr.contains(&host_go), "names what it found: {stderr}");
+        assert!(
+            stderr.contains("the Go toolchain target must output exactly one file named 'go'"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("'The contract' in docs/GO_MODULES.md"),
+            "{stderr}"
+        );
+    }
+
+    /// `GOENV=off` is in std:install's hashed env, so a `go env -w` file under
+    /// the host's `HOME` cannot change its archives (D20); and the probe the
+    /// prelude runs pins it too.
+    #[test]
+    fn std_install_runs_with_goenv_off() {
+        use crate::plugingo::toolchain;
+        for gotool in [V, toolchain::HOST, "//tools:go"] {
+            let spec = install(&test_factors(), gotool);
+            let env = string_map(&spec, "env");
+            assert_eq!(
+                env.get("GOENV"),
+                Some(&Value::String("off".to_string())),
+                "{gotool}"
+            );
+            assert!(!env.contains_key("GOFLAGS"), "{gotool}: {env:?}");
+            if let Some(Value::List(pass)) = spec.config.get("runtime_pass_env") {
+                assert!(
+                    !pass.contains(&Value::String("GOFLAGS".to_string())),
+                    "{gotool}: {pass:?}"
+                );
+            }
+            assert!(
+                run_str(&spec).contains(&toolchain::go_probe_env_shell()),
+                "{gotool}"
+            );
+        }
+    }
+
+    /// A linux race build stages the `cctool` as a tool in the `cc` group
+    /// (D12), and takes the `cc` its files put on `PATH`.
+    #[test]
+    fn race_install_takes_cctool_as_a_tool() {
+        let spec = install(&race_factors("linux"), V);
+        assert_eq!(
+            tool_addrs(&spec, cc_toolchain::CC_TOOL_GROUP),
+            vec![CC.to_string()]
+        );
+        assert!(!spec.config.contains_key("deps"));
+        let run = run_str(&spec);
+        assert!(run.contains("command -v cc"), "{run}");
+        assert!(run.contains(r#"CC="$heph_found""#), "{run}");
+        assert!(!run.contains("SRC_CC"), "{run}");
+    }
+
     /// The GOROOT copy must run under whatever `cp` the environment provides.
     ///
     /// It used to be `/bin/cp -RLX` on Darwin. `-X` (suppress xattr copy) is a
@@ -295,12 +520,7 @@ mod tests {
     /// return.
     #[test]
     fn test_install_copies_goroot_with_a_portable_cp() {
-        let spec = install_spec(
-            install_addr(&test_vref()),
-            &test_factors(),
-            V,
-            "//@heph/bin:cc",
-        );
+        let spec = install(&test_factors(), V);
         let run = run_str(&spec);
         assert!(
             run.contains("cp -RL \"$GOROOT\" \"$LGOROOT\""),
@@ -316,12 +536,7 @@ mod tests {
 
     #[test]
     fn test_install_builds_std_from_source() {
-        let spec = install_spec(
-            install_addr(&test_vref()),
-            &test_factors(),
-            V,
-            "//@heph/bin:cc",
-        );
+        let spec = install(&test_factors(), V);
         let run = run_str(&spec);
         assert!(
             run.contains("install --trimpath std"),
@@ -331,42 +546,20 @@ mod tests {
         assert_eq!(spec.driver, "bash");
     }
 
+    /// The pinned SDK reads nothing from the host: no passthrough at all.
     #[test]
-    fn test_install_reads_no_host_go() {
-        let spec = install_spec(
-            install_addr(&test_vref()),
-            &test_factors(),
-            V,
-            "//@heph/bin:cc",
-        );
-        let run = run_str(&spec);
-        // GOROOT must come from the staged hermetic SDK, never the host.
+    fn test_pinned_install_passes_no_host_env() {
+        let spec = install(&test_factors(), V);
         assert!(
-            run.contains(&format!(
-                "$WORKSPACE_ROOT/{}",
-                crate::plugingo::toolchain::staged_goroot(V)
-            )),
-            "GOROOT must be the staged toolchain: {run}"
-        );
-        // The install must depend on the hermetic SDK.
-        let deps = match spec.config.get("deps").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!("deps must be a map"),
-        };
-        assert!(
-            deps.contains_key(crate::plugingo::addr_util::GO_SDK_DEP_GROUP),
-            "install must dep on the hermetic SDK"
+            !spec.config.contains_key("runtime_pass_env"),
+            "{:?}",
+            spec.config.get("runtime_pass_env")
         );
     }
 
     #[test]
     fn test_install_out_has_pkg_dir_and_list() {
-        let spec = install_spec(
-            install_addr(&test_vref()),
-            &test_factors(),
-            V,
-            "//@heph/bin:cc",
-        );
+        let spec = install(&test_factors(), V);
         let out = match spec.config.get("out").unwrap() {
             Value::Map(m) => m,
             _ => panic!("out must be map"),
@@ -386,7 +579,7 @@ mod tests {
             build_tags: vec![],
             ..Default::default()
         };
-        let spec = install_spec(install_addr(&test_vref()), &factors, V, "//@heph/bin:cc");
+        let spec = install(&factors, V);
         let env = match spec.config.get("env").unwrap() {
             Value::Map(m) => m,
             _ => panic!("env must be map"),
@@ -453,14 +646,11 @@ mod tests {
     }
 
     #[test]
-    fn test_build_lib_carries_no_sdk_dep() {
+    fn test_build_lib_carries_no_toolchain() {
         // build_lib is a pure copy; pulling the whole SDK in would be wasteful.
         let spec = build_spec(build_lib_addr(), "fmt", &test_factors(), &test_vref());
-        let deps = match spec.config.get("deps").unwrap() {
-            Value::Map(m) => m,
-            _ => panic!("deps must be map"),
-        };
-        assert!(!deps.contains_key(crate::plugingo::addr_util::GO_SDK_DEP_GROUP));
+        assert!(!spec.config.contains_key("tools"));
+        assert_eq!(string_map(&spec, "deps").len(), 1, "only the install dep");
     }
 
     #[test]
@@ -497,7 +687,7 @@ mod tests {
     /// genuinely different, so they must not share a directory.
     #[test]
     fn race_install_uses_race_flag_and_its_own_pkg_dir() {
-        let spec = install_spec(install_addr(&test_vref()), &race_factors("linux"), V, CC);
+        let spec = install(&race_factors("linux"), V);
         let run = run_str(&spec);
         assert!(
             run.contains("install --trimpath -race std"),
@@ -514,7 +704,7 @@ mod tests {
 
     #[test]
     fn non_race_install_is_unchanged() {
-        let spec = install_spec(install_addr(&test_vref()), &test_factors(), V, CC);
+        let spec = install(&test_factors(), V);
         let run = run_str(&spec);
         assert!(run.contains("install --trimpath std"), "{run}");
         assert!(
@@ -559,15 +749,10 @@ mod tests {
     /// linux race needs cgo, so the compiler is staged and `CC` points at it.
     #[test]
     fn linux_race_install_stages_a_c_compiler() {
-        let spec = install_spec(install_addr(&test_vref()), &race_factors("linux"), V, CC);
-        let deps = match spec.config.get("deps").unwrap() {
-            Value::Map(m) => m.clone(),
-            other => panic!("expected deps map: {other:?}"),
-        };
+        let spec = install(&race_factors("linux"), V);
         assert!(
-            deps.contains_key(crate::plugingo::cc_toolchain::CC_DEP_GROUP),
-            "linux race must dep on a C compiler: {:?}",
-            deps.keys().collect::<Vec<_>>()
+            string_map(&spec, "tools").contains_key(cc_toolchain::CC_TOOL_GROUP),
+            "linux race must stage a C compiler"
         );
         assert!(run_str(&spec).contains("export CC"), "{}", run_str(&spec));
         let env = match spec.config.get("env").unwrap() {
@@ -588,12 +773,8 @@ mod tests {
     /// so no compiler dep, no cgo, no PATH passthrough.
     #[test]
     fn darwin_race_install_needs_no_c_compiler() {
-        let spec = install_spec(install_addr(&test_vref()), &race_factors("darwin"), V, CC);
-        let deps = match spec.config.get("deps").unwrap() {
-            Value::Map(m) => m.clone(),
-            other => panic!("expected deps map: {other:?}"),
-        };
-        assert!(!deps.contains_key(crate::plugingo::cc_toolchain::CC_DEP_GROUP));
+        let spec = install(&race_factors("darwin"), V);
+        assert!(!string_map(&spec, "tools").contains_key(cc_toolchain::CC_TOOL_GROUP));
         assert!(!run_str(&spec).contains("export CC"));
         let env = match spec.config.get("env").unwrap() {
             Value::Map(m) => m.clone(),

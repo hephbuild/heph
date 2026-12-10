@@ -26,8 +26,8 @@ use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedR
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutputPath};
 use hplugin::driver::targetdef::{CacheConfig, Output, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::Spec;
 use std::collections::HashMap;
@@ -41,17 +41,25 @@ pub struct GoDownloadDriver {
     /// Default exec runner for `go`, from the plugin's `runner:` option. A
     /// target's own `runner` field overrides it. See [`crate::plugingo::runner`].
     default_runner: Option<String>,
-    /// Host `go` resolved in whatever environment the runner names. Only ever
-    /// touched by `gotool = "host"`.
-    host_go: crate::plugingo::toolchain::HostGoCache,
+    /// The platform the pinned SDK runs on (its address's `os`/`arch`).
+    host: crate::plugingo::toolchain::HostPlatform,
 }
 
 impl GoDownloadDriver {
     pub fn new() -> Self {
         Self {
             default_runner: None,
-            host_go: Default::default(),
+            host: crate::plugingo::toolchain::HostPlatform::current(),
         }
+    }
+
+    /// Parse as though running on `host`, so a pinned def hash holds on any
+    /// machine.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_host(mut self, host: crate::plugingo::toolchain::HostPlatform) -> Self {
+        self.host = host;
+        self
     }
 
     /// Set the driver-wide default runner (the plugin's `runner:` option).
@@ -76,10 +84,15 @@ struct GoDownloadSpec {
     module: String,
     /// Module version, e.g. `v2.4.0`.
     version: String,
-    /// Go toolchain selector: a version, `host`, or a target address.
+    /// Go toolchain selector: a version, `host`, or a target address. Names the
+    /// toolchain target staged as the tool `go`.
+    #[spec(required)]
     go_version: String,
-    /// Dependencies, grouped by name → list of target addresses. `gosdk` stages
-    /// the toolchain.
+    /// A launcher toolchain's probe record, `${runtime_read://<probe>}` (D27).
+    /// Absent for the pinned SDK, which is a tree.
+    #[spec(ty = hcore::htvalue::signature::ParamType::String)]
+    toolchain_probe: Option<Deferred<String>>,
+    /// Dependencies, grouped by name → list of target addresses.
     deps: HashMap<String, Vec<String>>,
     /// Exec runner `go` runs under: a target address producing a `runner.json`.
     /// Absent, or the literal `"local"`, spawns here. A hashed dependency, so
@@ -95,14 +108,20 @@ struct GoDownloadDef {
     module: String,
     version: String,
     go_version: String,
+    /// The toolchain tool's address, formatted.
+    toolchain: String,
+    /// See [`GoDownloadSpec::toolchain_probe`]. Only whether it is set reaches
+    /// the hash (D35).
+    toolchain_probe: Option<Deferred<String>>,
     /// Absent from `Hash`: it reaches the cache key through the hashout of the
     /// input `parse` emits. See [`crate::plugingo::runner`].
     runner: Option<TargetAddr>,
 }
 
 /// Bump to invalidate every cached module tree when what this driver copies out
-/// of a module changes.
-const GO_DOWNLOAD_FORMAT_VERSION: u32 = 1;
+/// of a module changes, or what the def hash covers does. 2: the toolchain is a
+/// tool input named in the hash, and the probe reference's presence is hashed.
+const GO_DOWNLOAD_FORMAT_VERSION: u32 = 2;
 
 impl Hash for GoDownloadDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -110,6 +129,12 @@ impl Hash for GoDownloadDef {
         self.module.hash(state);
         self.version.hash(state);
         self.go_version.hash(state);
+        // The toolchain's content reaches the key through its tool input's
+        // hashout. Never the probe reference's text: it names the runner,
+        // whose address is in no def hash (D35). The engine adds the
+        // runtime-read marker.
+        self.toolchain.hash(state);
+        self.toolchain_probe.is_some().hash(state);
     }
 }
 
@@ -156,6 +181,9 @@ fn download_env(
     );
     env.insert("GOTOOLCHAIN".to_string(), "local".to_string());
     env.insert("GOWORK".to_string(), "off".to_string());
+    // `HOME` is passed through for `git`; a `go env -w` file under it must not
+    // reach `go` (D20).
+    env.insert("GOENV".to_string(), "off".to_string());
     env.insert("CGO_ENABLED".to_string(), "0".to_string());
     env
 }
@@ -363,13 +391,13 @@ impl ManagedDriver for GoDownloadDriver {
             "go.download: `version` is required"
         );
 
-        let mut inputs = crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, |group, _| {
-            if group == crate::plugingo::addr_util::GO_SDK_DEP_GROUP {
-                DepShape::staged(&[hdriver_support::stage::READ_ONLY_ANNOTATION])
-            } else {
-                DepShape::staged(&[])
-            }
-        })?;
+        let mut inputs =
+            crate::plugingo::deps::dep_inputs(&spec.deps, &pkg, |_, _| DepShape::staged(&[]))?;
+
+        // The toolchain, as the tool `go`: read-only and staged per file (I3).
+        let (toolchain, toolchain_name) =
+            crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
+        inputs.push(toolchain);
 
         let (runner, runner_input) = crate::plugingo::runner::parse_runner_with_default(
             &spec.runner,
@@ -393,6 +421,8 @@ impl ManagedDriver for GoDownloadDriver {
             module: spec.module,
             version: spec.version,
             go_version: spec.go_version,
+            toolchain: toolchain_name,
+            toolchain_probe: spec.toolchain_probe,
             runner,
         };
         let hash =
@@ -464,19 +494,14 @@ impl GoDownloadDriver {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<()> {
         let def = req.request.target.def_de::<GoDownloadDef>();
+        let toolchain = crate::plugingo::toolchain::resolve_consumer_toolchain(
+            req,
+            def.toolchain_probe.as_ref(),
+        );
         let mut log = ToolLog::new(&mut req.request);
         let runner =
             crate::plugingo::runner::runner_ref(req.request.request_id, def.runner.as_ref());
-        let (goroot, go_bin) = crate::plugingo::toolchain::resolve_toolchain_go(
-            &def.go_version,
-            &req.inputs,
-            &req.sandbox_ws_dir,
-            "go.download",
-            runner,
-            &self.host_go,
-            ctoken,
-        )
-        .await?;
+        let crate::plugingo::toolchain::GoToolchain { go: go_bin, goroot } = toolchain.await?;
 
         let gomodcache = crate::plugingo::toolchain::scratch_dir(req, "GOMODCACHE")?;
 
@@ -550,13 +575,6 @@ mod tests {
                     "go_version".to_string(),
                     Value::String(DEFAULT_GO_VERSION.to_string()),
                 ),
-                (
-                    "deps".to_string(),
-                    Value::Map(HashMap::from([(
-                        crate::plugingo::addr_util::GO_SDK_DEP_GROUP.to_string(),
-                        Value::List(vec![Value::String("//sdk:go".to_string())]),
-                    )])),
-                ),
             ]),
             ..Default::default()
         }
@@ -596,22 +614,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parse_stages_the_sdk_read_only_and_hashed() {
-        let def = parse_def(&GoDownloadDriver::new(), spec("gopkg.in/yaml.v2", "v2.4.0"))
-            .await
-            .unwrap();
-        let sdk = def
-            .inputs
-            .iter()
-            .find(|i| i.origin_id == "dep|gosdk|0")
-            .expect("gosdk input");
-        assert!(sdk.hashed && sdk.runtime);
-        assert_eq!(
-            sdk.annotations
-                .get(hdriver_support::stage::READ_ONLY_ANNOTATION)
-                .map(String::as_str),
-            Some("true")
-        );
+    async fn download_parse_declares_the_toolchain_tool() {
+        let mut hashes = std::collections::HashSet::new();
+        for (gotool, toolchain) in crate::plugingo::toolchain::tests::gotool_cases() {
+            let mut s = spec("gopkg.in/yaml.v2", "v2.4.0");
+            s.config
+                .insert("go_version".to_string(), Value::String(gotool.to_string()));
+            let def = parse_def(&GoDownloadDriver::new(), s).await.expect("parse");
+            crate::plugingo::toolchain::tests::assert_declares_toolchain_tool(&def, &toolchain);
+            hashes.insert(def.hash);
+        }
+        assert_eq!(hashes.len(), 3, "each toolchain keys its own download");
+    }
+
+    /// D35: whether a probe is read keys the download; the reference's text,
+    /// which names the runner, does not.
+    #[tokio::test]
+    async fn download_hashes_whether_it_reads_a_probe_not_the_reference() {
+        let hash = |probe: Option<&str>| {
+            let mut s = spec("gopkg.in/yaml.v2", "v2.4.0");
+            if let Some(p) = probe {
+                s.config
+                    .insert("toolchain_probe".to_string(), Value::String(p.to_string()));
+            }
+            async move {
+                parse_def(&GoDownloadDriver::new(), s)
+                    .await
+                    .expect("parse")
+                    .hash
+            }
+        };
+        let none = hash(None).await;
+        let a = hash(Some("${runtime_read://@heph/go/probe:a}")).await;
+        let b = hash(Some("${runtime_read://@heph/go/probe:b}")).await;
+        assert_eq!(a, b);
+        assert_ne!(none, a);
     }
 
     /// The module cache is a scratch: a warm cache must not change the key.
@@ -741,6 +778,7 @@ mod tests {
         let env = download_env(false, Path::new("/g"), Path::new("/s"), no_host);
         assert_eq!(env["GOTOOLCHAIN"], "local");
         assert_eq!(env["GOWORK"], "off");
+        assert_eq!(env["GOENV"], "off");
         assert_eq!(env["CGO_ENABLED"], "0");
     }
 

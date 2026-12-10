@@ -244,6 +244,129 @@ provider_state(
     );
 }
 
+/// **`gotool` naming a target, through the shipped cdylib.** The toolchain is
+/// a `bash` target whose only output is `bin/go`, a launcher script that
+/// `exec`s the host's Go: the shape of a hostbin or a nix wrapper. The managed
+/// drivers find `go` by name in the tool's staged file list and read the
+/// launcher's GOROOT from its probe target; `std:install`'s prelude asks the
+/// launcher itself. A binary built and run proves `std:install`, `_golist`,
+/// compile and link all took the launcher.
+///
+/// The in-process suite constructs the plugin directly, so the list the cdylib
+/// reads came through the ABI only here; PR #767's bug lived in this seam.
+/// Needs `go` on the host, which CI's devenv provides.
+#[test]
+fn gotool_target_launcher_builds() {
+    let Some(host_go) = host_go() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "go is not on PATH: the devenv shell provides it, so this test is not running in it"
+        );
+        eprintln!("skipping: go not in PATH");
+        return;
+    };
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let dylib = dist.plugin("go");
+    assert!(dylib.is_file(), "missing {}", dylib.display());
+
+    let manifest = ws.root().join("heph-go-plugin.json");
+    let sum = sha256_file(&dylib).expect("hash go cdylib");
+    write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
+    ws.config(&format!(
+        "{BASE_CONFIG}  - path: {}\n    options:\n      gotool: \"//tools:go\"\n",
+        manifest.display()
+    ))
+    .expect("write config");
+
+    let (goos, goarch) = common::host_os_arch();
+    ws.write(
+        "BUILD",
+        &format!(
+            "provider_state(\n    provider = \"go\",\n    variants = {{\"host\": {{\"goos\": \"{goos}\", \"goarch\": \"{goarch}\"}}}},\n)\n"
+        ),
+    )
+    .expect("write BUILD");
+    // No `support_files`, so the toolchain is a launcher (I1). Its bytes name
+    // the host Go, so they key every Go target by it.
+    ws.write(
+        "tools/BUILD",
+        &format!(
+            r#"target(
+    name = "go",
+    driver = "bash",
+    run = ["mkdir -p bin", "printf '#!/bin/sh\nexec \"%s\" \"$@\"\n' '{}' > bin/go", "chmod +x bin/go"],
+    out = "bin/go",
+)
+"#,
+            host_go.display()
+        ),
+    )
+    .expect("write tools/BUILD");
+    ws.write("go.mod", "module example.com/launcher\n\ngo 1.21\n")
+        .expect("write go.mod");
+    ws.write(
+        "greet/greet.go",
+        "package greet\n\nimport \"strings\"\n\nfunc Hello() string { return strings.ToUpper(\"built by the launcher\") }\n",
+    )
+    .expect("write greet.go");
+    ws.write(
+        "cmd/main.go",
+        "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/launcher/greet\"\n)\n\nfunc main() { fmt.Print(greet.Hello()) }\n",
+    )
+    .expect("write main.go");
+
+    let out_dir = tempfile::tempdir().expect("copy-out dir");
+    let out_arg = out_dir.path().to_str().expect("utf-8 tempdir");
+    let out = ws
+        .run(&dist, &["run", "//cmd:build@v=host", "--copy-out", out_arg])
+        .expect("run");
+    let combined = describe(&out);
+    assert!(out.status.success(), "the build failed: {combined}");
+
+    let bins: Vec<_> = walk_files(out_dir.path());
+    let [bin] = bins.as_slice() else {
+        panic!("expected one output, the binary: {bins:?}\n{combined}");
+    };
+    let ran = std::process::Command::new(bin)
+        .output()
+        .unwrap_or_else(|e| panic!("run {}: {e}", bin.display()));
+    assert!(ran.status.success(), "{}", describe(&ran));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "BUILT BY THE LAUNCHER",
+        "{combined}"
+    );
+}
+
+/// The host's `go`, as an absolute path into its GOROOT, or `None` without one.
+fn host_go() -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("go")
+        .args(["env", "GOROOT"])
+        .output()
+        .ok()?;
+    let root = String::from_utf8(out.stdout).ok()?;
+    let go = std::path::Path::new(root.trim()).join("bin/go");
+    (out.status.success() && go.is_file()).then_some(go)
+}
+
+/// Every file under `dir`, recursively.
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 /// (Re)write `ws`'s config to enable the shipped `gh` cdylib with `options`
 /// (YAML lines already indented under the entry's `options:`, or empty).
 fn configure_gh(ws: &Workspace, dist: &Dist, options: &str) {

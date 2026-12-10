@@ -190,6 +190,83 @@ async fn runtime_read_producer_failure_fails_a_miss() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A failed read is not remembered: the engine memoizes a producer's value
+/// per hashin, and a later request on the same engine (the LSP's, a watch
+/// loop's) whose producer now succeeds under the same hashin reads it.
+#[tokio::test]
+async fn runtime_read_producer_failure_is_retried_by_the_next_request() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    // The producer fails while a file outside the workspace exists: its
+    // hashin stays the same when the file goes.
+    let flag_dir = hcore::fsutil::tempdir()?;
+    let flag = flag_dir.path().join("broken");
+    std::fs::write(&flag, "")?;
+    ws.write_build_file(
+        "infra",
+        &format!(
+            r#"target(name = "v", driver = "bash", out = "value.txt", run = "if [ -e '{}' ]; then echo 'producer is broken' >&2; exit 1; fi; printf ok > value.txt")
+"#,
+            flag.display()
+        ),
+    );
+    ws.write_build_file("app", CONSUMER);
+    let err = run_err(&ws.engine, "//app:a").await;
+    assert!(err.contains("producer is broken"), "{err}");
+
+    std::fs::remove_file(&flag)?;
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:ok");
+    Ok(())
+}
+
+/// A cancelled read is not remembered either: the request is cancelled while
+/// its consumer waits on the producer, and the next request on the same
+/// engine, under the same producer hashin, reads the value.
+#[tokio::test]
+async fn runtime_read_cancelled_read_is_retried_by_the_next_request() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::time::Duration;
+
+    let ws = Workspace::new();
+    // Files outside the workspace: the producer holds while `hold` exists,
+    // and says it started by creating `started`. Neither moves its hashin.
+    let flag_dir = hcore::fsutil::tempdir()?;
+    let hold = flag_dir.path().join("hold");
+    let started = flag_dir.path().join("started");
+    std::fs::write(&hold, "")?;
+    ws.write_build_file(
+        "infra",
+        &format!(
+            r#"target(name = "v", driver = "bash", out = "value.txt", run = "touch '{}'; while [ -e '{}' ]; do sleep 0.05; done; printf ok > value.txt")
+"#,
+            started.display(),
+            hold.display()
+        ),
+    );
+    ws.write_build_file("app", CONSUMER);
+
+    let rs = ws.engine.new_state();
+    let addr = parse_addr("//app:a")?;
+    let ropts = ResultOptions::default();
+    let first = Arc::clone(&ws.engine).result_addr(rs.clone(), &addr, OutputMatcher::All, &ropts);
+    let cancel = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rs.ctoken().cancel();
+    };
+    let (res, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(first, cancel)
+    })
+    .await
+    .context("the cancelled request never returned")?;
+    assert!(res.is_err(), "a cancelled request must not succeed");
+    drop(rs);
+
+    std::fs::remove_file(&hold)?;
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:ok");
+    Ok(())
+}
+
 /// I7: a hit never builds the producer, but input expansion still loads its
 /// definition, so a producer that no longer exists fails a hit too.
 #[tokio::test]

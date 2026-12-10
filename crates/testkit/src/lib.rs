@@ -20,7 +20,40 @@ pub struct WorkspaceBuilder {
     parallelism: Option<usize>,
     fs_skip: Vec<String>,
     keep_failed_sandboxes: bool,
+    remote_cache: Option<String>,
+    fuse: bool,
     setups: Vec<SetupFn>,
+}
+
+/// A `file://` remote cache in a tempdir of its own, for several workspaces to
+/// share: one builds and uploads, another (a "cold worker" with an empty
+/// local cache) pulls. Pass [`uri`](Self::uri) to
+/// [`WorkspaceBuilder::with_remote_cache`]; keep this alive as long as any
+/// workspace using it.
+#[derive(Debug)]
+pub struct RemoteCache {
+    dir: TempDir,
+}
+
+impl RemoteCache {
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            dir: hcore::fsutil::tempdir().context("create remote cache tempdir")?,
+        })
+    }
+
+    pub fn uri(&self) -> String {
+        format!("file://{}", self.dir.path().display())
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// How many objects (manifests and blobs) the remote holds.
+    pub fn object_count(&self) -> usize {
+        tree_stats(self.dir.path()).files
+    }
 }
 
 impl WorkspaceBuilder {
@@ -37,8 +70,27 @@ impl WorkspaceBuilder {
             parallelism: None,
             fs_skip: vec![],
             keep_failed_sandboxes: false,
+            remote_cache: None,
+            fuse: false,
             setups: vec![],
         }
+    }
+
+    /// Read from and write to the remote cache at `uri` (a [`RemoteCache`]'s,
+    /// or any URI the engine accepts), as a `caches:` entry in `.hephconfig`
+    /// would. Uploads run in the background: drop the request and wait for
+    /// its `bg_pending` to reach zero before another workspace reads them.
+    pub fn with_remote_cache(mut self, uri: impl Into<String>) -> Self {
+        self.remote_cache = Some(uri.into());
+        self
+    }
+
+    /// `fuse: { enabled: true }`: every managed run goes through the FUSE
+    /// sandbox. `build` fails when the mount cannot be made, so check
+    /// `heph::sandboxfuse::support_check()` first.
+    pub fn with_fuse(mut self) -> Self {
+        self.fuse = true;
+        self
     }
 
     pub fn with_parallelism(mut self, p: usize) -> Self {
@@ -117,10 +169,29 @@ impl WorkspaceBuilder {
     }
 
     pub fn build(self) -> anyhow::Result<Workspace> {
+        let remote_caches = self
+            .remote_cache
+            .map(|uri| heph::engine::RemoteCacheDef {
+                name: "shared".to_string(),
+                uri,
+                read: true,
+                write: true,
+                concurrency: 10,
+                endpoint: None,
+                region: None,
+            })
+            .into_iter()
+            .collect();
         let mut e = Engine::new(Config {
             parallelism: self.parallelism,
             fs_skip: self.fs_skip,
             keep_failed_sandboxes: self.keep_failed_sandboxes,
+            remote_caches,
+            fuse: heph::engine::FuseConfig {
+                enabled: self
+                    .fuse
+                    .then_some(heph::engine::config_yaml::FuseEnabled::On),
+            },
             ..Config::new(
                 self.dir.path().to_path_buf(),
                 HomeDir::resolve(self.dir.path(), None)?,
@@ -189,8 +260,49 @@ impl Workspace {
     }
 
     pub async fn run_addr(&self, addr: Addr) -> anyhow::Result<Arc<EResult>> {
+        self.run_addr_in(self.engine.new_state(), addr).await
+    }
+
+    /// [`run`](Self::run), then wait for the request's background work
+    /// (remote uploads, cache trims) to finish, as `heph run` does before it
+    /// exits: what the run uploaded is on the remote when this returns.
+    pub async fn run_drained(&self, addr_str: &str) -> anyhow::Result<Arc<EResult>> {
+        let addr = parse_addr(addr_str)?;
+        let rs = self.engine.new_state();
+        let result = self.run_addr_in(Arc::clone(&rs), addr).await;
+        let bg = rs.bg_pending();
+        // Some background work is only submitted when the request drops.
+        drop(rs);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while bg.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "background work never drained"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        result
+    }
+
+    /// The local cache directory (`<home>/cache`), which a cold worker
+    /// starts without.
+    pub fn local_cache_dir(&self) -> PathBuf {
+        self.engine.home.join("cache")
+    }
+
+    /// Bytes under [`local_cache_dir`](Self::local_cache_dir): how much a run
+    /// built or pulled. A file is counted at its length, so a reflink or
+    /// hardlink counts as a copy.
+    pub fn local_cache_bytes(&self) -> u64 {
+        tree_stats(&self.local_cache_dir()).bytes
+    }
+
+    async fn run_addr_in(
+        &self,
+        rs: Arc<heph::engine::request_state::RequestState>,
+        addr: Addr,
+    ) -> anyhow::Result<Arc<EResult>> {
         let e = self.engine.clone();
-        let rs = e.new_state();
         match e
             .result_addr(
                 rs.clone(),
@@ -308,6 +420,33 @@ pub fn artifact_paths(result: &EResult) -> Vec<PathBuf> {
 
 pub fn root(ws: &Workspace) -> &Path {
     ws.dir.path()
+}
+
+#[derive(Debug, Default)]
+struct TreeStats {
+    files: usize,
+    bytes: u64,
+}
+
+/// Files and their bytes under `dir`, links not followed; a missing `dir` is
+/// empty.
+fn tree_stats(dir: &Path) -> TreeStats {
+    let mut stats = TreeStats::default();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return stats;
+    };
+    for entry in entries.flatten() {
+        let Ok(ty) = entry.file_type() else { continue };
+        if ty.is_dir() {
+            let sub = tree_stats(&entry.path());
+            stats.files += sub.files;
+            stats.bytes += sub.bytes;
+        } else if let Ok(meta) = entry.metadata() {
+            stats.files += 1;
+            stats.bytes += meta.len();
+        }
+    }
+    stats
 }
 
 pub fn copy_dir_to_tempdir(src: &Path) -> anyhow::Result<TempDir> {

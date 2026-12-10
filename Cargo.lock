@@ -5483,6 +5483,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "walk",
  "wax",
  "xxhash-rust",
@@ -5659,7 +5660,9 @@ name = "plugingo-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "core",
+ "execrunner",
  "futures",
  "heph",
  "model",
@@ -7590,6 +7593,7 @@ dependencies = [
  "core",
  "execrunner",
  "heph",
+ "tokio",
 ]
 
 [[package]]

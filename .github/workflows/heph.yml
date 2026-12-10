@@ -1216,9 +1216,9 @@ jobs:
   # 4,061 tests), so darwin ran nearly the whole suite anyway, and every other
   # crate went untested there.
   #
-  # darwin/arm64 and linux/arm64 also run two Go smoke tests, since the rest of
+  # darwin/arm64 and linux/arm64 also run three Go smoke tests, since the rest of
   # `plugingo-e2e` does not run there: their scope keeps `plugingo-e2e`, and
-  # the `ci-go-smoke` nextest profile filters it down to those two
+  # the `ci-go-smoke` nextest profile filters it down to those three
   # (`.config/nextest.toml`). Inside the one `tst` pass rather than a step of
   # their own, whose `-p plugingo-e2e` resolved features differently and so
   # rebuilt most of the workspace before running them alone (~7 min on the

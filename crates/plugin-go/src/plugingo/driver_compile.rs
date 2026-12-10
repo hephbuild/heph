@@ -27,8 +27,8 @@ use hdriver_support::run_log::Streams;
 use hplugin::driver::targetdef::path::CodegenMode;
 use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::Spec;
 use std::collections::BTreeMap;
@@ -43,18 +43,25 @@ pub struct GoCompileDriver {
     /// option in the config yaml. A target's own `runner` field overrides it,
     /// and `"local"` there opts back out. See [`crate::plugingo::runner`].
     default_runner: Option<String>,
-    /// Host `go` resolved in whatever environment the runner names — see
-    /// [`crate::plugingo::toolchain::HostGoCache`]. Only ever touched by
-    /// `gotool = "host"`.
-    host_go: crate::plugingo::toolchain::HostGoCache,
+    /// The platform the pinned SDK runs on (its address's `os`/`arch`).
+    host: crate::plugingo::toolchain::HostPlatform,
 }
 
 impl GoCompileDriver {
     pub fn new() -> Self {
         Self {
             default_runner: None,
-            host_go: Default::default(),
+            host: crate::plugingo::toolchain::HostPlatform::current(),
         }
+    }
+
+    /// Parse as though running on `host`, so a pinned def hash holds on any
+    /// machine.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_host(mut self, host: crate::plugingo::toolchain::HostPlatform) -> Self {
+        self.host = host;
+        self
     }
 
     /// Set the driver-wide default runner (the plugin's `runner:` option).
@@ -116,9 +123,14 @@ struct GoCompileSpec {
     /// Target GOARCH.
     #[spec(required)]
     goarch: String,
-    /// Go release whose staged hermetic SDK provides GOROOT + the `go` binary.
+    /// Go toolchain selector: a version, `host`, or a target address. Names the
+    /// toolchain target staged as the tool `go`.
     #[spec(required)]
     go_version: String,
+    /// A launcher toolchain's probe record, `${runtime_read://<probe>}` (D27).
+    /// Absent for the pinned SDK, which is a tree.
+    #[spec(ty = hcore::htvalue::signature::ParamType::String)]
+    toolchain_probe: Option<Deferred<String>>,
     /// Workspace-relative `go.mod` directory of this package's module, selecting
     /// which module's shared `GOCACHE` the compile runs against. Empty for the
     /// root module and for stdlib.
@@ -171,6 +183,11 @@ struct GoCompileDef {
     goos: String,
     goarch: String,
     go_version: String,
+    /// The toolchain tool's address, formatted.
+    toolchain: String,
+    /// See [`GoCompileSpec::toolchain_probe`]. Only whether it is set reaches
+    /// the hash (D35).
+    toolchain_probe: Option<Deferred<String>>,
     /// Which module's shared `GOCACHE` to use. Deliberately absent from `Hash`,
     /// for the same reason the scratch input is `hashed: false`: a compile
     /// produces the same archive whether its cache is warm, cold or absent, so
@@ -205,7 +222,7 @@ struct GoCompileDef {
 
 /// Bump to invalidate every cached `go_compile` archive whenever the compile
 /// command shape or embed resolution semantics change.
-const GO_COMPILE_FORMAT_VERSION: u32 = 4;
+const GO_COMPILE_FORMAT_VERSION: u32 = 5;
 
 impl Hash for GoCompileDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -215,6 +232,12 @@ impl Hash for GoCompileDef {
         self.goos.hash(state);
         self.goarch.hash(state);
         self.go_version.hash(state);
+        // The toolchain's content reaches the key through its tool input's
+        // hashout. Never the probe reference's text: it names the runner,
+        // whose address is in no def hash (D35). The engine adds the
+        // runtime-read marker.
+        self.toolchain.hash(state);
+        self.toolchain_probe.is_some().hash(state);
         // Variant toolchain knobs — each changes compiler output, so each must
         // key the cache. `goexperiment` is already sorted at variant-parse time;
         // `gcflags` order is semantically meaningful, so hash as-is.
@@ -244,7 +267,7 @@ impl Hash for GoCompileDef {
         self.embed_variant.map(|v| v.hash_tag()).hash(state);
         self.golist_origin_id.hash(state);
         self.embed_src_origin_ids.hash(state);
-        // Archives, sources, SDK arrive via inputs; the engine hashes their
+        // Archives, sources, toolchain arrive via inputs; the engine hashes their
         // content, so no per-file hashing here.
     }
 }
@@ -270,19 +293,21 @@ impl ManagedDriver for GoCompileDriver {
         let spec =
             GoCompileSpec::from(&req.target_spec.config).context("parse go_compile config")?;
 
-        // SDK and embed assets are read-only: staged once into the shared stage
-        // and hardlinked in. embed_src also goes per-file so the run step can
+        // Embed assets are read-only: staged once into the shared stage and
+        // hardlinked in. embed_src also goes per-file so the run step can
         // enumerate it from the list.
         let mut inputs = dep_inputs(&spec.deps, &pkg, |group, _| match group {
-            crate::plugingo::addr_util::GO_SDK_DEP_GROUP => {
-                DepShape::staged(&[hdriver_support::stage::READ_ONLY_ANNOTATION])
-            }
             "embed_src" => DepShape::staged(&[
                 hdriver_support::stage::READ_ONLY_ANNOTATION,
                 hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
             ]),
             _ => DepShape::staged(&[]),
         })?;
+
+        // The toolchain, as the tool `go`: read-only and staged per file (I3).
+        let (toolchain, toolchain_name) =
+            crate::plugingo::toolchain::action_toolchain_input(&spec.go_version, self.host)?;
+        inputs.push(toolchain);
         let deps = DepGroups::of(&spec.deps);
         let golist_origin_id = deps.origins("golist").next();
         let embed_src_origin_ids: Vec<String> = deps.origins("embed_src").collect();
@@ -310,6 +335,8 @@ impl ManagedDriver for GoCompileDriver {
             goos: spec.goos,
             goarch: spec.goarch,
             go_version: spec.go_version,
+            toolchain: toolchain_name,
+            toolchain_probe: spec.toolchain_probe,
             go_module: spec.go_module,
             go_variant: spec.go_variant,
             goexperiment: spec.goexperiment,
@@ -435,24 +462,19 @@ impl GoCompileDriver {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<()> {
         let def = req.request.target.def_de::<GoCompileDef>();
+        // GOROOT / go binary from the toolchain tool (see
+        // `resolve_consumer_toolchain`). Built before `req` is borrowed mutably.
+        let toolchain = crate::plugingo::toolchain::resolve_consumer_toolchain(
+            req,
+            def.toolchain_probe.as_ref(),
+        );
         let pkg_dir = &req.sandbox_pkg_dir;
         let mut log = ToolLog::new(&mut req.request);
         let ws_root = req.sandbox_ws_dir.to_string_lossy().into_owned();
 
-        // GOROOT / go binary for the selected toolchain — host, target-ref, or
-        // hermetic staged SDK (mirrors go_golist, see `resolve_toolchain_go`).
         use crate::plugingo::toolchain::Toolchain;
         let runner = super::runner::runner_ref(req.request.request_id, def.runner.as_ref());
-        let (goroot, go_bin) = crate::plugingo::toolchain::resolve_toolchain_go(
-            &def.go_version,
-            &req.inputs,
-            &req.sandbox_ws_dir,
-            "go.compile",
-            runner,
-            &self.host_go,
-            ctoken,
-        )
-        .await?;
+        let crate::plugingo::toolchain::GoToolchain { go: go_bin, goroot } = toolchain.await?;
 
         let gocache = crate::plugingo::toolchain::scratch_dir(req, "GOCACHE")?;
 
@@ -776,7 +798,7 @@ impl GoCompileDriver {
 // Provider-facing spec builder
 // ---------------------------------------------------------------------------
 
-use crate::plugingo::addr_util::{go_sdk_dep, import_path_to_dep_group};
+use crate::plugingo::addr_util::import_path_to_dep_group;
 use crate::plugingo::factors::Factors;
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
@@ -852,10 +874,6 @@ pub fn build_compile_spec(p: CompileParams) -> TargetSpec {
     if !p.embed_src_addrs.is_empty() {
         deps.insert("embed_src".to_string(), str_list(p.embed_src_addrs));
     }
-    if let Some((sdk_group, sdk_val)) = go_sdk_dep(p.go_version) {
-        deps.insert(sdk_group, sdk_val);
-    }
-
     // Sort so the config (and thus the GoCompileDef cache key) is independent of
     // the order `transitive_libs` arrives in. The closure walk dedups imports
     // through a HashSet whose iteration order is randomized per process; without
@@ -1045,6 +1063,22 @@ mod log_tests {
     }
 }
 
+/// Parse `spec` with a default [`GoCompileDriver`], for the spec builders' tests.
+#[cfg(test)]
+pub(crate) async fn parse_for_test(spec: TargetSpec) -> anyhow::Result<TargetDef> {
+    let ct = hcore::hasync::StdCancellationToken::new();
+    Ok(GoCompileDriver::new()
+        .parse(
+            ParseRequest {
+                request_id: "t".to_string(),
+                target_spec: Arc::new(spec),
+            },
+            &ct,
+        )
+        .await?
+        .target_def)
+}
+
 #[cfg(test)]
 mod driver_tests {
     use super::*;
@@ -1063,18 +1097,7 @@ mod driver_tests {
     }
 
     async fn parse_def(spec: TargetSpec) -> TargetDef {
-        let ct = hcore::hasync::StdCancellationToken::new();
-        GoCompileDriver::new()
-            .parse(
-                ParseRequest {
-                    request_id: "t".to_string(),
-                    target_spec: std::sync::Arc::new(spec),
-                },
-                &ct,
-            )
-            .await
-            .unwrap()
-            .target_def
+        parse_for_test(spec).await.expect("parse")
     }
 
     /// The plugin's `runner:` config-yaml option reaches a generated target.
@@ -1193,9 +1216,8 @@ mod driver_tests {
         assert!(d.golist_origin_id.is_none());
     }
 
-    #[tokio::test]
-    async fn parse_sdk_input_is_read_only() {
-        let spec = build_compile_spec(CompileParams {
+    fn spec_with_gotool(gotool: &str) -> TargetSpec {
+        build_compile_spec(CompileParams {
             addr: Addr::new(
                 PkgBuf::from("mylib"),
                 "build_lib".to_string(),
@@ -1204,7 +1226,7 @@ mod driver_tests {
             p_flag: "example.com/mylib".to_string(),
             out_file: "x.a".to_string(),
             factors: &factors(),
-            go_version: V,
+            go_version: gotool,
             go_module: "",
             transitive_libs: &[],
             src_addrs: &["//mylib:a.go".to_string()],
@@ -1215,20 +1237,39 @@ mod driver_tests {
             embed_variant: "",
             embed_file_addrs: &[],
             embed_src_addrs: &[],
-        });
-        let def = parse_def(spec).await;
-        let prefix = format!("dep|{}|", crate::plugingo::addr_util::GO_SDK_DEP_GROUP);
-        let sdk = def
-            .inputs
-            .iter()
-            .find(|i| i.origin_id.starts_with(&prefix))
-            .expect("sdk input present");
-        assert_eq!(
-            sdk.annotations
-                .get(hdriver_support::stage::READ_ONLY_ANNOTATION)
-                .map(String::as_str),
-            Some("true")
-        );
+        })
+    }
+
+    #[tokio::test]
+    async fn compile_parse_declares_the_toolchain_tool() {
+        let mut hashes = std::collections::HashSet::new();
+        for (gotool, toolchain) in crate::plugingo::toolchain::tests::gotool_cases() {
+            let def = parse_def(spec_with_gotool(gotool)).await;
+            crate::plugingo::toolchain::tests::assert_declares_toolchain_tool(&def, &toolchain);
+            hashes.insert(def.hash);
+        }
+        assert_eq!(hashes.len(), 3, "each toolchain keys its own archive");
+    }
+
+    /// D35: whether a probe is read keys the archive; the reference's text,
+    /// which names the runner, does not.
+    #[tokio::test]
+    async fn compile_hashes_whether_it_reads_a_probe_not_the_reference() {
+        let hash = |probe: Option<&str>| {
+            let mut s = spec_with_gotool(V);
+            if let Some(p) = probe {
+                s.config.insert(
+                    "toolchain_probe".to_string(),
+                    hcore::htvalue::Value::String(p.to_string()),
+                );
+            }
+            async move { parse_def(s).await.hash }
+        };
+        let none = hash(None).await;
+        let a = hash(Some("${runtime_read://@heph/go/probe:a}")).await;
+        let b = hash(Some("${runtime_read://@heph/go/probe:b}")).await;
+        assert_eq!(a, b);
+        assert_ne!(none, a);
     }
 
     fn spec_with_buildmode(buildmode: BuildMode) -> TargetSpec {
@@ -1477,8 +1518,9 @@ mod driver_tests {
         assert_eq!(def_hash(&compile_def(false)), NON_RACE_COMPILE_HASH);
     }
 
-    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 4 (the `buildmode` field's version).
-    const NON_RACE_COMPILE_HASH: u64 = 11506013216469835997;
+    /// Pinned at `GO_COMPILE_FORMAT_VERSION` 5 (the toolchain tool's version),
+    /// for a linux/amd64 SDK.
+    const NON_RACE_COMPILE_HASH: u64 = 2427300971540332469;
 
     fn compile_def(race: bool) -> GoCompileDef {
         GoCompileDef {
@@ -1488,6 +1530,16 @@ mod driver_tests {
             goos: "linux".to_string(),
             goarch: "amd64".to_string(),
             go_version: crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION.to_string(),
+            // A fixed SDK platform: the host's would pin one machine's hash.
+            toolchain: crate::plugingo::toolchain::toolchain_addr_on(
+                crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION,
+                crate::plugingo::toolchain::HostPlatform {
+                    goos: "linux",
+                    goarch: "amd64",
+                },
+            )
+            .format(),
+            toolchain_probe: None,
             go_module: String::new(),
             go_variant: String::new(),
             goexperiment: vec![],
@@ -1512,6 +1564,8 @@ mod driver_tests {
             goos: "linux".to_string(),
             goarch: "amd64".to_string(),
             go_version: crate::plugingo::toolchain::HASH_GOLDEN_GO_VERSION.to_string(),
+            toolchain: String::new(),
+            toolchain_probe: None,
             go_module: String::new(),
             go_variant: String::new(),
             goexperiment: vec![],

@@ -15,6 +15,7 @@ mod factors;
 mod gen_testmain;
 pub mod gocache;
 mod govet;
+mod host_toolchain;
 mod listed;
 mod module_fetch;
 #[cfg(test)]
@@ -32,6 +33,7 @@ mod target_test;
 mod thirdparty;
 mod tool_log;
 mod toolchain;
+mod toolchain_probe;
 mod variant;
 
 pub use driver_compile::GoCompileDriver;
@@ -41,6 +43,9 @@ pub use driver_golist::GoGolistDriver;
 pub use driver_link::GoLinkDriver;
 pub use driver_lint::{GoLintDriver, GoLintFixDriver, GoLintGateDriver};
 pub use driver_testmain::GoTestmainDriver;
+// For `plugingo-e2e`, which swaps in one finding a counting `go`
+// (`with_host_path`).
+pub use host_toolchain::GoHostToolchainDriver;
 pub use provider::{Config, Provider};
 // `DEFAULT_GO_VERSION` / `HOST` / `checksum_key` are re-exported for the
 // `plugingo-e2e` harness: it must pin the same toolchain this provider does and
@@ -50,6 +55,11 @@ pub use provider::{Config, Provider};
 // warns), so a drifted copy leaves the suite green while it tests an unverified
 // toolchain.
 pub use toolchain::{DEFAULT_GO_VERSION, GoToolchainDriver, HOST, checksum_key};
+// The `std:install` prelude, for the `plugingo-e2e` test that runs it on a
+// staged toolchain beside the managed drivers' GOROOT arithmetic (I7). A copy
+// of the prelude there would test the copy.
+pub use addr_util::go_run_prelude;
+pub use toolchain::go_probe_env_shell;
 
 pub mod runner;
 
@@ -66,6 +76,12 @@ pub fn managed_drivers(
         // Hermetic Go toolchain: downloads + extracts the pinned SDK that
         // backs every Go build/list/test target.
         Box::new(GoToolchainDriver),
+        // `gotool = "host"` as a target, probed in the runner's environment.
+        Box::new(host_toolchain::GoHostToolchainDriver::new().with_default_runner(runner.clone())),
+        // A launcher toolchain's GOROOT, cached on this machine.
+        Box::new(
+            toolchain_probe::GoToolchainProbeDriver::new().with_default_runner(runner.clone()),
+        ),
         Box::new(GoCompileDriver::new().with_default_runner(runner.clone())),
         // Binary and test-binary links: importcfg from per-lib groups, a fixed
         // environment, flags as argv.

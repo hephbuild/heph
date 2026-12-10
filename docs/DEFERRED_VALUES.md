@@ -385,6 +385,18 @@ accepted:
 - the `go.link` driver's link flags (`-X main.version=${runtime_read://…}`);
 - the `template` driver's `vars`.
 
+**One accepted exception that selects content: the Go GOROOT.** The managed Go
+drivers (`go.golist`, `go.compile`, `go.link`, `go.download`) read a launcher
+toolchain's GOROOT from its probe target with `${runtime_read://…}`, and GOROOT
+chooses the compiler and the standard library. It is sound because the probe's key
+is a subset of the consumer's hashed inputs: the probe is a function of the
+toolchain and the consumer's effective runner, and the consumer hashes both (the
+probe's address names exactly those two, `@heph/go/probe:goroot@tool=…,runner=…`).
+The runner's *address* reaches no def hash (the def hash takes the marker and the
+toolchain address, not the reference text), so renaming a runner target re-keys
+nothing. A test pins the subset. No other consumer may select content this way.
+See [Your own toolchain target](GO_MODULES.md#your-own-toolchain-target).
+
 Where it is refused at parse, with a message that names it:
 
 - `http_fetch`'s `url`, `oci.push`'s `ref`, and `oci.tag`/`oci.exists`'s `ref`

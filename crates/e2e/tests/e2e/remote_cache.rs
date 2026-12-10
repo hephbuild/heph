@@ -12,9 +12,12 @@
 //! *different* output. An output that stays identical across runs therefore
 //! proves the result came from a cache, not a fresh execution.
 
-use crate::common::{build_engine, build_engine_with_remote, run_drain};
+use crate::common::{artifact_string, build_engine, build_engine_with_remote, run_drain};
 use heph::engine::HomeDir;
+use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
+use heph::pluginexec;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// Count the objects (files) under a `file://` cache directory.
 fn remote_object_count(dir: &Path) -> usize {
@@ -367,4 +370,179 @@ async fn remote_names_unchanged_for_v3() {
         out_cold,
         "and its mirrored v3 entry hits locally"
     );
+}
+
+/// The address of every target a [`Counted`] driver ran, in order.
+type Runs = Arc<Mutex<Vec<String>>>;
+
+fn runs_of(runs: &Runs, addr: &str) -> usize {
+    runs.lock()
+        .expect("runs lock")
+        .iter()
+        .filter(|a| *a == addr)
+        .count()
+}
+
+/// The bash driver under the name `counted`, recording each target it runs.
+struct Counted {
+    bash: pluginexec::Driver,
+    runs: Runs,
+}
+
+#[async_trait::async_trait]
+impl ManagedDriver for Counted {
+    fn config(
+        &self,
+        _req: hplugin::driver::ConfigRequest,
+    ) -> anyhow::Result<hplugin::driver::ConfigResponse> {
+        Ok(hplugin::driver::ConfigResponse {
+            name: "counted".to_string(),
+        })
+    }
+    fn schema(&self) -> hplugin::driver::DriverSchema {
+        ManagedDriver::schema(&self.bash)
+    }
+    async fn parse(
+        &self,
+        req: hplugin::driver::ParseRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ParseResponse> {
+        ManagedDriver::parse(&self.bash, req, ctoken).await
+    }
+    async fn apply_transitive(
+        &self,
+        req: hplugin::driver::ApplyTransitiveRequest,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::ApplyTransitiveResponse> {
+        ManagedDriver::apply_transitive(&self.bash, req, ctoken).await
+    }
+    async fn run<'a, 'io>(
+        &self,
+        req: ManagedRunRequest<'a, 'io>,
+        ctoken: &(dyn hcore::hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<ManagedRunResponse> {
+        self.runs
+            .lock()
+            .expect("runs lock")
+            .push(req.request.target.addr.format());
+        ManagedDriver::run(&self.bash, req, ctoken).await
+    }
+}
+
+/// Two `${runtime_read:}` producers: `v` is cached (and so uploaded), `u` is
+/// not, so resolving `u` for any reason runs it.
+const UNHASHED_PRODUCERS: &str = r#"
+target(name = "v", driver = "counted", out = "v.txt", run = "printf one > v.txt")
+target(name = "u", driver = "counted", out = "u.txt", run = "printf two > u.txt", cache = False)
+"#;
+
+/// Reads both producers through unhashed edges, plus a random value: an
+/// unchanged output proves a cache hit.
+const UNHASHED_CONSUMER: &str = r#"
+target(
+    name = "a",
+    driver = "bash",
+    out = "a.txt",
+    run = 'printf "got:${runtime_read://infra:v}:${runtime_read://infra:u}:$RANDOM$RANDOM$RANDOM" > $OUT',
+)
+"#;
+
+/// A machine of its own (its own root, home and local cache) sharing
+/// `remote`, its producers' runs recorded in `runs`.
+fn unhashed_worker(
+    remote: &htestkit::RemoteCache,
+    runs: &Runs,
+) -> anyhow::Result<htestkit::Workspace> {
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_remote_cache(remote.uri())
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
+        .with_managed_driver(Box::new(Counted {
+            bash: pluginexec::Driver::new_bash().with_host_path(),
+            runs: Arc::clone(runs),
+        }))
+        .build()?;
+    ws.write_build_file("infra", UNHASHED_PRODUCERS);
+    ws.write_build_file("app", UNHASHED_CONSUMER);
+    Ok(ws)
+}
+
+/// D25's engine property (go-toolchain-tool spec): a consumer that hits
+/// neither runs nor pulls a producer it reads through an unhashed
+/// `${runtime_read:}` edge. The edge is resolved only on the execute path,
+/// never for the key.
+///
+/// (a) Locally: a second request hits, and runs neither producer — `u` is
+/// uncached, so resolving it at all would run it.
+/// (b) A cold worker (empty local cache, same remote): the consumer is a
+/// remote hit, runs no producer, and pulls none: once the remote is
+/// emptied, `v` has to run there, so nothing of it reached the local cache.
+///
+/// `u` is what tells "not resolved" from "resolved, and hit": turning its
+/// edge into a hashed `${read:}` makes this test fail on `u`'s run count. A
+/// hashed `v` alone still passes, since a dep resolved for its key pulls
+/// only its manifest's hashout, lazily and not into the local cache
+/// (`remote_pull_is_lazy_per_output`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "a test asserts, and propagates set-up errors with `?`"
+)]
+async fn unhashed_runtime_dep_not_run_or_pulled_on_hit() -> anyhow::Result<()> {
+    let remote = htestkit::RemoteCache::new()?;
+
+    // ---- warm: the miss reads both producers, and uploads `v` and `a`. ----
+    let warm_runs = Runs::default();
+    let warm = unhashed_worker(&remote, &warm_runs)?;
+    let built = artifact_string(&*warm.run_drained("//app:a").await?);
+    assert!(built.starts_with("got:one:two:"), "{built}");
+    assert_eq!(runs_of(&warm_runs, "//infra:v"), 1, "a miss reads `v`");
+    assert_eq!(runs_of(&warm_runs, "//infra:u"), 1, "a miss reads `u`");
+    assert!(remote.object_count() > 0, "the miss uploaded");
+
+    // ---- (a) a second request hits locally and runs no producer. ----
+    let local_hit = artifact_string(&*warm.run_drained("//app:a").await?);
+    assert_eq!(local_hit, built, "the second request is a cache hit");
+    assert_eq!(
+        runs_of(&warm_runs, "//infra:u"),
+        1,
+        "a local hit resolved the uncached `u`"
+    );
+    assert_eq!(runs_of(&warm_runs, "//infra:v"), 1);
+
+    // ---- (b) a cold worker hits the remote and runs no producer. ----
+    let cold_runs = Runs::default();
+    let cold = unhashed_worker(&remote, &cold_runs)?;
+    let remote_hit = artifact_string(&*cold.run_drained("//app:a").await?);
+    assert_eq!(remote_hit, built, "the cold worker is a remote hit");
+    assert_eq!(
+        *cold_runs.lock().expect("runs lock"),
+        Vec::<String>::new(),
+        "a remote hit ran a producer"
+    );
+    let after_hit = cold.local_cache_bytes();
+
+    // Nothing of `v` was pulled: with the remote emptied, asking for `v`
+    // finds no local entry and runs it.
+    for entry in std::fs::read_dir(remote.path())? {
+        let path = entry?.path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    assert_eq!(remote.object_count(), 0);
+    let v = artifact_string(&*cold.run_drained("//infra:v").await?);
+    assert_eq!(v, "one");
+    assert_eq!(
+        runs_of(&cold_runs, "//infra:v"),
+        1,
+        "`v` was a local hit on the cold worker: the consumer's remote hit pulled it"
+    );
+    assert!(
+        cold.local_cache_bytes() > after_hit,
+        "building `v` adds it to the local cache ({after_hit} bytes before)"
+    );
+    Ok(())
 }
