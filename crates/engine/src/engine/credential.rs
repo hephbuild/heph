@@ -698,14 +698,53 @@ pub(crate) fn is_credential_input(i: &Input) -> bool {
 /// Not the engine's [`Memoizer`](hcore::hmemoizer::Memoizer): a memoized cell is
 /// computed once and kept forever, and material expires. A three-hour build with
 /// a one-hour token would otherwise hand a target starting at hour two material
-/// that lapsed an hour earlier. So each key gets an async mutex holding an
-/// `Option`, which gives single-flighting *and* re-acquisition on expiry from the
-/// same structure.
+/// that lapsed an hour earlier. So each key gets a [`CredentialCell`], which
+/// gives single-flighting *and* re-acquisition on expiry from the same
+/// structure.
 #[derive(Default)]
 pub struct CredentialCache {
-    cells: parking_lot::Mutex<
-        std::collections::HashMap<String, Arc<tokio::sync::Mutex<Option<Acquired>>>>,
-    >,
+    cells: parking_lot::Mutex<std::collections::HashMap<String, Arc<CredentialCell>>>,
+}
+
+/// One credential's slot in the [`CredentialCache`].
+///
+/// Two halves, so a reader never waits on a fetch (D26): `current` is what a
+/// reader takes — the helper socket serving a running target, a consumer that
+/// finds usable material — and `fetch` single-flights the walk that replaces
+/// it. A fetch in flight leaves the previous material readable until it
+/// stores the new.
+#[derive(Default)]
+pub(crate) struct CredentialCell {
+    fetch: tokio::sync::Mutex<()>,
+    current: parking_lot::RwLock<Option<Acquired>>,
+}
+
+impl CredentialCell {
+    /// The current material, when it is usable at `now`. Never waits on a
+    /// fetch.
+    pub(crate) fn usable(&self, now: SystemTime) -> Option<Acquired> {
+        self.current
+            .read()
+            .as_ref()
+            .filter(|a| a.material.usable_at(now, a.acquired_at))
+            .cloned()
+    }
+
+    fn set(&self, acquired: Acquired) {
+        *self.current.write() = Some(acquired);
+    }
+
+    /// Hold the fetch lock, as a frame walking the chain does.
+    #[cfg(test)]
+    pub(crate) async fn lock_fetch(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.fetch.lock().await
+    }
+
+    /// Store material, as a finished fetch does.
+    #[cfg(test)]
+    pub(crate) fn store(&self, acquired: Acquired) {
+        self.set(acquired);
+    }
 }
 
 impl CredentialCache {
@@ -718,19 +757,14 @@ impl CredentialCache {
     /// consumer and as a source-credential under some parent, and whichever
     /// material landed in the cell first would then serve both for the rest of
     /// the process.
-    fn cell(&self, addr: &str, parents: &[String]) -> Arc<tokio::sync::Mutex<Option<Acquired>>> {
+    pub(crate) fn cell(&self, addr: &str, parents: &[String]) -> Arc<CredentialCell> {
         let mut key = String::with_capacity(addr.len() + parents.len() * 17);
         key.push_str(addr);
         for p in parents {
             key.push('\u{1f}');
             key.push_str(p);
         }
-        Arc::clone(
-            self.cells
-                .lock()
-                .entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
-        )
+        Arc::clone(self.cells.lock().entry(key).or_default())
     }
 
     fn clear(&self) {
@@ -859,14 +893,16 @@ impl Engine {
     ) -> anyhow::Result<Acquired> {
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
-        let mut held = cell.lock().await;
-        let now = SystemTime::now();
-
-        if let Some(a) = held.as_ref()
-            && a.material.usable_at(now, a.acquired_at)
-        {
-            scrub_for_consumer(rs, chain, a);
-            return Ok(a.clone());
+        if let Some(a) = cell.usable(SystemTime::now()) {
+            scrub_for_consumer(rs, chain, &a);
+            return Ok(a);
+        }
+        // Single-flighted; re-checked under the fetch lock, since the fetch
+        // this waited on may have stored usable material.
+        let _fetch = cell.fetch.lock().await;
+        if let Some(a) = cell.usable(SystemTime::now()) {
+            scrub_for_consumer(rs, chain, &a);
+            return Ok(a);
         }
 
         // No context naming `addr` here: every error `walk_and_acquire`
@@ -874,7 +910,7 @@ impl Engine {
         // credential once.
         let acquired = self.walk_and_acquire(rs, addr, def, chain).await?;
         scrub_for_consumer(rs, chain, &acquired);
-        *held = Some(acquired.clone());
+        cell.set(acquired.clone());
         Ok(acquired)
     }
 
@@ -1071,16 +1107,14 @@ impl Engine {
         })
     }
 
-    /// Re-acquire from **one named source**, for a helper callback whose pinned
-    /// material has lapsed.
+    /// Re-acquire from **one named source**, for the helper socket when the
+    /// material it presented has lapsed.
     ///
-    /// Deliberately not a chain walk. The host already chose; a callback running
-    /// in a sandbox must not be able to choose differently, so this either
-    /// acquires from that source or fails saying why it cannot — never silently
-    /// from another. It is also why the failure message names the environment: a
-    /// refresh inside a sandbox has no `HOME`, no vendor session and no OIDC
-    /// endpoint, so an `exec`-sourced credential genuinely cannot refresh there,
-    /// and saying so beats a vendor SDK's own error.
+    /// Deliberately not a chain walk. The host already chose, and a refresh
+    /// must not choose differently, so this either acquires from that source or
+    /// fails saying why it cannot — never silently from another. It runs in the
+    /// main heph process, in the host's environment, never in the target's
+    /// sandbox.
     pub async fn refresh_credential_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1101,11 +1135,8 @@ impl Engine {
             .unwrap_or_else(|e| Some(Skip::because(format!("{e:#}"))))
         {
             anyhow::bail!(
-                "credential {addr} expired and its source {} cannot be re-run here: {reason}. A \
-                 credential helper is called back from inside the target's sandbox, which has no \
-                 HOME, no vendor session and no CI OIDC endpoint — so a source that needs any of \
-                 those can refresh only between builds, not during one. Shorten the target, or \
-                 declare a source that can",
+                "credential {addr} expired while a target used it, and the source the host \
+                 chose, {}, no longer applies: {reason}. A refresh uses that source and no other",
                 source.label()
             );
         }
@@ -1626,8 +1657,13 @@ impl Engine {
             let cred_refs = self.deferred_refs(&cred_spec, &cred_spec.driver)?;
             crate::engine::deferred::refuse_in_credential(&cred_refs, &cred_addr)?;
             let values = self.deferred_values(rs, &cred_refs, &cred_addr).await?;
+            let slot = HelperSlot {
+                rs,
+                teardown: &mut presented,
+                chain,
+            };
             source_mounts.push(
-                self.present_material(&cred_addr, present, &acquired, &dir, &values)
+                self.present_material(&cred_addr, present, &acquired, &dir, &values, slot)
                     .with_context(|| format!("present {cred_addr} to a credential command"))?,
             );
         }
@@ -1867,7 +1903,8 @@ impl Engine {
         // half-way (the second credential's template) returns by `?`, and the
         // first credential's files must not outlive it in a failed sandbox
         // kept by `--keep-failed-sandboxes`.
-        let teardown = CredentialTeardown::at(root.clone());
+        let mut teardown = CredentialTeardown::at(root.clone());
+        let chain = Chain::for_consumer(consumer);
         let mut presented = Vec::with_capacity(credentials.held.len());
         for (rc, acquired) in &credentials.held {
             let source = rc.def.sources.get(acquired.source_index).ok_or_else(|| {
@@ -1882,7 +1919,12 @@ impl Engine {
                 .deferred_values(rs, &rc.deferred, &rc.addr)
                 .await
                 .with_context(|| format!("resolve deferred values for credential {}", rc.addr))?;
-            match self.present_material(&rc.addr, present, acquired, &dir, &values) {
+            let slot = HelperSlot {
+                rs,
+                teardown: &mut teardown,
+                chain: &chain,
+            };
+            match self.present_material(&rc.addr, present, acquired, &dir, &values, slot) {
                 Ok(p) => presented.push(p),
                 Err(e) if hcore::hmemoizer::find::<UnknownPresentRef>(&e).is_some() => {
                     let at = rs.decl_field_loc(&rc.addr, Some("present")).await;
@@ -1919,46 +1961,44 @@ impl Engine {
         acquired: &Acquired,
         dir: &Path,
         deferred: &BTreeMap<String, String>,
+        slot: HelperSlot<'_>,
     ) -> anyhow::Result<Presented> {
         let material = &acquired.material;
         let calls = present.calls()?;
         let credential = addr.format();
 
-        // Written before anything that might name it, because every helper
-        // document's argv points at it. For every helper, an AWS web identity
-        // included: it calls nothing back itself, but its presentation's
-        // templates may still name `${helper:command}`/`${helper:args}`, whose
-        // argv points here. Nothing without a helper needs the material on
-        // disk.
-        let dialect = calls
-            .iter()
-            .find_map(|c| c.helper.map(|d| d.as_str().to_string()));
-        let helper = match (&present.helper, dialect) {
-            (Some(helper), Some(dialect)) => {
-                let pin_path = dir.join(HELPER_PIN_FILE);
-                let pin = HelperPin {
-                    addr: credential.clone(),
-                    root: self.cfg.root.clone(),
-                    source_index: acquired.source_index,
-                    acquired_at: unix_secs(acquired.acquired_at),
-                    material: material.clone(),
-                    dialect: Some(dialect.clone()),
-                    config: Some(
-                        serde_json::to_value(helper).context("serialize the credential helper")?,
-                    ),
-                };
-                crate::engine::credential_store::write_private_file(
-                    &pin_path,
-                    &serde_json::to_vec(&pin).context("serialize the credential helper pin")?,
-                )
-                .with_context(|| format!("write the credential helper pin for {addr}"))?;
+        // Registered on the consumer's helper socket before anything that
+        // might name it, because every helper document's argv points at it.
+        // For every helper, an AWS web identity included: it calls nothing
+        // back itself, but its presentation's templates may still name
+        // `${helper:command}`/`${helper:args}`. Nothing is written to disk:
+        // the socket answers from memory, for the run's life only (D6).
+        let responder = calls.iter().find_map(|c| {
+            let dialect = c.helper?;
+            self.presenter(c.component)
+                .is_ok_and(|p| p.declaration().responds)
+                .then_some((dialect.as_str(), c))
+        });
+        let helper = match (&present.helper, responder) {
+            (Some(_), Some((dialect, call))) => {
+                let socket = slot.teardown.helper_socket(self, slot.rs)?;
+                let token = socket.add(crate::engine::credential_socket::NewEntry {
+                    addr: addr.clone(),
+                    dialect: dialect.to_string(),
+                    component: call.component.to_string(),
+                    config: call.config.clone(),
+                    cell: self.credential_cache.cell(&credential, slot.chain.keys()),
+                    acquired: acquired.clone(),
+                });
                 Some(HelperCall {
                     command: helper_command()?,
                     args: vec![
                         AUTH_HELPER_SUBCOMMAND.to_string(),
-                        dialect,
-                        "--pin".to_string(),
-                        pin_path.to_string_lossy().into_owned(),
+                        dialect.to_string(),
+                        "--socket".to_string(),
+                        socket.path().to_string_lossy().into_owned(),
+                        "--token".to_string(),
+                        token,
                     ],
                 })
             }
@@ -2117,50 +2157,58 @@ impl CredentialLock {
     }
 }
 
-/// What the host hands a helper callback, so the callback does not have to
-/// rediscover it.
+/// Where a helper presentation registers itself: the consumer run's
+/// teardown, which owns its helper socket, plus what a refresh and the cell
+/// lookup need.
 ///
-/// **This is the fix for the sharpest hole a callback presentation has.** A
-/// helper runs inside the *target's* sandbox, where the environment is cleared,
-/// `PATH` is the sandbox's, and there is no `HOME` — so a helper that re-walked
-/// the chain would probe a different environment and could pick a *different
-/// source*, silently acquiring a different identity than the one the host chose.
-/// On a GitHub Actions runner that is concretely: the host wins on
+/// **Why the socket answers from the source the host chose.** A helper runs
+/// inside the *target's* sandbox, where the environment is cleared, `PATH` is
+/// the sandbox's, and there is no `HOME` — so a helper that re-walked the chain
+/// would probe a different environment and could pick a *different source*,
+/// silently acquiring a different identity than the one the host chose. On a
+/// GitHub Actions runner that is concretely: the host wins on
 /// `oidc(github_actions)`, the callback finds no OIDC endpoint in the sandbox,
-/// falls to `exec(aws)`, and the build runs against whatever ambient identity the
-/// runner happened to have — the exact accident the chain exists to prevent.
-///
-/// So the resolution is pinned. The document carries the material itself (the
-/// common case answers from it with no engine, no probe and no environment
-/// dependency at all) and, for the refresh case, the *index of the winning
-/// source*, so a re-acquisition can only ever use the source the host chose.
-///
-/// It lives at `0600` beside the presented files, inside the sandbox, and is
-/// deleted with them at run end.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct HelperPin {
-    /// The credential, for diagnostics and for a refresh.
-    pub addr: String,
-    /// The workspace, because a sandbox has its own cwd.
-    pub root: PathBuf,
-    /// Which source the host chose. A refresh may use this one and no other.
-    pub source_index: usize,
-    /// Unix seconds, so `Material::usable_at` means the same thing here.
-    pub acquired_at: u64,
-    pub material: Material,
-    /// The helper dialect this pin was written for. Absent from a pin an older
-    /// heph wrote.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dialect: Option<String>,
-    /// That dialect's presenter config (the serialized `helper`), which a
-    /// presenter matches requests against. Absent from a pin an older heph
-    /// wrote, and then nothing is matched.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<serde_json::Value>,
+/// falls to `exec(aws)`, and the build runs against whatever ambient identity
+/// the runner happened to have. So the helper resolves nothing: it asks the
+/// host, which answers from the material it presented and refreshes only from
+/// the *index of the winning source*.
+pub(crate) struct HelperSlot<'a> {
+    pub(crate) rs: &'a Arc<RequestState>,
+    pub(crate) teardown: &'a mut CredentialTeardown,
+    /// The chain the material was acquired under, which names its cache cell.
+    pub(crate) chain: &'a Chain,
 }
 
-/// The file a [`HelperPin`] is written to, beside the presented files.
-pub const HELPER_PIN_FILE: &str = "pin.json";
+/// The engine, as the helper socket sees it.
+struct EngineHelperHost {
+    engine: Arc<Engine>,
+    rs: Arc<RequestState>,
+}
+
+#[async_trait::async_trait]
+impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
+    fn reads_request(&self, component: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .engine
+            .presenter(component)?
+            .declaration()
+            .reads_request)
+    }
+
+    fn respond(
+        &self,
+        component: &str,
+        req: &hplugin::credential::RespondRequest,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.engine.presenter(component)?.respond(req)
+    }
+
+    async fn refresh(&self, credential: &Addr, source_index: usize) -> anyhow::Result<Material> {
+        self.engine
+            .refresh_credential_source(&self.rs, credential, source_index)
+            .await
+    }
+}
 
 /// `heph __auth-helper` — the hidden subcommand a tool calls back into.
 ///
@@ -2178,17 +2226,51 @@ const GENERIC_OIDC_TOKEN_FILE: &str = "HEPH_OIDC_TOKEN_FILE";
 /// Fires whatever the outcome. A failed target's sandbox can be kept for
 /// inspection (`--keep-failed-sandboxes`), and also lives on while its failure
 /// slot is filled; its log is what makes it useful, not the token.
+///
+/// It also owns the run's helper socket, when a credential is presented
+/// through a helper: the engine frame around the run holds this guard, so the
+/// socket closes and its file is unlinked when the run exits, is cancelled or
+/// is abandoned on a timeout (D26).
 pub struct CredentialTeardown {
     dirs: Vec<PathBuf>,
+    socket: Option<crate::engine::credential_socket::HelperSocket>,
 }
 
 impl CredentialTeardown {
     fn none() -> Self {
-        Self { dirs: Vec::new() }
+        Self {
+            dirs: Vec::new(),
+            socket: None,
+        }
     }
 
     fn at(dir: PathBuf) -> Self {
-        Self { dirs: vec![dir] }
+        Self {
+            dirs: vec![dir],
+            socket: None,
+        }
+    }
+
+    /// The run's helper socket, bound on first use: a run whose credentials
+    /// present no helper opens none.
+    fn helper_socket(
+        &mut self,
+        engine: &Arc<Engine>,
+        rs: &Arc<RequestState>,
+    ) -> anyhow::Result<&crate::engine::credential_socket::HelperSocket> {
+        if self.socket.is_none() {
+            let host = Arc::new(EngineHelperHost {
+                engine: Arc::clone(engine),
+                rs: Arc::clone(rs),
+            });
+            self.socket = Some(crate::engine::credential_socket::HelperSocket::bind(
+                Path::new(hexecrunner::session::SOCKET_ROOT),
+                host,
+            )?);
+        }
+        self.socket
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the helper socket was not bound"))
     }
 
     /// Claim a fresh, uniquely-named private directory under `root`, owned by
@@ -2213,6 +2295,8 @@ impl CredentialTeardown {
 
 impl Drop for CredentialTeardown {
     fn drop(&mut self) {
+        // The socket first: no request is answered once teardown begins.
+        drop(self.socket.take());
         for dir in self.dirs.drain(..) {
             drop(std::fs::remove_dir_all(dir));
         }

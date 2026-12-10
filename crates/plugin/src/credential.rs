@@ -33,7 +33,7 @@ pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
 /// The one type in heph that holds a secret. It is never hashed, never packed
 /// into an artifact, never put on the event stream, never printed by `inspect`,
 /// and its `Debug` deliberately shows only field *names*. Its serde form is the
-/// credential store's disk format and the helper pin's: it must not change.
+/// credential store's disk format: it must not change.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Material {
     /// Named string values, reachable from a presentation as `${<name>}`.
@@ -331,8 +331,10 @@ pub const INDEXED_ENV_OWNER: &str = "auth.git";
 /// The builtin owner of each host-reserved name it may declare.
 const HOST_NAME_OWNERS: &[(&str, &str)] = &[("docker", "auth.docker"), ("netrc", "auth.netrc")];
 
-/// Names the host uses in a presentation directory itself: the helper pin,
-/// the shim directory, Docker's config directory and the merged netrc.
+/// Names the host uses in a presentation directory itself: the shim
+/// directory, Docker's config directory and the merged netrc. `pin.json`, the
+/// helper pin an older heph wrote there, stays reserved: releasing it would
+/// accept presentations an older heph refused.
 pub const HOST_FILE_NAMES: &[&str] = &["pin.json", "bin", "docker", "netrc"];
 
 /// The most bytes one rendered presentation may hold, files and environment

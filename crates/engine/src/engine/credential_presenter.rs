@@ -18,7 +18,7 @@ use crate::engine::credential_store::write_private_file;
 use anyhow::Context as _;
 use hplugin::credential::{
     CredentialPresenter, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered,
-    check_declaration, check_merged, check_rendered, guarded,
+    RespondRequest, check_declaration, check_merged, check_rendered, guarded,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -159,6 +159,17 @@ impl RegisteredPresenter {
                 .with_context(|| format!("write `{name}`, merged by `{component}`"))?;
         }
         Ok(merged.env)
+    }
+
+    /// Answer one helper request: guarded `respond`, refused up front for a
+    /// presenter whose declaration answers none. The bytes are the calling
+    /// tool's stdout, passed through untouched.
+    pub fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+        let component = self.component.as_str();
+        if !self.decl.responds {
+            anyhow::bail!("presenter `{component}` answers no helper request");
+        }
+        guarded(component, || self.presenter.respond(req))
     }
 }
 

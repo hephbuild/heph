@@ -426,7 +426,7 @@ outcome — a failed target's sandbox can be kept for inspection with
 target whose outputs are credential material has its failed sandbox removed even
 under that flag.
 
-### The callback is pinned, not re-derived
+### The callback asks the run, not the chain
 
 A helper runs **inside the target's sandbox**, where the environment is cleared,
 `PATH` is the sandbox's, and there is no `HOME`. A callback that re-walked the
@@ -437,22 +437,61 @@ source* — on a GitHub Actions runner, concretely: the host wins on
 happened to have. That is the exact accident the chain exists to prevent, arriving
 by the back door.
 
-So the host writes a **pin** next to the presented files — the material, the
-workspace, and the index of the source it chose — and every generated config
-points the callback at it:
+So the helper decides nothing. `heph __auth-helper` is a thin client: it loads no
+engine, no plugin and no workspace, reads no `HOME`, and holds no material. It
+forwards the calling tool's operation and stdin to the heph process running the
+target, and passes the answer to stdout byte for byte. Every generated config
+names it like this:
 
 ```
-heph __auth-helper <dialect> --pin <sandbox>/.heph/auth/<addr>/pin.json
+heph __auth-helper <dialect> --socket /tmp/heph-<uid>/cred-<pid>-<n>.sock --token <token>
 ```
 
-Two things follow. The common path is a file read: no engine, no workspace parse,
-no probe, and nothing that depends on this process's environment — which matters
-because a tool re-invokes its helper on every refresh, every fetch, every registry
-operation. And a refresh, when the pinned material has genuinely lapsed, may use
-**only that source**; if it cannot run there, heph says so, naming the sandbox as
-the reason, rather than quietly acquiring something else.
+**The socket.** Each running target that presents at least one credential
+through a helper gets one Unix socket from the main heph process, however many
+such credentials it presents. It lives in `/tmp/heph-<uid>/`, a `0700` directory
+of this user (vetted on every use: a symlink, or a directory someone else owns or
+can enter, is refused). `/tmp` rather than `$TMPDIR` because a socket path must
+fit `sun_path` — 104 bytes on macOS, 108 on Linux, the smaller is the budget on
+both — and a path that would not fit is refused, naming the limit, never
+truncated. The socket is closed and unlinked when the target's run ends: it
+exits, is cancelled, or is abandoned on a timeout. A stale file left at the same
+name by a process that died is replaced.
 
-The pin is `0600`, lives inside the run's sandbox, and is deleted with it.
+**Who may ask.** The host checks the connecting process's uid against its own
+(as the kernel reports it, before reading anything), then the token. A token
+names one credential of one target and is compared in constant time; another
+target's token is unknown to this socket, which serves only its own. The token
+is not material: it is worthless once the run ends. A socket serves at most 32
+connections at once, so a target cannot make heph hold unbounded descriptors,
+and a connection that says nothing for 10 seconds is dropped.
+
+**What it answers with.** The current material: the credential's in-memory cell,
+when it holds usable material from the source the host chose, else what was
+presented to the target, else a **refresh** from that source and **only that
+source**, run by the host in its own environment, one at a time per credential.
+If that source no longer applies, heph says so rather than quietly acquiring
+something else. Reading the cell never waits on another frame's fetch, so valid
+material is served while a fetch runs. The presenter that owns the dialect
+renders the answer and matches the request (the git host, the Docker registry)
+against the declaration.
+
+**Nothing on disk.** No file anywhere — sandbox, workspace, `<home>` — holds
+material for a helper presentation. What the helper prints goes to the calling
+tool's stdout and nowhere else.
+
+**When it fails.** A helper that cannot be answered exits 1 with the reason on
+stderr and nothing on stdout, because every one of these protocols reads stdout
+as a document and an empty one as "no credential". Called after its target has
+finished, it says the socket answers only while that target runs. Called with no
+`--socket`, it says so. `--pin`, which an older heph wrote into the configs it
+generated, is refused: re-run the target. `store` and `erase` succeed and change
+nothing.
+
+**Containers.** A tool running inside a container cannot reach the socket on
+the host, so a helper presentation does not work there. It never did: the
+generated configs name the host's heph binary, which a container does not have.
+Present a container's credentials as `files` or `env`.
 
 ### The dialects the helper speaks
 
@@ -823,9 +862,9 @@ material is held: its credentials' and the credentials their sources need
 was handed is recorded scrubbed. The consumer's run log is scrubbed of the same
 set, not only of the values presented to it: a presented token minted from a
 source's own credential can carry that credential, and a run that prints a part
-of it is scrubbed too. A refresh a credential helper calls back from
-inside the sandbox has no consumer in hand, and its material does not reach that
-scrub yet.
+of it is scrubbed too. A refresh the helper socket runs for a lapsed
+credential has no consumer in hand, and its material does not reach that scrub
+yet.
 
 A source command that fails has its **stderr recorded**: the failure keeps its
 last 20 lines (at most 4 KiB, saying how many earlier lines are not shown), and
@@ -891,11 +930,11 @@ more than is true:
   to the durable local cache above its per-entry cap. `cache = False` keeps them
   off the shared remote — the exposure that crosses machines — but not off this
   disk. heph cannot detect the mistake.
-- **A helper refresh runs inside the target's sandbox.** The host pins which
-  source it chose, so a callback can never *silently* pick a different identity —
-  but a source that needs `$HOME`, a vendor session or a CI OIDC endpoint cannot
-  re-acquire there, and says so rather than guessing. A credential that must
-  survive expiry mid-run needs a source that can be re-run from nothing.
+- **A helper refresh uses only the source the host chose.** It runs in the
+  host, not in the sandbox, so a callback can never *silently* pick a different
+  identity — but if that source no longer applies when the material lapses (a
+  vendor session that ended, a CI OIDC endpoint gone), the refresh fails and says
+  so rather than falling through to the next source.
 - **An acquire subprocess gets a fixed environment**: `PATH`, `HOME`, `TMPDIR`,
   `LANG`, `LC_ALL`, `TERM`, plus its source's own `env` and whatever its own
   `credentials` present. Not the
