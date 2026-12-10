@@ -18,6 +18,7 @@
 
 use crate::engine::Engine;
 use crate::engine::credential::{Chain, Material};
+use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -519,8 +520,31 @@ impl Drop for WalkGuard<'_> {
 }
 
 /// The walk found the credential among its own closure: a consumer of the
-/// credential that its fetch reaches.
-struct ClosureCycle(Vec<Addr>);
+/// credential that its fetch reaches. Holds the rendered path.
+struct ClosureCycle(String);
+
+/// One edge of a closure walk: the target it reaches, and whether the
+/// reaching side names it in a `${read://}` (T-Y: that hop is named as a
+/// read).
+struct ClosureEdge {
+    to: Addr,
+    read: bool,
+}
+
+/// `a → b → c`, a hop taken through a `${read://}` marked as one: each entry
+/// is a target and whether it was reached by a read.
+fn render_closure_path(path: &[(Addr, bool)]) -> String {
+    path.iter()
+        .map(|(addr, read)| {
+            if *read {
+                format!("{addr} (a ${{read://}})")
+            } else {
+                addr.format()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
 
 impl Engine {
     /// The pre-lock point of a target that missed locally (D18): make the
@@ -666,11 +690,6 @@ impl Engine {
         match walked {
             Ok(Ok(members)) => closures.finish(credential, members, false),
             Ok(Err(ClosureCycle(path))) => {
-                let path = path
-                    .iter()
-                    .map(Addr::format)
-                    .collect::<Vec<_>>()
-                    .join(" → ");
                 tracing::warn!(
                     credential = %credential,
                     caches = ?caches,
@@ -716,37 +735,43 @@ impl Engine {
         credential: &Addr,
     ) -> anyhow::Result<Result<HashSet<Addr>, ClosureCycle>> {
         let wrs = rs.for_closure_walk(credential);
-        // Each member's predecessor on the first path found, for the report.
-        let mut via: HashMap<Addr, Addr> = HashMap::new();
+        // Each member's predecessor on the first path found, and whether it
+        // was reached by a read, for the report.
+        let mut via: HashMap<Addr, (Addr, bool)> = HashMap::new();
         let mut members: HashSet<Addr> = HashSet::new();
         let mut queue: VecDeque<Addr> = VecDeque::from([credential.clone()]);
-        let path_to = |via: &HashMap<Addr, Addr>, mut at: Addr| {
-            let mut path = vec![at.clone()];
-            while let Some(prev) = via.get(&at) {
-                path.push(prev.clone());
-                at = prev.clone();
+        let path_to = |via: &HashMap<Addr, (Addr, bool)>, at: &Addr| {
+            let mut path = Vec::new();
+            let mut at = at.clone();
+            loop {
+                match via.get(&at) {
+                    Some((prev, read)) => {
+                        path.push((at, *read));
+                        at = prev.clone();
+                    }
+                    None => {
+                        path.push((at, false));
+                        break;
+                    }
+                }
             }
             path.reverse();
             path
         };
         while let Some(node) = queue.pop_front() {
             let edges = self.closure_edges(&wrs, &node).await.with_context(|| {
-                let path = path_to(&via, node.clone())
-                    .iter()
-                    .map(Addr::format)
-                    .collect::<Vec<_>>()
-                    .join(" → ");
+                let path = render_closure_path(&path_to(&via, &node));
                 format!("credential {credential} reaches {node} ({path})")
             })?;
-            for next in edges {
-                if next == *credential {
-                    let mut path = path_to(&via, node.clone());
-                    path.push(next);
-                    return Ok(Err(ClosureCycle(path)));
+            for ClosureEdge { to, read } in edges {
+                if to == *credential {
+                    let mut path = path_to(&via, &node);
+                    path.push((to, read));
+                    return Ok(Err(ClosureCycle(render_closure_path(&path))));
                 }
-                if members.insert(next.clone()) {
-                    via.insert(next.clone(), node.clone());
-                    queue.push_back(next);
+                if members.insert(to.clone()) {
+                    via.insert(to.clone(), (node.clone(), read));
+                    queue.push_back(to);
                 }
             }
         }
@@ -758,7 +783,7 @@ impl Engine {
         self: &Arc<Self>,
         wrs: &Arc<RequestState>,
         node: &Addr,
-    ) -> anyhow::Result<Vec<Addr>> {
+    ) -> anyhow::Result<Vec<ClosureEdge>> {
         let spec = Arc::clone(self).get_spec(wrs.clone(), node).await?;
         if spec.driver != DRIVER_NAME {
             let def = Arc::clone(self).get_def(wrs.clone(), node).await?;
@@ -766,28 +791,34 @@ impl Engine {
                 .target_def
                 .inputs
                 .iter()
-                .map(|i| i.r#ref.r#ref.clone())
+                .map(|i| ClosureEdge {
+                    to: i.r#ref.r#ref.clone(),
+                    read: matches!(i.origin, InputOrigin::Read | InputOrigin::RuntimeRead),
+                })
                 .collect());
         }
         let def = parse_declaration(&spec).with_context(|| format!("credential {node}"))?;
         let mut edges = Vec::new();
+        let edge = |to| ClosureEdge { to, read: false };
         for source in &def.sources {
             match &source.kind {
                 SourceKind::Exec { tools, runner, .. } => {
                     for tool in tools {
-                        edges.push(crate::engine::credential::parse_tool(tool, node)?.r#ref);
+                        edges.push(edge(
+                            crate::engine::credential::parse_tool(tool, node)?.r#ref,
+                        ));
                     }
                     if let Some(runner) = runner {
-                        edges.push(self.parse_credential_addr(runner, node)?);
+                        edges.push(edge(self.parse_credential_addr(runner, node)?));
                     }
                 }
                 SourceKind::Target { addr } => {
-                    edges.push(self.parse_credential_addr(addr, node)?);
+                    edges.push(edge(self.parse_credential_addr(addr, node)?));
                 }
                 _ => {}
             }
             for nested in &source.credentials {
-                edges.push(self.parse_credential_addr(nested, node)?);
+                edges.push(edge(self.parse_credential_addr(nested, node)?));
             }
         }
         Ok(edges)
