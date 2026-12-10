@@ -787,11 +787,17 @@ pub mod targetdef {
     /// `enabled` gates local caching; `remote_enabled` gates the remote cache
     /// (only meaningful when `enabled`). `history` is how many cache revisions
     /// (distinct input hashes) to retain for this target — GC trims older ones.
+    /// `max_age_local` bounds how old a local entry may be and still hit (see
+    /// [`MaxAgeLocal`](super::MaxAgeLocal)); none of it reaches any hash.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
     pub struct CacheConfig {
         pub enabled: bool,
         pub remote_enabled: bool,
         pub history: u32,
+        /// Absent from `inspect def` when unset, so a def without one prints
+        /// as it always has.
+        #[serde(rename = "max_age_local_ms", skip_serializing_if = "Option::is_none")]
+        pub max_age_local: Option<super::MaxAgeLocal>,
     }
 
     impl CacheConfig {
@@ -804,6 +810,7 @@ pub mod targetdef {
                 enabled: true,
                 remote_enabled,
                 history: Self::DEFAULT_HISTORY,
+                max_age_local: None,
             }
         }
 
@@ -813,7 +820,17 @@ pub mod targetdef {
                 enabled: false,
                 remote_enabled: false,
                 history: 0,
+                max_age_local: None,
             }
+        }
+
+        /// Whether the remote cache may be read or written for this target:
+        /// `remote_enabled`, and no `max_age_local` (D17). The remote keeps no
+        /// write time, so a remote hit could hand back an entry older than the
+        /// max age. The one predicate the engine asks; `remote_enabled` alone
+        /// is what the driver declared.
+        pub fn remote(&self) -> bool {
+            self.remote_enabled && self.max_age_local.is_none()
         }
     }
 
@@ -1851,6 +1868,93 @@ impl Display for Timeout {
 
 /// Whole milliseconds, exact (the field is named `timeout_ms`).
 impl Serialize for Timeout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.as_millis())
+    }
+}
+
+/// How old a target's **local** cache entry may get before it stops being a
+/// hit: `cache = {"max_age_local": "24h"}`. An entry older than this is a miss,
+/// and the target re-runs and replaces it. For a target that reads slowly
+/// changing live state, such as a cluster's connection file.
+///
+/// Setting it also turns the remote cache off for the target, read and write
+/// ([`CacheConfig::remote`](targetdef::CacheConfig::remote)): the remote keeps
+/// no write time, so a remote hit would bring the stale entry back.
+///
+/// The engine measures it (from the entry's write time in the local cache, at
+/// the root request's start), so a driver only carries it. It is never hashed,
+/// and has no `Hash` impl, so nothing can start hashing it by accident:
+/// changing it re-uses nothing and invalidates nothing.
+///
+/// Stored as a non-zero whole number of milliseconds, which is what crosses the
+/// plugin ABI (`CacheConfig.max_age_local_ms`), like [`Timeout`]. Zero is
+/// refused: a target that should never reuse its entry says `cache = False`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaxAgeLocal(std::num::NonZeroU64);
+
+impl MaxAgeLocal {
+    /// A max age of `d`; refuses zero, a sub-millisecond remainder, and
+    /// anything over `u64::MAX` milliseconds.
+    pub fn new(d: std::time::Duration) -> anyhow::Result<Self> {
+        if !d.subsec_nanos().is_multiple_of(1_000_000) {
+            anyhow::bail!("`cache.max_age_local` {d:?} is not a whole number of milliseconds");
+        }
+        let ms = u64::try_from(d.as_millis())
+            .map_err(|_overflow| anyhow::anyhow!("`cache.max_age_local` {d:?} is too long"))?;
+        Self::from_millis(ms)
+    }
+
+    /// From the wire's `max_age_local_ms`; refuses zero.
+    pub fn from_millis(ms: u64) -> anyhow::Result<Self> {
+        std::num::NonZeroU64::new(ms).map(Self).ok_or_else(|| {
+            anyhow::anyhow!(
+                "`cache.max_age_local` must be above zero; a target that should never reuse \
+                 its entry says `cache = False`"
+            )
+        })
+    }
+
+    /// For the wire's `max_age_local_ms`: exactly what is stored.
+    pub fn as_millis(self) -> u64 {
+        self.0.get()
+    }
+
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.0.get())
+    }
+
+    /// Read a `max_age_local` value: a duration string (`"1h"`, `"24h"`,
+    /// `"1h30m"`) or a whole number of seconds above zero — the grammar of
+    /// every duration heph reads ([`hcore::units::parse_duration`]).
+    pub fn from_value(v: &Value) -> anyhow::Result<Self> {
+        let d = match v {
+            Value::String(s) => hcore::units::parse_duration(s)
+                .with_context(|| format!("`cache.max_age_local` {s:?}"))?,
+            Value::Int(n) => {
+                std::time::Duration::from_secs(u64::try_from(*n).map_err(|_negative| {
+                    anyhow::anyhow!("`cache.max_age_local` must be above zero, got {n}")
+                })?)
+            }
+            Value::Uint(n) => std::time::Duration::from_secs(*n),
+            other => anyhow::bail!(
+                "`cache.max_age_local` must be a duration such as \"24h\" or a number of \
+                 seconds, got {other:?}"
+            ),
+        };
+        Self::new(d)
+    }
+}
+
+/// Exact, as declared ([`hcore::units::format_duration`]), like [`Timeout`].
+impl Display for MaxAgeLocal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&hcore::units::format_duration(self.duration()))
+    }
+}
+
+/// Whole milliseconds, exact (the field is named `max_age_local_ms`).
+impl Serialize for MaxAgeLocal {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_u64(self.as_millis())
     }

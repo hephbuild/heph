@@ -30,8 +30,8 @@ use hplugin::driver::TargetAddr;
 use hplugin::driver::sandbox::{Dep, Env, EnvValue, Mode, Sandbox, Tool};
 use hplugin::driver::targetdef::{Entrypoint, RawDef, RawDefBytes, Workdir};
 use hplugin::driver::{
-    Allotment, ContinueSender, Disposition, Foreground, PtyStdio, Resources, RunOptions, RunStdio,
-    Signal, SignalSender, StopReceiver, Timeout,
+    Allotment, ContinueSender, Disposition, Foreground, MaxAgeLocal, PtyStdio, Resources,
+    RunOptions, RunStdio, Signal, SignalSender, StopReceiver, Timeout,
 };
 use hplugin::error::Exit;
 use hplugin::function::{DeclaredState, DeclaredTarget, FnArgs, FnOutcome};
@@ -1527,17 +1527,25 @@ fn cache_config_to_pb(c: &CacheConfig) -> pb::CacheConfig {
         enabled: Some(c.enabled),
         remote_enabled: Some(c.remote_enabled),
         history: Some(c.history),
+        max_age_local_ms: c.max_age_local.map(MaxAgeLocal::as_millis),
         ..Default::default()
     }
 }
 
-/// Every field required: no zero is a safe stand-in (`history = 0` keeps no
-/// revision at all, and the in-process default is 1).
+/// Fields 1-3 required: no zero is a safe stand-in (`history = 0` keeps no
+/// revision at all, and the in-process default is 1). `max_age_local_ms` is
+/// optional: absent — what every plugin before 0.25.1 sends — is no max age;
+/// a present 0 is refused rather than read as one.
 fn cache_config_from_pb(c: pb::CacheConfig) -> anyhow::Result<CacheConfig> {
     Ok(CacheConfig {
         enabled: required(c.enabled, "CacheConfig.enabled")?,
         remote_enabled: required(c.remote_enabled, "CacheConfig.remote_enabled")?,
         history: required(c.history, "CacheConfig.history")?,
+        max_age_local: c
+            .max_age_local_ms
+            .map(MaxAgeLocal::from_millis)
+            .transpose()
+            .context("decoding CacheConfig.max_age_local_ms")?,
     })
 }
 
@@ -5046,6 +5054,7 @@ nested: { a: 1, b: [x, y] }
                 enabled: false,
                 remote_enabled: false,
                 history: 3,
+                max_age_local: Some(MaxAgeLocal::from_millis(86_400_000).unwrap()),
             },
             pty: true,
             hash: vec![0xde, 0xad, 0, 1],
@@ -5779,6 +5788,33 @@ nested: { a: 1, b: [x, y] }
         );
     }
 
+    /// 0.25.1: `CacheConfig.max_age_local_ms` crosses as written; absent —
+    /// every plugin before it — is no max age; a present 0 is refused.
+    #[test]
+    fn cache_max_age_local_round_trip() {
+        let mut td = full_target_def();
+        let day = MaxAgeLocal::from_millis(86_400_000).unwrap();
+        td.cache.max_age_local = Some(day);
+        let wire = target_def_to_pb(&td).expect("encode");
+        assert_eq!(wire.cache.max_age_local_ms, Some(86_400_000));
+        let back = target_def_from_pb(via_bytes(&wire)).expect("decode");
+        assert_eq!(back.cache.max_age_local, Some(day));
+
+        let mut wire = target_def_to_pb(&td).expect("encode");
+        wire.cache.get_or_insert_default().max_age_local_ms = None;
+        let back = target_def_from_pb(via_bytes(&wire)).expect("decode");
+        assert_eq!(back.cache.max_age_local, None, "absent is no max age");
+
+        wire.cache.get_or_insert_default().max_age_local_ms = Some(0);
+        let err = target_def_from_pb(via_bytes(&wire))
+            .err()
+            .expect("a zero max age is refused");
+        assert!(
+            format!("{err:#}").contains("CacheConfig.max_age_local_ms"),
+            "{err:#}"
+        );
+    }
+
     #[test]
     fn absent_resources_decode_to_empty() {
         let wire = full_target_def_pb();
@@ -5966,6 +6002,7 @@ nested: { a: 1, b: [x, y] }
             enabled: true,
             remote_enabled: true,
             history: 0,
+            max_age_local: None,
         };
         assert_eq!(
             cache_config_from_pb(via_bytes(&cache_config_to_pb(&cache)))
