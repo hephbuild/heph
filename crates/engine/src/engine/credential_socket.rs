@@ -37,7 +37,7 @@
 //!
 //! [`CredentialTeardown`]: crate::engine::credential::CredentialTeardown
 
-use crate::engine::credential::{Acquired, CredentialCell};
+use crate::engine::credential::{Acquired, Chain, CredentialCell};
 use anyhow::Context as _;
 use hmodel::htaddr::Addr;
 use hplugin::credential::{HELPER_STDIN_MAX, Material, RespondRequest};
@@ -82,8 +82,14 @@ pub(crate) trait HelperHost: Send + Sync + 'static {
     fn reads_request(&self, component: &str) -> anyhow::Result<bool>;
     /// Render the answer, through the presenter registered as `component`.
     fn respond(&self, component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>>;
-    /// Re-acquire from the one source the host chose.
-    async fn refresh(&self, credential: &Addr, source_index: usize) -> anyhow::Result<Material>;
+    /// Re-acquire from the one source the host chose, under the chain the
+    /// presented material was acquired under.
+    async fn refresh(
+        &self,
+        credential: &Addr,
+        source_index: usize,
+        chain: &Chain,
+    ) -> anyhow::Result<Material>;
 }
 
 /// One credential this socket answers for.
@@ -99,6 +105,8 @@ pub(crate) struct HelperEntry {
     /// The source the host chose. A refresh uses it and no other.
     source_index: usize,
     cell: Arc<CredentialCell>,
+    /// The chain the material was acquired under, which a refresh keys by.
+    chain: Chain,
     /// What was presented, or last refreshed here.
     held: parking_lot::Mutex<(Material, SystemTime)>,
     /// One refresh at a time for this credential.
@@ -112,6 +120,8 @@ pub(crate) struct NewEntry {
     pub(crate) component: String,
     pub(crate) config: serde_json::Value,
     pub(crate) cell: Arc<CredentialCell>,
+    /// The chain `acquired` was acquired under.
+    pub(crate) chain: Chain,
     pub(crate) acquired: Acquired,
 }
 
@@ -177,6 +187,7 @@ impl HelperSocket {
             config: new.config,
             source_index: new.acquired.source_index,
             cell: new.cell,
+            chain: new.chain,
             held: parking_lot::Mutex::new((new.acquired.material, new.acquired.acquired_at)),
             refresh: tokio::sync::Mutex::new(()),
         }));
@@ -395,7 +406,9 @@ async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow:
         return Ok(m);
     }
     let at = SystemTime::now();
-    let fresh = host.refresh(&entry.addr, entry.source_index).await?;
+    let fresh = host
+        .refresh(&entry.addr, entry.source_index, &entry.chain)
+        .await?;
     *entry.held.lock() = (fresh.clone(), at);
     Ok(fresh)
 }
