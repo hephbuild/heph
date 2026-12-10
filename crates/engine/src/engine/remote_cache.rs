@@ -59,6 +59,7 @@
 
 use crate::engine::Engine;
 use crate::engine::cache_codec::{local_entry_name_of_remote, remote_entry_name};
+use crate::engine::cache_credential::{CacheCredentialCell, CacheCredentialState};
 use crate::engine::local_cache::{
     MANIFEST_CURRENT, MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
     ManifestArtifactEncoding, ManifestArtifactType,
@@ -700,19 +701,27 @@ struct ConfiguredCache {
     shared_slots: Semaphore,
     /// Set when the cache names a credential: the cache is skipped until the
     /// credential's first fetch enables it.
-    credential: Option<Arc<crate::engine::cache_credential::CacheCredentialCell>>,
+    credential: Option<Arc<CacheCredentialCell>>,
 }
 
 impl ConfiguredCache {
+    /// A cache over `backend`, with a fresh credential cell when `def` names a
+    /// credential. A test's backend reads no cell; production goes through
+    /// [`Self::with_credential`] so the backend's client and the set share one.
+    #[cfg(test)]
     fn new(def: RemoteCacheDef, backend: Arc<dyn RemoteCacheBackend>) -> Self {
+        let credential = CacheCredentialCell::for_def(&def);
+        Self::with_credential(def, backend, credential)
+    }
+
+    /// A cache over `backend`, whose client reads `credential` (the cell made
+    /// by [`CacheCredentialCell::for_def`] for `def`).
+    fn with_credential(
+        def: RemoteCacheDef,
+        backend: Arc<dyn RemoteCacheBackend>,
+        credential: Option<Arc<CacheCredentialCell>>,
+    ) -> Self {
         let (reserve, shared) = split_request_budget(def.concurrency);
-        let credential = def.credential.as_ref().map(|addr| {
-            crate::engine::cache_credential::CacheCredentialCell::new(
-                &def.name,
-                addr,
-                def.backend_kind(),
-            )
-        });
         Self {
             def,
             backend,
@@ -815,11 +824,26 @@ impl ConfiguredCache {
         }
         // Not yet enabled is a skip, not an error: nothing here reaches
         // `note_err`, so it never counts toward the breaker.
-        if self.credential.as_ref().is_some_and(|c| !c.enabled()) {
+        if self.awaiting_credential() {
             return true;
         }
         let until = self.health.disabled_until_ms.load(Ordering::Relaxed);
         until != 0 && elapsed_ms() < until
+    }
+
+    /// The command that renews what this cache signs with: its credential's
+    /// sign-in when it names one, else the backend's own.
+    fn auth_remedy(&self) -> Option<&str> {
+        match &self.credential {
+            Some(cell) => Some(cell.remedy()),
+            None => self.backend.auth_remedy(),
+        }
+    }
+
+    /// Whether a credentialed cache is still waiting for its first fetch, or
+    /// was disabled by it: skipped, never counted as a failure.
+    fn awaiting_credential(&self) -> bool {
+        self.credential.as_ref().is_some_and(|c| !c.enabled())
     }
 
     /// A successful op clears the consecutive-failure run and re-arms the
@@ -848,7 +872,7 @@ impl ConfiguredCache {
                     cache = %self.def.name,
                     op,
                     "{}",
-                    auth_warning(&self.def.name, e, self.backend.auth_remedy()),
+                    auth_warning(&self.def.name, e, self.auth_remedy()),
                 );
                 debug!(
                     cache = %self.def.name,
@@ -1247,6 +1271,16 @@ impl RemoteCacheSet {
     /// Build the set from definitions. Backend construction is synchronous (no
     /// network), so a bad URI fails here, at engine startup, with context.
     pub fn new(defs: &[RemoteCacheDef], home: PathBuf) -> anyhow::Result<Arc<Self>> {
+        Self::build(defs, home, false)
+    }
+
+    /// [`Self::new`]; `allow_http_for_tests` lifts the plaintext-HTTP block
+    /// on `http://` caches (see [`StoreOptions::allow_http`]).
+    pub(crate) fn build(
+        defs: &[RemoteCacheDef],
+        home: PathBuf,
+        allow_http_for_tests: bool,
+    ) -> anyhow::Result<Arc<Self>> {
         // Each cache reads credentials from a namespace derived from its name.
         // The derivation is not injective — `a-b` and `a_b` both flatten to
         // `HEPH_CACHE_A_B_` — so two caches can end up sharing one namespace.
@@ -1269,6 +1303,8 @@ impl RemoteCacheSet {
         let mut caches = Vec::with_capacity(defs.len());
         for def in defs {
             let cache_env_prefix = cache_env_prefix(&def.name);
+            // One cell, read by the backend's client and settled by the engine.
+            let credential = CacheCredentialCell::for_def(def);
             let backend = ObjStoreBackend::from_uri(
                 &def.uri,
                 def.concurrency,
@@ -1276,10 +1312,16 @@ impl RemoteCacheSet {
                     endpoint: def.endpoint.as_deref(),
                     region: def.region.as_deref(),
                     cache_env_prefix: Some(&cache_env_prefix),
+                    credential: credential.as_ref(),
+                    allow_http: allow_http_for_tests,
                 },
             )
             .with_context(|| format!("configure remote cache `{}`", def.name))?;
-            caches.push(ConfiguredCache::new(def.clone(), Arc::new(backend)));
+            caches.push(ConfiguredCache::with_credential(
+                def.clone(),
+                Arc::new(backend),
+                credential,
+            ));
         }
         let config_hash = config_hash(defs);
         Ok(Arc::new(Self {
@@ -1350,11 +1392,12 @@ impl RemoteCacheSet {
     }
 
     /// Writable caches, as `(name, backend)`. Same rationale as
-    /// [`readable_backends`](Self::readable_backends).
+    /// [`readable_backends`](Self::readable_backends). A credentialed cache
+    /// is left out until its credential enabled it.
     pub fn writable_backends(&self) -> Vec<(String, Arc<dyn RemoteCacheBackend>)> {
         self.caches
             .iter()
-            .filter(|c| c.def.write)
+            .filter(|c| c.def.write && !c.awaiting_credential())
             .map(|c| (c.def.name.clone(), Arc::clone(&c.backend)))
             .collect()
     }
@@ -1364,22 +1407,13 @@ impl RemoteCacheSet {
     }
 
     /// The credential cells of the caches that name a credential.
-    #[expect(
-        dead_code,
-        reason = "stage 3 U3a in progress: the pre-lock point calls it next"
-    )]
-    pub(crate) fn credential_cells(
-        &self,
-    ) -> impl Iterator<Item = &Arc<crate::engine::cache_credential::CacheCredentialCell>> {
+    pub(crate) fn credential_cells(&self) -> impl Iterator<Item = &Arc<CacheCredentialCell>> {
         self.caches.iter().filter_map(|c| c.credential.as_ref())
     }
 
     /// Where the named cache's credential stands; `None` for a cache that
     /// names none (or no such cache). What `heph auth explain` reports (D28).
-    pub fn credential_state(
-        &self,
-        cache: &str,
-    ) -> Option<crate::engine::cache_credential::CacheCredentialState> {
+    pub fn credential_state(&self, cache: &str) -> Option<CacheCredentialState> {
         self.caches
             .iter()
             .find(|c| c.def.name == cache)
@@ -1431,8 +1465,14 @@ impl RemoteCacheSet {
     /// order so subsequent runs skip the probe.
     pub async fn measure_latency(&self) -> Vec<CacheLatency> {
         let probes = self.caches.iter().map(|c| async move {
-            let latency = match c.probe_latency().await {
-                Ok(d) => Some(d),
+            // A credentialed cache is never probed: nothing here fetches its
+            // credential, and without one the probe could only fail.
+            let probed = match c.credential {
+                Some(_) => Ok(None),
+                None => c.probe_latency().await.map(Some),
+            };
+            let latency = match probed {
+                Ok(d) => d,
                 Err(e) => {
                     warn!(cache = %c.def.name, error = ?e, "remote cache latency probe failed");
                     None
@@ -1471,12 +1511,29 @@ impl RemoteCacheSet {
             .await
     }
 
+    /// The probed caches fastest first, then every readable credentialed
+    /// cache in config order. A credentialed cache is never probed (nothing
+    /// here may fetch its credential) and is skipped until it is enabled.
     async fn compute_read_order(&self) -> Vec<usize> {
+        let mut order = self.probed_read_order().await;
+        order.extend(
+            self.caches
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.def.read && c.credential.is_some())
+                .map(|(i, _)| i),
+        );
+        order
+    }
+
+    /// [`Self::compute_read_order`] over the caches that name no credential.
+    async fn probed_read_order(&self) -> Vec<usize> {
+        let probed = |c: &ConfiguredCache| c.def.read && c.credential.is_none();
         let readable: Vec<usize> = self
             .caches
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.def.read)
+            .filter(|(_, c)| probed(c))
             .map(|(i, _)| i)
             .collect();
         if readable.len() <= 1 {
@@ -1491,7 +1548,7 @@ impl RemoteCacheSet {
                     .caches
                     .iter()
                     .enumerate()
-                    .find(|(i, c)| c.def.read && &c.def.name == name && !ordered.contains(i))
+                    .find(|(i, c)| probed(c) && &c.def.name == name && !ordered.contains(i))
                 {
                     ordered.push(i);
                 }
@@ -1508,7 +1565,7 @@ impl RemoteCacheSet {
             .caches
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.def.read)
+            .filter(|(_, c)| probed(c))
             .map(|(i, c)| async move {
                 let lat = match c.probe_latency().await {
                     Ok(d) => d,
