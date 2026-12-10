@@ -2058,6 +2058,11 @@ fn copy_file_to(src: &Path, mut writer: impl std::io::Write) -> anyhow::Result<(
 /// host a cache talks to and so what its measured latency means.
 /// `concurrency` is excluded — it does not affect which caches exist or how fast
 /// they are, so changing it must not force a re-measure.
+///
+/// `credential` is included: the persisted order holds only uncredentialed
+/// caches, so a cache that loses its credential has never been measured and
+/// must not be appended to a stale order. It is hashed only when set, so a
+/// definition set with no credential keeps the hash it had before credentials.
 fn config_hash(defs: &[RemoteCacheDef]) -> String {
     let mut sorted: Vec<&RemoteCacheDef> = defs.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2071,6 +2076,11 @@ fn config_hash(defs: &[RemoteCacheDef]) -> String {
         h.update(&[0]);
         h.update(d.region.as_deref().unwrap_or_default().as_bytes());
         h.update(&[d.read as u8, d.write as u8]);
+        if let Some(credential) = &d.credential {
+            // An address is UTF-8, so it never holds the 0xff terminator.
+            h.update(b"credential\0");
+            h.update(credential.format().as_bytes());
+        }
         h.update(&[0xff]);
     }
     format!("{:016x}", h.digest())
@@ -2877,6 +2887,31 @@ mod tests {
             config_hash(&base),
             config_hash(&with_region),
             "region change must matter"
+        );
+    }
+
+    /// The persisted order holds only uncredentialed caches: a cache that
+    /// gains or loses a credential, or moves to another one, re-measures
+    /// rather than being appended unmeasured to an order that predates it.
+    #[test]
+    fn config_hash_covers_credential() {
+        let base = vec![def("x", "s3://bucket/p", true, true)];
+        let unchanged = config_hash(&base);
+
+        let mut with_cred = base.clone();
+        with_cred[0].credential = Some(hmodel::htaddr::parse_addr("//auth:cache").expect("addr"));
+        assert_ne!(
+            unchanged,
+            config_hash(&with_cred),
+            "gaining or losing a credential must matter"
+        );
+
+        let mut other_cred = base.clone();
+        other_cred[0].credential = Some(hmodel::htaddr::parse_addr("//auth:other").expect("addr"));
+        assert_ne!(
+            config_hash(&with_cred),
+            config_hash(&other_cred),
+            "a different credential must matter"
         );
     }
 
