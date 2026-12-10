@@ -113,9 +113,19 @@ pub struct PluginParts {
     pub runners: Vec<Arc<dyn hexecrunner::registry::ExecRunner>>,
     /// Credential presenters, each reachable as `<plugin>.<local>`.
     pub presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
+    /// Credential source kinds, each reachable as `<plugin>.<local>`.
+    pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
 }
 
 impl PluginParts {
+    pub fn with_sources(
+        mut self,
+        sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
+    ) -> Self {
+        self.sources.extend(sources);
+        self
+    }
+
     pub fn with_presenters(
         mut self,
         presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
@@ -280,6 +290,10 @@ pub struct Engine {
     /// Credential presenters, by component (`<plugin>.<local>`), each with the
     /// declaration it gave at registration, already checked.
     pub(crate) presenters: crate::engine::credential_presenter::PresenterRegistry,
+
+    /// Credential source kinds, by component (`<plugin>.<local>`).
+    pub(crate) credential_sources:
+        HashMap<String, Arc<dyn hplugin::credential::source::CredentialSource>>,
 
     /// Live root requests by id. Shared (`Arc`) with the fs plugin's codegen
     /// reporter, which routes an event to its request without holding the
@@ -1038,6 +1052,7 @@ impl Engine {
             drivers_by_name: HashMap::new(),
             hooks: vec![],
             presenters: Default::default(),
+            credential_sources: HashMap::new(),
             requests: Arc::new(Mutex::new(HashMap::new())),
             request_ctokens: Mutex::new(HashMap::new()),
             exec_runners: Arc::new({
@@ -1112,7 +1127,8 @@ impl Engine {
             Ok(PluginParts::default()
                 .with_driver(Box::new(hbuiltins::plugincredential::Driver))
                 .with_functions(hbuiltins::plugincredential::functions::definitions())
-                .with_presenters(hbuiltins::plugincredential::presenters::presenters()))
+                .with_presenters(hbuiltins::plugincredential::presenters::presenters())
+                .with_sources(hbuiltins::plugincredential::sources::sources()))
         })?;
         engine.register_plugin("query", |_| {
             Ok(
@@ -1426,6 +1442,7 @@ impl Engine {
             hooks,
             runners,
             presenters,
+            sources,
         } = parts;
         let presenters = self
             .presenters
@@ -1433,6 +1450,20 @@ impl Engine {
                 resolve_component_name(name, local, "credential presenter")
             })
             .with_context(|| format!("registering the credential presenters of {source}"))?;
+        let mut credential_sources = Vec::with_capacity(sources.len());
+        for s in sources {
+            let component = resolve_component_name(name, s.name(), "credential source")
+                .with_context(|| format!("registering the credential sources of {source}"))?;
+            if self.credential_sources.contains_key(&component)
+                || credential_sources.iter().any(|(c, _)| *c == component)
+            {
+                anyhow::bail!(
+                    "plugin {name:?} registers the credential source `{component}`, which is \
+                     already registered"
+                );
+            }
+            credential_sources.push((component, s));
+        }
 
         let provider = match provider {
             Some(provider) => {
@@ -1551,6 +1582,7 @@ impl Engine {
         }
         self.hooks.extend(hooks);
         self.presenters.insert(presenters);
+        self.credential_sources.extend(credential_sources);
         self.plugins.insert(name.to_string(), info);
         Ok(())
     }

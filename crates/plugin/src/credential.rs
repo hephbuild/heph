@@ -14,6 +14,8 @@
 //! Every type that crosses the seam is plain data (`serde` both ways), so the
 //! same calls can later be encoded across a cdylib boundary unchanged.
 
+pub mod source;
+
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -269,6 +271,12 @@ pub trait CredentialPresenter: Send + Sync {
     fn declaration(&self) -> PresenterDecl;
     /// Render one credential's presentation. Pure: writes nothing.
     fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered>;
+    /// The material fields one presentation with `config` reads, for the
+    /// parse-time kind check (I14). The declaration's by default; a templated
+    /// presenter answers from its templates.
+    fn requires(&self, _config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        Ok(self.declaration().accepts)
+    }
     /// Merge every credential's [`Rendered::sections`] for one consumer.
     fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         if req.parts.is_empty() {
