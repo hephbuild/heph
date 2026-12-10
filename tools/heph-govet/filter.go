@@ -78,9 +78,12 @@ func newSuppressor(cfg golangciConfig) (*suppressor, error) {
 
 	// Explicit rules first, then the expansion of any enabled presets.
 	for i, r := range ex.Rules {
+		if err := validateRule(r); err != nil {
+			return nil, fmt.Errorf("linters.exclusions.rules[%d]: %w", i, err)
+		}
 		er, err := compileExcludeRule(r.Linters, r.Path, r.PathExcept, r.Text, r.Source)
 		if err != nil {
-			return nil, fmt.Errorf("exclusions.rules[%d]: %w", i, err)
+			return nil, fmt.Errorf("linters.exclusions.rules[%d]: %w", i, err)
 		}
 		s.excludes = append(s.excludes, er)
 	}
@@ -93,14 +96,14 @@ func newSuppressor(cfg golangciConfig) (*suppressor, error) {
 	for i, p := range ex.Paths {
 		re, err := regexp.Compile(p)
 		if err != nil {
-			return nil, fmt.Errorf("exclusions.paths[%d]: %w", i, err)
+			return nil, fmt.Errorf("linters.exclusions.paths[%d]: %w", i, err)
 		}
 		s.paths = append(s.paths, re)
 	}
 	for i, p := range ex.PathsExcept {
 		re, err := regexp.Compile(p)
 		if err != nil {
-			return nil, fmt.Errorf("exclusions.paths-except[%d]: %w", i, err)
+			return nil, fmt.Errorf("linters.exclusions.paths-except[%d]: %w", i, err)
 		}
 		s.pathsExcept = append(s.pathsExcept, re)
 	}
@@ -120,6 +123,31 @@ func normalizeGenerated(v string) string {
 	default:
 		return "lax"
 	}
+}
+
+// minRuleConditions is golangci's excludeRuleMinConditionsCount.
+const minRuleConditions = 2
+
+// validateRule is golangci's `BaseRule.Validate` for an `exclusions.rules`
+// entry (presets are golangci's own and not validated): `path` and
+// `path-except` are exclusive, and a rule needs at least two conditions, the
+// path filter counting as one. A rule with only `linters: [govet]` would
+// otherwise drop every govet finding in the module — golangci refuses it, so
+// a config written against heph-govet must not come to rely on it.
+func validateRule(r excludeRuleYAML) error {
+	if r.Path != "" && r.PathExcept != "" {
+		return fmt.Errorf("path and path-except should not be set at the same time")
+	}
+	n := 0
+	for _, set := range []bool{len(r.Linters) > 0, r.Path != "" || r.PathExcept != "", r.Text != "", r.Source != ""} {
+		if set {
+			n++
+		}
+	}
+	if n < minRuleConditions {
+		return fmt.Errorf("at least %d of (text, source, path[-except], linters) should be set", minRuleConditions)
+	}
+	return nil
 }
 
 // compileExcludeRule builds an excludeRule from its raw config strings.
@@ -171,7 +199,7 @@ func expandPresets(presets []string) ([]excludeRule, error) {
 	enabled := map[string]bool{}
 	for _, p := range presets {
 		if !knownPresets[p] {
-			return nil, fmt.Errorf("exclusions.presets: unknown preset %q "+
+			return nil, fmt.Errorf("linters.exclusions.presets: unknown preset %q "+
 				"(known: comments, common-false-positives, legacy, std-error-handling)", p)
 		}
 		enabled[p] = true
