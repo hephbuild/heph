@@ -27,7 +27,6 @@
 //! run holding another.
 
 use anyhow::Context as _;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,81 +34,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// misreading them.
 const STORE_FORMAT: u32 = 1;
 
-/// How much of a credential's remaining life must be left for it to be handed to
-/// a target.
-///
-/// Covers clock skew between the issuer and this host, plus the gap between
-/// handing material to a target and the target actually using it. A minute is
-/// generous for both and cheap: it costs at most one extra acquisition per
-/// credential lifetime.
-///
-/// A credential whose *whole* life is shorter than this is still usable — see
-/// [`Material::usable_at`] — because refusing to use a 30-second token would make
-/// the feature unusable for exactly the case (Vault's Kubernetes secrets engine)
-/// that most needs a callback presentation.
-pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
-
-/// Acquired credential material.
-///
-/// The one type in heph that holds a secret. It is never hashed, never packed
-/// into an artifact, never put on the event stream, never printed by `inspect`,
-/// and its `Debug` deliberately shows only field *names*.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct Material {
-    /// Named string values, reachable from a presentation as `${<name>}`.
-    pub fields: BTreeMap<String, String>,
-    /// Named files, reachable as `${file:<name>}`. Either a host path a
-    /// `passthrough` source exposed in place, or a file this store owns.
-    pub files: BTreeMap<String, PathBuf>,
-    /// Absolute expiry, in Unix seconds. `None` means the source reported none
-    /// and the declaration set no `ttl`.
-    pub expires_at: Option<u64>,
-}
-
-/// Names only. A `{material:?}` in a log line, a span field or a panic message
-/// must never be the thing that leaks a token, and the only way to guarantee that
-/// is for the formatting not to have the value in it.
-impl std::fmt::Debug for Material {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Material")
-            .field("fields", &self.fields.keys().collect::<Vec<_>>())
-            .field("files", &self.files.keys().collect::<Vec<_>>())
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
-}
-
-impl Material {
-    /// Whether this material may still be handed to a target at `now`.
-    ///
-    /// Material with no expiry is always usable — that is what "no expiry" means
-    /// — and separately is never written to disk, so an unbounded credential is
-    /// re-acquired once per process rather than trusted forever.
-    ///
-    /// The margin shrinks for genuinely short-lived material: a token whose total
-    /// life is under a minute would otherwise be born unusable, and those are
-    /// exactly the credentials a callback presentation exists to serve.
-    pub fn usable_at(&self, now: SystemTime, acquired_at: SystemTime) -> bool {
-        let Some(expires_at) = self.expires_at else {
-            return true;
-        };
-        let expiry = UNIX_EPOCH + Duration::from_secs(expires_at);
-        let lifetime = expiry.duration_since(acquired_at).unwrap_or(Duration::ZERO);
-        let margin = SKEW_MARGIN.min(lifetime / 2);
-        expiry
-            .checked_sub(margin)
-            .is_some_and(|usable_until| now < usable_until)
-    }
-
-    /// Every secret string in this material, for the log redactor.
-    ///
-    /// Field values only: a file *path* is not a secret and redacting it would
-    /// mangle ordinary output. What is in the file is the file's problem, and
-    /// files are `0600` inside a sandbox that is deleted at run end.
-    pub fn secrets(&self) -> impl Iterator<Item = &str> {
-        self.fields.values().map(String::as_str)
-    }
-}
+/// Material and its skew margin are the presenter seam's types: a presenter
+/// plugin reads the same `Material` the store writes.
+pub use hplugin::credential::{Material, SKEW_MARGIN};
 
 /// A hit on the disk tier.
 ///
@@ -428,6 +355,7 @@ pub fn write_private_file(path: &Path, body: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn material(expires_in: Option<u64>, now: SystemTime) -> Material {
         Material {
