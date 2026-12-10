@@ -275,7 +275,17 @@ async fn run(
     credential: &str,
     force: bool,
 ) -> anyhow::Result<Option<Vec<Addr>>> {
-    let rs = engine.new_state();
+    run_in(engine, engine.new_state(), target, credential, force).await
+}
+
+/// [`run`] in `rs`, which it drains.
+async fn run_in(
+    engine: &Arc<Engine>,
+    rs: Arc<heph::engine::request_state::RequestState>,
+    target: &str,
+    credential: &str,
+    force: bool,
+) -> anyhow::Result<Option<Vec<Addr>>> {
     tokio::time::timeout(
         BOUND,
         Arc::clone(engine).result_addr(
@@ -411,11 +421,37 @@ async fn a_tool_under_a_fetch_skips_the_cache_it_unlocks() -> anyhow::Result<()>
 #[tokio::test]
 async fn a_cache_closure_cycle_is_reported_once() -> anyhow::Result<()> {
     let f = setup(r#"credentials = ["//auth:cache"],"#);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let rs = f.ws.engine.new_state_with_events(false, Some(tx));
     let (closure, log) =
-        capture_warnings(run(&f.ws.engine, "//app:all", "//auth:cache", false)).await;
+        capture_warnings(run_in(&f.ws.engine, rs, "//app:all", "//auth:cache", false)).await;
     assert_eq!(closure?, Some(Vec::new()), "a failed walk keeps no set");
     let path = "//auth:cache → //tools:cli → //tools:dep → //auth:cache";
     assert_eq!(log.matches(path).count(), 1, "{log}");
+    let mut disabled = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if let heph::engine::event::BuildEventKind::RemoteCacheDisabled {
+            cache,
+            credential,
+            phase,
+            reason,
+            remedy,
+        } = e.kind
+        {
+            disabled.push((cache, credential, phase.as_str(), reason, remedy));
+        }
+    }
+    assert_eq!(disabled.len(), 1, "one D28 event: {disabled:?}");
+    let (cache, credential, phase, reason, remedy) = &disabled[0];
+    assert_eq!(
+        (cache.as_str(), credential.as_str(), *phase),
+        ("shared", "//auth:cache", "closure")
+    );
+    assert!(reason.contains(path), "the event names the path: {reason}");
+    assert!(
+        remedy.is_empty(),
+        "signing in cannot fix a cycle: {remedy:?}"
+    );
     assert_eq!(lines(&f.counters.ran), 0);
     assert!(f.cache.seen().is_empty(), "{:?}", f.cache.seen());
     let skips =

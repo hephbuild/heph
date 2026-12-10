@@ -267,6 +267,7 @@ mod tests {
 
     fn ev(at: u64, kind: BuildEventKind) -> BuildEvent {
         BuildEvent {
+            fetch: None,
             at_unix_ms: at,
             kind,
         }
@@ -493,6 +494,7 @@ mod tests {
             stale_host_path: None,
         };
         t.apply(&BuildEvent {
+            fetch: None,
             at_unix_ms: 1,
             kind: BuildEventKind::LocalCacheMiss {
                 addr: "//a:r".into(),
@@ -508,6 +510,7 @@ mod tests {
             },
         ] {
             t.apply(&BuildEvent {
+                fetch: None,
                 at_unix_ms: 1,
                 kind,
             });
