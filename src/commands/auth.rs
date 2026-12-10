@@ -481,6 +481,11 @@ pub struct ExplainStep {
     /// The presenters of the presentation it uses, in call order, each with
     /// the kinds it accepts.
     presenters: Vec<ExplainPresenter>,
+    /// Where an `exec` source's program comes from; `None` for every other
+    /// kind. Rendered only: the label names the tools already, and a source
+    /// without them is shown as running from the host PATH (board E1).
+    #[serde(skip)]
+    program: Option<ProgramFrom>,
 }
 
 /// One presenter in [`ExplainStep::presenters`].
@@ -503,6 +508,30 @@ impl ExplainStep {
             Some(kind) => kind.clone(),
             None if self.yields_fields.is_empty() => "nothing".to_string(),
             None => format!("{} (no single kind)", self.yields_fields.join(", ")),
+        }
+    }
+}
+
+/// Where an `exec` source finds its program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgramFrom {
+    /// Whatever this host's PATH resolves: no tools, no runner.
+    HostPath,
+    /// Its runner's environment.
+    Runner,
+    /// Its tools, staged by the engine.
+    Tools,
+}
+
+impl ProgramFrom {
+    fn of(source: &SourceDecl) -> Option<Self> {
+        match &source.kind {
+            SourceKind::Exec { tools, .. } if !tools.is_empty() => Some(Self::Tools),
+            SourceKind::Exec {
+                runner: Some(_), ..
+            } => Some(Self::Runner),
+            SourceKind::Exec { .. } => Some(Self::HostPath),
+            _ => None,
         }
     }
 }
@@ -616,6 +645,7 @@ async fn explain_steps(
                             .collect(),
                     })
                     .collect(),
+                program: ProgramFrom::of(source),
             })
         })
         .collect()
@@ -633,17 +663,23 @@ fn render_explain(addr: &Addr, steps: &[ExplainStep]) -> anyhow::Result<String> 
     };
     line(format_args!("{addr}"))?;
     for s in steps {
+        // E1: an `exec` source without tools runs whatever this host's PATH
+        // resolves, and says so.
+        let source: std::borrow::Cow<'_, str> = match s.program {
+            Some(ProgramFrom::HostPath) => format!("{} from host PATH", s.source).into(),
+            _ => s.source.as_str().into(),
+        };
         match &s.skipped {
             None => line(format_args!(
                 "  {}. {:<24} applies here",
                 s.index + 1,
-                s.source
+                source
             ))?,
             Some(reason) => {
                 line(format_args!(
                     "  {}. {:<24} skipped: {reason}",
                     s.index + 1,
-                    s.source
+                    source
                 ))?;
                 line(format_args!("{:28}→ {}", "", s.hint))?;
             }
@@ -1470,6 +1506,7 @@ mod tests {
                     accepts: vec!["bearer".to_string()],
                     accepts_any: false,
                 }],
+                program: None,
             }],
         })?;
         output::check_keys(&LogoutRecord {
@@ -1675,6 +1712,74 @@ mod tests {
         Ok(())
     }
 
+    /// D13: a source with tools signs in with its tools. `login` builds and
+    /// stages them first, and argv[0] runs from the kept sandbox's `bin/`,
+    /// never from the host PATH (the CLI is on no PATH here).
+    #[tokio::test]
+    async fn login_builds_the_tools_first() -> anyhow::Result<()> {
+        const CLI: &str = "heph-auth-test-login-cli";
+        let root = hcore::fsutil::tempdir()?;
+        let marker = root.path().join("signed-in");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin)?;
+        let cli = bin.join(CLI);
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$1\" >> '{}'\necho '{{\"t\":\"tok\"}}'\n",
+                marker.display()
+            ),
+        )?;
+        std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        let source = Value::Map(
+            [
+                ("kind".to_string(), s("exec")),
+                ("run".to_string(), Value::List(vec![s(CLI)])),
+                (
+                    "fields".to_string(),
+                    Value::Map([("token".to_string(), s("t"))].into()),
+                ),
+                (
+                    "tools".to_string(),
+                    Value::List(vec![s(&format!("//@heph/fs:file@f=bin/{CLI}"))]),
+                ),
+                ("login".to_string(), Value::List(vec![s(CLI), s("login")])),
+            ]
+            .into(),
+        );
+        let engine = credential_engine(root.path(), vec![source])?;
+        let fetch = engine
+            .home
+            .join("auth")
+            .join("fetch")
+            .join(std::process::id().to_string());
+        run_login_with(Arc::clone(&engine), true).await?;
+
+        let ran = std::fs::read_to_string(&marker).context("the sign-in ran")?;
+        let (program, arg) = ran
+            .lines()
+            .find(|l| l.ends_with(" login"))
+            .and_then(|l| l.rsplit_once(' '))
+            .with_context(|| format!("no sign-in line in {ran:?}"))?;
+        assert_eq!(arg, "login");
+        let program = std::path::Path::new(program);
+        let sandbox = program
+            .parent()
+            .and_then(std::path::Path::parent)
+            .context("the CLI's sandbox")?;
+        assert_eq!(
+            program.strip_prefix(sandbox)?,
+            std::path::Path::new("bin").join(CLI),
+            "the sign-in ran the tool's CLI from the sandbox's bin/: {ran:?}"
+        );
+        assert_eq!(
+            sandbox.parent(),
+            Some(fetch.as_path()),
+            "the sandbox is this engine's kept fetch sandbox: {ran:?}"
+        );
+        Ok(())
+    }
+
     /// One credential listing the same sign-in on two stale sources runs it
     /// once.
     #[tokio::test]
@@ -1818,6 +1923,7 @@ mod tests {
                     accepts: vec!["bearer".to_string()],
                     accepts_any: false,
                 }],
+                program: None,
             },
             ExplainStep {
                 index: 1,
@@ -1833,6 +1939,7 @@ mod tests {
                     accepts: Vec::new(),
                     accepts_any: true,
                 }],
+                program: Some(ProgramFrom::HostPath),
             },
         ];
         // The lines it printed before the kinds keep their text and order; the
@@ -1844,7 +1951,7 @@ mod tests {
              → export TOKEN\n                            \
              yields bearer\n                            \
              presented by auth.template, which accepts bearer\n  \
-             2. exec(gh)                 applies here\n                            \
+             2. exec(gh) from host PATH  applies here\n                            \
              yields a kind known at acquire\n                            \
              presented by auth.template, which accepts any kind\n"
         );
@@ -1866,6 +1973,60 @@ mod tests {
              {\"index\":1,\"source\":\"exec(gh)\",\"chosen\":true,\"hint\":\"\",\
              \"yields_fields\":[],\"yields_at_acquire\":true,\
              \"presenters\":[{\"presenter\":\"auth.template\",\"accepts\":[],\"accepts_any\":true}]}]}\n"
+        );
+        Ok(())
+    }
+
+    /// Board E1: only an `exec` source with neither tools nor a runner is
+    /// explained as running from the host PATH; with tools the label names
+    /// them, and a runner owns its own PATH.
+    #[test]
+    fn explain_names_the_host_path_only_for_an_exec_source_without_tools() -> anyhow::Result<()> {
+        let exec = |extra: Vec<(&str, Value)>| -> anyhow::Result<SourceDecl> {
+            let mut m: std::collections::BTreeMap<String, Value> = [
+                ("kind".to_string(), s("exec")),
+                ("run".to_string(), Value::List(vec![s("aws")])),
+            ]
+            .into();
+            m.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
+            SourceDecl::parse(&Value::Map(m.into_iter().collect()))
+        };
+        let host = exec(vec![])?;
+        let local = exec(vec![("runner", s("local"))])?;
+        let tools = exec(vec![("tools", Value::List(vec![s("//tools:aws")]))])?;
+        let runner = exec(vec![("runner", s("//tools:devenv"))])?;
+        let env = SourceDecl::parse(&env_source("TOKEN"))?;
+        assert_eq!(ProgramFrom::of(&host), Some(ProgramFrom::HostPath));
+        assert_eq!(ProgramFrom::of(&local), Some(ProgramFrom::HostPath));
+        assert_eq!(ProgramFrom::of(&tools), Some(ProgramFrom::Tools));
+        assert_eq!(ProgramFrom::of(&runner), Some(ProgramFrom::Runner));
+        assert_eq!(ProgramFrom::of(&env), None);
+
+        let steps: Vec<ExplainStep> = [&host, &tools, &runner]
+            .into_iter()
+            .enumerate()
+            .map(|(index, src)| ExplainStep {
+                index,
+                source: src.label(),
+                chosen: index == 0,
+                skipped: (index > 0).then(|| "x".to_string()),
+                hint: "h".to_string(),
+                yields: None,
+                yields_fields: Vec::new(),
+                yields_at_acquire: true,
+                presenters: Vec::new(),
+                program: ProgramFrom::of(src),
+            })
+            .collect();
+        assert_eq!(
+            render_explain(&token(), &steps)?,
+            "//auth:token\n  \
+             1. exec(aws) from host PATH applies here\n                            \
+             yields a kind known at acquire\n  \
+             2. exec(aws from //tools:aws) skipped: x\n                            → h\n                            \
+             yields a kind known at acquire\n  \
+             3. exec(aws)                skipped: x\n                            → h\n                            \
+             yields a kind known at acquire\n"
         );
         Ok(())
     }

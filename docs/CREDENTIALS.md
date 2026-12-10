@@ -254,7 +254,7 @@ have, which is precisely the class of accident this feature exists to prevent.
 |---|---|---|---|
 | `env` | named variables are set | read them | — |
 | `file` | path exists | read raw, or pick fields out of JSON | — |
-| `exec` | program resolves (inside `runner`) | run argv with its `env`; parse stdout through a field map | a *list* of argvs, with the same `env` |
+| `exec` | program resolves (inside `runner`), or, with `tools`, every tool's def resolves | run argv with its `env`; parse stdout through a field map | a *list* of argvs, with the same `env` (and `tools`) |
 | `passthrough` | host paths exist | expose them in place | optional |
 | `oidc` | the named CI provider is detected | mint a token for `audience` | — |
 | *an address* | selected by `when` | build it, or delegate to it | delegates |
@@ -287,6 +287,54 @@ declaration's identity: it is never serialized, so it reaches no resolution key
 and setting it keeps the source's cached material. The in-sandbox refresh runs
 the same command under the same bound; `login`, which waits on a person, is not
 bounded by it.
+
+### `exec` with `tools`
+
+Without `tools`, an `exec` source runs whatever the host's `PATH` (or its
+runner's) resolves `run[0]` to, and `heph auth explain` says so: `exec(aws)
+from host PATH`. `tools` brings the CLI in as an ordinary target instead, so a
+fresh checkout signs in with the version the repository pins:
+
+```python
+heph.auth.exec(["aws", "configure", "export-credentials", "--format", "process"],
+    fields = {...},
+    tools  = ["//tools:aws"],          # an address, optionally `|output`
+)
+```
+
+- **The probe builds nothing.** It asks whether each tool's def resolves here;
+  a tool that does not skips the source, naming the address. Whether `run[0]`
+  is among the tool's files is checked when the source acquires.
+- **The first fetch builds the tools** (on the credential's behalf: the
+  edge is credential → tool, so a tool that needs the credential it serves is
+  a cycle, refused naming its path rather than hanging), stages their files
+  through the shared stage (`<home>/stage`, linked, never copied) and links
+  each file into one `bin/` directory; on a name two tools provide, the first
+  in `tools` order wins. This happens before the consumer's result lock and
+  outside the credential's own locks.
+- **`run[0]` resolves only inside the tools.** A bare name must match a file
+  in `bin/` byte for byte, on every platform (no case folding, no
+  normalization); a relative path with a `/` is refused, an absolute one must
+  lie inside the staged tools, a link that escapes them is refused, and a
+  file that is not executable is an acquire failure naming it. A host binary
+  of the same name is never run.
+- **`PATH` is the tools' `bin/` first**, then the acquire allowlist's `PATH`,
+  so whatever the CLI itself spawns finds its siblings first.
+- **The sandbox is kept** for the engine's life, at
+  `<home>/auth/fetch/<pid>/<credential>-<n>` (owner-only), holding the stage
+  entries it links: a refresh from inside a run (the helper callback) runs
+  the command there and resolves no tool, so it never waits on a result lock.
+  The engine removes it when it exits; the next engine to start removes any
+  a crashed one left behind. `heph tool gc` skips the stage entries it holds.
+- **`login` builds the tools first** and runs its argv the same way: argv[0]
+  resolved inside the tools, their `bin/` first on the user's `PATH`.
+- **The tools are part of the declaration**, so of the resolution key: adding
+  or changing an entry is another key. A source without `tools` keys exactly
+  as it did before the field existed. What the tools *contain* never reaches
+  the key, and a credential's tools never reach its consumers' def hash or
+  `hashin`: an upgraded CLI does not force a re-acquire.
+- **`tools` with a `runner` is refused** at parse: a runner owns its own
+  `PATH`. (`runner = "local"` is this host, not a runner, and is allowed.)
 
 `when` is a **fixed vocabulary** evaluated by heph, deliberately not an expression
 language: `ci`, `ci:<provider>`, `interactive`, `env:NAME`, `os:linux`,
@@ -967,7 +1015,7 @@ restores reproducibility, not access control.
 | Command | Does |
 |---|---|
 | `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin}` per credential (`expires_at`, `login` and `needs_plugin` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
-| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources}`, one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`); it exits 0 when nothing applies. |
+| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources}`, one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`); it exits 0 when nothing applies. |
 | `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper` | hidden. Speaks one callback dialect; parsed before the argument parser, since its argv and stdin belong to the calling tool. |

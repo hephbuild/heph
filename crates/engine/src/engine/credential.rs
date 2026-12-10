@@ -4004,6 +4004,43 @@ mod tests {
         }
     }
 
+    /// The unit half of `tools_do_not_move_the_resolution_key` (D8, E1): the
+    /// tools a source declares are part of the declaration, so adding or
+    /// changing them is another key; a source without tools keys byte for byte
+    /// as it did before `tools` existed, so its stored material survives the
+    /// upgrade. (What the tools *contain* never reaches the key: crates/e2e.)
+    #[test]
+    fn tools_do_not_move_the_resolution_key() {
+        let exec = |tools: &[&str]| SourceDecl {
+            kind: SourceKind::Exec {
+                run: vec!["aws".to_string()],
+                fields: BTreeMap::new(),
+                expires: None,
+                login: vec![],
+                runner: None,
+                tools: tools.iter().map(|t| (*t).to_string()).collect(),
+                env: BTreeMap::new(),
+                timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        };
+        let root = Path::new("/ws");
+        let key = |tools: &[&str]| source_config_key(&exec(tools), root).expect("key");
+        let plain = key(&[]);
+        assert_eq!(
+            plain,
+            r#"{"kind":{"Exec":{"run":["aws"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":null,"hint":null}"#,
+            "a source without tools keys as before `tools` existed"
+        );
+        let with = key(&["//tools:aws"]);
+        assert_ne!(plain, with, "adding tools is another key");
+        assert_ne!(with, key(&["//tools:aws2"]), "another tool, another key");
+        assert_eq!(with, key(&["//tools:aws"]), "the same tools, the same key");
+    }
+
     #[test]
     fn an_env_variable_becomes_a_lowercase_field() {
         assert_eq!(env_field_name("GITHUB_TOKEN"), "github_token");
