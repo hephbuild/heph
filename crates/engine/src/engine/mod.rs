@@ -87,6 +87,7 @@ mod not_found;
 pub use not_found::MissingTarget;
 mod packages;
 mod remote_cache;
+mod remote_cache_credential;
 mod states;
 pub use states::{PackageStates, StatesOptions};
 mod remote_cache_latency;
