@@ -1897,6 +1897,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "attach",
+ "base64 0.22.1",
  "borsh",
  "builtins",
  "chrono",
