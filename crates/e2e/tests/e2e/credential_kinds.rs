@@ -340,3 +340,38 @@ async fn kind_errors_carry_no_material() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `//auth:c` over a command printing a bare token, presented as `${token}`,
+/// with `kind` passed to the source as written (empty for none).
+fn raw_stdout_workspace(kind: &str) -> Workspace {
+    workspace(&format!(
+        r#"
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf raw-tok-1"]{kind})],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#
+    ))
+}
+
+/// D4: a raw stdout declared `kind = "bearer"` is the token: the bearer
+/// presentation's check passes at parse, and the consumer is handed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declared_kind_makes_a_raw_stdout_a_bearer() -> anyhow::Result<()> {
+    let ws = raw_stdout_workspace(r#", kind = "bearer""#);
+    let out = crate::common::artifact_string(&*ws.run(USE).await?);
+    assert_eq!(out, "raw-tok-1");
+    Ok(())
+}
+
+/// D4: the same source with no declared kind is still typed from its
+/// fields: it yields `value`, which the presentation does not read, and is
+/// refused at parse, before it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undeclared_raw_stdout_is_still_refused_at_parse() -> anyhow::Result<()> {
+    let ws = raw_stdout_workspace("");
+    let (_, kind) = refused_def(&ws).await?;
+    assert_eq!((kind.index, kind.label.as_str()), (1, "exec(sh)"));
+    assert_eq!(kind.yields, Yield::Fields(["value".to_owned()].into()));
+    assert_eq!(missing(&kind), ["token"]);
+    Ok(())
+}

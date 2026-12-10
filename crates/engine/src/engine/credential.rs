@@ -4568,6 +4568,8 @@ mod tests {
                 tools: vec![],
                 env,
                 timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             when: None,
             credentials: vec![],
@@ -4588,6 +4590,7 @@ mod tests {
             SourceDecl {
                 kind: SourceKind::Env {
                     names: vec!["TOKEN".to_string()],
+                    yields: None,
                 },
                 when: None,
                 credentials: vec![],
@@ -4622,6 +4625,8 @@ mod tests {
                 tools: tools.iter().map(|t| (*t).to_string()).collect(),
                 env: BTreeMap::new(),
                 timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
+                yields: None,
+                ttl: None,
             },
             when: None,
             credentials: vec![],
