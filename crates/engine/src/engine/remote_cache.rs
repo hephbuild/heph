@@ -2356,8 +2356,10 @@ impl Engine {
         // synchronous (and not `Send`), so it must not run on a runtime worker.
         hcore::blocking::run(move || {
             use std::io::Write;
+            // Unstamped: the entry was not built here, so it has no local age
+            // (`max_age_local` reads it as expired, D27).
             let mut w = local_cache
-                .writer(&addr_owned, &hashin_owned, MANIFEST_CURRENT)
+                .mirror_writer(&addr_owned, &hashin_owned, MANIFEST_CURRENT)
                 .context("open local writer for remote manifest")?;
             w.write_all(&bytes).context("write remote manifest")?;
             w.commit().context("commit remote manifest")?;
