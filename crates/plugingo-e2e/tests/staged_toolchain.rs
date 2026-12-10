@@ -217,17 +217,19 @@ async fn staged_tree_go_reports_its_goroot() -> anyhow::Result<()> {
     let os = workspace(false)?;
     assert_goroot_agrees(&os, &goroot, "OS sandbox").await?;
 
-    // FUSE is not on every host CI has (no macFUSE on a macOS runner). The OS
-    // workspace above was built from the same builder, so a build that fails
-    // here failed on the mount.
+    // FUSE is not on every host CI has (no macFUSE on a macOS runner), which
+    // is the one skip. Where the support check says it is there, a workspace
+    // that fails to build is a failure: skipping it would let the FUSE leg go
+    // untested while reading as a pass.
     match heph::sandboxfuse::support_check() {
         heph::sandboxfuse::FuseSupport::Unavailable(reason) => {
             eprintln!("skipping the FUSE leg: {reason}");
         }
-        heph::sandboxfuse::FuseSupport::Available => match workspace(true) {
-            Ok(fuse) => assert_goroot_agrees(&fuse, &goroot, "FUSE").await?,
-            Err(e) => eprintln!("skipping the FUSE leg: the mount failed: {e:#}"),
-        },
+        heph::sandboxfuse::FuseSupport::Available => {
+            let fuse = workspace(true)
+                .context("FUSE is available, but the FUSE workspace failed to build")?;
+            assert_goroot_agrees(&fuse, &goroot, "FUSE").await?;
+        }
     }
     Ok(())
 }
