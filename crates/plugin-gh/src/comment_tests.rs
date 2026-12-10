@@ -286,19 +286,90 @@ fn creates_a_comment_then_patches_the_same_id() {
         .iter()
         .filter(|r| r.method == "POST" || r.method == "PATCH")
         .collect();
-    assert_eq!(writes.len(), 2, "one create then one edit: {reqs:#?}");
-    assert_eq!(writes[0].method, "POST");
-    assert_eq!(writes[1].method, "PATCH");
-    assert!(
-        writes[1].path.contains("/comments/4242"),
-        "the id returned by the POST is reused, not a second comment: {}",
-        writes[1].path
+    let methods: Vec<&str> = writes.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(
+        methods,
+        ["POST", "PATCH", "PATCH"],
+        "one create, then an edit per sync: {reqs:#?}"
     );
+    for w in &writes[1..] {
+        assert!(
+            w.path.contains("/comments/4242"),
+            "the id returned by the POST is reused, not a second comment: {}",
+            w.path
+        );
+    }
     assert!(
-        writes[1].body.contains("second"),
-        "latest content written: {}",
+        writes[1].body.contains("first"),
+        "the first sync's status follows the create at once: {}",
         writes[1].body
     );
+    assert!(
+        writes[2].body.contains("second"),
+        "latest content written: {}",
+        writes[2].body
+    );
+}
+
+#[test]
+fn a_comment_is_created_with_the_placeholder_not_a_partial_status() {
+    // GitHub notifies (and emails) on creation only, with the body the comment
+    // was created with. Created with the first render, every notification was
+    // a status from a few seconds into the build.
+    let gh = FakeGitHub::start(create_flow());
+    let c = CommentClient::new(config(&gh.url, "sec", "1-1"));
+
+    c.sync(|| "⏳ 3 of 20000 targets".to_string(), None);
+
+    let reqs = gh.requests();
+    let create = reqs
+        .iter()
+        .find(|r| r.method == "POST")
+        .expect("a comment was created");
+    assert_eq!(
+        create.body,
+        format!("<!-- heph-gha:test -->\n{PLACEHOLDER}"),
+        "created with the marker (so it is found again) and the placeholder only"
+    );
+    assert_eq!(parse_groups(&create.body), Groups::default());
+    assert!(
+        gh.last_written_body()
+            .is_some_and(|b| b.contains("3 of 20000 targets")),
+        "the status is PATCHed in: {reqs:#?}"
+    );
+}
+
+#[test]
+fn a_failed_first_edit_edits_the_created_comment_next_time() {
+    // The placeholder was created but the PATCH after it failed: the next sync
+    // must edit that comment, not create a second one.
+    let gh = FakeGitHub::start(vec![
+        ("200 OK", "[]".to_string()),
+        ("201 Created", serde_json::json!({"id": 4242}).to_string()),
+        ("500 Internal Server Error", "{}".to_string()),
+        ("200 OK", "{}".to_string()),
+    ]);
+    let c = CommentClient::new(config(&gh.url, "sec", "1-1"));
+
+    c.sync(|| "first".to_string(), None);
+    c.sync(|| "second".to_string(), None);
+
+    let reqs = gh.requests();
+    let calls: Vec<(&str, &str)> = reqs
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("GET", "/repos/o/r/issues/7/comments?per_page=100&page=1"),
+            ("POST", "/repos/o/r/issues/7/comments"),
+            ("PATCH", "/repos/o/r/issues/comments/4242"),
+            ("GET", "/repos/o/r/issues/comments/4242"),
+            ("PATCH", "/repos/o/r/issues/comments/4242"),
+        ],
+    );
+    assert!(gh.last_written_body().is_some_and(|b| b.contains("second")));
 }
 
 #[test]
@@ -851,10 +922,10 @@ fn a_failed_build_s_last_comment_is_final() {
         },
     ));
     // Both live writes — the live thread's first tick and the failure's flush,
-    // in either order: list + create, then re-read + edit — land before the
-    // close, so the close is a write to a loaded comment.
-    eventually(|| gh.hits() >= 4);
-    assert_eq!(gh.hits(), 4, "{:#?}", gh.requests());
+    // in either order: list + create + edit, then re-read + edit — land
+    // before the close, so the close is a write to a loaded comment.
+    eventually(|| gh.hits() >= 5);
+    assert_eq!(gh.hits(), 5, "{:#?}", gh.requests());
     hook.on_close();
     let body = gh.last_written_body().expect("the comment was written");
     assert!(body.contains("//a:broken"), "{body}");
@@ -866,7 +937,7 @@ fn a_failed_build_s_last_comment_is_final() {
     let close: Vec<(String, String)> = gh
         .requests()
         .into_iter()
-        .skip(4)
+        .skip(5)
         .map(|r| (r.method, r.path))
         .collect();
     assert_eq!(
