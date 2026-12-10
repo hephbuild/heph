@@ -218,7 +218,8 @@ makes runs with `GOENV=off`: a `GOFLAGS` in your shell or a `go env -w` file und
 ### When it goes wrong
 
 The probe is an ordinary target, `//@heph/go/probe:goroot@tool=<toolchain>,runner=<runner|local>`.
-`heph query` lists it, and `heph run` on it shows the GOROOT and `GOVERSION` a
+`heph query` does not list it (only the targets that read it name it), but it is
+addressable: `heph run` on that address shows the GOROOT and `GOVERSION` a
 launcher resolved. It is built only when a Go action actually runs, so a fully
 cached build touches neither the probe nor the toolchain. The host toolchain's
 launcher records its version on a line `# heph-goversion: <GOVERSION>`.
@@ -226,5 +227,49 @@ launcher records its version on a line `# heph-goversion: <GOVERSION>`.
 A contract error names the toolchain address, the shape it was read as, why
 ("declares `support_files`, so it is read as a GOROOT tree"), and the fix ("drop
 `support_files` to make it a launcher, or put `go` at `<GOROOT>/bin/go` beside
-`pkg/tool`"). A failed probe names the probe address, the toolchain, the shape and
-`go env`'s stderr.
+`pkg/tool`"). A failed probe names the probe address, the toolchain, the shape,
+the runner and `go env`'s stderr.
+
+`std:install` runs the `go` on its `PATH`, which must be the toolchain's own `go`
+file. A toolchain with no output named `go` fails there with "no staged go is on
+PATH" and the path `PATH` found instead, rather than running a host `go` later on
+`PATH`. The same holds for a race build's `cctool`, whose compiler must be an output
+named `cc`.
+
+To see which GOROOT a build used and why a probe ran, turn on the toolchain's debug
+events:
+
+```sh
+HEPH_LOG=info,plugin_go::plugingo::toolchain=debug heph run //app:build
+```
+
+`go toolchain resolved` is logged once per toolchain a Go action reads, with the
+`toolchain`, its `shape`, the `goroot` and its `source` (`tree`, path arithmetic,
+or `probe target`, the probe's record). `go toolchain probe ran` is logged when a probe or the
+host toolchain runs, with the `reason` (`probe_cache_miss`, or `per_request_host`
+for the uncached host toolchain) and, under `gotool: "host"`, the `regime`. A cached
+build logs neither.
+
+Under `gotool: "host"`, a re-keyed build is a changed launcher or probe record: a
+moved or upgraded host Go, or a changed runner fingerprint. A target-mode launcher
+whose host Go moved keeps its cached GOROOT (see [Host mode](#host-mode)); `heph
+run` its probe address to probe it again.
+
+### Upgrading
+
+- **`GOFLAGS` no longer applies**, from the environment or a `go env -w` file, and
+  every Go invocation runs with `GOENV=off`. Nothing warns. Set build tags with a
+  variant's `tags` instead of `GOFLAGS=-tags=…`; `GOFLAGS=-mod=vendor` has no
+  equivalent, since heph fetches modules itself. Other `go env -w` settings stop
+  applying too, except the module-source variables listed in
+  [What heph passes to `go`](#what-heph-passes-to-go) (`GOPROXY`, `GOPRIVATE`, …),
+  which heph still reads from that file for fetches.
+- **Hand-written Go action targets** (`target(driver = "go.compile")`, and likewise
+  `go.golist`, `go.link`, `go.download`) are not supported with a launcher
+  toolchain (`gotool: "host"` or a launcher target): only the targets the Go
+  provider generates read the probe, and one that reads none fails saying so.
+- **The pinned toolchain's outputs changed.** `//@heph/go/toolchain/<version>:go`
+  used to be one directory output. It is now the `go` and `gofmt` output groups
+  (`go/bin/go`, `go/bin/gofmt`) plus `support_files` holding the rest of the GOROOT. A
+  target that took its directory as a dep must take it as a tool, or name the
+  file it needs.
