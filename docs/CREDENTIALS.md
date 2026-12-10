@@ -471,7 +471,10 @@ when it holds usable material from the source the host chose, else what was
 presented to the target, else a **refresh** from that source and **only that
 source**, run by the host in its own environment, one at a time per credential.
 If that source no longer applies, heph says so rather than quietly acquiring
-something else. Reading the cell never waits on another frame's fetch, so valid
+something else. Otherwise a refresh is that source's acquire: under the same
+key, the credentials the source needs folded in, so it reads and writes the
+store entry the first acquire did, and with the declaration's `ttl` for
+material that reports no expiry. Reading the cell never waits on another frame's fetch, so valid
 material is served while a fetch runs. The presenter that owns the dialect
 renders the answer and matches the request (the git host, the Docker registry)
 against the declaration.
