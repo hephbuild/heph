@@ -2192,6 +2192,15 @@ impl ProviderInner {
             && toolchain::version_from_pkg(addr.package.as_str())
                 == Some(toolchain::ToolchainPkg::Host)
         {
+            // One host toolchain per runner, and the runner comes from the
+            // plugin: an arg would name a second target with the same spec.
+            if !addr.args.is_empty() {
+                return Err(GetError::Other(anyhow::anyhow!(
+                    "{} takes no args: the host Go toolchain is {}",
+                    addr.format(),
+                    toolchain::host_toolchain_addr().format()
+                )));
+            }
             let spec = host_toolchain::build_spec(addr.clone(), &current_goos(), &current_goarch());
             return Ok(GetResponse::new(spec));
         }
@@ -6634,6 +6643,36 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             Some(&Value::String("//tools/devenv:runner".to_string()))
         );
         assert!(resp.target_spec.labels.iter().any(|l| l == "go-toolchain"));
+    }
+
+    /// The host toolchain has one address: args would name a second target
+    /// with the same spec, so they are refused, naming the address to use.
+    #[tokio::test]
+    async fn host_toolchain_target_refuses_args() {
+        let p = Provider::with_config(
+            std::path::PathBuf::from("/ws"),
+            Config {
+                go_version: toolchain::HOST.to_string(),
+                ..Default::default()
+            },
+            tokio::runtime::Handle::current(),
+        )
+        .expect("provider");
+        let host = toolchain::host_toolchain_addr();
+        let with_args = Addr::new(
+            host.package.clone(),
+            host.name.clone(),
+            [("os".to_string(), "linux".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let err = match provider_get(&p, with_args.clone()).await {
+            Ok(_) => panic!("{} resolved", with_args.format()),
+            Err(GetError::Other(e)) => format!("{e:#}"),
+            Err(e) => panic!("{e:?}"),
+        };
+        assert!(err.contains("takes no args"), "{err}");
+        assert!(err.contains(&host.format()), "{err}");
     }
 
     /// D29: the probe is served from its address alone, and keeps the
