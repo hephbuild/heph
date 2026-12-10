@@ -180,6 +180,11 @@ message ManagedRunInput {
   // Where this input was unpacked on the shared filesystem.
   string unpack_root = 6;
   // List file for Dep inputs (absent for Support inputs). Never present-empty.
+  // One absolute path per line, each a file, a relative symlink of the
+  // artifact's, or, for a read-only input, an absolute staging symlink into the
+  // host's stage that may stand for a whole subtree. A line can also be a real
+  // directory: a subtree link a later input split to merge its own entries in.
+  // Every input of one origin shares the file.
   string list_path = 7;
   // The artifact's hashout: the value the consumer's hashin folded in for it.
   // Absent when the host could not read one (or the artifact has none); an old

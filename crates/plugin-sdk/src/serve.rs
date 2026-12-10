@@ -42,7 +42,7 @@ use stabby::vec::Vec as SVec;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1847,12 +1847,7 @@ impl RunStart {
             sandbox_dir: path(req.sandbox_dir, "ManagedRunRequest.sandbox_dir")?,
             sandbox_ws_dir: path(req.sandbox_ws_dir, "ManagedRunRequest.sandbox_ws_dir")?,
             sandbox_pkg_dir: path(req.sandbox_pkg_dir, "ManagedRunRequest.sandbox_pkg_dir")?,
-            inputs: req
-                .inputs
-                .into_iter()
-                .map(managed_input_from_pb)
-                .collect::<Result<_>>()
-                .context("decoding the run's inputs")?,
+            inputs: managed_inputs_from_pb(req.inputs).context("decoding the run's inputs")?,
             // Fallible and never lossy: a credential dropped here would leave the
             // target with no identity, which fails much later somewhere else — or
             // succeeds against whatever ambient identity the host happened to have.
@@ -1952,11 +1947,51 @@ async fn run_once(
     }
 }
 
+/// One managed input decoded on its own, as if no other input shared its list.
+#[cfg(test)]
+fn managed_input_from_pb(mi: pb::ManagedRunInput) -> Result<ManagedRunInput> {
+    managed_input_sharing(mi, None)
+}
+
+/// A run's managed inputs, decoded. Inputs that name one list file (every
+/// input of one origin does) see the same entries: each one's content
+/// attributes staging links by the hashouts of all of them
+/// ([`DiskInputContent::list_hashouts`]).
+fn managed_inputs_from_pb(inputs: Vec<pb::ManagedRunInput>) -> Result<Vec<ManagedRunInput>> {
+    let mut by_list: HashMap<&str, Vec<String>> = HashMap::new();
+    for mi in &inputs {
+        if let (Some(list), Some(hashout)) = (mi.list_path.as_deref(), mi.hashout.as_deref())
+            && !hashout.is_empty()
+        {
+            by_list.entry(list).or_default().push(hashout.to_string());
+        }
+    }
+    let by_list: HashMap<String, Arc<[String]>> = by_list
+        .into_iter()
+        .map(|(list, hashouts)| (list.to_string(), hashouts.into()))
+        .collect();
+    inputs
+        .into_iter()
+        .map(|mi| {
+            let shared = mi
+                .list_path
+                .as_deref()
+                .and_then(|list| by_list.get(list))
+                .cloned();
+            managed_input_sharing(mi, shared)
+        })
+        .collect()
+}
+
 /// A managed run input, decoded. `type`, `source_addr` and `unpack_root` are
 /// required; an absent `list_path` is a Support input (which has none) and an
 /// absent `hashout` is one the host could not read — the in-process content
-/// reports that as `""`, as it always has.
-fn managed_input_from_pb(mi: pb::ManagedRunInput) -> Result<ManagedRunInput> {
+/// reports that as `""`, as it always has. `list_hashouts` are those of every
+/// input of its list file, its own included (`None`: its own only).
+fn managed_input_sharing(
+    mi: pb::ManagedRunInput,
+    list_hashouts: Option<Arc<[String]>>,
+) -> Result<ManagedRunInput> {
     let ty = match convert::required_enum(mi.r#type, "ManagedRunInput.type")? {
         pb::InputArtifactType::Dep => inputartifact::Type::Dep,
         pb::InputArtifactType::Support => inputartifact::Type::Support,
@@ -1967,6 +2002,14 @@ fn managed_input_from_pb(mi: pb::ManagedRunInput) -> Result<ManagedRunInput> {
     let unpack_root = PathBuf::from(required(mi.unpack_root, "ManagedRunInput.unpack_root")?);
     let list_path = absent_not_empty(mi.list_path, "ManagedRunInput.list_path")?.map(PathBuf::from);
     let origin_id = mi.origin_id.unwrap_or_default();
+    let hashout = absent_not_empty(mi.hashout, "ManagedRunInput.hashout")?.unwrap_or_default();
+    let list_hashouts = list_hashouts.unwrap_or_else(|| {
+        if hashout.is_empty() {
+            Arc::from([])
+        } else {
+            Arc::from([hashout.clone()])
+        }
+    });
     let input = RunInput {
         artifact: inputartifact::InputArtifact {
             r#type: ty,
@@ -1978,8 +2021,8 @@ fn managed_input_from_pb(mi: pb::ManagedRunInput) -> Result<ManagedRunInput> {
             content: Arc::new(DiskInputContent {
                 unpack_root: unpack_root.clone(),
                 list_path: list_path.clone(),
-                hashout: absent_not_empty(mi.hashout, "ManagedRunInput.hashout")?
-                    .unwrap_or_default(),
+                hashout,
+                list_hashouts,
             }),
         },
         origin_id,
@@ -1995,63 +2038,208 @@ fn managed_input_from_pb(mi: pb::ManagedRunInput) -> Result<ManagedRunInput> {
 }
 
 /// [`Content`] for a managed run input, backed by the files the host already
-/// materialized onto the shared filesystem under `unpack_root`. `list_path` (Dep
-/// inputs) names the exact absolute paths of this input's files; without it
-/// (Support inputs) the whole `unpack_root` tree is walked. `walk` reads those
-/// files from disk; `reader` re-tars them (artifacts are tar by convention).
+/// materialized onto the shared filesystem under `unpack_root`: `walk` reads
+/// them from disk, `reader` re-tars them (artifacts are tar by convention).
+///
+/// `list_path` (Dep inputs) names this input's paths. A line is one of:
+/// - a file, or one of the artifact's own symlinks (always relative);
+/// - a **staging link**: an absolute symlink into the host's read-only stage
+///   (`hdriver_support::stage`), for one file or for a whole subtree (an
+///   unfiltered read-only input is linked as `<root>/bin`, not file by file);
+/// - a real directory: a subtree link that a later input exploded to merge its
+///   own entries in, so it holds both inputs' staging links.
+///
+/// Without a list (Support inputs) the whole `unpack_root` is walked.
+///
+/// Entries are the artifact's, as the in-process content reports them: a
+/// staging link is never itself an entry (a subtree link stands for the files
+/// under it, a file link for the file), and inside a directory other inputs
+/// share, only links into the stage entries of this list's inputs count
+/// ([`hdriver_support::stage::is_staged_from`]).
+///
+/// The unit is the list, not the artifact. Every input of one origin shares
+/// one list (a group's outputs, a multi-output tool's), so each of them sees
+/// all of them: the list cannot say which line is whose, and a directory one
+/// of them exploded is read the same way so the answer does not depend on
+/// which output asks or in which order they were staged. That matches the
+/// FUSE runner, whose list holds every file of the origin; in-process, each
+/// input is its own artifact.
 struct DiskInputContent {
     unpack_root: PathBuf,
     list_path: Option<PathBuf>,
     /// As the host sent it. Not recomputed from the files here: that would hash
     /// the unpacked bytes, not the artifact the consumer's hashin folded in.
     hashout: String,
+    /// The hashouts of every input that shares `list_path`, this one's
+    /// included (only this one's for a Support input): whose staging links
+    /// count inside an exploded directory.
+    list_hashouts: Arc<[String]>,
+}
+
+/// One entry of a [`DiskInputContent`]: `path` where the sandbox shows it,
+/// `source` what to read it from. They differ for a staging link, whose
+/// `source` is the staged file it points at.
+struct DiskEntry {
+    path: PathBuf,
+    source: PathBuf,
+}
+
+/// What a directory walk of [`DiskInputContent::descend`] keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Under {
+    /// Inside a stage entry: all of it is the artifact's, symlinks included.
+    Staged,
+    /// A directory a later input exploded: only this list's staging links.
+    Exploded,
+    /// A Support input's `unpack_root`: files, the artifact's own symlinks, and
+    /// this input's staging links. A missing root is an empty input. Every real
+    /// file there is taken as the input's, as before staging existed: the root
+    /// is the input's own unless the host shares it, and then a copied input's
+    /// files cannot be told apart from another's.
+    Root,
 }
 
 impl DiskInputContent {
-    /// Absolute paths of this input's materialized files.
-    fn files(&self) -> Result<Vec<PathBuf>> {
+    /// This input's entries, sorted by path, each once. Lines repeat (an
+    /// identical file two inputs placed, outputs of one origin sharing a list)
+    /// and directory order is the filesystem's, so the sort is what makes the
+    /// answer the same on every host.
+    fn entries(&self) -> Result<Vec<DiskEntry>> {
+        let mut out = Vec::new();
         if let Some(lp) = &self.list_path {
             let data = std::fs::read_to_string(lp)
                 .with_context(|| format!("read input list file {}", lp.display()))?;
-            return Ok(data
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
-                .collect());
+            for line in data.lines().filter(|l| !l.is_empty()) {
+                self.listed(PathBuf::from(line), &mut out)?;
+            }
+        } else {
+            self.descend(
+                self.unpack_root.clone(),
+                self.unpack_root.clone(),
+                Under::Root,
+                &mut out,
+            )?;
         }
-        // Support inputs carry no list file; walk the materialized tree.
-        let mut out = Vec::new();
-        let mut stack = vec![self.unpack_root.clone()];
-        while let Some(dir) = stack.pop() {
-            let rd = match std::fs::read_dir(&dir) {
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out.dedup_by(|a, b| a.path == b.path);
+        Ok(out)
+    }
+
+    /// The entries one list line stands for.
+    fn listed(&self, path: PathBuf, out: &mut Vec<DiskEntry>) -> Result<()> {
+        let md = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("stat listed input path {}", path.display()))?;
+        if md.file_type().is_symlink() {
+            let target = std::fs::read_link(&path)
+                .with_context(|| format!("readlink {}", path.display()))?;
+            if target.is_absolute() {
+                // The host listed it for this list's inputs, so it is theirs
+                // even when another input with the identical file placed the
+                // link (it then points into that input's stage entry).
+                return self.through_link(path, target, out);
+            }
+        } else if md.is_dir() {
+            anyhow::ensure!(
+                !self.list_hashouts.is_empty(),
+                "listed input path {} is a directory, and the input has no hashout \
+                 to tell its own entries there from another input's",
+                path.display()
+            );
+            return self.descend(path.clone(), path, Under::Exploded, out);
+        }
+        out.push(DiskEntry {
+            source: path.clone(),
+            path,
+        });
+        Ok(())
+    }
+
+    /// The entries a staging link at `path` to `target` stands for.
+    fn through_link(&self, path: PathBuf, target: PathBuf, out: &mut Vec<DiskEntry>) -> Result<()> {
+        let md = std::fs::symlink_metadata(&target).with_context(|| {
+            format!(
+                "stat staged {} (linked at {})",
+                target.display(),
+                path.display()
+            )
+        })?;
+        if md.is_dir() {
+            return self.descend(path, target, Under::Staged, out);
+        }
+        out.push(DiskEntry {
+            path,
+            source: target,
+        });
+        Ok(())
+    }
+
+    /// Walk the directory at `source`, which the sandbox shows at `path`.
+    fn descend(
+        &self,
+        path: PathBuf,
+        source: PathBuf,
+        under: Under,
+        out: &mut Vec<DiskEntry>,
+    ) -> Result<()> {
+        let mut stack = vec![(path, source)];
+        while let Some((dir, src_dir)) = stack.pop() {
+            let rd = match std::fs::read_dir(&src_dir) {
                 Ok(rd) => rd,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if under == Under::Root && e.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
                 Err(e) => {
-                    return Err(e).with_context(|| format!("read dir {}", dir.display()));
+                    return Err(e).with_context(|| format!("read dir {}", src_dir.display()));
                 }
             };
             for entry in rd {
-                let entry = entry?;
-                let ft = entry.file_type()?;
+                let entry =
+                    entry.with_context(|| format!("read entry under {}", src_dir.display()))?;
+                let source = entry.path();
+                let ft = entry
+                    .file_type()
+                    .with_context(|| format!("file type of {}", source.display()))?;
+                let path = dir.join(entry.file_name());
                 if ft.is_dir() {
-                    stack.push(entry.path());
-                } else {
-                    out.push(entry.path());
+                    stack.push((path, source));
+                    continue;
+                }
+                if ft.is_symlink() && under != Under::Staged {
+                    let target = std::fs::read_link(&source)
+                        .with_context(|| format!("readlink {}", source.display()))?;
+                    if target.is_absolute() {
+                        let own = path.strip_prefix(&self.unpack_root).is_ok_and(|rel| {
+                            self.list_hashouts
+                                .iter()
+                                .any(|h| hdriver_support::stage::is_staged_from(&target, h, rel))
+                        });
+                        if own {
+                            self.through_link(path, target, out)?;
+                        }
+                        continue;
+                    }
+                }
+                if under != Under::Exploded {
+                    out.push(DiskEntry { path, source });
                 }
             }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// `path` relative to `unpack_root`, as the artifact names it.
+    fn rel<'p>(&self, path: &'p Path) -> &'p Path {
+        path.strip_prefix(&self.unpack_root).unwrap_or(path)
     }
 }
 
 impl Content for DiskInputContent {
     fn reader(&self) -> Result<Box<dyn Read>> {
         let mut packer = TarPacker::new();
-        for abs in self.files()? {
-            let rel = abs.strip_prefix(&self.unpack_root).unwrap_or(&abs);
+        for e in self.entries()? {
             packer.create_file(
-                abs.to_string_lossy().into_owned(),
-                rel.to_string_lossy().into_owned(),
+                e.source.to_string_lossy().into_owned(),
+                self.rel(&e.path).to_string_lossy().into_owned(),
             );
         }
         let mut buf = Vec::new();
@@ -2062,14 +2250,14 @@ impl Content for DiskInputContent {
     }
 
     fn walk(&self) -> Result<Box<dyn Iterator<Item = Result<WalkEntry>> + '_>> {
-        let root = self.unpack_root.clone();
-        let iter = self.files()?.into_iter().map(move |abs| {
-            let rel = abs.strip_prefix(&root).unwrap_or(&abs).to_path_buf();
-            let meta = std::fs::symlink_metadata(&abs)
-                .with_context(|| format!("stat input file {}", abs.display()))?;
+        let iter = self.entries()?.into_iter().map(move |e| {
+            let rel = self.rel(&e.path).to_path_buf();
+            let src = &e.source;
+            let meta = std::fs::symlink_metadata(src)
+                .with_context(|| format!("stat input file {}", src.display()))?;
             if meta.file_type().is_symlink() {
-                let target = std::fs::read_link(&abs)
-                    .with_context(|| format!("readlink {}", abs.display()))?;
+                let target = std::fs::read_link(src)
+                    .with_context(|| format!("readlink {}", src.display()))?;
                 return Ok(WalkEntry {
                     path: rel,
                     kind: WalkEntryKind::Symlink { target },
@@ -2086,21 +2274,27 @@ impl Content for DiskInputContent {
                     false
                 }
             };
-            let f = std::fs::File::open(&abs).with_context(|| format!("open {}", abs.display()))?;
-            let size = f
-                .metadata()
-                .with_context(|| format!("stat {}", abs.display()))?
-                .len();
+            let f = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
             Ok(WalkEntry {
                 path: rel,
                 kind: WalkEntryKind::File {
                     data: Box::new(f),
                     x,
-                    size,
+                    size: meta.len(),
                 },
             })
         });
         Ok(Box::new(iter))
+    }
+
+    /// Names only: no file is opened or read, unlike the default through `walk`
+    /// (a staged Go SDK is ~11k files, and plugin-go only matches a name).
+    fn entry_paths(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .entries()?
+            .into_iter()
+            .map(|e| self.rel(&e.path).to_path_buf())
+            .collect())
     }
 
     fn hashout(&self) -> Result<String> {
@@ -2442,11 +2636,7 @@ mod tests {
             writeln!(f, "{}", root.join("sub/b.txt").display()).expect("w");
         }
 
-        let content = DiskInputContent {
-            unpack_root: root.clone(),
-            list_path: Some(list),
-            hashout: String::new(),
-        };
+        let content = disk_content(&root, Some(&list), &[]);
 
         // walk(): exactly the listed files, with their bytes, relative to root.
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
@@ -2484,6 +2674,386 @@ mod tests {
         assert_eq!(entries.get("a.txt").map(String::as_str), Some("alpha"));
         assert_eq!(entries.get("sub/b.txt").map(String::as_str), Some("beta"));
         assert!(!entries.contains_key("other.txt"));
+    }
+
+    /// A tar artifact held in memory, keyed for staging by `hash`.
+    struct TarBytes {
+        bytes: Vec<u8>,
+        hash: String,
+    }
+
+    impl Content for TarBytes {
+        fn reader(&self) -> Result<Box<dyn Read>> {
+            Ok(Box::new(std::io::Cursor::new(self.bytes.clone())))
+        }
+        fn walk(&self) -> Result<Box<dyn Iterator<Item = Result<WalkEntry>> + '_>> {
+            Ok(Box::new(hcore::hartifactcontent::tar::TarWalker::new(
+                self.reader()?,
+            )?))
+        }
+        fn hashout(&self) -> Result<String> {
+            Ok(self.hash.clone())
+        }
+    }
+
+    /// One file of a [`tar_artifact`]: its path, and what it is.
+    enum Member {
+        File(&'static str, &'static str, bool),
+        /// A relative symlink to `target`.
+        Link(&'static str, &'static str),
+    }
+
+    /// A tar artifact of `members`, hashout `hash`.
+    fn tar_artifact(hash: &str, members: &[Member]) -> Arc<dyn Content> {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let mut packer = TarPacker::new();
+        for m in members {
+            match *m {
+                Member::File(at, body, x) => packer.create_raw(body.as_bytes().to_vec(), at, x),
+                Member::Link(at, target) => {
+                    let src = dir.path().join(at.replace('/', "_"));
+                    std::os::unix::fs::symlink(target, &src).expect("symlink");
+                    packer.create_file(src.display().to_string(), at);
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        packer.pack(&mut bytes).expect("pack");
+        Arc::new(TarBytes {
+            bytes,
+            hash: hash.to_string(),
+        })
+    }
+
+    /// Stage `content` read-only (not per file) into `root`, as the OS runner
+    /// does, appending to the list at `list` when there is one.
+    fn stage_read_only(content: &Arc<dyn Content>, stage: &Path, root: &Path, list: Option<&Path>) {
+        let mut list = list.map(|p| hdriver_support::stage::ListFile::new(p.to_path_buf()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(hdriver_support::stage::stage_and_link(
+            content,
+            stage,
+            "//:tool",
+            root,
+            list.as_mut(),
+            &[],
+            false,
+            &StdCancellationToken::new(),
+        ))
+        .expect("stage");
+        // The hold only guards against a concurrent gc; the entry stays.
+    }
+
+    /// The content of the first of the inputs with `hashouts` that share the
+    /// list at `list`.
+    fn disk_content(root: &Path, list: Option<&Path>, hashouts: &[&str]) -> DiskInputContent {
+        DiskInputContent {
+            unpack_root: root.to_path_buf(),
+            list_path: list.map(Path::to_path_buf),
+            hashout: hashouts.first().map(|h| h.to_string()).unwrap_or_default(),
+            list_hashouts: hashouts.iter().map(|h| h.to_string()).collect(),
+        }
+    }
+
+    fn paths(c: &DiskInputContent) -> Vec<String> {
+        c.entry_paths()
+            .expect("entry paths")
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    }
+
+    /// `walk`, as `path -> "file:<bytes>:<x>"` or `"link:<target>"`.
+    fn walked(c: &DiskInputContent) -> BTreeMap<String, String> {
+        c.walk()
+            .expect("walk")
+            .map(|e| {
+                let mut e = e.expect("entry");
+                let v = match &mut e.kind {
+                    WalkEntryKind::File { data, x, .. } => {
+                        let mut s = String::new();
+                        data.read_to_string(&mut s).expect("read");
+                        format!("file:{s}:{x}")
+                    }
+                    WalkEntryKind::Symlink { target } => format!("link:{}", target.display()),
+                };
+                (e.path.display().to_string(), v)
+            })
+            .collect()
+    }
+
+    /// The members of `c.reader()`'s tar, as [`walked`] renders them.
+    fn tarred(c: &DiskInputContent) -> BTreeMap<String, String> {
+        let r = c.reader().expect("reader");
+        hcore::hartifactcontent::tar::TarWalker::new(r)
+            .expect("tar walker")
+            .map(|e| {
+                let mut e = e.expect("tar entry");
+                let v = match &mut e.kind {
+                    WalkEntryKind::File { data, x, .. } => {
+                        let mut s = String::new();
+                        data.read_to_string(&mut s).expect("read");
+                        format!("file:{s}:{x}")
+                    }
+                    WalkEntryKind::Symlink { target } => format!("link:{}", target.display()),
+                };
+                (e.path.display().to_string(), v)
+            })
+            .collect()
+    }
+
+    /// The `gotool = "//pkg:go"` bug: a read-only dep is staged as subtree
+    /// symlinks, so its list names a subtree's root, not the files under it. The
+    /// guest must still see the artifact's entries, as the artifact itself
+    /// shows them in-process: `go/bin/go` a file, the artifact's own symlink a
+    /// symlink. The shape is a Go SDK's: a single-child chain (`toolchain`,
+    /// kept a real directory) down to a branching root (`go`, one link).
+    #[test]
+    fn disk_input_content_reports_the_artifact_under_a_symlinked_subtree() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let (stage, root) = (tmp.path().join("stage"), tmp.path().join("ws"));
+        let list = tmp.path().join("input.list");
+        let sdk = tar_artifact(
+            "sdk",
+            &[
+                Member::File("toolchain/go/bin/go", "#!/bin/sh\n", true),
+                Member::File("toolchain/go/VERSION", "go1.27", false),
+                Member::Link("toolchain/go/gobin", "bin/go"),
+            ],
+        );
+        stage_read_only(&sdk, &stage, &root, Some(&list));
+        assert_eq!(
+            std::fs::read_to_string(&list).expect("list"),
+            format!("{}\n", root.join("toolchain/go").display()),
+            "precondition: the list names the subtree's root, one link"
+        );
+
+        let disk = disk_content(&root, Some(&list), &["sdk"]);
+        assert_eq!(
+            paths(&disk),
+            [
+                "toolchain/go/VERSION",
+                "toolchain/go/bin/go",
+                "toolchain/go/gobin"
+            ]
+        );
+        let expected = BTreeMap::from([
+            (
+                "toolchain/go/VERSION".to_string(),
+                "file:go1.27:false".to_string(),
+            ),
+            (
+                "toolchain/go/bin/go".to_string(),
+                "file:#!/bin/sh\n:true".to_string(),
+            ),
+            ("toolchain/go/gobin".to_string(), "link:bin/go".to_string()),
+        ]);
+        assert_eq!(walked(&disk), expected);
+        assert_eq!(tarred(&disk), expected, "reader() packs the same entries");
+    }
+
+    /// A file content root is staged as one link to the file: the guest sees
+    /// the file, never a link into the stage (which `reader()` would refuse
+    /// to pack, being absolute).
+    #[test]
+    fn disk_input_content_reads_a_staged_file_through_its_link() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let (stage, root) = (tmp.path().join("stage"), tmp.path().join("ws"));
+        let list = tmp.path().join("input.list");
+        let go = tar_artifact("go", &[Member::File("go", "#!/bin/sh\n", true)]);
+        stage_read_only(&go, &stage, &root, Some(&list));
+
+        let disk = disk_content(&root, Some(&list), &["go"]);
+        let expected = BTreeMap::from([("go".to_string(), "file:#!/bin/sh\n:true".to_string())]);
+        assert_eq!(walked(&disk), expected);
+        assert_eq!(tarred(&disk), expected);
+    }
+
+    /// A later input exploding the earlier one's subtree link into a real
+    /// directory: each input still sees only its own files, not the other's,
+    /// nor a file something else wrote there.
+    #[test]
+    fn disk_input_content_keeps_its_own_files_in_an_exploded_directory() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let (stage, root) = (tmp.path().join("stage"), tmp.path().join("ws"));
+        let (list_a, list_b) = (tmp.path().join("a.list"), tmp.path().join("b.list"));
+        let a = tar_artifact(
+            "hash-a",
+            &[
+                Member::File("lib/a.txt", "a", false),
+                Member::File("lib/sub/x.txt", "x", false),
+                Member::File("lib/sub/y.txt", "y", false),
+                Member::Link("lib/latest", "a.txt"),
+            ],
+        );
+        let b = tar_artifact("hash-b", &[Member::File("lib/b.txt", "b", false)]);
+        stage_read_only(&a, &stage, &root, Some(&list_a));
+        stage_read_only(&b, &stage, &root, Some(&list_b));
+        assert!(
+            std::fs::symlink_metadata(root.join("lib"))
+                .expect("lstat")
+                .is_dir(),
+            "precondition: `lib` was exploded into a real directory"
+        );
+        std::fs::write(root.join("lib/source_map.json"), "{}").expect("a consumer's own file");
+
+        let disk_a = disk_content(&root, Some(&list_a), &["hash-a"]);
+        assert_eq!(
+            paths(&disk_a),
+            ["lib/a.txt", "lib/latest", "lib/sub/x.txt", "lib/sub/y.txt"]
+        );
+        let walked_a = walked(&disk_a);
+        assert_eq!(
+            walked_a.get("lib/sub/x.txt").map(String::as_str),
+            Some("file:x:false")
+        );
+        assert_eq!(
+            walked_a.get("lib/latest").map(String::as_str),
+            Some("link:a.txt"),
+            "the artifact's own link stays one, read through the re-linked staging link"
+        );
+        assert_eq!(
+            paths(&disk_content(&root, Some(&list_b), &["hash-b"])),
+            ["lib/b.txt"]
+        );
+    }
+
+    /// Inputs of one origin share one list. Each of them sees all of them,
+    /// whichever asks and whichever was staged first, also once a later one
+    /// exploded an earlier one's link (the list cannot say which line is whose).
+    #[test]
+    fn disk_input_content_inputs_sharing_a_list_see_the_same_entries() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let (stage, root) = (tmp.path().join("stage"), tmp.path().join("ws"));
+        let list = tmp.path().join("origin.list");
+        let o1 = tar_artifact(
+            "hash-1",
+            &[
+                Member::File("lib/a.txt", "a", false),
+                Member::File("lib/c.txt", "c", false),
+            ],
+        );
+        let o2 = tar_artifact("hash-2", &[Member::File("lib/b.txt", "b", false)]);
+        stage_read_only(&o1, &stage, &root, Some(&list));
+        stage_read_only(&o2, &stage, &root, Some(&list));
+
+        let all = ["lib/a.txt", "lib/b.txt", "lib/c.txt"];
+        let wire = |hashout: &str| pb::ManagedRunInput {
+            r#type: Some(pb::InputArtifactType::Dep.into()),
+            origin_id: Some("dep|tool|0".into()),
+            source_addr: convert::addr_to_pb(&hmodel::htaddr::parse_addr("//:tool").expect("addr"))
+                .into(),
+            unpack_root: Some(root.display().to_string()),
+            list_path: Some(list.display().to_string()),
+            hashout: Some(hashout.into()),
+            ..Default::default()
+        };
+        let inputs = managed_inputs_from_pb(vec![wire("hash-1"), wire("hash-2")]).expect("decode");
+        for input in &inputs {
+            assert_eq!(
+                input
+                    .input
+                    .artifact
+                    .content
+                    .entry_paths()
+                    .expect("entry paths")
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>(),
+                all
+            );
+        }
+    }
+
+    /// The failures a staged input's view cannot paper over: a staging link
+    /// whose entry is gone (a cleared stage), and a listed directory with no
+    /// hashout to tell whose links in it are whose.
+    #[test]
+    fn disk_input_content_fails_on_what_it_cannot_attribute() {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("d")).expect("mkdir");
+        std::os::unix::fs::symlink(dir.path().join("stage/gone/x"), root.join("x"))
+            .expect("symlink");
+        let list = dir.path().join("input.list");
+
+        std::fs::write(&list, format!("{}\n", root.join("x").display())).expect("list");
+        let err = disk_content(&root, Some(&list), &["h"])
+            .entry_paths()
+            .expect_err("dangling staging link");
+        assert!(format!("{err:#}").contains("stat staged"), "{err:#}");
+
+        std::fs::write(&list, format!("{}\n", root.join("d").display())).expect("list");
+        let err = disk_content(&root, Some(&list), &[])
+            .entry_paths()
+            .expect_err("a directory with no hashout");
+        assert!(format!("{err:#}").contains("no hashout"), "{err:#}");
+    }
+
+    /// Lines the copy path writes: files and the artifact's own symlinks, which
+    /// stay symlinks even when they point at a directory, are reported once
+    /// however often they are listed, and are named without being opened.
+    #[test]
+    fn disk_input_content_takes_listed_files_and_links_as_they_are() {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("d")).expect("mkdir");
+        std::fs::write(root.join("d/f.txt"), "f").expect("write");
+        std::os::unix::fs::symlink("d", root.join("l")).expect("symlink");
+        let list = dir.path().join("input.list");
+        let (f, l) = (root.join("d/f.txt"), root.join("l"));
+        std::fs::write(
+            &list,
+            format!("{}\n{}\n{}\n", f.display(), l.display(), f.display()),
+        )
+        .expect("list");
+
+        let disk = disk_content(&root, Some(&list), &[]);
+        assert_eq!(paths(&disk), ["d/f.txt", "l"]);
+        assert_eq!(
+            walked(&disk),
+            BTreeMap::from([
+                ("d/f.txt".to_string(), "file:f:false".to_string()),
+                ("l".to_string(), "link:d".to_string()),
+            ])
+        );
+
+        // `entry_paths` only names: an unreadable file is still listed.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        assert_eq!(paths(&disk), ["d/f.txt", "l"]);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+
+    /// A Support input has no list: its `unpack_root` is walked, through this
+    /// input's subtree links. A root that was never created is an empty input.
+    #[test]
+    fn disk_input_content_walks_a_support_root_through_its_links() {
+        let tmp = hcore::fsutil::tempdir().expect("tempdir");
+        let (stage, root) = (tmp.path().join("stage"), tmp.path().join("ws"));
+        let sdk = tar_artifact(
+            "support",
+            &[
+                Member::File("sdk/bin/tool", "t", true),
+                Member::File("sdk/lib/data", "d", false),
+            ],
+        );
+        stage_read_only(&sdk, &stage, &root, None);
+
+        assert_eq!(
+            paths(&disk_content(&root, None, &["support"])),
+            ["sdk/bin/tool", "sdk/lib/data"]
+        );
+        assert!(
+            paths(&disk_content(
+                &tmp.path().join("absent"),
+                None,
+                &["support"]
+            ))
+            .is_empty()
+        );
     }
 
     use hcore::hasync::Cancellable;
