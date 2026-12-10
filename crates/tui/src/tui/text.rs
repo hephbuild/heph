@@ -423,9 +423,17 @@ pub fn cut_left(s: &str, max: usize) -> Cow<'_, str> {
 /// What a screen shows in place of heph's home (I9).
 pub const HOME_TOKEN: &str = "<heph home>";
 
+/// What a screen shows in place of one sandbox under heph's home (I9): a
+/// build's or an invocation's, plain or through FUSE. A tool's
+/// `<home>/sandboxfuse4242/lower/app/__target_t/ws/app/x.go` reads
+/// `<heph sandbox>/ws/app/x.go`: the part that says something, without the
+/// pid, the mount side and the package repeated.
+pub const SANDBOX_TOKEN: &str = "<heph sandbox>";
+
 /// Paths no screen shows (I9): heph's home, and with it every sandbox, which
 /// lives under it. Error text is how they reach a screen, so it passes
-/// through [`Redact::apply`] before it is drawn.
+/// through [`Redact::apply`] before it is drawn. A sandbox reads
+/// [`SANDBOX_TOKEN`], anything else under the home [`HOME_TOKEN`].
 #[derive(Debug, Clone, Default)]
 pub struct Redact {
     /// Longest first, so a root that extends another is matched whole.
@@ -462,7 +470,8 @@ impl Redact {
     }
 
     /// `s` with every whole-path occurrence of a root replaced by
-    /// [`HOME_TOKEN`]. `/h/.heph` in `/h/.heph2` or `/x/h/.heph` names
+    /// [`HOME_TOKEN`], or with the sandbox it continues into by
+    /// [`SANDBOX_TOKEN`]. `/h/.heph` in `/h/.heph2` or `/x/h/.heph` names
     /// another directory and is kept. Borrows when nothing matches.
     pub fn apply<'a>(&self, s: &'a str) -> Cow<'a, str> {
         let mut out = Cow::Borrowed(s);
@@ -630,6 +639,73 @@ fn is_path_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+' | '@' | '/')
 }
 
+/// The length in bytes of the sandbox `after` names, `after` being what
+/// follows heph's home in a path: `/sandbox/<pkg…>/__target_<name>`,
+/// `/sandbox/<pkg…>/__invoke/<name>/<id>`, or either under
+/// `/sandboxfuse<pid>/lower` or `/…/upper` (`hcore::sandbox_layout`). The
+/// first `__target_*` or `__invoke` component ends the package. `None` for
+/// anything else under the home, or a path that stops before naming one
+/// sandbox (`/sandbox/p`, `/sandbox/p/__invoke/t`).
+fn sandbox_len(after: &str) -> Option<usize> {
+    use hcore::sandbox_layout::{
+        BUILD_SANDBOX_PREFIX, INVOKE_DIR, SANDBOX_DIR, SANDBOXFUSE_LOWER, SANDBOXFUSE_PREFIX,
+        SANDBOXFUSE_UPPER,
+    };
+    let path = after
+        .get(..after.find(|c| !is_path_char(c)).unwrap_or(after.len()))
+        .unwrap_or("");
+    let mut comps = path.strip_prefix('/')?.split('/');
+    // Each component taken counts its leading `/`.
+    let mut len = 0;
+    let mut take = |c: &str| {
+        len += 1 + c.len();
+        len
+    };
+    let root = comps.next()?;
+    take(root);
+    if root != SANDBOX_DIR {
+        let pid = root.strip_prefix(SANDBOXFUSE_PREFIX)?;
+        let side = comps.next()?;
+        if pid.is_empty()
+            || !pid.bytes().all(|b| b.is_ascii_digit())
+            || (side != SANDBOXFUSE_LOWER && side != SANDBOXFUSE_UPPER)
+        {
+            return None;
+        }
+        take(side);
+    }
+    while let Some(c) = comps.next() {
+        if c.is_empty() {
+            return None;
+        }
+        if c == INVOKE_DIR {
+            take(c);
+            let name = comps.next().filter(|s| !s.is_empty())?;
+            take(name);
+            let id = comps.next().filter(|s| !s.is_empty())?;
+            return Some(take(trim_sentence_end(id, &comps)));
+        }
+        if c.len() > BUILD_SANDBOX_PREFIX.len() && c.starts_with(BUILD_SANDBOX_PREFIX) {
+            return Some(take(trim_sentence_end(c, &comps)));
+        }
+        take(c);
+    }
+    None
+}
+
+/// `c` without the `.`s that end a sentence, when `c` is the path's last
+/// component (`… in <home>/sandbox/p/__target_t.`): `.` is a path character,
+/// but the full stop is the message's, not the directory's.
+fn trim_sentence_end<'a>(c: &'a str, rest: &std::str::Split<'_, char>) -> &'a str {
+    if rest.clone().next().is_some() {
+        return c;
+    }
+    match c.trim_end_matches('.') {
+        "" => c,
+        trimmed => trimmed,
+    }
+}
+
 fn replace_path(s: &str, root: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -640,6 +716,11 @@ fn replace_path(s: &str, root: &str) -> String {
         // `before` is checked against what was already written, so a match
         // right after a replaced one sees the token's `>`, not a path char.
         let starts = out.chars().next_back().is_none_or(|c| !is_path_char(c));
+        if starts && let Some(n) = sandbox_len(after) {
+            out.push_str(SANDBOX_TOKEN);
+            rest = after.get(n..).unwrap_or("");
+            continue;
+        }
         let ends = after
             .chars()
             .next()
@@ -1165,6 +1246,127 @@ mod tests {
         }
         assert!(matches!(r.apply("no path"), Cow::Borrowed(_)));
         assert_eq!(Redact::default().apply("/h/.heph"), "/h/.heph");
+    }
+
+    /// I9: a path into one sandbox reads `<heph sandbox>` and what is below
+    /// it, whichever layout and home root it came through; anything under
+    /// the home that does not name one whole sandbox reads `<heph home>`.
+    #[test]
+    fn redact_replaces_a_sandbox_as_a_whole() {
+        let r = Redact::of([
+            std::path::PathBuf::from("/h/.heph"),
+            std::path::PathBuf::from("/private/h/.heph"),
+        ]);
+        let cases = [
+            // A build's sandbox, in a root package, a nested one, with args.
+            (
+                "error: /h/.heph/sandbox/p/__target_t/ws/p/main.go:3: bad",
+                "error: <heph sandbox>/ws/p/main.go:3: bad",
+            ),
+            ("/h/.heph/sandbox/__target_t/x", "<heph sandbox>/x"),
+            (
+                "/h/.heph/sandbox/a/b/c/__target_t_1f2e/x",
+                "<heph sandbox>/x",
+            ),
+            (
+                "/private/h/.heph/sandbox/p/__target_t/x",
+                "<heph sandbox>/x",
+            ),
+            // The sandbox itself, quoted, at the end, ending a sentence.
+            ("'/h/.heph/sandbox/p/__target_t'", "'<heph sandbox>'"),
+            ("/h/.heph/sandbox/p/__target_t", "<heph sandbox>"),
+            ("/h/.heph/sandbox/p/__target_t/", "<heph sandbox>/"),
+            (
+                "kept /h/.heph/sandbox/p/__target_t.",
+                "kept <heph sandbox>.",
+            ),
+            ("/h/.heph/sandbox/p/__target_t.d/x", "<heph sandbox>/x"),
+            // Through FUSE, either side.
+            (
+                "/h/.heph/sandboxfuse4242/lower/app/__target_t/ws/app/x",
+                "<heph sandbox>/ws/app/x",
+            ),
+            (
+                "/h/.heph/sandboxfuse1/upper/__target_t/x",
+                "<heph sandbox>/x",
+            ),
+            // An invocation: its id is part of the sandbox, even when its
+            // name looks like a build's.
+            (
+                "/h/.heph/sandbox/p/__invoke/t/id-x/run.sh",
+                "<heph sandbox>/run.sh",
+            ),
+            (
+                "/h/.heph/sandbox/p/__invoke/__target_x/id/a",
+                "<heph sandbox>/a",
+            ),
+            // A nested `__target_` below the sandbox is the sandbox's content.
+            (
+                "/h/.heph/sandbox/p/__target_t/__target_u/x",
+                "<heph sandbox>/__target_u/x",
+            ),
+            // Not one whole sandbox: the home alone.
+            ("/h/.heph/sandbox/ab/in", "<heph home>/sandbox/ab/in"),
+            (
+                "/h/.heph/sandbox/p/__target_",
+                "<heph home>/sandbox/p/__target_",
+            ),
+            (
+                "/h/.heph/sandbox/p/__invoke/t",
+                "<heph home>/sandbox/p/__invoke/t",
+            ),
+            (
+                "/h/.heph/sandbox/p/__invoke/t/",
+                "<heph home>/sandbox/p/__invoke/t/",
+            ),
+            (
+                "/h/.heph/sandbox/p//__target_t",
+                "<heph home>/sandbox/p//__target_t",
+            ),
+            ("/h/.heph/sandbox", "<heph home>/sandbox"),
+            (
+                "/h/.heph/sandboxes/p/__target_t",
+                "<heph home>/sandboxes/p/__target_t",
+            ),
+            (
+                "/h/.heph/sandboxfuse/lower/__target_t",
+                "<heph home>/sandboxfuse/lower/__target_t",
+            ),
+            (
+                "/h/.heph/sandboxfuse1x/lower/__target_t",
+                "<heph home>/sandboxfuse1x/lower/__target_t",
+            ),
+            (
+                "/h/.heph/sandboxfuse1/middle/__target_t",
+                "<heph home>/sandboxfuse1/middle/__target_t",
+            ),
+            (
+                "/h/.heph/cache/p/__target_t/x",
+                "<heph home>/cache/p/__target_t/x",
+            ),
+            // Near misses of the home stay whole.
+            (
+                "/h/.heph2/sandbox/p/__target_t",
+                "/h/.heph2/sandbox/p/__target_t",
+            ),
+            (
+                "/x/h/.heph/sandbox/p/__target_t",
+                "/x/h/.heph/sandbox/p/__target_t",
+            ),
+            // Two in a row, and a sandbox beside a home path.
+            (
+                "a /h/.heph/sandbox/p/__target_t/x b /h/.heph/sandbox/q/__target_u:1",
+                "a <heph sandbox>/x b <heph sandbox>:1",
+            ),
+            ("/h/.heph/sandbox/é/__target_ü/x", "<heph sandbox>/x"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(r.apply(input), want, "{input:?}");
+        }
+        assert_eq!(
+            r.apply_log("\x1b[1m/h/.heph/sandbox/p/__target_t/x\x1b[0m"),
+            "\x1b[1m<heph sandbox>/x\x1b[0m"
+        );
     }
 
     /// I9 in a log: a path right after an escape sequence (a tool's colour,

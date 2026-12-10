@@ -215,14 +215,19 @@ impl Engine {
                     ))
                 };
                 let sandbox_dir = {
-                    let mut dir = self.home.join("sandbox");
+                    use hcore::sandbox_layout::{BUILD_SANDBOX_PREFIX, SANDBOX_DIR};
+                    let mut dir = self.home.join(SANDBOX_DIR);
                     for c in addr.package.components() {
                         dir = dir.join(c);
                     }
                     if addr.args.is_empty() {
-                        dir.join(format!("__target_{}", addr.name))
+                        dir.join(format!("{BUILD_SANDBOX_PREFIX}{}", addr.name))
                     } else {
-                        dir.join(format!("__target_{}_{}", addr.name, addr.hash_str()))
+                        dir.join(format!(
+                            "{BUILD_SANDBOX_PREFIX}{}_{}",
+                            addr.name,
+                            addr.hash_str()
+                        ))
                     }
                 };
                 // Claim the sandbox path for this execute — inline, before any
@@ -721,7 +726,7 @@ impl Engine {
         sandbox_dir: &std::path::Path,
     ) -> Option<hdriver_bridge::sandbox_paths::SandboxPaths> {
         let (lower, upper) = self.fuse_dirs()?;
-        let plain_root = self.home.join("sandbox");
+        let plain_root = self.home.join(hcore::sandbox_layout::SANDBOX_DIR);
         Some(hdriver_bridge::sandbox_paths::sandbox_paths(
             sandbox_dir,
             Some(hdriver_bridge::sandbox_paths::FuseDirs {
