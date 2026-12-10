@@ -859,6 +859,11 @@ impl ConfiguredCache {
     /// trip the breaker after [`FAILURE_THRESHOLD`] consecutive failures — or
     /// disable the cache outright on an [`AuthError`].
     fn note_err(&self, op: &str, e: &anyhow::Error) {
+        // An operation the cache's credential made it skip says nothing about
+        // the cache: it is counted on the credential's cell, never here (D33).
+        if crate::engine::cache_credential::is_credential_skip(e) {
+            return;
+        }
         if is_auth_failure(e) {
             // Retrying cannot fix a rejected credential, so there is no
             // backoff: every probe would fail the same way, add its latency to
@@ -1421,8 +1426,12 @@ impl RemoteCacheSet {
             .map(|cell| cell.state())
     }
 
-    /// How many lookups skipped the named cache while its credential could
-    /// not serve, by reason; `None` for a cache that names no credential.
+    /// How many lookups and operations skipped the named cache while its
+    /// credential could not serve, by reason (every [`CacheSkipReason`]);
+    /// `None` for a cache that names no credential. Feeds the end-of-run
+    /// summary (D28).
+    ///
+    /// [`CacheSkipReason`]: crate::engine::cache_credential::CacheSkipReason
     pub fn credential_skips(
         &self,
         cache: &str,
@@ -3139,6 +3148,49 @@ mod tests {
         assert!(
             set.caches[0].broken(),
             "both reads count towards the cache's breaker"
+        );
+    }
+
+    /// D33: more skips of every reason than the breaker's threshold, through
+    /// each wrapper a client puts around them, leave the cache up, unwarned
+    /// and with no failure counted.
+    #[test]
+    fn a_skip_never_trips_the_breaker() {
+        use crate::engine::cache_credential::{CacheCredentialCell, CacheSkipReason};
+        let credential = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
+        let cell = CacheCredentialCell::enabled_for_tests("x", &credential);
+        let cache = ConfiguredCache::with_credential(
+            RemoteCacheDef {
+                credential: Some(credential),
+                ..def("x", "memory:///x", true, true)
+            },
+            Arc::new(FailBackend),
+            Some(Arc::clone(&cell)),
+        );
+        for reason in CacheSkipReason::ALL {
+            for _ in 0..FAILURE_THRESHOLD * 2 {
+                let skip = cell.skip_for_tests(reason);
+                cache.note_err(
+                    "manifest read",
+                    &anyhow::Error::new(skip).context("read remote manifest"),
+                );
+                let wrapped = std::io::Error::other(cell.skip_for_tests(reason));
+                cache.note_err(
+                    "blob upload",
+                    &anyhow::Error::new(wrapped).context("upload blob"),
+                );
+            }
+            assert_eq!(
+                cell.skip_count(reason),
+                u64::try_from(FAILURE_THRESHOLD * 4).expect("small"),
+                "{reason:?} skips are counted on the cell"
+            );
+        }
+        assert!(!cache.broken(), "the cache stays up");
+        assert_eq!(cache.health.consecutive_failures.load(Ordering::Relaxed), 0);
+        assert!(
+            !cache.health.warned.load(Ordering::Relaxed),
+            "no warning names a skip as an outage"
         );
     }
 
