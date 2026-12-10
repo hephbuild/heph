@@ -1426,6 +1426,19 @@ impl RemoteCacheSet {
             .map(|cell| cell.state())
     }
 
+    /// Every configured cache that names `credential`, in config order, with
+    /// where it stands in this engine. What `heph auth explain` lists (D28).
+    pub fn caches_naming(
+        &self,
+        credential: &hmodel::htaddr::Addr,
+    ) -> Vec<(String, CacheCredentialState)> {
+        self.caches
+            .iter()
+            .filter(|c| c.def.credential.as_ref() == Some(credential))
+            .filter_map(|c| Some((c.def.name.clone(), c.credential.as_ref()?.state())))
+            .collect()
+    }
+
     /// How many lookups and operations skipped the named cache while its
     /// credential could not serve, by reason (every [`CacheSkipReason`]);
     /// `None` for a cache that names no credential. Feeds the end-of-run
