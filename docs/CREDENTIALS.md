@@ -509,6 +509,14 @@ heph must produce byte-exactly, so each has a pinned conformance test.
 | `git` | `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, so no gitconfig is written and the developer's own is never touched | `key=value` lines terminated by a blank line, including `password_expiry_utc` |
 | `kubernetes` | heph writes no document: the author templates the kubeconfig and places the argv with `${helper:command}` and `${helper:args}` | the client-go `ExecCredential` object |
 
+Each vendor format is its plugin's presenter (D7): `aws` is the `aws` plugin's,
+`gcp` the `gcp` plugin's, `kubernetes` is `k8s.kubernetes` and `docker` is
+`oci.docker`; only `git` stays in `auth`. The dialect names and the
+`heph.auth.*` presets are unchanged, but a workspace that presents through one
+adds that plugin's entry to `plugins:` in `.hephconfig`. Without it the
+consumer is refused before anything is acquired, with an error naming the
+plugin (`PresenterPluginMissing`).
+
 Two wrinkles worth knowing before they surprise someone: the **Docker** dialect is
 the only presentation that touches `PATH`, because Docker resolves a helper by
 executable name — its shim directory comes right after the target's own tools,

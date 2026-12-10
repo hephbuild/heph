@@ -11,15 +11,27 @@
 pub mod failure_load;
 
 use anyhow::{Context as _, Result};
-use heph::engine::{Config, Engine};
+use heph::engine::{Config, Engine, PluginParts};
 use heph::pluginbuildfile;
 use heph::pluginexec;
 use heph::pluginhttp;
 use heph::pluginstatictarget;
+use hplugin::credential::CredentialPresenter;
 use htestkit::WorkspaceBuilder;
 use std::sync::Arc;
 
 pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
+
+/// The plugins whose presenters a [`Workspace`] configures beside auth's (D7):
+/// a workspace presenting through aws, gcp, kubernetes or docker names these
+/// plugin entries, so the harness does too. `oci` here is its presenters only.
+pub type PresenterPlugin = (&'static str, fn() -> Vec<Arc<dyn CredentialPresenter>>);
+pub const PRESENTER_PLUGINS: [PresenterPlugin; 4] = [
+    (hplugin_aws::PLUGIN, hplugin_aws::presenters),
+    (hplugin_gcp::PLUGIN, hplugin_gcp::presenters),
+    (hplugin_k8s::PLUGIN, hplugin_k8s::presenters),
+    ("oci", hplugin_oci::pluginoci::credential::presenters),
+];
 
 /// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
 /// to a single read+write remote cache at `remote_uri`. Each call gets its own
@@ -249,6 +261,13 @@ impl Workspace {
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .with_managed_driver(Box::new(pluginhttp::Driver))
             .with_driver(Box::new(heph::plugintemplate::Driver));
+        let builder = PRESENTER_PLUGINS
+            .into_iter()
+            .fold(builder, |b, (name, presenters)| {
+                b.with_plugin(name, move |_| {
+                    Ok(PluginParts::default().with_presenters(presenters()))
+                })
+            });
         let builder = if let Some(p) = p {
             builder.with_parallelism(p)
         } else {
@@ -320,6 +339,13 @@ impl Workspace {
         engine
             .register_driver(|_| Box::new(heph::plugintemplate::Driver))
             .context("reopen: register template driver")?;
+        for (name, presenters) in PRESENTER_PLUGINS {
+            engine
+                .register_plugin(name, |_| {
+                    Ok(PluginParts::default().with_presenters(presenters()))
+                })
+                .with_context(|| format!("reopen: register the {name} presenters"))?;
+        }
         let engine = Arc::new(engine);
         engine.install_exec_runner_host();
         Ok(engine)
