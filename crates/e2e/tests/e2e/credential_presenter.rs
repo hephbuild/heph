@@ -299,3 +299,81 @@ target(name = "a", driver = "bash", out = "o.txt", cache = False,
     assert_eq!(out.trim(), "from-the-tool");
     Ok(())
 }
+
+/// D7: a vendor presentation is its plugin's. A workspace that does not
+/// configure that plugin is refused when the consumer's def is resolved,
+/// before anything is acquired, naming the plugin and where its entry goes.
+/// The dialect keeps its old name; docker's plugin is `oci`.
+#[tokio::test]
+async fn a_presentation_whose_plugin_is_not_configured_is_refused_naming_it() -> anyhow::Result<()>
+{
+    use heph::engine::credential_presenter::PresenterPluginMissing;
+    // auth's presenters only: no aws, gcp, k8s or oci plugin.
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .build()?;
+    let marker = ws.dir.path().join("acquired");
+    let rows = [
+        ("aws", "heph.auth.aws_process()", "aws", "aws"),
+        (
+            "docker",
+            r#"heph.auth.docker(["ghcr.io"])"#,
+            "oci.docker",
+            "oci",
+        ),
+        (
+            "kube",
+            r#"{"helper": {"dialect": "kubernetes"},
+                  "files": {"kubeconfig": "command: ${helper:command} ${helper:args}"}}"#,
+            "k8s.kubernetes",
+            "k8s",
+        ),
+    ];
+    let (mut auth, mut app) = (String::new(), String::new());
+    for (name, present, _, _) in rows {
+        auth.push_str(&format!(
+            r#"
+target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "touch {marker}; printf '{{\"token\":\"t\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {present})
+"#,
+            marker = marker.display(),
+        ));
+        app.push_str(&format!(
+            r#"
+target(name = "{name}", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:{name}"], run = ["true > o.txt"])
+"#
+        ));
+    }
+    ws.write_build_file("auth", &auth);
+    ws.write_build_file("app", &app);
+    for (name, present, component, plugin) in rows {
+        let Err(e) = Arc::clone(&ws.engine)
+            .get_def(
+                ws.engine.new_state(),
+                &heph::htaddr::parse_addr(&format!("//app:{name}"))?,
+            )
+            .await
+        else {
+            panic!("{present}: //app:{name}'s def must be refused");
+        };
+        let missing = hcore::hmemoizer::find::<PresenterPluginMissing>(&e)
+            .unwrap_or_else(|| panic!("{present}: a typed PresenterPluginMissing: {e:?}"));
+        assert_eq!(missing.credential, format!("//auth:{name}"), "{present}");
+        assert_eq!(missing.component, component, "{present}");
+        assert_eq!(missing.plugin, plugin, "{present}");
+        let msg = format!("{e:#}");
+        for want in [
+            format!("`{component}`"),
+            format!("the `{plugin}` plugin"),
+            "`plugins:` in `.hephconfig`".to_string(),
+        ] {
+            assert!(msg.contains(&want), "{present}: {want:?} in {msg}");
+        }
+        assert!(!marker.exists(), "{present}: nothing acquired");
+    }
+    Ok(())
+}

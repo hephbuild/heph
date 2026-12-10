@@ -1,0 +1,135 @@
+use super::*;
+use hplugin::credential::kit::testing::{json, material, present_req, respond};
+use hplugin::credential::{check_declaration, check_rendered};
+
+fn docker_cfg(registries: &[&str]) -> Option<serde_json::Value> {
+    Some(serde_json::json!({ "dialect": "Docker", "registries": registries }))
+}
+
+fn is_unmatched(r: &anyhow::Result<Vec<u8>>) -> bool {
+    matches!(r, Err(e) if e.downcast_ref::<UnmatchedRequest>().is_some())
+}
+
+#[test]
+fn docker_answers_the_registry_it_was_asked_about() {
+    let out = respond(
+        &Docker,
+        &material(&[("token", "t")], None),
+        "ghcr.io\n",
+        None,
+    );
+    let doc = json(&out.expect("render"));
+    assert_eq!(doc["ServerURL"], "ghcr.io");
+    assert_eq!(doc["Secret"], "t");
+    // The identity-token convention: a registry accepts a bearer token
+    // through a username/password protocol only under this literal username.
+    assert_eq!(doc["Username"], "<token>");
+}
+
+/// T-P, the docker half (git's is the auth plugin's).
+#[test]
+fn printer_matches_requests() {
+    let m = material(&[("token", "t")], None);
+    let docker = |stdin: &str, declared: &[&str]| respond(&Docker, &m, stdin, docker_cfg(declared));
+
+    // Equal to a declared registry; the ServerURL is what was asked.
+    let doc = json(&docker("registry.example.com\n", &["registry.example.com"]).expect("match"));
+    assert_eq!(doc["ServerURL"], "registry.example.com");
+    // Host case-insensitive; one scheme and one trailing slash stripped.
+    for asked in [
+        "REGISTRY.example.com",
+        "https://registry.example.com/",
+        "http://registry.example.com",
+    ] {
+        docker(asked, &["registry.example.com"]).expect(asked);
+    }
+    // A declared key with a scheme matches its bare host too.
+    docker("ghcr.io", &["https://ghcr.io/"]).expect("declared with a scheme");
+    // No match, nothing else stripped: a suffix, empty stdin, the port, a
+    // trailing dot, userinfo, a path, two slashes, IDN in either direction.
+    for (asked, declared) in [
+        ("registry.example.com.evil", "registry.example.com"),
+        ("", "registry.example.com"),
+        ("registry:5000", "registry"),
+        ("registry.example.com.", "registry.example.com"),
+        ("user@registry.example.com", "registry.example.com"),
+        ("registry.example.com/v2", "registry.example.com"),
+        ("https://registry.example.com//", "registry.example.com"),
+        ("bücher.example", "xn--bcher-kva.example"),
+        ("xn--bcher-kva.example", "bücher.example"),
+    ] {
+        let r = docker(asked, &[declared]);
+        assert!(is_unmatched(&r), "{asked:?} vs {declared}: {r:?}");
+    }
+
+    // store and erase: success, empty stdout, whatever was asked.
+    for op in ["store", "erase"] {
+        let out = Docker
+            .respond(&RespondRequest {
+                operation: Some(op.to_string()),
+                stdin: "elsewhere.example\n".to_string(),
+                material: m.clone(),
+                config: docker_cfg(&["ghcr.io"]),
+            })
+            .expect("no-op");
+        assert!(out.is_empty(), "{op}");
+    }
+}
+
+#[test]
+fn an_unmatched_helper_request_fails_naming_the_declared_ones() {
+    let m = material(&[("token", "secret-material")], None);
+    let err = respond(
+        &Docker,
+        &m,
+        "evil.example\n",
+        docker_cfg(&["ghcr.io", "registry.example.com"]),
+    )
+    .expect_err("miss");
+    let unmatched = err.downcast_ref::<UnmatchedRequest>().expect("typed");
+    assert_eq!(unmatched.declared, ["ghcr.io", "registry.example.com"]);
+    let msg = format!("{err:#}");
+    assert!(msg.contains("evil.example"), "{msg}");
+    assert!(msg.contains("ghcr.io, registry.example.com"), "{msg}");
+    assert!(!msg.contains("secret-material"), "{msg}");
+}
+
+#[test]
+fn docker_presents_a_cred_helpers_config_and_its_shim() {
+    let m = material(&[("token", "t")], None);
+    let r = Docker
+        .present(&present_req(
+            "//auth:reg",
+            serde_json::json!({"registries": ["ghcr.io"]}),
+            &m,
+        ))
+        .expect("present");
+    assert_eq!(
+        r.files["config.json"],
+        br#"{"credHelpers":{"ghcr.io":"heph"}}"#
+    );
+    assert_eq!(r.env["DOCKER_CONFIG"], "/s/.heph/auth/c/docker");
+    assert_eq!(r.shims, [DOCKER_SHIM]);
+}
+
+/// The host holds the presenter to its declaration (D20): the declaration
+/// itself, and what a render writes.
+#[test]
+fn the_declaration_and_a_render_pass_the_host_check() {
+    let ps = presenters();
+    assert_eq!(ps.len(), 1);
+    for p in &ps {
+        let component = format!("oci.{}", p.name());
+        assert_eq!(component, COMPONENT);
+        check_declaration(&component, &p.declaration()).expect("declaration");
+        assert!(p.declaration().responds);
+        let rendered = p
+            .present(&present_req(
+                "//auth:c",
+                serde_json::json!({"registries": ["ghcr.io"]}),
+                &material(&[("token", "t")], None),
+            ))
+            .expect("present");
+        check_rendered(&component, &p.declaration(), &rendered).expect("in bounds");
+    }
+}

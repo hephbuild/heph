@@ -1804,9 +1804,12 @@ dependencies = [
  "output",
  "plugin",
  "plugin-abi",
+ "plugin-aws",
  "plugin-devenv",
+ "plugin-gcp",
  "plugin-gh",
  "plugin-go",
+ "plugin-k8s",
  "plugin-oci",
  "plugin-sdk",
  "plugin-stabby",
@@ -1918,8 +1921,12 @@ dependencies = [
  "parking_lot 0.13.0",
  "plugin",
  "plugin-abi",
+ "plugin-aws",
  "plugin-buildfile",
  "plugin-exec",
+ "plugin-gcp",
+ "plugin-k8s",
+ "plugin-oci",
  "plugin-query",
  "plugin-stabby",
  "proc",
@@ -5250,6 +5257,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "attach",
+ "chrono",
  "config",
  "core",
  "erased-serde 0.4.11",
@@ -5300,6 +5308,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "xxhash-rust",
+]
+
+[[package]]
+name = "plugin-aws"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "model",
+ "plugin",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5417,6 +5436,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-gcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "plugin",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "plugin-gh"
 version = "0.1.0"
 dependencies = [
@@ -5524,6 +5553,15 @@ dependencies = [
  "tracing",
  "url",
  "xxhash-rust",
+]
+
+[[package]]
+name = "plugin-k8s"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "plugin",
+ "serde_json",
 ]
 
 [[package]]
