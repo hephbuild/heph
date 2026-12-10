@@ -421,14 +421,14 @@ func withFilter(a *analysis.Analyzer, linter string, s *suppressor) *analysis.An
 }
 
 // matchText renders the message form that `exclusions.rules[].text` (and preset
-// patterns) are matched against, mirroring golangci-lint. golangci prefixes
-// honnef (staticcheck) messages with the check code — `SA1019: <message>` — and
-// matches text rules against that form, so a golangci config's rule like
-// `text: "SA1019: nrn.ResourceSite is deprecated"` works verbatim here. go vet
-// messages are matched unprefixed, as golangci does.
+// patterns) are matched against, mirroring golangci-lint's goanalysis runner: a
+// diagnostic from an analyzer not named like its linter is prefixed with the
+// analyzer's name. That is every honnef check (`SA1019: <message>`) and every
+// govet pass (`shadow: declaration of "err" shadows …`), so a golangci rule like
+// `text: 'shadow: declaration of "(err|ctx)"'` works verbatim here.
 func matchText(linter, analyzerName, message string) string {
-	if linter == "staticcheck" {
-		return analyzerName + ": " + message
+	if analyzerName == linter {
+		return message
 	}
-	return message
+	return analyzerName + ": " + message
 }

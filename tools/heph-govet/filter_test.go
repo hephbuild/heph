@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"testing"
 )
@@ -157,9 +158,30 @@ func TestMatchTextPrefixesHonnefWithCode(t *testing.T) {
 	if got := matchText("staticcheck", "SA1019", "nrn.ResourceSite is deprecated"); got != "SA1019: nrn.ResourceSite is deprecated" {
 		t.Errorf("staticcheck text should be code-prefixed, got %q", got)
 	}
-	// go vet messages are matched unprefixed.
-	if got := matchText("govet", "printf", "wrong arg"); got != "wrong arg" {
-		t.Errorf("govet text must be unprefixed, got %q", got)
+	// So is every govet pass: golangci prefixes any analyzer not named like its
+	// linter, and the stock shadow exclusion is written against that form.
+	if got := matchText("govet", "shadow", `declaration of "err" shadows declaration at line 3`); got != `shadow: declaration of "err" shadows declaration at line 3` {
+		t.Errorf("govet text should be analyzer-prefixed, got %q", got)
+	}
+	// An analyzer named like its linter is matched unprefixed.
+	if got := matchText("ineffassign", "ineffassign", "ineffectual assignment to x"); got != "ineffectual assignment to x" {
+		t.Errorf("same-named analyzer text must be unprefixed, got %q", got)
+	}
+}
+
+func TestSuppressedGovetTextRuleWithAnalyzerPrefix(t *testing.T) {
+	var cfg golangciConfig
+	cfg.Linters.Exclusions.Generated = "disable"
+	cfg.Linters.Exclusions.Rules = []excludeRuleYAML{
+		{Linters: []string{"govet"}, Text: `^shadow: declaration of "(err|ctx)" shadows declaration at`},
+	}
+	s, err := newSuppressor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := matchText("govet", "shadow", `declaration of "err" shadows declaration at line 3`)
+	if !s.suppressed("govet", "a.go", 4, msg) {
+		t.Errorf("golangci-format shadow text rule should suppress; matched against %q", msg)
 	}
 }
 
@@ -328,18 +350,85 @@ func TestPresetsExpandAndSuppress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// comments (EXC0011, staticcheck) drops the package-comment message.
-	if !s.suppressed("staticcheck", "a.go", 1,
-		"at least one file in a package should have a package comment") {
-		t.Error("comments preset must exclude the package-comment finding")
+	// comments (EXC0011, staticcheck) drops ST1000/ST1020/ST1021/ST1022 by code,
+	// in the code-prefixed form golangci matches.
+	for _, code := range []string{"ST1000", "ST1020", "ST1021", "ST1022"} {
+		if !s.suppressed("staticcheck", "a.go", 1, matchText("staticcheck", code, "comment finding")) {
+			t.Errorf("comments preset must exclude %s", code)
+		}
 	}
 	// legacy (EXC0004, govet) drops the unsafe.Pointer misuse message.
-	if !s.suppressed("govet", "a.go", 1, "possible misuse of unsafe.Pointer") {
+	if !s.suppressed("govet", "a.go", 1, matchText("govet", "unsafeptr", "possible misuse of unsafe.Pointer")) {
 		t.Error("legacy preset must exclude the unsafe.Pointer finding")
 	}
-	// An unrelated staticcheck finding is untouched.
-	if s.suppressed("staticcheck", "a.go", 1, "SA4006: never used") {
-		t.Error("preset must not over-suppress")
+	// legacy (EXC0005) drops SA4011.
+	if !s.suppressed("staticcheck", "a.go", 1, matchText("staticcheck", "SA4011", "ineffective break statement")) {
+		t.Error("legacy preset must exclude SA4011")
+	}
+	// An unrelated staticcheck finding is untouched, ST1005 included: the
+	// comments preset is the four codes, not every comment-ish message.
+	for _, code := range []string{"SA4006", "ST1005"} {
+		if s.suppressed("staticcheck", "a.go", 1, matchText("staticcheck", code, "never used")) {
+			t.Errorf("preset must not over-suppress %s", code)
+		}
+	}
+}
+
+// Every preset rule, through its own preset group: one message it must
+// suppress and one near-miss from the same linter it must not. A rule without
+// a row fails, so a new EXC id arrives with its cases.
+func TestPresetRules(t *testing.T) {
+	type tc struct{ linter, pos, neg string }
+	sc := func(code, msg string) string { return matchText("staticcheck", code, msg) }
+	gv := func(analyzer, msg string) string { return matchText("govet", analyzer, msg) }
+	cases := map[string]tc{
+		// comments
+		"EXC0011": {"staticcheck", sc("ST1020", `comment on exported function F should be of the form "F ..."`), sc("ST1005", "error strings should not be capitalized")},
+		"EXC0012": {"revive", "exported function F should have comment or be unexported", "exported func F returns unexported type p.t, which can be annoying to use"},
+		"EXC0013": {"revive", `package comment should be of the form "Package p ..."`, "package comment is detached; there should be no blank lines between it and the package statement"},
+		"EXC0014": {"revive", `comment on exported function F should be of the form "F ..."`, "comment on exported function F is malformed"},
+		"EXC0015": {"revive", "should have a package comment", "package comment should not have leading space"},
+		// std-error-handling
+		"EXC0001": {"errcheck", "Error return value of `f.Close` is not checked", "Error return value of `json.Unmarshal` is not checked"},
+		// common-false-positives
+		"EXC0006": {"gosec", "G103: Use of unsafe calls should be audited", "G101: Potential hardcoded credentials"},
+		"EXC0007": {"gosec", "G204: Subprocess launched with variable", "G204: Subprocess launched with a potential tainted input or cmd arguments"},
+		"EXC0010": {"gosec", "G304: Potential file inclusion via variable", "G305: File traversal when extracting zip/tar archive"},
+		// legacy
+		"EXC0004": {"govet", gv("unsafeptr", "possible misuse of unsafe.Pointer"), gv("printf", "fmt.Sprintf format %d has arg x of wrong type string")},
+		"EXC0005": {"staticcheck", sc("SA4011", "ineffective break statement. Did you mean to break out of the outer loop?"), sc("SA4006", "this value of x is never used")},
+		"EXC0008": {"gosec", "G104: Errors unhandled.", "G101: Potential hardcoded credentials"},
+		"EXC0009": {"gosec", "G301: Expect directory permissions to be 0750 or less", "G306: Expect WriteFile permissions to be 0600 or less"},
+	}
+	seen := map[string]bool{}
+	for _, pp := range presetPatterns {
+		if _, err := regexp.Compile(pp.text); err != nil {
+			t.Errorf("%s: regex does not compile: %v", pp.id, err)
+		}
+		c, ok := cases[pp.id]
+		if !ok {
+			t.Errorf("%s (%s) has no case", pp.id, pp.preset)
+			continue
+		}
+		seen[pp.id] = true
+		var cfg golangciConfig
+		cfg.Linters.Exclusions.Generated = "disable"
+		cfg.Linters.Exclusions.Presets = []string{pp.preset}
+		s, err := newSuppressor(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !s.suppressed(c.linter, "a.go", 1, c.pos) {
+			t.Errorf("%s (%s): %q must be suppressed", pp.id, pp.preset, c.pos)
+		}
+		if s.suppressed(c.linter, "a.go", 1, c.neg) {
+			t.Errorf("%s (%s): %q must not be suppressed", pp.id, pp.preset, c.neg)
+		}
+	}
+	for id := range cases {
+		if !seen[id] {
+			t.Errorf("case %s names no preset rule", id)
+		}
 	}
 }
 
