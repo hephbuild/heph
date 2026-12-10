@@ -2,10 +2,10 @@ package main
 
 import (
 	"fmt"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/tools/go/analysis"
 	"honnef.co/go/tools/config"
@@ -55,41 +55,53 @@ var golangciDefaultChecks = []string{
 }
 
 // filterChecks narrows a honnef family's analyzers by golangci `checks`
-// patterns. Empty → golangci's default set ([`golangciDefaultChecks`]), NOT
-// honnef's stricter "all". Otherwise the patterns are applied in order over the
-// family's check names (the analyzer Name, e.g. "SA1000"): "all"/"*" enable
-// everything, "none" clear, a bare pattern enables matches, a "-"-prefixed
-// pattern disables them. Patterns may be globs (path.Match semantics, e.g.
-// "SA1*", "ST10??").
+// patterns. Unset (nil) → golangci's default set ([`golangciDefaultChecks`]),
+// NOT honnef's stricter "all"; an explicit `checks: []` selects nothing, as
+// golangci's createConfig keeps an empty list as written. Otherwise the
+// patterns are applied in order over the
+// family's check names (the analyzer Name, e.g. "SA1000"), with honnef's own
+// semantics (golangci copies them from staticcheck's lintcmd):
+//
+//   - "all" / "*" enable everything, "-all" disables it;
+//   - a trailing "*" is a glob. Without a digit it names a whole category, so
+//     "S*" is S1000… but NOT SA1000 or ST1000; with one it is a prefix, so
+//     "SA1*" is SA1000…SA1032;
+//   - anything else is a literal check name;
+//   - a "-" prefix disables what the rest of the pattern selects.
+//
+// "none" (clear everything) is a heph-govet extension golangci does not have.
 func filterChecks(in []*analysis.Analyzer, checks []string) []*analysis.Analyzer {
-	if len(checks) == 0 {
+	if checks == nil {
 		checks = golangciDefaultChecks
 	}
 	enabled := make(map[string]bool, len(in))
-	apply := func(pat string, on bool) {
-		switch pat {
-		case "all", "*":
+	for _, check := range checks {
+		on := true
+		if len(check) > 1 && check[0] == '-' {
+			on = false
+			check = check[1:]
+		}
+		switch {
+		case check == "all" || check == "*":
 			for _, a := range in {
 				enabled[a.Name] = on
 			}
-			return
-		case "none":
+		case check == "none":
+			clear(enabled)
+		case strings.HasSuffix(check, "*"):
+			prefix := strings.TrimSuffix(check, "*")
+			isCategory := strings.IndexFunc(prefix, unicode.IsNumber) == -1
 			for _, a := range in {
-				enabled[a.Name] = false
+				if isCategory {
+					if checkCategory(a.Name) == prefix {
+						enabled[a.Name] = on
+					}
+				} else if strings.HasPrefix(a.Name, prefix) {
+					enabled[a.Name] = on
+				}
 			}
-			return
-		}
-		for _, a := range in {
-			if ok, _ := path.Match(pat, a.Name); ok {
-				enabled[a.Name] = on
-			}
-		}
-	}
-	for _, c := range checks {
-		if strings.HasPrefix(c, "-") {
-			apply(strings.TrimPrefix(c, "-"), false)
-		} else {
-			apply(c, true)
+		default:
+			enabled[check] = on
 		}
 	}
 	out := make([]*analysis.Analyzer, 0, len(in))
@@ -99,6 +111,15 @@ func filterChecks(in []*analysis.Analyzer, checks []string) []*analysis.Analyzer
 		}
 	}
 	return out
+}
+
+// checkCategory is a check name's letters before its first digit: "SA" for
+// SA1000, "S" for S1000, "QF" for QF1001.
+func checkCategory(name string) string {
+	if i := strings.IndexFunc(name, unicode.IsNumber); i >= 0 {
+		return name[:i]
+	}
+	return name
 }
 
 // applyGovetFlags sets per-analyzer flag values from `settings.govet.settings`
