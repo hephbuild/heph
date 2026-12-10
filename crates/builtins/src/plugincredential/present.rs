@@ -172,10 +172,10 @@ pub struct Helper {
 /// for a credential presented as `[default]`.
 pub const AWS_DEFAULT_PROFILE: &str = "default";
 
-/// `${netrc:<field>}`: a material field written as one netrc token, refused
-/// at render when it is empty, holds whitespace or starts with `"`. What
-/// `heph.auth.netrc` writes for its `login` and `password`.
-pub const NETRC_KIND: &str = "netrc";
+/// `${netrc:<field>}`, what `heph.auth.netrc` writes for its `login` and
+/// `password`, and why a value cannot be one netrc token: the template
+/// renderer's, which the SDK owns since presenters in several plugins share it.
+pub use hplugin::credential::kit::{NETRC_KIND, NetrcTokenProblem};
 
 /// The presented file an AWS web-identity helper (`role`) reads its token
 /// from: `files = {"token": …}`, which `heph.auth.aws_web_identity` writes.
@@ -367,40 +367,6 @@ pub const NETRC_ENV: &str = "NETRC";
 /// The name of a credential's own netrc file in its directory, which a
 /// `files` entry beside a `netrc` presentation may not take.
 pub const NETRC_FILE: &str = "netrc";
-
-/// Why a value cannot be one netrc token: netrc splits on whitespace, and
-/// curl reads a leading `"` as a quote. Its `Display` never quotes the value,
-/// which may be material.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetrcTokenProblem {
-    Empty,
-    Whitespace,
-    LeadingQuote,
-}
-
-impl NetrcTokenProblem {
-    pub fn of(value: &str) -> Option<Self> {
-        if value.is_empty() {
-            Some(Self::Empty)
-        } else if value.chars().any(char::is_whitespace) {
-            Some(Self::Whitespace)
-        } else if value.starts_with('"') {
-            Some(Self::LeadingQuote)
-        } else {
-            None
-        }
-    }
-}
-
-impl std::fmt::Display for NetrcTokenProblem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Empty => "is empty",
-            Self::Whitespace => "holds whitespace",
-            Self::LeadingQuote => "starts with `\"`",
-        })
-    }
-}
 
 impl Netrc {
     /// The machines, lowercased: what two credentials are compared by, since
@@ -863,7 +829,8 @@ mod tests {
             Some(&serde_json::json!(["github.com"]))
         );
 
-        // A helper alone is one call; nothing at all is none.
+        // A helper alone is one call, to the component of the plugin that owns
+        // its dialect's format (D7); nothing at all is none.
         let only = Presentation {
             helper: Some(Helper {
                 dialect: Some(Dialect::Kubernetes),
@@ -874,7 +841,7 @@ mod tests {
         let calls = only.calls().expect("calls");
         assert_eq!(
             calls.iter().map(|c| c.component).collect::<Vec<_>>(),
-            ["auth.kubernetes"]
+            ["k8s.kubernetes"]
         );
         assert!(Presentation::default().calls().expect("calls").is_empty());
     }

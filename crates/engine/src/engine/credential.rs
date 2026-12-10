@@ -36,7 +36,7 @@
 //! useful, not the token.
 
 use crate::engine::Engine;
-use crate::engine::credential_presenter::PresenterRegistry;
+use crate::engine::credential_presenter::{PresenterPluginMissing, PresenterRegistry};
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
 use crate::engine::request_state::RequestState;
@@ -1402,6 +1402,7 @@ impl Engine {
     /// presentation it uses. A target source, and any source whose kind
     /// defers its yield, is checked at acquire instead (E2).
     pub fn check_declared_kinds(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
+        self.check_presenter_plugins(addr, def)?;
         for (index, source) in def.sources.iter().enumerate() {
             let Some((component, kind)) = self.source_component(source)? else {
                 continue;
@@ -1410,6 +1411,38 @@ impl Engine {
                 .yields(&source.config()?)
                 .with_context(|| format!("credential {addr}: source `{component}`"))?;
             self.check_source_kind(addr, def, index, source, &yields)?;
+        }
+        Ok(())
+    }
+
+    /// D7: every presenter a presentation of `def` calls (the credential's
+    /// own and each source's) belongs to a configured plugin. A presenter's
+    /// plugin is its component's prefix; one that is not configured is a
+    /// [`PresenterPluginMissing`] naming the entry to add. A configured plugin
+    /// that lacks the component is the kind check's [`UnknownPresenter`].
+    fn check_presenter_plugins(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
+        let presentations = def
+            .present
+            .iter()
+            .chain(def.sources.iter().filter_map(|s| s.present.as_ref()));
+        for present in presentations {
+            for call in present.calls()? {
+                if self.presenter(call.component).is_ok() {
+                    continue;
+                }
+                let plugin = call
+                    .component
+                    .split_once('.')
+                    .map_or(call.component, |(plugin, _)| plugin);
+                if !self.plugins.contains_key(plugin) {
+                    return Err(PresenterPluginMissing {
+                        credential: addr.format(),
+                        component: call.component.to_string(),
+                        plugin: plugin.to_string(),
+                    }
+                    .into());
+                }
+            }
         }
         Ok(())
     }
@@ -2813,10 +2846,9 @@ mod tests {
             ProbeOutcome::Applies => panic!("a hung probe applied"),
         }
     }
-    use hbuiltins::plugincredential::presenters::{
-        AWS_CONFIG_NAME, AWS_CREDENTIALS_NAME, AWS_NO_DEFAULT_PROFILE, NETRC_MERGED_NAME,
-    };
+    use hbuiltins::plugincredential::presenters::NETRC_MERGED_NAME;
     use hplugin::driver::Deferred;
+    use hplugin_aws::{AWS_CONFIG_NAME, AWS_CREDENTIALS_NAME, AWS_NO_DEFAULT_PROFILE};
 
     /// I6: a runtime read's edge has a credential's flags (`hashed: false,
     /// runtime: false`) but not its annotation, so the predicate — and every
@@ -3144,13 +3176,17 @@ mod tests {
         .expect("not an AWS credential");
     }
 
-    /// The presenters the engine registers for the auth plugin.
+    /// The presenters of the auth plugin and of the aws plugin, whose merge
+    /// these tests exercise.
     fn auth_presenters() -> PresenterRegistry {
-        PresenterRegistry::with_plugin(
-            "auth",
-            hbuiltins::plugincredential::presenters::presenters(),
-        )
-        .expect("register the auth presenters")
+        PresenterRegistry::with_plugins([
+            (
+                "auth",
+                hbuiltins::plugincredential::presenters::presenters(),
+            ),
+            (hplugin_aws::PLUGIN, hplugin_aws::presenters()),
+        ])
+        .expect("register the auth and aws presenters")
     }
 
     fn finish(
@@ -3182,7 +3218,7 @@ mod tests {
                 netrc: None,
             },
             sections: vec![(
-                "auth.aws".to_string(),
+                hplugin_aws::PLUGIN.to_string(),
                 vec![ConfigSection {
                     claims,
                     entries: vec![(

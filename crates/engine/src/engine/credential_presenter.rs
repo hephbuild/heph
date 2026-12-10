@@ -65,6 +65,38 @@ impl std::fmt::Display for UnknownPresenter {
 
 impl std::error::Error for UnknownPresenter {}
 
+/// A presentation calls a presenter whose plugin the workspace does not
+/// configure (D7): refused before anything is acquired, naming the plugin
+/// entry to add. The plugin is the component's prefix, so the engine names it
+/// without knowing any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenterPluginMissing {
+    /// The credential whose presentation calls it.
+    pub credential: String,
+    /// The component called, `<plugin>[.<local>]`.
+    pub component: String,
+    /// The plugin that would provide it.
+    pub plugin: String,
+}
+
+impl std::fmt::Display for PresenterPluginMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            credential,
+            component,
+            plugin,
+        } = self;
+        write!(
+            f,
+            "credential {credential} presents through `{component}`, the `{plugin}` plugin's \
+             presenter, and this workspace does not configure the `{plugin}` plugin: add its \
+             entry (`path:` or `url:` of its manifest) to `plugins:` in `.hephconfig`"
+        )
+    }
+}
+
+impl std::error::Error for PresenterPluginMissing {}
+
 /// What one presenter call left behind, once the host wrote it.
 #[derive(Debug, Default)]
 pub struct PresentedCall {
@@ -238,18 +270,19 @@ impl PresenterRegistry {
         out
     }
 
-    /// Test convenience: a registry holding one plugin's presenters, named
+    /// Test convenience: a registry holding these plugins' presenters, named
     /// as the engine would name them.
     #[cfg(test)]
-    pub(crate) fn with_plugin(
-        plugin: &str,
-        presenters: Vec<Arc<dyn CredentialPresenter>>,
+    pub(crate) fn with_plugins<'p>(
+        plugins: impl IntoIterator<Item = (&'p str, Vec<Arc<dyn CredentialPresenter>>)>,
     ) -> anyhow::Result<Self> {
         let mut r = Self::default();
-        let prepared = r.prepare(plugin, presenters, |local| {
-            Ok(crate::engine::engine::component_name(plugin, local))
-        })?;
-        r.insert(prepared);
+        for (plugin, presenters) in plugins {
+            let prepared = r.prepare(plugin, presenters, |local| {
+                Ok(crate::engine::engine::component_name(plugin, local))
+            })?;
+            r.insert(prepared);
+        }
         Ok(r)
     }
 }

@@ -39,7 +39,9 @@ fn workspace() -> htestkit::Workspace {
                 .with_managed_driver(Box::new(pluginoci::push::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::pull::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::exists::Driver::new()))
-                .with_managed_driver(Box::new(pluginoci::tag::Driver::new())))
+                .with_managed_driver(Box::new(pluginoci::tag::Driver::new()))
+                // `heph.auth.docker` presents through `oci.docker` (D7).
+                .with_presenters(pluginoci::credential::presenters()))
         })
         .build()
         .expect("build workspace")

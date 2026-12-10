@@ -1,138 +1,14 @@
 use super::*;
+use hplugin::credential::kit::testing::{call, material, present_req, respond, text};
 use hplugin::credential::{
-    MergePart, check_declaration, check_merged, check_rendered, read_request,
+    MergePart, UnknownPresentRef, check_declaration, check_merged, check_rendered, read_request,
 };
-
-fn material(pairs: &[(&str, &str)], expires_at: Option<u64>) -> Material {
-    Material {
-        fields: pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-            .collect(),
-        files: BTreeMap::new(),
-        expires_at,
-    }
-}
-
-fn json(b: &[u8]) -> serde_json::Value {
-    serde_json::from_slice(b).expect("valid json")
-}
-
-fn respond(
-    p: &dyn CredentialPresenter,
-    m: &Material,
-    stdin: &str,
-    config: Option<serde_json::Value>,
-) -> anyhow::Result<Vec<u8>> {
-    p.respond(&RespondRequest {
-        operation: Some("get".to_string()),
-        stdin: stdin.to_string(),
-        material: m.clone(),
-        config,
-    })
-}
-
-fn text(b: anyhow::Result<Vec<u8>>) -> String {
-    String::from_utf8(b.expect("respond")).expect("utf-8")
-}
-
-fn call() -> HelperCall {
-    HelperCall {
-        command: PathBuf::from("/usr/local/bin/heph"),
-        args: vec!["__auth-helper".to_string(), "x".to_string()],
-    }
-}
-
-fn present_req(credential: &str, config: serde_json::Value, m: &Material) -> PresentRequest {
-    PresentRequest {
-        credential: credential.to_string(),
-        package: "auth".to_string(),
-        material: m.clone(),
-        config,
-        deferred: BTreeMap::new(),
-        dir: PathBuf::from("/s/.heph/auth/c"),
-        files: BTreeMap::new(),
-        helper: Some(call()),
-    }
-}
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
-// The helper conformance tests, moved from `src/commands/auth_helper.rs`.
+// The helper conformance tests, moved from `src/commands/auth_helper.rs`. The
+// vendor formats' are in their plugins (aws, gcp, k8s, oci).
 // ---------------------------------------------------------------------------
-
-/// AWS rejects anything but `Version: 1`, and re-invokes against
-/// `Expiration`.
-#[test]
-fn aws_speaks_the_credential_process_contract() {
-    let m = material(
-        &[
-            ("access_key_id", "AKIA"),
-            ("secret_access_key", "sec"),
-            ("session_token", "tok"),
-        ],
-        Some(1_893_456_000),
-    );
-    let doc = json(&respond(&Aws, &m, "", None).expect("render"));
-    assert_eq!(doc["Version"], 1);
-    assert_eq!(doc["AccessKeyId"], "AKIA");
-    assert_eq!(doc["SecretAccessKey"], "sec");
-    assert_eq!(doc["SessionToken"], "tok");
-    assert_eq!(doc["Expiration"], "2030-01-01T00:00:00+00:00");
-}
-
-#[test]
-fn aws_accepts_either_spelling_of_a_field() {
-    // The AWS CLI prints `AccessKeyId`; an author's own `fields` map is more
-    // likely to say `access_key_id`. Both must work.
-    let m = material(&[("AccessKeyId", "A"), ("SecretAccessKey", "S")], None);
-    let doc = json(&respond(&Aws, &m, "", None).expect("render"));
-    assert_eq!(doc["AccessKeyId"], "A");
-    // No session token and no expiry: a long-lived key pair is a legal
-    // credential-process answer, and inventing an `Expiration` would make the
-    // SDK re-invoke forever.
-    assert!(doc.get("SessionToken").is_none());
-    assert!(doc.get("Expiration").is_none());
-}
-
-#[test]
-fn aws_names_what_is_missing_rather_than_emitting_a_half_document() {
-    let err = respond(&Aws, &material(&[("token", "t")], None), "", None).expect_err("must fail");
-    let msg = format!("{err:#}");
-    assert!(msg.contains("access key id"), "{msg}");
-    assert!(
-        msg.contains("token"),
-        "must name what the source did yield: {msg}"
-    );
-}
-
-#[test]
-fn gcp_speaks_the_executable_sourced_contract() {
-    let m = material(&[("id_token", "jwt")], Some(1_893_456_000));
-    let doc = json(&respond(&Gcp, &m, "", None).expect("render"));
-    assert_eq!(doc["version"], 1);
-    assert_eq!(doc["success"], true);
-    assert_eq!(doc["token_type"], "urn:ietf:params:oauth:token-type:jwt");
-    assert_eq!(doc["id_token"], "jwt");
-    // A Unix timestamp here, unlike AWS's RFC 3339 — the two protocols
-    // genuinely differ and getting it wrong fails inside the SDK.
-    assert_eq!(doc["expiration_time"], 1_893_456_000u64);
-}
-
-#[test]
-fn docker_answers_the_registry_it_was_asked_about() {
-    let out = respond(
-        &Docker,
-        &material(&[("token", "t")], None),
-        "ghcr.io\n",
-        None,
-    );
-    let doc = json(&out.expect("render"));
-    assert_eq!(doc["ServerURL"], "ghcr.io");
-    assert_eq!(doc["Secret"], "t");
-    // The identity-token convention: a registry accepts a bearer token
-    // through a username/password protocol only under this literal username.
-    assert_eq!(doc["Username"], "<token>");
-}
 
 #[test]
 fn git_frames_key_values_and_echoes_the_hosts_it_was_asked_about() {
@@ -154,26 +30,10 @@ fn git_output_always_ends_with_the_blank_line_that_terminates_it() {
     assert!(out.ends_with("\n\n"), "{out:?}");
 }
 
-#[test]
-fn kubernetes_speaks_the_exec_credential_object() {
-    let m = material(&[("token", "t")], Some(1_893_456_000));
-    let doc = json(&respond(&Kubernetes, &m, "", None).expect("render"));
-    assert_eq!(doc["apiVersion"], "client.authentication.k8s.io/v1beta1");
-    assert_eq!(doc["kind"], "ExecCredential");
-    assert_eq!(doc["status"]["token"], "t");
-    assert_eq!(
-        doc["status"]["expirationTimestamp"],
-        "2030-01-01T00:00:00+00:00"
-    );
-}
-
 // ---------------------------------------------------------------------------
-// T-P: request matching.
+// T-P: request matching. The docker half is `oci.docker`'s
+// (`plugin-oci/src/pluginoci/credential_tests.rs`).
 // ---------------------------------------------------------------------------
-
-fn docker_cfg(registries: &[&str]) -> Option<serde_json::Value> {
-    Some(serde_json::json!({ "dialect": "Docker", "registries": registries }))
-}
 
 fn git_cfg(hosts: &[&str]) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "dialect": "Git", "hosts": hosts }))
@@ -186,38 +46,7 @@ fn is_unmatched(r: &anyhow::Result<Vec<u8>>) -> bool {
 #[test]
 fn printer_matches_requests() {
     let m = material(&[("token", "t")], None);
-    let docker = |stdin: &str, declared: &[&str]| respond(&Docker, &m, stdin, docker_cfg(declared));
     let git = |stdin: &str, declared: &[&str]| respond(&Git, &m, stdin, git_cfg(declared));
-
-    // docker: equal to a declared registry; the ServerURL is what was asked.
-    let doc = json(&docker("registry.example.com\n", &["registry.example.com"]).expect("match"));
-    assert_eq!(doc["ServerURL"], "registry.example.com");
-    // Host case-insensitive; one scheme and one trailing slash stripped.
-    for asked in [
-        "REGISTRY.example.com",
-        "https://registry.example.com/",
-        "http://registry.example.com",
-    ] {
-        docker(asked, &["registry.example.com"]).expect(asked);
-    }
-    // A declared key with a scheme matches its bare host too.
-    docker("ghcr.io", &["https://ghcr.io/"]).expect("declared with a scheme");
-    // No match, nothing else stripped: a suffix, empty stdin, the port, a
-    // trailing dot, userinfo, a path, two slashes, IDN in either direction.
-    for (asked, declared) in [
-        ("registry.example.com.evil", "registry.example.com"),
-        ("", "registry.example.com"),
-        ("registry:5000", "registry"),
-        ("registry.example.com.", "registry.example.com"),
-        ("user@registry.example.com", "registry.example.com"),
-        ("registry.example.com/v2", "registry.example.com"),
-        ("https://registry.example.com//", "registry.example.com"),
-        ("bücher.example", "xn--bcher-kva.example"),
-        ("xn--bcher-kva.example", "bücher.example"),
-    ] {
-        let r = docker(asked, &[declared]);
-        assert!(is_unmatched(&r), "{asked:?} vs {declared}: {r:?}");
-    }
 
     // git: https and a declared host; unknown keys ignored.
     let out = text(git(
@@ -272,17 +101,15 @@ fn printer_matches_requests() {
 
     // store and erase: success, empty stdout.
     for op in ["store", "erase"] {
-        for p in [&Docker as &dyn CredentialPresenter, &Git] {
-            let out = p
-                .respond(&RespondRequest {
-                    operation: Some(op.to_string()),
-                    stdin: "protocol=https\nhost=elsewhere\n\n".to_string(),
-                    material: m.clone(),
-                    config: git_cfg(&["github.com"]),
-                })
-                .expect("no-op");
-            assert!(out.is_empty(), "{op}");
-        }
+        let out = Git
+            .respond(&RespondRequest {
+                operation: Some(op.to_string()),
+                stdin: "protocol=https\nhost=elsewhere\n\n".to_string(),
+                material: m.clone(),
+                config: git_cfg(&["github.com"]),
+            })
+            .expect("no-op");
+        assert!(out.is_empty(), "{op}");
     }
 
     // The request body is bounded by the host: exactly 64 KiB is accepted,
@@ -304,30 +131,18 @@ fn printer_matches_requests() {
 fn an_unmatched_helper_request_fails_naming_the_declared_ones() {
     let m = material(&[("token", "secret-material")], None);
     let err = respond(
-        &Docker,
-        &m,
-        "evil.example\n",
-        docker_cfg(&["ghcr.io", "registry.example.com"]),
-    )
-    .expect_err("miss");
-    let unmatched = err.downcast_ref::<UnmatchedRequest>().expect("typed");
-    assert_eq!(unmatched.declared, ["ghcr.io", "registry.example.com"]);
-    let msg = format!("{err:#}");
-    assert!(msg.contains("evil.example"), "{msg}");
-    assert!(msg.contains("ghcr.io, registry.example.com"), "{msg}");
-    assert!(!msg.contains("secret-material"), "{msg}");
-
-    let err = respond(
         &Git,
         &m,
         "protocol=https\nhost=gitlab.com\n\n",
-        git_cfg(&["github.com"]),
+        git_cfg(&["github.com", "gitlab.example.com"]),
     )
     .expect_err("miss");
     let msg = format!("{err:#}");
-    assert!(err.downcast_ref::<UnmatchedRequest>().is_some(), "{msg}");
+    let unmatched = err.downcast_ref::<UnmatchedRequest>().expect("typed");
+    assert_eq!(unmatched.declared, ["github.com", "gitlab.example.com"]);
     assert!(msg.contains("https://gitlab.com"), "{msg}");
-    assert!(msg.contains("github.com"), "{msg}");
+    assert!(msg.contains("github.com, gitlab.example.com"), "{msg}");
+    assert!(!msg.contains("secret-material"), "{msg}");
 }
 
 // ---------------------------------------------------------------------------
@@ -337,42 +152,55 @@ fn an_unmatched_helper_request_fails_naming_the_declared_ones() {
 #[test]
 fn every_builtin_declaration_passes_the_host_check() {
     let ps = presenters();
-    assert_eq!(ps.len(), 7);
+    let names: Vec<_> = ps.iter().map(|p| p.name()).collect();
+    assert_eq!(names, ["template", "netrc", "git"]);
     for p in &ps {
         let component = format!("{AUTH_PLUGIN}.{}", p.name());
         check_declaration(&component, &p.declaration()).unwrap_or_else(|e| {
             panic!("{component}: {e:#}");
         });
     }
-    for d in Dialect::ALL {
-        let p = presenter(d.as_str()).expect("a presenter per dialect");
-        assert_eq!(format!("{AUTH_PLUGIN}.{}", p.name()), dialect_component(d));
-        assert!(p.declaration().responds, "{}", d.as_str());
+}
+
+/// D7: each dialect names the component of the plugin that owns its wire
+/// format. Only git's is auth's own; the rest are vendor plugins', which a
+/// workspace configures (the engine refuses a presentation whose plugin it
+/// does not have, naming it).
+#[test]
+fn every_dialect_names_its_owning_plugins_component() {
+    let mapped: Vec<_> = Dialect::ALL
+        .into_iter()
+        .map(|d| (d.as_str(), dialect_component(d)))
+        .collect();
+    assert_eq!(
+        mapped,
+        [
+            ("aws", "aws"),
+            ("gcp", "gcp"),
+            ("docker", "oci.docker"),
+            ("git", "auth.git"),
+            ("kubernetes", "k8s.kubernetes"),
+        ]
+    );
+    let git = presenter("git").expect("auth's own dialect");
+    assert_eq!(
+        format!("{AUTH_PLUGIN}.{}", git.name()),
+        dialect_component(Dialect::Git)
+    );
+    assert!(git.declaration().responds);
+    for d in Dialect::ALL.into_iter().filter(|d| *d != Dialect::Git) {
+        assert!(presenter(d.as_str()).is_none(), "{} moved out", d.as_str());
     }
 }
 
 #[test]
 fn every_helper_render_stays_inside_its_declaration() {
-    let m = material(&[("token", "t"), ("id_token", "j")], None);
-    let cfg = serde_json::json!({
-        "registries": ["ghcr.io"],
-        "hosts": ["github.com", "gitlab.com"],
-        "audience": "aud",
-        "impersonate": "sa@p.iam.gserviceaccount.com",
-        "profile": "ecr",
-        "default": true,
-    });
-    for p in presenters() {
-        if p.name() == "template" || p.name() == "netrc" {
-            continue;
-        }
-        let component = format!("{AUTH_PLUGIN}.{}", p.name());
-        let rendered = p
-            .present(&present_req("//auth:c", cfg.clone(), &m))
-            .expect("present");
-        check_rendered(&component, &p.declaration(), &rendered)
-            .unwrap_or_else(|e| panic!("{component}: {e:#}"));
-    }
+    let m = material(&[("token", "t")], None);
+    let cfg = serde_json::json!({"hosts": ["github.com", "gitlab.com"]});
+    let rendered = Git
+        .present(&present_req("//auth:c", cfg, &m))
+        .expect("present");
+    check_rendered("auth.git", &Git.declaration(), &rendered).expect("declared");
 }
 
 #[test]
@@ -396,22 +224,10 @@ fn git_presents_one_helper_per_host_through_the_environment() {
     );
 }
 
+/// The shim a presenter's `shims` names (e.g. `oci.docker`'s) execs the
+/// helper argv with the tool's own arguments.
 #[test]
-fn docker_presents_a_cred_helpers_config_and_its_shim() {
-    let m = material(&[("token", "t")], None);
-    let r = Docker
-        .present(&present_req(
-            "//auth:reg",
-            serde_json::json!({"registries": ["ghcr.io"]}),
-            &m,
-        ))
-        .expect("present");
-    assert_eq!(
-        r.files["config.json"],
-        br#"{"credHelpers":{"ghcr.io":"heph"}}"#
-    );
-    assert_eq!(r.env["DOCKER_CONFIG"], "/s/.heph/auth/c/docker");
-    assert_eq!(r.shims, [DOCKER_SHIM]);
+fn a_shim_execs_the_helper_argv() {
     assert_eq!(
         shim_script(&call()),
         "#!/bin/sh\nexec /usr/local/bin/heph __auth-helper x \"$@\"\n"
@@ -451,118 +267,14 @@ fn template_presenter_renders_files_that_name_each_other() {
 const TEMPLATE_COMPONENT: &str = hplugin::credential::TEMPLATE_PRESENTER;
 
 // ---------------------------------------------------------------------------
-// Merges.
+// Merges. The aws merge is the aws plugin's.
 // ---------------------------------------------------------------------------
-
-fn aws_part(credential: &str, cfg: serde_json::Value) -> MergePart {
-    let m = material(&[], None);
-    let r = Aws
-        .present(&present_req(credential, cfg, &m))
-        .expect("present");
-    MergePart {
-        credential: credential.to_string(),
-        sections: r.sections,
-    }
-}
 
 fn merge_req(parts: Vec<MergePart>) -> MergeRequest {
     MergeRequest {
         dir: PathBuf::from("/s/.heph/auth"),
         parts,
     }
-}
-
-#[test]
-fn aws_merge_writes_one_config_with_default_first() {
-    let parts = vec![
-        aws_part("//auth:ecr", serde_json::json!({"profile": "ecr"})),
-        aws_part("//auth:main", serde_json::json!({})),
-    ];
-    let merged = Aws.merge(&merge_req(parts)).expect("merge");
-    check_merged("auth.aws", &Aws.declaration(), &merged).expect("declared");
-    assert_eq!(
-        String::from_utf8(merged.files[AWS_CONFIG_NAME].clone()).expect("utf-8"),
-        "# //auth:main\n[default]\ncredential_process = /usr/local/bin/heph __auth-helper x\n\
-         # //auth:ecr\n[profile ecr]\ncredential_process = /usr/local/bin/heph __auth-helper x\n"
-    );
-    assert!(merged.files[AWS_CREDENTIALS_NAME].is_empty());
-    assert_eq!(merged.env["AWS_CONFIG_FILE"], "/s/.heph/auth/aws-config");
-    assert_eq!(
-        merged.env["AWS_SHARED_CREDENTIALS_FILE"],
-        "/s/.heph/auth/aws-credentials"
-    );
-    assert_eq!(merged.env["AWS_PROFILE"], "default");
-}
-
-#[test]
-fn aws_merge_without_a_default_selects_no_ambient_profile() {
-    let parts = vec![aws_part(
-        "//auth:ecr",
-        serde_json::json!({"profile": "ecr"}),
-    )];
-    let merged = Aws.merge(&merge_req(parts)).expect("merge");
-    assert_eq!(merged.env["AWS_PROFILE"], AWS_NO_DEFAULT_PROFILE);
-}
-
-#[test]
-fn aws_merge_refuses_one_profile_claimed_twice() {
-    let parts = vec![
-        aws_part("//auth:a", serde_json::json!({"profile": "ecr"})),
-        aws_part(
-            "//auth:b",
-            serde_json::json!({"profile": "x", "default": true}),
-        ),
-        aws_part("//auth:c", serde_json::json!({"profile": "ecr"})),
-    ];
-    let err = Aws.merge(&merge_req(parts)).expect_err("clash");
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("//auth:a and //auth:c both present the AWS profile `ecr`"),
-        "{msg}"
-    );
-
-    let parts = vec![
-        aws_part("//auth:a", serde_json::json!({})),
-        aws_part(
-            "//auth:b",
-            serde_json::json!({"profile": "x", "default": true}),
-        ),
-    ];
-    let msg = format!("{:#}", Aws.merge(&merge_req(parts)).expect_err("clash"));
-    assert!(
-        msg.contains("//auth:a and //auth:b both present as `[default]`"),
-        "{msg}"
-    );
-}
-
-#[test]
-fn aws_web_identity_renders_role_and_token_file() {
-    let m = material(&[], None);
-    let mut req = present_req(
-        "//auth:ci",
-        serde_json::json!({"role": "arn:aws:iam::1:role/ci", "session_name": "ci"}),
-        &m,
-    );
-    req.files
-        .insert("token".to_string(), PathBuf::from("/s/.heph/auth/c/token"));
-    let r = Aws.present(&req).expect("present");
-    assert_eq!(
-        r.sections,
-        [ConfigSection {
-            claims: vec!["default".to_string()],
-            entries: vec![
-                ("role_arn".to_string(), "arn:aws:iam::1:role/ci".to_string()),
-                (
-                    "web_identity_token_file".to_string(),
-                    "/s/.heph/auth/c/token".to_string()
-                ),
-                ("role_session_name".to_string(), "ci".to_string()),
-            ],
-        }]
-    );
-    req.files.clear();
-    let msg = format!("{:#}", Aws.present(&req).expect_err("no token"));
-    assert!(msg.contains("presented file `token`"), "{msg}");
 }
 
 fn netrc_part(credential: &str, machines: &[&str]) -> MergePart {
@@ -755,12 +467,4 @@ fn shell_join_quotes_what_a_shell_would_otherwise_split() {
         ),
         "'/Applications/My Tools/heph' //auth:aws"
     );
-}
-
-#[test]
-fn an_aws_config_value_cannot_end_its_line() {
-    ini_line("role_arn", "arn:aws:iam::1:role/r").expect("an ARN");
-    for bad in ["a\nb", "a\rb", "arn\n[profile evil]"] {
-        ini_line("role_arn", bad).expect_err(bad);
-    }
 }

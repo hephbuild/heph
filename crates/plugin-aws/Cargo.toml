@@ -1,0 +1,18 @@
+[package]
+name = "plugin-aws"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The presenter seam and the presenters' shared kit (`hplugin::credential`).
+hplugin = { package = "plugin", path = "../plugin" }
+hmodel = { package = "model", path = "../model" }
+anyhow = "1.0.104"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }

@@ -13,6 +13,10 @@ heph = { path = "../.." }
 hengine = { package = "engine", path = "../engine", features = ["test-support"] }
 htestkit = { package = "testkit", path = "../testkit" }
 hplugin-oci = { package = "plugin-oci", path = "../plugin-oci" }
+# The vendor presenters (D7), configured by `common::Workspace`.
+hplugin-aws = { package = "plugin-aws", path = "../plugin-aws" }
+hplugin-gcp = { package = "plugin-gcp", path = "../plugin-gcp" }
+hplugin-k8s = { package = "plugin-k8s", path = "../plugin-k8s" }
 # `heph.gh.release_asset` + `gh.asset_url`, behind the function ABI.
 hplugin-gh = { package = "plugin-gh", path = "../plugin-gh" }
 serde_yaml = "0.9"

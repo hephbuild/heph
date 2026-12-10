@@ -4,9 +4,35 @@
 
 use super::keys_golden::{call, list, map, s};
 use super::*;
-use crate::engine::cache_test_support::{addr, test_engine};
+use crate::engine::cache_test_support::addr;
+use crate::engine::engine::PluginParts;
 use hcore::htvalue::Value;
 use hplugin::credential::source::MaterialKind;
+
+/// An engine with the vendor presenters' plugins configured beside auth's
+/// (D7): the rows below present through aws, kubernetes and docker.
+fn test_engine() -> (Engine, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _rt = crate::engine::test_rt_enter();
+    let mut engine = Engine::new(crate::engine::Config {
+        parallelism: None,
+        ..crate::engine::Config::for_tests(dir.path())
+    })
+    .expect("engine");
+    for (plugin, presenters) in [
+        (hplugin_aws::PLUGIN, hplugin_aws::presenters()),
+        (hplugin_gcp::PLUGIN, hplugin_gcp::presenters()),
+        (hplugin_k8s::PLUGIN, hplugin_k8s::presenters()),
+        ("oci", hplugin_oci::pluginoci::credential::presenters()),
+    ] {
+        engine
+            .register_plugin(plugin, |_| {
+                Ok(PluginParts::default().with_presenters(presenters))
+            })
+            .expect("register a presenter plugin");
+    }
+    (engine, dir)
+}
 
 /// What the check said about one declaration.
 #[derive(Debug)]

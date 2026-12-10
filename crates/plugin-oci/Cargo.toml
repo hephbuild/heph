@@ -50,6 +50,8 @@ hex = "0.4"
 bollard = "0.21"
 
 [dev-dependencies]
+# The presenter fixtures (`hplugin::credential::kit::testing`).
+hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
 tempfile = "3"
 # Decodes what `gzip.rs` writes, with a decoder that is not the encoder.
 flate2 = "1.1.11"

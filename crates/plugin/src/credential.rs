@@ -14,6 +14,7 @@
 //! Every type that crosses the seam is plain data (`serde` both ways), so the
 //! same calls can later be encoded across a cdylib boundary unchanged.
 
+pub mod kit;
 pub mod source;
 
 use anyhow::Context as _;
@@ -150,7 +151,7 @@ pub struct PresenterDecl {
     pub files: Vec<String>,
     /// A subdirectory of the presentation directory the presenter's files go
     /// into instead (Docker's `DOCKER_CONFIG` names a directory). Reserved to
-    /// the builtin owner of that host name.
+    /// the first-party owner of that host name.
     pub subdir: Option<String>,
     /// Keys of the config sections it hands its [`merge`](CredentialPresenter::merge).
     pub config_keys: Vec<String>,
@@ -336,8 +337,11 @@ impl std::error::Error for UnmatchedRequest {}
 pub const TEMPLATE_PRESENTER: &str = "auth.template";
 /// The builtin git presenter: the only one that may produce `GIT_CONFIG_*`.
 pub const INDEXED_ENV_OWNER: &str = "auth.git";
-/// The builtin owner of each host-reserved name it may declare.
-const HOST_NAME_OWNERS: &[(&str, &str)] = &[("docker", "auth.docker"), ("netrc", "auth.netrc")];
+/// The first-party owner of each host-reserved name it may declare: the
+/// Docker config directory is the oci plugin's presenter's (D7), the merged
+/// netrc the auth plugin's. Plugin names are unique, so the component name
+/// identifies the plugin.
+const HOST_NAME_OWNERS: &[(&str, &str)] = &[("docker", "oci.docker"), ("netrc", "auth.netrc")];
 
 /// Names the host uses in a presentation directory itself: the shim
 /// directory, Docker's config directory and the merged netrc. `pin.json`, the
@@ -528,8 +532,8 @@ pub fn check_declaration(component: &str, decl: &PresenterDecl) -> anyhow::Resul
         && !owned.contains(&sub.as_str())
     {
         anyhow::bail!(
-            "presenter `{component}` declares the subdirectory `{sub}`; only a builtin owner of a \
-             host name may"
+            "presenter `{component}` declares the subdirectory `{sub}`; only the first-party \
+             owner of a host name may"
         );
     }
     check_case_collisions(
@@ -871,8 +875,9 @@ mod tests {
             subdir: Some("docker".to_string()),
             ..PresenterDecl::default()
         };
-        assert!(check_declaration("auth.docker", &owner).is_ok());
+        assert!(check_declaration("oci.docker", &owner).is_ok());
         assert!(check_declaration("p.x", &owner).is_err());
+        assert!(check_declaration("auth.docker", &owner).is_err());
     }
 
     #[test]
