@@ -50,14 +50,20 @@ pub fn cc_tool(cctool_addr: &str, goos: &str, race: bool) -> Option<(String, Val
 /// every file the `cctool` target stages on the target's `PATH` by name, ahead
 /// of anything else, so no pick is needed when it stages more than the
 /// compiler. `command -v` resolves it to an absolute path, which `go` needs
-/// since it re-invokes `CC` from various working directories.
+/// since it re-invokes `CC` from various working directories. A race build
+/// passes the host `PATH` through ([`cc_runtime_pass_env`]), so a `cctool`
+/// staging no file named `cc` would let a host `cc` answer: the prelude fails
+/// unless the resolved `cc` is one of `$TOOL_CC`'s files, as
+/// [`go_run_prelude`] does for `go`.
+///
+/// [`go_run_prelude`]: crate::plugingo::addr_util::go_run_prelude
 pub fn cc_prelude(goos: &str, race: bool) -> Vec<String> {
     if !crate::plugingo::factors::cgo_required(goos, race) {
         return Vec::new();
     }
     vec![
-        "CC=\"$(command -v cc)\" || { echo \"the cctool target put no cc on PATH: \\$TOOL_CC is '$TOOL_CC'\" >&2; exit 1; }"
-            .to_string(),
+        crate::plugingo::addr_util::staged_tool_on_path_check("cc", "TOOL_CC", "cctool"),
+        "CC=\"$heph_found\"".to_string(),
         "export CC".to_string(),
     ]
 }
@@ -131,45 +137,78 @@ mod tests {
         assert_eq!(group, CC_TOOL_GROUP);
         assert!(matches!(value, Value::List(v) if v.len() == 1));
         let prelude = cc_prelude("linux", true).join("\n");
-        assert!(prelude.contains(r#"CC="$(command -v cc)""#), "{prelude}");
+        assert!(prelude.contains("command -v cc"), "{prelude}");
+        assert!(prelude.contains("${TOOL_CC-}"), "{prelude}");
         assert!(!prelude.contains("$SRC_CC"), "{prelude}");
         assert_eq!(cc_runtime_pass_env("linux", true), vec!["PATH".to_string()]);
     }
 
-    /// Run by `bash`, the prelude exports the absolute path of the `cc` on
-    /// `PATH`, and names the missing compiler when there is none.
+    /// An executable `#!/bin/sh` script `bin/name`, returning its path.
+    fn fake_tool(bin: &std::path::Path, name: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin).expect("bin");
+        let p = bin.join(name);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        p.to_str().expect("utf-8").to_string()
+    }
+
+    /// Run the cgo race prelude under `bash -u -e` with `PATH` and `TOOL_CC`,
+    /// printing `$CC`.
+    fn run_cc_prelude(path: &std::ffi::OsStr, tool_cc: &str) -> std::process::Output {
+        let mut script = cc_prelude("linux", true).join("\n");
+        script.push_str("\nprintf '%s' \"$CC\"");
+        std::process::Command::new(crate::plugingo::addr_util::host_bash())
+            .args(["-u", "-e", "-c", &script])
+            .env("PATH", path)
+            .env("TOOL_CC", tool_cc)
+            .output()
+            .expect("bash")
+    }
+
+    /// Run by `bash`, the prelude exports the absolute path of the staged `cc`
+    /// on `PATH`, and names the missing compiler when there is none.
     #[test]
     fn cc_prelude_exports_the_cc_on_path() {
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).expect("bin");
-        let cc = bin.join("cc");
-        std::fs::write(&cc, "#!/bin/sh\nexit 0\n").expect("write");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let mut script = cc_prelude("linux", true).join("\n");
-        script.push_str("\nprintf '%s' \"$CC\"");
-        let bash = crate::plugingo::addr_util::host_bash();
-        let run = |path: &std::path::Path| {
-            std::process::Command::new(&bash)
-                .args(["-u", "-e", "-c", &script])
-                .env("PATH", path)
-                .env("TOOL_CC", "x")
-                .output()
-                .expect("bash")
-        };
+        let cc = fake_tool(&bin, "cc");
+        let ld = fake_tool(&bin, "ld");
 
-        let out = run(&bin);
+        let out = run_cc_prelude(bin.as_os_str(), &format!("{ld} {cc}"));
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            cc.to_str().expect("utf-8")
-        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), cc);
 
-        let out = run(dir.path());
+        let out = run_cc_prelude(dir.path().as_os_str(), &cc);
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("put no cc on PATH"), "{stderr}");
+        assert!(stderr.contains("no staged cc is on PATH"), "{stderr}");
+    }
+
+    /// A `cctool` whose compiler file is not named `cc` (here `clang`) stages
+    /// no `cc`, so `PATH` falls through to a host `cc` later on it. The prelude
+    /// refuses that `cc` rather than building with the host's compiler, and
+    /// says what the target must output.
+    #[test]
+    fn cc_prelude_refuses_a_host_cc_behind_the_staged_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staged = dir.path().join("sandbox/bin");
+        let clang = fake_tool(&staged, "clang");
+        let host = dir.path().join("host/bin");
+        let host_cc = fake_tool(&host, "cc");
+        let path = std::env::join_paths([&staged, &host]).expect("PATH");
+
+        let out = run_cc_prelude(&path, &clang);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("no staged cc is on PATH"), "{stderr}");
+        assert!(stderr.contains(&host_cc), "names what it found: {stderr}");
+        assert!(
+            stderr.contains("the cctool target must output exactly one file named 'cc'"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("docs/GO_MODULES.md"), "{stderr}");
     }
 
     #[test]

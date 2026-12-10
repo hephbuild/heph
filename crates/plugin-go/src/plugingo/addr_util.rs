@@ -369,15 +369,37 @@ pub const GO_PROBE_ENV_SHELL: &str = "unset GOROOT; GOENV=off GOTOOLCHAIN=local 
 /// go's own `../..` rule on its in-tree file; for a launcher, the install the
 /// launcher runs. A sandbox-local `GOCACHE` keeps the build cache off the host.
 ///
+/// The `go` on `PATH` must be one of the files the toolchain staged (an entry
+/// of `$TOOL_GO`). When none of them is named `go`, `PATH` would fall through
+/// to whatever `go` comes later on it — the host's, when the host `PATH` is
+/// passed through — so the prelude fails instead. The two are compared as
+/// strings: the exec driver writes each `$TOOL_GO` entry as
+/// `<sandbox>/bin/<file name>` and puts that same `<sandbox>/bin` on `PATH`,
+/// so `command -v` spells a staged `go` exactly as `$TOOL_GO` does
+/// (`staged_toolchain.rs` in `plugingo-e2e` checks they agree).
+///
 /// [`toolchain::TOOLCHAIN_TOOL_GROUP`]: crate::plugingo::toolchain::TOOLCHAIN_TOOL_GROUP
 pub fn go_run_prelude() -> Vec<String> {
     vec![
-        "command -v go >/dev/null || { echo \"the Go toolchain put no go on PATH: \\$TOOL_GO is '$TOOL_GO'\" >&2; exit 1; }"
-            .to_string(),
+        staged_tool_on_path_check("go", "TOOL_GO", "Go toolchain"),
         format!("GOROOT=\"$({GO_PROBE_ENV_SHELL} go env GOROOT)\""),
         "export GOROOT".to_string(),
         "export GOCACHE=\"$PWD/.heph-gocache\"".to_string(),
     ]
+}
+
+/// One shell line failing the script unless `command -v <program>` resolves to
+/// one of the space-separated files in `$<tool_var>`, the files the tool group
+/// staged. The error names what was found instead, the contract (`what` must
+/// output exactly one file named `<program>`) and the doc that states it.
+pub(crate) fn staged_tool_on_path_check(program: &str, tool_var: &str, what: &str) -> String {
+    format!(
+        "heph_found=\"$(command -v {program} || true)\"; \
+         case \" ${{{tool_var}-}} \" in *\" $heph_found \"*) [ -n \"$heph_found\" ] ;; *) false ;; esac || \
+         {{ echo \"no staged {program} is on PATH (PATH resolves {program} to '$heph_found', \
+         which is not one of the files the {what} target staged): the {what} target must output \
+         exactly one file named '{program}'; see 'The contract' in docs/GO_MODULES.md\" >&2; exit 1; }}"
+    )
 }
 
 /// `bash` on the test process's own `PATH`, for a prelude test that runs it

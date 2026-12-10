@@ -409,8 +409,57 @@ mod tests {
             .expect("bash");
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("put no go on PATH"), "{stderr}");
+        assert!(stderr.contains("no staged go is on PATH"), "{stderr}");
         assert!(!String::from_utf8_lossy(&out.stdout).contains("gofmt-was-run"));
+    }
+
+    /// A launcher whose file is named `go1.27` stages no `go`, so `PATH` falls
+    /// through to a host `go` later on it (host and target modes pass the host
+    /// `PATH` through). The prelude refuses that `go` instead of probing it,
+    /// names what it found, and says what the toolchain target must output.
+    #[test]
+    fn std_install_prelude_refuses_a_host_go_behind_the_staged_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = |bin: &std::path::Path, name: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(bin).expect("bin");
+            let p = bin.join(name);
+            std::fs::write(&p, "#!/bin/sh\necho host-go-was-run\n").expect("write");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            p.to_str().expect("utf-8").to_string()
+        };
+        let staged = dir.path().join("sandbox/bin");
+        let launcher = fake(&staged, "go1.27");
+        let host = dir.path().join("host/bin");
+        let host_go = fake(&host, "go");
+        let mut script = go_run_prelude().join("\n");
+        script.push_str("\nprintf '%s' \"$GOROOT\"");
+        let out = std::process::Command::new(crate::plugingo::addr_util::host_bash())
+            .args(["-u", "-e", "-c", &script])
+            .env(
+                "PATH",
+                std::env::join_paths([&staged, &host]).expect("PATH"),
+            )
+            .env("TOOL_GO", &launcher)
+            .current_dir(dir.path())
+            .output()
+            .expect("bash");
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("host-go-was-run"),
+            "{out:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("no staged go is on PATH"), "{stderr}");
+        assert!(stderr.contains(&host_go), "names what it found: {stderr}");
+        assert!(
+            stderr.contains("the Go toolchain target must output exactly one file named 'go'"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("'The contract' in docs/GO_MODULES.md"),
+            "{stderr}"
+        );
     }
 
     /// `GOENV=off` is in std:install's hashed env, so a `go env -w` file under
@@ -452,7 +501,8 @@ mod tests {
         );
         assert!(!spec.config.contains_key("deps"));
         let run = run_str(&spec);
-        assert!(run.contains(r#"CC="$(command -v cc)""#), "{run}");
+        assert!(run.contains("command -v cc"), "{run}");
+        assert!(run.contains(r#"CC="$heph_found""#), "{run}");
         assert!(!run.contains("SRC_CC"), "{run}");
     }
 

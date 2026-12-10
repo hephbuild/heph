@@ -7576,9 +7576,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         // Retaken when compile and link stopped carrying the `gosdk` dep (D8),
         // then when golist did, then when std:install took the toolchain as a
         // tool with `GOENV=off` (D3, D20), then when its prelude took `go`
-        // from `PATH`.
+        // from `PATH`, then when it refused a `go` that is not one of `$TOOL_GO`.
         assert_eq!(
-            digest, "4b45dfe5e963b75a3334227aea06ae077d7adade2e494798105731f9e0f41748",
+            digest, "a5df00f276abeb29383e61158064f5e63080e9ae0b4d2e8a464740fc8f11dc5a",
             "the ordinary tree changed:\n{text}"
         );
 
