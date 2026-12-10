@@ -733,6 +733,7 @@ dependencies = [
  "template",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "walk",
  "wax",
  "which",
