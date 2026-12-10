@@ -329,6 +329,65 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
         "bin/ first, the caller's PATH, builtins last"
     );
 
+    // PATH with a credential's shim directory: right after the tools (D20).
+    let sbx = Sandbox::new()?;
+    let input = make_tool_managed_input("tool||0", &tool, &sbx.dir.join("list"))?;
+    let ran = run_with(
+        &with_toolbox,
+        &make_tool_target_def(vec!["mytool".to_string()], "tool||0", ""),
+        &sbx,
+        RunOptions::default().with_base_env(vec![kv("PATH", "/caller/bin")]),
+        vec![input],
+        vec![CredentialMount {
+            addr: Addr::default(),
+            env: BTreeMap::new(),
+            path_prefix: vec!["/cred/bin".into()],
+            redact: vec![],
+            netrc: None,
+        }],
+    )
+    .await;
+    assert_eq!(
+        ran.ok(),
+        format!(
+            "{}:/cred/bin:/caller/bin:{}",
+            sbx.dir.join("bin").display(),
+            coreutils.path().display()
+        ),
+        "tools, then the credential's shims, the caller's PATH, builtins last"
+    );
+
+    // A name the host reserves never reaches the run, whoever presented it.
+    for reserved in [
+        "PATH",
+        "HOME",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "BASH_ENV",
+    ] {
+        let sbx = Sandbox::new()?;
+        let ran = run_with(
+            &exec,
+            &sh("true"),
+            &sbx,
+            RunOptions::default(),
+            vec![],
+            vec![CredentialMount {
+                addr: Addr::default(),
+                env: BTreeMap::from([(reserved.to_string(), "/x".to_string())]),
+                path_prefix: vec![],
+                redact: vec![],
+                netrc: None,
+            }],
+        )
+        .await;
+        let err = ran.err();
+        assert!(
+            err.contains(&format!("`{reserved}`")) && err.contains("reserves"),
+            "{reserved}: {err}"
+        );
+    }
+
     // args: appended to exec's argv, byte for byte.
     let each = sh("for a in \"$@\"; do printf '<%s>' \"$a\"; done");
     let args = |v: &[&[u8]]| -> Vec<OsString> {
