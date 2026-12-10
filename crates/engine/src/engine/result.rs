@@ -5930,6 +5930,7 @@ impl Engine {
         // target (I12).
         self.bootstrap_cache_credentials(
             &rs,
+            addr,
             def.target.cache.remote()
                 && (self.remote_caches.has_readable() || self.remote_caches.has_writable()),
         )
