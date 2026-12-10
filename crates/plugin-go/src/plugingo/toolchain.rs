@@ -891,14 +891,15 @@ impl ToolchainSource {
 }
 
 /// A probe (or the host toolchain) ran. `host` is the regime when the
-/// toolchain is the host one.
+/// toolchain is the host one. `debug`, not `info`: without a runner the host
+/// toolchain runs on every request, and a line per build is noise.
 pub(crate) fn toolchain_probe_event(
     target: &str,
     toolchain: &str,
     reason: ToolchainEventReason,
     host: Option<HostRegime>,
 ) {
-    tracing::info!(
+    tracing::debug!(
         target = target,
         toolchain = toolchain,
         reason = reason.as_str(),
@@ -1535,8 +1536,8 @@ pub(crate) mod tests {
     }
 
     /// D33: a probe run carries a stable `reason` and, for host, its regime;
-    /// one `debug` event per resolved toolchain names toolchain, shape,
-    /// goroot and source.
+    /// one event per resolved toolchain names toolchain, shape, goroot and
+    /// source. Both are `debug`: neither may print on an ordinary build.
     #[test]
     fn toolchain_events_name_the_reason() {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -1590,6 +1591,13 @@ pub(crate) mod tests {
             Some("host:runner-fingerprint")
         );
         assert_eq!(field(2, "regime"), None, "no regime outside host mode");
+        for i in 0..3 {
+            assert_eq!(
+                field(i, "level").as_deref(),
+                Some("DEBUG"),
+                "probe event {i}"
+            );
+        }
         for (i, shape, goroot, source) in [
             (3, "launcher", "/opt/go", "probe target"),
             (4, "tree", "/sb/sdk", "tree"),
