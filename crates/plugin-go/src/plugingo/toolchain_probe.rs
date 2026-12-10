@@ -595,12 +595,24 @@ pub(crate) mod tests {
         let local = parse_probe(&d, PROBE_LOCAL_RUNNER).await.expect("local");
         assert_eq!(a.hash, b.hash);
         assert_eq!(a.hash, local.hash);
-        assert!(
-            a.inputs
+        // The runner input is the runner the probe's `runner` arg names, so the
+        // hashout that keys the probe is that runner's and no other's.
+        let runner_input = |def: &TargetDef| {
+            def.inputs
                 .iter()
-                .any(|i| i.origin_id == crate::plugingo::runner::RUNNER_ORIGIN && i.hashed),
+                .find(|i| i.origin_id == crate::plugingo::runner::RUNNER_ORIGIN)
+                .map(|i| (i.r#ref.r#ref.format(), i.hashed))
+        };
+        assert_eq!(
+            runner_input(&a),
+            Some(("//tools/a:runner".to_string(), true)),
             "the runner keys the probe as a hashed input"
         );
+        assert_eq!(
+            runner_input(&b),
+            Some(("//tools/b:runner".to_string(), true))
+        );
+        assert_eq!(runner_input(&local), None, "`local` names no runner");
     }
 
     /// A declared `resources` lands on the def and keys nothing.
