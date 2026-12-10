@@ -67,6 +67,10 @@ pub struct LoadedComponents {
     /// Exec runners the plugin implements, ready to register beside the
     /// builtins. Empty for a plugin that only names one in its `runner.json`.
     pub runners: Vec<std::sync::Arc<dyn hexecrunner::registry::ExecRunner>>,
+    /// Credential presenters, each with the declaration it reported at load.
+    pub presenters: Vec<std::sync::Arc<dyn hplugin::credential::CredentialPresenter>>,
+    /// Credential source kinds.
+    pub sources: Vec<std::sync::Arc<dyn hplugin::credential::source::CredentialSource>>,
 }
 
 /// The text a create entry that fails stabby's structural check gets: the
@@ -386,6 +390,8 @@ pub fn load(
         function_handle,
         hooks,
         runners,
+        presenters,
+        sources,
         meta,
     } = comps;
     // A create that failed (an error, or a panic the SDK caught) says so in
@@ -426,12 +432,32 @@ pub fn load(
             name, nr.runner,
         )));
     }
+    let mut host_presenters: Vec<std::sync::Arc<dyn hplugin::credential::CredentialPresenter>> =
+        Vec::with_capacity(presenters.len());
+    for np in presenters {
+        let presenter =
+            crate::credential::PluginPresenter::new(name, np.name.to_string(), np.presenter)
+                .with_context(|| format!("loading plugin {name:?}"))?;
+        host_presenters.push(std::sync::Arc::new(presenter));
+    }
+    let host_sources = sources
+        .into_iter()
+        .map(|ns| {
+            std::sync::Arc::new(crate::credential::PluginSource::new(
+                name,
+                ns.name.to_string(),
+                ns.source,
+            )) as std::sync::Arc<dyn hplugin::credential::source::CredentialSource>
+        })
+        .collect();
     Ok(LoadedComponents {
         provider: host_provider,
         drivers: host_drivers,
         functions,
         hooks: host_hooks,
         runners: host_runners,
+        presenters: host_presenters,
+        sources: host_sources,
     })
 }
 
