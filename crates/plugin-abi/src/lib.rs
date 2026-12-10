@@ -39,7 +39,12 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// Calls go through a frozen `invoke(method, bytes)` dispatch whose requests
 /// are serde-JSON of the `hplugin::credential` types and whose replies are a
 /// tagged envelope (`plugin_stabby::credential_wire`): new methods are new
-/// ids, not a vtable change. A source's probe and acquire get a
+/// ids, not a vtable change. Presenter methods 1–6: declaration, present,
+/// requires, merge, respond, and check (`PRESENTER_CHECK`, at parse: the
+/// claims a presentation makes on a consumer). The `PresenterDecl` carries
+/// what a presenter renders and what its plugin reserves through it (`kinds`,
+/// `content_selectors`, `env_prefixes`, `owned_names`) and its claim rules
+/// (`uniform_claims`, `env_claim`). A source's probe and acquire get a
 /// `StableSourceContext` the host answers from (env, program lookup, a
 /// command run through the host's exec runner).
 ///

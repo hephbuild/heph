@@ -27,6 +27,7 @@ use crate::commands::progress_app::{
     DashboardArgs, request_state, run_with_progress, run_with_progress_out,
 };
 use crate::engine::credential::{Chain, source_login};
+use crate::engine::credential_presenter::PresenterPluginMissing;
 use crate::engine::{Engine, get_cwp};
 use crate::tui::session::SessionSlot;
 use crate::tui::{self, AppContext, LogSink};
@@ -214,6 +215,11 @@ pub struct Row {
     // terminal render the same instruction.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     login: Vec<Vec<String>>,
+    /// The plugin a presentation of this credential needs and the workspace
+    /// does not configure (D7), so the state is `unavailable`; absent
+    /// otherwise. The fix is its entry in `.hephconfig`'s `plugins:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    needs_plugin: Option<String>,
 }
 
 async fn status(
@@ -311,10 +317,13 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
     let mut out = String::new();
     let widest = rows.iter().map(|r| r.addr.len()).max().unwrap_or(0);
     for r in rows {
-        let tail = match (&r.expires_at, r.login.first()) {
-            (Some(at), _) => format!("expires {at}"),
-            (None, Some(_)) => format!("run: heph auth login {}", r.addr),
-            (None, None) => String::new(),
+        let tail = match (&r.needs_plugin, &r.expires_at, r.login.first()) {
+            (Some(plugin), _, _) => {
+                format!("add the `{plugin}` plugin to `plugins:` in `.hephconfig`")
+            }
+            (None, Some(at), _) => format!("expires {at}"),
+            (None, None, Some(_)) => format!("run: heph auth login {}", r.addr),
+            (None, None, None) => String::new(),
         };
         writeln!(
             out,
@@ -347,6 +356,24 @@ async fn row_for(
     addr: &Addr,
     def: &CredentialDef,
 ) -> Row {
+    // D7 before any source is probed, as `run`, `explain` and `login` check
+    // it: a presenter of an unconfigured plugin makes the credential
+    // unusable here whichever source would win, and no sign-in repairs that.
+    if let Err(err) = engine.check_presenter_plugins(addr, def) {
+        return Row {
+            addr: addr.format(),
+            state: State::Unavailable,
+            source: def
+                .sources
+                .first()
+                .map_or_else(|| "—".to_string(), |s| s.label()),
+            expires_at: None,
+            login: Vec::new(),
+            needs_plugin: err
+                .downcast_ref::<PresenterPluginMissing>()
+                .map(|m| m.plugin.clone()),
+        };
+    }
     let walk = engine.walk_chain(rs, addr, def).await;
     let chosen = walk.iter().find(|s| s.skipped.is_none());
     match chosen {
@@ -363,6 +390,7 @@ async fn row_for(
                 .get(step.index)
                 .and_then(|s| cached_expiry(engine, addr, s)),
             login: Vec::new(),
+            needs_plugin: None,
         },
         None => {
             let repairable = walk
@@ -376,6 +404,7 @@ async fn row_for(
                     source: step.label.clone(),
                     expires_at: None,
                     login: source_login(src).to_vec(),
+                    needs_plugin: None,
                 },
                 None => Row {
                     addr: addr.format(),
@@ -386,6 +415,7 @@ async fn row_for(
                         .unwrap_or_else(|| "—".to_string()),
                     expires_at: None,
                     login: Vec::new(),
+                    needs_plugin: None,
                 },
             }
         }
@@ -1219,25 +1249,11 @@ mod tests {
     /// source applies, so only the missing plugin can fail it.
     #[tokio::test]
     async fn explain_names_the_plugin_a_presentation_needs() -> anyhow::Result<()> {
-        use crate::engine::credential_presenter::PresenterPluginMissing;
         let root = tempfile::tempdir()?;
-        let docker = Value::Map(
-            [(
-                "helper".to_string(),
-                Value::Map(
-                    [
-                        ("dialect".to_string(), s("docker")),
-                        ("registries".to_string(), Value::List(vec![s("ghcr.io")])),
-                    ]
-                    .into(),
-                ),
-            )]
-            .into(),
-        );
         let engine = presenting_engine(
             root.path(),
             vec![("//auth:token", vec![env_source("PATH")])],
-            &docker,
+            &docker_helper(),
         )?;
         for json in [false, true] {
             let err = run_explain(Arc::clone(&engine), json)
@@ -1250,6 +1266,75 @@ mod tests {
             let msg = format!("{err:#}");
             assert!(msg.contains("`plugins:` in `.hephconfig`"), "{msg}");
             assert!(!msg.contains("no registered plugin provides"), "{msg}");
+        }
+        Ok(())
+    }
+
+    /// A docker helper presentation: `oci`'s presenter, which the test
+    /// engine does not configure.
+    fn docker_helper() -> Value {
+        Value::Map(
+            [(
+                "helper".to_string(),
+                Value::Map(
+                    [
+                        ("dialect".to_string(), s("docker")),
+                        ("registries".to_string(), Value::List(vec![s("ghcr.io")])),
+                    ]
+                    .into(),
+                ),
+            )]
+            .into(),
+        )
+    }
+
+    /// D7 on `status`, which probes the chain but never presents: a
+    /// credential whose presenter's plugin is not configured is
+    /// `unavailable` (no sign-in repairs it), naming the plugin as data, as
+    /// `run`, `explain` and `login` refuse it. Its source applies, so before
+    /// the check it read `ok`.
+    #[tokio::test]
+    async fn status_names_the_plugin_a_presentation_needs() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let engine = presenting_engine(
+            root.path(),
+            vec![("//auth:token", vec![env_source("PATH")])],
+            &docker_helper(),
+        )?;
+        let rs = engine.new_state();
+        let creds = credentials_matching(
+            &engine,
+            &rs,
+            &Matcher::PackagePrefix(PkgBuf::from("")),
+            crate::engine::Discovery::KeepGoing(crate::engine::Gaps::new("//...")),
+        )
+        .await?;
+        let [(addr, def)] = creds.as_slice() else {
+            panic!("one credential, got {}", creds.len());
+        };
+        let row = row_for(&engine, &rs, addr, def).await;
+        assert_eq!(row.state, State::Unavailable);
+        assert_eq!(row.needs_plugin.as_deref(), Some("oci"));
+        assert_eq!(row.source, "env(PATH)");
+        assert!(row.login.is_empty(), "no sign-in repairs a missing plugin");
+
+        let v = serde_json::to_value(&row)?;
+        assert_eq!(v["state"], "unavailable");
+        assert_eq!(v["needs_plugin"], "oci");
+        let table = render_status(std::slice::from_ref(&row), true)?;
+        assert!(
+            table.contains("add the `oci` plugin to `plugins:` in `.hephconfig`"),
+            "{table}"
+        );
+
+        for json in [false, true] {
+            let err = run_status(Arc::clone(&engine), json)
+                .await
+                .expect_err("a credential whose presenter is missing is not ok");
+            assert!(
+                err.to_string().contains("1 of 1 credentials"),
+                "json={json}: {err:#}"
+            );
         }
         Ok(())
     }
@@ -1632,6 +1717,7 @@ mod tests {
             source: source.to_string(),
             expires_at: None,
             login: vec![],
+            needs_plugin: None,
         }
     }
 
@@ -1782,6 +1868,7 @@ mod tests {
                 "sso".to_string(),
                 "login".to_string(),
             ]],
+            needs_plugin: None,
         };
         let v: serde_json::Value = serde_json::to_value(&row).expect("serialize");
         assert_eq!(v["state"], "needs_sign_in");
@@ -1798,6 +1885,7 @@ mod tests {
             source: "exec(aws)".to_string(),
             expires_at: Some("2026-09-08T15:41:00+00:00".to_string()),
             login: vec![],
+            needs_plugin: None,
         };
         let v: serde_json::Value = serde_json::to_value(&row).expect("serialize");
         assert_eq!(v["expires_at"], "2026-09-08T15:41:00+00:00");
