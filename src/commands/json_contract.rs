@@ -287,7 +287,7 @@ mod tests {
                     assert!(!paths.contains(e.path), "{} is in clap after all", e.path);
                     // Still dispatched by `main`: the entry is not stale.
                     assert_eq!(e.path, crate::engine::credential::AUTH_HELPER_SUBCOMMAND);
-                    let argv = ["heph", e.path, "docker", "--pin", "/p", "get"]
+                    let argv = ["heph", e.path, "docker", "--socket", "/s", "get"]
                         .map(std::ffi::OsString::from);
                     assert!(
                         crate::commands::auth_helper::parse(argv).is_some(),
