@@ -1209,6 +1209,37 @@ target(name = "b", driver = "auth.credential",
     Ok(())
 }
 
+/// The `azure_workload` preset is Azure's federated credential: the token as
+/// a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, with the client and
+/// tenant ids the author passed, verbatim, beside it.
+#[tokio::test]
+async fn azure_workload_presents_token_file_and_ids() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"
+target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{\"t\":\"jwt-material\"}'"],
+           fields = {"id_token": "t"})],
+       present = heph.auth.azure_workload(client_id = "client-123", tenant_id = "tenant-456"))
+"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"],
+       run = ["f=\"$AZURE_FEDERATED_TOKEN_FILE\"",
+              "printf '%s\n%s\n%s\n%s\n' \"$AZURE_CLIENT_ID\" \"$AZURE_TENANT_ID\" \"$(cat \"$f\")\" \"$(ls -l \"$f\" | cut -c1-10)\" > o.txt"])"#,
+    );
+    let out = common::artifact_string(&*ws.run("//app:a").await?);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["client-123", "tenant-456", "jwt-material", "-rw-------"],
+        "{out}"
+    );
+    Ok(())
+}
+
 /// An `exec` source's `env` reaches its command, with `${workspace}` as the
 /// workspace root: a repository can commit the AWS config its credential
 /// command reads, instead of every user writing one into `~/.aws`.
