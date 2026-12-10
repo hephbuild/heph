@@ -101,6 +101,40 @@ async fn newest_log(ws: &htestkit::Workspace, addr: &str) -> anyhow::Result<Opti
     Ok(Some(out))
 }
 
+/// golangci matches exclusion paths relative to the config file
+/// (`run.relative-path-mode: cfg`), so an anchored rule names a module path.
+/// heph stages the sources and the config into a sandbox; the rule must still
+/// see `lib/lib.go`, not the sandbox's absolute path.
+#[tokio::test]
+async fn lint_exclusion_paths_are_relative_to_the_config() -> anyhow::Result<()> {
+    require_go!();
+    let ws = common::make_workspace_tree_govet(common::fixture("with_dep")?)?;
+    // `printf`: a `%d` verb fed a string.
+    ws.write_file(
+        "lib/lib.go",
+        "package lib\n\nimport \"fmt\"\n\nfunc Greet(name string) string {\n\
+         \treturn fmt.Sprintf(\"hello, %d\", name)\n}\n",
+    );
+    ws.write_file(
+        ".golangci.yml",
+        "version: \"2\"\nlinters:\n  default: standard\n  exclusions:\n    rules:\n\
+         \x20     - path: '^lib/lib\\.go$'\n        linters: [govet]\n",
+    );
+
+    let analyze = ws.run("//lib:_lint-analyze@v=host").await?;
+    let report = lint_report(&analyze);
+    // The report is keyed by analyzer name.
+    assert!(
+        !report.contains("\"printf\""),
+        "the config-relative rule excludes govet's finding: {report}"
+    );
+    assert!(
+        report.contains("\"SA5009\""),
+        "the rule is scoped to govet, so staticcheck's finding stays: {report}"
+    );
+    Ok(())
+}
+
 /// heph-govet's stdout is `lint-report.json`, an output the gate keys on — not
 /// its log. Under the engine's `log_capture` the report is still the analyze's
 /// output and never in its log; `lint-check` still fails on its findings; and a

@@ -27,15 +27,16 @@
 // HEPH_GOVET_GOLANGCI_CONFIG environment variable by the heph go_lint driver.
 //
 // `//nolint` directives and the full `linters.exclusions` block ARE honored —
-// `generated`, `presets`, `rules` (linter/path/path-except/text scoping),
-// `paths`, and `paths-except`: each analyzer's emission is wrapped with a
-// suppressor (see filter.go), so the report this binary writes is already
-// filtered.
+// `generated`, `presets`, `rules` (linter/path/path-except/text/source scoping),
+// `paths`, and `paths-except`, with paths relative to the config file as
+// golangci's default `run.relative-path-mode: cfg` has them: each analyzer's
+// emission is wrapped with a suppressor (see filter.go), so the report this
+// binary writes is already filtered.
 //
 // Not supported in this per-package model (by design):
-//   - formatters (gofmt, gofumpt, goimports) — not go/analysis analyzers;
-//   - `unused` — needs whole-program analysis, incompatible with per-unit facts;
-//   - `exclusions.rules[].source` matching (source-line regexes).
+//   - formatters (gofmt, gofumpt, goimports) — not go/analysis analyzers; they
+//     run through `-format` instead (see format.go);
+//   - `unused` — needs whole-program analysis, incompatible with per-unit facts.
 //
 // # Invocation (by the heph go_lint driver)
 //

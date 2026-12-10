@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -86,6 +87,25 @@ func TestFormatSkipPathRegex(t *testing.T) {
 	}
 	if skip.excluded("a/b/thing.go") {
 		t.Fatal("path regex must not exclude non-matching file")
+	}
+}
+
+// Formatter exclusion paths are config-relative too (golangci's fmt runner).
+func TestFormatSkipPathIsRelativeToTheConfig(t *testing.T) {
+	root := t.TempDir()
+	var fc formattersConfig
+	fc.Exclusions.Generated = "disable"
+	fc.Exclusions.Paths = []string{`^vendored/`}
+	skip, err := newFormatSkip(fc)
+	if err != nil {
+		t.Fatalf("newFormatSkip: %v", err)
+	}
+	skip.base = root
+	if !skip.excluded(filepath.Join(root, "vendored", "x.go")) {
+		t.Fatal("^vendored/ matches the config-relative path")
+	}
+	if skip.excluded(filepath.Join(root, "pkg", "vendored", "x.go")) {
+		t.Fatal("an anchored path must not match deeper in the tree")
 	}
 }
 

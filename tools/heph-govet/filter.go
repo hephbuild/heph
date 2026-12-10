@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -27,6 +28,12 @@ type suppressor struct {
 	// them is dropped.
 	paths       []*regexp.Regexp
 	pathsExcept []*regexp.Regexp
+	// base is the directory path regexes are relative to (see relPath).
+	base string
+	// matchesPaths is whether any path condition exists (`paths`,
+	// `paths-except`, a rule's `path`/`path-except`): without one, a finding's
+	// relative path is never computed.
+	matchesPaths bool
 	// generated is "lax" (default), "strict", or "disable".
 	generated string
 	// mu guards the two lazily-filled caches below. unitchecker runs the
@@ -45,6 +52,8 @@ type suppressor struct {
 	nolint map[string]map[int]map[string]bool
 	// genCache memoizes the per-file generated-detection result.
 	genCache map[string]bool
+	// lines memoizes the files a `source` rule had to read, split into lines.
+	lines map[string][]string
 }
 
 type excludeRule struct {
@@ -52,6 +61,7 @@ type excludeRule struct {
 	path       *regexp.Regexp  // nil → any path
 	pathExcept *regexp.Regexp  // non-nil → rule skipped when the path matches
 	text       *regexp.Regexp  // nil → any message
+	source     *regexp.Regexp  // nil → any source line
 }
 
 func newSuppressor(cfg golangciConfig) (*suppressor, error) {
@@ -59,12 +69,14 @@ func newSuppressor(cfg golangciConfig) (*suppressor, error) {
 	s := &suppressor{
 		nolint:    map[string]map[int]map[string]bool{},
 		genCache:  map[string]bool{},
+		lines:     map[string][]string{},
+		base:      cfg.baseDir,
 		generated: normalizeGenerated(ex.Generated),
 	}
 
 	// Explicit rules first, then the expansion of any enabled presets.
 	for i, r := range ex.Rules {
-		er, err := compileExcludeRule(r.Linters, r.Path, r.PathExcept, r.Text)
+		er, err := compileExcludeRule(r.Linters, r.Path, r.PathExcept, r.Text, r.Source)
 		if err != nil {
 			return nil, fmt.Errorf("exclusions.rules[%d]: %w", i, err)
 		}
@@ -90,6 +102,10 @@ func newSuppressor(cfg golangciConfig) (*suppressor, error) {
 		}
 		s.pathsExcept = append(s.pathsExcept, re)
 	}
+	s.matchesPaths = len(s.paths) > 0 || len(s.pathsExcept) > 0
+	for _, er := range s.excludes {
+		s.matchesPaths = s.matchesPaths || er.path != nil || er.pathExcept != nil
+	}
 	return s, nil
 }
 
@@ -105,7 +121,7 @@ func normalizeGenerated(v string) string {
 }
 
 // compileExcludeRule builds an excludeRule from its raw config strings.
-func compileExcludeRule(linters []string, path, pathExcept, text string) (excludeRule, error) {
+func compileExcludeRule(linters []string, path, pathExcept, text, source string) (excludeRule, error) {
 	var er excludeRule
 	if len(linters) > 0 {
 		er.linters = map[string]bool{}
@@ -134,6 +150,13 @@ func compileExcludeRule(linters []string, path, pathExcept, text string) (exclud
 		}
 		er.text = re
 	}
+	if source != "" {
+		re, err := regexp.Compile(source)
+		if err != nil {
+			return er, fmt.Errorf("source: %w", err)
+		}
+		er.source = re
+	}
 	return er, nil
 }
 
@@ -156,7 +179,7 @@ func expandPresets(presets []string) ([]excludeRule, error) {
 		if !enabled[pp.preset] {
 			continue
 		}
-		er, err := compileExcludeRule(pp.linters, "", "", pp.text)
+		er, err := compileExcludeRule(pp.linters, "", "", pp.text, "")
 		if err != nil {
 			return nil, fmt.Errorf("preset %s (%s): %w", pp.preset, pp.id, err)
 		}
@@ -172,15 +195,19 @@ func (s *suppressor) suppressed(linter, file string, line int, msg string) bool 
 	if s.generated != "disable" && s.isGenerated(file) {
 		return true
 	}
+	var rel string
+	if s.matchesPaths {
+		rel = relPath(s.base, file)
+	}
 	for _, re := range s.paths {
-		if re.MatchString(file) {
+		if re.MatchString(rel) {
 			return true
 		}
 	}
 	if len(s.pathsExcept) > 0 {
 		matched := false
 		for _, re := range s.pathsExcept {
-			if re.MatchString(file) {
+			if re.MatchString(rel) {
 				matched = true
 				break
 			}
@@ -194,18 +221,105 @@ func (s *suppressor) suppressed(linter, file string, line int, msg string) bool 
 		if len(er.linters) > 0 && !er.linters[linter] {
 			continue
 		}
-		if er.path != nil && !er.path.MatchString(file) {
+		if er.path != nil && !er.path.MatchString(rel) {
 			continue
 		}
-		if er.pathExcept != nil && er.pathExcept.MatchString(file) {
+		if er.pathExcept != nil && er.pathExcept.MatchString(rel) {
 			continue
 		}
 		if er.text != nil && !er.text.MatchString(msg) {
 			continue
 		}
+		// The only condition that reads the file, so last, as golangci does.
+		if er.source != nil {
+			src, ok := s.sourceLine(file, line)
+			if !ok || !er.source.MatchString(src) {
+				continue
+			}
+		}
 		return true
 	}
 	return s.nolintCovers(linter, file, line)
+}
+
+// relPath is the form every exclusion path regex matches `file` in: relative to
+// base, the config file's directory, as golangci's default
+// `run.relative-path-mode: cfg` makes it. So `path: ^internal/` anchors at the
+// module root, not at wherever heph staged the sources. With no base, or a path
+// that cannot be made relative, the path is matched as reported.
+//
+// A file that lands outside base (`../…`) may only be reached through a
+// symlink on one side (macOS's /var → /private/var): it is retried with both
+// base and the file's directory resolved, the file itself need not exist. Only
+// a result that then lands inside base replaces the first one.
+func relPath(base, file string) string {
+	if base == "" {
+		return file
+	}
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		return file
+	}
+	rel, err := filepath.Rel(base, abs)
+	if err != nil {
+		return file
+	}
+	if escapesBase(rel) {
+		if resolved, ok := relResolved(base, abs); ok {
+			rel = resolved
+		}
+	}
+	return filepath.ToSlash(rel)
+}
+
+// escapesBase reports whether a filepath.Rel result climbs out of its base.
+func escapesBase(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// relResolved is filepath.Rel(base, abs) with symlinks resolved in base and in
+// abs's directory; ok is false when either cannot be resolved or the result
+// still climbs out of base.
+func relResolved(base, abs string) (string, bool) {
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return "", false
+	}
+	realDir, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(realBase, filepath.Join(realDir, filepath.Base(abs)))
+	if err != nil || escapesBase(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+// sourceLine is line `line` (1-based) of `file`, as golangci's
+// fsutils.LineCache.GetLine has it: line 0 means line 1, the file is split on
+// "\n" (so a trailing newline makes one more, empty, line), and `\r` is trimmed
+// from both ends. ok is false when the file cannot be read or has no such line;
+// golangci's source rule then does not match, so neither does heph-govet's,
+// even for a pattern that matches "". A file is read once, on the first
+// `source` rule that gets to it.
+func (s *suppressor) sourceLine(file string, line int) (string, bool) {
+	s.mu.Lock()
+	lines, ok := s.lines[file]
+	if !ok {
+		if data, err := os.ReadFile(file); err == nil {
+			lines = strings.Split(string(data), "\n")
+		}
+		s.lines[file] = lines
+	}
+	s.mu.Unlock()
+	if line == 0 {
+		line = 1
+	}
+	if line < 1 || line > len(lines) {
+		return "", false
+	}
+	return strings.Trim(lines[line-1], "\r"), true
 }
 
 func (s *suppressor) nolintCovers(linter, file string, line int) bool {
