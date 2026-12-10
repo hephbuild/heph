@@ -20,6 +20,7 @@ auth logout	cleared	string	free	default
 auth status	addr	string	free	default
 auth status	expires_at	string?	free	default
 auth status	login	[[string]]	free	default
+auth status	needs_plugin	string?	free	default
 auth status	source	string	free	default
 auth status	state	"needs_sign_in"	free	default
 auth status	state	"ok"	free	default
