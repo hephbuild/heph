@@ -64,6 +64,7 @@
 pub mod asset_url;
 #[cfg(test)]
 mod comment_tests;
+pub mod credential;
 pub mod release;
 mod render;
 mod report;
