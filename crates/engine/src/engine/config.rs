@@ -317,16 +317,28 @@ impl ConfigYamlExt for ConfigYaml {
             remote_caches: self
                 .resolved_caches()?
                 .into_iter()
-                .map(|(name, c)| RemoteCacheDef {
-                    name,
-                    uri: c.uri,
-                    read: c.read,
-                    write: c.write,
-                    concurrency: c.concurrency,
-                    endpoint: c.endpoint,
-                    region: c.region,
+                .map(|(name, c)| {
+                    let credential = c
+                        .credential
+                        .as_deref()
+                        .map(|raw| {
+                            hmodel::htaddr::parse_addr(raw).with_context(|| {
+                                format!("caches.{name}.credential {raw:?} is not a target address")
+                            })
+                        })
+                        .transpose()?;
+                    Ok(RemoteCacheDef {
+                        name,
+                        uri: c.uri,
+                        read: c.read,
+                        write: c.write,
+                        concurrency: c.concurrency,
+                        endpoint: c.endpoint,
+                        region: c.region,
+                        credential,
+                    })
                 })
-                .collect(),
+                .collect::<anyhow::Result<_>>()?,
             resources: self
                 .resources
                 .resolve()
