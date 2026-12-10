@@ -306,6 +306,166 @@ func TestSuppressedPaths(t *testing.T) {
 	}
 }
 
+// golangci matches exclusion paths relative to the config file's directory
+// (`run.relative-path-mode: cfg`), so an anchored rule names a module path.
+// heph stages sources under a sandbox root, and a rule matched against that
+// absolute path never matched `^…`.
+func TestSuppressedPathsAreRelativeToTheConfig(t *testing.T) {
+	root := t.TempDir()
+	cfgPath := filepath.Join(root, ".golangci.yml")
+	yml := "version: \"2\"\nlinters:\n  exclusions:\n    generated: disable\n" +
+		"    paths: ['^internal/gen/']\n" +
+		"    rules:\n      - path: '^cmd/[^/]+\\.go$'\n        linters: [govet]\n"
+	if err := os.WriteFile(cfgPath, []byte(yml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := newSuppressor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.suppressed("govet", filepath.Join(root, "internal", "gen", "x.go"), 1, "m") {
+		t.Error("^internal/gen/ matches the config-relative path")
+	}
+	if !s.suppressed("govet", filepath.Join(root, "cmd", "main.go"), 1, "m") {
+		t.Error("rule path ^cmd/… matches the config-relative path")
+	}
+	if s.suppressed("govet", filepath.Join(root, "pkg", "cmd", "main.go"), 1, "m") {
+		t.Error("an anchored rule must not match deeper in the tree")
+	}
+	if s.suppressed("staticcheck", filepath.Join(root, "cmd", "main.go"), 1, "m") {
+		t.Error("the rule is scoped to govet")
+	}
+}
+
+// The config's directory and a finding's file can name the same tree through
+// different paths, one of them a symlink (macOS's /var → /private/var). The
+// relative path is the same either way; the file need not exist.
+func TestRelPathThroughASymlinkedRoot(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "internal", "gen"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct{ base, file string }{
+		"base via the symlink": {link, filepath.Join(root, "internal", "gen", "x.go")},
+		"file via the symlink": {root, filepath.Join(link, "internal", "gen", "x.go")},
+		"both direct":          {root, filepath.Join(root, "internal", "gen", "x.go")},
+	}
+	for name, c := range cases {
+		if got := relPath(c.base, c.file); got != "internal/gen/x.go" {
+			t.Errorf("%s: relPath = %q, want internal/gen/x.go", name, got)
+		}
+	}
+	outside := filepath.Join(t.TempDir(), "y.go")
+	if got := relPath(link, outside); filepath.IsLocal(got) {
+		t.Errorf("a file outside the root stays outside it, got %q", got)
+	}
+
+	var cfg golangciConfig
+	cfg.Linters.Exclusions.Generated = "disable"
+	cfg.Linters.Exclusions.Paths = []string{`^internal/gen/`}
+	cfg.baseDir = link
+	s, err := newSuppressor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.suppressed("govet", filepath.Join(root, "internal", "gen", "x.go"), 1, "m") {
+		t.Error("an anchored path matches a file reached by the real path under a symlinked root")
+	}
+}
+
+// `exclusions.rules[].source` matches the text of the finding's line.
+func TestSuppressedSourceRule(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.go")
+	src := "package p\n\nfunc f() {\n\tdefer resp.Body.Close()\n\tx := 1\n}\n"
+	if err := os.WriteFile(file, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var cfg golangciConfig
+	cfg.Linters.Exclusions.Generated = "disable"
+	cfg.Linters.Exclusions.Rules = []excludeRuleYAML{{Source: `^\s*defer .*\.Close\(\)$`}}
+	s, err := newSuppressor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.suppressed("govet", file, 4, "m") {
+		t.Error("the defer Close line matches the source rule")
+	}
+	if s.suppressed("govet", file, 5, "m") {
+		t.Error("another line does not")
+	}
+	if s.suppressed("govet", file, 99, "m") || s.suppressed("govet", filepath.Join(dir, "missing.go"), 1, "m") {
+		t.Error("a line that does not exist matches nothing")
+	}
+}
+
+// golangci's LineCache trims `\r` from the line, so a `$`-anchored source rule
+// matches in a CRLF file; and it reads line 0 as line 1.
+func TestSuppressedSourceRuleCRLF(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "a.go")
+	src := "package p\r\n\r\nfunc f() {\r\n\tdefer resp.Body.Close()\r\n}\r\n"
+	if err := os.WriteFile(file, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var cfg golangciConfig
+	cfg.Linters.Exclusions.Generated = "disable"
+	cfg.Linters.Exclusions.Rules = []excludeRuleYAML{
+		{Linters: []string{"govet"}, Source: `^\s*defer .*\.Close\(\)$`},
+		{Linters: []string{"staticcheck"}, Source: `^package p$`},
+	}
+	s, err := newSuppressor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.suppressed("govet", file, 4, "m") {
+		t.Error("the CRLF line's `\\r` is trimmed before the source rule matches")
+	}
+	if !s.suppressed("staticcheck", file, 0, "m") {
+		t.Error("line 0 is read as line 1")
+	}
+}
+
+// A line golangci cannot read makes its source rule not match, even a pattern
+// that matches the empty string: matching "" there would drop every finding
+// reported past the end of a file, or in a file that cannot be read.
+func TestSuppressedSourceRuleUnreadableLineDoesNotMatch(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(file, []byte("package p\n\nvar X = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var cfg golangciConfig
+	cfg.Linters.Exclusions.Generated = "disable"
+	cfg.Linters.Exclusions.Rules = []excludeRuleYAML{{Linters: []string{"govet"}, Source: `.*`}}
+	s, err := newSuppressor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.suppressed("govet", file, 3, "m") {
+		t.Error("`.*` matches a line that exists")
+	}
+	if s.suppressed("govet", file, 99, "m") {
+		t.Error("a line past the end of the file matches no source rule")
+	}
+	if s.suppressed("govet", file, -1, "m") {
+		t.Error("a negative line matches no source rule")
+	}
+	if s.suppressed("govet", filepath.Join(dir, "missing.go"), 1, "m") {
+		t.Error("a file that cannot be read matches no source rule")
+	}
+}
+
 func TestSuppressedPathsExcept(t *testing.T) {
 	var cfg golangciConfig
 	cfg.Linters.Exclusions.Generated = "disable"

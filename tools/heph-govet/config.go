@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 
 	"golang.org/x/tools/go/analysis"
@@ -11,9 +12,14 @@ import (
 
 // golangciConfig is the subset of `.golangci.yml` (schema version 2) this driver
 // understands: linter selection, per-linter `settings`, exclusions, and the
-// `formatters` block. `run:`/`output:`/`severity:`/`issues:` and
-// `exclusions.rules[].source` are not parsed — see the package doc.
+// `formatters` block. `run:`/`output:`/`severity:`/`issues:` are not parsed —
+// see the package doc.
 type golangciConfig struct {
+	// baseDir is the directory holding the config file, which exclusion paths
+	// are relative to (golangci's default `run.relative-path-mode: cfg`). Empty
+	// when no config was given: paths then match as the analyzer reports them.
+	baseDir string
+
 	Version string `yaml:"version"`
 	Linters struct {
 		// "standard" (default), "all", "none", or "fast". Only standard/all/none
@@ -29,7 +35,8 @@ type golangciConfig struct {
 
 // exclusionsConfig mirrors golangci-lint v2's `linters.exclusions`: generated-
 // file handling, built-in exclusion presets, per-rule scoping, and whole-file
-// path filters. `rules[].source` matching is the only sub-feature not parsed.
+// path filters. Every path regex matches the file's path relative to the config
+// file's directory, as golangci's default `run.relative-path-mode: cfg` does.
 type exclusionsConfig struct {
 	// "lax" (default), "strict", or "disable" — how generated files are
 	// detected and excluded. Empty is treated as "lax", matching golangci.
@@ -45,12 +52,14 @@ type exclusionsConfig struct {
 }
 
 // excludeRuleYAML is one `exclusions.rules` entry. All present conditions are
-// AND-ed; `path-except` negates (the rule does not apply to matching paths).
+// AND-ed; `path-except` negates (the rule does not apply to matching paths), and
+// `source` matches the text of the line the finding is on.
 type excludeRuleYAML struct {
 	Linters    []string `yaml:"linters"`
 	Path       string   `yaml:"path"`
 	PathExcept string   `yaml:"path-except"`
 	Text       string   `yaml:"text"`
+	Source     string   `yaml:"source"`
 }
 
 // linterSettings is `linters.settings` — per-linter configuration for the
@@ -123,6 +132,13 @@ func loadConfig(path string) (golangciConfig, error) {
 	if path == "" {
 		return cfg, nil
 	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return cfg, fmt.Errorf("resolve %s: %w", path, err)
+	}
+	// Set before the parse (which leaves unexported fields alone), so a missing
+	// file — the zero config — still has it.
+	cfg.baseDir = filepath.Dir(abs)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
