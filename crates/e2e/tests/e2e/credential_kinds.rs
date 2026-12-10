@@ -223,6 +223,39 @@ async fn a_mismatching_target_source_writes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// E2 on the helper socket's refresh: the host re-acquires from the chosen
+/// source alone (`refresh_credential_source`, what the socket calls on a
+/// lapse), and that acquire is checked exactly as the chain's is — refused
+/// typed, before the helper sees anything, and the producer's staged files
+/// go with the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_refresh_checks_the_kind() -> anyhow::Result<()> {
+    let ws = target_source_workspace();
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        ws.engine
+            .refresh_credential_source(&ws.engine.new_state(), &parse_addr(CRED)?, 0),
+    )
+    .await?;
+    let Err(e) = res else {
+        panic!("the refresh must be refused for its kind");
+    };
+    let (_, kind) = typed(e)?;
+    assert_eq!(
+        (kind.index, kind.label.as_str(), kind.presenter.as_str()),
+        (1, "target(//auth:fetch)", "auth.template"),
+    );
+    let store = ws.engine.home.join("auth");
+    for secret in [FIELD_SECRET, FILE_SECRET] {
+        assert_eq!(
+            files_containing(&store, secret),
+            Vec::<std::path::PathBuf>::new(),
+            "a refused refresh leaves material in the credential store"
+        );
+    }
+    Ok(())
+}
+
 /// T-K: the refusal still names the source's index, label and kinds once it
 /// has been through the memoizer — typed when the def is read again, and in
 /// words in a run's failure, whose chain is compacted to text.

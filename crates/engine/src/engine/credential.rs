@@ -1092,15 +1092,7 @@ impl Engine {
         // E2: a target's or a deferred kind's yield is known only now. Checked
         // before anything is stored or presented; a producer's staged files go
         // with the refusal.
-        if let Err(e) = self.check_acquired_kind(addr, def, index, source, &material) {
-            let staged = store.staged_files_dir(&key);
-            if staged.exists()
-                && let Err(rm) = std::fs::remove_dir_all(&staged)
-            {
-                tracing::warn!(dir = %staged.display(), error = %rm, "remove refused credential files");
-            }
-            return Err(e);
-        }
+        self.check_acquired_kind(addr, def, index, source, &material, &key)?;
 
         // A declared `ttl` fills in for material whose source reports no expiry —
         // and is also what makes such material cacheable at all.
@@ -1194,7 +1186,10 @@ impl Engine {
             .acquire_from(rs, addr, source, &key, &Chain::root())
             .await
             .with_context(|| format!("refresh credential {addr} via {}", source.label()))?;
-        self.check_acquired_kind(addr, &def, source_index, source, &material)?;
+        // The same E2 check the chain makes: a refresh is an acquire, and a
+        // source that now yields what the presenter cannot read is refused
+        // here rather than handed to the helper.
+        self.check_acquired_kind(addr, &def, source_index, source, &material, &key)?;
         Ok(material)
     }
 
@@ -1463,7 +1458,8 @@ impl Engine {
     }
 
     /// The acquire-time half (E2): what was acquired, before it is stored
-    /// or presented.
+    /// or presented. A refusal takes a producer's staged files under `key`
+    /// with it, whether the chain or a helper's refresh acquired them.
     fn check_acquired_kind(
         &self,
         addr: &Addr,
@@ -1471,8 +1467,18 @@ impl Engine {
         index: usize,
         source: &SourceDecl,
         material: &Material,
+        key: &str,
     ) -> anyhow::Result<()> {
-        self.check_source_kind(addr, def, index, source, &Yield::of(material))
+        let refused = self.check_source_kind(addr, def, index, source, &Yield::of(material));
+        if refused.is_err() {
+            let staged = self.credential_store().staged_files_dir(key);
+            if staged.exists()
+                && let Err(rm) = std::fs::remove_dir_all(&staged)
+            {
+                tracing::warn!(dir = %staged.display(), error = %rm, "remove refused credential files");
+            }
+        }
+        refused
     }
 
     /// Whether `program` resolves where this source would run it.
