@@ -614,3 +614,6 @@ impl CredentialSource for Socket {
         Ok(Acquired::Material(material))
     }
 }
+
+#[cfg(test)]
+mod tests;
