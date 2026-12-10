@@ -48,8 +48,8 @@ use hbuiltins::plugincredential::{
 use hdriver_support::credential::is_credential;
 use hmodel::htaddr::Addr;
 use hplugin::credential::source::{
-    Acquired as SourceAcquired, CommandOutput, CommandRequest, CredentialSource, ProbeOutcome,
-    SourceContext,
+    Acquired as SourceAcquired, CommandOutput, CommandRequest, CredentialSource, KindMismatch,
+    ProbeOutcome, SourceContext, Yield, accepted_kinds, check_kind,
 };
 use hplugin::credential::{
     ConfigSection, HelperCall, MergePart, MergeRequest, PresentRequest, TEMPLATE_PRESENTER,
@@ -838,6 +838,17 @@ impl Engine {
 
             let def = parse_declaration(&spec)
                 .with_context(|| format!("{consumer} references credential {addr}"))?;
+            // I14: what each source yields against what its presentation
+            // reads, before anything is acquired. A defect of the
+            // credential's declaration, located at its `present`.
+            if let Err(e) = self.check_declared_kinds(&addr, &def) {
+                let at = rs.decl_field_loc(&addr, Some("present")).await;
+                return Err(e.context(PresentDefect {
+                    credential: addr.clone(),
+                    consumer: consumer.clone(),
+                    at,
+                }));
+            }
             let deferred = self.deferred_refs(&spec, &spec.driver)?;
             crate::engine::deferred::refuse_in_credential(&deferred, &addr)?;
             resolved.push(ResolvedCredential {
@@ -881,6 +892,9 @@ impl Engine {
             anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
         }
         let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        // A nested or delegated credential, or a sign-in, reaches here without
+        // a consumer's `resolve_credentials`: the same check, before any lock.
+        self.check_declared_kinds(addr, &def)?;
         self.acquire_declared(rs, addr, &def, chain).await
     }
 
@@ -1056,6 +1070,18 @@ impl Engine {
                     sign_in,
                 })
             })?;
+        // E2: a target's or a deferred kind's yield is known only now. Checked
+        // before anything is stored or presented; a producer's staged files go
+        // with the refusal.
+        if let Err(e) = self.check_acquired_kind(addr, def, index, source, &material) {
+            let staged = store.staged_files_dir(&key);
+            if staged.exists()
+                && let Err(rm) = std::fs::remove_dir_all(&staged)
+            {
+                tracing::warn!(dir = %staged.display(), error = %rm, "remove refused credential files");
+            }
+            return Err(e);
+        }
 
         // A declared `ttl` fills in for material whose source reports no expiry —
         // and is also what makes such material cacheable at all.
@@ -1145,9 +1171,12 @@ impl Engine {
             &source_config_key(source, &self.cfg.root)?,
             &[],
         );
-        self.acquire_from(rs, addr, source, &key, &Chain::root())
+        let material = self
+            .acquire_from(rs, addr, source, &key, &Chain::root())
             .await
-            .with_context(|| format!("refresh credential {addr} via {}", source.label()))
+            .with_context(|| format!("refresh credential {addr} via {}", source.label()))?;
+        self.check_acquired_kind(addr, &def, source_index, source, &material)?;
+        Ok(material)
     }
 
     /// Run one sign-in command, in the environment its source runs in.
@@ -1332,6 +1361,70 @@ impl Engine {
             .get(component)
             .ok_or_else(|| anyhow::anyhow!("no credential source `{component}` is registered"))?;
         Ok(Some((component, kind)))
+    }
+
+    /// The parse-time half of the kind check (I14): every source whose yield
+    /// is known from its declaration, against every presenter call of the
+    /// presentation it uses. A target source, and any source whose kind
+    /// defers its yield, is checked at acquire instead (E2).
+    pub fn check_declared_kinds(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
+        for (index, source) in def.sources.iter().enumerate() {
+            let Some((component, kind)) = self.source_component(source)? else {
+                continue;
+            };
+            let yields = kind
+                .yields(&source.config()?)
+                .with_context(|| format!("credential {addr}: source `{component}`"))?;
+            self.check_source_kind(addr, def, index, source, &yields)?;
+        }
+        Ok(())
+    }
+
+    /// The one kind check parse and acquire share (I14, E2): `yields` against
+    /// the fields each presenter call of `source`'s presentation reads.
+    /// Fails with a typed [`KindMismatch`] naming the source; holds no
+    /// material.
+    fn check_source_kind(
+        &self,
+        addr: &Addr,
+        def: &CredentialDef,
+        index: usize,
+        source: &SourceDecl,
+        yields: &Yield,
+    ) -> anyhow::Result<()> {
+        if matches!(yields, Yield::Deferred) {
+            return Ok(());
+        }
+        let present = def.presentation_for(source)?;
+        for call in present.calls()? {
+            let needs = self.presenter(call.component)?.requires(&call.config)?;
+            if let Err(missing) = check_kind(yields, &needs) {
+                return Err(KindMismatch {
+                    credential: addr.format(),
+                    index: index + 1,
+                    label: source.label(),
+                    yields: yields.clone(),
+                    presenter: call.component.to_string(),
+                    missing,
+                    accepted: accepted_kinds(&needs),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The acquire-time half (E2): what was acquired, before it is stored
+    /// or presented.
+    fn check_acquired_kind(
+        &self,
+        addr: &Addr,
+        def: &CredentialDef,
+        index: usize,
+        source: &SourceDecl,
+        material: &Material,
+    ) -> anyhow::Result<()> {
+        self.check_source_kind(addr, def, index, source, &Yield::of(material))
     }
 
     /// Whether `program` resolves where this source would run it.
@@ -2619,7 +2712,7 @@ mod tests {
     use hbuiltins::plugincredential::SourceKind;
     use hbuiltins::plugincredential::present::{NETRC_ENV, validate_aws_profile_name};
     use hbuiltins::plugincredential::source::When;
-    use hbuiltins::plugincredential::sources::{env_field_name, material_from_text};
+    use hbuiltins::plugincredential::sources::env_field_name;
 
     fn when_unmet(when: &When) -> Option<String> {
         when.unmet(&host_env)
@@ -2771,100 +2864,6 @@ mod tests {
             "two credentials called `aws` in different packages must not collide"
         );
         assert!(!sanitize_addr(&a).contains('/'));
-    }
-
-    #[test]
-    fn no_field_map_means_the_whole_text_is_one_field() {
-        let m = material_from_text("  tok-123\n", &BTreeMap::new(), None).expect("parse");
-        assert_eq!(m.fields.get("value").map(String::as_str), Some("tok-123"));
-    }
-
-    #[test]
-    fn a_field_map_picks_dotted_json_paths() {
-        let m = material_from_text(
-            r#"{"data":{"token":"t"},"lease_duration":3600}"#,
-            &BTreeMap::from([("token".to_string(), "data.token".to_string())]),
-            Some("lease_duration"),
-        )
-        .expect("parse");
-        assert_eq!(m.fields.get("token").map(String::as_str), Some("t"));
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("epoch")
-            .as_secs();
-        let at = m.expires_at.expect("expiry");
-        assert!(at > now + 3500 && at <= now + 3600, "got {at}");
-    }
-
-    #[test]
-    fn a_number_is_a_duration_and_a_string_is_a_timestamp() {
-        // Vendors do both, so the type is what tells them apart.
-        let abs = parse_expiry(&serde_json::json!("2030-01-01T00:00:00Z")).expect("rfc3339");
-        assert_eq!(abs, 1_893_456_000);
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("epoch")
-            .as_secs();
-        let rel = parse_expiry(&serde_json::json!(60)).expect("duration");
-        assert!(rel >= now + 59 && rel <= now + 61);
-    }
-
-    /// An `expires` path that lands on the wrong field names its type, never
-    /// its content: AWS's `Credentials` object holds the secret (I7).
-    #[test]
-    fn credential_expiry_error_names_type_only() {
-        let doc = r#"{"Credentials":{"SecretAccessKey":"s3cr3t-key","Expiration":"x"},
-                      "n":-1.5,"s":"s3cr3t-str"}"#;
-        for (expires, wants) in [
-            ("Credentials", "the expiry is an object"),
-            ("n", "a number that is not a whole number"),
-            ("s", "a string that is neither Unix seconds nor an RFC 3339"),
-        ] {
-            let err = material_from_text(
-                doc,
-                &BTreeMap::from([("token".to_string(), "s".to_string())]),
-                Some(expires),
-            )
-            .expect_err("not an expiry");
-            let err = format!("{err:#}");
-            assert!(err.contains(wants), "{expires}: {err}");
-            assert!(!err.contains("s3cr3t") && !err.contains("-1.5"), "{err}");
-        }
-    }
-
-    #[test]
-    fn a_missing_field_names_what_the_source_did_yield() {
-        let err = material_from_text(
-            r#"{"AccessKeyId":"a"}"#,
-            &BTreeMap::from([("secret".to_string(), "SecretAccessKey".to_string())]),
-            None,
-        )
-        .expect_err("must fail");
-        assert!(format!("{err:#}").contains("SecretAccessKey"), "{err:#}");
-    }
-
-    /// A field map pointing at a subtree: the error names the subtree's JSON
-    /// type, never its content, which is the source's material (I7).
-    #[test]
-    fn credential_json_subtree_names_type_only() {
-        for (doc, ty) in [
-            (r#"{"creds":{"secret":"s3cr3t-obj"}}"#, "an object"),
-            (r#"{"creds":["s3cr3t-arr"]}"#, "an array"),
-            (r#"{"creds":null}"#, "null"),
-        ] {
-            let err = material_from_text(
-                doc,
-                &BTreeMap::from([("token".to_string(), "creds".to_string())]),
-                None,
-            )
-            .expect_err("a subtree is not a field");
-            let err = format!("{err:#}");
-            assert!(
-                err.contains(&format!("`creds` is {ty}, which is not a credential field")),
-                "{err}"
-            );
-            assert!(!err.contains("s3cr3t"), "the error quoted material: {err}");
-        }
     }
 
     #[test]
@@ -3471,3 +3470,7 @@ mod tests {
 #[cfg(test)]
 #[path = "credential_keys_golden.rs"]
 mod keys_golden;
+
+#[cfg(test)]
+#[path = "credential_kinds_tests.rs"]
+mod kinds_tests;

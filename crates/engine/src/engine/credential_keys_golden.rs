@@ -14,15 +14,15 @@ use super::*;
 use hcore::htvalue::Value;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome};
 
-fn s(v: &str) -> Value {
+pub(super) fn s(v: &str) -> Value {
     Value::String(v.to_string())
 }
 
-fn list(vs: &[&str]) -> Value {
+pub(super) fn list(vs: &[&str]) -> Value {
     Value::List(vs.iter().map(|v| s(v)).collect())
 }
 
-fn map(pairs: &[(&str, Value)]) -> Value {
+pub(super) fn map(pairs: &[(&str, Value)]) -> Value {
     Value::Map(
         pairs
             .iter()
@@ -32,7 +32,7 @@ fn map(pairs: &[(&str, Value)]) -> Value {
 }
 
 /// `heph.auth.<name>(...)`, as a BUILD file calls it.
-fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> Value {
+pub(super) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) -> Value {
     let defs = hbuiltins::plugincredential::functions::definitions();
     let d = defs
         .iter()
@@ -269,6 +269,119 @@ fn golden_keys_for_every_preset_and_kind() {
         .map(|(n, p)| (n, with_present(exec_source(), p)))
         .collect();
     check(cases, GOLDEN_PRESETS);
+}
+
+/// `heph.auth.exec(["sh"], fields = fields)`.
+fn exec_with(fields: Value) -> Value {
+    call("exec", vec![list(&["sh"])], &[("fields", fields)])
+}
+
+/// `heph.auth.literal(v)`.
+fn literal(v: &str) -> Value {
+    call("literal", vec![s(v)], &[])
+}
+
+/// The source's key config, as the store serializes it before hashing.
+fn config_of(source: &Value) -> String {
+    let decl = SourceDecl::parse(source).unwrap_or_else(|e| panic!("parse {source:?}: {e:#}"));
+    source_config_key(&decl, Path::new("/ws")).expect("source config key")
+}
+
+/// D21: a literal serializes tagged, a field path as the bare string it
+/// always was, so `username = heph.auth.literal("AWS")` and `username =
+/// "AWS"` (a path into the source's JSON) are two credentials.
+#[test]
+fn a_literal_and_a_path_key_differently() {
+    let lit = exec_with(map(&[("username", literal("AWS"))]));
+    let path = exec_with(map(&[("username", s("AWS"))]));
+    assert_ne!(key_of(&lit), key_of(&path));
+    assert!(
+        config_of(&lit).contains(r#""username":{"literal":"AWS"}"#),
+        "{}",
+        config_of(&lit)
+    );
+    assert!(
+        config_of(&path).contains(r#""username":"AWS""#),
+        "{}",
+        config_of(&path)
+    );
+}
+
+/// T-L: literals in the resolution key. Two rows wait for a plugin source
+/// kind, which no plugin ships yet: "one kind name under two plugins
+/// (acme.token, other.token)" and "kinds aws and aws2" — both are a
+/// `(plugin, kind)` pair in the key, and only a non-builtin source adds one.
+/// The last row, every builtin kind and preset keeping its bytes, is
+/// [`auth_source_resolution_keys_are_unchanged`] and
+/// [`golden_keys_for_every_preset_and_kind`].
+#[test]
+fn resolution_key_adversarial() {
+    // The literal "token" against the field path `token`.
+    assert_ne!(
+        key_of(&exec_with(map(&[("token", literal("token"))]))),
+        key_of(&exec_with(map(&[("token", s("token"))]))),
+        "a literal and a path with the same text"
+    );
+
+    // A path spelled like the tag cannot pass for it: it stays one string.
+    let spelled = exec_with(map(&[("token", s(r#"{"literal":"x"}"#))]));
+    let tagged = exec_with(map(&[("token", literal("x"))]));
+    assert_ne!(
+        key_of(&spelled),
+        key_of(&tagged),
+        "a path spelled as the tag"
+    );
+
+    // Quote, control byte, non-ASCII: escaped, stable, each distinct.
+    let odd = ["a\"b", "a\u{1}b", "a\u{e9}b", "a\\b", "ab"];
+    let keys: Vec<String> = odd
+        .iter()
+        .map(|v| {
+            let source = exec_with(map(&[("username", literal(v)), ("token", s("t"))]));
+            let key = key_of(&source);
+            assert_eq!(key, key_of(&source), "{v:?}: the same bytes on every run");
+            key
+        })
+        .collect();
+    let distinct: std::collections::BTreeSet<&String> = keys.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        odd.len(),
+        "each literal keys apart: {keys:?}"
+    );
+    for v in ["a\"b", "a\u{1}b"] {
+        let config = config_of(&exec_with(map(&[("username", literal(v))])));
+        assert!(!config.contains(v), "{v:?} is escaped: {config}");
+    }
+
+    // An empty literal is not the field being absent.
+    assert_ne!(
+        key_of(&exec_with(map(&[
+            ("username", literal("")),
+            ("token", s("t"))
+        ]))),
+        key_of(&exec_with(map(&[("token", s("t"))]))),
+        "an empty literal"
+    );
+
+    // One field map in two insertion orders: one key.
+    let fields: Vec<(String, Value)> = (0..16)
+        .map(|i| {
+            let v = if i % 2 == 0 {
+                literal(&format!("v{i}"))
+            } else {
+                s(&format!("p{i}"))
+            };
+            (format!("f{i}"), v)
+        })
+        .collect();
+    let forward = Value::Map(fields.iter().cloned().collect());
+    let backward = Value::Map(fields.into_iter().rev().collect());
+    assert_eq!(
+        key_of(&exec_with(forward)),
+        key_of(&exec_with(backward)),
+        "fields serialize sorted"
+    );
 }
 
 // Captured at 432ef87b4, before the presenter seam.
