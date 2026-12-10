@@ -14,9 +14,10 @@ import (
 )
 
 // golangciConfig is the subset of `.golangci.yml` (schema version 2) this driver
-// understands: linter selection, per-linter `settings`, exclusions, and the
-// `formatters` block. `run:`/`output:`/`severity:`/`issues:` are not parsed —
-// see the package doc.
+// understands: linter selection, per-linter `settings`, exclusions, the
+// `formatters` block, and `run.relative-path-mode` (checked, see
+// checkRelativePathMode). `output:`/`severity:`/`issues:` and the rest of
+// `run:` are not parsed — see the package doc.
 type golangciConfig struct {
 	// baseDir is the directory holding the config file, which exclusion paths
 	// are relative to (golangci's default `run.relative-path-mode: cfg`). Empty
@@ -24,6 +25,9 @@ type golangciConfig struct {
 	baseDir string
 
 	Version string `yaml:"version"`
+	Run     struct {
+		RelativePathMode string `yaml:"relative-path-mode"`
+	} `yaml:"run"`
 	Linters struct {
 		// "standard" (default), "all", "none", or "fast". Only standard/all/none
 		// are meaningful here; "fast" is treated as "standard".
@@ -158,7 +162,28 @@ func loadConfig(path string) (golangciConfig, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse %s: %w", path, err)
 	}
+	if err := checkRelativePathMode(cfg.Run.RelativePathMode); err != nil {
+		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
 	return cfg, nil
+}
+
+// checkRelativePathMode accepts the `run.relative-path-mode` values whose base
+// heph-govet uses: the config file's directory. That is golangci's default
+// ("" and "cfg"), and "gomod" too: heph stages the `.golangci.yml` heph-govet
+// reads from the module root, next to go.mod, so the go.mod's directory is the
+// config's. "gitroot" and "wd" name a directory heph-govet does not know (the
+// sandbox has no repository, and its working directory is not the user's), so
+// a config using them is refused rather than matched against the wrong base.
+func checkRelativePathMode(mode string) error {
+	switch mode {
+	case "", "cfg", "gomod":
+		return nil
+	default:
+		return fmt.Errorf("run.relative-path-mode: %q is not supported: heph-govet matches "+
+			"exclusion paths relative to the config file's directory (\"cfg\", or \"gomod\": "+
+			"the config sits next to go.mod)", mode)
+	}
 }
 
 // v1Keys are golangci-lint v1 config keys that v2 moved or removed (none of
