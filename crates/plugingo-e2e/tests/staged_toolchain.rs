@@ -218,18 +218,27 @@ async fn staged_tree_go_reports_its_goroot() -> anyhow::Result<()> {
     assert_goroot_agrees(&os, &goroot, "OS sandbox").await?;
 
     // FUSE is not on every host CI has (no macFUSE on a macOS runner), which
-    // is the one skip. Where the support check says it is there, a workspace
-    // that fails to build is a failure: skipping it would let the FUSE leg go
-    // untested while reading as a pass.
+    // is the one skip. On Linux the support check opens `/dev/fuse`, so where
+    // it says FUSE is there, a workspace that fails to build is a failure:
+    // skipping it would let the FUSE leg go untested while reading as a pass.
+    // On macOS the check only sees macFUSE's bundle, and the mount is what
+    // finds out whether its kernel extension is loaded, so a failed mount
+    // there is still "unavailable".
     match heph::sandboxfuse::support_check() {
         heph::sandboxfuse::FuseSupport::Unavailable(reason) => {
             eprintln!("skipping the FUSE leg: {reason}");
         }
-        heph::sandboxfuse::FuseSupport::Available => {
-            let fuse = workspace(true)
-                .context("FUSE is available, but the FUSE workspace failed to build")?;
-            assert_goroot_agrees(&fuse, &goroot, "FUSE").await?;
-        }
+        heph::sandboxfuse::FuseSupport::Available => match workspace(true) {
+            Ok(fuse) => assert_goroot_agrees(&fuse, &goroot, "FUSE").await?,
+            Err(e) if cfg!(target_os = "macos") => {
+                eprintln!(
+                    "skipping the FUSE leg: macFUSE is installed but the mount failed: {e:#}"
+                );
+            }
+            Err(e) => {
+                return Err(e.context("FUSE is available, but the FUSE workspace failed to build"));
+            }
+        },
     }
     Ok(())
 }
