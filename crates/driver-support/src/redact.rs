@@ -195,6 +195,21 @@ impl Redactor {
     }
 }
 
+/// `s` with every needle replaced: one whole text, through the same scrubber
+/// the tee uses, for a caller that holds a complete string rather than a
+/// stream (a failure's text, a plugin's log line).
+pub fn redact_str(needles: &Arc<Needles>, s: &str) -> String {
+    let mut r = Redactor::new(Arc::clone(needles));
+    let mut out = r.push(s.as_bytes());
+    out.extend(r.finish());
+    // A needle is a whole `str` and the marker is ASCII, so the bytes stay
+    // UTF-8; lossy only as a guard.
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
