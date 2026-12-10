@@ -4249,3 +4249,7 @@ mod tests {
         unsafe { std::env::remove_var("HEPH_TEST_EMPTY_CRED") };
     }
 }
+
+#[cfg(test)]
+#[path = "credential_keys_golden.rs"]
+mod keys_golden;
