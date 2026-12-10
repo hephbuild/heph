@@ -18,7 +18,7 @@
 
 mod common;
 
-use common::{Dist, Workspace, describe};
+use common::{BASE_CONFIG, Dist, Workspace, describe, sha256_file, write_manifest};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
@@ -109,8 +109,21 @@ const EXPIRING: &str = r#"heph.auth.exec(
         expires = "expires_in",
     )"#;
 
+/// Configure the shipped `oci` cdylib, by manifest: the Docker dialect's
+/// presenter is its `oci.docker` (D7), loaded across a real `dlopen`.
+fn configure_oci(ws: &Workspace, dist: &Dist) {
+    let dylib = dist.plugin("oci");
+    assert!(dylib.is_file(), "missing {}", dylib.display());
+    let manifest = ws.root().join("heph-oci-plugin.json");
+    let sum = sha256_file(&dylib).expect("hash oci cdylib");
+    write_manifest(&manifest, "oci", &dylib, Some(&sum)).expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+}
+
 /// Run the fixture target and return the directory its helper calls wrote to.
 fn answers(ws: &Workspace, dist: &Dist) -> PathBuf {
+    configure_oci(ws, dist);
     let out = ws.root().join("answers");
     std::fs::create_dir_all(&out).expect("answers dir");
     ws.write("auth/BUILD", &fixture(ws, &out, EXPIRING, false))
@@ -118,6 +131,46 @@ fn answers(ws: &Workspace, dist: &Dist) -> PathBuf {
     let run = ws.run(dist, &["run", "//auth:answers"]).expect("run");
     assert!(run.status.success(), "{}", describe(&run));
     out
+}
+
+/// D7 and O1 across the real seam: the Docker dialect renders through the
+/// `oci` cdylib's presenter, loaded by its manifest. A workspace without
+/// that entry is refused before anything is acquired, naming the entry to
+/// add; with it, the presenter's helper answer reaches the calling tool
+/// byte for byte.
+#[test]
+fn a_dlopened_presenter_renders_a_helper_response() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let out = ws.root().join("answers");
+    std::fs::create_dir_all(&out).expect("answers dir");
+    ws.write("auth/BUILD", &fixture(&ws, &out, EXPIRING, false))
+        .expect("write BUILD");
+
+    let refused = ws.run(&dist, &["run", "//auth:answers"]).expect("run");
+    assert_eq!(refused.status.code(), Some(1), "{}", describe(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    for want in [
+        "presents through `oci.docker`",
+        "this workspace does not configure the `oci` plugin",
+        "`plugins:` in `.hephconfig`",
+    ] {
+        assert!(stderr.contains(want), "want {want:?}: {stderr}");
+    }
+    assert!(
+        !stderr.contains("no registered plugin provides"),
+        "the registry's bare miss, not D7's: {stderr}"
+    );
+    assert!(
+        !out.join("git.code").exists(),
+        "nothing ran before the refusal"
+    );
+
+    let out = answers(&ws, &dist);
+    assert_eq!(
+        answered(&out, "docker"),
+        "{\"Secret\":\"bin-e2e-material\",\"ServerURL\":\"git.example\",\"Username\":\"u\"}\n"
+    );
 }
 
 /// One helper call the fixture made: stdout, stderr, exit status.
@@ -229,6 +282,7 @@ fn helper_material_never_touches_disk() {
     const MATERIAL: &[u8] = b"helper-material-sealed";
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
+    configure_oci(&ws, &dist);
     // Outside the scanned trees: the helper's answer holds the material.
     let out_dir = tempfile::tempdir().expect("out dir");
     let out = out_dir.path();

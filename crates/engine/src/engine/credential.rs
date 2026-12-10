@@ -1438,7 +1438,7 @@ impl Engine {
     /// plugin is its component's prefix; one that is not configured is a
     /// [`PresenterPluginMissing`] naming the entry to add. A configured plugin
     /// that lacks the component is the kind check's [`UnknownPresenter`].
-    fn check_presenter_plugins(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
+    pub fn check_presenter_plugins(&self, addr: &Addr, def: &CredentialDef) -> anyhow::Result<()> {
         let presentations = def
             .present
             .iter()
@@ -1469,11 +1469,20 @@ impl Engine {
     /// what it yields ([`Yield::Deferred`] for a target, and for a kind that
     /// knows only at acquire), and each presenter call of the presentation it
     /// uses with the kinds that presenter accepts, in call order.
+    ///
+    /// A presenter of an unconfigured plugin is D7's
+    /// [`PresenterPluginMissing`], as on every other path, never the
+    /// registry's bare [`UnknownPresenter`]: the user is told which
+    /// `.hephconfig` entry to add.
+    ///
+    /// [`UnknownPresenter`]: crate::engine::credential_presenter::UnknownPresenter
     pub fn source_kinds(
         &self,
+        addr: &Addr,
         def: &CredentialDef,
         source: &SourceDecl,
     ) -> anyhow::Result<SourceKinds> {
+        self.check_presenter_plugins(addr, def)?;
         let yields = match self.source_component(source)? {
             Some((_, kind)) => kind.yields(&source.config()?)?,
             None => Yield::Deferred,
