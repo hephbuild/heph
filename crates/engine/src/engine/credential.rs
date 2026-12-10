@@ -44,14 +44,15 @@ use hbuiltins::plugincredential::{
     CredentialDef, DRIVER_NAME, Dialect, Presentation, SourceDecl, SourceKind, When,
     parse_declaration,
     present::{
-        AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, NETRC_ENV, NETRC_FILE, NETRC_KIND,
-        NetrcTokenProblem, validate_aws_profile_name,
+        AWS_DEFAULT_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, NETRC_ENV, NETRC_FILE, NetrcTokenProblem,
+        validate_aws_profile_name,
     },
+    presenters::{RenderCtx, render, shell_join, urlencode},
     source::{detected_ci_provider, render_exec_env},
 };
-use hcore::template::Ref;
 use hdriver_support::credential::is_credential;
 use hmodel::htaddr::Addr;
+use hplugin::credential::{HelperCall, UnknownPresentRef};
 use hplugin::driver::{CREDENTIAL_ENV_MAX_BYTES, CredentialMount, Deferred};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -607,23 +608,6 @@ impl Engine {
         }
     }
 }
-
-/// A `present` template naming what its credential does not have: a
-/// material field the chosen source does not yield, a file the presentation
-/// does not write, a `${helper:…}` it has no dialect or no such argument
-/// for, a template kind that does not exist. Raised by [`render`]; what
-/// makes a presentation failure the credential's own defect
-/// ([`PresentDefect`]) rather than its consumer's.
-#[derive(Debug)]
-struct UnknownPresentRef(String);
-
-impl std::fmt::Display for UnknownPresentRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UnknownPresentRef {}
 
 /// The context on a presentation that failed because the credential's
 /// `present` names what it does not have ([`UnknownPresentRef`]): a defect
@@ -1982,11 +1966,14 @@ impl Engine {
         // round either resolves at least one file or stops, and it does not
         // silently cap how deep a legitimate chain may be. Refusing to iterate
         // further than that is what keeps this from becoming a template language.
+        let dialect = present.helper.as_ref().map(|h| h.dialect()).transpose()?;
+        let helper_call = dialect.map(|dialect| HelperCall {
+            command: helper_command.clone(),
+            args: helper_args(dialect),
+        });
         let ctx = RenderCtx {
             material,
-            dialect: present.helper.as_ref().map(|h| h.dialect()).transpose()?,
-            helper_command: &helper_command,
-            helper_args: &helper_args,
+            helper: helper_call.as_ref(),
             deferred,
             pkg: &addr.package,
         };
@@ -2227,7 +2214,7 @@ impl Engine {
                     "credential {addr}: `{name}` is set both by the `{}` helper and by this \
                      presentation's `env`. One would shadow the other — drop it from `env`, or \
                      use a different variable",
-                    ctx.dialect.map(Dialect::as_str).unwrap_or("?")
+                    dialect.map(Dialect::as_str).unwrap_or("?")
                 );
             }
             env.insert(name.clone(), value);
@@ -2920,134 +2907,10 @@ fn parse_expiry(v: &serde_json::Value) -> anyhow::Result<u64> {
     }
 }
 
-/// Everything a presentation template resolves against except the files, which
-/// are still being written while the templates naming them render — so they
-/// stay a separate argument rather than a borrow frozen into this.
-struct RenderCtx<'a> {
-    material: &'a Material,
-    dialect: Option<Dialect>,
-    helper_command: &'a Path,
-    helper_args: &'a dyn Fn(Dialect) -> Vec<String>,
-    deferred: &'a BTreeMap<String, String>,
-    /// The *declaring* package, which is what a relative `${read::v}` is
-    /// normalized against.
-    pkg: &'a hmodel::htpkg::PkgBuf,
-}
-
-/// Substitute a presentation template.
-///
-/// Single-pass by construction (see [`hcore::template`]): material containing
-/// `${` is never re-interpreted.
-fn render(
-    tmpl: &str,
-    ctx: &RenderCtx<'_>,
-    files: &BTreeMap<String, PathBuf>,
-) -> anyhow::Result<String> {
-    let material = ctx.material;
-    let unknown = |what: String| anyhow::Error::new(UnknownPresentRef(what));
-    let field = |name: &str| {
-        material.fields.get(name).ok_or_else(|| {
-            unknown(format!(
-                "no material field `{name}` — this source yields {}",
-                render_names(material.fields.keys())
-            ))
-        })
-    };
-    hcore::template::render(tmpl, |r: &Ref<'_>| match r.kind {
-        None => field(r.arg).cloned(),
-        // A material field written as one netrc token. A netrc line is
-        // whitespace-separated, so a value that is empty, holds whitespace or
-        // opens with a quote changes what the line means to whichever reader
-        // parses it — and that reader's error quotes its own copy of the file.
-        // Refused here instead, naming the field and never the value.
-        Some(NETRC_KIND) => {
-            let value = field(r.arg)?;
-            if let Some(problem) = NetrcTokenProblem::of(value) {
-                anyhow::bail!(
-                    "material field `{}` {problem}, so it cannot be written as a netrc token",
-                    r.arg
-                );
-            }
-            Ok(value.clone())
-        }
-        Some("file") => files
-            .get(r.arg)
-            .map(|p| p.to_string_lossy().into_owned())
-            .ok_or_else(|| {
-                unknown(format!(
-                    "no presented file `{}` — this credential presents {}",
-                    r.arg,
-                    render_names(files.keys())
-                ))
-            }),
-        Some("helper") => {
-            let dialect = ctx.dialect.ok_or_else(|| {
-                unknown(format!(
-                    "`${{helper:{}}}` needs a `helper` dialect on this presentation",
-                    r.arg
-                ))
-            })?;
-            match r.arg {
-                "command" => Ok(ctx.helper_command.to_string_lossy().into_owned()),
-                "args" => Ok(serde_json::to_string(&(ctx.helper_args)(dialect))
-                    .unwrap_or_else(|_e| "[]".to_string())),
-                other => Err(unknown(format!("unknown `${{helper:{other}}}`"))),
-            }
-        }
-        // A deferred value: an ARN, an audience — config whose owner is somewhere
-        // else. Resolved by the host before this runs, so the lookup cannot fail
-        // for a reference the walk found.
-        //
-        // The address is normalized against the *declaring* package, the same way
-        // the walk normalized it when it keyed the map. Matching on the text
-        // instead would resolve `${read::v}` in package `zzz` to whichever key
-        // happened to end with `:v` — `//aaa:v`, in sort order — and hand the
-        // author a different producer's bytes with no diagnostic.
-        Some(crate::engine::deferred::READ) => {
-            let want = hmodel::htaddr::parse_addr_with_base(r.arg, ctx.pkg)?;
-            ctx.deferred.get(&want.format()).cloned().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "the host did not resolve `{}` — a deferred value is read before the \
-                     presentation is rendered, so this is a bug in heph rather than in the \
-                     target's definition",
-                    r.raw
-                )
-            })
-        }
-        Some(other) => Err(unknown(format!("unknown template kind `{other}`"))),
-    })
-}
-
-fn render_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
-    let v: Vec<&str> = names.map(String::as_str).collect();
-    if v.is_empty() {
-        "nothing".to_string()
-    } else {
-        v.join(", ")
-    }
-}
-
 /// The absolute path of this heph binary, for a config document that calls back.
 fn helper_command() -> anyhow::Result<PathBuf> {
     std::env::current_exe()
         .context("cannot determine this heph binary's path, which a credential helper has to name")
-}
-
-/// Render an argv the way a config file that is parsed by a shell expects it.
-fn shell_join(program: &Path, args: &[String]) -> String {
-    std::iter::once(program.to_string_lossy().into_owned())
-        .chain(args.iter().cloned())
-        .map(|a| {
-            if a.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c))
-            {
-                a
-            } else {
-                format!("'{}'", a.replace('\'', r"'\''"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn make_executable(path: &Path) -> anyhow::Result<()> {
@@ -3058,20 +2921,6 @@ fn make_executable(path: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("chmod 0700 {}", path.display()))?;
     }
     Ok(())
-}
-
-/// Percent-encode an audience for the OIDC endpoint's query string.
-fn urlencode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 /// Take a producer target's outputs into the credential store.
@@ -3562,130 +3411,6 @@ mod tests {
             "nested structure is not a credential field"
         );
         assert!(m.expires_at.is_some());
-    }
-
-    #[test]
-    fn template_rendering_resolves_fields_files_and_the_helper_argv() {
-        let material = Material {
-            fields: BTreeMap::from([("token".to_string(), "tok".to_string())]),
-            files: BTreeMap::new(),
-            expires_at: None,
-        };
-        let files = BTreeMap::from([("kc".to_string(), PathBuf::from("/s/.heph/auth/a/kc"))]);
-        let args = |d: Dialect| vec!["__auth-helper".to_string(), d.as_str().to_string()];
-        let cmd = PathBuf::from("/usr/local/bin/heph");
-        let deferred = BTreeMap::from([(
-            "//infra:role-arn".to_string(),
-            "arn:aws:iam::1:role/deployer".to_string(),
-        )]);
-        let pkg = hmodel::htpkg::PkgBuf::from("auth");
-        let ctx = RenderCtx {
-            material: &material,
-            dialect: None,
-            helper_command: &cmd,
-            helper_args: &args,
-            deferred: &deferred,
-            pkg: &pkg,
-        };
-        assert_eq!(
-            render("Bearer ${token}", &ctx, &files).expect("render"),
-            "Bearer tok"
-        );
-        // A deferred value: config whose owner is the Terraform that created it,
-        // resolved by the host before the presentation is rendered.
-        assert_eq!(
-            render("${read://infra:role-arn}", &ctx, &files).expect("render"),
-            "arn:aws:iam::1:role/deployer"
-        );
-        assert_eq!(
-            render("${file:kc}", &ctx, &files).expect("render"),
-            "/s/.heph/auth/a/kc"
-        );
-        let with_dialect = RenderCtx {
-            dialect: Some(Dialect::Kubernetes),
-            ..ctx
-        };
-        assert_eq!(
-            render("${helper:command}", &with_dialect, &files).expect("render"),
-            "/usr/local/bin/heph"
-        );
-        // An unknown field names what the source did yield, rather than
-        // substituting an empty string.
-        let err = render("${nope}", &with_dialect, &files).expect_err("must fail");
-        assert!(format!("{err:#}").contains("token"), "{err:#}");
-    }
-
-    /// 3d: `${netrc:<field>}` renders a field that is one netrc token, and
-    /// refuses one that is not, naming the field and never the value.
-    #[test]
-    fn a_netrc_token_that_is_not_one_is_refused_by_field_name() {
-        let secret = "s3cr3t";
-        let fields = [
-            ("ok", "tok".to_string()),
-            ("empty", String::new()),
-            ("space", format!("a {secret}")),
-            ("newline", format!("{secret}\nmachine evil")),
-            ("tab", format!("{secret}\t")),
-            ("quote", format!("\"{secret}")),
-        ];
-        let material = Material {
-            fields: fields
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect(),
-            files: BTreeMap::new(),
-            expires_at: None,
-        };
-        let args = |_d: Dialect| Vec::new();
-        let cmd = PathBuf::from("/usr/local/bin/heph");
-        let deferred = BTreeMap::new();
-        let pkg = hmodel::htpkg::PkgBuf::from("auth");
-        let ctx = RenderCtx {
-            material: &material,
-            dialect: None,
-            helper_command: &cmd,
-            helper_args: &args,
-            deferred: &deferred,
-            pkg: &pkg,
-        };
-        let files = BTreeMap::new();
-        assert_eq!(
-            render("password ${netrc:ok}", &ctx, &files).expect("render"),
-            "password tok"
-        );
-        for (field, want) in [
-            ("empty", "`empty` is empty"),
-            ("space", "`space` holds whitespace"),
-            ("newline", "`newline` holds whitespace"),
-            ("tab", "`tab` holds whitespace"),
-            ("quote", "`quote` starts with `\"`"),
-        ] {
-            let err =
-                render(&format!("password ${{netrc:{field}}}"), &ctx, &files).expect_err(field);
-            let text = format!("{err:#}");
-            assert!(text.contains(want), "{field}: {text}");
-            assert!(!text.contains(secret), "{field} quotes its value: {text}");
-        }
-        // A bare `${field}` is unchanged: only the netrc kind holds the rule.
-        assert_eq!(
-            render("${space}", &ctx, &files).expect("render"),
-            format!("a {secret}")
-        );
-    }
-
-    #[test]
-    fn shell_join_quotes_what_a_shell_would_otherwise_split() {
-        assert_eq!(
-            shell_join(Path::new("/usr/bin/heph"), &["a".to_string()]),
-            "/usr/bin/heph a"
-        );
-        assert_eq!(
-            shell_join(
-                Path::new("/Applications/My Tools/heph"),
-                &["//auth:aws".to_string()]
-            ),
-            "'/Applications/My Tools/heph' //auth:aws"
-        );
     }
 
     #[test]
