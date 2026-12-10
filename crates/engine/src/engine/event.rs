@@ -15,7 +15,9 @@ use std::sync::Arc;
 // Event types moved to `heph-core::events` (shared by the TUI + telemetry
 // without an engine dep); re-exported so `engine::event::BuildEventKind` etc.
 // keep resolving. `emit_scope` stays here — it needs `RequestState`.
-pub use hcore::events::{BuildEvent, BuildEventKind, EventReceiver, EventSender, now_unix_ms};
+pub use hcore::events::{
+    BuildEvent, BuildEventKind, EventReceiver, EventSender, FetchScope, now_unix_ms,
+};
 
 /// Internal drop-guard so the `*End` event fires on early-return (`?`) **and** on
 /// cancellation (the awaited future is dropped mid-flight). Once armed, the guard
@@ -186,6 +188,8 @@ struct EndGuard<M: FnOnce(Option<ErrorDetail>) -> BuildEventKind> {
     data: Option<Arc<RequestStateData>>,
     make_end: Option<M>,
     error: Option<ErrorDetail>,
+    /// The start's fetch scope, so the end carries it too.
+    fetch: Option<FetchScope>,
 }
 
 impl<M: FnOnce(Option<ErrorDetail>) -> BuildEventKind> Drop for EndGuard<M> {
@@ -195,6 +199,7 @@ impl<M: FnOnce(Option<ErrorDetail>) -> BuildEventKind> Drop for EndGuard<M> {
             data.dispatch(BuildEvent {
                 at_unix_ms: now_unix_ms(),
                 kind,
+                fetch: self.fetch.take(),
             });
         }
     }
@@ -242,6 +247,7 @@ pub async fn emit_scope_with<T, F: Future<Output = ()>>(
         data: Some(rs.data()),
         make_end: Some(make_end),
         error: None,
+        fetch: rs.fetch_scope(),
     };
     // The guard stays armed if this is cancelled mid-await, and drops at
     // return → emits *End.

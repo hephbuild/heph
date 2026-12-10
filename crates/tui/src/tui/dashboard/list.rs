@@ -858,6 +858,7 @@ mod tests {
     fn apply(m: &mut Model, kind: BuildEventKind) {
         m.apply(
             &BuildEvent {
+                fetch: None,
                 at_unix_ms: 1_000,
                 kind,
             },

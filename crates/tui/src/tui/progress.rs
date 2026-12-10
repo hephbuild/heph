@@ -3537,7 +3537,11 @@ mod tests {
     use hcore::events::CacheOutcomeKind;
 
     fn ev(at_unix_ms: u64, kind: BuildEventKind) -> BuildEvent {
-        BuildEvent { at_unix_ms, kind }
+        BuildEvent {
+            fetch: None,
+            at_unix_ms,
+            kind,
+        }
     }
 
     /// What the dashboard's blocked row and details say about `addr`'s wait.
@@ -7297,6 +7301,7 @@ mod tests {
         let mut ev = |kind: BuildEventKind| {
             t += 1;
             state(&BuildEvent {
+                fetch: None,
                 at_unix_ms: 1_700_000_000_000 + t,
                 kind,
             });
@@ -7471,6 +7476,7 @@ mod tests {
         let mut v = TuiProgressView::new("heph r build //p:...");
         let t0 = 1_700_000_000_000;
         let ev = |ms: u64, kind| BuildEvent {
+            fetch: None,
             at_unix_ms: t0 + ms,
             kind,
         };
