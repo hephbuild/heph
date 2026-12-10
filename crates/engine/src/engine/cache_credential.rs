@@ -18,6 +18,7 @@
 
 use crate::engine::Engine;
 use crate::engine::credential::{Acquired, Chain, Material, Rerun};
+use crate::engine::credential_store::store_stamp;
 use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::remote_cache_credential::{ClientMaterial, client_material};
 use crate::engine::request_state::RequestState;
@@ -236,15 +237,6 @@ struct Remembered {
     request: Option<String>,
     /// The material store as it stood after the failure.
     store: Option<SystemTime>,
-}
-
-/// The material store's stamp: its directory's modification time, which
-/// every write and removal of an entry moves (entries are replaced, never
-/// rewritten in place). `None` when it does not exist.
-fn store_stamp(home: &std::path::Path) -> Option<SystemTime> {
-    std::fs::metadata(crate::engine::credential_store::store_root(home))
-        .and_then(|m| m.modified())
-        .ok()
 }
 
 /// One credentialed cache's credential: its state and its current material.
