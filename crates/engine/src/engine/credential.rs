@@ -1527,7 +1527,13 @@ impl Engine {
     /// material was acquired under: the same key, the source's own credentials
     /// folded in, so it reads and writes the store entry the first acquire
     /// did; the same `ttl` for material that reports no expiry; the same
-    /// cross-process lock (unbounded until D33 bounds it).
+    /// cross-process lock. A refresh runs while a target holds its result
+    /// lock, so the wait for that lock is bounded (D33): at most
+    /// [`LAPSE_LOCK_WAIT`](crate::engine::cache_credential::LAPSE_LOCK_WAIT),
+    /// or the source's own `timeout` when that is shorter. Past it, the
+    /// refresh fails with a typed [`CredentialLockBusy`] naming the
+    /// credential, rather than holding the target for a sign-in in another
+    /// terminal.
     pub async fn refresh_credential_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1579,8 +1585,13 @@ impl Engine {
         // The E2 check included: a source that now yields what the presenter
         // cannot read is refused here rather than handed to the helper.
         let label = source.label();
+        let lock_wait = source
+            .timeout()
+            .map_or(crate::engine::cache_credential::LAPSE_LOCK_WAIT, |t| {
+                crate::engine::cache_credential::LAPSE_LOCK_WAIT.min(t)
+            });
         match self
-            .acquire_source(rs, addr, &def, source_index, &label, chain, None)
+            .acquire_source(rs, addr, &def, source_index, &label, chain, Some(lock_wait))
             .await
             .with_context(|| format!("refresh credential {addr} via {label}"))?
         {

@@ -189,6 +189,8 @@ pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
 /// a target's lock: well under the cache's 60s metadata timeout, so a sign-in
 /// waiting on a browser in another terminal costs one skipped operation, not
 /// a timed-out one (D33). A source's shorter `timeout` bounds it further.
+/// The helper socket's refresh (`Engine::refresh_credential_source`) waits
+/// under the same bound, for the same reason: a target holds its lock.
 pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
 
 /// Material the client signs with, and when it lapses.
