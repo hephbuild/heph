@@ -721,22 +721,34 @@ impl Engine {
             Some(g) => format!("{}|{g}", meta.hashin),
             None => meta.hashin,
         };
+        // Only a value is kept: a failed or cancelled read is this request's,
+        // and the next request on this engine reads again. Within the request,
+        // the producer's own result stays memoized, so its other consumers do
+        // not rebuild it.
+        //
+        // The eviction is a drop guard, not code after the `await`: the read
+        // can finish with an error after this future stopped being polled (its
+        // request dropped, a fail-fast sibling), and a finished cell outlives
+        // its waiters, so code after the `await` would never run and the error
+        // would stay memoized for the next request.
+        let mut evict = EvictFailedRead {
+            memo: &self.deferred_values,
+            key: Some(key.clone()),
+        };
         let value = self
             .deferred_values
             .once(
-                key.clone(),
+                key,
                 enclose::enclose!((self => engine, rs, addr) move || async move {
                     engine.read_deferred_value(&rs, &addr).await
                 }),
             )
             .await;
-        if value.is_err() {
-            // Only a value is kept: a failed or cancelled read is this
-            // request's, and the next request on this engine reads again.
-            // Within the request, the producer's own result stays memoized, so
-            // its other consumers do not rebuild it.
-            self.deferred_values.evict_if(&key, Result::is_err);
+        if value.is_ok() {
+            // A value stays: skip the shard lock on the hot path.
+            evict.key = None;
         }
+        drop(evict);
         value.map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
@@ -838,6 +850,26 @@ impl Engine {
             );
         }
         Ok(text.to_string())
+    }
+}
+
+/// On drop, evicts `key`'s cell from the engine's deferred-value memo if that
+/// cell holds a finished error.
+///
+/// `evict_if` removes only a cell that has published a value and whose value
+/// is `Err`: a running cell (another request's read still in flight) and a
+/// kept `Ok` are left alone. `key` is `None` once the read is known to have
+/// succeeded.
+struct EvictFailedRead<'a> {
+    memo: &'a hcore::hmemoizer::Memoizer<String, Result<String, Arc<anyhow::Error>>>,
+    key: Option<String>,
+}
+
+impl Drop for EvictFailedRead<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = &self.key {
+            self.memo.evict_if(key, Result::is_err);
+        }
     }
 }
 
@@ -967,6 +999,143 @@ mod tests {
             .deferred_refs(&spec(cfg(&[("run", s("${read://infra:v}"))])), "counting")
             .expect("a reference");
         assert!(calls.load(Ordering::SeqCst) > registered);
+    }
+
+    /// A read that fails after its waiter stopped polling is not memoized: the
+    /// finished cell outlives its waiters, so the eviction cannot wait for the
+    /// waiter to see the result. Here the waiter is dropped between the
+    /// producer failing and its next poll — the window a dropped request or a
+    /// fail-fast sibling leaves.
+    #[tokio::test]
+    async fn a_failed_read_whose_waiter_is_dropped_is_not_memoized() -> anyhow::Result<()> {
+        use crate::engine::driver::targetdef::{CacheConfig, Output};
+        use crate::engine::driver::{
+            ApplyTransitiveResponse, ConfigRequest as DriverConfigRequest,
+            ConfigResponse as DriverConfigResponse, Driver as RawDriver, ParseResponse, RunRequest,
+            RunResponse,
+        };
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        /// Runs only when let through, then fails.
+        struct Gated {
+            started: Arc<Notify>,
+            gate: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl RawDriver for Gated {
+            fn config(&self, _r: DriverConfigRequest) -> anyhow::Result<DriverConfigResponse> {
+                Ok(DriverConfigResponse {
+                    name: "gated".to_string(),
+                })
+            }
+            fn schema(&self) -> crate::engine::driver::DriverSchema {
+                crate::engine::driver::DriverSchema::default()
+            }
+            async fn parse(
+                &self,
+                r: crate::engine::driver::ParseRequest,
+                _c: &(dyn hcore::hasync::Cancellable + Send + Sync),
+            ) -> anyhow::Result<ParseResponse> {
+                Ok(ParseResponse {
+                    target_def: TargetDef {
+                        addr: r.target_spec.addr.clone(),
+                        outputs: vec![Output {
+                            group: String::new(),
+                            paths: vec![],
+                        }],
+                        cache: CacheConfig::on(false),
+                        hash: vec![1, 2, 3, 4],
+                        ..Default::default()
+                    },
+                })
+            }
+            async fn apply_transitive(
+                &self,
+                r: crate::engine::driver::ApplyTransitiveRequest,
+                _c: &(dyn hcore::hasync::Cancellable + Send + Sync),
+            ) -> anyhow::Result<ApplyTransitiveResponse> {
+                Ok(ApplyTransitiveResponse {
+                    target_def: r.target_def,
+                })
+            }
+            async fn run<'a, 'io>(
+                &self,
+                _r: RunRequest<'a, 'io>,
+                _c: &(dyn hcore::hasync::Cancellable + Send + Sync),
+            ) -> anyhow::Result<RunResponse> {
+                self.started.notify_one();
+                self.gate.notified().await;
+                anyhow::bail!("producer is broken")
+            }
+            async fn run_shell<'a, 'io>(
+                &self,
+                _r: RunRequest<'a, 'io>,
+                _c: &(dyn hcore::hasync::Cancellable + Send + Sync),
+            ) -> anyhow::Result<RunResponse> {
+                anyhow::bail!("not used")
+            }
+        }
+
+        let dir = hcore::fsutil::tempdir()?;
+        let started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let mut engine = Engine::new(crate::engine::Config::for_tests(dir.path()))?;
+        engine.register_driver(enclose::enclose!((started, gate) move |_init| {
+            Box::new(Gated { started, gate })
+        }))?;
+        let provider = hbuiltins::pluginstatictarget::Provider::new(vec![
+            hbuiltins::pluginstatictarget::Target {
+                addr: "//infra:v".to_string(),
+                driver: "gated".to_string(),
+                ..Default::default()
+            },
+        ])?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+
+        let rs = engine.new_state();
+        let addr = TargetAddr {
+            r#ref: hmodel::htaddr::parse_addr("//infra:v")?,
+            output: None,
+            filters: vec![],
+        };
+        let key = Arc::clone(&engine)
+            .meta(rs.clone(), &addr.r#ref)
+            .await?
+            .hashin;
+
+        let mut read = Box::pin(engine.read_deferred_value_cached(&rs, &addr));
+        // Poll the read until the producer runs: its waiter now holds the cell.
+        tokio::select! {
+            biased;
+            () = started.notified() => {}
+            r = &mut read => anyhow::bail!("the read finished before its producer ran: {r:?}"),
+        }
+        // Let the producer fail without polling the read again.
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while engine.deferred_values.peek(&key).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the producer's read never finished")?;
+        assert!(
+            engine
+                .deferred_values
+                .peek(&key)
+                .is_some_and(|v| v.is_err()),
+            "the control: the read finished with the producer's error"
+        );
+
+        drop(read);
+        assert!(
+            engine.deferred_values.peek(&key).is_none(),
+            "a failed read stays memoized once its waiter is dropped"
+        );
+        Ok(())
     }
 
     #[test]

@@ -218,6 +218,55 @@ async fn runtime_read_producer_failure_is_retried_by_the_next_request() -> anyho
     Ok(())
 }
 
+/// A cancelled read is not remembered either: the request is cancelled while
+/// its consumer waits on the producer, and the next request on the same
+/// engine, under the same producer hashin, reads the value.
+#[tokio::test]
+async fn runtime_read_cancelled_read_is_retried_by_the_next_request() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::time::Duration;
+
+    let ws = Workspace::new();
+    // Files outside the workspace: the producer holds while `hold` exists,
+    // and says it started by creating `started`. Neither moves its hashin.
+    let flag_dir = hcore::fsutil::tempdir()?;
+    let hold = flag_dir.path().join("hold");
+    let started = flag_dir.path().join("started");
+    std::fs::write(&hold, "")?;
+    ws.write_build_file(
+        "infra",
+        &format!(
+            r#"target(name = "v", driver = "bash", out = "value.txt", run = "touch '{}'; while [ -e '{}' ]; do sleep 0.05; done; printf ok > value.txt")
+"#,
+            started.display(),
+            hold.display()
+        ),
+    );
+    ws.write_build_file("app", CONSUMER);
+
+    let rs = ws.engine.new_state();
+    let addr = parse_addr("//app:a")?;
+    let ropts = ResultOptions::default();
+    let first = Arc::clone(&ws.engine).result_addr(rs.clone(), &addr, OutputMatcher::All, &ropts);
+    let cancel = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rs.ctoken().cancel();
+    };
+    let (res, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(first, cancel)
+    })
+    .await
+    .context("the cancelled request never returned")?;
+    assert!(res.is_err(), "a cancelled request must not succeed");
+    drop(rs);
+
+    std::fs::remove_file(&hold)?;
+    assert_eq!(run(&ws.engine, "//app:a").await?, "got:ok");
+    Ok(())
+}
+
 /// I7: a hit never builds the producer, but input expansion still loads its
 /// definition, so a producer that no longer exists fails a hit too.
 #[tokio::test]
