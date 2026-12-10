@@ -4600,6 +4600,11 @@ impl Engine {
         while let Some(joined) = set.join_next().await {
             Self::classify_joined(joined, fail_fast, &rs, &mut ok, &mut errors, &mut fatal);
         }
+        // Every target settled: the credentialed caches' turn-offs and skips,
+        // for the end-of-run summary (D28).
+        if owns_matched {
+            self.report_cache_credentials(&rs);
+        }
 
         // Only a finished walk knows the selection's size.
         if walk_finished {

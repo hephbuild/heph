@@ -502,7 +502,7 @@ async fn a_cache_whose_credential_fails_is_disabled_with_the_login_remedy() -> a
     );
     match state(&ws.engine) {
         Some(CacheCredentialState::Disabled { phase, remedy, .. }) => {
-            assert_eq!(phase, "acquire");
+            assert_eq!(phase.as_str(), "acquire");
             assert_eq!(remedy, ["heph", "auth", "login", CREDENTIAL]);
         }
         other => panic!("the cache is disabled: {other:?}"),
@@ -782,7 +782,7 @@ async fn a_cache_kind_mismatch_is_reported_once() -> anyhow::Result<()> {
         "no material in the report: {log}"
     );
     match state(&ws.engine) {
-        Some(CacheCredentialState::Disabled { phase, .. }) => assert_eq!(phase, "kind"),
+        Some(CacheCredentialState::Disabled { phase, .. }) => assert_eq!(phase.as_str(), "kind"),
         other => panic!("the cache is disabled: {other:?}"),
     }
     assert!(server.seen().is_empty(), "{:?}", server.seen());

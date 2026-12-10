@@ -450,6 +450,75 @@ pub struct ExplainView {
     /// Every source of its chain, in order: whether it applies here, and why
     /// not.
     sources: Vec<ExplainStep>,
+    /// Every remote cache that names it (`caches.<name>.credential`), in
+    /// config order, and where it stands in this process: a cache
+    /// credential is acquired lazily, at the cache's first remote lookup, so
+    /// a fresh `explain` reports `not_bootstrapped` (D28).
+    caches: Vec<ExplainCache>,
+}
+
+/// One remote cache in [`ExplainView::caches`].
+#[derive(Debug, serde::Serialize, output::Shape)]
+pub struct ExplainCache {
+    /// The cache's name in `.hephconfig`.
+    name: String,
+    /// Where the cache's credential stands.
+    state: CacheState,
+    /// On `disabled`: what turned it off, `acquire`, `kind`, `refresh` or
+    /// `closure`; absent otherwise. A newer heph may add one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
+    /// On `disabled`: why, on one line; absent otherwise. Its wording is not
+    /// contract.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// On `disabled`: the command that signs in again, as argv; empty when
+    /// signing in would not help, and on every other state.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    remedy: Vec<String>,
+}
+
+/// [`ExplainCache::state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheState {
+    /// Nothing has needed the cache yet: its credential is acquired lazily.
+    NotBootstrapped,
+    /// Its credential's first fetch is running.
+    Fetching,
+    /// The cache has material and is used like any other.
+    Enabled,
+    /// The cache is skipped for the rest of the run.
+    Disabled,
+}
+
+impl ExplainCache {
+    fn of(name: String, state: crate::engine::cache_credential::CacheCredentialState) -> Self {
+        use crate::engine::cache_credential::CacheCredentialState as S;
+        let (state, disabled) = match state {
+            S::NotBootstrapped => (CacheState::NotBootstrapped, None),
+            S::Fetching => (CacheState::Fetching, None),
+            S::Enabled => (CacheState::Enabled, None),
+            S::Disabled {
+                phase,
+                reason,
+                remedy,
+            } => (CacheState::Disabled, Some((phase, reason, remedy))),
+        };
+        let (phase, reason, remedy) = match disabled {
+            Some((phase, reason, remedy)) => {
+                (Some(phase.as_str().to_owned()), Some(reason), remedy)
+            }
+            None => (None, None, Vec::new()),
+        };
+        Self {
+            name,
+            state,
+            phase,
+            reason,
+            remedy,
+        }
+    }
 }
 
 /// One source in [`ExplainView::sources`].
@@ -577,6 +646,12 @@ async fn explain_body(
     }
     let def = parse_declaration(&spec)?;
     let steps = explain_steps(&engine, &rs, &addr, &def).await?;
+    let caches: Vec<ExplainCache> = engine
+        .remote_caches()
+        .caches_naming(&addr)
+        .into_iter()
+        .map(|(name, state)| ExplainCache::of(name, state))
+        .collect();
 
     if json.enabled() {
         // `--json` reports the walk and exits 0 either way: whether a source
@@ -584,11 +659,15 @@ async fn explain_body(
         let view = ExplainView {
             addr: addr.format(),
             sources: steps,
+            caches,
         };
         let cancelled = || rs.ctoken().is_cancelled();
         return json.record(&view, &cancelled);
     }
-    let out = render_explain(&addr, &steps)?;
+    let mut out = render_explain(&addr, &steps)?;
+    for cache in &caches {
+        out.push_str(&render_explain_cache(cache));
+    }
     tui::paused!(ctx, { std::io::stdout().write_all(out.as_bytes()) })
         .context("writing the explanation")?;
     if !steps.iter().any(|s| s.chosen) {
@@ -649,6 +728,25 @@ async fn explain_steps(
             })
         })
         .collect()
+}
+
+/// `explain`'s line for one remote cache that names the credential.
+fn render_explain_cache(cache: &ExplainCache) -> String {
+    let state = match (cache.state, &cache.reason) {
+        (CacheState::NotBootstrapped, _) => {
+            "acquired lazily, at the cache's first remote lookup".to_owned()
+        }
+        (CacheState::Fetching, _) => "being fetched".to_owned(),
+        (CacheState::Enabled, _) => "enabled".to_owned(),
+        (CacheState::Disabled, reason) => {
+            let mut s = format!("disabled: {}", reason.as_deref().unwrap_or(""));
+            if !cache.remedy.is_empty() {
+                s.push_str(&format!(" → {}", cache.remedy.join(" ")));
+            }
+            s
+        }
+    };
+    format!("  remote cache {:?}: {state}\n", cache.name)
 }
 
 /// What `explain` prints on stdout.
@@ -1438,6 +1536,7 @@ mod tests {
         let json = serde_json::to_value(ExplainView {
             addr: addr.format(),
             sources: steps,
+            caches: Vec::new(),
         })?;
         let template = serde_json::json!([{
             "presenter": "auth.template",
@@ -1508,6 +1607,14 @@ mod tests {
                 }],
                 program: None,
             }],
+            caches: vec![ExplainCache::of(
+                "shared".into(),
+                crate::engine::cache_credential::CacheCredentialState::Disabled {
+                    phase: crate::engine::cache_credential::CacheDisablePhase::Acquire,
+                    reason: "could not be acquired (x)".into(),
+                    remedy: vec!["heph".into()],
+                },
+            )],
         })?;
         output::check_keys(&LogoutRecord {
             cleared: "/home/.heph/auth".into(),
@@ -1961,6 +2068,10 @@ mod tests {
             &ExplainView {
                 addr: token().format(),
                 sources: steps.into(),
+                caches: vec![ExplainCache::of(
+                    "shared".into(),
+                    crate::engine::cache_credential::CacheCredentialState::NotBootstrapped,
+                )],
             },
             &output::never_cancelled,
         )?;
@@ -1972,7 +2083,15 @@ mod tests {
              \"presenters\":[{\"presenter\":\"auth.template\",\"accepts\":[\"bearer\"],\"accepts_any\":false}]},\
              {\"index\":1,\"source\":\"exec(gh)\",\"chosen\":true,\"hint\":\"\",\
              \"yields_fields\":[],\"yields_at_acquire\":true,\
-             \"presenters\":[{\"presenter\":\"auth.template\",\"accepts\":[],\"accepts_any\":true}]}]}\n"
+             \"presenters\":[{\"presenter\":\"auth.template\",\"accepts\":[],\"accepts_any\":true}]}],\
+             \"caches\":[{\"name\":\"shared\",\"state\":\"not_bootstrapped\"}]}\n"
+        );
+        assert_eq!(
+            render_explain_cache(&ExplainCache::of(
+                "shared".into(),
+                crate::engine::cache_credential::CacheCredentialState::NotBootstrapped,
+            )),
+            "  remote cache \"shared\": acquired lazily, at the cache's first remote lookup\n"
         );
         Ok(())
     }

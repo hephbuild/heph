@@ -437,6 +437,8 @@ mod tests {
             "Addr" | "TargetAddr" => Hand(&[("", "string")]),
             "ExplainStep" => Derived(auth::ExplainStep::__OUTPUT_SHAPE),
             "ExplainPresenter" => Derived(auth::ExplainPresenter::__OUTPUT_SHAPE),
+            "ExplainCache" => Derived(auth::ExplainCache::__OUTPUT_SHAPE),
+            "CacheState" => Derived(auth::CacheState::__OUTPUT_SHAPE),
             "State" => Derived(auth::State::__OUTPUT_SHAPE),
             "StateRow" => Derived(inspect::states::StateRow::__OUTPUT_SHAPE),
             "DepOrigin" => Derived(inspect::deps::DepOrigin::__OUTPUT_SHAPE),

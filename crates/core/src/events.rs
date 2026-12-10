@@ -905,6 +905,46 @@ pub enum BuildEventKind {
         #[serde(default)]
         sandbox: Option<String>,
     },
+    /// A remote cache that names a credential (`caches.<name>.credential`)
+    /// was turned off: its credential could not be acquired or refreshed,
+    /// its material does not fit the cache's scheme, or the credential's
+    /// closure needs the credential itself. Emitted once per turn-off, on
+    /// the request that made it (a refresh that failed inside the cache
+    /// client is reported at the end of the next batch). Builds go on
+    /// without the cache. An older consumer reads it as
+    /// [`BuildEventKind::Unknown`].
+    RemoteCacheDisabled {
+        /// The cache's configured name (`caches:` in `.hephconfig`).
+        #[serde(default)]
+        cache: String,
+        /// The credential's address.
+        #[serde(default)]
+        credential: String,
+        #[serde(default)]
+        phase: CacheDisablePhase,
+        /// One line, for a person; never material. Branch on `phase`.
+        #[serde(default)]
+        reason: String,
+        /// The command that signs in again, as argv; empty when signing in
+        /// would not help (`kind`, `closure`).
+        #[serde(default)]
+        remedy: Vec<String>,
+    },
+    /// The lookups and operations a remote cache that names a credential
+    /// sat out, by reason, over the engine's life: sent at the end of each
+    /// batch, for each such cache that skipped any, so the latest one per
+    /// cache is the total. Keys are the skip reasons (`closure`,
+    /// `closure_pending`, `closure_failed`, `lapsed_under_lock`,
+    /// `credential_busy`, `disabled`); a reason with no skip is left out.
+    /// An older consumer reads it as [`BuildEventKind::Unknown`].
+    RemoteCacheSkips {
+        #[serde(default)]
+        cache: String,
+        #[serde(default)]
+        credential: String,
+        #[serde(default)]
+        skips: BTreeMap<String, u64>,
+    },
     /// An event kind this build of the consumer does not know.
     ///
     /// **Load-bearing for cross-version safety, not a placeholder.** Events ride
@@ -1237,6 +1277,44 @@ pub struct YieldingToData {
     pub pool: String,
     /// What the oldest waiter needs of `pool`, in that pool's unit.
     pub need: u64,
+}
+
+/// What turned a credentialed remote cache off, in
+/// [`BuildEventKind::RemoteCacheDisabled`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheDisablePhase {
+    /// The credential's first fetch failed.
+    Acquire,
+    /// The credential's material does not fit the cache's scheme.
+    Kind,
+    /// Re-running the credential's source on a lapse failed.
+    Refresh,
+    /// The credential's closure needs the credential itself, or could not
+    /// be resolved: the cache is off for the request.
+    Closure,
+    /// A phase this build does not know, from a newer host.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl CacheDisablePhase {
+    /// Its name, as its JSON says it (`acquire`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acquire => "acquire",
+            Self::Kind => "kind",
+            Self::Refresh => "refresh",
+            Self::Closure => "closure",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether signing in again can bring the cache back.
+    pub fn sign_in_helps(self) -> bool {
+        matches!(self, Self::Acquire | Self::Refresh)
+    }
 }
 
 /// Which cache tier a hit came from.

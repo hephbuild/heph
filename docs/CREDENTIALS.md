@@ -964,6 +964,26 @@ several requests, the failure outlives the request: the credential is fetched
 again only once the material store has changed, which is what `heph auth
 login` does, and never in the request whose first fetch failed.
 
+**How a turned-off cache is reported.** Each turn-off is one typed
+`RemoteCacheDisabled` event on the run's event stream (sessions, hooks):
+`cache`, `credential`, `phase` (`acquire`, `kind`, `refresh` or `closure`),
+`reason` (one line for a person, never material) and `remedy`, the sign-in
+command as argv, empty for `kind` and `closure`, which signing in cannot fix.
+A program branches on `phase`, never on `reason`. At the end of each batch a
+`RemoteCacheSkips` event gives each credentialed cache's skips by reason
+(a running total: the latest is the count). The run's summary names each such
+cache on a line of its own:
+
+```text
+remote cache "shared" off: credential //auth:cache could not be acquired (exit status 3) · sign in: heph auth login //auth:cache · 7 lookups skipped (closure 2, disabled 5)
+```
+
+`heph auth explain` lists every cache that names the credential, `remote
+cache "shared": acquired lazily, at the cache's first remote lookup`; its
+`--json` gains `caches: [{name, state, phase, reason, remedy}]`, `state` being
+`not_bootstrapped`, `fetching`, `enabled` or `disabled`. `explain` runs no
+build, so it always reports `not_bootstrapped`.
+
 ## Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
 
 These speak the registry protocol in-process rather than spawning a tool, so
@@ -1180,7 +1200,7 @@ restores reproducibility, not access control.
 | Command | Does |
 |---|---|
 | `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin}` per credential (`expires_at`, `login` and `needs_plugin` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
-| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources}`, one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`); it exits 0 when nothing applies. |
+| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), and one per remote cache naming the credential (see "Remote caches"); it exits 0 when nothing applies. |
 | `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper` | hidden. Speaks one callback dialect; parsed before the argument parser, since its argv and stdin belong to the calling tool. |
