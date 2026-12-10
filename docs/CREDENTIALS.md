@@ -257,6 +257,8 @@ have, which is precisely the class of accident this feature exists to prevent.
 | `exec` | program resolves (inside `runner`), or, with `tools`, every tool's def resolves | run argv with its `env`; parse stdout through a field map | a *list* of argvs, with the same `env` (and `tools`) |
 | `passthrough` | host paths exist | expose them in place | optional |
 | `oidc` | the named CI provider is detected | mint a token for `audience` | — |
+| `http` | every `$NAME` its request reads is set; with `probe = "connect"`, also a TCP connect within 5s | one `GET`; parse the body as `exec` parses stdout | — |
+| `socket` | every `$NAME` is set and the path is a Unix socket | one HTTP request over the socket; parse the body likewise | — |
 | *an address* | selected by `when` | build it, or delegate to it | delegates |
 
 A bare address in `sources` is a reference; there is no `ref` kind to learn. Every
@@ -350,6 +352,69 @@ into a silent skip to the next source, which is the fall-through the chain
 exists to prevent. Dropping a probe at the bound stops a command the host ran
 for it; `exec`'s `timeout` bounds the acquire, not the probe.
 
+### `http` and `socket`: one request whose response is the credential
+
+For an endpoint that hands out a token on request — a cloud metadata server, a
+local token broker, a SPIFFE Workload API sidecar — no CLI is needed:
+
+```python
+heph.auth.http("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+    headers = {"Metadata-Flavor": "Google"},
+    fields = {"token": "access_token"}, expires = "expires_in",
+    probe = "connect", when = "env:GCE_METADATA_HOST")
+
+heph.auth.socket("/run/broker/agent.sock",
+    request = {"method": "POST", "path": "/v1/token", "body": '{"aud": "$AUDIENCE"}'},
+    kind = "bearer", ttl = "10m")
+```
+
+The response body is read as `exec` reads stdout: `fields`, `expires`, `kind`
+and `ttl` mean the same thing, and a body that does not parse is an error that
+never quotes it. `http` makes one `GET` to `url`, with `headers`. `socket`
+sends one request over the Unix socket at `path` (`~/` is the home directory,
+a relative path is from the workspace root); `request` is the request path
+(default `"/"`, a `GET`) or a dict of `method` (`GET` or `POST`), `path` (from
+`/`), `headers` and `body`. A `body` needs `method = "POST"`.
+
+**`$NAME` is a host variable**, in `url`, in a header value, and in a socket
+request's path, headers and body. It is read from the host environment when
+the credential is acquired, never by the HTTP client. `$$` is a literal `$`.
+Any other `$` — `${NAME}`, a bare `$`, `$1` — is refused when the declaration
+is parsed, so a typo fails on every machine and not at acquire. A socket's
+file path takes no `$NAME`. Material fetched with a `$NAME` is never kept on
+disk (see "Caching acquired material").
+
+The network rules are fixed, not options:
+
+- **No redirects.** A `3xx` is an error: a credential request, often carrying a
+  token in a header, only ever reaches the host the declaration names.
+- **No proxy.** `HTTP_PROXY` and friends are not read, so no variable the
+  declaration does not name changes where the request goes.
+- **The body is bounded at 256 KiB.** A token response is a few kilobytes;
+  anything past the bound is an error.
+- **`timeout`** (a duration, default `30s`) bounds the request; one that has
+  not answered by then fails the source with "did not answer within
+  <timeout>". `timeout = "0s"` is refused. Like `exec`'s, it is not part of
+  the resolution key.
+- **Errors name the declaration, never the request.** An error or a label says
+  `the GET of https://host/path` with the declared URL's query dropped (a query
+  is where a URL carries a key). It never quotes a header value, the expanded
+  URL or the body, and header values are marked sensitive so the HTTP stack's
+  own logs leave them out.
+
+The probe makes no request by default: the source applies where its `when`
+says and every `$NAME` it reads is set, and a skip names the unset ones. Give
+it a `when` that selects the hosts where the endpoint exists. For a metadata
+server that exists on one host and not another, `probe = "connect"` also
+opens a TCP connection to the URL's host and port, bounded at 5 seconds;
+`probe` is not part of the resolution key either. A `socket` probe checks
+that the path exists and is a socket, and connects to nothing.
+
+A socket path must be shorter than **104 bytes**, checked at parse and again
+once `~/` or the workspace root is joined on: that is macOS's `sun_path`
+limit (Linux's is 108), so a declaration that works on one platform works on
+the other.
+
 ### Material kinds: what a source yields meets what a presenter reads
 
 Every source **yields** a known set of material fields, and every presentation
@@ -365,7 +430,7 @@ optional `session_token`), `bearer` (`token`), `id_token` (`id_token`), `basic`
 | Kind | Fields |
 |---|---|
 | `env` | one per variable, named in lower case: `env(["GH_TOKEN"])` yields `gh_token`; with a declared `kind`, see below |
-| `file`, `exec` | the keys of `fields`; with no field map naming a JSON path and no `expires`, the raw text as `value`, or as the declared `kind`'s field |
+| `file`, `exec`, `http`, `socket` | the keys of `fields`; with no field map naming a JSON path and no `expires`, the raw text as `value`, or as the declared `kind`'s field |
 | `oidc` | `id_token` |
 | `passthrough`, *an address* | not known until it is acquired |
 
@@ -450,7 +515,8 @@ formats is small and known.
 no `heph.auth.aws_sso()`. That list has no end — every secret manager, every cloud
 CLI, every internal tool at every company — and each entry would be a workflow
 frozen into a plugin, ageing badly, for no gain over four lines of `exec` with a
-field map. **A source is `exec` with a field map, or it is a target.**
+field map. **A source is `exec` (or, for an endpoint, `http` or `socket`) with
+a field map, or it is a target.**
 
 ## Sources with dependencies
 
@@ -705,7 +771,7 @@ or string names a kind, a dialect or a vendor, outside a short allowlist that
 gives each entry's reason.
 
 **Sources.** `auth` registers the generic kinds as `auth.env`, `auth.file`,
-`auth.exec`, `auth.passthrough` and `auth.oidc`. Minting a CI OIDC token is
+`auth.exec`, `auth.passthrough`, `auth.oidc`, `auth.http` and `auth.socket`. Minting a CI OIDC token is
 `auth.oidc`'s, not the engine's. The BUILD surface is unchanged:
 `heph.auth.exec(...)` is still how a source is written, and a source's
 resolution key keeps its bytes (a golden test pins every kind and preset).
@@ -821,9 +887,29 @@ accepted exemption. To recover, run `heph auth login --force <addr>`, which
 forgets the cached material, or wait for it to expire.
 
 The key separates *declarations*, not identities. A parent's key is a function of
-what it declares, so material derived under two different tokens that arrived
-through the same `env` source shares a key. That is sound only because unbounded
-material is never persisted, which is the next rule.
+what it declares, so two different tokens behind one declaration would share a
+key. Two rules make that sound: unbounded material is never persisted, and
+neither is material derived from the host environment.
+
+**Material derived from the environment is never written to disk**, whatever
+its expiry, a `ttl` included. That is material, or the request that fetched
+it, derived from values of variables the declaration names: an `env` source's
+names, an `oidc` token (minted from the CI job's environment), a `$NAME` in an
+`http` or `socket` request. On a reused machine — a self-hosted runner — the
+next job's environment is another identity, and a persisted entry would hand
+job 2 job 1's token. The `HOME` every `exec` command is handed and `~`
+expansion in a path do not count: an `exec` or `file` source is persisted as
+before. Such material is still kept for the process, and the key it is handed
+out under folds in a digest of the values read (for a request, of the
+expanded request), so a credential acquired *through* it keys apart when the
+values change. An `http` or `socket` source that reads no variable keys on its
+declaration, which then is the request, and is persisted like any other.
+
+A known gap: entries an older heph wrote for an `env` or `oidc` source whose
+credential declared a `ttl` are still on disk, and are served until that `ttl`
+runs out, because the disk tier is looked up before the source is asked
+anything. They age out within the `ttl`; `heph auth logout` clears them at
+once.
 
 **Material with no expiry is never written to disk.** A one-hour session token
 cached for an hour is a convenience; a long-lived API token written to

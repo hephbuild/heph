@@ -2176,4 +2176,164 @@ mod tests {
         let err = SourceDecl::parse(&Value::Map(HashMap::new())).expect_err("must fail");
         assert!(format!("{err:#}").contains("needs a `kind`"), "{err:#}");
     }
+
+    fn http(url: &str, extra: &[(&str, Value)]) -> anyhow::Result<SourceDecl> {
+        let mut pairs = vec![("kind", s("http")), ("url", s(url))];
+        pairs.extend(extra.iter().cloned());
+        SourceDecl::parse(&map(&pairs))
+    }
+
+    /// `$NAME` is a host variable and `$$` a literal `$`, in the URL and in
+    /// a header value; any other `$`, `${…}` included, is refused when the
+    /// declaration is parsed, never at acquire.
+    #[test]
+    fn a_request_template_takes_dollar_name_and_dollar_dollar_only() {
+        let vars = |url: &str, header: &str| {
+            let d = http(url, &[("headers", map(&[("X-A", s(header))]))])
+                .unwrap_or_else(|e| panic!("{url} {header}: {e:#}"));
+            super::super::requests::template_vars(&d)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vars("https://h/t?k=$KEY", "Bearer $TOK"), ["KEY", "TOK"]);
+        assert_eq!(vars("https://h/$$x", "a$$b"), Vec::<String>::new());
+        assert_eq!(vars("https://h/$_A1.b", "$A$B"), ["A", "B", "_A1"]);
+        // `$$NAME` is a literal `$` and the text `NAME`, not a variable.
+        assert_eq!(vars("https://h/$$KEY", "x"), Vec::<String>::new());
+        for bad in ["${KEY}", "$", "$1", "$-", "a $ b", "$é"] {
+            for (url, header) in [
+                (format!("https://h/{bad}"), "x".to_string()),
+                ("https://h/".to_string(), bad.to_string()),
+            ] {
+                let err = http(&url, &[("headers", map(&[("X-A", s(&header))]))])
+                    .expect_err(&format!("{url} {header}"));
+                assert!(format!("{err:#}").contains("`$$`"), "{bad:?}: {err:#}");
+            }
+        }
+        // The URL is http or https; a header name is a header name.
+        for url in ["ftp://h/t", "$URL", "h/t"] {
+            http(url, &[]).expect_err(url);
+        }
+        http("https://h/", &[("headers", map(&[("bad name", s("v"))]))])
+            .expect_err("a space in a header name");
+    }
+
+    #[test]
+    fn an_http_probe_is_connect_or_left_out() {
+        let probe = |v: Option<&str>| {
+            let extra: Vec<(&str, Value)> = v.map(|p| ("probe", s(p))).into_iter().collect();
+            http("https://h/", &extra).map(|d| match d.kind {
+                SourceKind::Http { probe, .. } => probe,
+                _ => panic!("expected http"),
+            })
+        };
+        assert_eq!(probe(None).expect("default"), HttpProbe::None);
+        assert_eq!(probe(Some("connect")).expect("connect"), HttpProbe::Connect);
+        for bad in ["tcp", "Connect", "", "none"] {
+            let err = probe(Some(bad)).expect_err(bad);
+            assert!(format!("{err:#}").contains("`connect`"), "{bad}: {err:#}");
+        }
+        // And reaches the component's config, not the key.
+        let d = http("https://h/", &[("probe", s("connect"))]).expect("parse");
+        assert_eq!(d.config().expect("config")["probe"], "connect");
+    }
+
+    #[test]
+    fn a_request_timeout_defaults_and_refuses_zero() {
+        for kind in ["http", "socket"] {
+            let base = |t: Option<&str>| {
+                let mut pairs = vec![("kind", s(kind))];
+                pairs.push(if kind == "http" {
+                    ("url", s("https://h/"))
+                } else {
+                    ("path", s("/run/s.sock"))
+                });
+                if let Some(t) = t {
+                    pairs.push(("timeout", s(t)));
+                }
+                SourceDecl::parse(&map(&pairs))
+            };
+            let timeout_ms = |d: SourceDecl| d.config().expect("config")["timeout_ms"].clone();
+            assert_eq!(timeout_ms(base(None).expect("default")), 30_000);
+            assert_eq!(timeout_ms(base(Some("5s")).expect("5s")), 5_000);
+            for bad in ["0s", "soon"] {
+                base(Some(bad)).expect_err(bad);
+            }
+        }
+    }
+
+    fn socket(request: Option<Value>) -> anyhow::Result<SourceDecl> {
+        let mut pairs = vec![("kind", s("socket")), ("path", s("/run/s.sock"))];
+        pairs.extend(request.map(|r| ("request", r)));
+        SourceDecl::parse(&map(&pairs))
+    }
+
+    fn request_of(d: &SourceDecl) -> &SocketRequest {
+        match &d.kind {
+            SourceKind::Socket { request, .. } => request,
+            _ => panic!("expected socket"),
+        }
+    }
+
+    /// A socket request is a path (a GET), or a dict: GET or POST, a body
+    /// only on a POST, a path from `/`, nothing else.
+    #[test]
+    fn a_socket_request_is_a_path_or_a_get_or_post() {
+        let d = socket(None).expect("default");
+        assert_eq!(
+            (request_of(&d).method.as_str(), request_of(&d).path.as_str()),
+            ("GET", "/")
+        );
+        let d = socket(Some(s("/v1/token"))).expect("a path");
+        assert_eq!(
+            (request_of(&d).method.as_str(), request_of(&d).path.as_str()),
+            ("GET", "/v1/token")
+        );
+        let d = socket(Some(map(&[
+            ("method", s("POST")),
+            ("path", s("/t/$ID")),
+            ("headers", map(&[("X-A", s("$TOK"))])),
+            ("body", s(r#"{"a":"$$x $B"}"#)),
+        ])))
+        .expect("a full request");
+        assert_eq!(request_of(&d).body.as_deref(), Some(r#"{"a":"$$x $B"}"#));
+        assert_eq!(
+            super::super::requests::template_vars(&d)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["B", "ID", "TOK"]
+        );
+        for (what, request, wants) in [
+            (
+                "a body on a GET",
+                map(&[("body", s("{}"))]),
+                "so its `method` is POST",
+            ),
+            ("PUT", map(&[("method", s("PUT"))]), "GET or POST"),
+            (
+                "lowercase post",
+                map(&[("method", s("post"))]),
+                "GET or POST",
+            ),
+            ("a relative path", s("token"), "starts with `/`"),
+            (
+                "an unknown key",
+                map(&[("query", s("x"))]),
+                "does not take query",
+            ),
+            (
+                "`${…}` in the body",
+                map(&[("method", s("POST")), ("body", s("${A}"))]),
+                "`$$`",
+            ),
+            ("a list", Value::List(vec![]), "a path or a dict"),
+        ] {
+            let err = socket(Some(request)).expect_err(what);
+            assert!(format!("{err:#}").contains(wants), "{what}: {err:#}");
+        }
+        // `$NAME` in the socket file's path is not a template.
+        let d = SourceDecl::parse(&map(&[("kind", s("socket")), ("path", s("/run/$X.sock"))]))
+            .expect("a literal path");
+        assert!(super::super::requests::template_vars(&d).is_empty());
+    }
 }

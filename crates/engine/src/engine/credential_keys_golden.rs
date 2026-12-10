@@ -430,6 +430,55 @@ fn resolution_key_adversarial() {
         key_of(&exec_with(backward)),
         "fields serialize sorted"
     );
+
+    // The request kinds: the same rules, and what the key leaves out.
+    const URL: &str = "https://h/t?aud=$AUD";
+    let http = |named: &[(&str, Value)]| call("http", vec![s(URL)], named);
+    assert_ne!(
+        key_of(&http(&[("fields", map(&[("token", literal("token"))]))])),
+        key_of(&http(&[("fields", map(&[("token", s("token"))]))])),
+        "http: a literal and a path with the same text"
+    );
+    // A header map in two orders: one key, for http and socket alike.
+    let headers: Vec<(String, Value)> = (0..16)
+        .map(|i| (format!("X-H{i}"), s(&format!("v{i} $V{i}"))))
+        .collect();
+    let forward = Value::Map(headers.iter().cloned().collect());
+    let backward = Value::Map(headers.iter().rev().cloned().collect());
+    assert_eq!(
+        key_of(&http(&[("headers", forward.clone())])),
+        key_of(&http(&[("headers", backward.clone())])),
+        "http headers serialize sorted"
+    );
+    let socket = |named: &[(&str, Value)]| call("socket", vec![s("/run/s.sock")], named);
+    let request = |headers: Value| {
+        map(&[
+            ("method", s("POST")),
+            ("path", s("/t")),
+            ("headers", headers),
+            ("body", s("{}")),
+        ])
+    };
+    assert_eq!(
+        key_of(&socket(&[("request", request(forward))])),
+        key_of(&socket(&[("request", request(backward))])),
+        "socket headers serialize sorted"
+    );
+    // `probe` and `timeout` decide when and how long, not which material:
+    // neither moves the key.
+    let plain = key_of(&http(&[]));
+    assert_eq!(plain, key_of(&http(&[("probe", s("connect"))])), "probe");
+    assert_eq!(plain, key_of(&http(&[("timeout", s("5s"))])), "timeout");
+    assert_eq!(
+        key_of(&socket(&[])),
+        key_of(&socket(&[("timeout", s("5s"))])),
+        "socket timeout"
+    );
+    // The template is keyed unexpanded: a `$NAME` is not its value, and
+    // `$$` is not `$`.
+    for other in ["https://h/t?aud=/home/u", "https://h/t?aud=$$AUD"] {
+        assert_ne!(plain, key_of(&call("http", vec![s(other)], &[])), "{other}");
+    }
 }
 
 // Captured at 432ef87b4, before the presenter seam.

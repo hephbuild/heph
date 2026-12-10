@@ -1104,6 +1104,51 @@ mod tests {
                 vec![s("gh-token")],
                 vec![("login", list(&["gh", "auth", "login"]))],
             ),
+            (
+                "http",
+                vec![s("http://169.254.169.254/token?aud=$AUD")],
+                vec![
+                    (
+                        "headers",
+                        Value::Map(
+                            [("Metadata-Flavor".to_string(), s("Google"))]
+                                .into_iter()
+                                .collect(),
+                        ),
+                    ),
+                    ("probe", s("connect")),
+                    ("timeout", s("5s")),
+                    ("kind", s("id_token")),
+                    ("ttl", s("10m")),
+                ],
+            ),
+            ("http", vec![s("https://h/t")], vec![]),
+            ("socket", vec![s("~/.svc/agent.sock")], vec![]),
+            (
+                "socket",
+                vec![s("run/agent.sock")],
+                vec![
+                    (
+                        "request",
+                        Value::Map(
+                            [
+                                ("method".to_string(), s("POST")),
+                                ("path".to_string(), s("/v1/token")),
+                                ("body".to_string(), s(r#"{"aud":"$AUD"}"#)),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        ),
+                    ),
+                    ("timeout", s("2s")),
+                    ("kind", s("bearer")),
+                ],
+            ),
+            (
+                "socket",
+                vec![s("/run/agent.sock")],
+                vec![("request", s("/token"))],
+            ),
         ];
         for (name, positional, named) in cases {
             let v = call(name, positional, &named).unwrap_or_else(|e| panic!("{name}: {e:#}"));
@@ -1206,11 +1251,56 @@ mod tests {
             ]),
             // A bare target address: the producer form.
             s("//auth:vault"),
+            m(vec![
+                ("kind", s("http")),
+                ("url", s("https://h/t?k=$K")),
+                ("headers", m(vec![("Authorization", s("Bearer $T"))])),
+                ("fields", m(vec![("token", s("access_token"))])),
+                ("expires", s("expires_in")),
+                ("probe", s("connect")),
+                ("timeout", s("10s")),
+            ]),
+            m(vec![("kind", s("socket")), ("path", s("/run/s.sock"))]),
+            m(vec![
+                ("kind", s("socket")),
+                ("path", s("/run/s.sock")),
+                ("request", s("/token")),
+            ]),
+            m(vec![
+                ("kind", s("socket")),
+                ("path", s("/run/s.sock")),
+                (
+                    "request",
+                    m(vec![
+                        ("method", s("POST")),
+                        ("path", s("/token")),
+                        ("headers", m(vec![("X-A", s("$A"))])),
+                        ("body", s("{}")),
+                    ]),
+                ),
+            ]),
         ];
         let entry = source_entry_ty();
         for v in cases {
             SourceDecl::parse(&v).unwrap_or_else(|e| panic!("{v:?} does not parse: {e:#}"));
             assert!(entry.matches(&v), "{v:?} parses but the schema refuses it");
+        }
+        // The closed sets of the request kinds: a near-miss is refused by
+        // both the parser and the schema.
+        for near_miss in [
+            m(vec![
+                ("kind", s("http")),
+                ("url", s("https://h/")),
+                ("probe", s("tcp")),
+            ]),
+            m(vec![
+                ("kind", s("socket")),
+                ("path", s("/run/s.sock")),
+                ("request", m(vec![("method", s("PUT"))])),
+            ]),
+        ] {
+            SourceDecl::parse(&near_miss).expect_err("near miss");
+            assert!(!entry.matches(&near_miss), "{near_miss:?}");
         }
         // And the other direction, for the enums: a near-miss is refused by both.
         let typo = m(vec![("kind", s("execs")), ("run", s("x"))]);

@@ -36,6 +36,7 @@ mod codegen_index_write;
 mod codegen_keep_import;
 mod core_resource;
 mod credential_errors;
+mod credential_http;
 mod credential_kinds;
 mod credential_presenter;
 mod credential_refresh;
