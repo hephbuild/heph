@@ -354,13 +354,30 @@ async fn a_tool_needing_its_own_credential_is_refused_naming_the_cycle() -> anyh
         Ok(v) => panic!("the cycle ran: {v}"),
         Err(e) => e,
     };
-    // The consumer's failure record carries the cycle as text: the typed
-    // `CycleError` does not survive the target-failure wrapper.
-    let msg = format!("{e:#}");
-    assert!(
-        msg.contains("cyclic dependency detected: //auth:t → //tools:cli → //auth:t"),
-        "{msg}"
-    );
+    // The requested target records the cycle as its own failure, compacted
+    // (D7b): the record keeps the culprit typed, not the cause.
+    let failure = hcore::hmemoizer::downcast_chain_ref::<hplugin::error::TargetFailure>(&e)
+        .unwrap_or_else(|| panic!("a TargetFailure, got: {e:#}"));
+    assert_eq!(failure.addr.format(), "//app:a", "{e:#}");
+    // The credential's own fetch fails with the typed cycle, its path
+    // through the tool.
+    let addr = heph::htaddr::parse_addr("//auth:t")?;
+    let chain = heph::engine::credential::Chain::root();
+    let e = match tokio::time::timeout(
+        BOUND,
+        ws.engine
+            .acquire_credential(&ws.engine.new_state(), &addr, &chain),
+    )
+    .await
+    .context("the fetch hung")?
+    {
+        Ok(_) => panic!("the cycle fetched"),
+        Err(e) => e,
+    };
+    let cycle = hcore::hmemoizer::find::<hplugin::error::CycleError>(&e)
+        .unwrap_or_else(|| panic!("a CycleError, got: {e:#}"));
+    let path: Vec<String> = cycle.path.iter().map(|a| a.format()).collect();
+    assert_eq!(path, ["//auth:t", "//tools:cli", "//auth:t"], "{e:#}");
     Ok(())
 }
 
