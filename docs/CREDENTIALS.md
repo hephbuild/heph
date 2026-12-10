@@ -867,11 +867,30 @@ builds them before anything waits on them. What never fetches it:
 - a target that does not look in the remote cache: `cache = False`,
   `cache = {"remote": False}`, or `max_age_local`.
 
-One fetch serves the whole run. A lookup that comes while the fetch is
-running does not wait for it: it skips that cache, which can cost a remote
-hit and nothing else. A tool the credential's own source runs is therefore
-never read from the cache that credential unlocks; it is built locally.
-A cancelled fetch is not remembered, and the next lookup fetches again.
+**The closure set.** Before the first fetch, each request walks the
+credential's closure once: every target the fetch can reach, over every
+source whether or not it wins on this machine (each source's tools, runner,
+target and nested credentials, and their inputs, transitively). The walk
+reads definitions; it builds nothing. While it runs, a lookup skips the cache
+instead of waiting for it. Once it is done:
+
+- A target in the set skips the cache until the cache is enabled, since the
+  fetch may wait on it. A tool the credential's own source runs is therefore
+  never read from the cache that credential unlocks; it is built locally. A
+  target a provider builds while the walk runs joins the set.
+- Every other target waits for the request's one fetch, holding no lock, and
+  then reads the enabled cache.
+- A closure that reaches the credential itself is a cycle. The cache is off
+  for the request, and one warning names every hop:
+  `//auth:cache → //tools:cli → //tools:dep → //auth:cache`. A hop through a
+  `${read://}` reads `//gen:src (a ${read://})`. A closure that cannot be
+  resolved, such as one naming a missing package, turns the cache off for
+  the request in the same way, naming the target the walk stopped at.
+
+Requests never wait on each other's fetch: each walks and fetches on its own
+edges, and a second fetch finds the material the first one stored, so the
+credential's command still runs once. A cancelled walk or fetch is not
+remembered, and the next lookup walks or fetches again.
 
 **Which material fits which cache.** The cache's scheme decides the kind of
 material its client takes. The fields are read from the credential's

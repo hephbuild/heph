@@ -13,8 +13,11 @@
 
 use crate::common::{self, Workspace};
 use anyhow::Context as _;
+use heph::engine::fault_provider::{FaultProvider, Faults};
 use heph::engine::{Engine, OutputMatcher, RemoteCacheDef, ResultOptions};
 use heph::htaddr::Addr;
+use heph::pluginstatictarget::Target;
+use htestkit::Workspace as TkWorkspace;
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -201,7 +204,7 @@ struct Counters {
 /// `//tools:cli`, whose output is [`CLI`] printing `{"token": TOKEN}`, built
 /// from `//tools:dep` (plus `dep_extra` on the dep's target); `//auth:cache`,
 /// whose one source runs it; and `//app:a1`..`a4` under `//app:all`.
-fn write_fixture(ws: &Workspace, counters: &Counters, dep_extra: &str, slow_cli: bool) {
+fn write_fixture(ws: &TkWorkspace, counters: &Counters, dep_extra: &str, slow_cli: bool) {
     let sleep = if slow_cli { "sleep 2\n" } else { "" };
     ws.write_file(
         "tools/cli.sh",
@@ -231,7 +234,7 @@ const TOOL_SOURCE: &str =
     r#"heph.auth.exec(["CLI"], fields = {"token": "token"}, tools = ["//tools:cli"])"#;
 
 /// `//auth:<name>` with `sources` (where `CLI` stands for [`CLI`]).
-fn write_credential(ws: &Workspace, name: &str, sources: &str) {
+fn write_credential(ws: &TkWorkspace, name: &str, sources: &str) {
     let sources = sources.replace("\"CLI\"", &format!("\"{CLI}\""));
     let existing = std::fs::read_to_string(ws.dir.path().join("auth/BUILD")).unwrap_or_default();
     let others: String = existing
@@ -250,7 +253,7 @@ fn write_credential(ws: &Workspace, name: &str, sources: &str) {
     );
 }
 
-fn write_apps(ws: &Workspace) {
+fn write_apps(ws: &TkWorkspace) {
     ws.write_build_file(
         "app",
         r#"[target(name = "a%d" % i, driver = "bash", out = "o%d.txt" % i, run = "echo $RANDOM$RANDOM > $OUT") for i in range(1, 5)]
@@ -421,5 +424,487 @@ async fn a_cache_closure_cycle_is_reported_once() -> anyhow::Result<()> {
             .credential_skips("shared")
             .context("skips")?;
     assert!(skips.closure_failed >= 1, "{skips:?}");
+    Ok(())
+}
+
+// ------------------------------------------------- fetch_cycles (T-Y, cache)
+
+/// What the warning for a closure that consumes its credential says.
+const CYCLE: &str = "is needed to fetch itself";
+/// What the warning for a closure that cannot be resolved says.
+const UNRESOLVED: &str = "could not be resolved";
+
+/// `<root>/<name>.json` holding the bearer, and a file source reading it.
+fn file_source(ws: &TkWorkspace, name: &str) -> String {
+    let path = ws.dir.path().join(format!("{name}.json"));
+    std::fs::write(&path, format!(r#"{{"token":"{TOKEN}"}}"#)).expect("write material");
+    format!(
+        r#"heph.auth.file("{}", fields = {{"token": "token"}})"#,
+        path.display()
+    )
+}
+
+/// `//app:all` in a request of its own: the cache is off for it, the cycle
+/// warned once with `path`; the credential never ran, the cache saw nothing,
+/// and the build went on.
+async fn assert_cycle(f: &Fixture, path: &str) -> anyhow::Result<()> {
+    let (closure, log) =
+        capture_warnings(run(&f.ws.engine, "//app:all", "//auth:cache", false)).await;
+    assert_eq!(closure?, Some(Vec::new()), "a failed walk keeps no set");
+    assert_eq!(log.matches(CYCLE).count(), 1, "{log}");
+    assert_eq!(log.matches(path).count(), 1, "want {path} in: {log}");
+    assert_eq!(lines(&f.counters.ran), 0);
+    assert!(f.cache.seen().is_empty(), "{:?}", f.cache.seen());
+    assert!(!enabled(&f.ws.engine, "shared"));
+    Ok(())
+}
+
+/// `//app:all` in a request of its own: no cycle is reported, the credential
+/// ran once and the cache is on. Returns the closure set.
+async fn assert_fetched(f: &Fixture) -> anyhow::Result<Vec<Addr>> {
+    let (closure, log) =
+        capture_warnings(run(&f.ws.engine, "//app:all", "//auth:cache", false)).await;
+    let closure = closure?.context("the walk ran")?;
+    assert!(!log.contains(CYCLE) && !log.contains(UNRESOLVED), "{log}");
+    assert_eq!(lines(&f.counters.ran), 1, "fetched once");
+    assert!(enabled(&f.ws.engine, "shared"));
+    Ok(closure)
+}
+
+/// T-Y: a cache credential that is its own source.
+#[tokio::test]
+async fn fetch_cycles_a_credential_that_is_its_own_source() -> anyhow::Result<()> {
+    let f = setup("");
+    write_credential(&f.ws, "cache", r#""//auth:cache""#);
+    assert_cycle(&f, "(//auth:cache → //auth:cache)").await
+}
+
+/// T-Y: the cycle through a source's own credentials; every hop named.
+#[tokio::test]
+async fn fetch_cycles_through_a_sources_nested_credentials() -> anyhow::Result<()> {
+    let f = setup("");
+    write_credential(
+        &f.ws,
+        "cache",
+        r#"heph.auth.exec(["CLI"], fields = {"token": "token"}, credentials = ["//auth:inner"])"#,
+    );
+    write_credential(
+        &f.ws,
+        "inner",
+        r#"heph.auth.exec(["true"], fields = {"token": "token"}, credentials = ["//auth:cache"])"#,
+    );
+    assert_cycle(&f, "(//auth:cache → //auth:inner → //auth:cache)").await
+}
+
+/// T-Y: the cycle through a target source's deps; every hop named.
+#[tokio::test]
+async fn fetch_cycles_through_a_target_sources_deps() -> anyhow::Result<()> {
+    let f = setup(r#"credentials = ["//auth:cache"],"#);
+    write_credential(&f.ws, "cache", r#""//tools:cli""#);
+    assert_cycle(
+        &f,
+        "(//auth:cache → //tools:cli → //tools:dep → //auth:cache)",
+    )
+    .await
+}
+
+/// T-Y: two caches sharing one credential: not a cycle; fetched once, and
+/// both caches are on.
+#[tokio::test]
+async fn fetch_cycles_two_caches_sharing_one_credential() -> anyhow::Result<()> {
+    let f = setup_with("", false, &[("two", "//auth:cache")]);
+    assert_fetched(&f).await?;
+    assert!(enabled(&f.ws.engine, "two"));
+    Ok(())
+}
+
+/// T-Y: a tool naming a different credential no cache names: not a cycle;
+/// that credential is in the closure, and is fetched on its own edge when the
+/// tool builds.
+#[tokio::test]
+async fn fetch_cycles_a_tool_naming_a_different_non_cache_credential() -> anyhow::Result<()> {
+    let f = setup(r#"credentials = ["//auth:other"],"#);
+    let other = file_source(&f.ws, "other");
+    write_credential(&f.ws, "other", &other);
+    let closure = assert_fetched(&f).await?;
+    assert!(closure.contains(&addr("//auth:other")), "{closure:?}");
+    assert_eq!(lines(&f.counters.dep_built), 1, "the tool built with it");
+    Ok(())
+}
+
+/// T-Y: `//auth:cache` and `//auth:cache2`, the cycle only through the
+/// second: the warning names `//auth:cache2`, not the near-miss, whose cache
+/// stays on.
+#[tokio::test]
+async fn fetch_cycles_the_near_miss_credential_is_not_blamed() -> anyhow::Result<()> {
+    let f = setup_with("", false, &[("two", "//auth:cache2")]);
+    write_credential(
+        &f.ws,
+        "cache2",
+        r#"heph.auth.exec(["CLI"], fields = {"token": "token"}, tools = ["//loop:t"])"#,
+    );
+    f.ws.write_build_file(
+        "loop",
+        r#"target(name = "t", driver = "bash", out = "t.txt", credentials = ["//auth:cache2"], run = "echo t > $OUT")
+"#,
+    );
+    let (closure, log) =
+        capture_warnings(run(&f.ws.engine, "//app:all", "//auth:cache2", false)).await;
+    assert_eq!(closure?, Some(Vec::new()), "cache2's walk failed");
+    assert_eq!(log.matches(CYCLE).count(), 1, "{log}");
+    assert!(
+        log.contains(
+            "credential //auth:cache2 is needed to fetch itself \
+             (//auth:cache2 → //loop:t → //auth:cache2)"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("credential //auth:cache is needed"), "{log}");
+    assert!(enabled(&f.ws.engine, "shared"), "the near-miss is fine");
+    assert!(!enabled(&f.ws.engine, "two"));
+    assert_eq!(lines(&f.counters.ran), 1, "//auth:cache fetched");
+    Ok(())
+}
+
+/// T-Y: a cycle only through a source that does not win here: found, since
+/// the walk covers every source (D36), so CI and a laptop agree.
+#[tokio::test]
+async fn fetch_cycles_a_cycle_only_through_a_non_winning_source() -> anyhow::Result<()> {
+    let f = setup(r#"credentials = ["//auth:cache"],"#);
+    let sources = format!("{}, {TOOL_SOURCE}", file_source(&f.ws, "material"));
+    write_credential(&f.ws, "cache", &sources);
+    assert_cycle(
+        &f,
+        "(//auth:cache → //tools:cli → //tools:dep → //auth:cache)",
+    )
+    .await
+}
+
+/// T-Y: a diamond, two tools in the closure sharing a dependency: not a
+/// cycle; the shared target is built once.
+#[tokio::test]
+async fn fetch_cycles_a_diamond() -> anyhow::Result<()> {
+    let f = setup("");
+    f.ws.write_build_file(
+        "tools2",
+        r#"target(name = "cli2", driver = "bash", out = "heph-e2e-cache-cred-cli2",
+       deps = {"d": "//tools:dep"}, run = "echo true > $OUT && chmod +x $OUT")
+"#,
+    );
+    write_credential(
+        &f.ws,
+        "cache",
+        r#"heph.auth.exec(["CLI"], fields = {"token": "token"}, tools = ["//tools:cli", "//tools2:cli2"])"#,
+    );
+    let closure = assert_fetched(&f).await?;
+    for t in ["//tools:cli", "//tools2:cli2", "//tools:dep"] {
+        assert!(closure.contains(&addr(t)), "{t}: {closure:?}");
+    }
+    assert_eq!(lines(&f.counters.dep_built), 1, "the shared dep built once");
+    Ok(())
+}
+
+/// `//chain:h0` → … → `//chain:h49`; the last names `//auth:cache` when
+/// `cycle`. Returns the hops, in order.
+fn write_chain(f: &Fixture, cycle: bool) -> Vec<String> {
+    const HOPS: usize = 50;
+    let mut build = String::new();
+    for i in 0..HOPS {
+        let edge = if i + 1 < HOPS {
+            format!(r#"deps = [":h{}"], "#, i + 1)
+        } else if cycle {
+            r#"credentials = ["//auth:cache"], "#.to_owned()
+        } else {
+            String::new()
+        };
+        build.push_str(&format!(
+            r#"target(name = "h{i}", driver = "bash", out = "h{i}.txt", {edge}run = "echo {i} > $OUT")"#
+        ));
+        build.push('\n');
+    }
+    f.ws.write_build_file("chain", &build);
+    (0..HOPS).map(|i| format!("//chain:h{i}")).collect()
+}
+
+/// T-Y: a chain of 50 hops without a cycle at its end: accepted.
+#[tokio::test]
+async fn fetch_cycles_a_50_hop_chain() -> anyhow::Result<()> {
+    let f = setup(r#"deps = ["//chain:h0"],"#);
+    let hops = write_chain(&f, false);
+    let closure = assert_fetched(&f).await?;
+    for hop in &hops {
+        assert!(closure.contains(&addr(hop)), "{hop}: {closure:?}");
+    }
+    Ok(())
+}
+
+/// T-Y: a chain of 50 hops with a cycle at its end: all 50 hops named.
+#[tokio::test]
+async fn fetch_cycles_a_50_hop_chain_with_a_cycle() -> anyhow::Result<()> {
+    let f = setup(r#"deps = ["//chain:h0"],"#);
+    let hops = write_chain(&f, true);
+    let path = format!(
+        "(//auth:cache → //tools:cli → //tools:dep → {} → //auth:cache)",
+        hops.join(" → ")
+    );
+    assert_cycle(&f, &path).await
+}
+
+/// T-Y: a cycle through a `${read://}` edge: found; that hop is named as a
+/// read.
+#[tokio::test]
+async fn fetch_cycles_a_cycle_through_a_read() -> anyhow::Result<()> {
+    let f = setup(r#"deps = ["//gen:reader"],"#);
+    f.ws.write_build_file(
+        "gen",
+        r#"target(name = "reader", driver = "bash", out = "r.txt", run = "echo ${read://gen:src} > $OUT")
+target(name = "src", driver = "bash", out = "s.txt", credentials = ["//auth:cache"], run = "echo s > $OUT")
+"#,
+    );
+    assert_cycle(
+        &f,
+        "(//auth:cache → //tools:cli → //tools:dep → //gen:reader → \
+         //gen:src (a ${read://}) → //auth:cache)",
+    )
+    .await
+}
+
+/// T-Y: a package in the closure is missing: the cache is off for the
+/// request, the warning names the package and the credential that reaches
+/// it, and it is not reported as a cycle.
+#[tokio::test]
+async fn fetch_cycles_a_missing_package() -> anyhow::Result<()> {
+    let f = setup(r#"deps = ["//nope:x"],"#);
+    let (closure, log) =
+        capture_warnings(run(&f.ws.engine, "//app:all", "//auth:cache", false)).await;
+    assert_eq!(closure?, Some(Vec::new()), "a failed walk keeps no set");
+    assert!(!log.contains(CYCLE), "{log}");
+    assert_eq!(log.matches(UNRESOLVED).count(), 1, "{log}");
+    assert!(log.contains("//nope"), "{log}");
+    assert!(log.contains("credential //auth:cache"), "{log}");
+    assert_eq!(lines(&f.counters.ran), 0);
+    assert!(f.cache.seen().is_empty(), "{:?}", f.cache.seen());
+    Ok(())
+}
+
+// ------------------------------------------------------------ other D36 tests
+
+/// D36: the walk covers every source, winning or not. Here the file source
+/// wins, so the tool never builds and the CLI never runs, but the tool and
+/// its dependency are in the set all the same.
+#[tokio::test]
+async fn the_cache_closure_covers_non_winning_sources() -> anyhow::Result<()> {
+    let f = setup("");
+    let sources = format!("{}, {TOOL_SOURCE}", file_source(&f.ws, "material"));
+    write_credential(&f.ws, "cache", &sources);
+    let closure = run(&f.ws.engine, "//app:all", "//auth:cache", false)
+        .await?
+        .context("the walk ran")?;
+    assert!(closure.contains(&addr("//tools:cli")), "{closure:?}");
+    assert!(closure.contains(&addr("//tools:dep")), "{closure:?}");
+    assert_eq!(lines(&f.counters.ran), 0, "the file source won");
+    assert_eq!(lines(&f.counters.dep_built), 0, "the tool never built");
+    assert!(enabled(&f.ws.engine, "shared"));
+    Ok(())
+}
+
+/// D36: the set is per request, never kept on the engine. In one long-lived
+/// engine, a request after a BUILD file edit walks again and follows the
+/// edit: the closure the first request could not resolve resolves now, and
+/// the cache is enabled.
+///
+/// The edit fixes a broken package rather than removing a cycle: the
+/// buildfile provider keeps a package that evaluated for its own lifetime
+/// (a failed one only for the request that saw it), so no request of this
+/// engine would see a cycle removed from an evaluated package.
+#[tokio::test]
+async fn the_closure_set_follows_a_build_file_change_in_a_long_lived_engine() -> anyhow::Result<()>
+{
+    let f = setup(r#"deps = ["//tools2:x"],"#);
+    let tools2 = r#"target(name = "x", driver = "bash", out = "x.txt", run = "echo x > $OUT")
+"#;
+    f.ws.write_build_file("tools2", tools2.trim_end().trim_end_matches(')'));
+    let (first, log) =
+        capture_warnings(run(&f.ws.engine, "//app:all", "//auth:cache", false)).await;
+    assert_eq!(first?, Some(Vec::new()), "the walk failed");
+    assert_eq!(log.matches(UNRESOLVED).count(), 1, "{log}");
+    assert!(!enabled(&f.ws.engine, "shared"));
+
+    f.ws.write_build_file("tools2", tools2);
+    // The apps are local hits now: a new target misses.
+    f.ws.write_build_file(
+        "app2",
+        r#"target(name = "x", driver = "bash", out = "x.txt", run = "echo $RANDOM > $OUT")"#,
+    );
+    let (second, log) =
+        capture_warnings(run(&f.ws.engine, "//app2:x", "//auth:cache", false)).await;
+    let second = second?.context("the second request walked")?;
+    assert!(!log.contains(UNRESOLVED), "{log}");
+    assert!(second.contains(&addr("//tools2:x")), "{second:?}");
+    assert_eq!(lines(&f.counters.ran), 1);
+    assert!(enabled(&f.ws.engine, "shared"));
+    Ok(())
+}
+
+/// T-Y: `--force` on the tool, whose dependency looks in the cache: not a
+/// cycle; the dependency is in the closure set and skips the cache until it
+/// is enabled; no hang.
+#[tokio::test]
+async fn a_forced_tool_rebuild_with_a_credentialed_cache_does_not_hang() -> anyhow::Result<()> {
+    let f = setup("");
+    let closure = run(&f.ws.engine, "//tools:cli", "//auth:cache", true)
+        .await?
+        .context("the dependency's lookup walked")?;
+    assert!(closure.contains(&addr("//tools:dep")), "{closure:?}");
+    assert_eq!(lines(&f.counters.dep_built), 1);
+    let skips =
+        f.ws.engine
+            .remote_caches()
+            .credential_skips("shared")
+            .context("skips")?;
+    assert!(skips.closure >= 1, "{skips:?}");
+    Ok(())
+}
+
+/// D34: two requests on one engine miss at once. Neither waits on the
+/// other's fetch, which it cannot see; both finish and the cache is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_request_does_not_block_on_a_fetch_it_cannot_see() -> anyhow::Result<()> {
+    let f = setup_with("", true, &[]);
+    let (a, b) = tokio::join!(
+        run(&f.ws.engine, "//app:all", "//auth:cache", false),
+        run(&f.ws.engine, "//app:all", "//auth:cache", false),
+    );
+    let (a, b) = (a?, b?);
+    assert!(
+        a.is_some() && b.is_some(),
+        "each request walked its own set"
+    );
+    assert!(enabled(&f.ws.engine, "shared"));
+    // Each request fetches on its own edges; the later acquire finds the
+    // earlier one's material in the store.
+    assert_eq!(lines(&f.counters.ran), 1);
+    assert!(
+        f.cache.seen().iter().all(|s| s.after_fetch && s.authorized),
+        "{:?}",
+        f.cache.seen()
+    );
+    Ok(())
+}
+
+/// Round 1 (G1): a run in which every target is a local hit fetches nothing
+/// and evaluates no credential package: the package would fail to evaluate.
+#[tokio::test]
+async fn a_fully_local_run_evaluates_no_credential_package() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counters = Counters {
+        ran: dir.path().join("cli-ran"),
+        dep_built: dir.path().join("dep-built"),
+    };
+    let cache = Cache::start(counters.ran.clone());
+    let ws = Workspace::new();
+    write_fixture(&ws, &counters, "", false);
+    run(&ws.engine, "//app:all", "//auth:cache", false).await?;
+
+    ws.write_build_file("auth", "fail(\"the credential package was evaluated\")\n");
+    let engine = ws.reopen_with_remote_caches(vec![cache.def("shared", "//auth:cache")])?;
+    let (closure, log) = capture_warnings(run(&engine, "//app:all", "//auth:cache", false)).await;
+    assert_eq!(closure?, None, "no walk");
+    assert!(log.is_empty(), "{log}");
+    assert_eq!(lines(&counters.ran), 0);
+    assert!(cache.seen().is_empty(), "{:?}", cache.seen());
+    Ok(())
+}
+
+// ------------------------------------------- a provider's executor (T-Y)
+
+/// The fixture, but `//tools:dep` depends on `//gen:a`, which a
+/// [`FaultProvider`] serves: its `get` builds `//gen:b` through the executor
+/// first, during the walk. `//gen:b` sleeps `b_secs`.
+fn setup_with_executor(
+    b_secs: u32,
+) -> anyhow::Result<(TkWorkspace, Counters, Cache, tempfile::TempDir)> {
+    let dir = tempfile::tempdir()?;
+    let counters = Counters {
+        ran: dir.path().join("cli-ran"),
+        dep_built: dir.path().join("dep-built"),
+    };
+    let cache = Cache::start(counters.ran.clone());
+    let out = |f: &str| HashMap::from([(String::new(), vec![f.to_owned()])]);
+    let provider = FaultProvider::new(
+        vec![
+            Target {
+                addr: "//gen:a".into(),
+                driver: "bash".into(),
+                run: Some("echo a > a.txt".into()),
+                out: out("a.txt"),
+                ..Default::default()
+            },
+            Target {
+                addr: "//gen:b".into(),
+                driver: "bash".into(),
+                run: Some(format!("sleep {b_secs}; echo $RANDOM > b.txt")),
+                out: out("b.txt"),
+                ..Default::default()
+            },
+        ],
+        Faults {
+            builds: vec![(addr("//gen:a"), addr("//gen:b"))],
+            ..Faults::default()
+        },
+    )?;
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_remote_caches(vec![cache.def("shared", "//auth:cache")])
+        .with_provider(|init| common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_provider(move |_| Box::new(provider))
+        .with_managed_driver(Box::new(
+            heph::pluginexec::Driver::new_bash().with_host_path(),
+        ))
+        .build()?;
+    write_fixture(&ws, &counters, r#"deps = ["//gen:a"],"#, false);
+    Ok((ws, counters, cache, dir))
+}
+
+/// T-Y: a provider builds a target through its executor during the closure
+/// walk: that target skips the cache (`closure_pending`) and joins the set;
+/// nothing waits on the walk.
+#[tokio::test]
+async fn a_target_built_by_a_providers_executor_during_the_walk_joins_the_set() -> anyhow::Result<()>
+{
+    let (ws, counters, _cache, _dir) = setup_with_executor(0)?;
+    let closure = run(&ws.engine, "//app:all", "//auth:cache", false)
+        .await?
+        .context("the walk ran")?;
+    assert!(closure.contains(&addr("//gen:b")), "{closure:?}");
+    assert!(closure.contains(&addr("//gen:a")), "{closure:?}");
+    assert_eq!(lines(&counters.ran), 1);
+    assert!(enabled(&ws.engine, "shared"));
+    let skips = ws
+        .engine
+        .remote_caches()
+        .credential_skips("shared")
+        .context("skips")?;
+    assert!(skips.closure_pending >= 1, "{skips:?}");
+    Ok(())
+}
+
+/// D36: while the walk runs, a lookup skips the cache (`closure_pending`)
+/// rather than wait on it. The walk is held by a slow target a provider
+/// builds under it, so the other apps' lookups land during it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookups_skip_while_the_closure_walk_runs() -> anyhow::Result<()> {
+    let (ws, counters, _cache, _dir) = setup_with_executor(3)?;
+    let closure = run(&ws.engine, "//app:all", "//auth:cache", false)
+        .await?
+        .context("the walk ran")?;
+    assert!(!closure.contains(&addr("//app:a1")), "{closure:?}");
+    assert_eq!(lines(&counters.ran), 1);
+    let skips = ws
+        .engine
+        .remote_caches()
+        .credential_skips("shared")
+        .context("skips")?;
+    // `//gen:b`, and the three apps that did not start the walk.
+    assert!(skips.closure_pending >= 4, "{skips:?}");
     Ok(())
 }
