@@ -1883,6 +1883,20 @@ impl Engine {
         let key = res.key.clone();
         // Before anything else can log it: a presenter will be handed it.
         redact_plugin_logs(&material);
+        // D22: material derived from host environment values the declaration
+        // names is never persisted, and the key it is handed out under moves
+        // with those values, so a credential acquired through it keys apart
+        // on a machine whose next job brings another identity. Taken off
+        // here: nothing past this point (store, presenters) sees it.
+        let env_digest = material.env_digest.take();
+        let key = match &env_digest {
+            Some(digest) => crate::engine::credential_store::resolution_key(
+                &addr.format(),
+                &key,
+                std::slice::from_ref(digest),
+            ),
+            None => key,
+        };
         // E2: a target's or a deferred kind's yield is known only now. Checked
         // before anything is stored or presented; a producer's staged files go
         // with the refusal.
@@ -1914,7 +1928,8 @@ impl Engine {
                 .files
                 .values()
                 .any(|p| p.starts_with(store.staged_files_dir(&key)));
-        if material.expires_at.is_some() && staged {
+        let persist = env_digest.is_none();
+        if persist && material.expires_at.is_some() && staged {
             let durable = store
                 .promote_staged(&key)
                 .with_context(|| format!("keep credential {addr}'s files"))?;
@@ -1924,9 +1939,11 @@ impl Engine {
                 }
             }
         }
-        store
-            .put(&key, &addr.format(), label, &material, acquired_at)
-            .with_context(|| format!("cache credential {addr}"))?;
+        if persist {
+            store
+                .put(&key, &addr.format(), label, &material, acquired_at)
+                .with_context(|| format!("cache credential {addr}"))?;
+        }
 
         Ok(Acquired {
             material,
@@ -5116,6 +5133,7 @@ fn read_producer_outputs(
         fields,
         files,
         expires_at,
+        env_digest: None,
     })
 }
 
@@ -5158,6 +5176,7 @@ fn material_from_json_object(text: &str) -> anyhow::Result<Material> {
         fields,
         files: BTreeMap::new(),
         expires_at,
+        env_digest: None,
     })
 }
 
