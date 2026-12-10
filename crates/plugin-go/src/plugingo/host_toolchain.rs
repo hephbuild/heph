@@ -133,21 +133,36 @@ impl GoHostToolchainDriver {
         self
     }
 
-    /// The host `go` on heph's own `PATH`, as an absolute path.
-    fn find_host_go(&self) -> anyhow::Result<PathBuf> {
+    /// The host `go` on heph's own `PATH`, as an absolute path. The stat walk
+    /// runs on the blocking pool, off the async worker.
+    async fn find_host_go(&self) -> anyhow::Result<PathBuf> {
         let path = self
             .host_path
             .clone()
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_default();
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("go"))
-            .find(|cand| std::fs::metadata(cand).is_ok_and(|m| m.is_file()))
-            .context(
-                "`gotool: \"host\"` found no `go` on heph's PATH: install Go there, run under \
-                 a `runner` that provides one, or pin a toolchain with `gotool: \"<version>\"`",
-            )
+        hcore::blocking::run(move || find_go_on(&path)).await
     }
+}
+
+/// The first executable file named `go` in an absolute directory of `path`.
+/// A relative or empty entry is skipped: it would resolve against heph's
+/// working directory, and the probe's answer would name a path that means
+/// something else from any other directory.
+fn find_go_on(path: &std::ffi::OsStr) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("go"))
+        .find(|cand| {
+            std::fs::metadata(cand)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .context(
+            "`gotool: \"host\"` found no executable `go` in an absolute directory on heph's \
+             PATH: install Go there, run under a `runner` that provides one, or pin a toolchain \
+             with `gotool: \"<version>\"`",
+        )
 }
 
 impl Default for GoHostToolchainDriver {
@@ -244,7 +259,7 @@ impl ManagedDriver for GoHostToolchainDriver {
         // With no runner, heph's own PATH; under one, a bare `go` the runner's
         // PATH resolves (I8).
         let go = match &def.runner {
-            None => self.find_host_go()?,
+            None => self.find_host_go().await?,
             Some(_) => PathBuf::from("go"),
         };
         toolchain::toolchain_probe_event(
@@ -540,5 +555,63 @@ mod tests {
             .await
             .expect_err("no go");
         assert!(format!("{err:#}").contains("gotool"), "{err:#}");
+    }
+
+    /// A `go` file in `dir` with `mode`.
+    fn write_go(dir: &Path, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(dir).expect("mkdir");
+        let go = dir.join("go");
+        std::fs::write(&go, "#!/bin/sh\n").expect("write go");
+        std::fs::set_permissions(&go, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        go
+    }
+
+    /// A relative or empty `PATH` entry would resolve against heph's working
+    /// directory, so it is skipped even when it holds an executable `go`.
+    #[test]
+    fn find_go_on_skips_relative_and_empty_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The tempdir spelled relative to this process's working directory
+        // (`getcwd`, so physical, and `..` walks it back to `/`): a relative
+        // entry that really does hold an executable `go`.
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut rel: PathBuf = cwd
+            .components()
+            .skip(1)
+            .map(|_| std::path::Component::ParentDir)
+            .collect();
+        rel.push(dir.path().strip_prefix("/").expect("absolute tempdir"));
+        let rel_go = write_go(&dir.path().join("rel"), 0o755);
+        assert!(
+            rel.join("rel/go").is_file() && rel_go.is_file(),
+            "{} names the tempdir's go",
+            rel.display()
+        );
+        let abs = write_go(&dir.path().join("abs"), 0o755);
+
+        let path = std::env::join_paths([PathBuf::new(), rel.join("rel"), dir.path().join("abs")])
+            .expect("PATH");
+        assert_eq!(find_go_on(&path).expect("absolute go"), abs);
+
+        let only_relative = std::env::join_paths([PathBuf::new(), rel.join("rel")]).expect("PATH");
+        let err = find_go_on(&only_relative).expect_err("relative only");
+        assert!(format!("{err:#}").contains("absolute directory"), "{err:#}");
+    }
+
+    /// A `go` without an executable bit is not a `go` to run: the walk goes on
+    /// to the next directory, and fails when there is none.
+    #[test]
+    fn find_go_on_skips_a_non_executable_go() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_go(&dir.path().join("a"), 0o644);
+        let b = write_go(&dir.path().join("b"), 0o755);
+
+        let path =
+            std::env::join_paths([dir.path().join("a"), dir.path().join("b")]).expect("PATH");
+        assert_eq!(find_go_on(&path).expect("executable go"), b);
+
+        let err = find_go_on(dir.path().join("a").as_os_str()).expect_err("not executable");
+        assert!(format!("{err:#}").contains("executable `go`"), "{err:#}");
     }
 }
