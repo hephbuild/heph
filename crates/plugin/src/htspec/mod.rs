@@ -278,6 +278,22 @@ impl FromSpecValue for crate::driver::Timeout {
     }
 }
 
+/// The `cache.max_age_local` value, parsed by the one SDK parser
+/// ([`MaxAgeLocal::from_value`](crate::driver::MaxAgeLocal::from_value)). The
+/// engine measures it; it must never reach a def hash.
+impl FromSpecValue for crate::driver::MaxAgeLocal {
+    fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
+        if let Value::String(s) = v {
+            reject_deferred_reference(s)?;
+        }
+        Self::from_value(v)
+    }
+
+    fn spec_param_type() -> ParamType {
+        ParamType::union(vec![ParamType::String, ParamType::Int])
+    }
+}
+
 /// Any decodable type becomes optional for free: absent or null is `None`.
 ///
 /// Blanket rather than one impl per `Option<T>`, so a nested config struct can
