@@ -705,6 +705,43 @@ jobs:
           DEBUG_BIN_NAME: "heph_debug_${{ matrix.os }}_${{ matrix.arch }}"
           EXPECTED_VERSION: "${{needs.gen.outputs.version}}"
 
+      # A zstd copy of every published asset, `<asset>.zst`, published beside
+      # the plain one rather than in place of it: self-upgrade and the plugin
+      # loader fetch the `.zst` and decode it in-process (falling back to the
+      # plain asset on a 404, for releases from before this step), and
+      # install.sh uses it only where a `zstd` binary is on PATH. The plain
+      # asset stays for every client that has no decoder.
+      #
+      # Runs on every build, publishing or not: the `manifests` job records each
+      # plugin's `.zst` (URL and checksum) from the workflow artifacts, and a
+      # missing one would silently ship a manifest without it.
+      #
+      # Compressed after stamping, stripping and signing, so the decoded bytes
+      # are exactly the plain asset's: a plugin's manifest checksum checks both.
+      # Level 19 took a 78 MB heph to 20 MB in 18s on 10 cores; the debug
+      # flavour (~480 MB, rarely fetched) gets 15, about 5x faster for ~6% more.
+      # `--long=27` is the largest window the decoders accept by default.
+      - name: Compress release assets
+        shell: devenv shell bash -- -e {0}
+        env:
+          OS: ${{ matrix.os }}
+          ARCH: ${{ matrix.arch }}
+          EXT: ${{ matrix.os == 'darwin' && 'dylib' || 'so' }}
+        run: |
+          set -euo pipefail
+          compress() {
+            level="$1"; f="$2"
+            zstd "-$level" --long=27 -T0 -q -f "$f" -o "$f.zst"
+            # Round trip: what a client decodes must be byte-identical.
+            zstd -dc --long=27 "$f.zst" | cmp - "$f"
+            echo "$f: $(wc -c <"$f") -> $(wc -c <"$f.zst") bytes"
+          }
+          compress 19 "heph_${OS}_${ARCH}"
+          compress 15 "heph_debug_${OS}_${ARCH}"
+          for p in go gh oci devenv; do
+            compress 19 "heph-${p}-plugin_${OS}_${ARCH}.${EXT}"
+          done
+
       # Eight independent uploads of files already sitting on disk: none reads
       # another's result, so they go up concurrently rather than one after the
       # other. `parallel:` rather than `background: true` on each, because it
@@ -734,29 +771,43 @@ jobs:
               name: ${{steps.build.outputs.bench_bin_name}}
               path: ${{steps.build.outputs.bench_bin_name}}
 
+          # Each plugin with its `.zst`: `manifests` lists the compressed copy
+          # in the plugin's manifest only if it finds the file.
           - name: Upload go plugin artifact
             uses: actions/upload-artifact@v7
             with:
               name: ${{steps.build.outputs.plugin_go_name}}
-              path: ${{steps.build.outputs.plugin_go_name}}
+              if-no-files-found: error
+              path: |
+                ${{steps.build.outputs.plugin_go_name}}
+                ${{steps.build.outputs.plugin_go_name}}.zst
 
           - name: Upload gh plugin artifact
             uses: actions/upload-artifact@v7
             with:
               name: ${{steps.build.outputs.plugin_gh_name}}
-              path: ${{steps.build.outputs.plugin_gh_name}}
+              if-no-files-found: error
+              path: |
+                ${{steps.build.outputs.plugin_gh_name}}
+                ${{steps.build.outputs.plugin_gh_name}}.zst
 
           - name: Upload oci plugin artifact
             uses: actions/upload-artifact@v7
             with:
               name: ${{steps.build.outputs.plugin_oci_name}}
-              path: ${{steps.build.outputs.plugin_oci_name}}
+              if-no-files-found: error
+              path: |
+                ${{steps.build.outputs.plugin_oci_name}}
+                ${{steps.build.outputs.plugin_oci_name}}.zst
 
           - name: Upload devenv plugin artifact
             uses: actions/upload-artifact@v7
             with:
               name: ${{steps.build.outputs.plugin_devenv_name}}
-              path: ${{steps.build.outputs.plugin_devenv_name}}
+              if-no-files-found: error
+              path: |
+                ${{steps.build.outputs.plugin_devenv_name}}
+                ${{steps.build.outputs.plugin_devenv_name}}.zst
 
           # bin_e2e's fixture; `test-*`, so the Pre-release never sees it.
           - name: Upload entrypoint test plugin artifact
@@ -784,14 +835,18 @@ jobs:
           EXT: ${{ matrix.os == 'darwin' && 'dylib' || 'so' }}
         run: |
           set -euo pipefail
-          files=(
-            "heph_${OS}_${ARCH}"
-            "heph_debug_${OS}_${ARCH}"
-            "heph-go-plugin_${OS}_${ARCH}.${EXT}"
-            "heph-gh-plugin_${OS}_${ARCH}.${EXT}"
-            "heph-oci-plugin_${OS}_${ARCH}.${EXT}"
+          files=()
+          # Each asset and its zstd copy (see "Compress release assets").
+          for f in \
+            "heph_${OS}_${ARCH}" \
+            "heph_debug_${OS}_${ARCH}" \
+            "heph-go-plugin_${OS}_${ARCH}.${EXT}" \
+            "heph-gh-plugin_${OS}_${ARCH}.${EXT}" \
+            "heph-oci-plugin_${OS}_${ARCH}.${EXT}" \
             "heph-devenv-plugin_${OS}_${ARCH}.${EXT}"
-          )
+          do
+            files+=("$f" "$f.zst")
+          done
           if [ "$BUILD_BENCH" = "true" ]; then files+=("heph-bench_${OS}_${ARCH}"); fi
           gh release upload "$VERSION" -R "$REPO" --clobber "${files[@]}"
 
@@ -878,9 +933,9 @@ jobs:
           # and the default cache lookup warns about a missing root go.mod.
           cache: false
 
-      # Every plugin cdylib (`heph-<name>-plugin_<os>_<arch>.{so,dylib}`), by
-      # pattern rather than a list, so a new platform cannot be silently
-      # absent from its manifest.
+      # Every plugin cdylib (`heph-<name>-plugin_<os>_<arch>.{so,dylib}`) and
+      # its `.zst`, by pattern rather than a list, so a new platform cannot be
+      # silently absent from its manifest.
       - name: Download plugin artifacts
         uses: actions/download-artifact@v8
         with:
@@ -933,6 +988,14 @@ jobs:
               -out "$GITHUB_WORKSPACE/dist/heph-devenv-plugin.json" )
           cat dist/heph-devenv-plugin.json
           echo "manifest checksum: $(cat dist/heph-devenv-plugin.json.sha256)"
+          # Every artifact lists its zstd copy. pluginmanifest records one only
+          # when it finds the `.zst` beside the artifact, so a build leg that
+          # stopped producing them would otherwise ship plain-only manifests
+          # without a word.
+          for m in dist/heph-*-plugin.json; do
+            jq -e 'all(.artifacts[]; .compressed[0].encoding == "zstd")' "$m" >/dev/null \
+              || { echo "::error title=Plugin manifests::$m has an artifact without a zstd copy"; exit 1; }
+          done
 
       # The manifests, their `.sha256` sidecars and `heph-govet`, then mark the
       # pre-release complete. Every file is named, so a missing one fails the

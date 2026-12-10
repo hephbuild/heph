@@ -12,6 +12,10 @@
 //! `debug`, a build kept unstripped for backtraces) picks
 //! `heph_<flavour>_<os>_<arch>`.
 //!
+//! The zstd-compressed copy of that asset (`<asset>.zst`) is fetched first and
+//! decoded in-process; a release that predates compressed assets answers 404
+//! for it, and the plain asset is fetched instead. See [`fetch_preferring_zstd`].
+//!
 //! The pin is read through the *lenient* [`hconfig::VersionPin`] loader, not the
 //! full config shape: the binary that reads the pin is by definition the one that
 //! may not understand the config the pinned version was written for. See
@@ -283,9 +287,73 @@ fn download_url(tag: &str, flavour: &str, os: &str, arch: &str) -> String {
     format!("{ARTIFACTS_BASE}/{tag}/{}", binary_name(flavour, os, arch))
 }
 
+/// The most a compressed release binary may decode to. The debug flavour,
+/// unstripped, is the largest asset by far; this leaves it ample room while
+/// still bounding what a hostile stream can write to disk.
+const MAX_BINARY_BYTES: u64 = 4 << 30;
+
+/// What one fetch of a URL found.
+#[derive(Debug, PartialEq, Eq)]
+enum Fetched {
+    /// The body was written out.
+    Body,
+    /// The server has no such asset (404).
+    Missing,
+}
+
+/// Write the binary at `url` into `out`, preferring its zstd-compressed copy
+/// (`<url>.zst`): the compressed body goes to `scratch`, is decoded into
+/// `out`, and `scratch` is removed. Only a 404 for the compressed copy — a
+/// release from before compressed assets — falls back to the plain URL; any
+/// other failure is the download's failure, not a reason to fetch twice.
+///
+/// `fetch` performs one download into a writer. It is a parameter so the
+/// fallback can be tested without a server.
+#[cfg(any(unix, test))]
+fn fetch_preferring_zstd(
+    url: &str,
+    scratch: &std::path::Path,
+    out: &mut (dyn std::io::Write + Send),
+    mut fetch: impl FnMut(&str, &mut (dyn std::io::Write + Send)) -> anyhow::Result<Fetched>,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use hfetch::decompress::{ZSTD_SUFFIX, zstd_decode};
+
+    let zst_url = format!("{url}{ZSTD_SUFFIX}");
+    let fetched = {
+        let mut file = std::fs::File::create(scratch)
+            .with_context(|| format!("create {}", scratch.display()))?;
+        fetch(&zst_url, &mut file)
+    };
+    let decoded = match fetched {
+        Ok(Fetched::Body) => std::fs::File::open(scratch)
+            .with_context(|| format!("open {}", scratch.display()))
+            .and_then(|f| {
+                zstd_decode(std::io::BufReader::new(f), out, MAX_BINARY_BYTES)
+                    .with_context(|| format!("decompress {zst_url}"))
+            })
+            .map(drop),
+        Ok(Fetched::Missing) => {
+            tracing::debug!(url = %zst_url, "no compressed asset; fetching the plain one");
+            match fetch(url, out) {
+                Ok(Fetched::Body) => Ok(()),
+                Ok(Fetched::Missing) => Err(anyhow::anyhow!("no release asset at {url} (404)")),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = std::fs::remove_file(scratch) {
+        tracing::debug!(path = %scratch.display(), error = %e, "remove compressed download");
+    }
+    decoded
+}
+
 #[cfg(unix)]
 mod imp {
-    use super::{UPGRADED_ENV, binary_name, download_url, host_os_arch};
+    use super::{
+        Fetched, UPGRADED_ENV, binary_name, download_url, fetch_preferring_zstd, host_os_arch,
+    };
     use anyhow::{Context, anyhow};
     use std::io::Write;
     use std::os::unix::process::CommandExt;
@@ -320,17 +388,29 @@ mod imp {
         }
 
         let url = download_url(tag, flavour, os, arch);
-        install_atomic(&dir, &dest, |w| download_with_ui(&url, tag, w))?;
+        let scratch = dir.join(".heph.download.zst");
+        install_atomic(&dir, &dest, |w| {
+            fetch_preferring_zstd(&url, &scratch, w, |u, out| download_with_ui(u, tag, out))
+        })?;
         Ok(dest)
     }
-    /// Download `tag`'s binary. On a terminal a line on stderr tracks the bytes
-    /// and is wiped once the download ends, so nothing of the upgrade is left
-    /// on screen; otherwise one log line says what is downloading.
-    fn download_with_ui(url: &str, tag: &str, out: &mut (dyn Write + Send)) -> anyhow::Result<()> {
+    /// Download `url`, one of `tag`'s assets. On a terminal a line on stderr
+    /// tracks the bytes and is wiped once the download ends, so nothing of the
+    /// upgrade is left on screen; otherwise one log line says what is
+    /// downloading. A 404 is [`Fetched::Missing`], not an error, so the caller
+    /// can fall back to another asset.
+    fn download_with_ui(
+        url: &str,
+        tag: &str,
+        out: &mut (dyn Write + Send),
+    ) -> anyhow::Result<Fetched> {
         let ui = hfetch::progress::DownloadUi::stderr();
         let dl = ui.start(format!("heph {tag}"));
-        hfetch::Fetcher::default().get(url, &mut dl.count(out), |len| dl.set_total(len))?;
-        Ok(())
+        match hfetch::Fetcher::default().get(url, &mut dl.count(out), |len| dl.set_total(len)) {
+            Ok(_) => Ok(Fetched::Body),
+            Err(e) if hfetch::http_status(&e) == Some(404) => Ok(Fetched::Missing),
+            Err(e) => Err(e),
+        }
     }
 
     /// Stream the binary through `write` into a temp file, mark it executable,
@@ -684,6 +764,89 @@ mod tests {
             download_url("v1.2.3", "debug", "darwin", "arm64"),
             "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.2.3/heph_debug_darwin_arm64"
         );
+    }
+
+    const PLAIN: &str = "https://example.invalid/v1/heph_linux_amd64";
+
+    /// Runs [`fetch_preferring_zstd`] against a fake server that answers each
+    /// URL in `assets` with its body, a 404 for anything else, and fails with
+    /// `fail` for the URL it names. Returns what was installed and the URLs
+    /// requested, in order.
+    fn fetch_with(
+        assets: &[(&str, Vec<u8>)],
+        fail: Option<&str>,
+    ) -> (anyhow::Result<Vec<u8>>, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scratch = dir.path().join(".heph.download.zst");
+        let mut out = Vec::new();
+        let mut asked = Vec::new();
+        let res = fetch_preferring_zstd(PLAIN, &scratch, &mut out, |url, w| {
+            asked.push(url.to_string());
+            if fail == Some(url) {
+                anyhow::bail!("connection reset");
+            }
+            match assets.iter().find(|(u, _)| *u == url) {
+                Some((_, body)) => {
+                    w.write_all(body)?;
+                    Ok(Fetched::Body)
+                }
+                None => Ok(Fetched::Missing),
+            }
+        });
+        assert!(!scratch.exists(), "the compressed download must be removed");
+        (res.map(|()| out), asked)
+    }
+
+    fn zst(url: &str) -> String {
+        format!("{url}.zst")
+    }
+
+    #[test]
+    fn fetches_and_decodes_the_compressed_asset() {
+        let compressed = zstd::stream::encode_all(&b"#!/bin/sh\necho ok\n"[..], 19).unwrap();
+        let (res, asked) = fetch_with(&[(&zst(PLAIN), compressed)], None);
+        assert_eq!(res.unwrap(), b"#!/bin/sh\necho ok\n");
+        assert_eq!(
+            asked,
+            [zst(PLAIN)],
+            "the plain asset must not be fetched too"
+        );
+    }
+
+    /// A release from before compressed assets: the `.zst` is a 404.
+    #[test]
+    fn falls_back_to_the_plain_asset_on_404() {
+        let (res, asked) = fetch_with(&[(PLAIN, b"plain".to_vec())], None);
+        assert_eq!(res.unwrap(), b"plain");
+        assert_eq!(asked, [zst(PLAIN), PLAIN.to_string()]);
+    }
+
+    /// Any other failure of the compressed fetch is the download's failure: a
+    /// network error must not double the work by retrying another asset.
+    #[test]
+    fn a_failed_compressed_fetch_does_not_fall_back() {
+        let (res, asked) = fetch_with(&[(PLAIN, b"plain".to_vec())], Some(&zst(PLAIN)));
+        assert_eq!(format!("{:#}", res.unwrap_err()), "connection reset");
+        assert_eq!(asked, [zst(PLAIN)]);
+    }
+
+    /// A compressed asset that is not zstd (an error page served as a 200)
+    /// fails, naming what it was decoding.
+    #[test]
+    fn a_corrupt_compressed_asset_fails() {
+        let (res, _) = fetch_with(&[(&zst(PLAIN), b"<html>".to_vec())], None);
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("decompress") && msg.contains(".zst"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn neither_asset_is_an_error_naming_the_plain_url() {
+        let (res, _) = fetch_with(&[], None);
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.contains(PLAIN) && msg.contains("404"), "got: {msg}");
     }
 
     #[test]

@@ -12,8 +12,9 @@ hcore = { package = "core", path = "../core" }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 tracing = "0.1"
-# Downloads the pinned release binary.
-hfetch = { package = "fetch", path = "../fetch" }
+# Downloads the pinned release binary, zstd-compressed when the release has it.
+hfetch = { package = "fetch", path = "../fetch", features = ["zstd"] }
 
 [dev-dependencies]
 tempfile = "3.27"
+zstd = "0.14"

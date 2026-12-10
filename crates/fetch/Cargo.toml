@@ -6,7 +6,14 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# `decompress`: decoding a zstd-compressed release asset (self-upgrade, plugin
+# downloads). Opt-in so the plugin cdylibs that download through this crate do
+# not link libzstd for nothing.
+zstd = ["dep:zstd"]
+
 [dependencies]
+zstd = { version = "0.14", optional = true }
 anyhow = "1.0.104"
 hcore = { package = "core", path = "../core" }
 # `Body::chunk`'s item: reqwest's own chunk type, already in reqwest's tree.
