@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -232,7 +233,7 @@ func TestSuppressedExcludeRules(t *testing.T) {
 	cfg.Linters.Exclusions.Rules = []excludeRuleYAML{
 		// v2 folds gosimple into staticcheck, so the rule scopes to staticcheck.
 		{Linters: []string{"staticcheck"}, Text: "omit comparison"},
-		{Path: `_test\.go$`},
+		{Path: `_test\.go$`, Text: "."},
 	}
 	s, err := newSuppressor(cfg)
 	if err != nil {
@@ -249,7 +250,7 @@ func TestSuppressedExcludeRules(t *testing.T) {
 	if s.suppressed("staticcheck", "a.go", 1, "unrelated message") {
 		t.Error("non-matching text must not suppress")
 	}
-	// Path rule, any linter.
+	// Path rule, any linter and (`.`) any message.
 	if !s.suppressed("anylinter", "pkg/a_test.go", 1, "anything") {
 		t.Error("path rule should suppress in _test.go")
 	}
@@ -560,7 +561,7 @@ func TestSuppressedSourceRule(t *testing.T) {
 	}
 	var cfg golangciConfig
 	cfg.Linters.Exclusions.Generated = "disable"
-	cfg.Linters.Exclusions.Rules = []excludeRuleYAML{{Source: `^\s*defer .*\.Close\(\)$`}}
+	cfg.Linters.Exclusions.Rules = []excludeRuleYAML{{Linters: []string{"govet"}, Source: `^\s*defer .*\.Close\(\)$`}}
 	s, err := newSuppressor(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -754,6 +755,38 @@ func TestPresetRules(t *testing.T) {
 	for id := range cases {
 		if !seen[id] {
 			t.Errorf("case %s names no preset rule", id)
+		}
+	}
+}
+
+// golangci's BaseRule.Validate: a rule needs two conditions (the path filter
+// counts once), and path / path-except are exclusive. `linters: [govet]` alone
+// would drop every govet finding; golangci refuses it, and so does heph-govet.
+func TestExcludeRuleValidation(t *testing.T) {
+	const tooFew = "at least 2 of (text, source, path[-except], linters) should be set"
+	for name, c := range map[string]struct {
+		rule excludeRuleYAML
+		want string // "" → accepted
+	}{
+		"empty":                 {excludeRuleYAML{}, tooFew},
+		"linters only":          {excludeRuleYAML{Linters: []string{"govet"}}, tooFew},
+		"text only":             {excludeRuleYAML{Text: "x"}, tooFew},
+		"source only":           {excludeRuleYAML{Source: "x"}, tooFew},
+		"path only":             {excludeRuleYAML{Path: "x"}, tooFew},
+		"path-except only":      {excludeRuleYAML{PathExcept: "x"}, tooFew},
+		"path and path-except":  {excludeRuleYAML{Path: "x", PathExcept: "y", Text: "z"}, "path and path-except should not be set at the same time"},
+		"linters + text":        {excludeRuleYAML{Linters: []string{"govet"}, Text: "x"}, ""},
+		"path-except + source":  {excludeRuleYAML{PathExcept: "x", Source: "y"}, ""},
+		"bad regex is reported": {excludeRuleYAML{Linters: []string{"govet"}, Text: "("}, "text: error parsing regexp"},
+	} {
+		var cfg golangciConfig
+		cfg.Linters.Exclusions.Rules = []excludeRuleYAML{{Linters: []string{"govet"}, Text: "ok"}, c.rule}
+		_, err := newSuppressor(cfg)
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: valid, got %v", name, err)
+		case c.want != "" && (err == nil || !strings.HasPrefix(err.Error(), "linters.exclusions.rules[1]: "+c.want)):
+			t.Errorf("%s: want linters.exclusions.rules[1]: %s, got %v", name, c.want, err)
 		}
 	}
 }
