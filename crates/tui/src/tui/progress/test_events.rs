@@ -10,6 +10,7 @@ pub(crate) const T0: u64 = 1_700_000_000_000;
 /// `kind` at `T0 + ms`.
 pub(crate) fn at(ms: u64, kind: BuildEventKind) -> BuildEvent {
     BuildEvent {
+        fetch: None,
         at_unix_ms: T0 + ms,
         kind,
     }

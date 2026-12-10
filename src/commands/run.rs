@@ -2354,6 +2354,7 @@ mod tests {
     #[tokio::test]
     async fn request_events_table() {
         let ev = || hcore::events::BuildEvent {
+            fetch: None,
             at_unix_ms: 1,
             kind: hcore::events::BuildEventKind::RemoteCacheMiss {
                 addr: "//p:t".into(),
