@@ -2847,6 +2847,10 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
             .refresh_credential_source(&self.rs, credential, source_index, chain)
             .await
     }
+
+    fn store_stamp(&self) -> Option<SystemTime> {
+        crate::engine::credential_store::store_stamp(&self.engine.home)
+    }
 }
 
 /// `heph __auth-helper` — the hidden subcommand a tool calls back into.

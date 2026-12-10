@@ -588,7 +588,17 @@ something else. Otherwise a refresh is that source's acquire: under the same
 key, the credentials the source needs folded in, so it reads and writes the
 store entry the first acquire did, and with the declaration's `ttl` for
 material that reports no expiry. Reading the cell never waits on another frame's fetch, so valid
-material is served while a fetch runs. The presenter that owns the dialect
+material is served while a fetch runs. A refresh runs while the target holds its
+lock, so it never builds anything: a source with `tools` refreshes only in the
+fetch sandbox this process kept for them, and with none (the material came from
+the store) the helper fails naming the credential. It waits on another process
+holding the credential lock (a `heph auth login` waiting on a browser) for 20
+seconds at most, or the source's `timeout` when shorter, then fails the same
+way. A refresh that fails is **remembered**: every later call to that helper
+fails at once with the same reason and the `heph auth login` remedy, without
+running the source again, until the material store changes, as a sign-in
+changes it. A cancelled refresh, or one that gave up on the credential lock, is
+not remembered. The presenter that owns the dialect
 renders the answer and matches the request (the git host, the Docker registry)
 against the declaration.
 

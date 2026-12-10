@@ -14,6 +14,21 @@ struct FakeHost {
     refreshing: tokio::sync::Notify,
     /// When set, a refresh waits for a permit.
     gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// What a refresh fails with, when set.
+    fail: parking_lot::Mutex<Option<Failure>>,
+    /// What `store_stamp` answers.
+    stamp: parking_lot::Mutex<Option<SystemTime>>,
+}
+
+/// How a [`FakeHost`] refresh fails.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    /// The source failed: a lapsed sign-in.
+    Source,
+    /// The request was cancelled.
+    Cancelled,
+    /// A sign-in held the credential lock past the bound.
+    Busy,
 }
 
 #[async_trait::async_trait]
@@ -35,7 +50,7 @@ impl HelperHost for FakeHost {
 
     async fn refresh(
         &self,
-        _credential: &Addr,
+        credential: &Addr,
         _source_index: usize,
         _chain: &Chain,
     ) -> anyhow::Result<Material> {
@@ -44,7 +59,25 @@ impl HelperHost for FakeHost {
         if let Some(gate) = &self.gate {
             drop(gate.acquire().await?);
         }
-        Ok(material("fresh", None))
+        // Copied out: the guard is not held across the return.
+        let fail = *self.fail.lock();
+        match fail {
+            None => Ok(material("fresh", None)),
+            Some(Failure::Source) => Err(anyhow::anyhow!("the CLI exited 1: session expired")
+                .context(format!("refresh credential {credential} via exec(cli)"))),
+            Some(Failure::Cancelled) => Err(hplugin::error::CancelledError.into()),
+            Some(Failure::Busy) => Err(anyhow::Error::new(
+                crate::engine::credential::CredentialLockBusy {
+                    addr: credential.clone(),
+                    waited: Duration::from_secs(2),
+                },
+            )
+            .context(format!("refresh credential {credential} via exec(cli)"))),
+        }
+    }
+
+    fn store_stamp(&self) -> Option<SystemTime> {
+        *self.stamp.lock()
     }
 }
 
@@ -404,6 +437,119 @@ async fn lapsed_material_is_refreshed_once() {
         );
     }
     assert_eq!(host.refreshes.load(Ordering::SeqCst), 1);
+}
+
+/// D37, the helper half of `a_failed_refresh_is_not_rerun_per_call`: after
+/// one failed refresh, 100 concurrent and 100 serial helper calls during the
+/// same expiry run the source no more, and each fails fast naming the
+/// credential and the sign-in; once the store changes (a sign-in wrote it),
+/// the next call refreshes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_refresh_is_not_rerun_per_call() {
+    let root = short_root();
+    let host = Arc::new(FakeHost {
+        fail: parking_lot::Mutex::new(Some(Failure::Source)),
+        stamp: parking_lot::Mutex::new(Some(SystemTime::UNIX_EPOCH)),
+        ..FakeHost::default()
+    });
+    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
+    let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+    let check = |err: anyhow::Error| {
+        let msg = format!("{err:#}");
+        assert!(msg.contains("//auth:cred"), "names the credential: {msg}");
+        assert!(msg.contains("session expired"), "says why: {msg}");
+    };
+
+    let path = socket.path().to_path_buf();
+    let calls: Vec<_> = (0..100)
+        .map(|_| {
+            let (path, token) = (path.clone(), token.clone());
+            tokio::spawn(async move { ask_off_thread(&path, &token, "git").await })
+        })
+        .collect();
+    for call in calls {
+        check(
+            tokio::time::timeout(Duration::from_secs(30), call)
+                .await
+                .expect("answered")
+                .expect("join")
+                .expect_err("the refresh failed"),
+        );
+    }
+    assert_eq!(host.refreshes.load(Ordering::SeqCst), 1, "concurrent calls");
+
+    for _ in 0..100 {
+        let err = ask_off_thread(&path, &token, "git")
+            .await
+            .expect_err("remembered");
+        assert!(
+            format!("{err:#}").contains("heph auth login //auth:cred"),
+            "the remedy: {err:#}"
+        );
+        check(err);
+    }
+    assert_eq!(host.refreshes.load(Ordering::SeqCst), 1, "serial calls");
+    assert_eq!(host.responded.load(Ordering::SeqCst), 0);
+
+    // A sign-in wrote the store: the next call refreshes, and is served.
+    *host.fail.lock() = None;
+    *host.stamp.lock() = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+    assert_eq!(
+        ask_off_thread(&path, &token, "git").await.expect("served"),
+        "answer:fresh:"
+    );
+    assert_eq!(host.refreshes.load(Ordering::SeqCst), 2);
+}
+
+/// D37 re-arms on any store change, a failure included: a store that
+/// changed under a remembered failure runs the source once more, and a
+/// second failure is remembered against the new stamp.
+#[tokio::test]
+async fn a_store_change_rearms_a_remembered_failure() {
+    let root = short_root();
+    let host = Arc::new(FakeHost {
+        fail: parking_lot::Mutex::new(Some(Failure::Source)),
+        ..FakeHost::default()
+    });
+    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
+    let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+    for (stamp, refreshes) in [(None, 1), (None, 1), (Some(5), 2), (Some(5), 2), (None, 3)] {
+        *host.stamp.lock() = stamp.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        ask_off_thread(socket.path(), &token, "git")
+            .await
+            .expect_err("the source fails");
+        assert_eq!(
+            host.refreshes.load(Ordering::SeqCst),
+            refreshes,
+            "store stamp {stamp:?}"
+        );
+    }
+}
+
+/// A cancelled refresh (D30) and a sign-in holding the credential lock (D33)
+/// are not the source failing: neither is remembered, and the next call
+/// refreshes.
+#[tokio::test]
+async fn a_cancelled_or_busy_refresh_is_not_remembered() {
+    for failure in [Failure::Cancelled, Failure::Busy] {
+        let root = short_root();
+        let host = Arc::new(FakeHost {
+            fail: parking_lot::Mutex::new(Some(failure)),
+            ..FakeHost::default()
+        });
+        let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
+        let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+        for _ in 0..2 {
+            let err = ask_off_thread(socket.path(), &token, "git")
+                .await
+                .expect_err("the refresh failed");
+            assert!(
+                !format!("{err:#}").contains("heph auth login"),
+                "{failure:?} replayed: {err:#}"
+            );
+        }
+        assert_eq!(host.refreshes.load(Ordering::SeqCst), 2, "{failure:?}");
+    }
 }
 
 /// The run ends while a helper waits on a refresh: the helper fails, naming
