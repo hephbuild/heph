@@ -4032,6 +4032,150 @@ mod tests {
         Ok(())
     }
 
+    fn has_written_at(path: &std::path::Path) -> Result<bool> {
+        has_column(&Connection::open(path)?, "artifacts", "written_at")
+    }
+
+    /// v1 → v2 adds `written_at` and keeps every row; a row from before the
+    /// migration has no write time, which `max_age_local` reads as expired.
+    #[test]
+    fn written_at_migrates_and_keeps_entries() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "old");
+        none_db(&path, &addr)?;
+        assert!(!has_written_at(&path)?, "a v1 database has no written_at");
+
+        let cache = open(&path)?;
+        assert_kept(&cache, &addr)?;
+        assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+        assert!(has_written_at(&path)?);
+        assert_eq!(cache.written_at(&addr, "h", "keep")?, None);
+
+        put(&cache, &addr, "new", b"y")?;
+        assert!(
+            cache.written_at(&addr, "h", "new")?.is_some(),
+            "a write after the migration is stamped"
+        );
+        Ok(())
+    }
+
+    /// N-1 heph's write — `INSERT OR REPLACE` naming four columns — still
+    /// works on a v2 database, and leaves `written_at` NULL (even over a row
+    /// this heph stamped).
+    #[test]
+    fn an_older_heph_can_still_insert() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "t");
+        let cache = open(&path)?;
+        put(&cache, &addr, "a", b"x")?;
+        assert!(cache.written_at(&addr, "h", "a")?.is_some());
+
+        let older = Connection::open(&path)?;
+        for name in ["a", "b"] {
+            older.execute(
+                "INSERT OR REPLACE INTO artifacts (addr, hashin, name, data) \
+                 VALUES (?1, 'h', ?2, ?3)",
+                rusqlite::params![LocalCacheSQLite::key(&addr), name, b"older".as_slice()],
+            )?;
+        }
+        drop(older);
+
+        for name in ["a", "b"] {
+            let mut data = Vec::new();
+            cache
+                .reader(&addr, "h", name)?
+                .reader
+                .read_to_end(&mut data)?;
+            assert_eq!(data, b"older", "{name}");
+            assert_eq!(cache.written_at(&addr, "h", name)?, None, "{name}");
+        }
+        Ok(())
+    }
+
+    /// Compaction — the `VACUUM` of a `heph tool gc` conversion, and the
+    /// end-of-request `incremental_vacuum` — keeps the column and its values.
+    #[test]
+    fn compaction_keeps_written_at() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let old = make_addr("pkg", "old");
+        none_db(&path, &old)?;
+        let cache = open(&path)?;
+        cache.set_maintenance_overrides(MaintenanceOverrides {
+            policy: Some(small_policy()),
+            free_space: Some(u64::MAX),
+            ..MaintenanceOverrides::default()
+        });
+        let fresh = make_addr("pkg", "fresh");
+        put(&cache, &fresh, "a", b"x")?;
+        let stamped = cache.written_at(&fresh, "h", "a")?;
+        assert!(stamped.is_some());
+
+        let report = cache.compact_for_gc(Box::new(|| true))?;
+        assert!(
+            matches!(report.action, CompactAction::Converted { .. }),
+            "{report:?}"
+        );
+        assert!(has_written_at(&path)?, "VACUUM kept the column");
+        assert_eq!(cache.written_at(&fresh, "h", "a")?, stamped);
+        assert_eq!(cache.written_at(&old, "h", "keep")?, None);
+
+        let reclaim = fill_and_free(&cache, &path)?;
+        let kept = cache.written_at(&reclaim, "h", "keep")?;
+        assert!(kept.is_some());
+        write_sidecar(&path, SystemTime::now() - Duration::from_secs(2 * 60 * 60))?;
+        let report = cache.reclaim_after_trim()?;
+        assert!(
+            matches!(report.action, CompactAction::Vacuumed { .. }),
+            "{report:?}"
+        );
+        assert!(has_written_at(&path)?, "incremental_vacuum kept the column");
+        assert_eq!(cache.written_at(&reclaim, "h", "keep")?, kept);
+        assert_eq!(cache.written_at(&fresh, "h", "a")?, stamped);
+        assert_eq!(cache.written_at(&old, "h", "keep")?, None);
+        Ok(())
+    }
+
+    /// Two processes migrating one v1 database at once — two threads, each on
+    /// its own connection — both succeed: the loser of the race finds the
+    /// column already added instead of failing the `ALTER TABLE`.
+    #[test]
+    fn concurrent_migration_from_two_processes() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "old");
+        none_db(&path, &addr)?;
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), Arc::clone(&barrier));
+                std::thread::spawn(move || -> Result<()> {
+                    barrier.wait();
+                    migrate_schema(&path)
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("thread")?;
+        }
+        assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+        assert!(has_written_at(&path)?);
+
+        // A migrator that skips the lock (an older heph takes none) and finds
+        // the version behind runs the guarded DDL again: it must not fail.
+        Connection::open(&path)?.execute_batch("PRAGMA user_version = 1;")?;
+        migrate_schema(&path)?;
+        assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+
+        let cache = open(&path)?;
+        assert_kept(&cache, &addr)?;
+        assert_eq!(cache.written_at(&addr, "h", "keep")?, None);
+        Ok(())
+    }
+
     /// The new binary leaves an existing NONE database NONE — converting it is
     /// a full rewrite, `heph tool gc`'s to do — keeps its rows, writes to it,
     /// and its end-of-request reclaim does nothing to it.

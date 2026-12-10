@@ -75,6 +75,7 @@ mod log_api;
 mod log_cmd;
 mod lsp_listing;
 mod matrix;
+mod max_age_local;
 mod names;
 mod not_found_hint;
 mod oci;

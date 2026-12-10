@@ -799,6 +799,48 @@ only once the material has earned the right to outlive the process. An unbounded
 producer credential works for the whole run; what it does not do is leave a
 `0600` secret behind that only `heph auth logout` would collect.
 
+## Live state: `cache.max_age_local`
+
+Some targets read state that changes slowly behind heph's back: a cluster's
+connection file from `gcloud container clusters get-credentials`, a list of
+regions, a registry's catalog. Their inputs never move, so an ordinary cache
+entry would be reused forever. `max_age_local` bounds how old the local entry
+may get:
+
+```python
+target(
+    name  = "cluster",
+    driver = "bash",
+    credentials = ["//auth:gcp"],
+    run   = "gcloud container clusters get-credentials prod --region europe-west1",
+    out   = "kubeconfig",
+    cache = {"max_age_local": "24h"},   # remote off for this target
+)
+```
+
+- **A local entry older than the max age is a miss.** The target re-runs and
+  its new entry replaces the old one. A hit acquires no credential, so a target
+  like the one above runs `gcloud` at most once a day per machine.
+- **It turns the remote cache off for the target, read and write.** The remote
+  keeps no write time, and a remote hit would bring the stale entry back.
+  `"remote": True` beside it is refused at parse, and so are a zero duration
+  (that is `cache = False`) and one too large to represent.
+- **It is never hashed.** It reaches neither the def hash nor `hashin`, so
+  adding, changing or removing it re-uses nothing and invalidates nothing.
+- **Age is measured from the entry's write time** (`written_at` in the local
+  cache database, schema v2) against the start of the root request, so an
+  entry written earlier in the same run is fresh. An entry with no write time,
+  written by an older heph or filled from a remote cache, counts as expired,
+  and so does one dated more than 5 minutes in the future.
+- **The miss says why.** The target's `CacheOutcome` miss carries a reason
+  naming `max_age_local`, the entry's age and the max age, and that the remote
+  cache is off for the target.
+
+The duration grammar is `timeout`'s (`"90s"`, `"30m"`, `"24h"`). The database
+stays readable and writable by an older heph, but an entry an older heph writes
+or compacts has no write time, so going back to an older heph and forward again
+re-runs `max_age_local` targets early, once.
+
 ## Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
 
 These speak the registry protocol in-process rather than spawning a tool, so
