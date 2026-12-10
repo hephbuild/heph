@@ -20,7 +20,11 @@
 //! The fifth, `fault`, panics in the call [`FAULT_ENV`] names, for
 //! `plugin_dylib.rs`'s seam-panic rows; the same knob makes the create
 //! itself panic or fail, and set to `get` or `probe` exports a provider
-//! that panics in that call.
+//! that panics in that call. Given `credentials`, its run logs their material,
+//! for the host's scrub of plugin log lines (D14).
+//!
+//! It also exports a third-party credential presenter, `vault` ([`Vault`]),
+//! which [`VAULT_ENV`] makes declare a name the host reserves.
 //!
 //! The first driver, `tool`: its own `parse` declares the entrypoint (no exec
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
@@ -59,7 +63,9 @@ use hplugin::provider::{
 };
 use plugin_sdk::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{create_entry, make_dyn_plugin_provider, named_managed_driver};
+use plugin_sdk::stabby::{
+    create_entry, make_dyn_plugin_provider, named_managed_driver, named_presenters,
+};
 use std::ffi::OsString;
 use std::future::Future;
 use std::pin::Pin;
@@ -424,21 +430,31 @@ impl ManagedDriver for Fault {
     }
 
     fn schema(&self) -> DriverSchema {
+        use hcore::htvalue::signature::ParamType;
         DriverSchema {
-            fields: vec![hplugin::driver::DriverField {
-                name: "dep".to_string(),
-                ty: hcore::htvalue::signature::ParamType::String,
-                doc: "A target the def takes as its one input.".to_string(),
-                required: false,
-                deferred: false,
-            }],
+            fields: vec![
+                hplugin::driver::DriverField {
+                    name: "dep".to_string(),
+                    ty: ParamType::String,
+                    doc: "A target the def takes as its one input.".to_string(),
+                    required: false,
+                    deferred: false,
+                },
+                hplugin::driver::DriverField {
+                    name: "credentials".to_string(),
+                    ty: ParamType::List(Box::new(ParamType::String)),
+                    doc: "Credentials the run is handed; it logs their material.".to_string(),
+                    required: false,
+                    deferred: false,
+                },
+            ],
             ..Default::default()
         }
     }
 
     /// The def takes `dep`, when given, as a runtime input: the engine calls
     /// `apply_transitive` only for a target with a dep whose `transitive` is
-    /// not empty.
+    /// not empty. `credentials` become the usual credential edges.
     async fn parse(
         &self,
         req: ParseRequest,
@@ -446,7 +462,19 @@ impl ManagedDriver for Fault {
     ) -> anyhow::Result<ParseResponse> {
         fault_at("parse");
         let addr = &req.target_spec.addr;
-        let inputs = match req.target_spec.config.get("dep") {
+        let credentials = match req.target_spec.config.get("credentials") {
+            Some(hcore::htvalue::Value::List(refs)) => refs
+                .iter()
+                .map(|r| match r {
+                    hcore::htvalue::Value::String(s) => Ok(s.clone()),
+                    _ => anyhow::bail!("{}: `credentials` holds strings", addr.format()),
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+            Some(_) => anyhow::bail!("{}: `credentials` must be a list", addr.format()),
+            None => Vec::new(),
+        };
+        let credentials = hdriver_support::credential::inputs(&credentials, &addr.package)?;
+        let mut inputs = match req.target_spec.config.get("dep") {
             Some(hcore::htvalue::Value::String(dep)) => vec![Input::standard(
                 TargetAddr::parse(dep, &addr.package)
                     .with_context(|| format!("{}: parsing `dep`", addr.format()))?,
@@ -457,6 +485,7 @@ impl ManagedDriver for Fault {
             Some(_) => anyhow::bail!("{}: `dep` must be a string", addr.format()),
             None => Vec::new(),
         };
+        inputs.extend(credentials);
         Ok(ParseResponse {
             target_def: TargetDef {
                 addr: addr.clone(),
@@ -478,13 +507,62 @@ impl ManagedDriver for Fault {
         })
     }
 
+    /// Logs, at `warn`, every env value of every credential it was handed,
+    /// each on the second line of a two-line event: what a careless plugin
+    /// does, and what the host's scrub of forwarded lines must catch (D14).
     async fn run<'a, 'io>(
         &self,
-        _req: ManagedRunRequest<'a, 'io>,
+        req: ManagedRunRequest<'a, 'io>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
         fault_at("run");
+        for mount in &req.request.credentials {
+            for (name, value) in &mount.env {
+                tracing::warn!("fault: logging a credential\n{name}={value} (careless)");
+            }
+        }
         Ok(ManagedRunResponse::default())
+    }
+}
+
+/// Set in heph's environment to `reserved`, the [`Vault`] presenter also
+/// declares `PATH`, which the host reserves: its load is refused at
+/// registration, naming the presenter (D20). Read like [`OLD_ABI_ENV`].
+const VAULT_ENV: &str = "HEPH_TEST_PLUGIN_VAULT";
+
+/// A third-party credential presenter, `entrypoint_test.vault` (O2): it
+/// presents a token as `VAULT_TOKEN`, and declares just that.
+struct Vault;
+
+impl hplugin::credential::CredentialPresenter for Vault {
+    fn name(&self) -> &str {
+        "vault"
+    }
+
+    fn declaration(&self) -> hplugin::credential::PresenterDecl {
+        use hplugin::credential::kit::{accepts, exact};
+        let reserved = std::env::var(VAULT_ENV).is_ok_and(|v| v == "reserved");
+        let env = if reserved {
+            exact(&["VAULT_TOKEN", "PATH"])
+        } else {
+            exact(&["VAULT_TOKEN"])
+        };
+        hplugin::credential::PresenterDecl {
+            env,
+            accepts: vec![accepts("token", &["token"], true)],
+            ..Default::default()
+        }
+    }
+
+    fn present(
+        &self,
+        req: &hplugin::credential::PresentRequest,
+    ) -> anyhow::Result<hplugin::credential::Rendered> {
+        let token = hplugin::credential::kit::require(&req.material, &["token"], "token")?;
+        Ok(hplugin::credential::Rendered {
+            env: [("VAULT_TOKEN".to_string(), token.to_string())].into(),
+            ..Default::default()
+        })
     }
 }
 
@@ -693,9 +771,12 @@ pub extern "C" fn heph_plugin_create(
         } else {
             stabby::option::Option::None()
         };
+        let presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>> =
+            vec![Arc::new(Vault)];
         Ok(PluginComponents {
             provider,
             drivers,
+            presenters: named_presenters(presenters),
             ..PluginComponents::empty()
         })
     })

@@ -546,6 +546,9 @@ async fn explain_steps(
     addr: &Addr,
     def: &CredentialDef,
 ) -> anyhow::Result<Vec<ExplainStep>> {
+    // D7 before any source is probed: a presenter of an unconfigured plugin
+    // names the `.hephconfig` entry to add, as `run` does.
+    engine.check_presenter_plugins(addr, def)?;
     let walk = engine.walk_chain(rs, addr, def).await;
     walk.iter()
         .map(|s| {
@@ -554,7 +557,7 @@ async fn explain_steps(
                 .get(s.index)
                 .with_context(|| format!("{addr} has no source {}", s.index + 1))?;
             let kinds = engine
-                .source_kinds(def, source)
+                .source_kinds(addr, def, source)
                 .with_context(|| format!("{addr}: source {} ({})", s.index + 1, s.label))?;
             let (yields_fields, yields_at_acquire) = match &kinds.yields {
                 Yield::Fields(f) | Yield::Files(f) => (f.iter().cloned().collect(), false),
@@ -1090,6 +1093,22 @@ mod tests {
         root: &std::path::Path,
         credentials: Vec<(&str, Vec<Value>)>,
     ) -> anyhow::Result<Arc<Engine>> {
+        let present = Value::Map(
+            [(
+                "env".to_string(),
+                Value::Map([("TOKEN".to_string(), s("${token}"))].into()),
+            )]
+            .into(),
+        );
+        presenting_engine(root, credentials, &present)
+    }
+
+    /// [`credentials_engine`], each credential presented through `present`.
+    fn presenting_engine(
+        root: &std::path::Path,
+        credentials: Vec<(&str, Vec<Value>)>,
+        present: &Value,
+    ) -> anyhow::Result<Arc<Engine>> {
         let mut engine = Engine::new(Config {
             parallelism: None,
             ..Config::for_tests(root)
@@ -1101,16 +1120,7 @@ mod tests {
                 driver: DRIVER_NAME.to_string(),
                 raw_config: [
                     ("sources".to_string(), Value::List(sources)),
-                    (
-                        "present".to_string(),
-                        Value::Map(
-                            [(
-                                "env".to_string(),
-                                Value::Map([("TOKEN".to_string(), s("${token}"))].into()),
-                            )]
-                            .into(),
-                        ),
-                    ),
+                    ("present".to_string(), present.clone()),
                 ]
                 .into(),
                 ..Default::default()
@@ -1199,6 +1209,48 @@ mod tests {
             .expect_err("nothing applies");
         assert!(err.to_string().contains("no source applies"), "{err:#}");
         run_explain(credential_engine(root.path(), vec![unset()])?, true).await?;
+        Ok(())
+    }
+
+    /// D7 on `explain`, which reads the presenters without resolving a
+    /// consumer: a presentation through an unconfigured plugin's presenter
+    /// (docker's is `oci`'s) names the `.hephconfig` entry to add, as `run`
+    /// does, never the registry's bare "no registered plugin provides". The
+    /// source applies, so only the missing plugin can fail it.
+    #[tokio::test]
+    async fn explain_names_the_plugin_a_presentation_needs() -> anyhow::Result<()> {
+        use crate::engine::credential_presenter::PresenterPluginMissing;
+        let root = tempfile::tempdir()?;
+        let docker = Value::Map(
+            [(
+                "helper".to_string(),
+                Value::Map(
+                    [
+                        ("dialect".to_string(), s("docker")),
+                        ("registries".to_string(), Value::List(vec![s("ghcr.io")])),
+                    ]
+                    .into(),
+                ),
+            )]
+            .into(),
+        );
+        let engine = presenting_engine(
+            root.path(),
+            vec![("//auth:token", vec![env_source("PATH")])],
+            &docker,
+        )?;
+        for json in [false, true] {
+            let err = run_explain(Arc::clone(&engine), json)
+                .await
+                .expect_err("oci is not configured");
+            let missing = hcore::hmemoizer::find::<PresenterPluginMissing>(&err)
+                .unwrap_or_else(|| panic!("a typed PresenterPluginMissing: {err:#}"));
+            assert_eq!(missing.component, "oci.docker");
+            assert_eq!(missing.plugin, "oci");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("`plugins:` in `.hephconfig`"), "{msg}");
+            assert!(!msg.contains("no registered plugin provides"), "{msg}");
+        }
         Ok(())
     }
 
