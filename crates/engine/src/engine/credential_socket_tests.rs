@@ -1,0 +1,429 @@
+//! The helper socket against a fake host (D6, D26): who may ask, what it
+//! answers with, and that it is gone when its run is.
+
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Answers `answer:<token field>`; a refresh mints `fresh`, optionally waiting
+/// for the test to let it finish.
+#[derive(Default)]
+struct FakeHost {
+    responded: AtomicUsize,
+    refreshes: AtomicUsize,
+    /// Notified when a refresh starts.
+    refreshing: tokio::sync::Notify,
+    /// When set, a refresh waits for a permit.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+#[async_trait::async_trait]
+impl HelperHost for FakeHost {
+    fn reads_request(&self, component: &str) -> anyhow::Result<bool> {
+        Ok(component == "reads")
+    }
+
+    fn respond(&self, _component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+        self.responded.fetch_add(1, Ordering::SeqCst);
+        let token = req
+            .material
+            .fields
+            .get("token")
+            .cloned()
+            .unwrap_or_default();
+        Ok(format!("answer:{token}:{}", req.stdin).into_bytes())
+    }
+
+    async fn refresh(&self, _credential: &Addr, _source_index: usize) -> anyhow::Result<Material> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        self.refreshing.notify_one();
+        if let Some(gate) = &self.gate {
+            drop(gate.acquire().await?);
+        }
+        Ok(material("fresh", None))
+    }
+}
+
+fn material(token: &str, expires_at: Option<u64>) -> Material {
+    Material {
+        fields: [("token".to_string(), token.to_string())].into(),
+        expires_at,
+        ..Material::default()
+    }
+}
+
+/// Material that lapsed an hour ago.
+fn lapsed(token: &str) -> Material {
+    let past = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        - 3600;
+    material(token, Some(past))
+}
+
+fn acquired(material: Material) -> Acquired {
+    Acquired {
+        material,
+        source: "exec(test)".to_string(),
+        source_index: 0,
+        acquired_at: SystemTime::now() - Duration::from_secs(7200),
+        key: "k".to_string(),
+        from_disk: false,
+    }
+}
+
+fn entry(component: &str, cell: Arc<CredentialCell>, held: Material) -> NewEntry {
+    NewEntry {
+        addr: hmodel::htaddr::parse_addr("//auth:cred").expect("addr"),
+        dialect: "git".to_string(),
+        component: component.to_string(),
+        config: serde_json::Value::Null,
+        cell,
+        acquired: acquired(held),
+    }
+}
+
+/// A root short enough for `sun_path`: the default temp dir on macOS is not.
+fn short_root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("hc")
+        .tempdir_in("/tmp")
+        .expect("tempdir")
+}
+
+/// The socket files in `root`'s private directory.
+fn socket_files(root: &Path) -> Vec<PathBuf> {
+    let dir = root.join(format!("heph-{}", rustix::process::geteuid().as_raw()));
+    std::fs::read_dir(dir)
+        .map(|rd| rd.map(|e| e.expect("entry").path()).collect())
+        .unwrap_or_default()
+}
+
+/// The helper's side, off the runtime, as the helper process runs it.
+async fn ask_off_thread(path: &Path, token: &str, dialect: &str) -> anyhow::Result<String> {
+    let (path, token, dialect) = (path.to_path_buf(), token.to_string(), dialect.to_string());
+    let out = tokio::task::spawn_blocking(move || {
+        ask(&path, &token, &dialect, Some("get"), &b"host=h\n"[..])
+    })
+    .await
+    .expect("join")?;
+    Ok(String::from_utf8(out).expect("utf-8"))
+}
+
+/// Wrong token, another consumer's token and a foreign uid are refused, and
+/// the presenter is never reached: nothing is answered.
+#[tokio::test]
+async fn socket_refuses_a_wrong_token_or_uid() {
+    let root = short_root();
+    let host = Arc::new(FakeHost::default());
+    let a = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind a");
+    let b = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind b");
+    let cell = Arc::new(CredentialCell::default());
+    let token_a = a.add(entry("git", Arc::clone(&cell), material("secret-a", None)));
+    let token_b = b.add(entry("git", cell, material("secret-b", None)));
+
+    for (what, token, dialect, why) in [
+        ("a wrong token", "0".repeat(token_a.len()), "git", "refused"),
+        (
+            "a token of another length",
+            "short".to_string(),
+            "git",
+            "refused",
+        ),
+        (
+            "another consumer's token",
+            token_b.clone(),
+            "git",
+            "refused",
+        ),
+        (
+            "its token in another dialect",
+            token_a.clone(),
+            "docker",
+            "not `docker`",
+        ),
+    ] {
+        let err = ask_off_thread(a.path(), &token, dialect)
+            .await
+            .expect_err(what);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(why), "{what}: {msg}");
+        assert!(!msg.contains("secret"), "{what}: {msg}");
+        assert_eq!(host.responded.load(Ordering::SeqCst), 0, "{what}: {msg}");
+    }
+
+    // The peer's uid is checked before anything is read.
+    let own = rustix::process::geteuid().as_raw();
+    assert!(check_peer(Some(own.wrapping_add(1)), own).is_err());
+    assert!(check_peer(None, own).is_err());
+    assert!(check_peer(Some(own), own).is_ok());
+
+    // Each socket answers its own token.
+    assert_eq!(
+        ask_off_thread(a.path(), &token_a, "git").await.expect("a"),
+        "answer:secret-a:"
+    );
+    assert_eq!(
+        ask_off_thread(b.path(), &token_b, "git").await.expect("b"),
+        "answer:secret-b:"
+    );
+}
+
+/// The run's frame owns the socket: it goes when the run exits, when it is
+/// cancelled (its task aborted), and when it is abandoned on a timeout.
+#[tokio::test]
+async fn helper_socket_is_unlinked_on_exit_cancel_and_timeout() {
+    let root = short_root();
+    let host: Arc<dyn HelperHost> = Arc::new(FakeHost::default());
+
+    // Exit: the frame returns.
+    let exited = {
+        let socket = HelperSocket::bind(root.path(), Arc::clone(&host)).expect("bind");
+        assert!(socket.path().exists());
+        socket.path().to_path_buf()
+    };
+    assert!(!exited.exists(), "{exited:?} outlived its run");
+
+    // Cancel: the frame's task is aborted while it holds the socket.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let run = tokio::spawn({
+        let (root, host) = (root.path().to_path_buf(), Arc::clone(&host));
+        async move {
+            let socket = HelperSocket::bind(&root, host).expect("bind");
+            drop(tx.send(socket.path().to_path_buf()));
+            std::future::pending::<()>().await;
+            drop(socket);
+        }
+    });
+    let cancelled = rx.await.expect("bound");
+    assert!(cancelled.exists());
+    run.abort();
+    assert!(run.await.expect_err("aborted").is_cancelled());
+    assert!(
+        !cancelled.exists(),
+        "{cancelled:?} outlived its cancelled run"
+    );
+
+    // Timeout: the engine stops polling the frame.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let timed_out = tokio::time::timeout(Duration::from_millis(50), {
+        let (root, host) = (root.path().to_path_buf(), Arc::clone(&host));
+        async move {
+            let socket = HelperSocket::bind(&root, host).expect("bind");
+            drop(tx.send(socket.path().to_path_buf()));
+            std::future::pending::<()>().await;
+            drop(socket);
+        }
+    })
+    .await;
+    assert!(timed_out.is_err());
+    let abandoned = rx.await.expect("bound");
+    assert!(
+        !abandoned.exists(),
+        "{abandoned:?} outlived its timed-out run"
+    );
+    assert!(socket_files(root.path()).is_empty());
+}
+
+/// A file left at the name, by a process that died with this pid, is
+/// replaced rather than failing the bind.
+#[tokio::test]
+async fn a_stale_socket_file_is_replaced() {
+    let root = short_root();
+    let host = Arc::new(FakeHost::default());
+    let dir = root
+        .path()
+        .join(format!("heph-{}", rustix::process::geteuid().as_raw()));
+    std::fs::create_dir(&dir).expect("dir");
+    let leftover_socket = dir.join("stale-socket.sock");
+    // A listener dropped without unlinking leaves its socket file behind.
+    drop(std::os::unix::net::UnixListener::bind(&leftover_socket).expect("bind stale"));
+    let leftover_file = dir.join("stale-file.sock");
+    std::fs::write(&leftover_file, b"x").expect("write stale");
+
+    for stale in [leftover_socket, leftover_file] {
+        assert!(stale.exists());
+        let socket = HelperSocket::bind_at(stale.clone(), Arc::clone(&host) as _)
+            .unwrap_or_else(|e| panic!("{stale:?}: {e:#}"));
+        let token = socket.add(entry("git", Arc::default(), material("m", None)));
+        assert_eq!(
+            ask_off_thread(&stale, &token, "git").await.expect("served"),
+            "answer:m:"
+        );
+    }
+}
+
+/// `$TMPDIR` is never consulted: the socket goes under [`SOCKET_ROOT`], and
+/// the longest name this process can give one fits the smaller `sun_path`
+/// (macOS's 104 bytes) for any uid. A root that would not fit is refused,
+/// naming the limit, never truncated.
+///
+/// [`SOCKET_ROOT`]: hexecrunner::session::SOCKET_ROOT
+#[test]
+fn socket_path_fits_sun_path_with_a_long_tmpdir() {
+    use hexecrunner::session::{SOCKET_ROOT, SUN_PATH_MIN, private_socket_path};
+    let worst_name = socket_name_for(u32::MAX, u64::MAX);
+    let worst = Path::new(SOCKET_ROOT)
+        .join(format!("heph-{}", u32::MAX))
+        .join(&worst_name);
+    assert!(
+        worst.as_os_str().len() < SUN_PATH_MIN,
+        "{worst:?} is {} bytes",
+        worst.as_os_str().len()
+    );
+    let placed = private_socket_path(Path::new(SOCKET_ROOT), &worst_name).expect("placed");
+    assert!(placed.as_os_str().len() <= worst.as_os_str().len());
+
+    let root = short_root();
+    let long_root = root.path().join("t".repeat(SUN_PATH_MIN));
+    let err =
+        HelperSocket::bind(&long_root, Arc::new(FakeHost::default())).expect_err("over sun_path");
+    assert!(format!("{err:#}").contains("104"), "{err:#}");
+    assert!(!long_root.exists(), "nothing is created for a refused root");
+}
+
+/// One socket per credentialed consumer however many credentials it presents,
+/// and at most [`MAX_CONNECTIONS`] connections served at once: the next waits
+/// for a slot rather than costing another descriptor.
+#[tokio::test]
+async fn socket_fds_are_bounded_by_credentialed_consumers() {
+    let root = short_root();
+    let host = Arc::new(FakeHost::default());
+    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
+    let tokens: Vec<String> = (0..3)
+        .map(|i| {
+            socket.add(entry(
+                "git",
+                Arc::default(),
+                material(&format!("m{i}"), None),
+            ))
+        })
+        .collect();
+    let other = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind other");
+    assert_eq!(socket_files(root.path()).len(), 2, "one file per consumer");
+
+    // Fill every slot with a peer that connects and says nothing.
+    let mut idle: Vec<std::os::unix::net::UnixStream> = (0..MAX_CONNECTIONS)
+        .map(|_| std::os::unix::net::UnixStream::connect(socket.path()).expect("connect"))
+        .collect();
+    let path = socket.path().to_path_buf();
+    let token = tokens[2].clone();
+    let mut waiting = tokio::spawn(async move { ask_off_thread(&path, &token, "git").await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
+            .await
+            .is_err(),
+        "connection {} was served with every slot taken",
+        MAX_CONNECTIONS + 1
+    );
+    // Another consumer's socket is not starved by this one.
+    let token = other.add(entry("git", Arc::default(), material("o", None)));
+    assert_eq!(
+        ask_off_thread(other.path(), &token, "git")
+            .await
+            .expect("other"),
+        "answer:o:"
+    );
+
+    // A slot frees, and the waiting helper is served.
+    drop(idle.pop());
+    let answered = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("served once a slot freed")
+        .expect("join")
+        .expect("answered");
+    assert_eq!(answered, "answer:m2:");
+}
+
+/// A frame fetching the credential holds its fetch lock for as long as the
+/// walk takes; a running target's helper is still answered from what is valid,
+/// without waiting on it and without a refresh.
+#[tokio::test]
+async fn valid_material_is_served_while_a_fetch_runs() {
+    let root = short_root();
+    let host = Arc::new(FakeHost::default());
+    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
+
+    // What was presented is still valid.
+    let cell = Arc::new(CredentialCell::default());
+    let presented = socket.add(entry("git", Arc::clone(&cell), material("presented", None)));
+    // What was presented lapsed, but another frame stored fresh material.
+    let stored_cell = Arc::new(CredentialCell::default());
+    stored_cell.store(acquired(material("stored", None)));
+    let stored = socket.add(entry("git", Arc::clone(&stored_cell), lapsed("old")));
+
+    let _fetching = cell.lock_fetch().await;
+    let _fetching_too = stored_cell.lock_fetch().await;
+    let answers = tokio::time::timeout(Duration::from_secs(5), async {
+        (
+            ask_off_thread(socket.path(), &presented, "git").await,
+            ask_off_thread(socket.path(), &stored, "git").await,
+        )
+    })
+    .await
+    .expect("served without waiting on the fetch");
+    assert_eq!(answers.0.expect("presented"), "answer:presented:");
+    assert_eq!(answers.1.expect("stored"), "answer:stored:");
+    assert_eq!(host.refreshes.load(Ordering::SeqCst), 0);
+}
+
+/// The presenter that reads a request gets the calling tool's stdin.
+#[tokio::test]
+async fn the_request_body_reaches_the_presenter() {
+    let root = short_root();
+    let socket = HelperSocket::bind(root.path(), Arc::new(FakeHost::default())).expect("bind");
+    let token = socket.add(entry("reads", Arc::default(), material("m", None)));
+    assert_eq!(
+        ask_off_thread(socket.path(), &token, "git")
+            .await
+            .expect("served"),
+        "answer:m:host=h\n"
+    );
+}
+
+/// Lapsed material is refreshed once, from the chosen source, and the refresh
+/// serves later requests.
+#[tokio::test]
+async fn lapsed_material_is_refreshed_once() {
+    let root = short_root();
+    let host = Arc::new(FakeHost::default());
+    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
+    let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+    for _ in 0..2 {
+        assert_eq!(
+            ask_off_thread(socket.path(), &token, "git")
+                .await
+                .expect("served"),
+            "answer:fresh:"
+        );
+    }
+    assert_eq!(host.refreshes.load(Ordering::SeqCst), 1);
+}
+
+/// The run ends while a helper waits on a refresh: the helper fails, naming
+/// why, rather than answering nothing.
+#[tokio::test]
+async fn a_helper_whose_socket_closes_mid_request_fails_loudly() {
+    let root = short_root();
+    let host = Arc::new(FakeHost {
+        gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+        ..FakeHost::default()
+    });
+    let socket = HelperSocket::bind(root.path(), Arc::clone(&host) as _).expect("bind");
+    let token = socket.add(entry("git", Arc::default(), lapsed("old")));
+    let path = socket.path().to_path_buf();
+    let waiting = tokio::spawn(async move { ask_off_thread(&path, &token, "git").await });
+    host.refreshing.notified().await;
+
+    drop(socket);
+    let err = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the helper returns once its socket closes")
+        .expect("join")
+        .expect_err("nothing to answer with");
+    assert!(
+        format!("{err:#}").contains("closed without answering"),
+        "{err:#}"
+    );
+    assert_eq!(host.responded.load(Ordering::SeqCst), 0);
+}

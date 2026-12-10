@@ -7,9 +7,12 @@
 //!
 //! Each hat is a **third-party grammar heph must produce byte-exactly**, and a
 //! wrong field name is a silent failure inside somebody else's SDK. The grammars
-//! are the auth plugin's presenters (`hbuiltins::plugincredential::presenters`),
-//! each with a pinned conformance test there; this command only finds the
-//! presenter the dialect names and hands it the request.
+//! are presenters, each with a pinned conformance test in its plugin; the answer
+//! is rendered by the main heph process that ran the target, which holds the
+//! material (D6). This process is a thin client: it forwards the calling tool's
+//! operation and stdin to the run's helper socket and passes the answer through
+//! to stdout, byte for byte. It loads no engine, no plugin and no workspace, and
+//! holds no material.
 //!
 //! # Why it is parsed before the argument parser
 //!
@@ -20,49 +23,57 @@
 
 use anyhow::Context as _;
 use std::io::Write as _;
+use std::path::PathBuf;
 
 /// A parsed `__auth-helper` invocation.
 pub struct Invocation {
     pub dialect: String,
-    /// The pin the host wrote beside the presented files. It carries the material,
-    /// the workspace, and which source the host chose.
-    pub pin: std::path::PathBuf,
+    /// `--socket`: the run's helper socket.
+    pub socket: Option<PathBuf>,
+    /// `--token`: which of that run's credentials this helper asks for.
+    pub token: Option<String>,
+    /// `--pin`: what an older heph wrote. Recognized only to be refused.
+    pub pin: Option<PathBuf>,
     /// Whatever the calling tool appended — `get`, `store`, `erase`.
     pub operation: Option<String>,
 }
 
-/// Recognize `heph __auth-helper <dialect> --pin <path> [op]`.
+/// Recognize `heph __auth-helper <dialect> --socket <path> --token <t> [op]`.
 ///
 /// A pure prefix match on `args_os`, like the exec-runner subcommands: nothing
 /// here may pull in logging, a runtime, clap or the TUI, because this process is
 /// a callback inside somebody else's tool and must stay small and predictable.
+/// Whether the flags make sense is [`run`]'s to say, on stderr.
 pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Invocation> {
     let mut it = args.into_iter().skip(1);
     if it.next()?.to_str()? != crate::engine::credential::AUTH_HELPER_SUBCOMMAND {
         return None;
     }
     let dialect = it.next()?.to_str()?.to_string();
-    let mut pin = None;
-    let mut operation = None;
+    let mut inv = Invocation {
+        dialect,
+        socket: None,
+        token: None,
+        pin: None,
+        operation: None,
+    };
     while let Some(a) = it.next() {
         match a.to_str() {
-            Some("--pin") => pin = it.next().map(std::path::PathBuf::from),
-            Some(other) if !other.starts_with("--") => operation = Some(other.to_string()),
+            Some("--socket") => inv.socket = it.next().map(PathBuf::from),
+            Some("--token") => inv.token = it.next().and_then(|t| t.into_string().ok()),
+            Some("--pin") => inv.pin = it.next().map(PathBuf::from),
+            Some(other) if !other.starts_with("--") => inv.operation = Some(other.to_string()),
             _ => {}
         }
     }
-    Some(Invocation {
-        dialect,
-        pin: pin?,
-        operation,
-    })
+    Some(inv)
 }
 
 /// Answer the calling tool, then exit.
 ///
 /// Never returns: a helper process does one thing.
 pub fn run(inv: Invocation) -> ! {
-    let written = answer(&inv).and_then(|out| {
+    let written = answer(&inv, std::io::stdin().lock()).and_then(|out| {
         let mut stdout = std::io::stdout().lock();
         stdout
             .write_all(&out)
@@ -82,118 +93,77 @@ pub fn run(inv: Invocation) -> ! {
     std::process::exit(code)
 }
 
-fn answer(inv: &Invocation) -> anyhow::Result<Vec<u8>> {
+/// The socket and token to ask, or why this invocation names none. Never an
+/// empty success: a calling tool reads an empty stdout as "no credential".
+fn target(inv: &Invocation) -> anyhow::Result<(&std::path::Path, &str)> {
+    match (&inv.socket, &inv.pin) {
+        (Some(_), Some(_)) => anyhow::bail!("--pin and --socket are mutually exclusive"),
+        (None, Some(_)) => anyhow::bail!(
+            "--pin is no longer answered: this heph serves credential helpers through the run's \
+             --socket, and the config naming a pin was written by an older heph. Run the target \
+             again"
+        ),
+        (None, None) => anyhow::bail!(
+            "missing --socket: a credential helper is only ever invoked from a config heph wrote \
+             for a running target"
+        ),
+        (Some(socket), None) => {
+            let token = inv
+                .token
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing --token beside --socket"))?;
+            Ok((socket, token))
+        }
+    }
+}
+
+fn answer(inv: &Invocation, stdin: impl std::io::Read) -> anyhow::Result<Vec<u8>> {
+    let (socket, token) = target(inv)?;
     // `store` and `erase` are the write half of the Docker and git protocols.
     // heph's credential store is not a place a tool may write to — the material
     // comes from a declared chain, and accepting a write would let a tool
     // silently substitute an identity — so they succeed and do nothing, which is
-    // what the protocols specify for a read-only helper.
+    // what the protocols specify for a read-only helper. The request is drained
+    // so the calling tool never sees a broken pipe.
     if matches!(inv.operation.as_deref(), Some("store" | "erase")) {
+        std::io::copy(&mut stdin.take(1 << 20), &mut std::io::sink())
+            .context("drain the calling tool's request")?;
         return Ok(Vec::new());
     }
-
-    let mut pin = read_pin(inv)?;
-    // Temporary, removed by the socket slice: config only under the pin's own dialect, so
-    // bin-e2e `auth_helper_bytes_unchanged` (docker asked with a git pin) keeps its bytes.
-    let config = pin
-        .config
-        .take()
-        .filter(|_| pin.dialect.as_deref() == Some(inv.dialect.as_str()));
-    let material = material_for(pin)?;
-
-    let (decl, presenter) = hbuiltins::plugincredential::presenters::presenter(&inv.dialect)
-        .map(|p| (p.declaration(), p))
-        .filter(|(decl, _)| decl.responds)
-        .ok_or_else(|| anyhow::anyhow!("unknown credential helper dialect {:?}", inv.dialect))?;
-    let stdin = if decl.reads_request {
-        hplugin::credential::read_request(std::io::stdin().lock())?
-    } else {
-        String::new()
-    };
-    let req = hplugin::credential::RespondRequest {
-        operation: inv.operation.clone(),
+    crate::engine::credential_socket::ask(
+        socket,
+        token,
+        &inv.dialect,
+        inv.operation.as_deref(),
         stdin,
-        material,
-        config,
-    };
-    hplugin::credential::guarded(&format!("auth.{}", inv.dialect), || presenter.respond(&req))
-}
-
-/// The pin the host wrote beside the presented files.
-fn read_pin(inv: &Invocation) -> anyhow::Result<crate::engine::credential::HelperPin> {
-    let raw = std::fs::read(&inv.pin).with_context(|| {
-        format!(
-            "read the credential pin at {} — a helper is only ever invoked from a config heph \
-             wrote, and that file lives inside the run's sandbox, so this usually means the run \
-             has already finished",
-            inv.pin.display()
-        )
-    })?;
-    serde_json::from_slice(&raw).context("parse the credential pin")
-}
-
-/// The material to answer with.
-///
-/// **The common path reads the pin and stops.** No engine, no workspace parse, no
-/// probe, and — critically — no dependence on this process's environment, which
-/// is the target's sandbox rather than the host's. A tool re-invokes its helper
-/// on every refresh, every fetch, every registry operation; each of those has to
-/// be a file read.
-///
-/// Only when the pinned material has actually lapsed does this reach for the
-/// engine, and then it re-acquires from **the source the host chose** and no
-/// other — see `Engine::refresh_credential_source`.
-fn material_for(
-    pin: crate::engine::credential::HelperPin,
-) -> anyhow::Result<crate::engine::Material> {
-    let acquired_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(pin.acquired_at);
-    if pin
-        .material
-        .usable_at(std::time::SystemTime::now(), acquired_at)
-    {
-        return Ok(pin.material);
-    }
-
-    // The sandbox has its own cwd, so the workspace is named by the pin.
-    std::env::set_current_dir(&pin.root)
-        .with_context(|| format!("enter workspace {}", pin.root.display()))?;
-    crate::commands::bootstrap::block_on(refresh(&pin))?
-}
-
-async fn refresh(
-    pin: &crate::engine::credential::HelperPin,
-) -> anyhow::Result<crate::engine::Material> {
-    // A helper runs before any command line is parsed (`main` dispatches it
-    // first), so it has no `-j`/`--resource` to give the engine, and runs no
-    // target, so a bad `HEPH_RESOURCE_<NAME>` is ignored rather than fatal.
-    let (engine, _shutdown) = crate::commands::bootstrap::new_helper_engine()?;
-    let rs = engine.new_state();
-    let addr = hmodel::htaddr::parse_addr(&pin.addr)?;
-    engine
-        .refresh_credential_source(&rs, &addr, pin.source_index)
-        .await
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn parsed(argv: &[&str]) -> Invocation {
+        parse(argv.iter().map(std::ffi::OsString::from)).expect("parsed")
+    }
+
     #[test]
     fn the_helper_is_recognized_before_the_argument_parser() {
-        let inv = parse(
-            [
-                "heph",
-                "__auth-helper",
-                "aws",
-                "--pin",
-                "/s/.heph/auth/a/pin.json",
-            ]
-            .into_iter()
-            .map(std::ffi::OsString::from),
-        )
-        .expect("parsed");
+        let inv = parsed(&[
+            "heph",
+            "__auth-helper",
+            "aws",
+            "--socket",
+            "/tmp/heph-501/cred-1-0.sock",
+            "--token",
+            "abc",
+        ]);
         assert_eq!(inv.dialect, "aws");
-        assert_eq!(inv.pin, std::path::Path::new("/s/.heph/auth/a/pin.json"));
+        assert_eq!(
+            inv.socket.as_deref(),
+            Some(std::path::Path::new("/tmp/heph-501/cred-1-0.sock"))
+        );
+        assert_eq!(inv.token.as_deref(), Some("abc"));
         assert_eq!(inv.operation, None);
         // An ordinary command is not one.
         assert!(
@@ -208,13 +178,50 @@ mod tests {
 
     #[test]
     fn a_trailing_operation_from_the_calling_tool_is_captured() {
-        let inv = parse(
-            ["heph", "__auth-helper", "docker", "--pin", "/p", "get"]
-                .into_iter()
-                .map(std::ffi::OsString::from),
-        )
-        .expect("parsed");
+        let inv = parsed(&[
+            "heph",
+            "__auth-helper",
+            "docker",
+            "--socket",
+            "/s",
+            "--token",
+            "t",
+            "get",
+        ]);
         assert_eq!(inv.operation.as_deref(), Some("get"));
+    }
+
+    /// D26: `--pin` and `--socket` together, `--pin` alone (an older heph's
+    /// config) and neither are each refused with a message, never answered
+    /// with an empty success.
+    #[test]
+    fn pin_and_socket_are_mutually_exclusive() {
+        let both = parsed(&[
+            "heph",
+            "__auth-helper",
+            "git",
+            "--socket",
+            "/s",
+            "--token",
+            "t",
+            "--pin",
+            "/p",
+            "get",
+        ]);
+        let err = answer(&both, std::io::empty()).expect_err("both refused");
+        assert!(format!("{err:#}").contains("mutually exclusive"), "{err:#}");
+
+        let pin = parsed(&["heph", "__auth-helper", "git", "--pin", "/p", "get"]);
+        let err = answer(&pin, std::io::empty()).expect_err("a pin refused");
+        assert!(format!("{err:#}").contains("--socket"), "{err:#}");
+
+        let neither = parsed(&["heph", "__auth-helper", "git", "get"]);
+        let err = answer(&neither, std::io::empty()).expect_err("neither refused");
+        assert!(format!("{err:#}").contains("missing --socket"), "{err:#}");
+
+        let no_token = parsed(&["heph", "__auth-helper", "git", "--socket", "/s", "get"]);
+        let err = answer(&no_token, std::io::empty()).expect_err("no token refused");
+        assert!(format!("{err:#}").contains("--token"), "{err:#}");
     }
 
     /// A tool asking heph to *write* a credential must not be able to substitute
@@ -222,14 +229,39 @@ mod tests {
     #[test]
     fn store_and_erase_succeed_and_change_nothing() {
         for op in ["store", "erase"] {
-            let inv = Invocation {
-                dialect: "git".to_string(),
-                pin: std::path::PathBuf::from("/nonexistent"),
-                operation: Some(op.to_string()),
-            };
-            // Returns before touching the pin, which is why a bogus path is
-            // harmless here.
-            assert!(answer(&inv).expect("no-op").is_empty());
+            let inv = parsed(&[
+                "heph",
+                "__auth-helper",
+                "git",
+                "--socket",
+                "/nonexistent.sock",
+                "--token",
+                "t",
+                op,
+            ]);
+            // Returns before reaching the socket, which is why a bogus path is
+            // harmless here; the request is drained.
+            let out = answer(&inv, &b"protocol=https\nhost=h\n\n"[..]).expect("no-op");
+            assert!(out.is_empty());
         }
+    }
+
+    /// D26: a helper whose run has ended fails on stderr, naming why, with
+    /// nothing on stdout.
+    #[test]
+    fn a_helper_whose_socket_closed_fails_loudly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inv = parsed(&[
+            "heph",
+            "__auth-helper",
+            "git",
+            "--socket",
+            &dir.path().join("gone.sock").to_string_lossy(),
+            "--token",
+            "t",
+            "get",
+        ]);
+        let err = answer(&inv, std::io::empty()).expect_err("no socket");
+        assert!(format!("{err:#}").contains("has finished"), "{err:#}");
     }
 }
