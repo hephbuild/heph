@@ -178,6 +178,21 @@ impl LocalCache for LocalCacheSpill {
         Ok(true)
     }
 
+    /// A manifest, the only entry a write time is read for, goes to the
+    /// primary unstamped; any other blob is written as [`writer`](Self::writer)
+    /// would.
+    fn mirror_writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
+        if Self::is_manifest(name) {
+            return Ok(self.primary.entry_writer_unstamped(addr, hashin, name)?);
+        }
+        self.writer(addr, hashin, name)
+    }
+
+    /// From the primary, where every manifest lives.
+    fn written_at(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Option<i64>> {
+        self.primary.written_at(addr, hashin, name)
+    }
+
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
         Ok(self.primary.exists(addr, hashin, name)? || self.blobs.exists(addr, hashin, name)?)
     }

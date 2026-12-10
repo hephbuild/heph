@@ -280,6 +280,32 @@ pub trait LocalCache: Send + Sync {
     fn reader(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<SizedReader>;
     fn writer(&self, addr: &Addr, hashin: &str, name: &str)
     -> anyhow::Result<Box<dyn EntryWriter>>;
+    /// [`writer`](Self::writer) for an entry this heph did not build — a
+    /// manifest mirrored from a remote cache. It records no write time, so
+    /// [`written_at`](Self::written_at) answers `None` for it and a
+    /// `max_age_local` target treats it as expired (D27).
+    ///
+    /// The default is [`writer`](Self::writer), right for a backend that
+    /// records no write time at all. A decorator forwards it.
+    fn mirror_writer(
+        &self,
+        addr: &Addr,
+        hashin: &str,
+        name: &str,
+    ) -> anyhow::Result<Box<dyn EntryWriter>> {
+        self.writer(addr, hashin, name)
+    }
+    /// When this heph wrote the entry, as unix milliseconds, once any queued
+    /// write of it has landed: what `max_age_local` measures an entry's age
+    /// from. `None` when the entry has no write time (an older heph or a
+    /// remote fill wrote it) or is absent.
+    ///
+    /// The default is `None` — expired, the safe direction for a backend that
+    /// records no write time. A decorator forwards it to the layer that holds
+    /// manifests.
+    fn written_at(&self, _addr: &Addr, _hashin: &str, _name: &str) -> anyhow::Result<Option<i64>> {
+        Ok(None)
+    }
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool>;
     /// [`exists`](Self::exists), minus the wait on the backend's write-behind
     /// queue — it reports the queue instead of blocking on it, so it is safe to
@@ -452,6 +478,14 @@ pub(crate) const MANIFEST_CURRENT: &str = MANIFEST_V3;
 
 /// Every manifest name a revision can have, newest first: the read order.
 pub(crate) const MANIFESTS: [&str; 3] = [MANIFEST_V3, MANIFEST_V2, MANIFEST_V1];
+
+/// What [`Engine::probe_manifest_blocking`] needs to age an entry: the
+/// target's `max_age_local`, and the root request's start it is measured to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MaxAgeProbe {
+    pub max_age: hplugin::driver::MaxAgeLocal,
+    pub request_start_ms: i64,
+}
 
 /// The durable cache's sqlite database under a heph `home`.
 pub(crate) fn cache_db_path(home: &std::path::Path) -> std::path::PathBuf {
@@ -1348,23 +1382,54 @@ impl Engine {
         hcore::blocking::run(move || Self::read_manifest_from(&local_cache, &addr, &hashin)).await
     }
 
-    /// [`read_manifest_blocking`](Self::read_manifest_blocking), plus whether
-    /// every host path the manifest declares still exists, in the same
-    /// blocking job (I4): the read that decides a local hit. An empty list
-    /// costs nothing past the read.
+    /// [`read_manifest_blocking`](Self::read_manifest_blocking), plus why the
+    /// entry may not be served, in the same blocking job (I4): the read that
+    /// decides a local hit. A host path it declares is gone; or, for a target
+    /// with `max_age`, the manifest's `written_at` is too old for it (D27). An
+    /// empty host-path list and no max age cost nothing past the read.
     pub(crate) async fn probe_manifest_blocking(
         &self,
         addr: &Addr,
         hashin: &str,
-    ) -> anyhow::Result<Option<(Manifest, crate::engine::host_paths::Liveness)>> {
+        max_age: Option<MaxAgeProbe>,
+    ) -> anyhow::Result<Option<(Manifest, Option<crate::engine::result::StaleReason>)>> {
+        use crate::engine::host_paths::Liveness;
+        use crate::engine::result::StaleReason;
         let (local_cache, addr, hashin) =
             (self.local_cache.clone(), addr.clone(), hashin.to_string());
+        let clock = self.wall_clock.clone();
         hcore::blocking::run(move || {
-            let Some(manifest) = Self::read_manifest_from(&local_cache, &addr, &hashin)? else {
+            let Some((name, manifest)) = Self::read_newest_manifest(&local_cache, &addr, &hashin)?
+            else {
                 return Ok(None);
             };
-            let live = crate::engine::host_paths::liveness(&addr, &manifest.host_paths)?;
-            Ok(Some((manifest, live)))
+            if let Liveness::Stale { path } =
+                crate::engine::host_paths::liveness(&addr, &manifest.host_paths)?
+            {
+                return Ok(Some((manifest, Some(StaleReason::HostPathGone { path }))));
+            }
+            // Only a target with a max age pays the lookup.
+            if let Some(MaxAgeProbe {
+                max_age,
+                request_start_ms,
+            }) = max_age
+            {
+                let written_at = local_cache
+                    .written_at(&addr, &hashin, name)
+                    .with_context(|| format!("reading when {addr}'s cache entry was written"))?;
+                if let Err(expired) = crate::engine::max_age_local::check(
+                    written_at,
+                    request_start_ms,
+                    clock.now_ms(),
+                    max_age,
+                ) {
+                    return Ok(Some((
+                        manifest,
+                        Some(StaleReason::MaxAgeLocal { expired, max_age }),
+                    )));
+                }
+            }
+            Ok(Some((manifest, None)))
         })
         .await
     }

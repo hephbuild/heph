@@ -203,6 +203,10 @@ impl LocalCache for ForwardingCache {
         })
     }
 
+    fn written_at(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<Option<i64>> {
+        self.inner.written_at(addr, hashin, name)
+    }
+
     fn exists(&self, addr: &Addr, hashin: &str, name: &str) -> anyhow::Result<bool> {
         (self.on_exists)(addr, hashin, name);
         self.inner.exists(addr, hashin, name)
