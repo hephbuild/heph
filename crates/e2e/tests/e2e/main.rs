@@ -39,6 +39,7 @@ mod credential_helper_type;
 mod credential_kinds;
 mod credential_presenter;
 mod credential_refresh;
+mod credential_secret_output;
 mod credential_store_sweep;
 mod credential_tools;
 mod credential_walk;

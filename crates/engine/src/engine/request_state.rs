@@ -1605,6 +1605,12 @@ impl RequestState {
         scrubs.all = None;
     }
 
+    /// Every value any target of this request was handed to scrub
+    /// ([`RequestStateData::scrub_all`]).
+    pub(crate) fn scrub_all(&self) -> Arc<crate::engine::failure_record::Scrub> {
+        self.data.scrub_all()
+    }
+
     /// Every value `addrs` were handed to scrub, together: what a failure
     /// recorded against one of them and entered through another is
     /// scrubbed of. Empty when none has any.
@@ -2384,18 +2390,23 @@ impl RequestStateData {
     /// `events.ndjson`, the session store and hook plugins, so none carries
     /// a text this has not seen. Called on the failure path only.
     pub(crate) fn scrub_event_text(&self, text: &str) -> String {
-        let all = {
-            let scrubs = &mut *self.scrubs.lock();
-            let by_addr = &scrubs.by_addr;
-            Arc::clone(scrubs.all.get_or_insert_with(|| {
-                let mut all = crate::engine::failure_record::Scrub::default();
-                for s in by_addr.values() {
-                    all.extend_from(s);
-                }
-                Arc::new(all)
-            }))
-        };
-        crate::engine::failure_record::scrub_line(text, &all)
+        crate::engine::failure_record::scrub_line(text, &self.scrub_all())
+    }
+
+    /// Every value any target of this request was handed to scrub,
+    /// together: what [`scrub_event_text`](Self::scrub_event_text) scrubs
+    /// with, and what a credential command's stderr is scrubbed of before
+    /// it reaches any sink (D35).
+    pub(crate) fn scrub_all(&self) -> Arc<crate::engine::failure_record::Scrub> {
+        let scrubs = &mut *self.scrubs.lock();
+        let by_addr = &scrubs.by_addr;
+        Arc::clone(scrubs.all.get_or_insert_with(|| {
+            let mut all = crate::engine::failure_record::Scrub::default();
+            for s in by_addr.values() {
+                all.extend_from(s);
+            }
+            Arc::new(all)
+        }))
     }
 
     /// Fan a fully-built event out to every registered hook and the event
