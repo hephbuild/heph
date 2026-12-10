@@ -218,6 +218,23 @@ func TestStaticcheckIsEveryHonnefFamily(t *testing.T) {
 	}
 }
 
+// golangci's `standard` group is errcheck, govet, ineffassign, staticcheck and
+// unused; of those heph-govet runs govet and staticcheck, so both are on.
+func TestDefaultStandardRunsStaticcheck(t *testing.T) {
+	var cfg golangciConfig
+	_, linterOf, _, err := selectAnalyzers(cfg, registry(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, l := range linterOf {
+		seen[l] = true
+	}
+	if !seen["govet"] || !seen["staticcheck"] || len(seen) != 2 {
+		t.Fatalf("standard = govet + staticcheck, got %v", seen)
+	}
+}
+
 // `default: all` must not add the v1 aliases back: their own default `checks`
 // would re-enable what `settings.staticcheck.checks` disabled.
 func TestDefaultAllLeavesOutV1Aliases(t *testing.T) {

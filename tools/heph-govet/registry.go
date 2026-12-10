@@ -116,8 +116,10 @@ func honnefAnalyzers(in []*lint.Analyzer) []*analysis.Analyzer {
 	return out
 }
 
-// defaultStandard is golangci-lint's `default: standard` linter group.
-var defaultStandard = []string{"govet"}
+// defaultStandard is golangci-lint's `default: standard` linter group, less the
+// members heph-govet does not run: upstream's group is errcheck, govet,
+// ineffassign, staticcheck and unused.
+var defaultStandard = []string{"govet", "staticcheck"}
 
 // defaultAll is every linter known to this binary, less the v1 aliases.
 func defaultAll(r map[string][]*analysis.Analyzer) []string {
