@@ -19,40 +19,139 @@ func names(as []*analysis.Analyzer) map[string]bool {
 	return m
 }
 
-// The contract behind govetAll: everything `go vet` runs is on by default here.
-// This is what drifted — the default set was a hand-written transcription and
-// had fallen six analyzers behind (framepointer, hostport, scannererr,
-// sqlrowserr, stdversion, waitgroup) by the time Go 1.27 landed. Comparing
-// against the upstream suite catches a reversion to a hand-maintained list, and
-// makes an x/tools bump that adds an analyzer arrive already wired.
-func TestGovetDefaultsAreExactlyTheGoVetSuite(t *testing.T) {
-	got := names(resolveGovet(govetSettings{}))
+func mustGovet(t *testing.T, s govetSettings) []*analysis.Analyzer {
+	t.Helper()
+	as, err := resolveGovet(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return as
+}
+
+func mustRegistry(t *testing.T, cfg golangciConfig) map[string][]*analysis.Analyzer {
+	t.Helper()
+	r, err := registry(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// The contract behind govetAll: everything `go vet` runs is on by default here,
+// plus `inline`, which golangci's govet also runs by default. This is what
+// drifted — the default set was a hand-written transcription and had fallen six
+// analyzers behind (framepointer, hostport, scannererr, sqlrowserr, stdversion,
+// waitgroup) by the time Go 1.27 landed. Comparing against the upstream suite
+// catches a reversion to a hand-maintained list, and makes an x/tools bump that
+// adds an analyzer arrive already wired.
+func TestGovetDefaultsAreTheGoVetSuitePlusInline(t *testing.T) {
+	got := names(mustGovet(t, govetSettings{}))
 	for _, a := range vet.Suite {
 		if !got[a.Name] {
 			t.Errorf("%s is in `go vet`'s suite but off by default here", a.Name)
 		}
 	}
-	if len(got) != len(vet.Suite) {
-		t.Errorf("default set has %d analyzers, `go vet`'s suite has %d: %v", len(got), len(vet.Suite), got)
+	if !got["inline"] {
+		t.Error("inline is on by default in golangci's govet")
+	}
+	if len(got) != len(vet.Suite)+1 {
+		t.Errorf("default set has %d analyzers, want `go vet`'s %d plus inline: %v", len(got), len(vet.Suite), got)
 	}
 }
 
-// govetAll must not list a name twice. resolveGovet keys by name and takes the
-// last entry, so a duplicate is not merely redundant: an off-by-default entry
-// appended after its suite counterpart would turn a `go vet` default off, and
-// nothing else in the suite would notice.
+// Every analyzer golangci's govet can enable, so a config written for golangci
+// that names one selects it here instead of failing.
+func TestGovetKnowsGolangciOptInAnalyzers(t *testing.T) {
+	want := []string{
+		"atomicalign", "deepequalerrors", "fieldalignment", "findcall", "httpmux",
+		"nilness", "reflectvaluecompare", "shadow", "sortslice", "unusedwrite",
+	}
+	off := names(mustGovet(t, govetSettings{}))
+	got := names(mustGovet(t, govetSettings{Enable: want}))
+	for _, n := range want {
+		if off[n] {
+			t.Errorf("%s is opt-in in golangci, but on by default here", n)
+		}
+		if !got[n] {
+			t.Errorf("%s cannot be enabled", n)
+		}
+	}
+}
+
+// A name no analyzer has is a typo or a stale config; running without it
+// silently would lint less than the config asked for.
+// The error names the YAML key, the bad names, every valid name, and why it
+// differs from golangci.
+func TestResolveGovetUnknownNameFails(t *testing.T) {
+	for _, c := range []struct {
+		s    govetSettings
+		want string
+	}{
+		{govetSettings{Enable: []string{"shadw", "assgn"}}, "linters.settings.govet.enable: unknown analyzers assgn, shadw " +
+			"(golangci-lint ignores an unknown name, heph-govet refuses it); the analyzers are: "},
+		{govetSettings{Enable: []string{"shadow"}, Disable: []string{"printff"}}, "linters.settings.govet.disable: unknown analyzers printff "},
+	} {
+		_, err := resolveGovet(c.s)
+		if err == nil || !strings.HasPrefix(err.Error(), c.want) {
+			t.Errorf("%+v: want %q…, got %v", c.s, c.want, err)
+			continue
+		}
+		_, list, _ := strings.Cut(err.Error(), "the analyzers are: ")
+		listed := map[string]bool{}
+		for _, n := range strings.Split(list, ", ") {
+			listed[n] = true
+		}
+		for _, e := range govetAll() {
+			if !listed[e.a.Name] {
+				t.Errorf("valid analyzer %s missing from %q", e.a.Name, list)
+			}
+		}
+	}
+}
+
+// golangci's precedence: under enable-all only `disable` removes; otherwise
+// enable beats disable. And the combinations it refuses are refused here.
+func TestResolveGovetGolangciPrecedence(t *testing.T) {
+	got := names(mustGovet(t, govetSettings{EnableAll: true, Disable: []string{"shadow"}}))
+	if got["shadow"] || !got["nilness"] {
+		t.Fatalf("enable-all minus shadow: %v", got)
+	}
+	got = names(mustGovet(t, govetSettings{Enable: []string{"printf"}, Disable: []string{"printf"}}))
+	if !got["printf"] {
+		t.Fatal("enable wins over disable")
+	}
+	for _, c := range []struct {
+		s    govetSettings
+		want string
+	}{
+		{govetSettings{EnableAll: true, DisableAll: true},
+			"linters.settings.govet.enable-all and linters.settings.govet.disable-all can't be combined"},
+		{govetSettings{EnableAll: true, Enable: []string{"shadow"}},
+			"linters.settings.govet.enable-all and linters.settings.govet.enable can't be combined"},
+		{govetSettings{DisableAll: true, Disable: []string{"printf"}},
+			"linters.settings.govet.disable-all and linters.settings.govet.disable can't be combined"},
+	} {
+		if _, err := resolveGovet(c.s); err == nil || err.Error() != c.want {
+			t.Errorf("%+v: want %q, got %v", c.s, c.want, err)
+		}
+	}
+}
+
+// govetAll must not list a name twice: the analyzer would run twice, or — were
+// the off-by-default entry the one kept — a `go vet` default would turn off,
+// and nothing else in the suite would notice.
 func TestGovetAllHasNoDuplicateNames(t *testing.T) {
 	seen := map[string]bool{}
 	for _, e := range govetAll() {
 		if seen[e.a.Name] {
-			t.Errorf("%s listed twice — the later entry silently wins in resolveGovet", e.a.Name)
+			t.Errorf("%s listed twice", e.a.Name)
 		}
 		seen[e.a.Name] = true
 	}
 }
 
 func TestResolveGovetDefaultExcludesOffByDefault(t *testing.T) {
-	got := names(resolveGovet(govetSettings{}))
+	got := names(mustGovet(t, govetSettings{}))
 	if !got["printf"] {
 		t.Fatal("printf should be on by default")
 	}
@@ -62,7 +161,7 @@ func TestResolveGovetDefaultExcludesOffByDefault(t *testing.T) {
 }
 
 func TestResolveGovetEnableAddsOffByDefault(t *testing.T) {
-	got := names(resolveGovet(govetSettings{Enable: []string{"shadow"}}))
+	got := names(mustGovet(t, govetSettings{Enable: []string{"shadow"}}))
 	if !got["shadow"] {
 		t.Fatal("shadow should be enabled")
 	}
@@ -72,7 +171,7 @@ func TestResolveGovetEnableAddsOffByDefault(t *testing.T) {
 }
 
 func TestResolveGovetDisable(t *testing.T) {
-	got := names(resolveGovet(govetSettings{Disable: []string{"printf"}}))
+	got := names(mustGovet(t, govetSettings{Disable: []string{"printf"}}))
 	if got["printf"] {
 		t.Fatal("printf should be disabled")
 	}
@@ -82,14 +181,14 @@ func TestResolveGovetDisable(t *testing.T) {
 }
 
 func TestResolveGovetDisableAllThenEnable(t *testing.T) {
-	got := names(resolveGovet(govetSettings{DisableAll: true, Enable: []string{"printf"}}))
+	got := names(mustGovet(t, govetSettings{DisableAll: true, Enable: []string{"printf"}}))
 	if len(got) != 1 || !got["printf"] {
 		t.Fatalf("disable-all + enable printf should yield only printf: %v", got)
 	}
 }
 
 func TestResolveGovetEnableAll(t *testing.T) {
-	got := names(resolveGovet(govetSettings{EnableAll: true}))
+	got := names(mustGovet(t, govetSettings{EnableAll: true}))
 	if !got["shadow"] || !got["fieldalignment"] || !got["printf"] {
 		t.Fatalf("enable-all should include off-by-default analyzers: %v", got)
 	}
@@ -200,7 +299,7 @@ func TestFilterChecksPatternEdges(t *testing.T) {
 // the SA checks, and a v2 config has no other name to enable the rest with.
 func TestStaticcheckIsEveryHonnefFamily(t *testing.T) {
 	var cfg golangciConfig
-	got := names(registry(cfg)["staticcheck"])
+	got := names(mustRegistry(t, cfg)["staticcheck"])
 	for _, want := range []string{"SA1000", "S1000", "ST1005", "QF1001"} {
 		if !got[want] {
 			t.Errorf("%s missing from staticcheck: v2 runs every honnef family under it", want)
@@ -212,7 +311,7 @@ func TestStaticcheckIsEveryHonnefFamily(t *testing.T) {
 	}
 
 	cfg.Linters.Settings.Staticcheck.Checks = []string{"ST1003"}
-	got = names(registry(cfg)["staticcheck"])
+	got = names(mustRegistry(t, cfg)["staticcheck"])
 	if len(got) != 1 || !got["ST1003"] {
 		t.Fatalf("staticcheck.checks selects across every family: %v", got)
 	}
@@ -222,7 +321,7 @@ func TestStaticcheckIsEveryHonnefFamily(t *testing.T) {
 // unused; of those heph-govet runs govet and staticcheck, so both are on.
 func TestDefaultStandardRunsStaticcheck(t *testing.T) {
 	var cfg golangciConfig
-	_, linterOf, _, err := selectAnalyzers(cfg, registry(cfg))
+	_, linterOf, _, err := selectAnalyzers(cfg, mustRegistry(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +340,7 @@ func TestDefaultAllLeavesOutV1Aliases(t *testing.T) {
 	var cfg golangciConfig
 	cfg.Linters.Default = "all"
 	cfg.Linters.Settings.Staticcheck.Checks = []string{"all", "-ST1005"}
-	got, _, _, err := selectAnalyzers(cfg, registry(cfg))
+	got, _, _, err := selectAnalyzers(cfg, mustRegistry(t, cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +365,7 @@ func TestNolintLinterNameCollapsesHonnefToStaticcheck(t *testing.T) {
 func TestSelectAnalyzersLinterOfUsesStaticcheckForHonnef(t *testing.T) {
 	var cfg golangciConfig
 	cfg.Linters.Default = "all"
-	r := registry(cfg)
+	r := mustRegistry(t, cfg)
 	_, linterOf, _, err := selectAnalyzers(cfg, r)
 	if err != nil {
 		t.Fatal(err)
@@ -295,7 +394,7 @@ func TestCoerceFlag(t *testing.T) {
 func TestApplyGovetFlagsSetsPrintfFuncs(t *testing.T) {
 	// Fresh analyzer set so the flag mutation doesn't leak across tests via the
 	// shared package-level printf.Analyzer... it IS shared, so read it back.
-	sel := resolveGovet(govetSettings{})
+	sel := mustGovet(t, govetSettings{})
 	s := govetSettings{Settings: map[string]map[string]any{
 		"printf": {"funcs": []any{"example.com/x.Logf"}},
 	}}
@@ -308,7 +407,7 @@ func TestApplyGovetFlagsSetsPrintfFuncs(t *testing.T) {
 }
 
 func TestApplyGovetFlagsUnknownAnalyzerFails(t *testing.T) {
-	err := applyGovetFlags(resolveGovet(govetSettings{}), govetSettings{
+	err := applyGovetFlags(mustGovet(t, govetSettings{}), govetSettings{
 		Settings: map[string]map[string]any{"nope": {"x": "y"}},
 	})
 	if err == nil {
@@ -317,7 +416,7 @@ func TestApplyGovetFlagsUnknownAnalyzerFails(t *testing.T) {
 }
 
 func TestApplyGovetFlagsUnknownFlagFails(t *testing.T) {
-	err := applyGovetFlags(resolveGovet(govetSettings{}), govetSettings{
+	err := applyGovetFlags(mustGovet(t, govetSettings{}), govetSettings{
 		Settings: map[string]map[string]any{"printf": {"nosuchflag": "y"}},
 	})
 	if err == nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,36 +12,73 @@ import (
 	"honnef.co/go/tools/config"
 )
 
-// resolveGovet builds the `govet` family analyzer set from settings: start from
-// the default-on vet analyzers, then apply disable-all/enable-all and the
-// per-name enable/disable lists (enable wins over disable, mirroring golangci).
-func resolveGovet(s govetSettings) []*analysis.Analyzer {
+// resolveGovet builds the `govet` family analyzer set from settings, with
+// golangci's rules (`isAnalyzerEnabled` and `GovetSettings.Validate`):
+//
+//   - `enable-all` is every analyzer but those in `disable`;
+//   - otherwise `enable` wins over `disable`, which wins over `disable-all`, and
+//     an analyzer named in neither keeps its default;
+//   - `enable-all` with `disable-all` or with `enable`, and `disable-all` with
+//     `disable`, are config errors.
+//
+// A name this binary has no analyzer for is an error too. golangci ignores
+// it, but heph-govet fails loudly rather than run a set the config did not ask
+// for — and silently skipping a typo is exactly that.
+func resolveGovet(s govetSettings) ([]*analysis.Analyzer, error) {
+	const at = "linters.settings.govet"
+	switch {
+	case s.EnableAll && s.DisableAll:
+		return nil, fmt.Errorf("%s.enable-all and %s.disable-all can't be combined", at, at)
+	case s.EnableAll && len(s.Enable) != 0:
+		return nil, fmt.Errorf("%s.enable-all and %s.enable can't be combined", at, at)
+	case s.DisableAll && len(s.Disable) != 0:
+		return nil, fmt.Errorf("%s.disable-all and %s.disable can't be combined", at, at)
+	}
 	all := govetAll()
-	enabled := make(map[string]bool, len(all))
+	known := make([]string, 0, len(all))
 	for _, e := range all {
-		switch {
-		case s.DisableAll:
-			enabled[e.a.Name] = false
-		case s.EnableAll:
-			enabled[e.a.Name] = true
-		default:
-			enabled[e.a.Name] = e.defaultOn
+		known = append(known, e.a.Name)
+	}
+	for _, field := range []struct {
+		key   string
+		names []string
+	}{{"enable", s.Enable}, {"disable", s.Disable}} {
+		var unknown []string
+		for _, n := range field.names {
+			if !slices.Contains(known, n) {
+				unknown = append(unknown, n)
+			}
 		}
-	}
-	for _, n := range s.Disable {
-		enabled[n] = false
-	}
-	for _, n := range s.Enable {
-		enabled[n] = true
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			slices.Sort(known)
+			return nil, fmt.Errorf("%s.%s: unknown analyzers %s (golangci-lint ignores an unknown "+
+				"name, heph-govet refuses it); the analyzers are: %s",
+				at, field.key, strings.Join(unknown, ", "), strings.Join(known, ", "))
+		}
 	}
 
 	out := make([]*analysis.Analyzer, 0, len(all))
 	for _, e := range all {
-		if enabled[e.a.Name] {
+		name := e.a.Name
+		var on bool
+		switch {
+		case s.EnableAll:
+			on = !slices.Contains(s.Disable, name)
+		case slices.Contains(s.Enable, name):
+			on = true
+		case slices.Contains(s.Disable, name):
+			on = false
+		case s.DisableAll:
+			on = false
+		default:
+			on = e.defaultOn
+		}
+		if on {
 			out = append(out, e.a)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // golangciDefaultChecks is golangci-lint's default value for

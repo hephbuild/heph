@@ -69,7 +69,10 @@ func main() {
 	if err != nil {
 		fatal(err.Error())
 	}
-	r := registry(cfg)
+	r, err := registry(cfg)
+	if err != nil {
+		fatal(err.Error())
+	}
 	analyzers, linterOf, unknown, err := selectAnalyzers(cfg, r)
 	if err != nil {
 		fatal(err.Error())
