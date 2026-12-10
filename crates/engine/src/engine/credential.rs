@@ -363,7 +363,10 @@ fn refreshable(addr: &Addr, source: &SourceDecl) -> anyhow::Result<()> {
 
 /// One entry of an `exec` source's `tools`, relative to the credential's
 /// package, as a target's tools are relative to the target's.
-fn parse_tool(raw: &str, credential: &Addr) -> anyhow::Result<hplugin::driver::TargetAddr> {
+pub(crate) fn parse_tool(
+    raw: &str,
+    credential: &Addr,
+) -> anyhow::Result<hplugin::driver::TargetAddr> {
     hplugin::driver::TargetAddr::parse(raw, &credential.package)
         .with_context(|| format!("credential {credential}: tool {raw:?} is not an address"))
 }
@@ -2729,7 +2732,7 @@ impl Engine {
     /// Relative to the *declaring credential's* package, not the consumer's:
     /// a chain is written once and read from everywhere, so what `:vault` means
     /// must not depend on who asked.
-    fn parse_credential_addr(&self, raw: &str, from: &Addr) -> anyhow::Result<Addr> {
+    pub(crate) fn parse_credential_addr(&self, raw: &str, from: &Addr) -> anyhow::Result<Addr> {
         parse_credential_addr(raw, from)
     }
 
