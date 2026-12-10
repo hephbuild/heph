@@ -33,6 +33,8 @@ buffa = { workspace = true, optional = true }
 # Hook events cross the seam as serde-JSON (the BuildEvent type is already serde,
 # so it stays the single source of truth — no parallel proto mirror to maintain).
 serde_json = { version = "1", optional = true }
+# Credential presenter and source requests cross as serde-JSON of their own types.
+serde = { version = "1", optional = true }
 # A loaded cdylib owns its own tokio runtime — its statically-linked tokio is
 # distinct from the host's, so async work that touches the reactor (e.g. plugin-go
 # shelling out to `go list` in a driver `run`) must execute on the cdylib's runtime.
@@ -67,6 +69,7 @@ stabby = [
     "dep:async-trait",
     "dep:futures",
     "dep:buffa",
+    "dep:serde",
     "dep:serde_json",
     "dep:tokio",
     "dep:tokio-util",
