@@ -788,3 +788,6 @@ async fn a_cache_kind_mismatch_is_reported_once() -> anyhow::Result<()> {
     assert!(server.seen().is_empty(), "{:?}", server.seen());
     Ok(())
 }
+
+#[path = "cache_credential_refresh.rs"]
+mod refresh;

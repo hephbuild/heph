@@ -932,6 +932,38 @@ values. The next invocation tries again. A request the cache refuses after it
 was enabled (an expired token, a 401 or 403) goes through the cache's usual
 error handling, and its remedy is the same `heph auth login` command.
 
+**Lapsed material is refreshed in place.** When the material lapses during
+the run (its `expires`, or the credential's `ttl`), the cache operation that
+finds it lapsed refreshes it: the source the first fetch chose runs again, in
+the fetch sandbox this process kept for its tools, under the credential lock,
+and the new material goes to the store. The refresh resolves nothing: no
+BUILD evaluation, no tool build, no other target's lock, because it can run
+while a target holds its write lock. One refresh runs at a time; an
+operation that finds one running waits for it and takes its material.
+
+**When it cannot refresh, the operation skips the cache.** The cache sits out
+that one operation (a lookup finds nothing, an upload is dropped) and the
+target goes on without it. There are three reasons:
+
+| Reason | When | Then |
+|---|---|---|
+| `lapsed_under_lock` | The material came from the store, so this process kept no sandbox for the source's tools; or the source would have to resolve something to run again (a `target` source, a source naming credentials of its own, a runner). | The cache goes back to not fetched. The next target that misses locally fetches the credential again, before it takes its lock. |
+| `credential_busy` | Another process holds the credential lock (a `heph auth login` waiting on a browser) past the bound: 20 seconds, or the source's `timeout` when shorter. That is well under the cache client's 60-second timeout. | The cache stays enabled; the next operation tries again. |
+| `disabled` | The cache is disabled: its fetch or a refresh failed, or the material does not fit it. | Skipped for the rest of the run. |
+
+A skip is not a cache error: it never counts toward the breaker that turns a
+failing cache off for the run. Skips are counted per cache by reason: these
+three, and the closure set's `closure` (the target is in the set),
+`closure_pending` (the walk was running) and `closure_failed` (the closure has
+a cycle or could not be resolved).
+
+**A failure is remembered.** A refresh that fails disables the cache like a
+failed fetch, with the same single warning, and the source does not run again
+for each operation that finds the material lapsed. In a process that serves
+several requests, the failure outlives the request: the credential is fetched
+again only once the material store has changed, which is what `heph auth
+login` does, and never in the request whose first fetch failed.
+
 ## Registry drivers: `oci.pull`, `oci.push`, `oci.exists` and `oci.tag`
 
 These speak the registry protocol in-process rather than spawning a tool, so
