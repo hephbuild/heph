@@ -348,6 +348,16 @@ pub struct RefreshCannot {
     pub why: CannotRefresh,
 }
 
+/// What [`Engine::rerun_without_engine`] came to.
+#[derive(Debug)]
+pub(crate) enum Rerun {
+    Acquired(Acquired),
+    /// The source cannot re-run from what is kept ([`RefreshCannot`]).
+    NoSandbox,
+    /// Its bound passed before the refresh had material.
+    Busy,
+}
+
 /// The path check of a refresh: only a source component's command, run
 /// without a runner, re-runs from what is kept.
 fn refreshable(addr: &Addr, source: &SourceDecl) -> anyhow::Result<()> {
@@ -624,6 +634,28 @@ impl std::fmt::Display for AcquireFailed {
 }
 
 impl std::error::Error for AcquireFailed {}
+
+/// A bounded re-acquire (a refresh under a target's lock, D33) gave up
+/// waiting for the cross-process credential lock: another process held it,
+/// likely a sign-in waiting on a browser.
+#[derive(Debug)]
+pub struct CredentialLockBusy {
+    pub addr: Addr,
+    pub waited: std::time::Duration,
+}
+
+impl std::fmt::Display for CredentialLockBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another process held credential {}'s lock for more than {}s (a sign-in in progress?)",
+            self.addr,
+            self.waited.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for CredentialLockBusy {}
 
 impl AcquireFailed {
     /// What to run about it, when a sign-in may repair it.
@@ -1932,6 +1964,39 @@ impl Engine {
             .await?;
         scrub.scrub(&fresh);
         Ok(fresh.material)
+    }
+
+    /// Re-run the source a cache credential's first fetch chose, for a cache
+    /// client whose material lapsed mid-operation (D11, D29, D33).
+    ///
+    /// Refresh mode from the kept resolution `res` (the one the first fetch
+    /// produced the material with): no request state, no spec, no tool, no
+    /// result lock, no edge. A source that cannot re-run in place
+    /// ([`RefreshCannot`]: a target source, one under a runner, tools with no
+    /// kept sandbox here, a nested credential with nothing held) is
+    /// [`Rerun::NoSandbox`]. The whole wait is bounded by `lock_wait`: past
+    /// it, [`Rerun::Busy`].
+    pub(crate) async fn rerun_without_engine(
+        self: &Arc<Self>,
+        addr: &Addr,
+        res: &Arc<Resolution>,
+        lock_wait: std::time::Duration,
+    ) -> anyhow::Result<Rerun> {
+        // The first fetch walked under the root chain: its cell.
+        let cell = self
+            .credential_cache
+            .cell(&addr.format(), Chain::root().keys());
+        // No request: nothing cancels this wait but its bound.
+        let token = hcore::hasync::StdCancellationToken::new();
+        let refresh = self.refresh_from(addr, &cell, res, &token, RefreshScrub::LogsOnly);
+        match tokio::time::timeout(lock_wait, refresh).await {
+            Err(_elapsed) => Ok(Rerun::Busy),
+            Ok(Ok(acquired)) => Ok(Rerun::Acquired(acquired)),
+            Ok(Err(e)) if hcore::hmemoizer::find::<RefreshCannot>(&e).is_some() => {
+                Ok(Rerun::NoSandbox)
+            }
+            Ok(Err(e)) => Err(e),
+        }
     }
 
     /// Run one sign-in command, in the environment its source runs in.
