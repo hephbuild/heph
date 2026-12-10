@@ -119,8 +119,9 @@ struct GoDownloadDef {
 }
 
 /// Bump to invalidate every cached module tree when what this driver copies out
-/// of a module changes.
-const GO_DOWNLOAD_FORMAT_VERSION: u32 = 1;
+/// of a module changes, or what the def hash covers does. 2: the toolchain is a
+/// tool input named in the hash, and the probe reference's presence is hashed.
+const GO_DOWNLOAD_FORMAT_VERSION: u32 = 2;
 
 impl Hash for GoDownloadDef {
     fn hash<H: Hasher>(&self, state: &mut H) {

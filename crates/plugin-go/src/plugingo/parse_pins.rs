@@ -330,11 +330,12 @@ async fn download() {
     // `inputs` moved again when the toolchain input gained its tool hint (D19),
     // which is off every hash: `hash` did not. All but `outputs` moved when the
     // pin stopped taking the SDK's platform from the machine running it
-    // (`HOST`); no production hash did.
+    // (`HOST`); no production hash did. `hash` moved with
+    // GO_DOWNLOAD_FORMAT_VERSION 2, which makes the toolchain change explicit.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "b43be8f71839b145",
+            "fb6dd787db4c9bb6",
             1492208509732696999,
             15567405449820001154,
             2403700923670545465
