@@ -20,8 +20,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The key `heph.auth.literal(v)` returns its value under, and the one a
-/// literal serializes under in the resolution key (D21).
-pub const LITERAL_KEY: &str = "literal";
+/// literal serializes under in the resolution key (D21). The SDK's, because
+/// a vendor plugin's functions write it too.
+pub use hplugin::credential::declare::LITERAL_KEY;
 
 /// The field a text read raw lands in when its source declares no kind.
 pub const RAW_FIELD: &str = "value";
