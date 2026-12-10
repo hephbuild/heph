@@ -60,7 +60,9 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
 
     // `heph.<name>.release_asset`, declaring drivers under this plugin's
     // manifest name.
-    let defs = release::functions(&cfg.name);
+    let mut defs = release::functions(&cfg.name);
+    // `heph.<name>.cli_token`, `job_token`, `actions_id_token`, `present`.
+    defs.extend(credential::functions());
     let (functions, function_handle) = make_plugin_functions(&cfg.name, defs)?;
 
     let mut drivers = stabby::vec::Vec::new();
