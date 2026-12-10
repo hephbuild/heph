@@ -656,13 +656,13 @@ fn relativize_report_paths(json: &[u8], ws_root: &std::path::Path) -> Vec<u8> {
 }
 
 /// The golangci-lint linter NAME that owns an analyzer, so a finding prints the
-/// name a user would put in a `//nolint:` directive. golangci v2 folded gosimple
-/// and stylecheck into `staticcheck`, so every honnef check (SA/S/ST — the codes
-/// all start with an uppercase `S`) reports as `staticcheck`. Everything else is
-/// a `go vet` pass (`printf`, `lostcancel`, … — lowercase names), exposed as
-/// `govet`. Mirrors heph-govet's own analyzer→linter map (`nolintLinterName`).
+/// name a user would put in a `//nolint:` directive. golangci v2 runs every
+/// honnef check under `staticcheck` (SA/S/ST/QF — uppercase codes), so those
+/// report as `staticcheck`. Everything else is a `go vet` pass (`printf`,
+/// `lostcancel`, … — lowercase names), exposed as `govet`. Mirrors heph-govet's
+/// own analyzer→linter map (`nolintLinterName`).
 fn golangci_linter_of(analyzer: &str) -> &str {
-    if analyzer.starts_with('S') {
+    if analyzer.starts_with(|c: char| c.is_ascii_uppercase()) {
         "staticcheck"
     } else {
         "govet"
@@ -1703,10 +1703,11 @@ mod tests {
 
     #[test]
     fn golangci_linter_mapping() {
-        // v2: all honnef families (SA/S/ST) report as staticcheck.
+        // v2: all honnef families (SA/S/ST/QF) report as staticcheck.
         assert_eq!(golangci_linter_of("SA1000"), "staticcheck");
         assert_eq!(golangci_linter_of("ST1000"), "staticcheck");
         assert_eq!(golangci_linter_of("S1002"), "staticcheck");
+        assert_eq!(golangci_linter_of("QF1001"), "staticcheck");
         assert_eq!(golangci_linter_of("printf"), "govet");
         assert_eq!(golangci_linter_of("lostcancel"), "govet");
         assert_eq!(golangci_linter_of("shadow"), "govet");

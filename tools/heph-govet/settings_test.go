@@ -109,6 +109,19 @@ func TestFilterChecksEmptyAppliesGolangciDefault(t *testing.T) {
 	}
 }
 
+// golangci keeps `checks` as written when it is set, and takes its default only
+// when it is not: an explicit empty list selects no check, an unset (nil) one
+// the default.
+func TestFilterChecksExplicitEmptySelectsNothing(t *testing.T) {
+	in := []*analysis.Analyzer{{Name: "SA1000"}, {Name: "ST1000"}}
+	if got := filterChecks(in, []string{}); len(got) != 0 {
+		t.Errorf("an explicit empty `checks` selects nothing, got %v", names(got))
+	}
+	if got := names(filterChecks(in, nil)); !got["SA1000"] || got["ST1000"] {
+		t.Errorf("an unset `checks` is golangci's default, got %v", got)
+	}
+}
+
 func TestFilterChecksAllMinusOne(t *testing.T) {
 	in := []*analysis.Analyzer{{Name: "SA1000"}, {Name: "SA4006"}, {Name: "ST1003"}}
 	got := names(filterChecks(in, []string{"all", "-SA1000"}))
@@ -128,6 +141,95 @@ func TestFilterChecksGlob(t *testing.T) {
 	}
 	if got["SA4006"] {
 		t.Fatal("SA4006 should stay off")
+	}
+}
+
+// honnef's glob: a trailing `*` after letters only is a category, so `S*` is the
+// S checks and not SA or ST — `-S*` must not switch every staticcheck check off.
+func TestFilterChecksCategoryGlobIsNotAPrefix(t *testing.T) {
+	in := []*analysis.Analyzer{{Name: "S1000"}, {Name: "SA1000"}, {Name: "ST1005"}, {Name: "QF1001"}}
+	got := names(filterChecks(in, []string{"all", "-S*"}))
+	if got["S1000"] {
+		t.Fatalf("-S* disables the S category: %v", got)
+	}
+	if !got["SA1000"] || !got["ST1005"] || !got["QF1001"] {
+		t.Fatalf("-S* leaves SA, ST and QF alone: %v", got)
+	}
+	got = names(filterChecks(in, []string{"-all", "QF*"}))
+	if len(got) != 1 || !got["QF1001"] {
+		t.Fatalf("-all then QF* is the QF category only: %v", got)
+	}
+}
+
+// honnef's patterns apply in order, a later one overriding an earlier; a glob
+// with a digit is a name prefix; a bare `-` is a literal name, not "disable
+// nothing", and selects nothing.
+func TestFilterChecksPatternEdges(t *testing.T) {
+	in := []*analysis.Analyzer{{Name: "S1000"}, {Name: "S1001"}, {Name: "SA1000"}, {Name: "SA1019"}, {Name: "ST1003"}}
+	cases := map[string]struct {
+		checks []string
+		want   []string
+	}{
+		"later overrides earlier":   {[]string{"-SA1*", "SA1000"}, []string{"SA1000"}},
+		"earlier is overridden":     {[]string{"SA1000", "-SA1*"}, nil},
+		"digit glob is a prefix":    {[]string{"S1*"}, []string{"S1000", "S1001"}},
+		"bare dash is a literal":    {[]string{"-"}, nil},
+		"bare dash disables naught": {[]string{"all", "-"}, []string{"S1000", "S1001", "SA1000", "SA1019", "ST1003"}},
+	}
+	for name, c := range cases {
+		got := names(filterChecks(in, c.checks))
+		want := map[string]bool{}
+		for _, n := range c.want {
+			want[n] = true
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: %v selects %v, want %v", name, c.checks, got, c.want)
+			continue
+		}
+		for n := range want {
+			if !got[n] {
+				t.Errorf("%s: %v selects %v, want %v", name, c.checks, got, c.want)
+				break
+			}
+		}
+	}
+}
+
+// golangci v2's `staticcheck` is SA + ST + S + QF, all selected by
+// `settings.staticcheck.checks`. Enabling `staticcheck` alone used to run only
+// the SA checks, and a v2 config has no other name to enable the rest with.
+func TestStaticcheckIsEveryHonnefFamily(t *testing.T) {
+	var cfg golangciConfig
+	got := names(registry(cfg)["staticcheck"])
+	for _, want := range []string{"SA1000", "S1000", "ST1005", "QF1001"} {
+		if !got[want] {
+			t.Errorf("%s missing from staticcheck: v2 runs every honnef family under it", want)
+		}
+	}
+	// golangci's default checks still hold across the merged set.
+	if got["ST1000"] || got["ST1003"] {
+		t.Errorf("ST1000/ST1003 are off by golangci default: %v", got)
+	}
+
+	cfg.Linters.Settings.Staticcheck.Checks = []string{"ST1003"}
+	got = names(registry(cfg)["staticcheck"])
+	if len(got) != 1 || !got["ST1003"] {
+		t.Fatalf("staticcheck.checks selects across every family: %v", got)
+	}
+}
+
+// `default: all` must not add the v1 aliases back: their own default `checks`
+// would re-enable what `settings.staticcheck.checks` disabled.
+func TestDefaultAllLeavesOutV1Aliases(t *testing.T) {
+	var cfg golangciConfig
+	cfg.Linters.Default = "all"
+	cfg.Linters.Settings.Staticcheck.Checks = []string{"all", "-ST1005"}
+	got, _, _, err := selectAnalyzers(cfg, registry(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names(got)["ST1005"] {
+		t.Fatal("ST1005 disabled in staticcheck.checks came back through the stylecheck alias")
 	}
 }
 
@@ -153,9 +255,9 @@ func TestSelectAnalyzersLinterOfUsesStaticcheckForHonnef(t *testing.T) {
 		t.Fatal(err)
 	}
 	for a, name := range linterOf {
-		// honnef check codes start with an uppercase 'S' (SA/S/ST); vet passes
-		// are lowercase words.
-		if strings.HasPrefix(a.Name, "S") && name != "staticcheck" {
+		// honnef check codes are uppercase (SA/S/ST/QF); vet passes are
+		// lowercase words.
+		if strings.ToUpper(a.Name[:1]) == a.Name[:1] && name != "staticcheck" {
 			t.Errorf("honnef %s mapped to %q, want staticcheck", a.Name, name)
 		}
 	}
