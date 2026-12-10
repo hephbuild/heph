@@ -246,6 +246,25 @@ pub struct WalkStep {
     pub sign_in_repairs: bool,
 }
 
+/// One source's side of the kind check (I14), as `heph auth explain` shows it.
+#[derive(Debug, Clone)]
+pub struct SourceKinds {
+    /// What the source yields, known from its declaration or at acquire.
+    pub yields: Yield,
+    /// Each presenter call of its presentation, in order.
+    pub presenters: Vec<PresenterKinds>,
+}
+
+/// One presenter call and the kinds it accepts.
+#[derive(Debug, Clone)]
+pub struct PresenterKinds {
+    /// The presenter component, `<plugin>.<local>`.
+    pub component: String,
+    /// The kinds whose fields meet every field it requires; `None` when it
+    /// requires no material field, so any kind meets it.
+    pub accepts: Option<Vec<hplugin::credential::source::MaterialKind>>,
+}
+
 /// Why a probe skipped a source.
 #[derive(Debug, Clone)]
 struct Skip {
@@ -1380,6 +1399,35 @@ impl Engine {
         Ok(())
     }
 
+    /// What the kind check (I14) sees of one source, for `heph auth explain`:
+    /// what it yields ([`Yield::Deferred`] for a target, and for a kind that
+    /// knows only at acquire), and each presenter call of the presentation it
+    /// uses with the kinds that presenter accepts, in call order.
+    pub fn source_kinds(
+        &self,
+        def: &CredentialDef,
+        source: &SourceDecl,
+    ) -> anyhow::Result<SourceKinds> {
+        let yields = match self.source_component(source)? {
+            Some((_, kind)) => kind.yields(&source.config()?)?,
+            None => Yield::Deferred,
+        };
+        let presenters = def
+            .presentation_for(source)?
+            .calls()?
+            .into_iter()
+            .map(|call| {
+                let needs = self.presenter(call.component)?.requires(&call.config)?;
+                let required = needs.iter().any(|f| f.required);
+                Ok(PresenterKinds {
+                    component: call.component.to_string(),
+                    accepts: required.then(|| accepted_kinds(&needs)),
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(SourceKinds { yields, presenters })
+    }
+
     /// The one kind check parse and acquire share (I14, E2): `yields` against
     /// the fields each presenter call of `source`'s presentation reads.
     /// Fails with a typed [`KindMismatch`] naming the source; holds no
@@ -1726,7 +1774,7 @@ impl Engine {
         let mounts = finish_presented(&self.presenters, source_mounts, || {
             presented.add_under(&store_root)
         })
-        .context("present AWS and netrc credentials to a credential command")?;
+        .context("present the per-consumer documents to a credential command")?;
         for mount in mounts {
             for (k, v) in mount.env {
                 // The source's `env` and a credential it names both setting
@@ -1928,7 +1976,7 @@ impl Engine {
             }
         }
         let mounts = finish_presented(&self.presenters, presented, || Ok(root.clone()))
-            .with_context(|| format!("present AWS and netrc credentials to {consumer}"))?;
+            .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
         Ok((mounts, teardown))
     }
 

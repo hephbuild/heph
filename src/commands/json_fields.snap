@@ -7,8 +7,15 @@ auth explain	sources	[object]	free	default
 auth explain	sources[].chosen	bool	free	default
 auth explain	sources[].hint	string	free	default
 auth explain	sources[].index	number	free	default
+auth explain	sources[].presenters	[object]	free	default
+auth explain	sources[].presenters[].accepts	[string]	free	default
+auth explain	sources[].presenters[].accepts_any	bool	free	default
+auth explain	sources[].presenters[].presenter	string	free	default
 auth explain	sources[].skipped	string?	free	default
 auth explain	sources[].source	string	free	default
+auth explain	sources[].yields	string?	free	default
+auth explain	sources[].yields_at_acquire	bool	free	default
+auth explain	sources[].yields_fields	[string]	free	default
 auth logout	cleared	string	free	default
 auth status	addr	string	free	default
 auth status	expires_at	string?	free	default
