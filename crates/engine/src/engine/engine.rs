@@ -999,9 +999,12 @@ impl Engine {
 
         // Remote caches: backends are constructed synchronously here (no
         // network); latency ordering is measured lazily on first use.
-        let remote_caches =
-            crate::engine::RemoteCacheSet::new(&cfg.remote_caches, home.to_path_buf())
-                .context("configure remote caches")?;
+        let remote_caches = crate::engine::RemoteCacheSet::build(
+            &cfg.remote_caches,
+            home.to_path_buf(),
+            cfg.remote_cache_allow_http(),
+        )
+        .context("configure remote caches")?;
 
         // Shared cross-run filesystem-walk cache, handed to tree-walking plugins
         // via `PluginInit`. Its own sqlite db so it can be pruned independently.

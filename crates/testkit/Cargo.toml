@@ -11,6 +11,9 @@ workspace = true
 # Register an exec runner in a harness workspace, as a cdylib does via NamedRunner.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
 heph = { path = "../.." }
+# `Config::remote_cache_allow_http`, so a harness's `http://` cache needs no
+# process-wide variable; the field exists only under `test-support`.
+hengine = { package = "engine", path = "../engine", features = ["test-support"] }
 hcore = { package = "core", path = "../core" }
 anyhow = "1"
 # `Workspace::run_drained` polls the request's background work.

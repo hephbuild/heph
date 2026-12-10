@@ -7665,6 +7665,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "core",
+ "engine",
  "execrunner",
  "heph",
  "tokio",

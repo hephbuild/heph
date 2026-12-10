@@ -5935,6 +5935,17 @@ impl Engine {
         self.prepare_credential_sandboxes(&rs, addr, &def.target.inputs)
             .await
             .stage(Boundary::Credentials, addr)?;
+        // Still before the write lock (D18): the first fetch of a credentialed
+        // remote cache, for a target that would look in it or write to it.
+        // The non-cacheable path above never gets here, so it never fetches
+        // a cache's credential; a failed fetch disables the cache, never the
+        // target (I12).
+        self.bootstrap_cache_credentials(
+            &rs,
+            def.target.cache.remote()
+                && (self.remote_caches.has_readable() || self.remote_caches.has_writable()),
+        )
+        .await;
         // The write lock, without queueing behind readers of a revision that
         // has become a hit since the probe. A blocking `write` waits for every
         // reader to drain, and a reader may be a long-running consumer riding

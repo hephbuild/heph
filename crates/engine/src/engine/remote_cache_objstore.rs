@@ -28,6 +28,9 @@
 //! skips ADC parsing entirely. Every other scheme and credential type is left on
 //! object_store's native path.
 
+use crate::engine::cache_credential::{
+    CacheCredentialCell, CellAwsProvider, CellAzureProvider, CellGcpProvider, CellHttpConnector,
+};
 use crate::engine::remote_cache::{AuthError, RemoteCacheBackend};
 use anyhow::Context;
 use async_trait::async_trait;
@@ -378,6 +381,16 @@ pub struct StoreOptions<'a> {
     /// `endpoint`/`region` this applies to every scheme, so it is not part of
     /// [`StoreOptions::reject_non_s3`].
     pub cache_env_prefix: Option<&'a str>,
+    /// The cache's credential (`caches.<name>.credential`). When set, it is the
+    /// only identity the store signs with: s3/gs/az take its material as their
+    /// credential provider, http(s) sets `Authorization` from it on every
+    /// request, and no `HEPH_*` or ambient variable supplies a credential.
+    /// Endpoint, region and transfer settings still apply.
+    pub credential: Option<&'a Arc<CacheCredentialCell>>,
+    /// Lift object_store's plaintext-HTTP block on an `http://` cache, as
+    /// `HEPH_HTTP_ALLOW_HTTP=true` does. Only an engine built for tests sets
+    /// it, so a test's local server needs no process-wide variable.
+    pub allow_http: bool,
 }
 
 impl StoreOptions<'_> {
@@ -481,6 +494,22 @@ impl ObjStoreBackend {
                 .with_url(uri)
                 .with_retry(retry_config())
                 .with_http_connector(NegotiatingConnector);
+            if let Some(cell) = opts_override.credential {
+                // The cache's credential is its only identity: no ADC, no
+                // external_account, and no gcloud remedy (the cell has its own).
+                let store = builder
+                    .with_credentials(Arc::new(CellGcpProvider(Arc::clone(cell))))
+                    .build()
+                    .with_context(|| format!("build GCS store for {uri}"))?;
+                let prefix = ObjPath::from_url_path(url.path())
+                    .with_context(|| format!("parse object prefix from {uri}"))?;
+                return Ok(Self::assemble(
+                    Box::new(store),
+                    prefix,
+                    None,
+                    max_concurrency,
+                ));
+            }
             // Read off the assembled builder, so it follows the credential
             // object_store will actually use. An external_account credential
             // is not a gcloud login.
@@ -567,6 +596,13 @@ impl ObjStoreBackend {
                     if let Some(region) = opts_override.region {
                         builder = builder.with_region(region);
                     }
+                    if let Some(cell) = opts_override.credential {
+                        let store = builder
+                            .with_credentials(Arc::new(CellAwsProvider(Arc::clone(cell))))
+                            .build()
+                            .with_context(|| format!("build S3 store for {uri}"))?;
+                        return Ok(Self::assemble(Box::new(store), path, None, max_concurrency));
+                    }
                     // Built twice, as for GCS: see [`AuthClassifying`].
                     let resolved = builder
                         .clone()
@@ -589,6 +625,13 @@ impl ObjStoreBackend {
                     .opts(url.scheme());
                     let builder = build_with_opts!(MicrosoftAzureBuilder, uri, opts)
                         .with_retry(retry_config());
+                    if let Some(cell) = opts_override.credential {
+                        let store = builder
+                            .with_credentials(Arc::new(CellAzureProvider(Arc::clone(cell))))
+                            .build()
+                            .with_context(|| format!("build Azure store for {uri}"))?;
+                        return Ok(Self::assemble(Box::new(store), path, None, max_concurrency));
+                    }
                     let remedy = azure_cli_login_remedy(&builder);
                     // Built twice, as for GCS: see [`AuthClassifying`].
                     let resolved = builder
@@ -603,14 +646,27 @@ impl ObjStoreBackend {
                 }
                 ObjectStoreScheme::Http => {
                     opts_override.reject_non_s3(uri)?;
-                    let opts = SchemeEnv::split::<ClientConfigKey>(
+                    let mut opts = SchemeEnv::split::<ClientConfigKey>(
                         &opts_override.prefixes(HTTP_ENV_PREFIX),
                         env,
                     )?
                     .opts(url.scheme());
+                    if opts_override.allow_http {
+                        opts.push(("allow_http".to_owned(), "true".to_owned()));
+                    }
                     let base = &url[..url::Position::BeforePath];
-                    let store = build_with_opts!(HttpBuilder, base, opts)
-                        .with_retry(retry_config())
+                    let builder =
+                        build_with_opts!(HttpBuilder, base, opts).with_retry(retry_config());
+                    // object_store's HTTP store signs nothing: with a credential
+                    // the client sets `Authorization` on each request itself.
+                    let builder = match opts_override.credential {
+                        Some(cell) => builder.with_http_connector(CellHttpConnector {
+                            inner: object_store::client::ReqwestConnector::default(),
+                            cell: Arc::clone(cell),
+                        }),
+                        None => builder,
+                    };
+                    let store = builder
                         .build()
                         .with_context(|| format!("build HTTP store for {uri}"))?;
                     (Box::new(store), None)
@@ -626,12 +682,21 @@ impl ObjStoreBackend {
             };
             (store, path, remedy)
         };
+        Ok(Self::assemble(store, prefix, remedy, max_concurrency))
+    }
+
+    fn assemble(
+        store: Box<dyn ObjectStore>,
+        prefix: ObjPath,
+        remedy: Option<&'static str>,
+        max_concurrency: usize,
+    ) -> Self {
         let store: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(store, max_concurrency));
-        Ok(Self {
+        Self {
             store,
             prefix,
             remedy,
-        })
+        }
     }
 
     /// Join a logical cache key under the configured prefix. `Path::from`
@@ -2147,6 +2212,7 @@ mod tests {
                 endpoint: Some("https://accountid.r2.cloudflarestorage.com"),
                 region: Some("auto"),
                 cache_env_prefix: None,
+                ..Default::default()
             },
         )
         .expect("backend");
@@ -2177,6 +2243,7 @@ mod tests {
                 endpoint: Some("http://localhost:9000"),
                 region: None,
                 cache_env_prefix: None,
+                ..Default::default()
             },
         )
         .expect("backend");
@@ -2203,6 +2270,7 @@ mod tests {
                 endpoint: Some("https://accountid.r2.cloudflarestorage.com"),
                 region: None,
                 cache_env_prefix: None,
+                ..Default::default()
             },
         )
         .expect("backend");
@@ -2230,6 +2298,7 @@ mod tests {
                     endpoint: Some("https://example.invalid"),
                     region: None,
                     cache_env_prefix: None,
+                    ..Default::default()
                 },
             )
             .err()
@@ -2244,6 +2313,7 @@ mod tests {
                     endpoint: None,
                     region: Some("auto"),
                     cache_env_prefix: None,
+                    ..Default::default()
                 },
             )
             .err()
@@ -2524,6 +2594,7 @@ mod tests {
                 endpoint: Some("https://from-config.invalid"),
                 region: None,
                 cache_env_prefix: None,
+                ..Default::default()
             },
             env(&[("HEPH_S3_ENDPOINT_URL", "https://scoped.invalid")]),
         )
