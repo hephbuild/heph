@@ -2561,7 +2561,7 @@ impl Driver {
         // Credentials. The host already walked the chain, acquired the material
         // and wrote every presented file into this run's sandbox at 0600; what is
         // left is what a driver can actually do — set some environment, and
-        // prepend a directory to PATH for the one protocol (Docker's) that
+        // put a directory on PATH for the one protocol (Docker's) that
         // resolves a helper by executable name.
         //
         // Set last so a credential is never shadowed by the target's own `env`:
@@ -2570,11 +2570,24 @@ impl Driver {
         // override. A collision is refused rather than resolved, exactly as for
         // scratch — silently winning either way leaves one of the two
         // inoperative with nothing to see.
+        //
+        // A name the host reserves (`PATH`, `HOME`, a loader hook, a name it
+        // sets for the run) is refused here too, whoever rendered it: the host
+        // checks a presenter's output against its declaration, and this is the
+        // last place a presented name can still reach the run's environment
+        // (D20).
         let mut credential_env_names: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut credential_path_prefix: Vec<OsString> = Vec::new();
         for m in &rreq.credentials {
             for (k, v) in &m.env {
+                if hplugin::credential::is_reserved_env_name(k) {
+                    anyhow::bail!(
+                        "credential {} presents `{k}`, which the host reserves: a presentation \
+                         carries material and handles, never the run's own environment",
+                        m.addr
+                    );
+                }
                 if let Some(existing) = env.get(k)
                     && existing != v
                 {
@@ -2611,9 +2624,11 @@ impl Driver {
         // a runner the rest of `PATH` is not known until the runner (or its
         // agent) has had its say.
         //
-        // A credential helper shim goes ahead of even the target's tools: it is
-        // named `docker-credential-heph`, which nothing else in the tree provides,
-        // so leading costs nothing and guarantees Docker finds it.
+        // A credential helper shim comes right after the target's tools (D20):
+        // a presenter names its shims, and a declared tool of the same name is
+        // what the target asked for, so the tool wins and the shim fills the
+        // gap. The shims still go ahead of the environment's own `PATH`, so a
+        // host-installed helper of that name never shadows the presentation.
         //
         // The builtins go in the *suffix*, behind everything the environment
         // provides. They are what heph supplies rather than what the target
@@ -2633,9 +2648,11 @@ impl Driver {
             def.runner.is_none() && self.wraps_in_shell,
         )?;
         let path_policy = hexecrunner::PathPolicy {
-            prefix: credential_path_prefix
+            prefix: tool_bin_dir
+                .as_ref()
+                .map(|d| d.as_os_str().to_os_string())
                 .into_iter()
-                .chain(tool_bin_dir.as_ref().map(|d| d.as_os_str().to_os_string()))
+                .chain(credential_path_prefix)
                 .collect(),
             // No fallback. It carried `/usr/local/bin:/usr/bin:/bin` to the seam
             // for a local spawn, which is precisely what this change removes.
