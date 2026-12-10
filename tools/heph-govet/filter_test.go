@@ -9,116 +9,221 @@ import (
 	"testing"
 )
 
-func TestScanNolint(t *testing.T) {
-	dir := t.TempDir()
-	file := filepath.Join(dir, "a.go")
-	src := `package p
-
-func F(b bool) {
-	_ = b == true //nolint:gosimple
-	_ = b == false
-	//nolint:staticcheck
-	_ = 1
-	_ = 2 //nolint
-}
-`
+// nolintIn writes src as a Go file and returns whether a finding by linter on
+// line is covered by one of its `//nolint` directives.
+func nolintIn(t *testing.T, src string) func(linter string, line int) bool {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "a.go")
 	if err := os.WriteFile(file, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	idx := scanNolint(file)
+	s, err := newSuppressor(golangciConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(linter string, line int) bool { return s.nolintCovers(linter, file, line) }
+}
 
-	// Trailing directive covers its own line (4), scoped to gosimple.
-	if !idx[4]["gosimple"] {
-		t.Errorf("line 4 should be nolint:gosimple, got %v", idx[4])
+func TestNolintLineScopes(t *testing.T) {
+	covered := nolintIn(t, `package p
+
+func F(b bool) {
+	_ = b == true //nolint:staticcheck
+	_ = b == false
+	//nolint:govet
+	_ = 1
+	_ = 2 //nolint
+}
+`)
+	// Trailing directive covers its own line (4), scoped to staticcheck.
+	if !covered("staticcheck", 4) || covered("govet", 4) {
+		t.Error("line 4 is nolint:staticcheck only")
 	}
-	// Line 5 has no directive.
-	if idx[5] != nil {
-		t.Errorf("line 5 should have no directive, got %v", idx[5])
+	if covered("staticcheck", 5) {
+		t.Error("line 5 has no directive")
 	}
-	// Own-line directive (6) covers 6 and the next line (7), scoped to staticcheck.
-	if !idx[6]["staticcheck"] || !idx[7]["staticcheck"] {
-		t.Errorf("lines 6,7 should be nolint:staticcheck, got %v / %v", idx[6], idx[7])
+	// Own-line directive (6) covers itself and the statement below it (7).
+	if !covered("govet", 6) || !covered("govet", 7) || covered("staticcheck", 7) {
+		t.Error("lines 6-7 are nolint:govet only")
 	}
-	// Bare //nolint covers all linters via "*".
-	if !idx[8]["*"] {
-		t.Errorf("line 8 bare nolint should set *, got %v", idx[8])
+	// Bare //nolint covers every linter.
+	if !covered("govet", 8) || !covered("anything", 8) {
+		t.Error("line 8's bare nolint covers every linter")
 	}
 }
 
-func TestScanNolintWordBoundary(t *testing.T) {
+// golangci ties a directive on its own line to the AST node starting on the
+// next line at the same column, and covers the whole node: above a `func`, the
+// body; above `package`, the file. A line-based scan covered only the next
+// line, so findings inside a nolint'd function still failed the gate.
+func TestNolintCoversTheNodeBelow(t *testing.T) {
+	covered := nolintIn(t, `package p
+
+//nolint:govet // generated-ish helper
+func F() {
+	a := 1
+	_ = a
+}
+
+func G() {
+	//nolint:staticcheck
+	if true {
+		_ = 1
+	}
+	_ = 2
+}
+
+	//nolint:govet
+func H() {
+	_ = 3
+}
+`)
+	for line := 3; line <= 7; line++ {
+		if !covered("govet", line) {
+			t.Errorf("line %d is inside the nolint'd func F", line)
+		}
+	}
+	if covered("staticcheck", 5) {
+		t.Error("F's directive is scoped to govet")
+	}
+	if !covered("staticcheck", 12) || !covered("staticcheck", 13) {
+		t.Error("the directive above `if` covers its body")
+	}
+	if covered("staticcheck", 14) {
+		t.Error("the directive above `if` ends with it")
+	}
+	// A directive at another column than the node below covers only itself.
+	if covered("govet", 19) {
+		t.Error("an indented directive above a column-1 func does not cover its body")
+	}
+
+	file := nolintIn(t, "//nolint:govet\npackage p\n\nfunc F() {\n\t_ = 1\n}\n")
+	if !file("govet", 5) || file("staticcheck", 5) {
+		t.Error("a directive above `package` covers the file, for its linters")
+	}
+
+	// A directive ending a doc-comment group covers the func below the group.
+	doc := nolintIn(t, "package p\n\n// Doc.\n//nolint:govet\nfunc F() {\n\t_ = 1\n}\n")
+	if !doc("govet", 6) || doc("staticcheck", 6) {
+		t.Error("a directive in a func's doc comment covers its body, for its linters")
+	}
+
+	// A directive on the last line, with no trailing newline, covers that line.
+	last := nolintIn(t, "package p\n\nvar X = 1 //nolint:govet")
+	if !last("govet", 3) {
+		t.Error("a directive on the file's last line, without a newline, covers it")
+	}
+}
+
+// golangci drops the AST of a file that does not parse, and with it every
+// directive: a syntax error anywhere voids the file's `//nolint`s. A non-Go
+// file has none either.
+func TestNolintRangesNoneWithoutAnAST(t *testing.T) {
 	dir := t.TempDir()
-	file := filepath.Join(dir, "a.go")
-	// `//nolintlint` and `//nolinter` share the `nolint` prefix but are NOT
-	// nolint directives: they must not suppress anything (and in particular must
-	// not be read as a bare `//nolint` that suppresses every linter).
-	src := `package p
+	broken := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(broken, []byte("package p\n\nvar X = 1 //nolint:govet\n\nfunc F( {\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := nolintRanges(broken); got != nil {
+		t.Errorf("a file with a syntax error has no ranges, got %v", got)
+	}
+	asm := filepath.Join(dir, "a_amd64.s")
+	if err := os.WriteFile(asm, []byte("//nolint:govet\nTEXT ·F(SB),$0\n\tRET\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := nolintRanges(asm); got != nil {
+		t.Errorf("an assembly file has no ranges, got %v", got)
+	}
+}
+
+// Only a comment that starts with `nolint` followed by a space, a colon or
+// nothing is a directive. Everything else here must suppress nothing — in
+// particular not be read as a bare `//nolint` that suppresses every linter.
+func TestNolintIsADirectiveOnlyAtTheStartOfAComment(t *testing.T) {
+	covered := nolintIn(t, `package p
 
 func F(b bool) {
 	_ = b == true //nolintlint
 	_ = b == false //nolinter:staticcheck
-	_ = b == b //nolint:gosimple
+	_ = "//nolint"
+	_ = b // see //nolint for details
+	_ = b /* nolint */
+	_ = b == b //nolint:staticcheck
 }
-`
-	if err := os.WriteFile(file, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
+`)
+	for line := 4; line <= 8; line++ {
+		if covered("staticcheck", line) {
+			t.Errorf("line %d holds no directive", line)
+		}
 	}
-	idx := scanNolint(file)
-
-	if idx[4] != nil {
-		t.Errorf("line 4 //nolintlint must not be a directive, got %v", idx[4])
-	}
-	if idx[5] != nil {
-		t.Errorf("line 5 //nolinter must not be a directive, got %v", idx[5])
-	}
-	// The genuine directive still matches.
-	if !idx[6]["gosimple"] {
-		t.Errorf("line 6 //nolint:gosimple should match, got %v", idx[6])
+	if !covered("staticcheck", 9) {
+		t.Error("line 9's //nolint:staticcheck is a directive")
 	}
 }
 
-func TestScanNolintAllIsWildcard(t *testing.T) {
-	dir := t.TempDir()
-	file := filepath.Join(dir, "a.go")
-	// `//nolint:all` is golangci's wildcard — it must suppress every linter on
-	// the line, exactly like a bare `//nolint`.
-	if err := os.WriteFile(file, []byte("package p\n_ = 0 //nolint:all\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	idx := scanNolint(file)
-	if !idx[2]["*"] {
-		t.Errorf("//nolint:all should set the * wildcard, got %v", idx[2])
-	}
+// The forms golangci reads: `// nolint` with a space, a reason after a second
+// `//`, names in any case.
+func TestNolintForms(t *testing.T) {
+	covered := nolintIn(t, `package p
 
-	s, err := newSuppressor(golangciConfig{})
-	if err != nil {
-		t.Fatal(err)
+func F() {
+	_ = 1 // nolint:govet
+	_ = 2 //nolint:govet,staticcheck // the reason
+	_ = 3 //nolint:GoVet
+	_ = 4 //nolint // the reason
+	_ = 5 //nolint:govet reason without slashes
+}
+`)
+	if !covered("govet", 4) || covered("staticcheck", 4) {
+		t.Error("`// nolint:govet` names govet")
 	}
-	if !s.suppressed("gosimple", file, 2, "msg") {
-		t.Error("//nolint:all must suppress gosimple")
+	if !covered("govet", 5) || !covered("staticcheck", 5) || covered("other", 5) {
+		t.Error("the list ends at the second //")
 	}
-	if !s.suppressed("staticcheck", file, 2, "msg") {
-		t.Error("//nolint:all must suppress staticcheck")
+	if !covered("govet", 6) {
+		t.Error("names are case-insensitive")
+	}
+	if !covered("other", 7) {
+		t.Error("`//nolint // reason` covers every linter")
+	}
+	if covered("govet", 8) {
+		t.Error("a reason without `//` becomes part of the name, as in golangci")
 	}
 }
 
+// `//nolint:all`, and any list naming `all`, is golangci's wildcard — it
+// suppresses every linter on the line, exactly like a bare `//nolint`.
+func TestNolintAllIsWildcard(t *testing.T) {
+	covered := nolintIn(t, "package p\n\nvar _ = 0 //nolint:all\nvar _ = 1 //nolint:govet,all\n")
+	for _, line := range []int{3, 4} {
+		if !covered("govet", line) || !covered("staticcheck", line) {
+			t.Errorf("line %d's directive covers every linter", line)
+		}
+	}
+}
+
+// v2 has no `gosimple` linter; `//nolint:gosimple` is an unknown name that
+// suppresses nothing, as in golangci, since the S checks report as staticcheck.
 func TestSuppressedNolintScoping(t *testing.T) {
-	dir := t.TempDir()
-	file := filepath.Join(dir, "a.go")
-	if err := os.WriteFile(file, []byte("package p\n_ = 0 //nolint:gosimple\n"), 0o644); err != nil {
+	file := filepath.Join(t.TempDir(), "a.go")
+	if err := os.WriteFile(file, []byte("package p\n\nvar _ = 0 //nolint:govet\nvar _ = 1 //nolint:gosimple\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	s, err := newSuppressor(golangciConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !s.suppressed("gosimple", file, 2, "msg") {
-		t.Error("gosimple on line 2 should be suppressed")
+	if !s.suppressed("govet", file, 3, "msg") {
+		t.Error("govet on line 3 should be suppressed")
 	}
-	if s.suppressed("staticcheck", file, 2, "msg") {
-		t.Error("staticcheck must NOT be suppressed by //nolint:gosimple")
+	if s.suppressed("staticcheck", file, 3, "msg") {
+		t.Error("staticcheck must NOT be suppressed by //nolint:govet")
 	}
-	if s.suppressed("gosimple", file, 3, "msg") {
-		t.Error("line 3 must not be suppressed")
+	if s.suppressed("staticcheck", file, 4, "msg") {
+		t.Error("//nolint:gosimple names no v2 linter")
+	}
+	if s.suppressed("govet", file, 5, "msg") {
+		t.Error("line 5 must not be suppressed")
 	}
 }
 

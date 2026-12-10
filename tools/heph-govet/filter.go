@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -9,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -39,10 +39,10 @@ type suppressor struct {
 	matchesPaths bool
 	// generated is "lax" (default), "strict", or "disable".
 	generated string
-	// mu guards the two lazily-filled caches below. unitchecker runs the
-	// selected analyzers concurrently, and every one of them reports through
-	// this single shared suppressor (see withFilter), so both maps are read and
-	// written from several goroutines at once.
+	// mu guards the lazily-filled caches below. unitchecker runs the selected
+	// analyzers concurrently, and every one of them reports through this single
+	// shared suppressor (see withFilter), so the maps are read and written from
+	// several goroutines at once.
 	//
 	// Unsynchronized, this is not a subtle corruption: Go aborts the process
 	// with "fatal error: concurrent map writes", which is unrecoverable and
@@ -50,9 +50,8 @@ type suppressor struct {
 	// default analyzer set was small — widening it to `go vet`'s full suite
 	// made two analyzers report at the same instant often enough to hit it.
 	mu sync.Mutex
-	// nolint is the lazily-scanned per-file directive index: file -> line ->
-	// set of golangci linter names ("*" = all linters).
-	nolint map[string]map[int]map[string]bool
+	// nolint is the lazily-parsed per-file directive index (see nolintRanges).
+	nolint map[string][]nolintRange
 	// genCache memoizes the per-file generated-detection result.
 	genCache map[string]bool
 	// lines memoizes the files a `source` rule had to read, split into lines.
@@ -70,7 +69,7 @@ type excludeRule struct {
 func newSuppressor(cfg golangciConfig) (*suppressor, error) {
 	ex := cfg.Linters.Exclusions
 	s := &suppressor{
-		nolint:    map[string]map[int]map[string]bool{},
+		nolint:    map[string][]nolintRange{},
 		genCache:  map[string]bool{},
 		lines:     map[string][]string{},
 		base:      cfg.baseDir,
@@ -327,20 +326,21 @@ func (s *suppressor) sourceLine(file string, line int) (string, bool) {
 
 func (s *suppressor) nolintCovers(linter, file string, line int) bool {
 	s.mu.Lock()
-	byLine, ok := s.nolint[file]
+	ranges, ok := s.nolint[file]
 	if !ok {
-		// Held across the scan on purpose: the miss happens once per file, and
+		// Held across the parse on purpose: the miss happens once per file, and
 		// serializing it means concurrent reporters on the same file wait for
-		// one scan rather than each running their own.
-		byLine = scanNolint(file)
-		s.nolint[file] = byLine
+		// one parse rather than each running their own.
+		ranges = nolintRanges(file)
+		s.nolint[file] = ranges
 	}
 	s.mu.Unlock()
-	set, ok := byLine[line]
-	if !ok {
-		return false
+	for _, r := range ranges {
+		if r.covers(linter, line) {
+			return true
+		}
 	}
-	return set["*"] || set[linter]
+	return false
 }
 
 // laxGeneratedMarkers are the case-insensitive substrings golangci-lint's "lax"
@@ -400,74 +400,107 @@ func detectGenerated(file, mode string) bool {
 	return false
 }
 
-// nolintRe matches a `//nolint` directive comment. The `\b` after `nolint` is
-// load-bearing: without it, `//nolintlint`, `//nolinter`, etc. would match the
-// `nolint` prefix with an empty linter group and be treated as a bare
-// `//nolint` — silently suppressing *every* linter on that line. The boundary
-// requires `nolint` to be followed by `:`, whitespace, or end-of-comment, as
-// golangci-lint does.
-var nolintRe = regexp.MustCompile(`//\s*nolint\b(:\s*([\w,\s-]+))?`)
-
-// scanNolint indexes a file's `//nolint[:l1,l2]` directives by the lines they
-// cover. A trailing directive covers its own line; a directive on its own line
-// also covers the next line (golangci's leading-comment form). A missing or
-// unreadable file yields an empty index.
-func scanNolint(file string) map[int]map[string]bool {
-	out := map[int]map[string]bool{}
-	f, err := os.Open(file)
-	if err != nil {
-		return out
-	}
-	defer f.Close()
-
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	lineNo := 0
-	for sc.Scan() {
-		lineNo++
-		text := sc.Text()
-		m := nolintRe.FindStringSubmatch(text)
-		if m == nil {
-			continue
-		}
-		set := map[string]bool{}
-		names := strings.TrimSpace(m[2])
-		if names == "" {
-			set["*"] = true
-		} else {
-			for _, n := range strings.Split(names, ",") {
-				n = strings.TrimSpace(n)
-				switch {
-				case n == "":
-					// skip empty entries (e.g. trailing comma)
-				case n == "all":
-					// golangci's `//nolint:all` is the wildcard — same as bare
-					// `//nolint`, it suppresses every linter on the line.
-					set["*"] = true
-				default:
-					set[n] = true
-				}
-			}
-		}
-		addNolint(out, lineNo, set)
-		// Own-line directive (only the comment on the line) also covers the
-		// following line.
-		if strings.HasPrefix(strings.TrimSpace(text), "//") {
-			addNolint(out, lineNo+1, set)
-		}
-	}
-	return out
+// nolintRange is the lines one `//nolint` directive covers, and for which
+// linters.
+type nolintRange struct {
+	from, to int
+	// col is the column of the directive's comment group: a node starting on
+	// the line below at this column extends the range (see nolintRanges).
+	col int
+	// linters are the lowercased names listed; nil means every linter.
+	linters map[string]bool
 }
 
-func addNolint(out map[int]map[string]bool, line int, set map[string]bool) {
-	dst, ok := out[line]
-	if !ok {
-		dst = map[string]bool{}
-		out[line] = dst
+func (r nolintRange) covers(linter string, line int) bool {
+	return line >= r.from && line <= r.to && (r.linters == nil || r.linters[linter])
+}
+
+// nolintPrefixRe is golangci's test for a directive, applied to a comment's
+// text after its leading slashes and spaces: `nolint` followed by a space, a
+// colon or nothing. So `//nolintlint` and `//nolinter:x` are not directives,
+// and neither is `nolint` anywhere but at the start of a comment.
+var nolintPrefixRe = regexp.MustCompile(`^nolint( |:|$)`)
+
+// parseNolint reads one comment as golangci's nolint filter does
+// (extractInlineRangeFromComment). ok is false when it is not a directive.
+// linters is nil for every linter: a bare `//nolint`, anything not followed by
+// a colon (`//nolint // reason`), and any list naming `all`. A list ends at a
+// second `//`, so `//nolint:govet // reason` names govet. Names are lowercased;
+// one heph-govet does not run is kept as written and simply never matches.
+func parseNolint(comment string) (linters map[string]bool, ok bool) {
+	text := strings.TrimLeft(comment, "/ ")
+	if !nolintPrefixRe.MatchString(text) {
+		return nil, false
 	}
-	for k := range set {
-		dst[k] = true
+	if strings.HasPrefix(text, "nolint:all") || !strings.HasPrefix(text, "nolint:") {
+		return nil, true
 	}
+	text, _, _ = strings.Cut(text, "//")
+	linters = map[string]bool{}
+	for _, item := range strings.Split(strings.TrimPrefix(text, "nolint:"), ",") {
+		name := strings.ToLower(strings.TrimSpace(item))
+		if name == "all" {
+			return nil, true
+		}
+		linters[name] = true
+	}
+	return linters, true
+}
+
+// nolintRanges is every range the `//nolint` directives in `file` cover, as
+// golangci's nolint filter computes them: a directive covers the lines of its
+// comment group, and when an AST node starts on the line just below the group,
+// at the group's column, the whole node as well. So a directive
+//
+//   - trailing a statement covers that line;
+//   - above a statement, a declaration or a `func` covers all of it, body
+//     included;
+//   - above the `package` clause covers the file.
+//
+// A file that does not parse, cannot be read, or is not Go (an assembly file)
+// has none: golangci reads directives from the AST only, and drops a partial
+// one, so a syntax error anywhere in the file voids every directive in it.
+func nolintRanges(file string) []nolintRange {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, file, nil, parser.ParseComments)
+	if err != nil {
+		return nil
+	}
+	var direct []nolintRange
+	for _, g := range f.Comments {
+		for _, c := range g.List {
+			linters, ok := parseNolint(c.Text)
+			if !ok {
+				continue
+			}
+			start := fset.Position(g.Pos())
+			direct = append(direct, nolintRange{
+				from:    start.Line,
+				to:      fset.Position(g.End()).Line,
+				col:     start.Column,
+				linters: linters,
+			})
+		}
+	}
+	if len(direct) == 0 {
+		return nil
+	}
+	out := slices.Clone(direct)
+	ast.Inspect(f, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		start := fset.Position(n.Pos())
+		for _, r := range direct {
+			if r.to == start.Line-1 && r.col == start.Column {
+				r.to = max(r.to, fset.Position(n.End()).Line)
+				out = append(out, r)
+				break
+			}
+		}
+		return true
+	})
+	return out
 }
 
 // wrapAnalyzers returns the selected analyzers with their emission filtered by
