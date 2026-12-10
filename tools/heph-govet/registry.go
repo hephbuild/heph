@@ -53,19 +53,10 @@ func registry(cfg golangciConfig) (map[string][]*analysis.Analyzer, error) {
 		"staticcheck": filterChecks(honnefAnalyzers(slices.Concat(
 			staticcheck.Analyzers, stylecheck.Analyzers, simple.Analyzers, quickfix.Analyzers,
 		)), s.Staticcheck.Checks),
-		// v1 names, kept so a config that still enables them keeps working.
-		// golangci v2 no longer has these linters; see v1Aliases.
-		"gosimple":   filterChecks(honnefAnalyzers(simple.Analyzers), s.Gosimple.Checks),
-		"stylecheck": filterChecks(honnefAnalyzers(stylecheck.Analyzers), s.Stylecheck.Checks),
+		// No `gosimple`/`stylecheck`: golangci v2 removed both names, and a
+		// config that still uses them is refused as v1 (refuseV1).
 	}, nil
 }
-
-// v1Aliases are registry names golangci v2 dropped when it folded them into
-// `staticcheck`. They stay selectable by name, but `default: all` leaves them
-// out: their checks already run under `staticcheck`, and adding them back with
-// their own `checks` would re-enable what `settings.staticcheck.checks` turned
-// off.
-var v1Aliases = map[string]bool{"gosimple": true, "stylecheck": true}
 
 // govetEntry is a vet analyzer plus whether it belongs to the default `govet`
 // group. Off-by-default entries are opt-in via `settings.govet`.
@@ -145,13 +136,11 @@ func honnefAnalyzers(in []*lint.Analyzer) []*analysis.Analyzer {
 // ineffassign, staticcheck and unused.
 var defaultStandard = []string{"govet", "staticcheck"}
 
-// defaultAll is every linter known to this binary, less the v1 aliases.
+// defaultAll is every linter known to this binary.
 func defaultAll(r map[string][]*analysis.Analyzer) []string {
 	names := make([]string, 0, len(r))
 	for name := range r {
-		if !v1Aliases[name] {
-			names = append(names, name)
-		}
+		names = append(names, name)
 	}
 	return names
 }

@@ -334,9 +334,9 @@ func TestDefaultStandardRunsStaticcheck(t *testing.T) {
 	}
 }
 
-// `default: all` must not add the v1 aliases back: their own default `checks`
-// would re-enable what `settings.staticcheck.checks` disabled.
-func TestDefaultAllLeavesOutV1Aliases(t *testing.T) {
+// `default: all` is govet + staticcheck, and `settings.staticcheck.checks`
+// is the only selection of honnef checks: nothing re-enables one it disabled.
+func TestDefaultAllHonoursStaticcheckChecks(t *testing.T) {
 	var cfg golangciConfig
 	cfg.Linters.Default = "all"
 	cfg.Linters.Settings.Staticcheck.Checks = []string{"all", "-ST1005"}
@@ -345,20 +345,18 @@ func TestDefaultAllLeavesOutV1Aliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	if names(got)["ST1005"] {
-		t.Fatal("ST1005 disabled in staticcheck.checks came back through the stylecheck alias")
+		t.Fatal("ST1005 disabled in staticcheck.checks came back")
 	}
 }
 
-func TestNolintLinterNameCollapsesHonnefToStaticcheck(t *testing.T) {
-	// golangci v2 merged gosimple/stylecheck into staticcheck, so all three
-	// honnef families are suppressed with //nolint:staticcheck.
-	for _, fam := range []string{"staticcheck", "gosimple", "stylecheck"} {
-		if got := nolintLinterName(fam); got != "staticcheck" {
-			t.Errorf("nolintLinterName(%q) = %q, want staticcheck", fam, got)
+// golangci v2 has no `gosimple` or `stylecheck` linter: a v2 config naming one
+// is unknown there, so the registry does not know them either.
+func TestRegistryHasNoV1Linters(t *testing.T) {
+	r := mustRegistry(t, golangciConfig{})
+	for _, n := range []string{"gosimple", "stylecheck"} {
+		if _, ok := r[n]; ok {
+			t.Errorf("%s is a v1 linter name", n)
 		}
-	}
-	if got := nolintLinterName("govet"); got != "govet" {
-		t.Errorf("nolintLinterName(govet) = %q, want govet", got)
 	}
 }
 
@@ -429,7 +427,7 @@ func TestApplyHonnefConfigOverridesInitialisms(t *testing.T) {
 	t.Cleanup(func() { config.Analyzer.Run = orig })
 
 	applyHonnefConfig(linterSettings{
-		Stylecheck: honnefSettings{Initialisms: []string{"XML", "GRPC"}},
+		Staticcheck: honnefSettings{Initialisms: []string{"XML", "GRPC"}},
 	})
 	res, err := config.Analyzer.Run(nil)
 	if err != nil {

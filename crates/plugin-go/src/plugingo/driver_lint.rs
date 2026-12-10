@@ -660,7 +660,7 @@ fn relativize_report_paths(json: &[u8], ws_root: &std::path::Path) -> Vec<u8> {
 /// honnef check under `staticcheck` (SA/S/ST/QF — uppercase codes), so those
 /// report as `staticcheck`. Everything else is a `go vet` pass (`printf`,
 /// `lostcancel`, … — lowercase names), exposed as `govet`. Mirrors heph-govet's
-/// own analyzer→linter map (`nolintLinterName`).
+/// own analyzer→linter map (its registry, keyed by golangci v2 linter name).
 fn golangci_linter_of(analyzer: &str) -> &str {
     if analyzer.starts_with(|c: char| c.is_ascii_uppercase()) {
         "staticcheck"
