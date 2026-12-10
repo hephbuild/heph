@@ -3769,6 +3769,11 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
             }
         }
     }
+
+    fn store_stamp(&self) -> Option<SystemTime> {
+        let engine = self.engine.upgrade()?;
+        crate::engine::credential_store::store_stamp(&engine.home)
+    }
 }
 
 impl Engine {

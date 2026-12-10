@@ -88,6 +88,16 @@ pub fn store_root(home: &Path) -> PathBuf {
     home.join("auth")
 }
 
+/// The store's stamp: [`store_root`]'s modification time, which every write
+/// and removal of an entry moves (entries are replaced, never rewritten in
+/// place). `None` when it does not exist. A remembered failure holds until it
+/// moves, as `heph auth login` moves it (D37).
+pub(crate) fn store_stamp(home: &Path) -> Option<SystemTime> {
+    std::fs::metadata(store_root(home))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
 /// The disk tier.
 ///
 /// A plain directory of `0600` JSON files under a `0700` directory. Deliberately
