@@ -77,6 +77,24 @@ func TestLoadConfigRefusesOtherVersions(t *testing.T) {
 	}
 }
 
+// Exclusion paths are matched relative to the config's directory. "cfg" and
+// "gomod" name that directory (the config sits next to go.mod); "gitroot" and
+// "wd" do not, and are refused rather than matched against the wrong base.
+func TestLoadConfigRelativePathMode(t *testing.T) {
+	for _, mode := range []string{"", "cfg", "gomod"} {
+		if _, err := loadYAML(t, "version: \"2\"\nrun:\n  relative-path-mode: \""+mode+"\"\n"); err != nil {
+			t.Errorf("%q: %v", mode, err)
+		}
+	}
+	for _, mode := range []string{"gitroot", "wd", "nonsense"} {
+		_, err := loadYAML(t, "version: \"2\"\nrun:\n  relative-path-mode: "+mode+"\n")
+		want := `run.relative-path-mode: "` + mode + `" is not supported`
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want %q, got %v", mode, want, err)
+		}
+	}
+}
+
 func TestLoadConfigAcceptsV2(t *testing.T) {
 	for name, yml := range map[string]string{
 		"version string": "version: \"2\"\nlinters:\n  default: standard\n",
