@@ -1,0 +1,135 @@
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use super::*;
+use hplugin::credential::declare::testing::{assert_pure_across_environments, call, canonical};
+use serde_json::json;
+use std::collections::HashMap;
+
+/// A function, its arguments, and what its refusal must say.
+type Refusal<'a> = (&'a str, &'a [(&'a str, Value)], &'a str);
+
+fn s(v: &str) -> Value {
+    Value::String(v.to_string())
+}
+
+fn def(name: &str) -> PluginFnDef {
+    functions("gcp")
+        .into_iter()
+        .find(|d| d.name == name)
+        .unwrap_or_else(|| panic!("no function heph.gcp.{name}"))
+}
+
+fn expand(name: &str, named: &[(&str, Value)]) -> anyhow::Result<serde_json::Value> {
+    call(&def(name), named).map(|v| canonical(&v))
+}
+
+/// D3: the expansion is the `heph.auth.exec(...)` docs/CREDENTIALS.md writes
+/// out: `config-helper`'s JSON, the token and its reported expiry, kind
+/// `bearer`, and the `45m` ttl that bounds a token whose expiry is missing.
+#[test]
+fn gcp_access_token_yields_bearer_with_the_ttl() -> anyhow::Result<()> {
+    let got = expand("access_token", &[("tool", s("//tools:gcloud"))])?;
+    assert_eq!(
+        got,
+        json!({
+            "kind": "exec",
+            "run": ["gcloud", "config", "config-helper", "--format=json"],
+            "fields": {"token": "credential.access_token"},
+            "expires": "credential.token_expiry",
+            "yields": "bearer",
+            "ttl": ACCESS_TOKEN_TTL,
+            "login": [["gcloud", "auth", "login"]],
+            "tools": ["//tools:gcloud"],
+        })
+    );
+    Ok(())
+}
+
+/// `bin`, `ttl` and the common fields reach the declaration as written.
+#[test]
+fn access_token_passes_bin_ttl_and_the_common_fields_through() -> anyhow::Result<()> {
+    let present = Value::Map(HashMap::from([(
+        "env".to_string(),
+        Value::Map(HashMap::from([(
+            "GOOGLE_OAUTH_ACCESS_TOKEN".to_string(),
+            s("${token}"),
+        )])),
+    )]));
+    let got = expand(
+        "access_token",
+        &[
+            ("tool", s("//tools:gcloud|bin")),
+            ("bin", s("gcloud-beta")),
+            ("ttl", s("10m")),
+            ("credentials", Value::List(vec![s("//auth:gcp")])),
+            ("when", s("env:LAPTOP")),
+            ("present", present),
+        ],
+    )?;
+    assert_eq!(got["run"][0], "gcloud-beta");
+    assert_eq!(got["login"], json!([["gcloud-beta", "auth", "login"]]));
+    assert_eq!(got["tools"], json!(["//tools:gcloud|bin"]));
+    assert_eq!(got["ttl"], "10m");
+    assert_eq!(got["credentials"], json!(["//auth:gcp"]));
+    assert_eq!(got["when"], "env:LAPTOP");
+    assert_eq!(
+        got["present"],
+        json!({"env": {"GOOGLE_OAUTH_ACCESS_TOKEN": "${token}"}})
+    );
+    Ok(())
+}
+
+/// A bad argument fails at BUILD evaluation, naming the function and the
+/// argument.
+#[test]
+fn bad_arguments_are_refused_naming_the_function() {
+    let cases: &[Refusal<'_>] = &[
+        ("access_token", &[], "tool"),
+        (
+            "access_token",
+            &[("tool", s(""))],
+            "heph.gcp.access_token: `tool` must not be empty",
+        ),
+        (
+            "access_token",
+            &[("tool", s("//tools:gcloud")), ("bin", s(""))],
+            "heph.gcp.access_token: `bin` must not be empty",
+        ),
+        ("access_token", &[("tool", Value::Int(1))], "tool"),
+        (
+            "access_token",
+            &[("tool", s("//tools:gcloud")), ("scopes", s("x"))],
+            "scopes",
+        ),
+    ];
+    for (name, args, want) in cases {
+        let err = expand(name, args).expect_err(name);
+        assert!(
+            format!("{err:#}").contains(want),
+            "{name} {args:?}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn every_function_is_documented() {
+    for d in functions("gcp") {
+        assert!(!d.doc.is_empty(), "heph.gcp.{} has no doc", d.name);
+    }
+}
+
+/// Same arguments, same declaration, with the environment (`CLOUDSDK_*`
+/// included), `$HOME` and the cwd changed between the calls.
+#[test]
+fn convenience_functions_are_pure() {
+    assert_pure_across_environments("functions::tests::convenience_functions_are_pure", || {
+        let v = expand("access_token", &[("tool", s("//tools:gcloud"))])
+            .unwrap_or_else(|e| panic!("access_token: {e:#}"));
+        let every: Vec<String> = functions("gcp").into_iter().map(|d| d.name).collect();
+        assert_eq!(every, ["access_token"], "every function is rendered");
+        json!({ "access_token": v })
+    });
+}
