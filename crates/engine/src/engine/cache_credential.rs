@@ -17,12 +17,12 @@
 //! field names of each material kind.
 
 use crate::engine::Engine;
-use crate::engine::credential::{Chain, Material};
+use crate::engine::credential::{Acquired, Chain, Material, Rerun};
 use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use async_trait::async_trait;
-use hbuiltins::plugincredential::{DRIVER_NAME, SourceKind, parse_declaration};
+use hbuiltins::plugincredential::{CredentialDef, DRIVER_NAME, SourceKind, parse_declaration};
 use hmodel::htaddr::Addr;
 use object_store::CredentialProvider;
 use object_store::aws::AwsCredential;
@@ -32,8 +32,9 @@ use object_store::client::{
 };
 use object_store::gcp::GcpCredential;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, SystemTime};
 
 /// Material in the shape one cache client takes. Never `Debug`-printed with its
 /// values: see the manual impl.
@@ -174,9 +175,199 @@ pub enum CacheCredentialState {
     },
 }
 
+/// Why a credentialed cache sat out a lookup or an operation. A skip is not a
+/// failure of the cache: it never reaches the error breaker (D33).
+///
+/// The first three are decided at a target's pre-lock point, before any
+/// client call; the last three by the client, on one operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheSkipReason {
+    /// The target is in the credential's closure set (D36).
+    Closure,
+    /// The credential's closure walk is running on this request (D36).
+    ClosurePending,
+    /// The closure walk found a cycle, or could not finish: the cache is off
+    /// for the request.
+    ClosureFailed,
+    /// The material lapsed and this engine keeps no sandbox to re-run its
+    /// source in: the operation skips, and the next pre-lock point makes a
+    /// first fetch.
+    LapsedUnderLock,
+    /// The refresh waited on another process's credential lock (a sign-in in
+    /// progress) past its bound.
+    CredentialBusy,
+    /// The credential is disabled: its fetch or refresh failed, or its
+    /// material does not fit the cache.
+    Disabled,
+}
+
+impl CacheSkipReason {
+    pub const ALL: [Self; 6] = [
+        Self::Closure,
+        Self::ClosurePending,
+        Self::ClosureFailed,
+        Self::LapsedUnderLock,
+        Self::CredentialBusy,
+        Self::Disabled,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Closure => "closure",
+            Self::ClosurePending => "closure_pending",
+            Self::ClosureFailed => "closure_failed",
+            Self::LapsedUnderLock => "lapsed_under_lock",
+            Self::CredentialBusy => "credential_busy",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// How many lookups and operations skipped one credentialed cache, by
+/// reason, over the engine's life.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CacheCredentialSkips {
+    pub closure: u64,
+    pub closure_pending: u64,
+    pub closure_failed: u64,
+    pub lapsed_under_lock: u64,
+    pub credential_busy: u64,
+    pub disabled: u64,
+}
+
+impl CacheCredentialSkips {
+    pub fn get(&self, reason: CacheSkipReason) -> u64 {
+        match reason {
+            CacheSkipReason::Closure => self.closure,
+            CacheSkipReason::ClosurePending => self.closure_pending,
+            CacheSkipReason::ClosureFailed => self.closure_failed,
+            CacheSkipReason::LapsedUnderLock => self.lapsed_under_lock,
+            CacheSkipReason::CredentialBusy => self.credential_busy,
+            CacheSkipReason::Disabled => self.disabled,
+        }
+    }
+}
+
+/// The error a cache client gets for an operation its credential made it
+/// skip. Found in an error chain by [`is_credential_skip`], which keeps it
+/// out of the breaker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheCredentialSkip {
+    pub cache: String,
+    pub credential: Addr,
+    pub reason: CacheSkipReason,
+}
+
+impl std::fmt::Display for CacheCredentialSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "remote cache {:?} skipped this operation: credential {} ",
+            self.cache, self.credential
+        )?;
+        f.write_str(match self.reason {
+            CacheSkipReason::Closure => "is needed to build this target",
+            CacheSkipReason::ClosurePending => "was still working out what it needs",
+            CacheSkipReason::ClosureFailed => "cannot be fetched in this request",
+            CacheSkipReason::LapsedUnderLock => {
+                "lapsed, and this process keeps no sandbox to re-run its source in"
+            }
+            CacheSkipReason::CredentialBusy => {
+                "lapsed while another process held its lock (a sign-in in progress?)"
+            }
+            CacheSkipReason::Disabled => "is disabled for this cache",
+        })
+    }
+}
+
+impl std::error::Error for CacheCredentialSkip {}
+
+/// Whether `e` is, anywhere in its chain, an operation a credentialed cache
+/// skipped. An `io::Error` built around another error (object_store's
+/// `BufWriter` reports a failed upload that way) hides it from `source()`, so
+/// it is unwrapped by hand, as `is_auth_failure` does.
+pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
+    fn link(e: &(dyn std::error::Error + 'static)) -> bool {
+        e.is::<CacheCredentialSkip>()
+            || e.downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .is_some_and(|inner| {
+                    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(inner);
+                    while let Some(c) = cur {
+                        if link(c) {
+                            return true;
+                        }
+                        cur = c.source();
+                    }
+                    false
+                })
+    }
+    e.chain().any(link)
+}
+
+/// The bound on a refresh's wait for the cross-process credential lock under
+/// a target's lock: well under the cache's 60s metadata timeout, so a sign-in
+/// waiting on a browser in another terminal costs one skipped operation, not
+/// a timed-out one (D33). A source's shorter `timeout` bounds it further.
+pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
+
+/// Material the client signs with, and when it lapses.
+struct Held {
+    client: Arc<ClientMaterial>,
+    expires_at: Option<u64>,
+    acquired_at: SystemTime,
+}
+
+impl Held {
+    fn of(client: ClientMaterial, acquired: &Acquired) -> Self {
+        Self {
+            client: Arc::new(client),
+            expires_at: acquired.material.expires_at,
+            acquired_at: acquired.acquired_at,
+        }
+    }
+
+    fn usable_at(&self, now: SystemTime) -> bool {
+        // The store's rule, margin included: no copy of it here.
+        Material {
+            expires_at: self.expires_at,
+            ..Material::default()
+        }
+        .usable_at(now, self.acquired_at)
+    }
+}
+
+/// What re-runs the source the first fetch chose, with no engine call (D11,
+/// D29). Weak: the engine owns the cache set that owns the cell.
+struct Refresher {
+    engine: Weak<Engine>,
+    /// The declaration as the first fetch read it.
+    def: CredentialDef,
+    source_index: usize,
+}
+
+/// A failed fetch or refresh, remembered (D37).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Remembered {
+    /// The root request it failed in, when known: a refresh under a lock
+    /// belongs to none.
+    request: Option<String>,
+    /// The material store as it stood after the failure.
+    store: Option<SystemTime>,
+}
+
+/// The material store's stamp: its directory's modification time, which
+/// every write and removal of an entry moves (entries are replaced, never
+/// rewritten in place). `None` when it does not exist.
+fn store_stamp(home: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(crate::engine::credential_store::store_root(home))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
 /// One credentialed cache's credential: its state and its current material.
 /// Shared by the engine, which fetches, and the cache's client, which only
-/// reads (it never starts a fetch, D11).
+/// reads and refreshes in place (it never starts a first fetch, D11).
 pub(crate) struct CacheCredentialCell {
     cache: String,
     credential: Addr,
@@ -186,44 +377,28 @@ pub(crate) struct CacheCredentialCell {
     state: parking_lot::Mutex<CellState>,
     /// Mirrors `state == Enabled`, for the per-request check.
     enabled: AtomicBool,
-    material: parking_lot::RwLock<Option<Arc<ClientMaterial>>>,
-    skips: SkipCounters,
+    material: parking_lot::RwLock<Option<Arc<Held>>>,
+    /// Set by the first fetch that enabled the cache.
+    refresher: parking_lot::Mutex<Option<Arc<Refresher>>>,
+    /// Serializes refreshes: a second operation that finds the material
+    /// lapsed waits on the first one's process run, then takes its material.
+    refresh_lock: tokio::sync::Mutex<()>,
+    /// Set while the cell is disabled by a failed fetch or refresh.
+    failure: parking_lot::Mutex<Option<Remembered>>,
+    /// How many times a lapse handed the cache back (`unfetch`): part of
+    /// the request's fetch memo key, so the request fetches again.
+    unfetched: AtomicU64,
+    /// One per [`CacheSkipReason`], in [`CacheSkipReason::ALL`]'s order.
+    skips: [AtomicU64; CacheSkipReason::ALL.len()],
 }
 
 /// The cell's state, and how many first fetches are running (one per
 /// request at most, D34).
+///
+/// Lock order: `state`, then `material`, `refresher`, `failure`.
 struct CellState {
     state: CacheCredentialState,
     fetchers: usize,
-}
-
-/// Why a target's pre-lock point skipped a credentialed cache that could not
-/// serve yet. A skip is never an error: it never reaches the breaker (D33).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SkipReason {
-    /// The target is in the credential's closure set (D36).
-    Closure,
-    /// The credential's closure walk is running on this request (D36).
-    ClosurePending,
-    /// The closure walk found a cycle, or could not finish: the cache is off
-    /// for the request.
-    ClosureFailed,
-}
-
-#[derive(Default)]
-struct SkipCounters {
-    closure: AtomicU64,
-    closure_pending: AtomicU64,
-    closure_failed: AtomicU64,
-}
-
-/// How many lookups skipped a credentialed cache, by reason, over the
-/// engine's life.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-pub struct CacheCredentialSkips {
-    pub closure: u64,
-    pub closure_pending: u64,
-    pub closure_failed: u64,
 }
 
 impl std::fmt::Debug for CacheCredentialCell {
@@ -249,7 +424,11 @@ impl CacheCredentialCell {
             }),
             enabled: AtomicBool::new(false),
             material: parking_lot::RwLock::new(None),
-            skips: SkipCounters::default(),
+            refresher: parking_lot::Mutex::new(None),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            failure: parking_lot::Mutex::new(None),
+            unfetched: AtomicU64::new(0),
+            skips: Default::default(),
         })
     }
 
@@ -275,46 +454,273 @@ impl CacheCredentialCell {
         self.state.lock().state.clone()
     }
 
-    /// The lookups that skipped this cache, by reason.
+    /// The lookups and operations that skipped this cache, by reason.
     pub(crate) fn skips(&self) -> CacheCredentialSkips {
+        let count = |reason: CacheSkipReason| self.skip_count(reason);
         CacheCredentialSkips {
-            closure: self.skips.closure.load(Ordering::Relaxed),
-            closure_pending: self.skips.closure_pending.load(Ordering::Relaxed),
-            closure_failed: self.skips.closure_failed.load(Ordering::Relaxed),
+            closure: count(CacheSkipReason::Closure),
+            closure_pending: count(CacheSkipReason::ClosurePending),
+            closure_failed: count(CacheSkipReason::ClosureFailed),
+            lapsed_under_lock: count(CacheSkipReason::LapsedUnderLock),
+            credential_busy: count(CacheSkipReason::CredentialBusy),
+            disabled: count(CacheSkipReason::Disabled),
         }
     }
 
-    fn count_skip(&self, reason: SkipReason) {
-        let counter = match reason {
-            SkipReason::Closure => &self.skips.closure,
-            SkipReason::ClosurePending => &self.skips.closure_pending,
-            SkipReason::ClosureFailed => &self.skips.closure_failed,
+    /// How many lookups or operations skipped this cache for `reason`.
+    pub(crate) fn skip_count(&self, reason: CacheSkipReason) -> u64 {
+        self.skip_counter(reason).load(Ordering::Relaxed)
+    }
+
+    /// Count one skip.
+    fn count_skip(&self, reason: CacheSkipReason) {
+        self.skip_counter(reason).fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn skip_counter(&self, reason: CacheSkipReason) -> &AtomicU64 {
+        let [closure, pending, failed, lapsed, busy, disabled] = &self.skips;
+        match reason {
+            CacheSkipReason::Closure => closure,
+            CacheSkipReason::ClosurePending => pending,
+            CacheSkipReason::ClosureFailed => failed,
+            CacheSkipReason::LapsedUnderLock => lapsed,
+            CacheSkipReason::CredentialBusy => busy,
+            CacheSkipReason::Disabled => disabled,
+        }
+    }
+
+    /// Whether a lookup of root request `request` has a first fetch to make:
+    /// the cell is not enabled, and not disabled by a failure this request
+    /// cannot retry (D37). Read again under the state lock by `claim`.
+    fn needs_fetch(&self, request: &str, home: &std::path::Path) -> bool {
+        match self.state.lock().state {
+            CacheCredentialState::NotBootstrapped | CacheCredentialState::Fetching => true,
+            CacheCredentialState::Enabled => false,
+            CacheCredentialState::Disabled { .. } => self.retryable(request, home),
+        }
+    }
+
+    /// Whether the remembered failure lets `request` fetch again: only
+    /// another root request, and only once the material store changed (D37).
+    /// No memory (a kind mismatch) never does.
+    fn retryable(&self, request: &str, home: &std::path::Path) -> bool {
+        self.failure
+            .lock()
+            .as_ref()
+            .is_some_and(|f| f.request.as_deref() != Some(request) && f.store != store_stamp(home))
+    }
+
+    /// An enabled cell holding a bearer that never lapses.
+    #[cfg(test)]
+    pub(crate) fn enabled_for_tests(cache: &str, credential: &Addr) -> Arc<Self> {
+        let cell = Self::new(cache, credential, "http");
+        cell.enabled.store(true, Ordering::Release);
+        cell.state.lock().state = CacheCredentialState::Enabled;
+        *cell.material.write() = Some(Arc::new(Held {
+            client: Arc::new(ClientMaterial::Bearer("T".into())),
+            expires_at: None,
+            acquired_at: SystemTime::now(),
+        }));
+        cell
+    }
+
+    /// The error of one skipped operation, as the client returns it.
+    #[cfg(test)]
+    pub(crate) fn skip_for_tests(&self, reason: CacheSkipReason) -> object_store::Error {
+        self.skip(reason)
+    }
+
+    /// Count one skipped operation, and the error its client returns.
+    fn skip(&self, reason: CacheSkipReason) -> object_store::Error {
+        self.count_skip(reason);
+        object_store::Error::Generic {
+            store: "remote-cache",
+            source: Box::new(CacheCredentialSkip {
+                cache: self.cache.clone(),
+                credential: self.credential.clone(),
+                reason,
+            }),
+        }
+    }
+
+    /// Why an operation finds the cell not enabled.
+    fn not_enabled(&self) -> CacheSkipReason {
+        match self.state.lock().state {
+            CacheCredentialState::Disabled { .. } => CacheSkipReason::Disabled,
+            _ => CacheSkipReason::LapsedUnderLock,
+        }
+    }
+
+    /// The current material, if it is still usable at `now`.
+    fn usable(&self, now: SystemTime) -> Option<Arc<ClientMaterial>> {
+        self.material
+            .read()
+            .as_ref()
+            .filter(|held| held.usable_at(now))
+            .map(|held| Arc::clone(&held.client))
+    }
+
+    /// The material for one operation of the cache's client.
+    ///
+    /// Usable material is returned as it is. Lapsed material is refreshed in
+    /// place: the source the first fetch chose re-runs in the sandbox this
+    /// engine kept for it, resolving nothing through the engine and taking no
+    /// result lock (D11, D29). The operation skips the cache instead, never
+    /// failing on it, when there is nothing to re-run in (`lapsed_under_lock`,
+    /// and the next pre-lock point makes a first fetch), when another process
+    /// holds the credential lock past [`LAPSE_LOCK_WAIT`] (`credential_busy`),
+    /// or when the refresh failed: that disables the cache, remembered until
+    /// the material store changes (D37).
+    async fn material_for_op(&self) -> object_store::Result<Arc<ClientMaterial>> {
+        if let Some(client) = self.usable(SystemTime::now()) {
+            return Ok(client);
+        }
+        if !self.enabled() {
+            return Err(self.skip(self.not_enabled()));
+        }
+        let Some(refresher) = self.refresher.lock().clone() else {
+            self.unfetch();
+            return Err(self.skip(CacheSkipReason::LapsedUnderLock));
         };
-        counter.fetch_add(1, Ordering::Relaxed);
+        // One refresh at a time: a second operation waits on the first one's
+        // process run, bounded by the source's timeout, then takes its result.
+        let _serial = self.refresh_lock.lock().await;
+        if let Some(client) = self.usable(SystemTime::now()) {
+            return Ok(client);
+        }
+        if !self.enabled() {
+            return Err(self.skip(self.not_enabled()));
+        }
+        let Some(engine) = refresher.engine.upgrade() else {
+            self.unfetch();
+            return Err(self.skip(CacheSkipReason::LapsedUnderLock));
+        };
+        let rerun = engine
+            .rerun_without_engine(
+                &self.credential,
+                &refresher.def,
+                refresher.source_index,
+                LAPSE_LOCK_WAIT,
+            )
+            .await;
+        match rerun {
+            Ok(Rerun::Acquired(acquired)) => {
+                match client_material(self.backend_kind, &acquired.material) {
+                    Ok(client) => {
+                        let held = Held::of(client, &acquired);
+                        let client = Arc::clone(&held.client);
+                        *self.material.write() = Some(Arc::new(held));
+                        Ok(client)
+                    }
+                    Err(mismatch) => {
+                        self.disable_enabled(
+                            "kind",
+                            format!("does not fit the cache: {mismatch}"),
+                            None,
+                        );
+                        Err(self.skip(CacheSkipReason::Disabled))
+                    }
+                }
+            }
+            Ok(Rerun::NoSandbox) => {
+                self.unfetch();
+                Err(self.skip(CacheSkipReason::LapsedUnderLock))
+            }
+            Ok(Rerun::Busy) => Err(self.skip(CacheSkipReason::CredentialBusy)),
+            // Its own request is never cancelled; a cancellation from below
+            // is not a failure to remember (D30).
+            Err(e) if hplugin::error::is_cancelled(&e) => {
+                Err(self.skip(CacheSkipReason::CredentialBusy))
+            }
+            Err(e) => {
+                let (line, _) =
+                    crate::engine::remote_cache::one_line(&hcore::hmemoizer::chain_message(&e));
+                self.disable_enabled(
+                    "refresh",
+                    format!("could not be refreshed ({line})"),
+                    Some(Remembered {
+                        request: None,
+                        store: store_stamp(&engine.home),
+                    }),
+                );
+                Err(self.skip(CacheSkipReason::Disabled))
+            }
+        }
     }
 
-    /// Whether the cell is enabled or disabled for good: nothing left to
-    /// fetch.
-    fn settled(&self) -> bool {
-        matches!(
-            self.state.lock().state,
-            CacheCredentialState::Enabled | CacheCredentialState::Disabled { .. }
-        )
+    /// Back to `NotBootstrapped` from `Enabled`: the material lapsed and only
+    /// a first fetch, at a pre-lock point, can replace it.
+    fn unfetch(&self) {
+        let mut st = self.state.lock();
+        if st.state != CacheCredentialState::Enabled {
+            return;
+        }
+        self.enabled.store(false, Ordering::Release);
+        *self.material.write() = None;
+        *self.refresher.lock() = None;
+        self.unfetched.fetch_add(1, Ordering::Relaxed);
+        st.state = CacheCredentialState::NotBootstrapped;
     }
 
-    fn current(&self) -> Option<Arc<ClientMaterial>> {
-        self.material.read().clone()
+    /// Disable an enabled cache whose refresh failed. A cell that is no
+    /// longer enabled (another operation unfetched or disabled it first) is
+    /// left as it is.
+    fn disable_enabled(&self, phase: &'static str, reason: String, failure: Option<Remembered>) {
+        let mut st = self.state.lock();
+        if st.state == CacheCredentialState::Enabled {
+            self.disable_locked(&mut st, phase, reason, failure);
+        }
     }
 
-    /// Join the first fetch: `None` once the cell is settled. Several
-    /// requests may each hold a claim, since a request never waits on
-    /// another's fetch (D34); the first to settle wins, and the cell is
-    /// `NotBootstrapped` again once every claim dropped unsettled.
-    fn claim(self: &Arc<Self>) -> Option<FetchClaim> {
+    /// Disable the cache for the rest of the run, with the one warning naming
+    /// the sign-in command. `failure` is what lets a later root request fetch
+    /// again once the material store changed (D37); `None` never does.
+    fn disable_locked(
+        &self,
+        st: &mut CellState,
+        phase: &'static str,
+        reason: String,
+        failure: Option<Remembered>,
+    ) {
+        tracing::warn!(
+            cache = %self.cache,
+            credential = %self.credential,
+            phase,
+            "remote cache {:?}: credential {} {}; builds continue without it for the rest \
+             of this run. To sign in again, run `{}`",
+            self.cache,
+            self.credential,
+            reason,
+            self.remedy,
+        );
+        self.enabled.store(false, Ordering::Release);
+        *self.material.write() = None;
+        *self.refresher.lock() = None;
+        *self.failure.lock() = failure;
+        st.state = CacheCredentialState::Disabled {
+            phase,
+            reason,
+            remedy: self.remedy.split(' ').map(str::to_owned).collect(),
+        };
+    }
+
+    /// Join the first fetch for root request `request`: `None` once the cell
+    /// is enabled, or disabled by a failure `request` may not retry (see
+    /// [`Self::retryable`]). Several requests may each hold a claim, since a
+    /// request never waits on another's fetch (D34); the first to settle
+    /// wins, and the cell is `NotBootstrapped` again once every claim dropped
+    /// unsettled.
+    fn claim(self: &Arc<Self>, request: &str, home: &std::path::Path) -> Option<FetchClaim> {
         let mut st = self.state.lock();
         match st.state {
-            CacheCredentialState::Enabled | CacheCredentialState::Disabled { .. } => return None,
             CacheCredentialState::NotBootstrapped | CacheCredentialState::Fetching => {}
+            CacheCredentialState::Enabled => return None,
+            CacheCredentialState::Disabled { .. } => {
+                if !self.retryable(request, home) {
+                    return None;
+                }
+                *self.failure.lock() = None;
+            }
         }
         st.state = CacheCredentialState::Fetching;
         st.fetchers += 1;
@@ -326,60 +732,34 @@ impl CacheCredentialCell {
 
 /// One request's share in a first fetch. Dropped unsettled (the fetch was
 /// cancelled, or its future dropped) by the last holder, it puts the cell
-/// back to `NotBootstrapped`, so the next lookup fetches afresh (D30).
+/// back to `NotBootstrapped`, so the next lookup fetches afresh and nothing
+/// is remembered as a failure (D30).
 struct FetchClaim {
     cell: Arc<CacheCredentialCell>,
 }
 
 impl FetchClaim {
-    /// Settle the cell with `state` unless another request settled it first.
-    fn settle(&self, state: CacheCredentialState) -> bool {
-        let mut st = self.cell.state.lock();
+    /// Enable the cell unless another request settled it first. The
+    /// material goes in before the flag: a reader that sees the cell enabled
+    /// finds it.
+    fn enable(self, held: Held, refresher: Option<Arc<Refresher>>) {
+        let cell = &self.cell;
+        let mut st = cell.state.lock();
         if st.state != CacheCredentialState::Fetching {
-            return false;
-        }
-        st.state = state;
-        true
-    }
-
-    fn enable(self, material: ClientMaterial) {
-        // The material goes in before the state: a reader that sees the
-        // cell enabled finds it.
-        if self.cell.settled() {
             return;
         }
-        *self.cell.material.write() = Some(Arc::new(material));
-        if self.settle(CacheCredentialState::Enabled) {
-            self.cell.enabled.store(true, Ordering::Release);
-        }
+        *cell.material.write() = Some(Arc::new(held));
+        *cell.refresher.lock() = refresher;
+        st.state = CacheCredentialState::Enabled;
+        cell.enabled.store(true, Ordering::Release);
     }
 
-    fn disable(self, phase: &'static str, reason: String) {
-        let remedy = self
-            .cell
-            .remedy
-            .split(' ')
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let settled = self.settle(CacheCredentialState::Disabled {
-            phase,
-            reason: reason.clone(),
-            remedy,
-        });
-        if !settled {
-            return;
+    /// Disable the cell unless another request settled it first.
+    fn disable(self, phase: &'static str, reason: String, failure: Option<Remembered>) {
+        let mut st = self.cell.state.lock();
+        if st.state == CacheCredentialState::Fetching {
+            self.cell.disable_locked(&mut st, phase, reason, failure);
         }
-        tracing::warn!(
-            cache = %self.cell.cache,
-            credential = %self.cell.credential,
-            phase,
-            "remote cache {:?}: credential {} {}; builds continue without it for the rest \
-             of this run. To sign in again, run `{}`",
-            self.cell.cache,
-            self.cell.credential,
-            reason,
-            self.cell.remedy,
-        );
     }
 }
 
@@ -424,7 +804,7 @@ enum Verdict {
     Fetch,
     /// Walk the closure first: this frame is the request's first.
     Walk,
-    Skip(SkipReason),
+    Skip(CacheSkipReason),
 }
 
 impl CacheClosures {
@@ -435,7 +815,7 @@ impl CacheClosures {
         match map.get_mut(credential) {
             // A frame left over from a walk that was cancelled: the next
             // unmarked lookup walks again.
-            None if marked => Verdict::Skip(SkipReason::ClosurePending),
+            None if marked => Verdict::Skip(CacheSkipReason::ClosurePending),
             None => {
                 map.insert(
                     credential.clone(),
@@ -447,18 +827,18 @@ impl CacheClosures {
                 if marked {
                     joined.push(target.clone());
                 }
-                Verdict::Skip(SkipReason::ClosurePending)
+                Verdict::Skip(CacheSkipReason::ClosurePending)
             }
             Some(ClosureSlot::Known(closure)) => {
                 if closure.failed {
-                    return Verdict::Skip(SkipReason::ClosureFailed);
+                    return Verdict::Skip(CacheSkipReason::ClosureFailed);
                 }
                 let mut members = closure.members.lock();
                 if marked {
                     members.insert(target.clone());
                 }
                 if members.contains(target) {
-                    Verdict::Skip(SkipReason::Closure)
+                    Verdict::Skip(CacheSkipReason::Closure)
                 } else {
                     Verdict::Fetch
                 }
@@ -562,7 +942,9 @@ impl Engine {
     /// request fetches on its own edges.
     ///
     /// Never fails the target (I12): a failed fetch disables the cache with a
-    /// warning naming the sign-in command.
+    /// warning naming the sign-in command, and is remembered: no later lookup
+    /// in this root request fetches again, nor one in a later request until
+    /// the material store changed (D37).
     pub(crate) async fn bootstrap_cache_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -575,7 +957,7 @@ impl Engine {
         let mut done: Vec<&Addr> = Vec::new();
         for cell in self.remote_caches.credential_cells() {
             let credential = &cell.credential;
-            if cell.settled() || done.contains(&credential) {
+            if done.contains(&credential) || !cell.needs_fetch(rs.request_id(), &self.home) {
                 continue;
             }
             done.push(credential);
@@ -600,14 +982,22 @@ impl Engine {
                     // walk missed that the fetch reaches is a cycle here, and
                     // skips rather than waits on itself.
                     if rs.track_dep(credential).is_err() {
-                        self.count_skips(credential, SkipReason::Closure);
+                        self.count_skips(credential, CacheSkipReason::Closure);
                         continue;
                     }
+                    // One fetch per request, until a lapse hands the cache
+                    // back (D33): then the request fetches again.
+                    let unfetched: u64 = self
+                        .remote_caches
+                        .credential_cells()
+                        .filter(|c| c.credential == *credential)
+                        .map(|c| c.unfetched.load(Ordering::Relaxed))
+                        .sum();
                     let fetched = rs
                         .data
                         .mem_cache_fetch
                         .once(
-                            credential.format(),
+                            format!("{credential}#{unfetched}"),
                             enclose::enclose!((self => engine, rs, credential.clone() => credential) move || async move {
                                 engine.first_fetch(&rs, &credential).await;
                                 Ok(())
@@ -625,7 +1015,7 @@ impl Engine {
         }
     }
 
-    fn count_skips(&self, credential: &Addr, reason: SkipReason) {
+    fn count_skips(&self, credential: &Addr, reason: CacheSkipReason) {
         for cell in self.remote_caches.credential_cells() {
             if cell.credential == *credential && !cell.enabled() {
                 cell.count_skip(reason);
@@ -634,13 +1024,18 @@ impl Engine {
     }
 
     /// The first fetch of `credential` on this request, settling every cache
-    /// that names it.
+    /// that names it. A failure is remembered against this request and the
+    /// store as it stands (D37).
     async fn first_fetch(self: &Arc<Self>, rs: &Arc<RequestState>, credential: &Addr) {
+        let request = rs.request_id();
         let claims: Vec<(Arc<CacheCredentialCell>, FetchClaim)> = self
             .remote_caches
             .credential_cells()
             .filter(|c| c.credential == *credential)
-            .filter_map(|c| c.claim().map(|claim| (Arc::clone(c), claim)))
+            .filter_map(|c| {
+                c.claim(request, &self.home)
+                    .map(|claim| (Arc::clone(c), claim))
+            })
             .collect();
         if claims.is_empty() {
             return;
@@ -648,12 +1043,17 @@ impl Engine {
         let fetched = self
             .acquire_credential(rs, credential, &Chain::root())
             .await;
+        // What a lapse re-runs, installed with the material (D29).
+        let refresher = match &fetched {
+            Ok(acquired) => self.refresher(rs, credential, acquired).await.map(Arc::new),
+            Err(_) => None,
+        };
         for (cell, claim) in claims {
             match &fetched {
                 Ok(acquired) => match client_material(cell.backend_kind, &acquired.material) {
-                    Ok(material) => claim.enable(material),
+                    Ok(client) => claim.enable(Held::of(client, acquired), refresher.clone()),
                     Err(mismatch) => {
-                        claim.disable("kind", format!("does not fit the cache: {mismatch}"))
+                        claim.disable("kind", format!("does not fit the cache: {mismatch}"), None)
                     }
                 },
                 // Cancelled: the claim's drop puts the cell back, and nothing
@@ -664,7 +1064,14 @@ impl Engine {
                 Err(e) => {
                     let (line, _) =
                         crate::engine::remote_cache::one_line(&hcore::hmemoizer::chain_message(e));
-                    claim.disable("acquire", format!("could not be acquired ({line})"));
+                    claim.disable(
+                        "acquire",
+                        format!("could not be acquired ({line})"),
+                        Some(Remembered {
+                            request: Some(request.clone()),
+                            store: store_stamp(&self.home),
+                        }),
+                    );
                 }
             }
         }
@@ -823,6 +1230,29 @@ impl Engine {
         }
         Ok(edges)
     }
+
+    /// What re-runs `acquired`'s source when its material lapses, read from
+    /// the declaration here, at the pre-lock point, so a refresh under a lock
+    /// reads nothing through the engine. `None` (the declaration no longer
+    /// parses) leaves a lapse to skip the operation.
+    async fn refresher(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        credential: &Addr,
+        acquired: &Acquired,
+    ) -> Option<Refresher> {
+        let spec = Arc::clone(self)
+            .get_spec(rs.clone(), credential)
+            .await
+            .ok()?;
+        let def = parse_declaration(&spec).ok()?;
+        def.sources.get(acquired.source_index)?;
+        Some(Refresher {
+            engine: Arc::downgrade(self),
+            def,
+            source_index: acquired.source_index,
+        })
+    }
 }
 
 impl RequestState {
@@ -855,12 +1285,12 @@ impl CredentialProvider for CellAwsProvider {
     type Credential = AwsCredential;
 
     async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-        match self.0.current().as_deref() {
-            Some(ClientMaterial::Aws {
+        match &*self.0.material_for_op().await? {
+            ClientMaterial::Aws {
                 key_id,
                 secret,
                 token,
-            }) => Ok(Arc::new(AwsCredential {
+            } => Ok(Arc::new(AwsCredential {
                 key_id: key_id.clone(),
                 secret_key: secret.clone(),
                 token: token.clone(),
@@ -879,8 +1309,8 @@ impl CredentialProvider for CellGcpProvider {
     type Credential = GcpCredential;
 
     async fn get_credential(&self) -> object_store::Result<Arc<GcpCredential>> {
-        match self.0.current().as_deref() {
-            Some(ClientMaterial::Bearer(token)) => Ok(Arc::new(GcpCredential {
+        match &*self.0.material_for_op().await? {
+            ClientMaterial::Bearer(token) => Ok(Arc::new(GcpCredential {
                 bearer: token.clone(),
             })),
             _ => Err(no_material(&self.0, "bearer")),
@@ -897,8 +1327,8 @@ impl CredentialProvider for CellAzureProvider {
     type Credential = AzureCredential;
 
     async fn get_credential(&self) -> object_store::Result<Arc<AzureCredential>> {
-        match self.0.current().as_deref() {
-            Some(ClientMaterial::Bearer(token)) => {
+        match &*self.0.material_for_op().await? {
+            ClientMaterial::Bearer(token) => {
                 Ok(Arc::new(AzureCredential::BearerToken(token.clone())))
             }
             _ => Err(no_material(&self.0, "bearer")),
@@ -933,9 +1363,16 @@ struct AuthorizingService {
 #[async_trait]
 impl HttpService for AuthorizingService {
     async fn call(&self, mut req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let value = match self.cell.current().as_deref() {
-            Some(ClientMaterial::Bearer(token)) => format!("Bearer {token}"),
-            Some(ClientMaterial::Basic { username, password }) => {
+        // Not retried by the client (`Unknown`): a skip is not a transport
+        // failure.
+        let material = self
+            .cell
+            .material_for_op()
+            .await
+            .map_err(|e| HttpError::new(HttpErrorKind::Unknown, e))?;
+        let value = match &*material {
+            ClientMaterial::Bearer(token) => format!("Bearer {token}"),
+            ClientMaterial::Basic { username, password } => {
                 use base64::Engine as _;
                 format!(
                     "Basic {}",
@@ -1092,12 +1529,12 @@ mod tests {
         assert_eq!(closures.verdict(&app, &cred, false), Verdict::Walk);
         assert_eq!(
             closures.verdict(&app, &cred, false),
-            Verdict::Skip(SkipReason::ClosurePending),
+            Verdict::Skip(CacheSkipReason::ClosurePending),
             "a lookup during the walk skips rather than waits"
         );
         assert_eq!(
             closures.verdict(&built, &cred, true),
-            Verdict::Skip(SkipReason::ClosurePending)
+            Verdict::Skip(CacheSkipReason::ClosurePending)
         );
         assert_eq!(closures.members(&cred), None, "unknown while walking");
         closures.finish(&cred, HashSet::from([tool.clone()]), false);
@@ -1107,11 +1544,11 @@ mod tests {
         );
         assert_eq!(
             closures.verdict(&tool, &cred, false),
-            Verdict::Skip(SkipReason::Closure)
+            Verdict::Skip(CacheSkipReason::Closure)
         );
         assert_eq!(
             closures.verdict(&built, &cred, false),
-            Verdict::Skip(SkipReason::Closure)
+            Verdict::Skip(CacheSkipReason::Closure)
         );
         assert_eq!(closures.verdict(&app, &cred, false), Verdict::Fetch);
 
@@ -1120,7 +1557,7 @@ mod tests {
         closures.finish(&other, HashSet::new(), true);
         assert_eq!(
             closures.verdict(&app, &other, false),
-            Verdict::Skip(SkipReason::ClosureFailed),
+            Verdict::Skip(CacheSkipReason::ClosureFailed),
             "a cycle turns the cache off for the request"
         );
     }
@@ -1141,7 +1578,7 @@ mod tests {
         assert_eq!(closures.verdict(&app, &cred, false), Verdict::Walk);
         assert_eq!(
             closures.verdict(&app, &addr("//auth:cache2"), true),
-            Verdict::Skip(SkipReason::ClosurePending),
+            Verdict::Skip(CacheSkipReason::ClosurePending),
             "a frame left over from an abandoned walk does not start one"
         );
     }
@@ -1150,32 +1587,51 @@ mod tests {
     fn a_dropped_claim_leaves_the_cell_unbootstrapped_and_a_settled_one_sticks() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
         let cell = CacheCredentialCell::new("main", &addr, "http");
-        let claim = cell.claim().expect("first claim");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let claim = cell.claim("r1", home.path()).expect("first claim");
         // Another request fetches on its own edges rather than wait (D34).
-        let other = cell.claim().expect("a second request's claim");
+        let other = cell
+            .claim("r2", home.path())
+            .expect("a second request's claim");
         drop(claim);
         assert_eq!(cell.state(), CacheCredentialState::Fetching);
         drop(other);
         assert_eq!(cell.state(), CacheCredentialState::NotBootstrapped);
 
-        let first = cell.claim().expect("claim");
-        let second = cell.claim().expect("claim");
-        first.enable(ClientMaterial::Bearer("t".into()));
-        second.disable("acquire", "could not be acquired (x)".into());
+        let first = cell.claim("r1", home.path()).expect("claim");
+        let second = cell.claim("r2", home.path()).expect("claim");
+        first.enable(
+            Held {
+                client: Arc::new(ClientMaterial::Bearer("t".into())),
+                expires_at: None,
+                acquired_at: SystemTime::now(),
+            },
+            None,
+        );
+        second.disable(
+            "acquire",
+            "could not be acquired (x)".into(),
+            Some(Remembered {
+                request: Some("r2".into()),
+                store: store_stamp(home.path()),
+            }),
+        );
         assert!(cell.enabled(), "the first to settle wins");
         assert!(
-            cell.claim().is_none(),
+            cell.claim("r3", home.path()).is_none(),
             "an enabled cache is not fetched again"
         );
 
         let cell = CacheCredentialCell::new("main", &addr, "http");
 
-        cell.claim()
-            .expect("claim again")
-            .disable("acquire", "could not be acquired (x)".into());
+        cell.claim("r1", home.path()).expect("claim again").disable(
+            "kind",
+            "does not fit (x)".into(),
+            None,
+        );
         assert!(
-            cell.claim().is_none(),
-            "a disabled cache is not fetched again"
+            cell.claim("r2", home.path()).is_none(),
+            "a disabled cache with nothing remembered is not fetched again"
         );
         assert!(!cell.enabled());
         match cell.state() {
@@ -1184,5 +1640,104 @@ mod tests {
             }
             other => panic!("not disabled: {other:?}"),
         }
+    }
+
+    /// D37: a failed fetch is not fetched again in its own root request, nor
+    /// in another one until the material store changed; then exactly one
+    /// claim fetches.
+    #[test]
+    fn a_remembered_failure_is_fetched_again_only_after_the_store_changed() {
+        let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
+        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let failed_in = |request: &str| Remembered {
+            request: Some(request.to_owned()),
+            store: store_stamp(home.path()),
+        };
+        cell.claim("r1", home.path()).expect("claim").disable(
+            "acquire",
+            "could not be acquired (x)".into(),
+            Some(failed_in("r1")),
+        );
+        assert!(cell.claim("r1", home.path()).is_none(), "same request");
+        assert!(
+            cell.claim("r2", home.path()).is_none(),
+            "another request, the store unchanged"
+        );
+
+        // `heph auth login` writes the store.
+        let store = crate::engine::credential_store::store_root(home.path());
+        std::fs::create_dir_all(&store).expect("store dir");
+        assert!(
+            cell.claim("r1", home.path()).is_none(),
+            "the request it failed in never fetches again"
+        );
+        let claim = cell.claim("r2", home.path()).expect("the store changed");
+        assert_eq!(cell.state(), CacheCredentialState::Fetching);
+        // A third request joins the running fetch on its own edges (D34).
+        let joined = cell.claim("r3", home.path()).expect("joins");
+        drop(claim);
+        assert_eq!(cell.state(), CacheCredentialState::Fetching);
+        drop(joined);
+        assert_eq!(
+            cell.state(),
+            CacheCredentialState::NotBootstrapped,
+            "a cancelled retry is not remembered (D30)"
+        );
+    }
+
+    /// D33: lapsed material with nothing to re-run it in skips the operation
+    /// as `lapsed_under_lock`, and hands the cache back to the next pre-lock
+    /// point; the skip is typed through the client's error.
+    #[tokio::test]
+    async fn a_lapse_with_no_refresher_skips_and_unfetches() {
+        let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
+        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let home = hcore::fsutil::tempdir().expect("home");
+        let lapsed = Acquired {
+            material: Material {
+                expires_at: Some(1),
+                ..material(&[("token", "T")])
+            },
+            source: "exec(sh)".into(),
+            source_index: 0,
+            acquired_at: SystemTime::UNIX_EPOCH,
+            key: "k".into(),
+            from_disk: true,
+        };
+        let client = client_material("http", &lapsed.material).expect("bearer");
+        cell.claim("r1", home.path())
+            .expect("claim")
+            .enable(Held::of(client, &lapsed), None);
+        assert!(cell.enabled());
+
+        let err = cell.material_for_op().await.expect_err("lapsed");
+        assert!(is_credential_skip(&anyhow::Error::new(err)));
+        assert_eq!(cell.skip_count(CacheSkipReason::LapsedUnderLock), 1);
+        assert_eq!(cell.state(), CacheCredentialState::NotBootstrapped);
+        assert!(!cell.enabled());
+        assert!(
+            cell.claim("r1", home.path()).is_some(),
+            "the next pre-lock point fetches"
+        );
+    }
+
+    /// A skip is found through every wrapper a client puts around it.
+    #[test]
+    fn a_skip_is_found_through_the_clients_wrappers() {
+        let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
+        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let generic = || cell.skip(CacheSkipReason::CredentialBusy);
+        assert!(is_credential_skip(
+            &anyhow::Error::new(generic()).context("read manifest")
+        ));
+        let http = HttpError::new(HttpErrorKind::Unknown, generic());
+        assert!(is_credential_skip(&anyhow::Error::new(http)));
+        let io = std::io::Error::other(generic());
+        assert!(is_credential_skip(
+            &anyhow::Error::new(io).context("blob upload")
+        ));
+        assert!(!is_credential_skip(&anyhow::anyhow!("connection refused")));
+        assert_eq!(cell.skip_count(CacheSkipReason::CredentialBusy), 3);
     }
 }
