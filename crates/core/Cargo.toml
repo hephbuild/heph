@@ -18,7 +18,6 @@ serde = { version = "1", features = ["derive"] }
 tar = "0.4"
 wax = "0.7"
 futures = "0.3.34"
-enclose = "1"
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 rustc-hash = "2"
 stacker = "0.1"
@@ -40,3 +39,5 @@ unicode-normalization = "0.1.26"
 [dev-dependencies]
 # The paused clock (`start_paused`), for tests only.
 tokio = { version = "1.54.1", features = ["test-util"] }
+# Only `hmemoizer`'s tests capture with it.
+enclose = "1"

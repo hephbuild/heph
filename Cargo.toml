@@ -115,6 +115,16 @@ dbg_macro = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 
+# A dependency no target of the package uses. cargo only warns by default, and
+# a warning on a manifest is not a rustc diagnostic, so `-D warnings` on clippy
+# does not turn it into an error: it reached CI's release builds as noise.
+# Unused is judged against the targets being built, so a dependency only the
+# tests use is reported by a `--lib --bins` build (`lint`'s release pass) and
+# belongs in `[dev-dependencies]`; one only `#[cfg(target_os = …)]` code uses
+# is reported on the other OS and belongs in `[target.'cfg(…)'.dependencies]`.
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 [lints]
 workspace = true
 

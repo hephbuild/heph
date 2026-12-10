@@ -17,7 +17,6 @@ hplugin = { package = "plugin", path = "../plugin" }
 hattach = { package = "attach", path = "../attach" }
 hbuiltins = { package = "builtins", path = "../builtins" }
 hdriver-support = { package = "driver-support", path = "../driver-support" }
-hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 hplugin-query = { package = "plugin-query", path = "../plugin-query" }
 anyhow = "1.0.104"
 serde = { version = "1", features = ["derive"] }
@@ -49,6 +48,8 @@ tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+# The provider tests run their targets through the real exec driver.
+hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
 # `hplugin::config::Options` is a map of `serde_yaml::Value`, so building one to
 # exercise the provider's option parsing needs the same crate hconfig uses.
 serde_yaml = "0.9"

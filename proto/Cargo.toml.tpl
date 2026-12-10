@@ -15,3 +15,8 @@ buffa = { workspace = true }
 
 [lints.clippy]
 all = "allow"
+
+# Not style: an unused dependency is denied in every member, exempt or not
+# (`[workspace.lints.cargo]` in the root manifest).
+[lints.cargo]
+unused_dependencies = "deny"
