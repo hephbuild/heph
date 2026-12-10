@@ -561,17 +561,23 @@ target(
     assert_eq!(walk.addr, "//auth:t");
     // Every source, in order, with why it was skipped …
     let sources: Vec<_> = walk.sources.iter().map(|s| s.source.as_str()).collect();
+    // `oidc("github_actions")` is `heph.gh.actions_id_token`'s http source (D7).
     assert_eq!(
         sources,
-        ["oidc(github_actions)", "env(HEPH_E2E_SURELY_UNSET)"],
+        [
+            "http($ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com)",
+            "env(HEPH_E2E_SURELY_UNSET)"
+        ],
         "{walk:?}"
     );
     assert!(walk.sources.iter().all(|s| !s.chosen), "{walk:?}");
     let oidc = &walk.sources[0];
+    // Outside Actions its `when` fails; inside (GitHub CI) the job's token
+    // endpoint is unset.
     assert!(
-        oidc.skipped
-            .as_deref()
-            .is_some_and(|s| s.contains("ACTIONS_ID_TOKEN_REQUEST_URL")),
+        oidc.skipped.as_deref().is_some_and(
+            |s| s.contains("GITHUB_ACTIONS") || s.contains("ACTIONS_ID_TOKEN_REQUEST_URL")
+        ),
         "{oidc:?}"
     );
     // … and the fix, on the source that failed.
@@ -1070,6 +1076,179 @@ async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Res
         common::artifact_string(&*ws.run("//app:a").await?),
         "jwt-value"
     );
+    Ok(())
+}
+
+/// A one-route stand-in for the GitHub Actions token endpoint: answers every
+/// request with `{"value": token}` and sends each request's head on the
+/// returned channel. The thread outlives the test, blocked on `accept`.
+fn actions_endpoint(token: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut head = String::new();
+            let mut reader = std::io::BufReader::new(conn.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let body = format!(r#"{{"value":"{token}"}}"#);
+            drop(write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            drop(tx.send(head));
+        }
+    });
+    (port, rx)
+}
+
+/// D7: `heph.auth.oidc("github_actions")` is `heph.gh.actions_id_token`'s
+/// `http` source. One GET of `$ACTIONS_ID_TOKEN_REQUEST_URL` with the
+/// audience appended and the job's bearer; the target sees the token, and
+/// nothing of it is written under `<home>/auth` (D22: env-derived material
+/// is never persisted).
+///
+/// A given `when` stands in for `GITHUB_ACTIONS`, which the other tests of
+/// this binary read, and which is set in GitHub CI anyway.
+#[tokio::test]
+async fn oidc_github_actions_maps_to_the_gh_http_source() -> anyhow::Result<()> {
+    const TOKEN: &str = "jwt-from-the-actions-endpoint";
+    let (port, requests) = actions_endpoint(TOKEN);
+    let _job = EnvVar::set("HEPH_E2E_ACTIONS_JOB", "true");
+    let _url = EnvVar::set(
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        &format!("http://127.0.0.1:{port}/tok?api-version=2.0"),
+    );
+    let _bearer = EnvVar::set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "job-request-bearer");
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc("github_actions", audience = "sts.amazonaws.com",
+                                 when = "env:HEPH_E2E_ACTIONS_JOB")],
+       present = {"env": {"TOK": "${id_token}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
+    );
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), TOKEN);
+
+    let head = requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .context("the endpoint was asked")?;
+    let request_line = head.lines().next().unwrap_or_default();
+    assert!(
+        request_line.starts_with("GET /tok?api-version=2.0&audience=sts.amazonaws.com "),
+        "{head}"
+    );
+    assert!(
+        head.lines()
+            .any(|l| l.eq_ignore_ascii_case("authorization: Bearer job-request-bearer")),
+        "{head}"
+    );
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = std::fs::read(&f).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&body).contains(TOKEN),
+            "a token minted from the job's environment must not be written to {}",
+            f.display()
+        );
+    }
+    Ok(())
+}
+
+/// D7: without the `gh` plugin the legacy name fails at BUILD evaluation,
+/// naming the function it is and the `.hephconfig` entry that supplies it,
+/// rather than at acquire time in CI.
+#[tokio::test]
+async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> anyhow::Result<()> {
+    // `common::Workspace` configures `gh`; this one does not.
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(
+            heph::pluginexec::Driver::new_bash().with_host_path(),
+        ))
+        .build()?;
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.oidc("github_actions", audience = "x")],
+       present = {"env": {"TOK": "${id_token}"}})"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
+    );
+    let err = expect_err(ws.run("//app:a").await, "no gh plugin");
+    let msg = format!("{err:#}");
+    for want in [
+        "heph.gh.actions_id_token",
+        "`gh` plugin",
+        "plugins:",
+        ".hephconfig",
+    ] {
+        assert!(msg.contains(want), "{want:?} missing from: {msg}");
+    }
+    Ok(())
+}
+
+/// I0, I7: `heph.gh.cli_token` runs `gh auth token` from its tool and yields a
+/// bearer with no expiry, so the token reaches the consumer and is never
+/// written under `<home>/auth`. The fake `gh` builds the token at run time,
+/// so the staged script itself does not hold it.
+#[tokio::test]
+async fn gh_cli_token_has_no_expiry_and_stays_off_disk() -> anyhow::Result<()> {
+    const BIN: &str = "heph-e2e-fake-gh";
+    const TOKEN: &str = "gho-token-fromfakegh";
+    let ws = Workspace::new();
+    ws.write_file(
+        "tools/gh.sh",
+        "#!/bin/sh\n[ \"$1 $2\" = \"auth token\" ] || exit 3\n\
+         a=gho-token-; b=fromfakegh; printf '%s%s\\n' \"$a\" \"$b\"\n",
+    );
+    ws.write_build_file(
+        "tools",
+        &format!(
+            r#"target(name = "gh", driver = "bash", out = "{BIN}",
+       deps = {{"s": "//@heph/fs:file@f=tools/gh.sh"}},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")"#
+        ),
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.gh.cli_token(tool = "//tools:gh", bin = "{BIN}")],
+       present = {{"env": {{"T": "${{token}}"}}}})"#
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$T\" > o.txt"])"#,
+    );
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), TOKEN);
+    for f in walkdir(&ws.engine.home.join("auth")) {
+        let body = std::fs::read(&f).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&body).contains(TOKEN),
+            "material with no expiry must not be written to {}",
+            f.display()
+        );
+    }
     Ok(())
 }
 
