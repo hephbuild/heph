@@ -1242,42 +1242,80 @@ fn only_release_promotes_to_mainline() {
     }
 }
 
+/// The workflow-level `CDYLIB_PLUGINS`: every plugin `build` ships as a
+/// cdylib and `manifests` writes a manifest for.
+fn cdylib_plugins(wf: &Value) -> Vec<&str> {
+    env_of(wf, "CDYLIB_PLUGINS")
+        .expect("heph.yml sets CDYLIB_PLUGINS at the workflow level")
+        .split_whitespace()
+        .collect()
+}
+
+/// `CDYLIB_PLUGINS` names every `crates/plugin-<p>-cdylib` but the bin_e2e
+/// fixture, in any order. A plugin crate left out builds locally and never
+/// ships: no asset, no manifest, no upload.
+#[test]
+fn cdylib_plugins_lists_every_plugin_crate() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates");
+    let on_disk: BTreeSet<String> = std::fs::read_dir(&crates)
+        .expect("read crates/")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|name| {
+            name.strip_prefix("plugin-")?
+                .strip_suffix("-cdylib")
+                .map(str::to_owned)
+        })
+        .filter(|p| p != "entrypoint-test")
+        .collect();
+    let wf = parsed();
+    let listed: BTreeSet<String> = cdylib_plugins(&wf).into_iter().map(str::to_owned).collect();
+    assert_eq!(
+        listed, on_disk,
+        "CDYLIB_PLUGINS in heph.yml does not match the plugin cdylib crates"
+    );
+}
+
 /// Every asset family the old single `Pre-release` job published still has an
-/// upload step: the CLI in both flavours, heph-bench, the four plugin cdylibs,
-/// their manifests and checksums, and heph-govet — which the go plugin
-/// downloads from `releases/download/<version>/heph-govet_<os>_<arch>`.
+/// upload step: the CLI in both flavours, heph-bench, each plugin cdylib in
+/// `CDYLIB_PLUGINS`, their manifests and checksums, and heph-govet — which the
+/// go plugin downloads from `releases/download/<version>/heph-govet_<os>_<arch>`.
 #[test]
 fn every_release_asset_has_an_uploader() {
     let wf = parsed();
-    let uploads: String = job_ids(&wf)
+    let uploads: Vec<&str> = job_ids(&wf)
         .into_iter()
         .filter_map(|id| job(&wf, &id))
         .flat_map(steps)
         .map(|s| field(s, "run"))
         .filter(|run| run.contains("gh release upload"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut families = vec![
-        "\"heph_${OS}_${ARCH}\"".to_string(),
-        "\"heph_debug_${OS}_${ARCH}\"".to_string(),
-        "\"heph-bench_${OS}_${ARCH}\"".to_string(),
-        "dist/heph-govet_*".to_string(),
-    ];
-    for plugin in ["go", "gh", "oci", "devenv"] {
-        families.push(format!(
-            "\"heph-{plugin}-plugin_${{OS}}_${{ARCH}}.${{EXT}}\""
-        ));
-        families.push(format!("dist/heph-{plugin}-plugin.json "));
-        families.push(format!("dist/heph-{plugin}-plugin.json.sha256"));
-    }
-    let missing: Vec<&String> = families
-        .iter()
-        .filter(|f| !uploads.contains(f.as_str()))
         .collect();
+    let all = uploads.join("\n");
+    let missing: Vec<&str> = [
+        "\"heph_${OS}_${ARCH}\"",
+        "\"heph_debug_${OS}_${ARCH}\"",
+        "\"heph-bench_${OS}_${ARCH}\"",
+        "dist/heph-govet_*",
+    ]
+    .into_iter()
+    .filter(|f| !all.contains(f))
+    .collect();
     assert!(
         missing.is_empty(),
         "no `gh release upload` publishes {missing:?}"
     );
+
+    // The plugin families are written once, inside a loop over the list.
+    for family in [
+        "\"heph-${p}-plugin_${OS}_${ARCH}.${EXT}\"",
+        "\"dist/heph-$p-plugin.json\" \"dist/heph-$p-plugin.json.sha256\"",
+    ] {
+        assert!(
+            uploads
+                .iter()
+                .any(|run| run.contains("for p in $CDYLIB_PLUGINS; do") && run.contains(family)),
+            "no `gh release upload` publishes {family} for every plugin in CDYLIB_PLUGINS"
+        );
+    }
 }
 
 /// Without the upload secret (a fork PR) publishing is skipped, not failed:
