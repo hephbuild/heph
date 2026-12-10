@@ -686,8 +686,11 @@ async fn step_one_never_reads_an_authenticated_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D10, D34: many targets miss locally at once; the credential's command runs
-/// once, and every target finishes.
+/// D10, D34, D36: many targets miss locally at once, none of them in the
+/// credential's closure. A lookup that lands while the closure walk runs
+/// skips the cache; every later one waits for the request's one fetch rather
+/// than start its own. The credential's command runs once, every target
+/// finishes, and the cache sees nothing unsigned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_first_lookups_fetch_once() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;
