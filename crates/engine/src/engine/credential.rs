@@ -42,12 +42,15 @@ use crate::engine::driver::targetdef::Input;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hbuiltins::plugincredential::{
-    CredentialDef, DRIVER_NAME, Presentation, SourceDecl, SourceKind, When, parse_declaration,
-    presenters::{check_presentation_clashes, urlencode},
-    source::{detected_ci_provider, render_exec_env},
+    CredentialDef, DRIVER_NAME, Presentation, SourceDecl, parse_declaration,
+    presenters::check_presentation_clashes, sources::parse_expiry,
 };
 use hdriver_support::credential::is_credential;
 use hmodel::htaddr::Addr;
+use hplugin::credential::source::{
+    Acquired as SourceAcquired, CommandOutput, CommandRequest, CredentialSource, ProbeOutcome,
+    SourceContext,
+};
 use hplugin::credential::{
     ConfigSection, HelperCall, MergePart, MergeRequest, PresentRequest, TEMPLATE_PRESENTER,
     UnknownPresentRef,
@@ -679,10 +682,7 @@ impl AuthRequiredError {
 /// Only `exec` and `passthrough` have one: nothing a human can run repairs a
 /// missing OIDC endpoint or an unset environment variable.
 pub fn source_login(src: &SourceDecl) -> &[Vec<String>] {
-    match &src.kind {
-        SourceKind::Exec { login, .. } | SourceKind::Passthrough { login, .. } => login,
-        _ => &[],
-    }
+    src.login()
 }
 
 /// True when this input is a credential reference rather than an ordinary dep.
@@ -1173,13 +1173,10 @@ impl Engine {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| anyhow::anyhow!("empty login command"))?;
-        let runner_addr = match &source.kind {
-            SourceKind::Exec { runner, .. } => runner
-                .as_deref()
-                .map(|r| self.parse_credential_addr(r, addr))
-                .transpose()?,
-            _ => None,
-        };
+        let runner_addr = source
+            .runner()
+            .map(|r| self.parse_credential_addr(r, addr))
+            .transpose()?;
         let program_path = match runner_addr {
             None => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
             Some(_) => PathBuf::from(program),
@@ -1289,42 +1286,52 @@ impl Engine {
         source: &SourceDecl,
     ) -> anyhow::Result<Option<Skip>> {
         if let Some(when) = &source.when
-            && let Some(reason) = when_unmet(when)
+            && let Some(reason) = when.unmet(&host_env)
         {
             return Ok(Some(Skip::because(reason)));
         }
-        Ok(match &source.kind {
-            SourceKind::Env { names } => names
-                .iter()
-                .find(|n| host_env(n).is_none())
-                .map(|n| Skip::because(format!("{n} unset"))),
-            SourceKind::File { path, .. } => {
-                let p = expand_home(path);
-                (!p.exists()).then(|| Skip::because(format!("{} does not exist", p.display())))
-            }
-            SourceKind::Exec { run, runner, .. } => {
-                let program = run.first().map(String::as_str).unwrap_or_default();
-                self.probe_program(rs, addr, program, runner.as_deref())
-                    .await?
-                    .map(Skip::because)
-            }
-            // What a passthrough exposes is what its tool's sign-in writes,
-            // so a missing path is the one skip its `login` repairs.
-            SourceKind::Passthrough { paths, login } => paths
-                .values()
-                .map(|p| expand_home(p))
-                .find(|p| !p.exists())
-                .map(|p| Skip {
-                    reason: format!("{} does not exist", p.display()),
-                    sign_in_repairs: !login.is_empty(),
-                }),
-            SourceKind::Oidc { provider, .. } => oidc_unavailable(provider).map(Skip::because),
-            // A target has no cheap probe — you cannot ask "is this applicable
-            // here?" of a target without running it — so it is selected by `when`
-            // alone, which is exactly right for the case it serves: "am I in CI"
-            // is a `when`, "is the AWS CLI installed" is a probe.
-            SourceKind::Target { .. } => None,
+        // A target has no cheap probe — you cannot ask "is this applicable
+        // here?" of a target without running it — so it is selected by `when`
+        // alone, which is exactly right for the case it serves: "am I in CI"
+        // is a `when`, "is the AWS CLI installed" is a probe.
+        let Some((component, kind)) = self.source_component(source)? else {
+            return Ok(None);
+        };
+        let config = source.config()?;
+        let ctx = EngineSourceCtx {
+            engine: self,
+            rs,
+            addr,
+            source,
+            chain: None,
+        };
+        let probe = kind.probe(&ctx, &config);
+        Ok(match bounded_probe(component, probe, PROBE_BOUND).await? {
+            ProbeOutcome::Applies => None,
+            ProbeOutcome::Skip {
+                reason,
+                sign_in_repairs,
+            } => Some(Skip {
+                reason,
+                sign_in_repairs,
+            }),
         })
+    }
+
+    /// The registered source component a declared source names, or `None`
+    /// for a target, which core resolves.
+    fn source_component<'s>(
+        &'s self,
+        source: &SourceDecl,
+    ) -> anyhow::Result<Option<(&'static str, &'s Arc<dyn CredentialSource>)>> {
+        let Some(component) = source.component() else {
+            return Ok(None);
+        };
+        let kind = self
+            .credential_sources
+            .get(component)
+            .ok_or_else(|| anyhow::anyhow!("no credential source `{component}` is registered"))?;
+        Ok(Some((component, kind)))
     }
 
     /// Whether `program` resolves where this source would run it.
@@ -1389,76 +1396,31 @@ impl Engine {
         key: &str,
         chain: &Chain,
     ) -> anyhow::Result<Material> {
-        match &source.kind {
-            SourceKind::Env { names } => {
-                let mut fields = BTreeMap::new();
-                for n in names {
-                    let v = host_env(n).ok_or_else(|| {
-                        anyhow::anyhow!("{n} is unset — the probe said it was set")
-                    })?;
-                    fields.insert(env_field_name(n), v);
-                }
-                Ok(Material {
-                    fields,
-                    ..Material::default()
-                })
+        let Some((_, kind)) = self.source_component(source)? else {
+            let target = source.target().unwrap_or_default();
+            let target_addr = self.parse_credential_addr(target, addr)?;
+            return self
+                .material_from_target(rs, &target_addr, key, chain)
+                .await;
+        };
+        let config = source.config()?;
+        let ctx = EngineSourceCtx {
+            engine: self,
+            rs,
+            addr,
+            source,
+            chain: Some(chain),
+        };
+        match kind.acquire(&ctx, &config).await? {
+            SourceAcquired::Material(m) => Ok(m),
+            // Typed, never text: the same refusal a stale session gets, so
+            // `heph auth login` is what the error offers.
+            SourceAcquired::NeedsLogin { argv } => Err(AuthRequiredError {
+                addr: addr.clone(),
+                source: source.label(),
+                login: argv,
             }
-            SourceKind::File {
-                path,
-                fields,
-                expires,
-            } => {
-                let p = expand_home(path);
-                let body =
-                    std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
-                material_from_text(&body, fields, expires.as_deref())
-            }
-            SourceKind::Exec {
-                run,
-                fields,
-                expires,
-                runner,
-                timeout,
-                ..
-            } => {
-                let stdout = self
-                    .run_acquire_command(rs, addr, source, run, runner.as_deref(), *timeout, chain)
-                    .await?;
-                // A command that succeeded and printed nothing has no credential
-                // to give: refused here, rather than presented as an empty value
-                // a consumer finds out about from a server's refusal.
-                if stdout.trim().is_empty() {
-                    let program = run.first().map(String::as_str).unwrap_or_default();
-                    anyhow::bail!("`{program}` printed nothing");
-                }
-                material_from_text(&stdout, fields, expires.as_deref())
-            }
-            SourceKind::Passthrough { paths, .. } => {
-                let mut files = BTreeMap::new();
-                for (name, path) in paths {
-                    let p = expand_home(path);
-                    if !p.exists() {
-                        anyhow::bail!("{} does not exist", p.display());
-                    }
-                    files.insert(name.clone(), p);
-                }
-                Ok(Material {
-                    files,
-                    ..Material::default()
-                })
-            }
-            SourceKind::Oidc { provider, audience } => {
-                let token = self.mint_oidc_token(provider, audience).await?;
-                Ok(Material {
-                    fields: BTreeMap::from([("id_token".to_string(), token)]),
-                    ..Material::default()
-                })
-            }
-            SourceKind::Target { addr: target } => {
-                let target_addr = self.parse_credential_addr(target, addr)?;
-                self.material_from_target(rs, &target_addr, key, chain)
-                    .await
-            }
+            .into()),
         }
     }
 
@@ -1600,21 +1562,22 @@ impl Engine {
     ///
     /// Still running at `timeout`, the command is stopped and the source fails
     /// with [`CommandExit::TimedOut`] — a failure, not a cancellation.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each is one fact of the source being acquired; a struct of them would be built only to be taken apart here"
-    )]
     async fn run_acquire_command(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         source: &SourceDecl,
-        run: &[String],
-        runner: Option<&str>,
-        timeout: std::time::Duration,
+        req: CommandRequest,
         chain: &Chain,
-    ) -> anyhow::Result<String> {
-        let (program, args) = run
+    ) -> anyhow::Result<Vec<u8>> {
+        let CommandRequest {
+            argv,
+            env: own_env,
+            runner,
+            timeout,
+        } = req;
+        let runner = runner.as_deref();
+        let (program, args) = argv
             .split_first()
             .ok_or_else(|| anyhow::anyhow!("empty credential command"))?;
 
@@ -1629,7 +1592,6 @@ impl Engine {
         let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = acquire_base_env();
         // The source's own `env`, over the allowlist: what the author wrote is
         // what the command gets, `HOME` included if they chose to set it.
-        let own_env = source_env(source, &self.cfg.root)?;
         env.retain(|(k, _)| !own_env.iter().any(|(n, _)| k.as_os_str() == n.as_str()));
         env.extend(
             own_env
@@ -1760,74 +1722,7 @@ impl Engine {
             }
             .into());
         }
-        String::from_utf8(out.stdout)
-            .with_context(|| format!("{program} printed something that is not UTF-8"))
-    }
-
-    /// Mint a workload-identity token from the CI provider's own endpoint.
-    async fn mint_oidc_token(
-        self: &Arc<Self>,
-        provider: &str,
-        audience: &str,
-    ) -> anyhow::Result<String> {
-        match provider {
-            "github_actions" => {
-                let url = host_env(GHA_OIDC_URL).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "{GHA_OIDC_URL} is unset — add `permissions: {{ id-token: write }}` to the \
-                         job"
-                    )
-                })?;
-                let token = host_env(GHA_OIDC_TOKEN).ok_or_else(|| {
-                    anyhow::anyhow!("{GHA_OIDC_TOKEN} is unset — the OIDC endpoint needs it")
-                })?;
-                let url = if audience.is_empty() {
-                    url
-                } else {
-                    format!(
-                        "{url}{}audience={}",
-                        if url.contains('?') { "&" } else { "?" },
-                        urlencode(audience)
-                    )
-                };
-                let body: String = hcore::blocking::run(move || {
-                    let resp = reqwest::blocking::Client::new()
-                        .get(&url)
-                        .bearer_auth(&token)
-                        .send()
-                        .context("call the OIDC endpoint")?;
-                    let status = resp.status();
-                    let text = resp.text().context("read the OIDC response")?;
-                    if !status.is_success() {
-                        anyhow::bail!("the OIDC endpoint answered {status}");
-                    }
-                    anyhow::Ok(text)
-                })
-                .await?;
-                let doc: serde_json::Value = serde_json::from_str(&body)
-                    .context("the OIDC endpoint did not answer with JSON")?;
-                doc.get("value")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow::anyhow!("the OIDC response carried no `value`"))
-            }
-            // A token some other CI provider already put where heph can find it.
-            // Deliberately generic: the alternative is a provider list with no end.
-            "generic" => {
-                if let Some(t) = host_env(GENERIC_OIDC_TOKEN) {
-                    return Ok(t);
-                }
-                let path = host_env(GENERIC_OIDC_TOKEN_FILE).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set"
-                    )
-                })?;
-                std::fs::read_to_string(&path)
-                    .map(|s| s.trim().to_string())
-                    .with_context(|| format!("read {path}"))
-            }
-            other => anyhow::bail!("unknown oidc provider {other:?}"),
-        }
+        Ok(out.stdout)
     }
 
     /// Acquire the material of every credential a target declared, without
@@ -2216,11 +2111,6 @@ impl crate::engine::credential_socket::HelperHost for EngineHelperHost {
 /// calling tool rather than to heph.
 pub const AUTH_HELPER_SUBCOMMAND: &str = "__auth-helper";
 
-const GHA_OIDC_URL: &str = "ACTIONS_ID_TOKEN_REQUEST_URL";
-const GHA_OIDC_TOKEN: &str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
-const GENERIC_OIDC_TOKEN: &str = "HEPH_OIDC_TOKEN";
-const GENERIC_OIDC_TOKEN_FILE: &str = "HEPH_OIDC_TOKEN_FILE";
-
 /// Deletes a run's presented credential files.
 ///
 /// Fires whatever the outcome. A failed target's sandbox can be kept for
@@ -2303,17 +2193,14 @@ impl Drop for CredentialTeardown {
     }
 }
 
-/// An `exec` source's `env`, rendered for this workspace; empty for any other
-/// kind. Its command, its login and its in-sandbox refresh all take it from
-/// here, so the three cannot disagree about which config the CLI reads.
+/// A source's own `env`, rendered for this workspace. Its command, its login
+/// and its in-sandbox refresh all take it from here, so the three cannot
+/// disagree about which config the CLI reads.
 pub(crate) fn source_env(
     source: &SourceDecl,
     root: &Path,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    match &source.kind {
-        SourceKind::Exec { env, .. } if !env.is_empty() => render_exec_env(env, root),
-        _ => Ok(Vec::new()),
-    }
+    source.own_env(root)
 }
 
 /// One credential presented: its mount, and the sections each presenter
@@ -2484,12 +2371,6 @@ fn sanitize_addr(addr: &Addr) -> String {
         .collect()
 }
 
-/// The material field name an `env` source yields for a variable: the name,
-/// lowercased. `GITHUB_TOKEN` → `${github_token}`.
-fn env_field_name(name: &str) -> String {
-    name.to_ascii_lowercase()
-}
-
 /// Read a host environment variable, treating empty as unset.
 ///
 /// Empty-as-unset because CI systems routinely export a variable with no value
@@ -2499,154 +2380,69 @@ fn host_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// `~` expansion, because every vendor CLI writes under it and a declaration that
-/// had to spell out `/Users/x` would not be portable between a laptop and CI.
-fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(path)
-}
+/// How long a source's probe may take before it is a skip with that reason
+/// (I8, O11). Long enough for a runner's first preparation in a request,
+/// short enough that a hung probe never stalls the chain.
+pub(crate) const PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `Some(reason)` when this `when` does not hold here.
-fn when_unmet(when: &When) -> Option<String> {
-    match when {
-        When::Ci => (detected_ci_provider(&|n| host_env(n)).is_none())
-            .then(|| "not running in a CI provider heph recognizes".to_string()),
-        When::CiProvider(p) => {
-            let got = detected_ci_provider(&|n| host_env(n));
-            (got != Some(p.as_str())).then(|| match got {
-                Some(other) => format!("running in {other}, not {p}"),
-                None => format!("not running in {p}"),
-            })
-        }
-        When::Interactive => (!std::io::IsTerminal::is_terminal(&std::io::stderr()))
-            .then(|| "no terminal is attached".to_string()),
-        When::Env(n) => host_env(n).is_none().then(|| format!("{n} unset")),
-        When::Os(o) => {
-            let here = if cfg!(target_os = "macos") {
-                "darwin"
-            } else {
-                "linux"
-            };
-            (here != o).then(|| format!("running on {here}, not {o}"))
-        }
+/// A probe, bounded: one that does not answer within `bound` is a skip
+/// naming the bound. Dropping the future stops a host-run command (its
+/// cancel token), not a blocking body (D25).
+pub(crate) async fn bounded_probe(
+    component: &str,
+    probe: impl std::future::Future<Output = anyhow::Result<ProbeOutcome>>,
+    bound: std::time::Duration,
+) -> anyhow::Result<ProbeOutcome> {
+    match tokio::time::timeout(bound, probe).await {
+        Ok(out) => out,
+        Err(_elapsed) => Ok(ProbeOutcome::skip(format!(
+            "the `{component}` probe did not answer within {}",
+            hcore::units::format_duration(bound)
+        ))),
     }
 }
 
-/// `Some(reason)` when this OIDC provider is not present here.
-fn oidc_unavailable(provider: &str) -> Option<String> {
-    match provider {
-        "github_actions" => host_env(GHA_OIDC_URL)
-            .is_none()
-            .then(|| format!("{GHA_OIDC_URL} unset")),
-        "generic" => (host_env(GENERIC_OIDC_TOKEN).is_none()
-            && host_env(GENERIC_OIDC_TOKEN_FILE).is_none())
-        .then(|| format!("neither {GENERIC_OIDC_TOKEN} nor {GENERIC_OIDC_TOKEN_FILE} is set")),
-        other => Some(format!("unknown oidc provider {other:?}")),
-    }
+/// The host side of a source's context: the environment, the program lookup
+/// and `run_command` through the exec runner, with the source's nested
+/// credentials presented (D25).
+struct EngineSourceCtx<'a> {
+    engine: &'a Arc<Engine>,
+    rs: &'a Arc<RequestState>,
+    addr: &'a Addr,
+    source: &'a SourceDecl,
+    /// `None` on a probe, which runs no command of the source's own.
+    chain: Option<&'a Chain>,
 }
 
-/// Build material from a source's stdout or a file's contents.
-///
-/// With no field map the whole text is `${value}` — which is what a command
-/// printing a bare token needs, and it is deliberately the *only* thing heph
-/// guesses about a vendor's output.
-pub(crate) fn material_from_text(
-    text: &str,
-    fields: &BTreeMap<String, String>,
-    expires: Option<&str>,
-) -> anyhow::Result<Material> {
-    if fields.is_empty() && expires.is_none() {
-        return Ok(Material {
-            fields: BTreeMap::from([("value".to_string(), text.trim().to_string())]),
-            ..Material::default()
-        });
+#[async_trait::async_trait]
+impl SourceContext for EngineSourceCtx<'_> {
+    fn root(&self) -> &Path {
+        &self.engine.cfg.root
     }
-    let doc: serde_json::Value = serde_json::from_str(text.trim()).context(
-        "the source printed something that is not JSON, but `fields`/`expires` name JSON keys",
-    )?;
-    let mut out = BTreeMap::new();
-    for (field, key) in fields {
-        let v = json_path(&doc, key)
-            .ok_or_else(|| anyhow::anyhow!("the source's JSON has no `{key}`"))?;
-        let s = match v {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::Bool(b) => b.to_string(),
-            // Names the JSON type only: the value is the source's output, and
-            // an object or array under a credential key holds material (I7).
-            other => anyhow::bail!(
-                "`{key}` is {}, which is not a credential field",
-                json_type(other)
-            ),
+
+    fn env(&self, name: &str) -> Option<String> {
+        host_env(name)
+    }
+
+    async fn resolves(
+        &self,
+        program: &str,
+        runner: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        self.engine
+            .probe_program(self.rs, self.addr, program, runner)
+            .await
+    }
+
+    async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
+        let Some(chain) = self.chain else {
+            anyhow::bail!("a source's probe runs no command of its own; it asks `resolves`");
         };
-        out.insert(field.clone(), s);
-    }
-    let expires_at = expires
-        .and_then(|key| json_path(&doc, key))
-        .map(parse_expiry)
-        .transpose()?;
-    Ok(Material {
-        fields: out,
-        files: BTreeMap::new(),
-        expires_at,
-    })
-}
-
-/// A JSON value's type, as an error names it in place of the value.
-fn json_type(v: &serde_json::Value) -> &'static str {
-    match v {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "a boolean",
-        serde_json::Value::Number(_) => "a number",
-        serde_json::Value::String(_) => "a string",
-        serde_json::Value::Array(_) => "an array",
-        serde_json::Value::Object(_) => "an object",
-    }
-}
-
-/// A dotted path into a JSON document: `data.token`.
-fn json_path<'a>(doc: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    key.split('.').try_fold(doc, |d, part| d.get(part))
-}
-
-/// An expiry, as vendors actually report them.
-///
-/// A number is a **duration in seconds** (Vault's `lease_duration`, OAuth's
-/// `expires_in`); a string is an absolute RFC 3339 timestamp (AWS's `Expiration`).
-/// Told apart by type, because vendors do both and a declaration should not have
-/// to say which.
-///
-/// No error quotes the value: an `expires` path that lands on the wrong field
-/// (AWS's `Credentials` rather than `Credentials.Expiration`) holds the
-/// source's material (I7). It names the JSON type instead.
-fn parse_expiry(v: &serde_json::Value) -> anyhow::Result<u64> {
-    let now = unix_secs(SystemTime::now());
-    match v {
-        serde_json::Value::Number(n) => {
-            let secs = n.as_u64().ok_or_else(|| {
-                anyhow::anyhow!("the expiry is a number that is not a whole number of seconds")
-            })?;
-            Ok(now.saturating_add(secs))
-        }
-        serde_json::Value::String(s) => {
-            // A string that is all digits is a Unix timestamp, which some tools
-            // emit; anything else must be RFC 3339.
-            if let Ok(secs) = s.parse::<u64>() {
-                return Ok(secs);
-            }
-            let ts = chrono::DateTime::parse_from_rfc3339(s).context(
-                "the expiry is a string that is neither Unix seconds nor an RFC 3339 timestamp",
-            )?;
-            Ok(ts.timestamp().max(0).cast_unsigned())
-        }
-        other => anyhow::bail!(
-            "the expiry is {}, which is neither a duration nor a timestamp",
-            json_type(other)
-        ),
+        let stdout = self
+            .engine
+            .run_acquire_command(self.rs, self.addr, self.source, req, chain)
+            .await?;
+        Ok(CommandOutput { stdout })
     }
 }
 
@@ -2820,7 +2616,30 @@ fn check_presentation_collisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbuiltins::plugincredential::SourceKind;
     use hbuiltins::plugincredential::present::{NETRC_ENV, validate_aws_profile_name};
+    use hbuiltins::plugincredential::source::When;
+    use hbuiltins::plugincredential::sources::{env_field_name, material_from_text};
+
+    fn when_unmet(when: &When) -> Option<String> {
+        when.unmet(&host_env)
+    }
+
+    /// I8: a probe that never answers is a skip naming the bound, not a hang.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_probe_is_skipped_with_its_reason() {
+        let hung = std::future::pending::<anyhow::Result<ProbeOutcome>>();
+        let out = bounded_probe("acme.slow", hung, PROBE_BOUND)
+            .await
+            .expect("a timeout is a skip, not an error");
+        match out {
+            ProbeOutcome::Skip { reason, .. } => {
+                assert!(reason.contains("acme.slow"), "{reason}");
+                assert!(reason.contains("did not answer within"), "{reason}");
+            }
+            ProbeOutcome::Applies => panic!("a hung probe applied"),
+        }
+    }
     use hbuiltins::plugincredential::presenters::{
         AWS_CONFIG_NAME, AWS_CREDENTIALS_NAME, AWS_NO_DEFAULT_PROFILE, NETRC_MERGED_NAME,
     };
