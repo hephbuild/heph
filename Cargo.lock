@@ -5453,6 +5453,7 @@ name = "plugin-gcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
  "plugin",
  "serde",
  "serde_json",
@@ -5583,8 +5584,11 @@ name = "plugin-k8s"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
+ "model",
  "plugin",
  "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]

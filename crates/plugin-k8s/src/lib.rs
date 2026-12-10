@@ -12,6 +12,8 @@ use hplugin::credential::{
 };
 use std::sync::Arc;
 
+pub mod functions;
+
 /// This plugin's name: its presenter is the component `k8s.kubernetes`.
 pub const PLUGIN: &str = "k8s";
 
