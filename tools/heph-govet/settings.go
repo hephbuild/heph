@@ -235,21 +235,18 @@ func coerceFlag(v any) string {
 func applyHonnefConfig(s linterSettings) {
 	merged := config.DefaultConfig
 	set := false
-	// stylecheck owns these knobs in golangci; accept them from any family that
-	// sets one, last-writer-wins in family order.
-	for _, hs := range []honnefSettings{s.Staticcheck, s.Gosimple, s.Stylecheck} {
-		if len(hs.Initialisms) > 0 {
-			merged.Initialisms = hs.Initialisms
-			set = true
-		}
-		if len(hs.DotImportWhitelist) > 0 {
-			merged.DotImportWhitelist = hs.DotImportWhitelist
-			set = true
-		}
-		if len(hs.HTTPStatusCodeWhitelist) > 0 {
-			merged.HTTPStatusCodeWhitelist = hs.HTTPStatusCodeWhitelist
-			set = true
-		}
+	hs := s.Staticcheck
+	if len(hs.Initialisms) > 0 {
+		merged.Initialisms = hs.Initialisms
+		set = true
+	}
+	if len(hs.DotImportWhitelist) > 0 {
+		merged.DotImportWhitelist = hs.DotImportWhitelist
+		set = true
+	}
+	if len(hs.HTTPStatusCodeWhitelist) > 0 {
+		merged.HTTPStatusCodeWhitelist = hs.HTTPStatusCodeWhitelist
+		set = true
 	}
 	if !set {
 		return

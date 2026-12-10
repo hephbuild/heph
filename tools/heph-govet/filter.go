@@ -128,7 +128,7 @@ func compileExcludeRule(linters []string, path, pathExcept, text, source string)
 	if len(linters) > 0 {
 		er.linters = map[string]bool{}
 		for _, l := range linters {
-			er.linters[nolintLinterName(l)] = true
+			er.linters[l] = true
 		}
 	}
 	if path != "" {
