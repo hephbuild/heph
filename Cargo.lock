@@ -5317,6 +5317,7 @@ name = "plugin-aws"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core",
  "model",
  "plugin",
  "serde",

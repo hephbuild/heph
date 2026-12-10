@@ -14,6 +14,7 @@
 //! Every type that crosses the seam is plain data (`serde` both ways), so the
 //! same calls can later be encoded across a cdylib boundary unchanged.
 
+pub mod declare;
 pub mod kit;
 pub mod source;
 
