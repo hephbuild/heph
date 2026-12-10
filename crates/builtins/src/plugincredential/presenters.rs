@@ -328,6 +328,31 @@ fn accepts(name: &str, spellings: &[&str], required: bool) -> AcceptedField {
     }
 }
 
+/// The material fields some templates read, for a presenter's `requires`
+/// (I14): every `${field}` and `${netrc:field}`, by its exact name, since a
+/// template is case-sensitive. Each is required under that one spelling.
+fn template_requires<'a>(
+    templates: impl IntoIterator<Item = &'a str>,
+) -> anyhow::Result<Vec<AcceptedField>> {
+    let mut names = std::collections::BTreeSet::new();
+    for tmpl in templates {
+        hcore::template::render(tmpl, |r: &Ref<'_>| {
+            if matches!(r.kind, None | Some(NETRC_KIND)) {
+                names.insert(r.arg.to_string());
+            }
+            Ok(String::new())
+        })?;
+    }
+    Ok(names
+        .into_iter()
+        .map(|n| AcceptedField {
+            spellings: vec![n.clone()],
+            name: n,
+            required: true,
+        })
+        .collect())
+}
+
 fn exact(names: &[&str]) -> Vec<EnvName> {
     names
         .iter()
@@ -403,6 +428,16 @@ impl CredentialPresenter for Template {
             templated: true,
             ..PresenterDecl::default()
         }
+    }
+
+    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        let cfg: TemplateConfig = self::config("auth.template", config)?;
+        template_requires(
+            cfg.env
+                .values()
+                .chain(cfg.files.values())
+                .map(String::as_str),
+        )
     }
 
     fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
@@ -531,6 +566,11 @@ impl CredentialPresenter for Netrc {
             merged_files: strings(&[NETRC_MERGED_NAME]),
             ..PresenterDecl::default()
         }
+    }
+
+    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        let cfg: NetrcConfig = self::config("auth.netrc", config)?;
+        template_requires([cfg.login.as_str(), cfg.password.as_str()])
     }
 
     fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
@@ -783,6 +823,16 @@ impl CredentialPresenter for Aws {
             ],
             responds: true,
             ..PresenterDecl::default()
+        }
+    }
+
+    /// A web identity (`role`) reads no key pair: the SDK reads the token file
+    /// the presentation's templates write, and only `role`'s own references.
+    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        let cfg: HelperConfig = self::config("auth.aws", config)?;
+        match &cfg.role {
+            Some(role) => template_requires([role.as_str()]),
+            None => Ok(self.declaration().accepts),
         }
     }
 

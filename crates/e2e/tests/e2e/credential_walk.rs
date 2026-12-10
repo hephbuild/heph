@@ -46,7 +46,7 @@ target(name = "held", driver = "auth.credential",
        present = {{"env": {{"HELD": "${{token}}"}}}})
 target(name = "tok", driver = "auth.credential",
        sources = [
-           heph.auth.env(["HEPH_E2E_WALK_TOKEN"]),
+           heph.auth.env(["HEPH_E2E_WALK_TOKEN", "VALUE"]),
            heph.auth.file("{root}/secrets/token.txt", when = "env:HEPH_E2E_WALK_GATE"),
            heph.auth.file("{root}/secrets/absent.txt"),
            heph.auth.exec(["heph-e2e-walk-no-such-tool"]),
@@ -135,7 +135,7 @@ fn typed_walk(entry: &Value) -> Vec<(u64, String, bool, bool)> {
 /// path in the workspace said relative to it as every `--json` path is.
 fn expected_walk() -> Vec<(u64, String, bool, bool)> {
     [
-        "env(HEPH_E2E_WALK_TOKEN)",
+        "env(HEPH_E2E_WALK_TOKEN,VALUE)",
         "file(secrets/token.txt)",
         "file(secrets/absent.txt)",
         "exec(heph-e2e-walk-no-such-tool)",

@@ -17,8 +17,8 @@
 use crate::engine::credential_store::write_private_file;
 use anyhow::Context as _;
 use hplugin::credential::{
-    CredentialPresenter, MergeRequest, Merged, PresentRequest, PresenterDecl, Rendered,
-    RespondRequest, check_declaration, check_merged, check_rendered, guarded,
+    AcceptedField, CredentialPresenter, MergeRequest, Merged, PresentRequest, PresenterDecl,
+    Rendered, RespondRequest, check_declaration, check_merged, check_rendered, guarded,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -91,6 +91,12 @@ impl RegisteredPresenter {
     /// The declaration, as checked at registration.
     pub fn declaration(&self) -> &PresenterDecl {
         &self.decl
+    }
+
+    /// The material fields one presentation with `config` reads (I14):
+    /// guarded `requires`.
+    pub fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        guarded(&self.component, || self.presenter.requires(config))
     }
 
     /// Render one credential's presentation and write it: guarded `present`,

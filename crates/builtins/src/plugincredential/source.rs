@@ -15,7 +15,41 @@
 
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
+use hplugin::credential::source::{FieldMap, FieldRef};
 use std::collections::BTreeMap;
+
+/// The key `heph.auth.literal(v)` returns its value under, and the one a
+/// literal serializes under in the resolution key (D21).
+pub const LITERAL_KEY: &str = "literal";
+
+/// A `fields` map: each value a JSON path (a string) or a literal
+/// (`heph.auth.literal(v)`, the dict `{"literal": v}`).
+fn field_map(v: &Value, what: &str) -> anyhow::Result<FieldMap> {
+    let Value::Map(m) = v else {
+        anyhow::bail!("credential `{what}` must be a dict of field name → JSON path");
+    };
+    m.iter()
+        .map(|(field, v)| {
+            let r = match v {
+                Value::String(path) => FieldRef::Path(path.clone()),
+                Value::Map(lit) if lit.len() == 1 => match lit.get(LITERAL_KEY) {
+                    Some(Value::String(literal)) => FieldRef::Literal {
+                        literal: literal.clone(),
+                    },
+                    _ => anyhow::bail!(
+                        "credential `{what}`: `{field}` must be a JSON path or \
+                         `heph.auth.literal(\"…\")`"
+                    ),
+                },
+                _ => anyhow::bail!(
+                    "credential `{what}`: `{field}` must be a JSON path or \
+                     `heph.auth.literal(\"…\")`"
+                ),
+            };
+            Ok((field.clone(), r))
+        })
+        .collect()
+}
 
 /// The fixed `when` vocabulary.
 ///
@@ -127,7 +161,10 @@ pub enum SourceKind {
     /// A file on the host, read raw or picked apart as JSON.
     File {
         path: String,
-        fields: BTreeMap<String, String>,
+        /// Material field → a JSON path, or a literal (D21): a path serializes
+        /// as the bare string it always did, a literal tagged, so path-only
+        /// maps keep their resolution keys.
+        fields: FieldMap,
         expires: Option<String>,
     },
     /// One command whose **stdout** is the credential.
@@ -136,7 +173,8 @@ pub enum SourceKind {
     /// writes files is a target — see [`SourceKind::Target`].
     Exec {
         run: Vec<String>,
-        fields: BTreeMap<String, String>,
+        /// As [`SourceKind::File`]'s.
+        fields: FieldMap,
         expires: Option<String>,
         /// A *list* of argvs: some tools keep more than one login store, and
         /// `heph auth login` runs them when the source is stale: skipped by the
@@ -459,7 +497,7 @@ impl SourceDecl {
 
         let fields = m
             .get("fields")
-            .map(|v| str_map(v, "fields"))
+            .map(|v| field_map(v, "fields"))
             .transpose()?
             .unwrap_or_default();
         let expires = m.get("expires").map(|v| string(v, "expires")).transpose()?;
@@ -826,7 +864,10 @@ mod tests {
             panic!("expected exec")
         };
         assert_eq!(run.first().map(String::as_str), Some("vault"));
-        assert_eq!(fields.get("token").map(String::as_str), Some("data.token"));
+        assert_eq!(
+            fields.get("token"),
+            Some(&FieldRef::Path("data.token".to_string()))
+        );
         assert_eq!(d.credentials, vec!["//auth:vault".to_string()]);
     }
 
