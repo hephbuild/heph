@@ -469,7 +469,9 @@ heph must produce byte-exactly, so each has a pinned conformance test.
 
 Two wrinkles worth knowing before they surprise someone: the **Docker** dialect is
 the only presentation that touches `PATH`, because Docker resolves a helper by
-executable name; and the **git** dialect deliberately writes no file.
+executable name — its shim directory comes right after the target's own tools,
+so a declared tool of the same name wins; and the **git** dialect deliberately
+writes no file.
 
 The `gcp` variable is not optional decoration — no Google SDK will run an
 executable credential source without it, and forgetting it by hand produces an

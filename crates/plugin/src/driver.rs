@@ -1729,7 +1729,9 @@ pub struct CredentialMount {
     /// Runtime environment for the target. Never hashed and never `pass_env`, so
     /// it cannot reach a def hash by construction.
     pub env: std::collections::BTreeMap<String, String>,
-    /// Directories to prepend to `PATH`, ahead of the target's own tools.
+    /// Directories to put on `PATH` right after the target's own tools, so a
+    /// declared tool of the same name wins (D20), and ahead of everything
+    /// else.
     ///
     /// Only the Docker credential-helper protocol needs this, because Docker
     /// resolves a helper by executable name and nothing else will find a

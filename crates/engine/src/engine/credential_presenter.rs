@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The host-owned directory, under a credential's presentation directory,
-/// that helper shims are written into and that goes first on the consumer's
-/// `PATH`.
+/// that helper shims are written into and that goes on the consumer's `PATH`
+/// right after its own tools.
 pub const SHIM_DIR: &str = "bin";
 
 /// A presenter as the engine holds it: its full component name and the
