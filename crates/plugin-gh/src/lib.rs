@@ -1252,8 +1252,7 @@ impl CommentClient {
 /// The body a status comment is created with, before the first PATCH puts the
 /// status in. It is what GitHub's notification (and its email) shows, so it
 /// must read as complete on its own; see [`CommentClient::create_placeholder`].
-const PLACEHOLDER: &str = "⏳ **heph** will report this job's build status here, live \
-                           while it runs and in full when it finishes.";
+const PLACEHOLDER: &str = "⏳ **heph** will report build status here.";
 
 /// A response's `ETag`, if it has a usable one.
 fn response_etag(resp: &reqwest::blocking::Response) -> Option<String> {
