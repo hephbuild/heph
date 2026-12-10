@@ -1096,7 +1096,10 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
     assert!(cfg.contains("[default]"), "{cfg}");
     assert!(cfg.contains("credential_process = "), "{cfg}");
     assert!(cfg.contains("__auth-helper aws"), "{cfg}");
-    assert!(cfg.contains("--pin "), "the callback must be pinned: {cfg}");
+    assert!(
+        cfg.contains("--socket ") && cfg.contains("--token "),
+        "the callback must name the run's socket: {cfg}"
+    );
     Ok(())
 }
 
@@ -1158,7 +1161,7 @@ target(name = "env", driver = "auth.credential",
     };
     let ecr = section("[profile ecr]");
     assert!(ecr.contains("credential_process = "), "{cfg}");
-    assert!(ecr.contains("__auth-helper aws --pin "), "{cfg}");
+    assert!(ecr.contains("__auth-helper aws --socket "), "{cfg}");
     // `default = True`: the same section under both names.
     let default = section("[default]");
     let env = section("[profile env]");
@@ -1400,7 +1403,7 @@ async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> 
     assert!(out.starts_with("command: /"), "an absolute path: {out}");
     assert!(out.contains("__auth-helper"), "{out}");
     assert!(out.contains("kubernetes"), "{out}");
-    assert!(out.contains("--pin"), "{out}");
+    assert!(out.contains("--socket"), "{out}");
     Ok(())
 }
 

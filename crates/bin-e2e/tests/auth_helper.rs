@@ -10,64 +10,146 @@
 //! It is also the only way to reach the real callback at all: the config heph
 //! writes names `std::env::current_exe()`, which inside an in-process test is the
 //! test harness rather than `heph`.
+//!
+//! The helper answers through the socket of the run it was given to, which
+//! exists only while that target runs (D26). So the fixture target calls the
+//! helper itself, as the tool it stands in for would, and leaves what the
+//! helper printed in a directory the test reads afterwards.
 
 mod common;
 
 use common::{Dist, Workspace, describe};
-use std::io::Write as _;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 
-/// A credential presented through the git helper, plus a target that copies the
-/// pin heph wrote out to a path the test can read afterwards.
-///
-/// The chain is a `printf`: no network, no vendor CLI, and material that is the
-/// same on every host. The pin's own path is the tail of the `GIT_CONFIG_VALUE_0`
-/// heph injected, which is how the fixture finds it without heph needing a
-/// command that prints one.
-fn fixture(dest: &std::path::Path) -> String {
+/// What the fixture target runs, sourced by its `bash` command. It calls the
+/// git helper through the argv heph wrote into `GIT_CONFIG_VALUE_0` (as git
+/// would: `!<command>` plus the operation), the Docker helper through the
+/// `docker-credential-heph` shim on `PATH` (as Docker would), and the git
+/// helper once more with no `HOME`, from inside a broken workspace. Each
+/// call's stdout, stderr and exit status land in `$out`. With `$hold` set it
+/// then records its sandbox and waits for the test to say `go`, so the test can
+/// look at the disk while the socket is live.
+const ANSWERS_SH: &str = r#"
+git_req='protocol=https
+host=git.example
+
+'
+helper="${GIT_CONFIG_VALUE_0#!}"
+eval "set -- $helper"
+printf '%s\n' "$@" > "$out/git.argv"
+
+printf '%s' "$git_req" | eval "$helper get" > "$out/git.out" 2> "$out/git.err"
+echo $? > "$out/git.code"
+
+if command -v docker-credential-heph > /dev/null; then
+    printf 'git.example\n' | docker-credential-heph get > "$out/docker.out" 2> "$out/docker.err"
+    echo $? > "$out/docker.code"
+fi
+
+mkdir -p "$out/broken"
+printf 'plugins: [unterminated\n' > "$out/broken/.hephconfig"
+printf 'target(\n' > "$out/broken/BUILD"
+(
+    unset HOME XDG_CONFIG_HOME XDG_CACHE_HOME
+    cd "$out/broken" || exit 1
+    printf '%s' "$git_req" | eval "$helper get" > "$out/nohome.out" 2> "$out/nohome.err"
+    echo $? > "$out/nohome.code"
+)
+
+if [ -n "$hold" ]; then
+    printf '%s\n' "$PWD" "${DOCKER_CONFIG:-}" > "$out/sandbox"
+    : > "$out/ready"
+    while [ ! -e "$out/go" ]; do sleep 0.1; done
+fi
+"#;
+
+/// Two credentials over one `printf` source — no network, no vendor CLI, and
+/// material that is the same on every host — presented through the git and the
+/// Docker helper, and a target that presents both and runs [`ANSWERS_SH`].
+fn fixture(ws: &Workspace, out: &Path, source: &str, hold: bool) -> String {
+    let script = ws.root().join("answers.sh");
+    std::fs::write(&script, ANSWERS_SH).expect("write the script");
+    let chain = format!("[{source}]");
     format!(
         r#"
 target(
     name    = "cred",
     driver  = "auth.credential",
-    sources = [heph.auth.exec(
-        ["sh", "-c", "printf '{{\"token\":\"bin-e2e-material\",\"username\":\"u\",\"expires_in\":3600}}'"],
-        fields  = {{"token": "token", "username": "username"}},
-        expires = "expires_in",
-    )],
+    sources = {chain},
     present = heph.auth.git(["git.example"]),
 )
 
 target(
-    name        = "copy-pin",
+    name    = "dcred",
+    driver  = "auth.credential",
+    sources = {chain},
+    present = heph.auth.docker(["git.example"]),
+)
+
+target(
+    name        = "answers",
     driver      = "bash",
-    credentials = ["//auth:cred"],
+    credentials = ["//auth:cred", "//auth:dcred"],
     cache       = False,
     out         = [],
-    run         = ["cp \"${{GIT_CONFIG_VALUE_0##*--pin }}\" {dest}"],
+    run         = ["out='{out}'; hold='{hold}'; . '{script}'"],
 )
 "#,
-        dest = dest.display()
+        out = out.display(),
+        hold = if hold { "1" } else { "" },
+        script = script.display(),
     )
 }
 
-/// Run the fixture and return a durable copy of the pin.
-///
-/// The pin itself lives inside that run's sandbox and is deleted when the target
-/// finishes — that lifetime *is* the design, a presented credential is destroyed
-/// with its run — so the fixture copies it out rather than the test weakening it.
-fn staged_pin(ws: &Workspace, dist: &Dist) -> std::path::PathBuf {
-    let dest = ws.root().join("pin-copy.json");
-    ws.write("auth/BUILD", &fixture(&dest))
+/// The source [`answers`] acquires from: an hour-long token.
+const EXPIRING: &str = r#"heph.auth.exec(
+        ["sh", "-c", "printf '{\"token\":\"bin-e2e-material\",\"username\":\"u\",\"expires_in\":3600}'"],
+        fields  = {"token": "token", "username": "username"},
+        expires = "expires_in",
+    )"#;
+
+/// Run the fixture target and return the directory its helper calls wrote to.
+fn answers(ws: &Workspace, dist: &Dist) -> PathBuf {
+    let out = ws.root().join("answers");
+    std::fs::create_dir_all(&out).expect("answers dir");
+    ws.write("auth/BUILD", &fixture(ws, &out, EXPIRING, false))
         .expect("write BUILD");
-    let out = ws.run(dist, &["run", "//auth:copy-pin"]).expect("run");
-    assert!(out.status.success(), "{}", describe(&out));
+    let run = ws.run(dist, &["run", "//auth:answers"]).expect("run");
+    assert!(run.status.success(), "{}", describe(&run));
+    out
+}
+
+/// One helper call the fixture made: stdout, stderr, exit status.
+fn call(out: &Path, name: &str) -> (String, String, String) {
+    let read = |ext: &str| {
+        std::fs::read_to_string(out.join(format!("{name}.{ext}")))
+            .map_err(|e| format!("{name}.{ext}: {e}"))
+            .expect("the fixture records every helper call")
+    };
+    (read("out"), read("err"), read("code").trim().to_string())
+}
+
+/// The calling tool's view of a successful call: exit 0 and no noise on
+/// stderr — a helper's stdout is parsed by somebody else's implementation.
+fn answered(out: &Path, name: &str) -> String {
+    let (stdout, stderr, code) = call(out, name);
+    assert_eq!(code, "0", "{name}: {stderr}");
+    assert!(stderr.trim().is_empty(), "{name}: {stderr}");
+    stdout
+}
+
+/// A helper failure as the calling tool sees it: the protocol's failure code,
+/// 1 (the helper keeps it, U19), nothing on stdout, the reason on stderr.
+fn assert_refused(out: &Output, why: &str) {
+    assert_eq!(out.status.code(), Some(1), "{}", describe(out));
     assert!(
-        dest.is_file(),
-        "the run did not produce a pin: {}",
-        describe(&out)
+        out.stdout.is_empty(),
+        "stdout is the tool's document: {}",
+        describe(out)
     );
-    dest
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(why), "want {why:?}: {stderr}");
 }
 
 /// The git dialect, end to end as a process: heph's own argv, the calling tool's
@@ -76,49 +158,17 @@ fn staged_pin(ws: &Workspace, dist: &Dist) -> std::path::PathBuf {
 fn the_git_helper_answers_the_protocol_as_a_process() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
-    let pin = staged_pin(&ws, &dist);
+    let out = answers(&ws, &dist);
 
-    let mut child = ws
-        .cmd(
-            &dist,
-            &[
-                "__auth-helper",
-                "git",
-                "--pin",
-                &pin.to_string_lossy(),
-                "get",
-            ],
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the helper");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(b"protocol=https\nhost=git.example\n\n")
-        .expect("write the git request");
-    let out = child.wait_with_output().expect("wait");
-    assert!(out.status.success(), "{}", describe(&out));
-
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stdout = answered(&out, "git");
     assert!(stdout.contains("password=bin-e2e-material"), "{stdout}");
     assert!(stdout.contains("username=u"), "{stdout}");
     assert!(stdout.contains("password_expiry_utc="), "{stdout}");
     // git reads until a blank line.
     assert!(stdout.ends_with("\n\n"), "{stdout:?}");
-    // Nothing but the protocol on stdout, and no noise on stderr — a helper's
-    // stdout is parsed by somebody else's implementation.
-    assert!(
-        String::from_utf8_lossy(&out.stderr).trim().is_empty(),
-        "{}",
-        describe(&out)
-    );
 }
 
-/// The helper's stdout, byte for byte, for the dialects this pin can answer.
+/// The helper's stdout, byte for byte, for the git and Docker dialects.
 /// `heph`'s own commands moved to the `--json` output rules; the helper
 /// protocols are somebody else's documents and must not move with them: no
 /// reformatting, no trailing document newline rules, no `--json` flag.
@@ -126,33 +176,12 @@ fn the_git_helper_answers_the_protocol_as_a_process() {
 fn auth_helper_bytes_unchanged() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
-    let pin = staged_pin(&ws, &dist);
-    let pin = pin.to_string_lossy();
-
-    let answer = |dialect: &str, op: Option<&str>, stdin: &[u8]| {
-        let mut argv = vec!["__auth-helper", dialect, "--pin", &pin];
-        argv.extend(op);
-        let mut child = ws
-            .cmd(&dist, &argv)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn the helper");
-        child
-            .stdin
-            .as_mut()
-            .expect("stdin")
-            .write_all(stdin)
-            .expect("write the request");
-        let out = child.wait_with_output().expect("wait");
-        assert!(out.status.success(), "{}", describe(&out));
-        String::from_utf8(out.stdout).expect("utf-8")
-    };
+    let out = answers(&ws, &dist);
 
     // git: `key=value` lines and a blank line; the expiry is a Unix timestamp
-    // that depends on when the pin was minted, so only its digits are free.
-    let git = answer("git", Some("get"), b"protocol=https\nhost=git.example\n\n");
+    // that depends on when the material was minted, so only its digits are
+    // free.
+    let git = answered(&out, "git");
     let (head, tail) = git
         .split_once("password_expiry_utc=")
         .unwrap_or_else(|| panic!("no expiry line: {git:?}"));
@@ -170,9 +199,156 @@ fn auth_helper_bytes_unchanged() {
 
     // docker: one compact JSON object and a newline, keys in this order.
     assert_eq!(
-        answer("docker", Some("get"), b"git.example\n"),
+        answered(&out, "docker"),
         "{\"Secret\":\"bin-e2e-material\",\"ServerURL\":\"git.example\",\"Username\":\"u\"}\n"
     );
+}
+
+/// I9: the helper loads no workspace, no plugin and no engine, and reads no
+/// `HOME`. Called with `HOME` unset from inside a directory whose workspace
+/// config and BUILD file do not parse, it answers exactly as it does anywhere
+/// else.
+#[test]
+fn helper_answers_with_no_home_and_a_broken_workspace() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let out = answers(&ws, &dist);
+    let nohome = answered(&out, "nohome");
+    assert!(nohome.contains("password=bin-e2e-material"), "{nohome}");
+    assert_eq!(nohome, answered(&out, "git"));
+}
+
+/// D6: a helper presentation writes no material anywhere. While the target
+/// runs, after its helper has been answered, no file under its sandbox, the
+/// workspace (and so heph's home in it) or `HOME` holds the material.
+///
+/// The material has no expiry, so the credential store does not keep it at rest
+/// either (it never writes unbounded material to disk).
+#[test]
+fn helper_material_never_touches_disk() {
+    const MATERIAL: &[u8] = b"helper-material-sealed";
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    // Outside the scanned trees: the helper's answer holds the material.
+    let out_dir = tempfile::tempdir().expect("out dir");
+    let out = out_dir.path();
+    ws.write(
+        "auth/BUILD",
+        &fixture(
+            &ws,
+            out,
+            // A `printf` format and its arguments, so the BUILD file never
+            // holds the material's bytes in one piece.
+            r#"heph.auth.exec(
+        ["sh", "-c", "printf '{\"token\":\"%s-%s\",\"username\":\"u\"}' helper-material sealed"],
+        fields = {"token": "token", "username": "username"},
+    )"#,
+            true,
+        ),
+    )
+    .expect("write BUILD");
+
+    let mut child = ws
+        .cmd(&dist, &["run", "//auth:answers"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heph");
+    let deadline = std::time::Instant::now() + common::RUN_DEADLINE;
+    while !out.join("ready").exists() {
+        if child.try_wait().expect("poll heph").is_some() {
+            let run = child.wait_with_output().expect("output");
+            panic!("the run ended before its helper calls: {}", describe(&run));
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the target never got to its helper calls"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    // The helper was answered, so the scan below looks at a live socket's run.
+    let git = answered(out, "git");
+    assert!(git.contains("password=helper-material-sealed"), "{git}");
+    // The target's working directory and the presented Docker config's.
+    let sandbox = std::fs::read_to_string(out.join("sandbox")).expect("sandbox");
+    let sandbox: Vec<&Path> = sandbox
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(Path::new)
+        .collect();
+    for dir in &sandbox {
+        assert!(dir.is_dir(), "{dir:?} is not a live directory");
+    }
+    // The scan sees the material where it is: in the helper's answer.
+    assert!(!files_holding(out, MATERIAL).is_empty());
+    let mut holders = Vec::new();
+    for root in sandbox.iter().copied().chain([ws.root(), ws.home()]) {
+        holders.extend(files_holding(root, MATERIAL));
+    }
+    std::fs::write(out.join("go"), b"").expect("go");
+    let run = common::wait_output(child, common::RUN_DEADLINE).expect("run");
+    assert!(run.status.success(), "{}", describe(&run));
+    assert!(
+        holders.is_empty(),
+        "helper material was written to disk: {holders:?}"
+    );
+}
+
+/// Every regular file under `root` whose bytes contain `needle`. Unreadable
+/// entries are skipped: a sandbox stages read-only trees.
+fn files_holding(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(path),
+                Ok(t)
+                    if t.is_file()
+                        && std::fs::read(&path).is_ok_and(|bytes| {
+                            bytes.windows(needle.len()).any(|w| w == needle)
+                        }) =>
+                {
+                    found.push(path);
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// D26: once its run is over, the socket is gone, and a helper still holding
+/// its argv fails on **stderr** with a non-zero status, naming why, rather than
+/// with half a document on stdout.
+#[test]
+fn a_helper_after_its_run_fails_on_stderr_and_writes_nothing_to_stdout() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let out = answers(&ws, &dist);
+    let argv = std::fs::read_to_string(out.join("git.argv")).expect("argv");
+    // `<heph> __auth-helper git --socket <path> --token <token>`
+    let args: Vec<&str> = argv.lines().skip(1).collect();
+    let socket = args
+        .iter()
+        .position(|a| *a == "--socket")
+        .and_then(|i| args.get(i + 1))
+        .expect("--socket in the helper argv");
+    assert!(
+        !Path::new(socket).exists(),
+        "the socket {socket} outlived its run"
+    );
+
+    let mut argv = args.clone();
+    argv.push("get");
+    let after = ws.run(&dist, &argv).expect("run");
+    assert_refused(&after, "has finished");
 }
 
 /// The write half of the protocol succeeds and does nothing. A tool must not be
@@ -182,12 +358,20 @@ fn store_and_erase_are_accepted_and_change_nothing() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
     for op in ["store", "erase"] {
-        // Deliberately a path that does not exist: these must return before
-        // reading the pin at all.
+        // Deliberately a socket that does not exist: these must return before
+        // reaching it at all.
         let out = ws
             .run(
                 &dist,
-                &["__auth-helper", "git", "--pin", "/nonexistent/pin.json", op],
+                &[
+                    "__auth-helper",
+                    "git",
+                    "--socket",
+                    "/nonexistent/helper.sock",
+                    "--token",
+                    "t",
+                    op,
+                ],
             )
             .expect("run");
         assert!(out.status.success(), "{op}: {}", describe(&out));
@@ -195,11 +379,25 @@ fn store_and_erase_are_accepted_and_change_nothing() {
     }
 }
 
-/// A helper invoked after its run has finished — the pin is gone with the
-/// sandbox — fails with a diagnostic on **stderr** and a non-zero status, not
-/// with half a document on stdout.
+/// D26: never an empty success. A calling tool reads an empty stdout as "no
+/// credential", so a helper that names nothing to ask fails, on stderr.
 #[test]
-fn a_missing_pin_fails_on_stderr_and_writes_nothing_to_stdout() {
+fn a_helper_with_neither_pin_nor_socket_exits_1_with_nothing_on_stdout() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    for argv in [
+        &["__auth-helper", "aws"][..],
+        &["__auth-helper", "git", "get"][..],
+    ] {
+        let out = ws.run(&dist, argv).expect("run");
+        assert_refused(&out, "missing --socket");
+    }
+}
+
+/// A config an older heph wrote names a pin. Nothing answers it any more, and
+/// the helper says so rather than reading the file.
+#[test]
+fn a_pin_from_an_older_heph_is_refused_on_stderr() {
     let dist = Dist::locate();
     let ws = Workspace::new().expect("workspace");
     let out = ws
@@ -208,15 +406,7 @@ fn a_missing_pin_fails_on_stderr_and_writes_nothing_to_stdout() {
             &["__auth-helper", "aws", "--pin", "/nonexistent/pin.json"],
         )
         .expect("run");
-    // The protocol's failure code, 1: the helper keeps it (U19).
-    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
-    assert!(
-        out.stdout.is_empty(),
-        "stdout is the tool's document: {}",
-        describe(&out)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(stderr.contains("credential pin"), "{stderr}");
+    assert_refused(&out, "no longer answered");
 }
 
 /// The dispatch happens before the argument parser, so `__auth-helper` is not a
