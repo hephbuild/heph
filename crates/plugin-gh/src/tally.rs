@@ -622,6 +622,10 @@ impl Tally {
             BuildEventKind::SelectionIncomplete { .. } => {}
             // The job summary does not count skipped families yet.
             BuildEventKind::FamiliesSkipped { .. } => {}
+            // A credentialed cache's turn-off and skips reach the user in the
+            // run's own summary; the job summary does not render them yet.
+            BuildEventKind::RemoteCacheDisabled { .. }
+            | BuildEventKind::RemoteCacheSkips { .. } => {}
 
             // Codegen index diagnostics reach the user as log lines; the job
             // summary does not tally them.

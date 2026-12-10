@@ -23,6 +23,8 @@ use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use hbuiltins::plugincredential::{CredentialDef, DRIVER_NAME, SourceKind, parse_declaration};
+use hcore::events::BuildEventKind;
+pub use hcore::events::CacheDisablePhase;
 use hmodel::htaddr::Addr;
 use object_store::CredentialProvider;
 use object_store::aws::AwsCredential;
@@ -165,12 +167,14 @@ pub enum CacheCredentialState {
     Enabled,
     /// The cache is skipped for the rest of the run.
     Disabled {
-        /// `acquire` (the credential could not be acquired) or `kind` (its
-        /// material does not fit the cache's scheme).
-        phase: &'static str,
+        /// `acquire` (the credential could not be acquired), `kind` (its
+        /// material does not fit the cache's scheme) or `refresh` (re-running
+        /// its source on a lapse failed).
+        phase: CacheDisablePhase,
         /// One line, never material.
         reason: String,
-        /// The command that signs in again, as argv.
+        /// The command that signs in again, as argv; empty when signing in
+        /// would not help (`kind`).
         remedy: Vec<String>,
     },
 }
@@ -399,6 +403,10 @@ pub(crate) struct CacheCredentialCell {
 struct CellState {
     state: CacheCredentialState,
     fetchers: usize,
+    /// The current `Disabled` state went out as a
+    /// [`BuildEventKind::RemoteCacheDisabled`] (D28): each turn-off is
+    /// reported once, on whichever request takes it first.
+    reported: bool,
 }
 
 impl std::fmt::Debug for CacheCredentialCell {
@@ -421,6 +429,7 @@ impl CacheCredentialCell {
             state: parking_lot::Mutex::new(CellState {
                 state: CacheCredentialState::NotBootstrapped,
                 fetchers: 0,
+                reported: false,
             }),
             enabled: AtomicBool::new(false),
             material: parking_lot::RwLock::new(None),
@@ -614,7 +623,7 @@ impl CacheCredentialCell {
                     }
                     Err(mismatch) => {
                         self.disable_enabled(
-                            "kind",
+                            CacheDisablePhase::Kind,
                             format!("does not fit the cache: {mismatch}"),
                             None,
                         );
@@ -636,7 +645,7 @@ impl CacheCredentialCell {
                 let (line, _) =
                     crate::engine::remote_cache::one_line(&hcore::hmemoizer::chain_message(&e));
                 self.disable_enabled(
-                    "refresh",
+                    CacheDisablePhase::Refresh,
                     format!("could not be refreshed ({line})"),
                     Some(Remembered {
                         request: None,
@@ -665,7 +674,12 @@ impl CacheCredentialCell {
     /// Disable an enabled cache whose refresh failed. A cell that is no
     /// longer enabled (another operation unfetched or disabled it first) is
     /// left as it is.
-    fn disable_enabled(&self, phase: &'static str, reason: String, failure: Option<Remembered>) {
+    fn disable_enabled(
+        &self,
+        phase: CacheDisablePhase,
+        reason: String,
+        failure: Option<Remembered>,
+    ) {
         let mut st = self.state.lock();
         if st.state == CacheCredentialState::Enabled {
             self.disable_locked(&mut st, phase, reason, failure);
@@ -673,35 +687,93 @@ impl CacheCredentialCell {
     }
 
     /// Disable the cache for the rest of the run, with the one warning naming
-    /// the sign-in command. `failure` is what lets a later root request fetch
-    /// again once the material store changed (D37); `None` never does.
+    /// the sign-in command when signing in can help. `failure` is what lets a
+    /// later root request fetch again once the material store changed (D37);
+    /// `None` never does. The typed event goes out through
+    /// [`Self::take_disable_report`].
     fn disable_locked(
         &self,
         st: &mut CellState,
-        phase: &'static str,
+        phase: CacheDisablePhase,
         reason: String,
         failure: Option<Remembered>,
     ) {
+        let sign_in = if phase.sign_in_helps() {
+            format!(" To sign in again, run `{}`", self.remedy)
+        } else {
+            String::new()
+        };
         tracing::warn!(
             cache = %self.cache,
             credential = %self.credential,
-            phase,
+            phase = phase.as_str(),
             "remote cache {:?}: credential {} {}; builds continue without it for the rest \
-             of this run. To sign in again, run `{}`",
+             of this run.{sign_in}",
             self.cache,
             self.credential,
             reason,
-            self.remedy,
         );
         self.enabled.store(false, Ordering::Release);
         *self.material.write() = None;
         *self.refresher.lock() = None;
         *self.failure.lock() = failure;
+        st.reported = false;
         st.state = CacheCredentialState::Disabled {
             phase,
             reason,
-            remedy: self.remedy.split(' ').map(str::to_owned).collect(),
+            remedy: if phase.sign_in_helps() {
+                self.remedy_argv()
+            } else {
+                Vec::new()
+            },
         };
+    }
+
+    /// `heph auth login <credential>`, as argv.
+    pub(crate) fn remedy_argv(&self) -> Vec<String> {
+        ["heph", "auth", "login"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain([self.credential.format()])
+            .collect()
+    }
+
+    /// The [`BuildEventKind::RemoteCacheDisabled`] for the cell's current
+    /// turn-off, the first time it is asked for; `None` when the cell is not
+    /// disabled or that turn-off was reported already (D28).
+    pub(crate) fn take_disable_report(&self) -> Option<BuildEventKind> {
+        let mut st = self.state.lock();
+        let CacheCredentialState::Disabled {
+            phase,
+            reason,
+            remedy,
+        } = &st.state
+        else {
+            return None;
+        };
+        let event = BuildEventKind::RemoteCacheDisabled {
+            cache: self.cache.clone(),
+            credential: self.credential.format(),
+            phase: *phase,
+            reason: reason.clone(),
+            remedy: remedy.clone(),
+        };
+        (!std::mem::replace(&mut st.reported, true)).then_some(event)
+    }
+
+    /// The [`BuildEventKind::RemoteCacheSkips`] for this cache over the
+    /// engine's life; `None` when it never skipped.
+    pub(crate) fn skips_report(&self) -> Option<BuildEventKind> {
+        let skips: std::collections::BTreeMap<String, u64> = CacheSkipReason::ALL
+            .into_iter()
+            .map(|reason| (reason.as_str().to_owned(), self.skip_count(reason)))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        (!skips.is_empty()).then(|| BuildEventKind::RemoteCacheSkips {
+            cache: self.cache.clone(),
+            credential: self.credential.format(),
+            skips,
+        })
     }
 
     /// Join the first fetch for root request `request`: `None` once the cell
@@ -755,7 +827,7 @@ impl FetchClaim {
     }
 
     /// Disable the cell unless another request settled it first.
-    fn disable(self, phase: &'static str, reason: String, failure: Option<Remembered>) {
+    fn disable(self, phase: CacheDisablePhase, reason: String, failure: Option<Remembered>) {
         let mut st = self.cell.state.lock();
         if st.state == CacheCredentialState::Fetching {
             self.cell.disable_locked(&mut st, phase, reason, failure);
@@ -1052,9 +1124,11 @@ impl Engine {
             match &fetched {
                 Ok(acquired) => match client_material(cell.backend_kind, &acquired.material) {
                     Ok(client) => claim.enable(Held::of(client, acquired), refresher.clone()),
-                    Err(mismatch) => {
-                        claim.disable("kind", format!("does not fit the cache: {mismatch}"), None)
-                    }
+                    Err(mismatch) => claim.disable(
+                        CacheDisablePhase::Kind,
+                        format!("does not fit the cache: {mismatch}"),
+                        None,
+                    ),
                 },
                 // Cancelled: the claim's drop puts the cell back, and nothing
                 // is remembered as a failure (D30).
@@ -1065,7 +1139,7 @@ impl Engine {
                     let (line, _) =
                         crate::engine::remote_cache::one_line(&hcore::hmemoizer::chain_message(e));
                     claim.disable(
-                        "acquire",
+                        CacheDisablePhase::Acquire,
                         format!("could not be acquired ({line})"),
                         Some(Remembered {
                             request: Some(request.clone()),
@@ -1073,6 +1147,31 @@ impl Engine {
                         }),
                     );
                 }
+            }
+        }
+        self.report_cache_disables(rs);
+    }
+
+    /// Emit each credentialed cache's turn-off not reported yet on `rs`'s
+    /// event stream (D28): a fetch's right after it settles, a refresh's
+    /// (made inside the cache client, with no request) at the end of the
+    /// next batch.
+    pub(crate) fn report_cache_disables(&self, rs: &RequestState) {
+        for cell in self.remote_caches.credential_cells() {
+            if let Some(event) = cell.take_disable_report() {
+                rs.emit(event);
+            }
+        }
+    }
+
+    /// The end of a batch: the turn-offs not reported yet, then each
+    /// credentialed cache's skips by reason, for the end-of-run summary
+    /// (D28, D36).
+    pub(crate) fn report_cache_credentials(&self, rs: &RequestState) {
+        self.report_cache_disables(rs);
+        for cell in self.remote_caches.credential_cells() {
+            if let Some(event) = cell.skips_report() {
+                rs.emit(event);
             }
         }
     }
@@ -1104,6 +1203,12 @@ impl Engine {
                      itself ({path}); builds continue without the cache for this run"
                 );
                 closures.finish(credential, HashSet::new(), true);
+                emit_closure_disabled(
+                    rs,
+                    &caches,
+                    credential,
+                    format!("is needed to fetch itself ({path})"),
+                );
             }
             Err(e)
                 if hplugin::error::is_cancelled(&e)
@@ -1121,6 +1226,12 @@ impl Engine {
                      resolved ({line}); builds continue without the cache for this run"
                 );
                 closures.finish(credential, HashSet::new(), true);
+                emit_closure_disabled(
+                    rs,
+                    &caches,
+                    credential,
+                    format!("needs tools that could not be resolved ({line})"),
+                );
             }
         }
         guard.done = true;
@@ -1265,6 +1376,20 @@ impl RequestState {
 
 /// The error a client sees when it is asked for material it does not have.
 /// Unreachable while the cache is consulted only once enabled.
+/// The closure walk turned `caches` off for this request (D28, D36): one
+/// typed event per cache. Signing in cannot fix a closure, so no remedy.
+fn emit_closure_disabled(rs: &RequestState, caches: &[&str], credential: &Addr, reason: String) {
+    for cache in caches {
+        rs.emit(BuildEventKind::RemoteCacheDisabled {
+            cache: (*cache).to_owned(),
+            credential: credential.format(),
+            phase: CacheDisablePhase::Closure,
+            reason: reason.clone(),
+            remedy: Vec::new(),
+        });
+    }
+}
+
 fn no_material(cell: &CacheCredentialCell, wanted: &str) -> object_store::Error {
     object_store::Error::Generic {
         store: "remote-cache",
@@ -1609,7 +1734,7 @@ mod tests {
             None,
         );
         second.disable(
-            "acquire",
+            CacheDisablePhase::Acquire,
             "could not be acquired (x)".into(),
             Some(Remembered {
                 request: Some("r2".into()),
@@ -1625,7 +1750,7 @@ mod tests {
         let cell = CacheCredentialCell::new("main", &addr, "http");
 
         cell.claim("r1", home.path()).expect("claim again").disable(
-            "kind",
+            CacheDisablePhase::Kind,
             "does not fit (x)".into(),
             None,
         );
@@ -1635,11 +1760,64 @@ mod tests {
         );
         assert!(!cell.enabled());
         match cell.state() {
-            CacheCredentialState::Disabled { remedy, .. } => {
-                assert_eq!(remedy, ["heph", "auth", "login", "//auth:cache"]);
+            CacheCredentialState::Disabled { phase, remedy, .. } => {
+                assert_eq!(phase, CacheDisablePhase::Kind);
+                assert!(
+                    remedy.is_empty(),
+                    "signing in cannot fix a kind: {remedy:?}"
+                );
             }
             other => panic!("not disabled: {other:?}"),
         }
+    }
+
+    /// D28: each turn-off is one typed event, whoever asks first; a new
+    /// turn-off after a retry is reported again.
+    #[test]
+    fn a_turn_off_is_reported_once() {
+        let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
+        let cell = CacheCredentialCell::new("main", &addr, "http");
+        let home = hcore::fsutil::tempdir().expect("home");
+        assert!(cell.take_disable_report().is_none(), "not disabled");
+        cell.claim("r1", home.path()).expect("claim").disable(
+            CacheDisablePhase::Acquire,
+            "could not be acquired (x)".into(),
+            Some(Remembered {
+                request: Some("r1".into()),
+                store: None,
+            }),
+        );
+        match cell.take_disable_report() {
+            Some(BuildEventKind::RemoteCacheDisabled {
+                cache,
+                credential,
+                phase,
+                remedy,
+                ..
+            }) => {
+                assert_eq!(cache, "main");
+                assert_eq!(credential, "//auth:cache");
+                assert_eq!(phase, CacheDisablePhase::Acquire);
+                assert_eq!(remedy, ["heph", "auth", "login", "//auth:cache"]);
+            }
+            other => panic!("no report: {other:?}"),
+        }
+        assert!(cell.take_disable_report().is_none(), "reported once");
+
+        // Another request retries (the store changed) and fails again.
+        *cell.failure.lock() = Some(Remembered {
+            request: Some("r1".into()),
+            store: Some(SystemTime::UNIX_EPOCH),
+        });
+        let store = crate::engine::credential_store::store_root(home.path());
+        std::fs::create_dir_all(&store).expect("store dir");
+        cell.claim("r2", home.path()).expect("retry").disable(
+            CacheDisablePhase::Acquire,
+            "could not be acquired (y)".into(),
+            None,
+        );
+        assert!(cell.take_disable_report().is_some(), "a new turn-off");
+        assert!(cell.take_disable_report().is_none());
     }
 
     /// D37: a failed fetch is not fetched again in its own root request, nor
@@ -1655,7 +1833,7 @@ mod tests {
             store: store_stamp(home.path()),
         };
         cell.claim("r1", home.path()).expect("claim").disable(
-            "acquire",
+            CacheDisablePhase::Acquire,
             "could not be acquired (x)".into(),
             Some(failed_in("r1")),
         );

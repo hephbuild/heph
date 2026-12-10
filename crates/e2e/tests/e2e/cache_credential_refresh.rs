@@ -316,7 +316,7 @@ async fn a_failed_refresh_is_not_rerun_per_call() -> anyhow::Result<()> {
     assert_eq!(lines(&ran), 2, "the first fetch, then one failed refresh");
     assert_eq!(log.matches(DISABLED).count(), 1, "one warning: {log}");
     match state(&ws.engine) {
-        Some(CacheCredentialState::Disabled { phase, .. }) => assert_eq!(phase, "refresh"),
+        Some(CacheCredentialState::Disabled { phase, .. }) => assert_eq!(phase.as_str(), "refresh"),
         other => panic!("the cache is disabled: {other:?}"),
     }
     assert!(skips(&ws.engine, CacheSkipReason::Disabled) >= 1);
