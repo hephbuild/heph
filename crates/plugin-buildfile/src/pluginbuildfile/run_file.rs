@@ -3254,7 +3254,9 @@ pub(crate) fn check_function_refs(
                     .unwrap_or_default();
                 problem = Some(format!(
                     "{at}: {display}: no plugin named \"{plugin}\"{hint}; plugins with \
-                     functions: {}. See `heph inspect functions`",
+                     functions: {}. A plugin's functions exist once the workspace configures \
+                     it: add its entry to `plugins:` in `.hephconfig`. See `heph inspect \
+                     functions`",
                     if known.is_empty() {
                         "(none)".to_string()
                     } else {

@@ -42,6 +42,7 @@ mod credential_presenter;
 mod credential_refresh;
 mod credential_secret_output;
 mod credential_tools;
+mod credential_vendor_functions;
 mod credential_walk;
 mod cycles;
 mod decl_site_hashin;

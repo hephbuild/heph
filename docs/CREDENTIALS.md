@@ -518,6 +518,114 @@ frozen into a plugin, ageing badly, for no gain over four lines of `exec` with a
 field map. **A source is `exec` (or, for an endpoint, `http` or `socket`) with
 a field map, or it is a target.**
 
+### Vendor functions
+
+The `aws`, `gcp` and `k8s` plugins ship BUILD functions that write a vendor's
+conventions for you. They are pure and add no source kind: each returns exactly
+the `heph.auth.exec(...)` (or presentation) written out below, so it parses,
+keys and runs as the hand-written form does. An engine test holds each
+expansion's resolution key to the hand-written one's. The CLI comes from a tool
+target you declare (`tool`), never from the host. A function needs its plugin's
+entry in `plugins:` in `.hephconfig`; without it the BUILD file is refused
+naming the plugin and that entry.
+
+Every source function also takes `when`, `credentials`, `present` and `hint`,
+copied onto the source as written, and `bin`, the CLI's file name in the tool
+(`run[0]` and each `login` argv's first word).
+
+**`heph.aws.sso_profile(profile, tool, bin = "aws", ttl = None)`**: an AWS SSO
+(IAM Identity Center) profile. With `profile = "main"`, `tool =
+"//tools:aws"`:
+
+```python
+heph.auth.exec(
+    ["aws", "configure", "export-credentials", "--profile", "main", "--format", "process"],
+    fields  = {"access_key_id": "AccessKeyId", "secret_access_key": "SecretAccessKey",
+               "session_token": "SessionToken"},
+    expires = "Expiration",
+    kind    = "aws",
+    login   = [["aws", "sso", "login", "--profile", "main"]],
+    tools   = ["//tools:aws"],
+    present = heph.auth.aws_process(profile = "main"),  # unless `present` is given
+)
+```
+
+**`heph.aws.ecr_login(tool, registry = None, bin = "aws", ttl = "11h")`**:
+Amazon ECR's registry password. The token lives 12 hours and the CLI reports
+no expiry, so the ttl re-acquires an hour early. `registry`
+(`<account>.dkr.ecr.<region>.amazonaws.com`) supplies `--region`; any other
+host is refused. It presents nothing of its own: present it on the credential
+with `heph.auth.docker([...])`, and give the AWS identity it runs as with
+`credentials = [<aws credential>]`. With `registry =
+"111111111111.dkr.ecr.eu-west-1.amazonaws.com"`:
+
+```python
+heph.auth.exec(
+    ["aws", "ecr", "get-login-password", "--region", "eu-west-1"],
+    fields = {"username": heph.auth.literal("AWS")},
+    kind   = "basic",   # the raw output is the password
+    ttl    = "11h",
+    tools  = ["//tools:aws"],
+)
+```
+
+**`heph.gcp.access_token(tool, bin = "gcloud", ttl = "45m")`**: gcloud's own
+login as a bearer token. It reads `gcloud config config-helper --format=json`
+rather than `gcloud auth print-access-token`, which prints a cached token with
+no expiry. gcloud hands back a cached token until shortly before it ends, so a
+fixed age would overstate its life. config-helper reports the real end
+(`credential.token_expiry`, the key kubectl's old gcp auth provider read), and
+the ttl applies only when that is missing:
+
+```python
+heph.auth.exec(
+    ["gcloud", "config", "config-helper", "--format=json"],
+    fields  = {"token": "credential.access_token"},
+    expires = "credential.token_expiry",
+    kind    = "bearer",
+    ttl     = "45m",
+    login   = [["gcloud", "auth", "login"]],
+    tools   = ["//tools:gcloud"],
+)
+```
+
+**`heph.k8s.exec_credential(user, env = "KUBECONFIG")`** is a presentation,
+not a source: put it in a credential's `present`. It is for clusters with no
+vendor exec plugin (generic OIDC, Rancher, on-prem), and the credential must
+yield a token. It presents a kubeconfig holding only the user, whose `exec`
+calls back into heph, and puts its path in `env`:
+
+```python
+{
+    "helper": "kubernetes",
+    "files":  {"kubeconfig": """apiVersion: v1
+kind: Config
+users:
+- name: "<user>"
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: ${helper:command}
+      args: ${helper:args}
+      interactiveMode: Never
+"""},
+    "env":    {"KUBECONFIG": "${file:kubeconfig}"},
+}
+```
+
+The cluster (server, CA, the context naming `<user>`) is not a credential. It
+stays an artifact the consumer lists after the presented file,
+`KUBECONFIG="$KUBECONFIG:$SRC_CLUSTER" kubectl ...`, and kubectl merges the
+two. The user's name is written as a quoted string, so any text is safe.
+
+**GKE and EKS use no function.** Their vendors' kubeconfigs already name an
+exec plugin (`gke-gcloud-auth-plugin`, `aws eks get-token`). Produce that
+kubeconfig with a target (`gcloud container clusters get-credentials`, `aws eks
+update-kubeconfig`): it holds no secret, so it is an artifact (see "Does the
+produced file hold a secret?"). Give the consumer the plugin's CLI as a tool and
+the gcp or aws credential in `credentials`, and the vendor plugin reads that
+presentation.
+
 ## Sources with dependencies
 
 ### A source can be a target
