@@ -92,11 +92,31 @@ target(name = "test_run", driver = "bash", entrypoint = True, labels = ["dev"],
 - A provider's address args are the keys that name *which* of its targets an
   address means, read by its own `get` rather than bound by a caller. The
   provider declares them once (`Provider::address_args`, read when it is
-  registered; a cdylib answers it across the ABI): plugin-go's `v`, `vp`,
-  `race`, `debug`, `os`, `arch`, `go`, `goos`, `goarch`, `mod`, `var`; fs's
-  `f`, `p`, `e`; query's `expr`, `_base`, `exclude_provider`, `_origin`;
-  oci's `builder`. A provider may also list one target with an arg of its
-  own (`TargetMeta::listed_args`), which that target takes too.
+  registered; a cdylib answers it across the ABI): plugin-go's `debug`,
+  `race`, `v`, `vp` (a package target's variant); fs's `f`, `p`, `e`;
+  query's `expr`, `_base`, `exclude_provider`, `_origin`; oci's `builder`.
+- A target can name its own address args instead, in its meta
+  (`TargetMeta::address_args`), when a provider's targets read different
+  ones: the list then replaces the provider's for that target alone, so one
+  target's args are never accepted on another. It names them in full: one
+  place says what a target takes. A param may not share a name with one, and
+  a bind may not set one; `TargetMeta::check` refuses both. plugin-go's package targets
+  take the provider's list; its other targets name their own: the toolchain
+  download's `os`, `arch`; the build cache's `go`, `goos`, `goarch`, `mod`,
+  `var`; the toolchain probe's `tool`, `runner`; none on the rest.
+- A provider can also refuse an arg itself, before building anything
+  (`GetError::ArgRefused`, saying what the target takes and which of its
+  params are required): plugin-go does for a package target, whose spec
+  needs `go list`. Such a refusal is the provider's alone: heph asks the
+  remaining providers, and the first that answers the address wins; when
+  none does, heph reports the first refusal as its own check would, below
+  (a cycle in a later provider still outranks it, and any other failure is
+  reported as itself). A refusal of an arg the address does not carry, or
+  of one the refusal says the target takes, is that provider's failure, not
+  a refusal. heph's own check of an answered target against its
+  list (its own or its provider's) is final, as it is for a provider-wide
+  list: no later provider is asked. `heph tool gc` reclaims cache entries
+  under an address refused either way, as it does one no provider knows.
 - Anything else is refused, typed (`ParamError::UndeclaredArg`), and the
   message names what the target does take, its params and its provider's
   args, or says it takes none:

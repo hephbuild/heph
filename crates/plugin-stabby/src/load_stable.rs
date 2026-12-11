@@ -110,7 +110,7 @@ fn plugin_abi_version(lib: &libloading::Library) -> Option<String> {
 }
 
 /// The plugin ABI versions this host loads: `^MIN_PLUGIN_ABI`. Pre-1.0 that is
-/// one minor's lane (`^0.24.0` = `>=0.24.0, <0.25.0`): a patch is additive, so
+/// one minor's lane (`^0.25.0` = `>=0.25.0, <0.26.0`): a patch is additive, so
 /// a plugin a few patches newer or older than the host loads; a minor is a
 /// break, which raises `MIN_PLUGIN_ABI` to the new `x.y.0`.
 pub fn accepted_plugin_abi() -> anyhow::Result<semver::VersionReq> {
@@ -1627,26 +1627,26 @@ mod tests {
         assert!(min >= semver::Version::new(0, 23, 0), "{min}");
     }
 
-    /// `abi_lane_0_24`: this host loads the 0.24 lane (attached targets) and
-    /// nothing else. A 0.23 plugin cannot answer a target's metadata, and a
-    /// 0.25 one is a break this host cannot know. And the other way: a 0.23
-    /// host's lane refuses this ABI, so an old heph never runs a 0.24
-    /// plugin's family as an ordinary target.
+    /// `abi_lane_0_25`: this host loads the 0.25 lane (per-target address
+    /// args) and nothing else. A 0.24 plugin cannot name a target's own args
+    /// or refuse one, and a 0.26 one is a break this host cannot know. And
+    /// the other way: a 0.24 host's lane refuses this ABI, so an old heph
+    /// never reads a refused arg as a failed `get`.
     #[test]
-    fn abi_lane_0_24() {
+    fn abi_lane_0_25() {
         let path = std::path::Path::new("/p/libok.so");
-        for ok in ["0.24.0", "0.24.1", "0.24.9"] {
+        for ok in ["0.25.0", "0.25.1", "0.25.9"] {
             check_plugin_abi(path, Some(ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
         }
-        for refused in ["0.22.1", "0.23.0", "0.23.1", "0.25.0"] {
+        for refused in ["0.23.1", "0.24.0", "0.24.1", "0.26.0"] {
             assert!(
                 check_plugin_abi(path, Some(refused)).is_err(),
                 "{refused} must be refused"
             );
         }
-        let old_host = semver::VersionReq::parse("^0.23.0").expect("req");
+        let old_host = semver::VersionReq::parse("^0.24.0").expect("req");
         let this = semver::Version::parse(plugin_abi::ABI_SEMVER).expect("ABI_SEMVER");
-        assert!(!old_host.matches(&this), "a 0.23 host refuses {this}");
+        assert!(!old_host.matches(&this), "a 0.24 host refuses {this}");
     }
 
     /// A later minor is a break: refused, as newer than this heph.

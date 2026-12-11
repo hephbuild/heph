@@ -113,6 +113,17 @@ pub struct Faults {
     /// refuse an arg its target declares no param for: a target listed
     /// under args nobody accepts.
     pub address_args: Option<Vec<String>>,
+    /// The address args `get` names for the target at each of these addrs,
+    /// in its meta (`TargetMeta::address_args`, merged into the one `meta`
+    /// sets for that addr), in place of the provider's.
+    pub target_address_args: Vec<(Addr, Vec<String>)>,
+    /// `get` refuses each of these addrs, typed ([`GetError::ArgRefused`]):
+    /// a target by that name that does not take one of its args.
+    pub refuse: Vec<(Addr, hplugin::provider::ArgRefused)>,
+    /// `get` of each of these addrs fails with a cycle through it
+    /// ([`CycleError`](crate::engine::error::CycleError)), as a provider
+    /// whose `get` builds something that depends back on the caller.
+    pub cycle: Vec<Addr>,
 }
 
 /// [`Faults::source_index`]: the index of a file, called as the engine
@@ -459,6 +470,14 @@ impl Provider for FaultProvider {
             if self.faults.vanished.iter().any(|(a, _)| *a == req.addr) {
                 return Err(GetError::NotFound);
             }
+            if let Some((_, r)) = self.faults.refuse.iter().find(|(a, _)| *a == req.addr) {
+                return Err(GetError::ArgRefused(r.clone()));
+            }
+            if self.faults.cycle.contains(&req.addr) {
+                return Err(GetError::Other(anyhow::Error::new(
+                    crate::engine::error::CycleError::through(req.addr.clone()),
+                )));
+            }
             if self.faults.broken.contains(&req.addr) || self.faults.fail_get.contains(&req.addr) {
                 if let Some(gate) = &self.faults.gate {
                     tokio::select! {
@@ -485,6 +504,17 @@ impl Provider for FaultProvider {
             }
             if let Some((_, meta)) = self.faults.meta.iter().find(|(a, _)| *a == addr) {
                 res.meta = Some(Arc::clone(meta));
+            }
+            if let Some((_, args)) = self
+                .faults
+                .target_address_args
+                .iter()
+                .find(|(a, _)| *a == addr)
+            {
+                // Into the target's own meta, kept if `meta` set one.
+                let mut meta = res.meta.as_deref().cloned().unwrap_or_default();
+                meta.address_args = Some(args.iter().map(|a| Arc::from(a.as_str())).collect());
+                res.meta = Some(Arc::new(meta));
             }
             Ok(res)
         })

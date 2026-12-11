@@ -622,9 +622,8 @@ async fn resolved_match(
     let spec_rs = rs.speculative();
     let spec = match Arc::clone(engine).get_spec(spec_rs.clone(), addr).await {
         Ok(spec) => spec,
-        Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => return Ok(false),
-        // Its target refuses its args: never there either (`skip_unresolvable`).
-        Err(e) if crate::engine::params::refused_arg(addr, &e).is_some() => return Ok(false),
+        // Never there, or its target refuses its args (`skip_unresolvable`).
+        Err(e) if crate::engine::params::names_no_target(addr, &e) => return Ok(false),
         // Cycle means this target depends (transitively) on the current query
         // caller. It cannot be a dep of the caller — skip it rather than error.
         Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => return Ok(false),
@@ -8286,6 +8285,10 @@ impl Engine {
         // provider and keep going; surface the cycle only if NO provider succeeds
         // — never deadlock, never silently drop a resolvable target.
         let mut pending_cycle: Option<anyhow::Error> = None;
+        // The first provider that has a target by this name but refused one
+        // of its args. A later provider may still answer the address; if
+        // none does, this is said instead of a not-found.
+        let mut pending_refusal: Option<crate::engine::params::ParamError> = None;
         for provider in self.providers.iter() {
             let executor: Arc<dyn ProviderExecutor> = Arc::new(EngineProviderExecutor::for_get(
                 Arc::downgrade(&self),
@@ -8312,6 +8315,41 @@ impl Engine {
             {
                 Ok(GetResponse { target_spec, meta }) => (target_spec, meta),
                 Err(GetError::NotFound) => continue,
+                Err(GetError::ArgRefused(r)) => {
+                    // A refusal of an arg the address does not carry, or of
+                    // one the target says it takes, is no refusal: the
+                    // provider broke its contract, and falling through would
+                    // let a later provider answer (or a not-found be said)
+                    // on a lie. A hard failure of this provider instead.
+                    if !addr.args.contains_key(&r.arg)
+                        || r.address_args.contains(&r.arg)
+                        || r.params.iter().any(|p| p.as_str() == r.arg)
+                    {
+                        return Err(anyhow::anyhow!(
+                            "provider `{}` refused arg `{}` of `{addr}`, which {}",
+                            provider.name,
+                            r.arg,
+                            if addr.args.contains_key(&r.arg) {
+                                "it says the target takes"
+                            } else {
+                                "the address does not carry"
+                            },
+                        )
+                        .context(InProvider {
+                            provider: provider.name.clone(),
+                            what: format!("resolving target `{addr}`"),
+                            target: Some(addr.clone()),
+                        }));
+                    }
+                    if pending_refusal.is_none() {
+                        pending_refusal = Some(crate::engine::params::refused_by_provider(
+                            addr,
+                            &provider.name,
+                            r,
+                        ));
+                    }
+                    continue;
+                }
                 // Return e directly (not bail!(e)) to preserve typed-error downcast
                 // through the anyhow::Error chain — required for CycleError handling.
                 Err(GetError::Other(e)) => {
@@ -8344,9 +8382,9 @@ impl Engine {
                 }));
             }
             // Every target's args checked against its params and its
-            // provider's address args; for one that declares params,
-            // `${param:…}` substituted (I4). One without is moved through
-            // untouched.
+            // address args (its own when its meta names them, else its
+            // provider's); for one that declares params, `${param:…}`
+            // substituted (I4). One without is moved through untouched.
             // The schema lookup is the deferred walk's (`deferred_refs`).
             // With no driver by that name no option is deferrable, so any
             // refusal past the lookup is the unknown driver's, said as such.
@@ -8377,9 +8415,15 @@ impl Engine {
         }
 
         // No provider produced a spec. If one cycled, that's the meaningful
-        // failure (hard fail, loud); otherwise the addr is genuinely unknown.
+        // failure (hard fail, loud); if one has a target by this name that
+        // takes no such arg, that is the answer, typed like the engine's own
+        // refusal (`skip_unresolvable` and gc read it as a not-found of this
+        // addr); otherwise the addr is genuinely unknown.
         if let Some(e) = pending_cycle {
             return Err(e);
+        }
+        if let Some(e) = pending_refusal {
+            return Err(crate::engine::params::refused(e));
         }
         Err(TargetNotFoundError { addr: addr.clone() }.into())
     }

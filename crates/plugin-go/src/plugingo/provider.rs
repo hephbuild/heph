@@ -42,14 +42,14 @@ use hmodel::htpkg::{PkgBuf, join_rel_checked_pkg};
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use hplugin::provider::{
     ConfigRequest, ConfigResponse, GetError, GetRequest, GetResponse, ListPackageResponse,
-    ListPackagesRequest, ListRequest, ListResponse, ListedFacts, Provider as ProviderTrait,
-    ProviderExecutor, State,
+    ListPackagesRequest, ListRequest, ListResponse, ListedFacts, MetaError,
+    Provider as ProviderTrait, ProviderExecutor, State, TargetMeta, TargetSpec,
 };
 use hwalk::{CachedWalker, EntryKind, Ignore};
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub struct Config {
     /// Toolchain spec every build/test/list target resolves against. Either a
@@ -609,36 +609,74 @@ impl ProviderTrait for Provider {
         self.go_state_schema()
     }
 
+    /// The package targets' args, read once at registration: the default
+    /// of every target `get` answers without naming its own. Every other
+    /// target (the toolchain, its probe, the caches, …) names its own
+    /// (`TargetMeta::address_args`), so one target's args are never
+    /// accepted on another.
     fn address_args(&self) -> Vec<String> {
-        ADDRESS_ARGS.iter().map(|a| (*a).to_owned()).collect()
+        VARIANT_ARGS.iter().map(|a| (*a).to_owned()).collect()
     }
 }
 
-/// Every arg the provider's addresses carry, which the engine accepts on any
-/// of its targets. Which target takes which is `handle_get`'s to decide: an
-/// arg a target does not read makes the address not found.
-///
-/// - `v`, `vp`, `race`, `debug`: a package target's variant
-///   ([`VariantRef::to_args`]).
-/// - `os`, `arch`: the toolchain download ([`toolchain`]).
-/// - `go`, `goos`, `goarch`, `mod`, `var`: the shared build cache
-///   ([`gocache`]). heph-govet's `goos`/`goarch` are params of its own.
-/// - `tool`, `runner`: the toolchain probe ([`toolchain_probe`]).
-const ADDRESS_ARGS: &[&str] = &[
-    "v",
-    "vp",
-    factors::RACE_ARG,
-    factors::DEBUG_ARG,
-    "os",
-    "arch",
-    "go",
-    "goos",
-    "goarch",
-    "mod",
-    "var",
-    "tool",
-    "runner",
-];
+/// A package target's address args, sorted: its variant
+/// ([`VariantRef::to_args`]). The provider's (`address_args`), so the
+/// default of every target `get` answers without naming its own.
+pub(crate) const VARIANT_ARGS: &[&str] = &[factors::DEBUG_ARG, factors::RACE_ARG, "v", "vp"];
+
+/// The toolchain download's address args ([`toolchain`]).
+const TOOLCHAIN_ARGS: &[&str] = &["os", "arch"];
+
+/// The shared build cache's address args ([`gocache`]).
+const GOCACHE_ARGS: &[&str] = &["go", "goos", "goarch", "mod", "var"];
+
+/// The toolchain probe's address args ([`toolchain_probe`]).
+const PROBE_ARGS: &[&str] = &["tool", "runner"];
+
+/// A meta naming only a target's own address args
+/// ([`TargetMeta::with_address_args`]), built once so a `get` shares the
+/// `Arc` rather than allocating one.
+type ArgsMeta = LazyLock<Result<Arc<TargetMeta>, MetaError>>;
+
+/// Takes no address arg.
+static NO_ARGS_META: ArgsMeta =
+    LazyLock::new(|| TargetMeta::with_address_args(std::iter::empty::<&str>()));
+static PROBE_ARGS_META: ArgsMeta =
+    LazyLock::new(|| TargetMeta::with_address_args(PROBE_ARGS.iter().copied()));
+static TOOLCHAIN_ARGS_META: ArgsMeta =
+    LazyLock::new(|| TargetMeta::with_address_args(TOOLCHAIN_ARGS.iter().copied()));
+static GOCACHE_ARGS_META: ArgsMeta =
+    LazyLock::new(|| TargetMeta::with_address_args(GOCACHE_ARGS.iter().copied()));
+
+/// `spec`, its target taking exactly the address args `meta` names.
+fn with_args(spec: TargetSpec, meta: &'static ArgsMeta) -> Result<GetResponse, GetError> {
+    let meta = (**meta)
+        .clone()
+        .context("go provider: a target's address args")
+        .map_err(GetError::Other)?;
+    Ok(GetResponse::with_meta(spec, Some(meta)))
+}
+
+/// The refusal of `arg` by a target of this provider that takes
+/// `address_args` and declares `params`, of which `required` have no
+/// default: the name is the provider's, and the arg is the only reason it
+/// does not answer. The engine reports it, typed, naming the target, and
+/// `heph tool gc` reclaims cache entries written under such an address as it
+/// does a not-found. Every name passed is a valid param name
+/// (`use_case_params_are_param_names`).
+fn refuse_arg(arg: &str, address_args: &[&str], params: &[&str], required: &[&str]) -> GetError {
+    let names = |ps: &[&str]| {
+        ps.iter()
+            .filter_map(|p| hmodel::htaddr::ParamName::new(p).ok())
+            .collect()
+    };
+    GetError::ArgRefused(hplugin::provider::ArgRefused {
+        arg: arg.to_owned(),
+        address_args: address_args.iter().map(|a| (*a).to_owned()).collect(),
+        params: names(params),
+        required: names(required),
+    })
+}
 
 impl Provider {
     /// The go plugin's BUILD-file functions, `heph.go.*`. Built from the same
@@ -2194,22 +2232,21 @@ impl ProviderInner {
         {
             // One host toolchain per runner, and the runner comes from the
             // plugin: an arg would name a second target with the same spec.
-            if !addr.args.is_empty() {
-                return Err(GetError::Other(anyhow::anyhow!(
-                    "{} takes no args: the host Go toolchain is {}",
-                    addr.format(),
-                    toolchain::host_toolchain_addr().format()
-                )));
+            if let Some(bad) = addr.args.keys().next() {
+                return Err(refuse_arg(bad, &[], &[], &[]));
             }
             let spec = host_toolchain::build_spec(addr.clone(), &current_goos(), &current_goarch());
-            return Ok(GetResponse::new(spec));
+            return with_args(spec, &NO_ARGS_META);
         }
 
         // A launcher toolchain's GOROOT probe (D23, D29), matched before a
         // package is decoded: there is no such directory.
         if toolchain_probe::is_probe(addr) {
+            if let Some(bad) = addr.args.keys().find(|k| !PROBE_ARGS.contains(&k.as_str())) {
+                return Err(refuse_arg(bad, PROBE_ARGS, &[], &[]));
+            }
             let spec = toolchain_probe::build_spec(addr).map_err(GetError::Other)?;
-            return Ok(GetResponse::new(spec));
+            return with_args(spec, &PROBE_ARGS_META);
         }
 
         if addr.name == toolchain::TOOLCHAIN_NAME
@@ -2226,7 +2263,7 @@ impl ProviderInner {
                 .map(String::as_str)
                 .unwrap_or("");
             let spec = toolchain::build_spec(addr.clone(), version, &goos, &goarch, sha256);
-            return Ok(GetResponse::new(spec));
+            return with_args(spec, &TOOLCHAIN_ARGS_META);
         }
 
         // The shared Go build cache: `//@heph/go/gocache:cache@<factors>` is a
@@ -2236,16 +2273,10 @@ impl ProviderInner {
         // produce a confusing "not found".
         if gocache::is_gocache_pkg(addr.package.as_str()) {
             if addr.name == gocache::GOCACHE_NAME {
-                return Ok(GetResponse {
-                    meta: None,
-                    target_spec: gocache::build_spec(addr.clone()),
-                });
+                return with_args(gocache::build_spec(addr.clone()), &GOCACHE_ARGS_META);
             }
             if addr.name == gocache::GOMODCACHE_NAME {
-                return Ok(GetResponse {
-                    meta: None,
-                    target_spec: gocache::build_modcache_spec(addr.clone()),
-                });
+                return with_args(gocache::build_modcache_spec(addr.clone()), &NO_ARGS_META);
             }
         }
 
@@ -2277,10 +2308,12 @@ impl ProviderInner {
             let (goos, goarch) = (current_goos(), current_goarch());
             let sha256 = govet::expected_sha256(&self.sdk_checksums, tag, &goos, &goarch);
             let spec = govet::build_spec(addr.clone(), tag, &sha256);
-            return Ok(GetResponse {
-                target_spec: spec,
-                meta: govet::meta().map_err(GetError::Other)?,
-            });
+            // `goos`/`goarch` are params of its own, and it takes no address
+            // arg (both in its meta).
+            return Ok(GetResponse::with_meta(
+                spec,
+                govet::meta().map_err(GetError::Other)?,
+            ));
         }
 
         // Standard library install: `@heph/go/std:install` builds all of std from
@@ -2346,7 +2379,7 @@ impl ProviderInner {
                 return Err(GetError::NotFound);
             }
             let spec = target_modfiles::build_spec(addr.clone(), &mod_files);
-            return Ok(GetResponse::new(spec));
+            return with_args(spec, &NO_ARGS_META);
         }
 
         // download — module-root only, variant-independent (module bytes don't
@@ -2371,7 +2404,7 @@ impl ProviderInner {
                     version,
                     &self.go_version,
                 );
-                return Ok(GetResponse::new(spec));
+                return with_args(spec, &NO_ARGS_META);
             }
             return Err(GetError::NotFound);
         }
@@ -2403,8 +2436,15 @@ impl ProviderInner {
         // so handle them before variant resolution and source the file list from
         // disk rather than the variant-scoped `_golist`.
         if VARIANT_FREE_TARGET_NAMES.contains(&addr.name.as_str()) {
+            // No variant to select. A stale `format@v=NAME` names no target,
+            // so its arg is refused (once the package is known to have one)
+            // rather than silently formatting something else; gc reclaims
+            // entries written under it.
             return match self.get_format(addr, &kind).map_err(GetError::Other)? {
-                Some(resp) => Ok(resp),
+                Some(resp) => match addr.args.keys().next() {
+                    Some(bad) => Err(refuse_arg(bad, &[], &[], &[])),
+                    None => with_args(resp.target_spec, &NO_ARGS_META),
+                },
                 None => Err(GetError::NotFound),
             };
         }
@@ -2476,40 +2516,39 @@ impl ProviderInner {
                 "build".to_string(),
                 BTreeMap::from([("v".to_string(), vref.name.clone())]),
             );
-            return Ok(GetResponse {
-                meta: None,
-                target_spec: magic_build_group_spec(addr.clone(), &target),
-            });
+            // Served only bare; with args the address is the real `build`.
+            return with_args(magic_build_group_spec(addr.clone(), &target), &NO_ARGS_META);
         }
 
         // Strict addr args: every variant-parameterized go target accepts only `v`
         // (entry), `vp` (library/dep pin), `race` (race-detector build, threaded
         // down from a `*_race` entry target) and `debug` (the debug tree,
         // threaded down from a `*_debug` entrypoint). Anything else — notably a legacy
-        // `goos`/`goarch` from before variants — names no target, so it is
-        // `NotFound` rather than resolving to the wrong thing. Not-found and not
-        // an error: such addrs live on in caches written before the change, and
-        // `heph tool gc` reclaims an entry only when its addr is not found — an
-        // error makes it skip the entry, keeping it forever. (The host-keyed
-        // toolchain/govet targets, which do carry `goos`/`goarch`, are handled
-        // earlier and never reach here.) An entrypoint family also takes its
-        // params (`test`, and `port` on a debug family), which the engine
-        // checks and substitutes after `get`.
-        let family_params =
-            target_attached::family(&addr.name).map_or(&[][..], |(_, use_case)| use_case.params());
-        if let Some(bad) = addr.args.keys().find(|k| {
-            !(matches!(
-                k.as_str(),
-                "v" | "vp" | factors::RACE_ARG | factors::DEBUG_ARG
-            ) || family_params.contains(&k.as_str()))
-        }) {
-            tracing::debug!(
-                addr = %addr.format(),
-                arg = %bad,
-                "go target rejects addr arg (allowed: v, vp, race, debug; select a build \
-                 variant with `@v=NAME`): not found",
-            );
-            return Err(GetError::NotFound);
+        // `goos`/`goarch` from before variants, or another go target's `tool` —
+        // names no target, so it is refused, typed, before anything resolves
+        // (no `go list` runs for it), rather than resolving to the wrong thing.
+        // Such addrs live on in caches written before the change, and `heph
+        // tool gc` reclaims an entry refused that way as it does a not-found.
+        // (The host-keyed toolchain/govet targets, which do carry
+        // `goos`/`goarch`, are handled earlier and never reach here.) An
+        // entrypoint family also takes its params (`test`, and `port` on a
+        // debug family), which the engine checks and substitutes after `get`.
+        // A family's one required param is `use_case.param()`; any other it
+        // declares has a default.
+        let use_case = target_attached::family(&addr.name).map(|(_, use_case)| use_case);
+        let family_params = use_case.map_or(&[][..], |u| u.params());
+        if let Some(bad) = addr
+            .args
+            .keys()
+            .find(|k| !(VARIANT_ARGS.contains(&k.as_str()) || family_params.contains(&k.as_str())))
+        {
+            let required = use_case.map(|u| u.param());
+            return Err(refuse_arg(
+                bad,
+                VARIANT_ARGS,
+                family_params,
+                required.as_slice(),
+            ));
         }
 
         // Decide whether to honor the addr's `vp`:
@@ -3559,18 +3598,8 @@ impl ProviderInner {
             return Ok(None);
         };
 
-        // No variant to select. A stale `format@v=NAME` names no target, so it is
-        // not found (`None`) rather than silently formatting something else — and
-        // not an error, so `heph tool gc` can reclaim cache entries written under
-        // it (see the variant-arg check in `get`).
-        if let Some(bad) = addr.args.keys().next() {
-            tracing::debug!(
-                addr = %addr.format(),
-                arg = %bad,
-                "format target is variant-free and takes no addr args: not found",
-            );
-            return Ok(None);
-        }
+        // An arg on `addr` is `handle_get`'s to refuse, once this says the
+        // target exists.
 
         // Format only where the module opts in with a golangci config (the same
         // gate as lint); the config also carries formatter settings
@@ -3691,25 +3720,19 @@ impl ProviderInner {
             return Err(GetError::NotFound);
         };
 
-        // No variant to select any more. A stale `@v=`/`@vp=` names no target, so
-        // it is not found rather than quietly linting a different (now wider) set
-        // of files — and not an error, so `heph tool gc` can reclaim cache entries
-        // written under it (see the variant-arg check in `get`).
-        if let Some(bad) = addr.args.keys().next() {
-            tracing::debug!(
-                addr = %addr.format(),
-                arg = %bad,
-                "lint target takes no addr args (use a bare name; the per-variant \
-                 unit is `:_lint-analyze@v=NAME,vp=PKG`): not found",
-            );
-            return Err(GetError::NotFound);
-        }
-
         // Lint only where the module opts in with a golangci config; attach it as
         // a hash-only dep so a config change re-keys the gate/fixer directly.
         let Some(config_addr) = self.golangci_config_addr(module_root_path) else {
             return Err(GetError::NotFound);
         };
+
+        // No variant to select any more. A stale `@v=`/`@vp=` names no target, so
+        // its arg is refused rather than quietly linting a different (now wider)
+        // set of files; `heph tool gc` reclaims cache entries written under it.
+        // The per-variant unit is `:_lint-analyze@v=NAME,vp=PKG`.
+        if let Some(bad) = addr.args.keys().next() {
+            return Err(refuse_arg(bad, &[], &[], &[]));
+        }
 
         // The ancestry variants — the same set `list` used to multiply these
         // targets across, now folded into one target's deps.
@@ -3758,7 +3781,7 @@ impl ProviderInner {
                 &analyze_addrs,
                 Some(&config_addr),
             );
-            return Ok(GetResponse::new(spec));
+            return with_args(spec, &NO_ARGS_META);
         }
 
         // The fixer additionally stages the sources it rewrites. Union them
@@ -3793,7 +3816,7 @@ impl ProviderInner {
             &go_files,
             Some(&config_addr),
         );
-        Ok(GetResponse::new(spec))
+        with_args(spec, &NO_ARGS_META)
     }
 
     /// The addr of the module's golangci-lint config, if the module root (the
@@ -6215,8 +6238,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// A stale `lint@v=NAME` (from when the gate/fixer were variant-selected)
-    /// names no target: not found, rather than silently linting a now-wider set
-    /// of files — and not an error, so GC can reclaim entries cached under it.
+    /// names no target: its arg is refused, typed (it takes none), rather
+    /// than silently linting a now-wider set of files; GC reclaims entries
+    /// cached under it.
     #[tokio::test]
     async fn test_lint_rejects_a_variant_arg() {
         require_go!();
@@ -6226,8 +6250,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
         for name in ["lint", "lint-check"] {
             match provider_get(&p, make_addr("cmd", name)).await {
-                Err(GetError::NotFound) => {}
-                Err(other) => panic!("expected NotFound for {name}, got {other:?}"),
+                Err(GetError::ArgRefused(r)) => {
+                    assert_eq!((r.arg.as_str(), r.address_args.len()), ("v", 0), "{name}");
+                }
+                Err(other) => panic!("expected a refusal for {name}, got {other:?}"),
                 Ok(_) => panic!("a variant arg on {name} must be rejected"),
             }
         }
@@ -6311,8 +6337,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// A stale `format@v=NAME` (e.g. carried over from when formatting was
-    /// variant-parameterized) names no target: not found, never silently
-    /// formatting something else.
+    /// variant-parameterized) names no target: its arg is refused, typed,
+    /// never silently formatting something else.
     #[tokio::test]
     async fn test_format_rejects_a_variant_arg() {
         require_go!();
@@ -6321,8 +6347,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let p = provider_with_govet(sandbox.path().to_path_buf(), GOVET_SOURCE_ADDR);
 
         match provider_get(&p, make_addr("cmd", "format")).await {
-            Err(GetError::NotFound) => {}
-            Err(other) => panic!("expected NotFound, got {other:?}"),
+            Err(GetError::ArgRefused(r)) => {
+                assert_eq!((r.arg.as_str(), r.address_args.len()), ("v", 0));
+            }
+            Err(other) => panic!("expected a refusal, got {other:?}"),
             Ok(_) => panic!("a variant arg on format must be rejected"),
         }
     }
@@ -6646,7 +6674,8 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
     }
 
     /// The host toolchain has one address: args would name a second target
-    /// with the same spec, so they are refused, naming the address to use.
+    /// with the same spec, so they are refused, typed: it takes none. Bare,
+    /// it says so for the engine's own check too.
     #[tokio::test]
     async fn host_toolchain_target_refuses_args() {
         let p = Provider::with_config(
@@ -6666,13 +6695,123 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 .into_iter()
                 .collect(),
         );
-        let err = match provider_get(&p, with_args.clone()).await {
+        match provider_get(&p, with_args.clone()).await {
+            Err(GetError::ArgRefused(r)) => assert_eq!(
+                r,
+                hplugin::provider::ArgRefused {
+                    arg: "os".to_owned(),
+                    address_args: vec![],
+                    params: vec![],
+                    required: vec![],
+                }
+            ),
             Ok(_) => panic!("{} resolved", with_args.format()),
-            Err(GetError::Other(e)) => format!("{e:#}"),
             Err(e) => panic!("{e:?}"),
-        };
-        assert!(err.contains("takes no args"), "{err}");
-        assert!(err.contains(&host.format()), "{err}");
+        }
+        let bare = provider_get(&p, host).await.expect("bare resolves");
+        assert_eq!(own_address_args(&bare), Some(vec![]));
+    }
+
+    /// The address args a response's meta names, sorted: `None` when it
+    /// takes its provider's.
+    fn own_address_args(resp: &GetResponse) -> Option<Vec<String>> {
+        resp.meta
+            .as_ref()
+            .and_then(|m| m.address_args.as_ref())
+            .map(|a| a.iter().map(|a| a.to_string()).collect())
+    }
+
+    /// Each kind of target names the address args it takes (#772), so one
+    /// target's args are never accepted on another: the probe takes `tool`
+    /// and `runner` and refuses a variant's `v`; a pinned toolchain takes
+    /// `os`/`arch`, the build cache its key's args, the module cache none.
+    #[tokio::test]
+    async fn synthetic_targets_name_their_own_address_args() {
+        let p = Provider::with_config(
+            std::path::PathBuf::from("/ws"),
+            Config::default(),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("provider");
+        let toolchain = toolchain::toolchain_addr("1.27.0");
+        let probe = toolchain_probe::probe_addr(&toolchain, None);
+        let cases: [(Addr, &[&str]); 4] = [
+            (probe.clone(), PROBE_ARGS),
+            (toolchain, TOOLCHAIN_ARGS),
+            (
+                gocache::GocacheKey {
+                    module: "m".to_owned(),
+                    go_version: "1.27.0".to_owned(),
+                    goos: "linux".to_owned(),
+                    goarch: "amd64".to_owned(),
+                    variant: "race".to_owned(),
+                }
+                .addr(),
+                GOCACHE_ARGS,
+            ),
+            (gocache::modcache_addr(), &[]),
+        ];
+        for (addr, want) in cases {
+            let resp = provider_get(&p, addr.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e:?}", addr.format()));
+            let mut want: Vec<String> = want.iter().map(|a| (*a).to_owned()).collect();
+            want.sort();
+            assert_eq!(own_address_args(&resp), Some(want), "{}", addr.format());
+        }
+
+        // The meta is built once: two gets share it, allocating none.
+        let meta = |r: GetResponse| r.meta.expect("a meta");
+        let first = meta(provider_get(&p, probe.clone()).await.expect("probe"));
+        let second = meta(provider_get(&p, probe.clone()).await.expect("probe"));
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let mut args = probe.args.clone();
+        args.insert("v".to_owned(), "linux".to_owned());
+        let stray = Addr::new(probe.package.clone(), probe.name.clone(), args);
+        match provider_get(&p, stray).await {
+            Err(GetError::ArgRefused(r)) => {
+                assert_eq!(r.arg, "v");
+                assert_eq!(r.address_args, PROBE_ARGS);
+            }
+            Ok(_) => panic!("the probe resolved with a stray `v`"),
+            Err(e) => panic!("expected the probe to refuse `v`, got {e:?}"),
+        }
+
+        // A package target names none: it takes the provider's, the variant
+        // args, at no per-`get` cost.
+        let provider_args: Vec<String> = VARIANT_ARGS.iter().map(|a| (*a).to_owned()).collect();
+        assert_eq!(ProviderTrait::address_args(&p), provider_args);
+    }
+
+    /// The module's `_go_mod` target reads no address arg, and says so
+    /// rather than taking the provider's variant args (#772).
+    #[tokio::test]
+    async fn go_mod_target_takes_no_address_args() {
+        let sandbox = copy_fixture("with_dep");
+        let p = Provider::new(sandbox.path().to_path_buf(), test_runtime()).unwrap();
+        let go_mod = Addr::new(PkgBuf::from(""), "_go_mod".to_string(), Default::default());
+        let resp = provider_get(&p, go_mod)
+            .await
+            .unwrap_or_else(|e| panic!("_go_mod: {e:?}"));
+        assert_eq!(own_address_args(&resp), Some(vec![]));
+    }
+
+    /// Every param a family declares crosses as a param name: `refuse_arg`
+    /// drops a name that is not one, which would make the refusal say less
+    /// than the target takes.
+    #[test]
+    fn use_case_params_are_param_names() {
+        use target_attached::UseCase;
+        for u in [UseCase::Run, UseCase::File, UseCase::Debug, UseCase::Bench] {
+            for p in u.params().iter().chain([&u.param()]) {
+                assert!(
+                    hmodel::htaddr::ParamName::new(p).is_ok(),
+                    "{u:?}: `{p}` is not a param name"
+                );
+            }
+            assert!(u.params().contains(&u.param()), "{u:?}");
+        }
     }
 
     /// D29: the probe is served from its address alone, and keeps the
@@ -7292,7 +7431,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 let msg = format!("{e:#}");
                 assert!(msg.contains("race"), "{msg}");
             }
-            Err(GetError::NotFound) => panic!("expected an error for `race=true`, got NotFound"),
+            Err(e) => panic!("expected an error for `race=true`, got {e:?}"),
             Ok(_) => panic!("expected an error for `race=true`, got a spec"),
         }
     }
@@ -7640,7 +7779,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let addr = Addr::new(PkgBuf::from("pkg"), "build_test".to_string(), args);
         match provider_get(&p, addr).await {
             Err(GetError::Other(e)) => assert!(format!("{e:#}").contains("debug"), "{e:#}"),
-            Err(GetError::NotFound) => panic!("expected an error for `debug=true`, got NotFound"),
+            Err(e) => panic!("expected an error for `debug=true`, got {e:?}"),
             Ok(_) => panic!("expected an error for `debug=true`, got a spec"),
         }
     }
@@ -9729,9 +9868,10 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
 
     /// Unknown addr args are rejected. A legacy `build@goos=…,goarch=…` (a
     /// pre-variant BUILD dep) must NOT be hijacked by the magic host-default nor
-    /// silently ignored — it names no target, so it is `NotFound`. Not an error:
-    /// caches written before variants still hold entries under such addrs, and
-    /// `heph tool gc` reclaims an entry only when its addr is not found.
+    /// silently ignored — it names no target, so its arg is refused, typed,
+    /// naming what `build` takes. Caches written before variants still hold
+    /// entries under such addrs, and `heph tool gc` reclaims one refused that
+    /// way as it does a not-found.
     #[tokio::test]
     async fn unknown_build_addr_arg_is_rejected() {
         let sandbox = copy_fixture("with_dep");
@@ -9745,9 +9885,13 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             ]),
         );
         match provider_get(&p, addr).await {
-            Err(GetError::NotFound) => {}
-            Err(GetError::Other(e)) => panic!("expected NotFound, got an error: {e:#}"),
-            Ok(_) => panic!("expected NotFound, got Ok"),
+            // The first arg in order, and the variant args `build` takes.
+            Err(GetError::ArgRefused(r)) => {
+                assert_eq!(r.arg, "goarch");
+                assert_eq!(r.address_args, VARIANT_ARGS);
+            }
+            Ok(_) => panic!("expected a refusal, got Ok"),
+            Err(e) => panic!("expected a refusal, got {e:?}"),
         }
     }
 
@@ -9766,9 +9910,9 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             ]),
         );
         match provider_get(&p, addr).await {
-            Err(GetError::NotFound) => {}
-            Err(GetError::Other(e)) => panic!("expected NotFound, got an error: {e:#}"),
-            Ok(_) => panic!("expected NotFound, got Ok"),
+            Err(GetError::ArgRefused(r)) => assert_eq!(r.arg, "bogus"),
+            Ok(_) => panic!("expected a refusal, got Ok"),
+            Err(e) => panic!("expected a refusal, got {e:?}"),
         }
     }
 

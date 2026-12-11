@@ -102,6 +102,10 @@ message GetResponse {
   // none. The host checks it at decode with the check BUILD evaluation runs,
   // and refuses the target when it is invalid.
   TargetMeta meta = 2;
+  // A target's own address args, during 0.25.0's development; they are
+  // `TargetMeta.address_args`. Never in a release, and never reused.
+  reserved 3;
+  reserved address_args;
 }
 
 // A target's metadata as declared, before any check: the host rebuilds the
@@ -113,10 +117,18 @@ message TargetMeta {
   // In declaration order.
   repeated MetaParam params = 2;
   repeated AttachDecl attach = 3;
-  // The address args the provider lists the target with (plugin-go's `v`).
-  repeated string listed_args = 5;
+  // 0.25.0 folded the args the provider listed the target with into
+  // `address_args`, which names every arg the target takes.
+  reserved 5;
+  reserved listed_args;
   // In declaration order; empty = none.
   repeated EndpointDecl endpoints = 6;
+  // The address args this target takes (since 0.25.0), in place of the
+  // provider's (`PROVIDER_METHOD_ADDRESS_ARGS`). Absent = the provider's;
+  // present and empty = none. A param may not share a name with one, nor an
+  // attach bind set one. Like the rest of the meta it only decides which args
+  // the host accepts on the address, and reaches no hash.
+  StringSet address_args = 7;
 }
 
 // One declared param. `name` is required; an absent `default` makes the
@@ -149,13 +161,24 @@ message EndpointDecl {
   int64 port = 3;
   string program = 4;
 }
-// Mirrors provider::GetError { NotFound, Other(_) } (a oneof since 0.22.0,
+// Mirrors provider::GetError { NotFound, ArgRefused(_), Other(_) } (a oneof since 0.22.0,
 // which replaced `kind`, `message`, `diagnostic`, `path` and `context` with
 // it). `outcome` is required: an absent one is an error, never a not-found,
 // which would read as "no such target".
 message GetError {
   // The plugin has no such target. It carries nothing.
   message NotFound {}
+  // The plugin has a target by this name, and it does not take the arg
+  // `arg` (since 0.25.0). `address_args` and `params` are everything it
+  // takes, in any order: its address args, and the params it declares.
+  // `required` is the params among `params` that have no default. The host
+  // reports it as it reports an arg its own check refuses, naming the target.
+  message ArgRefused {
+    string arg = 1;
+    repeated string address_args = 2;
+    repeated string params = 3;
+    repeated string required = 4;
+  }
 
   reserved 1 to 5;
   reserved kind, message, diagnostic, path, context;
@@ -164,6 +187,7 @@ message GetError {
     // The get failed, as any error crosses. A cycle that names no path is
     // read as one known only to pass through the requested address.
     Error error = 7;
+    ArgRefused arg_refused = 8;
   }
 }
 
