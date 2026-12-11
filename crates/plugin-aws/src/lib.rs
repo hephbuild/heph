@@ -266,11 +266,18 @@ impl CredentialPresenter for Aws {
                 accepts("session_token", AWS_SESSION_TOKEN, false),
             ],
             responds: true,
-            kinds: vec![MaterialKindDecl::new(
-                AWS_KIND,
-                &["access_key_id", "secret_access_key"],
-                &["session_token"],
-            )],
+            // STS answers in PascalCase (`AccessKeyId`, …): a cache backend
+            // accepts material spelled either way.
+            kinds: vec![
+                MaterialKindDecl::new(
+                    AWS_KIND,
+                    &["access_key_id", "secret_access_key"],
+                    &["session_token"],
+                )
+                .with_aliases("access_key_id", &["AccessKeyId"])
+                .with_aliases("secret_access_key", &["SecretAccessKey"])
+                .with_aliases("session_token", &["SessionToken"]),
+            ],
             content_selectors: strings(AWS_CONTENT_SELECTORS),
             // A target reaches whichever profile the winning source
             // presented, so every source presents the same ones.

@@ -1,60 +1,35 @@
-//! The half of a credentialed remote cache that knows its backends: how a
-//! credential's material maps onto each cache client, and the providers and
-//! connector that hand the cell's current material to that client.
+//! The half of a credentialed remote cache that meets its backend: whether a
+//! credential's material fits what the cache's backend accepts, and the
+//! connector that signs core's own `http(s)://` cache with it.
 //!
-//! Everything that maps a credential's material onto a cache client lives in
-//! [`client_material`] and the providers below it: the one place that knows the
-//! field names of each material kind. It names vendors, so it sits with the
-//! remote cache backends, outside the engine core's D1 gate until those leave
-//! core (stage 5, D16). The cache's credential state machine is
-//! [`super::cache_credential`].
+//! What a scheme accepts is the backend's to declare (`BackendDecl::accepts`,
+//! D16): a plugin backend reads the material it was handed through its
+//! `BackendContext`, and core knows the field names of no vendor. The
+//! cache's credential state machine is [`super::cache_credential`].
 
 use crate::engine::cache_credential::CacheCredentialCell;
 use crate::engine::credential::Material;
 use async_trait::async_trait;
-use object_store::CredentialProvider;
-use object_store::aws::AwsCredential;
-use object_store::azure::AzureCredential;
+use hplugin::credential::source::MaterialKind;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
 };
-use object_store::gcp::GcpCredential;
 use std::sync::Arc;
 
-/// Material in the shape one cache client takes. Never `Debug`-printed with its
-/// values: see the manual impl.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum ClientMaterial {
-    /// `s3://`: an AWS key pair and optional session token.
-    Aws {
-        key_id: String,
-        secret: String,
-        token: Option<String>,
-    },
-    /// `gs://`, `az://`, `http(s)://`: `Authorization: Bearer <token>`.
-    Bearer(String),
-    /// `http(s)://`: `Authorization: Basic …`.
-    Basic { username: String, password: String },
-}
+/// What core's `http(s)://` backend accepts, in order of preference: a bearer
+/// token wins over a username and password when both are there.
+pub(crate) const HTTP_ACCEPTS: &[MaterialKind] = &[MaterialKind::Bearer, MaterialKind::Basic];
 
-impl std::fmt::Debug for ClientMaterial {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            ClientMaterial::Aws { .. } => "Aws(..)",
-            ClientMaterial::Bearer(_) => "Bearer(..)",
-            ClientMaterial::Basic { .. } => "Basic(..)",
-        })
-    }
-}
-
-/// The material a cache scheme takes did not come out of the credential.
+/// The material a cache's backend accepts did not come out of the credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KindMismatch {
-    /// What the scheme accepts, e.g. `aws` or `bearer or basic`.
-    pub accepts: &'static str,
+    /// What the backend accepts, e.g. `bearer or basic`; empty when it takes
+    /// no credential.
+    pub accepts: String,
     /// The field names the credential yielded, sorted; never their values.
     pub yielded: Vec<String>,
-    /// The first required field that is missing, when a kind was half there.
+    /// The first required field that is missing, when an accepted kind was
+    /// half there.
     pub missing: Option<&'static str>,
 }
 
@@ -82,60 +57,32 @@ impl std::fmt::Display for KindMismatch {
 
 impl std::error::Error for KindMismatch {}
 
-/// The first of `names` that `material` has a field for.
-fn field<'m>(material: &'m Material, names: &[&str]) -> Option<&'m String> {
-    names.iter().find_map(|n| material.fields.get(*n))
-}
-
-/// Map `material` onto the client for `backend_kind` (see
-/// [`RemoteCacheDef::backend_kind`](crate::engine::RemoteCacheDef::backend_kind)).
-///
-/// The kind check of I14, typed structurally from the field names until
-/// sources declare their kind: `aws` is `access_key_id` and
-/// `secret_access_key` (PascalCase too) with an optional `session_token`;
-/// `bearer` is `token`; `basic` is `username` and `password`.
-pub(crate) fn client_material(
-    backend_kind: &str,
+/// The kind of `accepts`, in its order, that `material` is (I14): the check a
+/// cache's credential passes before its material reaches the backend.
+pub(crate) fn fit_kind(
+    accepts: &[MaterialKind],
     material: &Material,
-) -> Result<ClientMaterial, KindMismatch> {
-    let mismatch = |accepts: &'static str, missing: Option<&'static str>| KindMismatch {
-        accepts,
+) -> Result<MaterialKind, KindMismatch> {
+    if let Some(kind) = accepts.iter().find(|k| k.check(material).is_ok()) {
+        return Ok(*kind);
+    }
+    // A kind half there is the likelier intent: name what it lacks.
+    let missing = accepts.iter().find_map(|k| {
+        let half = k
+            .required()
+            .iter()
+            .any(|spellings| material.field(spellings).is_some());
+        half.then(|| k.check(material).err()).flatten()
+    });
+    Err(KindMismatch {
+        accepts: accepts
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join(" or "),
         yielded: material.fields.keys().cloned().collect(),
         missing,
-    };
-    let bearer = || {
-        field(material, &["token"])
-            .cloned()
-            .map(ClientMaterial::Bearer)
-    };
-    match backend_kind {
-        "s3" => {
-            let key_id = field(material, &["access_key_id", "AccessKeyId"]);
-            let secret = field(material, &["secret_access_key", "SecretAccessKey"]);
-            match (key_id, secret) {
-                (Some(key_id), Some(secret)) => Ok(ClientMaterial::Aws {
-                    key_id: key_id.clone(),
-                    secret: secret.clone(),
-                    token: field(material, &["session_token", "SessionToken"]).cloned(),
-                }),
-                (Some(_), None) => Err(mismatch("aws", Some("secret_access_key"))),
-                (None, Some(_)) => Err(mismatch("aws", Some("access_key_id"))),
-                (None, None) => Err(mismatch("aws", None)),
-            }
-        }
-        "gcs" | "azure" => bearer().ok_or_else(|| mismatch("bearer", None)),
-        "http" => bearer()
-            .or_else(|| {
-                let username = field(material, &["username"])?;
-                let password = field(material, &["password"])?;
-                Some(ClientMaterial::Basic {
-                    username: username.clone(),
-                    password: password.clone(),
-                })
-            })
-            .ok_or_else(|| mismatch("bearer or basic", None)),
-        _ => Err(mismatch("", None)),
-    }
+    })
 }
 
 fn no_material(cell: &CacheCredentialCell, wanted: &str) -> object_store::Error {
@@ -146,66 +93,6 @@ fn no_material(cell: &CacheCredentialCell, wanted: &str) -> object_store::Error 
             cell.credential, cell.cache
         )
         .into(),
-    }
-}
-
-/// `s3://`: the credential's `aws` material.
-#[derive(Debug)]
-pub(crate) struct CellAwsProvider(pub(crate) Arc<CacheCredentialCell>);
-
-#[async_trait]
-impl CredentialProvider for CellAwsProvider {
-    type Credential = AwsCredential;
-
-    async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-        match &*self.0.material_for_op().await? {
-            ClientMaterial::Aws {
-                key_id,
-                secret,
-                token,
-            } => Ok(Arc::new(AwsCredential {
-                key_id: key_id.clone(),
-                secret_key: secret.clone(),
-                token: token.clone(),
-            })),
-            _ => Err(no_material(&self.0, "aws")),
-        }
-    }
-}
-
-/// `gs://`: the credential's bearer token.
-#[derive(Debug)]
-pub(crate) struct CellGcpProvider(pub(crate) Arc<CacheCredentialCell>);
-
-#[async_trait]
-impl CredentialProvider for CellGcpProvider {
-    type Credential = GcpCredential;
-
-    async fn get_credential(&self) -> object_store::Result<Arc<GcpCredential>> {
-        match &*self.0.material_for_op().await? {
-            ClientMaterial::Bearer(token) => Ok(Arc::new(GcpCredential {
-                bearer: token.clone(),
-            })),
-            _ => Err(no_material(&self.0, "bearer")),
-        }
-    }
-}
-
-/// `az://`: the credential's bearer token.
-#[derive(Debug)]
-pub(crate) struct CellAzureProvider(pub(crate) Arc<CacheCredentialCell>);
-
-#[async_trait]
-impl CredentialProvider for CellAzureProvider {
-    type Credential = AzureCredential;
-
-    async fn get_credential(&self) -> object_store::Result<Arc<AzureCredential>> {
-        match &*self.0.material_for_op().await? {
-            ClientMaterial::Bearer(token) => {
-                Ok(Arc::new(AzureCredential::BearerToken(token.clone())))
-            }
-            _ => Err(no_material(&self.0, "bearer")),
-        }
     }
 }
 
@@ -233,6 +120,23 @@ struct AuthorizingService {
     cell: Arc<CacheCredentialCell>,
 }
 
+/// The `Authorization` value for `material`, by [`HTTP_ACCEPTS`]' order.
+fn authorization(material: &Material) -> Option<String> {
+    match fit_kind(HTTP_ACCEPTS, material).ok()? {
+        MaterialKind::Bearer => Some(format!("Bearer {}", material.field(&["token"])?)),
+        MaterialKind::Basic => {
+            use base64::Engine as _;
+            let username = material.field(&["username"])?;
+            let password = material.field(&["password"])?;
+            Some(format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
+            ))
+        }
+        _ => None,
+    }
+}
+
 #[async_trait]
 impl HttpService for AuthorizingService {
     async fn call(&self, mut req: HttpRequest) -> Result<HttpResponse, HttpError> {
@@ -243,22 +147,11 @@ impl HttpService for AuthorizingService {
             .material_for_op()
             .await
             .map_err(|e| HttpError::new(HttpErrorKind::Unknown, e))?;
-        let value = match &*material {
-            ClientMaterial::Bearer(token) => format!("Bearer {token}"),
-            ClientMaterial::Basic { username, password } => {
-                use base64::Engine as _;
-                format!(
-                    "Basic {}",
-                    base64::engine::general_purpose::STANDARD
-                        .encode(format!("{username}:{password}"))
-                )
-            }
-            _ => {
-                return Err(HttpError::new(
-                    HttpErrorKind::Unknown,
-                    no_material(&self.cell, "bearer or basic"),
-                ));
-            }
+        let Some(value) = authorization(&material) else {
+            return Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                no_material(&self.cell, "bearer or basic"),
+            ));
         };
         // The parse error quotes nothing, but is dropped all the same: the
         // value is material.
@@ -276,6 +169,7 @@ impl HttpService for AuthorizingService {
         self.inner.execute(req).await
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,96 +184,79 @@ mod tests {
         }
     }
 
-    /// I14, one row per scheme: what each cache kind accepts and refuses.
+    /// I14, by what a backend declares: the first accepted kind the material
+    /// is wins, a half-there kind names its missing field, and a backend that
+    /// accepts nothing takes no credential.
     #[test]
-    fn a_cache_kind_must_fit_its_scheme() {
-        let aws = material(&[("access_key_id", "AK"), ("secret_access_key", "SK")]);
-        let aws_pascal = material(&[
+    fn material_fits_the_first_kind_a_backend_accepts() {
+        let pair = material(&[("access_key_id", "AK"), ("secret_access_key", "SK")]);
+        let pascal = material(&[
             ("AccessKeyId", "AK"),
             ("SecretAccessKey", "SK"),
             ("SessionToken", "ST"),
         ]);
         let bearer = material(&[("token", "T")]);
         let basic = material(&[("username", "u"), ("password", "p")]);
-        let half_aws = material(&[("access_key_id", "AK")]);
+        let both = material(&[("token", "T"), ("username", "u"), ("password", "p")]);
+        let half_pair = material(&[("access_key_id", "AK")]);
 
-        // s3: aws only.
-        assert_eq!(
-            client_material("s3", &aws),
-            Ok(ClientMaterial::Aws {
-                key_id: "AK".into(),
-                secret: "SK".into(),
-                token: None
-            })
-        );
-        assert_eq!(
-            client_material("s3", &aws_pascal),
-            Ok(ClientMaterial::Aws {
-                key_id: "AK".into(),
-                secret: "SK".into(),
-                token: Some("ST".into())
-            })
-        );
-        let refused = client_material("s3", &bearer).expect_err("bearer-only to s3");
+        let key_pair = &[MaterialKind::Aws][..];
+        let token = &[MaterialKind::Bearer][..];
+        assert_eq!(fit_kind(key_pair, &pair), Ok(MaterialKind::Aws));
+        assert_eq!(fit_kind(key_pair, &pascal), Ok(MaterialKind::Aws));
+        let refused = fit_kind(key_pair, &bearer).expect_err("bearer to a key pair");
         assert_eq!(refused.accepts, "aws");
         assert_eq!(refused.yielded, vec!["token".to_owned()]);
-        let half = client_material("s3", &half_aws).expect_err("half aws");
+        assert_eq!(refused.missing, None);
+        let half = fit_kind(key_pair, &half_pair).expect_err("half a key pair");
         assert_eq!(half.missing, Some("secret_access_key"));
         assert!(half.to_string().contains("secret_access_key"), "{half}");
 
-        // gs, az: bearer only.
-        for kind in ["gcs", "azure"] {
-            assert_eq!(
-                client_material(kind, &bearer),
-                Ok(ClientMaterial::Bearer("T".into()))
-            );
-            assert_eq!(
-                client_material(kind, &aws)
-                    .expect_err("aws to bearer cache")
-                    .accepts,
-                "bearer"
-            );
-            assert!(
-                client_material(kind, &basic).is_err(),
-                "{kind} takes no basic"
-            );
-        }
+        assert_eq!(fit_kind(token, &bearer), Ok(MaterialKind::Bearer));
+        assert_eq!(fit_kind(token, &pair).expect_err("pair").accepts, "bearer");
+        assert!(fit_kind(token, &basic).is_err());
 
-        // http(s): bearer, or basic; bearer wins when both are there.
+        assert_eq!(fit_kind(HTTP_ACCEPTS, &bearer), Ok(MaterialKind::Bearer));
+        assert_eq!(fit_kind(HTTP_ACCEPTS, &basic), Ok(MaterialKind::Basic));
+        assert_eq!(fit_kind(HTTP_ACCEPTS, &both), Ok(MaterialKind::Bearer));
+        let e = fit_kind(HTTP_ACCEPTS, &pair).expect_err("pair to http");
+        assert_eq!(e.accepts, "bearer or basic");
         assert_eq!(
-            client_material("http", &bearer),
-            Ok(ClientMaterial::Bearer("T".into()))
+            fit_kind(HTTP_ACCEPTS, &material(&[("username", "u")]))
+                .expect_err("half basic")
+                .missing,
+            Some("password")
         );
-        assert_eq!(
-            client_material("http", &basic),
-            Ok(ClientMaterial::Basic {
-                username: "u".into(),
-                password: "p".into()
-            })
-        );
-        let both = material(&[("token", "T"), ("username", "u"), ("password", "p")]);
-        assert_eq!(
-            client_material("http", &both),
-            Ok(ClientMaterial::Bearer("T".into()))
-        );
-        assert!(client_material("http", &aws).is_err());
-        assert!(client_material("http", &material(&[("username", "u")])).is_err());
 
-        // file, memory: no client, no credential.
-        for kind in ["file", "memory", "other"] {
-            let e = client_material(kind, &bearer).expect_err("no credential here");
-            assert!(e.to_string().contains("takes no credential"), "{e}");
-        }
+        let e = fit_kind(&[], &bearer).expect_err("no credential here");
+        assert!(e.to_string().contains("takes no credential"), "{e}");
+    }
+
+    /// `http(s)://` signs with a bearer token over a username and password.
+    #[test]
+    fn the_http_authorization_prefers_the_bearer_token() {
+        assert_eq!(
+            authorization(&material(&[
+                ("token", "T"),
+                ("username", "u"),
+                ("password", "p")
+            ])),
+            Some("Bearer T".to_owned())
+        );
+        assert_eq!(
+            authorization(&material(&[("username", "u"), ("password", "p")])),
+            Some("Basic dTpw".to_owned())
+        );
+        assert_eq!(authorization(&material(&[("id_token", "I")])), None);
     }
 
     /// A mismatch names fields, never values.
     #[test]
     fn a_kind_mismatch_never_quotes_material() {
         let secret = "s3cr3t-value";
-        let e = client_material("s3", &material(&[("token", secret)])).expect_err("mismatch");
+        let e =
+            fit_kind(&[MaterialKind::Aws], &material(&[("token", secret)])).expect_err("mismatch");
         assert!(!e.to_string().contains(secret), "{e}");
         assert!(!format!("{e:?}").contains(secret), "{e:?}");
-        let m = client_material("gcs", &material(&[("token", secret)])).expect("bearer");
-        assert!(!format!("{m:?}").contains(secret), "{m:?}");
     }
 }

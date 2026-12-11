@@ -32,6 +32,11 @@ pub struct MaterialKindDecl {
     /// The fields it may also hold.
     #[serde(default)]
     pub optional: Vec<String>,
+    /// Other spellings a field is accepted under, by its canonical name
+    /// (e.g. a vendor API's PascalCase key). Checked by
+    /// [`check`](Self::check); a source still yields the canonical name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, Vec<String>>,
 }
 
 /// The kind of material that is named files and no field: what a
@@ -46,12 +51,56 @@ impl MaterialKindDecl {
             name: name.to_string(),
             fields: owned(fields),
             optional: owned(optional),
+            aliases: BTreeMap::new(),
         }
     }
 
     /// Every field it may hold, required first.
     pub fn all_fields(&self) -> impl Iterator<Item = &str> {
         self.fields.iter().chain(&self.optional).map(String::as_str)
+    }
+
+    /// This kind, also accepting `field` under each of `spellings` (a
+    /// vendor's own spelling of a canonical field).
+    pub fn with_aliases(mut self, field: &str, spellings: &[&str]) -> Self {
+        self.aliases.insert(
+            field.to_string(),
+            spellings.iter().map(|s| (*s).to_string()).collect(),
+        );
+        self
+    }
+
+    /// The spellings `field` is accepted under, canonical first.
+    pub fn spellings<'a>(&'a self, field: &'a str) -> impl Iterator<Item = &'a str> {
+        std::iter::once(field).chain(
+            self.aliases
+                .get(field)
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+        )
+    }
+
+    /// Whether `material` is of this kind: it holds every required
+    /// [`field`](Self::fields) under one of its [`spellings`](Self::spellings),
+    /// or, for a kind of files, at least one file. `Err` names the first field
+    /// it lacks, by its canonical spelling ([`FILES_KIND`] for files).
+    pub fn check<'a>(&'a self, material: &crate::credential::Material) -> Result<(), &'a str> {
+        if self.fields.is_empty() {
+            return if material.files.is_empty() {
+                Err(FILES_KIND)
+            } else {
+                Ok(())
+            };
+        }
+        match self.fields.iter().find(|f| {
+            !self
+                .spellings(f)
+                .any(|n| material.fields.contains_key(n))
+        }) {
+            Some(missing) => Err(missing.as_str()),
+            None => Ok(()),
+        }
     }
 
     /// The kind a set of field names is structurally, when exactly one of
@@ -440,6 +489,36 @@ mod tests {
         );
         let back: AcceptedField = serde_json::from_value(json).expect("de");
         assert_eq!(back, field);
+    }
+
+    /// Each kind's check: every required field under one of its spellings,
+    /// and the first missing one named canonically.
+    #[test]
+    fn a_kind_check_names_the_first_missing_field() {
+        let m = |pairs: &[(&str, &str)]| crate::credential::Material {
+            fields: pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        let kind = MaterialKindDecl::new("pair", &["key_id", "secret"], &["session"])
+            .with_aliases("key_id", &["KeyId"])
+            .with_aliases("secret", &["Secret"]);
+        let bearer = MaterialKindDecl::new("bearer", &["token"], &[]);
+        let basic = MaterialKindDecl::new("basic", &["username", "password"], &[]);
+        let files = MaterialKindDecl::new(FILES_KIND, &[], &[]);
+        let pair = m(&[("key_id", "a"), ("secret", "s")]);
+        let aliased = m(&[("KeyId", "a"), ("Secret", "s")]);
+        assert_eq!(kind.check(&pair), Ok(()));
+        assert_eq!(kind.check(&aliased), Ok(()));
+        assert_eq!(kind.check(&m(&[("key_id", "a")])), Err("secret"));
+        // An alias is the kind's own: another kind does not accept it.
+        assert_eq!(bearer.check(&m(&[("KeyId", "t")])), Err("token"));
+        assert_eq!(bearer.check(&pair), Err("token"));
+        assert_eq!(bearer.check(&m(&[("token", "t")])), Ok(()));
+        assert_eq!(basic.check(&m(&[("username", "u")])), Err("password"));
+        assert_eq!(files.check(&pair), Err(FILES_KIND));
     }
 
     #[test]

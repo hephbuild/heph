@@ -307,6 +307,47 @@ const SCHEME_PATHS: &[(&str, &str)] = &[
     ("file:///srv/cache", "srv/cache/p/t/abc/manifest-v2.borsh"),
 ];
 
+/// No credential: the golden test builds stores and never reads one.
+struct NoCredential;
+
+#[async_trait::async_trait]
+impl hplugin::cache_backend::BackendContext for NoCredential {
+    async fn material(&self) -> anyhow::Result<hplugin::credential::Material> {
+        anyhow::bail!("this cache names no credential")
+    }
+}
+
+/// The object path of `key` under `uri`, built by whoever owns the scheme
+/// now: the vendor plugins for s3/gs/az, core for the rest.
+fn object_path_under(uri: &str, env: &[(String, String)], key: &str) -> anyhow::Result<String> {
+    let req = hplugin::cache_backend::OpenRequest {
+        uri: uri.to_owned(),
+        concurrency: 4,
+        endpoint: None,
+        region: None,
+        cache_env_prefix: String::new(),
+        env: env.to_vec(),
+        credentialed: false,
+    };
+    let ctx = || -> std::sync::Arc<dyn hplugin::cache_backend::BackendContext> {
+        std::sync::Arc::new(NoCredential)
+    };
+    let scheme = uri.split_once("://").map_or("", |(s, _)| s);
+    let path = match scheme {
+        "s3" | "s3a" => hplugin_aws::backend::build(&req, None)?.object_path(key),
+        "gs" => hplugin_gcp::build(&req, ctx())?.object_path(key),
+        "az" | "abfss" => hplugin_azure::open_backend(&req, ctx())?.object_path(key),
+        _ => remote_cache_objstore::from_uri_with_env(
+            uri,
+            4,
+            &StoreOptions::default(),
+            env.to_vec(),
+        )?
+        .object_path(key),
+    };
+    Ok(path.as_ref().to_owned())
+}
+
 #[test]
 fn object_paths_per_scheme_are_byte_identical_across_versions() {
     let env: Vec<(String, String)> = [
@@ -318,14 +359,9 @@ fn object_paths_per_scheme_are_byte_identical_across_versions() {
     .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
     .collect();
     for (uri, want) in SCHEME_PATHS {
-        let backend =
-            remote_cache_objstore::from_uri_with_env(uri, 4, &StoreOptions::default(), env.clone())
-                .unwrap_or_else(|e| panic!("build backend for {uri}: {e:#}"));
-        assert_eq!(
-            backend.object_path("p/t/abc/manifest-v2.borsh").as_ref(),
-            *want,
-            "object path under {uri}"
-        );
+        let got = object_path_under(uri, &env, "p/t/abc/manifest-v2.borsh")
+            .unwrap_or_else(|e| panic!("build backend for {uri}: {e:#}"));
+        assert_eq!(got, *want, "object path under {uri}");
     }
 }
 
