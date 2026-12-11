@@ -37,7 +37,19 @@ pub const SKEW_MARGIN: Duration = Duration::from_secs(60);
 /// The one type in heph that holds a secret. It is never hashed, never packed
 /// into an artifact, never put on the event stream, never printed by `inspect`,
 /// and its `Debug` deliberately shows only field *names*. Its serde form is the
-/// credential store's disk format: it must not change.
+/// credential store's disk format, and what a presenter plugin decodes across
+/// the seam: it must not change.
+///
+/// A field is added only as `#[serde(default, skip_serializing_if = …)]`, as
+/// `env_digest` and `expiry_note` are: an entry written before it still loads,
+/// and material that leaves it unset serializes byte for byte as it did
+/// before the field existed.
+///
+/// [`ExpiryNote`] and [`NoJwtExp`] are closed enums: a variant a newer heph
+/// added does not decode in an older one. The cost was accepted, as each
+/// reader fails safe: the store drops an entry it cannot decode, a miss that
+/// acquires again, and a presenter plugin's decode fails loudly with an error
+/// naming the request.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Material {
     /// Named string values, reachable from a presentation as `${<name>}`.
@@ -1059,5 +1071,47 @@ mod tests {
         };
         let text = format!("{m:?}");
         assert!(text.contains("token") && !text.contains("s3cr3t"), "{text}");
+    }
+
+    /// FQ12: `expiry_note` keeps the disk format. Unset, material serializes
+    /// to exactly the bytes it did before the field existed; an entry
+    /// written then loads with it unset; set, it round-trips.
+    #[test]
+    fn expiry_note_unset_keeps_the_bytes_and_old_entries_load() {
+        let encode = |m: &Material| serde_json::to_string(m).expect("encode");
+        let decode = |s: &str| serde_json::from_str::<Material>(s).expect("decode");
+        let m = Material {
+            fields: BTreeMap::from([("token".to_owned(), "t".to_owned())]),
+            files: BTreeMap::from([("key".to_owned(), PathBuf::from("/s/key"))]),
+            expires_at: Some(1_900_000_000),
+            env_digest: None,
+            expiry_note: None,
+        };
+        let old = r#"{"fields":{"token":"t"},"files":{"key":"/s/key"},"expires_at":1900000000}"#;
+        assert_eq!(encode(&m), old);
+
+        let loaded = decode(old);
+        assert_eq!(loaded.expiry_note, None);
+        assert_eq!(loaded.expires_at, Some(1_900_000_000));
+
+        for note in [
+            ExpiryNote::Ttl,
+            ExpiryNote::JwtExp,
+            ExpiryNote::NoJwtExp(NoJwtExp::TooFar),
+        ] {
+            let with = Material {
+                expiry_note: Some(note),
+                ..m.clone()
+            };
+            assert_eq!(decode(&encode(&with)).expiry_note, Some(note));
+        }
+    }
+
+    /// The closed-enum cost the `Material` doc records: a note an older heph
+    /// does not know fails the decode rather than loading as something else.
+    #[test]
+    fn an_unknown_expiry_note_fails_the_decode() {
+        let entry = r#"{"fields":{},"files":{},"expires_at":1,"expiry_note":"from_the_future"}"#;
+        assert!(serde_json::from_str::<Material>(entry).is_err());
     }
 }
