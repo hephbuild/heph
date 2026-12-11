@@ -407,6 +407,9 @@ async fn a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_
         HomeDir::for_tests(ws.dir.path()).join("lock").join("auth"),
     );
     let held = login.write(&key).await?;
+    // On a slow runner the 1.5-2s credential can lapse before the lock is
+    // held, and the acquire above then refreshes it: count from here.
+    let before = lines(&ran);
 
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(60), run(&ws.engine, "//pkg:slow"))
@@ -420,7 +423,7 @@ async fn a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_
         took < Duration::from_secs(20),
         "bounded by the source's timeout, well under the metadata timeout: {took:?}"
     );
-    assert_eq!(lines(&ran), 1, "no command ran");
+    assert_eq!(lines(&ran), before, "no command ran under the held lock");
     assert_eq!(state(&ws.engine), Some(CacheCredentialState::Enabled));
     assert!(unauthorized(&server.seen()).is_empty());
     Ok(())
