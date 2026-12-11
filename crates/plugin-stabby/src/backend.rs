@@ -43,7 +43,7 @@ fn request<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<SVec<u8>> {
 fn failure(kind: u32, error: &[u8], plugin: Option<&str>) -> anyhow::Error {
     let err = plugin_abi::convert::error_from_bytes(error, Stage::Run, plugin, None);
     match kind {
-        KIND_AUTH => err.context(BackendFailure::AUTH),
+        KIND_AUTH => BackendFailure::auth(err),
         _ => err,
     }
 }

@@ -17,7 +17,7 @@
 //! host's file, and a write goes through object_store's multipart [`BufWriter`],
 //! so a blob is never held whole in memory. The backend bounds both directions'
 //! stalls itself (an [`InactivityReader`] on a read, [`BLOB_WRITE_STALL_TIMEOUT`]
-//! per write), and types a refused credential as [`BackendFailure::AUTH`].
+//! per write), and types a refused credential with [`BackendFailure::auth`].
 //!
 //! One credential type needs special handling. object_store's GCS builder reads
 //! Application Default Credentials itself and only decodes `service_account` and
@@ -863,7 +863,7 @@ where
 /// Failures only this backend can classify (a token-endpoint rejection arrives
 /// as an opaque store error) carry it in their chain; [`is_auth_chain`]
 /// recognizes it, and the store's own 401/403 variants, and [`mark`] turns
-/// either into the [`BackendFailure::AUTH`] the host acts on.
+/// either into the [`BackendFailure`] the host acts on.
 #[derive(Debug)]
 struct AuthError(Box<dyn std::error::Error + Send + Sync>);
 
@@ -903,11 +903,11 @@ fn is_auth_link(e: &(dyn std::error::Error + 'static)) -> bool {
         .is_some_and(|inner| is_auth_link(inner))
 }
 
-/// Type `e` for the host: [`BackendFailure::AUTH`] when the store refused the
+/// Type `e` for the host: wrapped in [`BackendFailure::auth`] when the store refused the
 /// credential, unchanged otherwise.
 fn mark(e: anyhow::Error) -> anyhow::Error {
     if is_auth_chain(&e) {
-        e.context(BackendFailure::AUTH)
+        BackendFailure::auth(e)
     } else {
         e
     }
