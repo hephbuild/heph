@@ -5556,6 +5556,7 @@ mod tests {
                 vec![Arc::new(DeclOnly {
                     name: "store",
                     schemes: schemes.iter().map(|s| (*s).to_owned()).collect(),
+                    accepts: Vec::new(),
                 })],
                 |local| Ok(format!("alpha.{local}")),
             )

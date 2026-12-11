@@ -287,10 +287,12 @@ pub(crate) mod tests {
     use super::*;
     use hplugin::cache_backend::{BackendContext, OpenRequest, Opened};
 
-    /// A factory that declares `schemes` and opens nothing.
+    /// A factory that declares `schemes`, accepting `accepts`, and opens
+    /// nothing.
     pub(crate) struct DeclOnly {
         pub(crate) name: &'static str,
         pub(crate) schemes: Vec<String>,
+        pub(crate) accepts: Vec<hplugin::credential::source::MaterialKind>,
     }
 
     #[async_trait::async_trait]
@@ -301,6 +303,7 @@ pub(crate) mod tests {
         fn declaration(&self) -> BackendDecl {
             BackendDecl {
                 schemes: self.schemes.clone(),
+                accepts: self.accepts.clone(),
                 ..Default::default()
             }
         }
@@ -313,6 +316,7 @@ pub(crate) mod tests {
         Arc::new(DeclOnly {
             name,
             schemes: schemes.iter().map(|s| (*s).to_owned()).collect(),
+            accepts: Vec::new(),
         })
     }
 

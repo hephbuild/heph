@@ -1567,4 +1567,94 @@ mod tests {
         assert!(!is_credential_skip(&anyhow::anyhow!("connection refused")));
         assert_eq!(cell.skip_count(CacheSkipReason::CredentialBusy), 3);
     }
+
+    /// I14, host side: a cache's cell takes what its scheme's backend
+    /// declares it accepts (a plugin's `accepts`, core's own for http), and
+    /// material of another kind disables the cache at bootstrap, phase
+    /// `Kind`. One row per scheme, each with a misfit and a fit.
+    #[test]
+    fn a_cache_kind_must_fit_its_scheme() {
+        use crate::engine::cache_backend_registry::tests::DeclOnly;
+        use crate::engine::cache_backend_registry::{BackendRegistry, MissingBackend};
+        use crate::engine::{RemoteCacheDef, RemoteCacheSet};
+
+        let mut backends = BackendRegistry::default();
+        for (plugin, schemes, accepts) in [
+            ("aws", &["s3", "s3a"][..], vec![MaterialKind::Aws]),
+            ("gcp", &["gs"][..], vec![MaterialKind::Bearer]),
+            ("azure", &["az", "abfss"][..], vec![MaterialKind::Bearer]),
+        ] {
+            let prepared = backends
+                .prepare(
+                    plugin,
+                    vec![Arc::new(DeclOnly {
+                        name: "store",
+                        schemes: schemes.iter().map(|s| (*s).to_owned()).collect(),
+                        accepts,
+                    })],
+                    |local| Ok(format!("{plugin}.{local}")),
+                )
+                .expect("prepare");
+            backends.insert(prepared);
+        }
+
+        let aws = material(&[("access_key_id", "A"), ("secret_access_key", "S")]);
+        let bearer = material(&[("token", "T")]);
+        let basic = material(&[("username", "u"), ("password", "p")]);
+        let rows: &[(&str, &Material, bool)] = &[
+            ("s3://bucket/x", &bearer, false),
+            ("s3://bucket/x", &aws, true),
+            ("s3a://bucket/x", &basic, false),
+            ("s3a://bucket/x", &aws, true),
+            ("gs://bucket/x", &aws, false),
+            ("gs://bucket/x", &bearer, true),
+            ("az://container/x", &basic, false),
+            ("az://container/x", &bearer, true),
+            ("abfss://fs@acct.dfs.core.windows.net/x", &aws, false),
+            ("abfss://fs@acct.dfs.core.windows.net/x", &bearer, true),
+            ("https://cache.example.com/x", &aws, false),
+            ("https://cache.example.com/x", &bearer, true),
+            ("https://cache.example.com/x", &basic, true),
+        ];
+        let credential = addr("//auth:cache");
+        for (uri, material, fits) in rows {
+            let home = hcore::fsutil::tempdir().expect("home");
+            let set = RemoteCacheSet::build(
+                &[RemoteCacheDef {
+                    name: "main".into(),
+                    uri: (*uri).to_owned(),
+                    read: true,
+                    write: true,
+                    concurrency: hconfig::DEFAULT_CACHE_CONCURRENCY,
+                    endpoint: None,
+                    region: None,
+                    credential: Some(credential.clone()),
+                }],
+                home.path().to_path_buf(),
+                false,
+                &backends,
+                MissingBackend::Fail,
+            )
+            .unwrap_or_else(|e| panic!("build {uri}: {e:#}"));
+            let cell = set.credential_cells().next().expect("a credential cell");
+            let acquired = Acquired {
+                material: (*material).clone(),
+                source: "exec(sh)".into(),
+                source_index: 0,
+                acquired_at: SystemTime::now(),
+                key: "k".into(),
+                from_disk: false,
+            };
+            cell.claim("r1", home.path())
+                .expect("claim")
+                .settle(&acquired, None);
+            match (cell.state(), fits) {
+                (CacheCredentialState::Enabled, true) => {}
+                (CacheCredentialState::Disabled { phase, .. }, false) => {
+                    assert_eq!(phase, CacheDisablePhase::Kind, "{uri} with {material:?}");
+                }
+                (state, _) => panic!("{uri} with {material:?}: {state:?}"),
+            }
+        }
+    }
 }

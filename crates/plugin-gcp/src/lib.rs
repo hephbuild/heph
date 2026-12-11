@@ -8,7 +8,7 @@
 
 mod backend;
 
-pub use backend::{ExternalAccountAdc, GCS_ENV_PREFIX, GcsBackend, backends};
+pub use backend::{ExternalAccountAdc, GCS_ENV_PREFIX, GcsBackend, backends, build};
 
 use hplugin::credential::kit::{
     accepts, decode_config, exact, helper_call, json_line, path_string, require, shell_join,

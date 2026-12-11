@@ -1912,6 +1912,7 @@ dependencies = [
  "plugin",
  "plugin-abi",
  "plugin-aws",
+ "plugin-azure",
  "plugin-buildfile",
  "plugin-exec",
  "plugin-gcp",
