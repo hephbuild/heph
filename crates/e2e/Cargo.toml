@@ -67,6 +67,8 @@ lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "x
 # `gh_release_asset`: a Windows-built `.zip` release asset (no Unix modes).
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 serde_json = "1"
+# `credential`: a JWT for `heph.gh.actions_id_token`'s `exp` (R-D11).
+base64 = "0.22"
 # `json_field_costs` parses `--fields` and writes `heph query --json` rows.
 output = { path = "../output" }
 sha2 = "0.11"
