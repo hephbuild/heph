@@ -2809,10 +2809,7 @@ impl Engine {
             return Ok((Vec::new(), CredentialTeardown::none()));
         }
         let now = self.wall_clock.now();
-        let snapshot_by = Some(crate::engine::credential_refresh::snapshot_by(
-            now,
-            timeout,
-        ));
+        let snapshot_by = Some(crate::engine::credential_refresh::snapshot_by(now, timeout));
         let root = credential_dir(sandbox_dir);
         // Armed before the first file is written: a presentation failing
         // half-way (the second credential's template) returns by `?`, and the
