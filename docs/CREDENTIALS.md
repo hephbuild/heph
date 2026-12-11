@@ -377,6 +377,16 @@ a relative path is from the workspace root); `request` is the request path
 (default `"/"`, a `GET`) or a dict of `method` (`GET` or `POST`), `path` (from
 `/`), `headers` and `body`. A `body` needs `method = "POST"`.
 
+**`expires = {"jwt_exp": "<path>"}`** (`http` only): the JSON value at the
+path is a JWT, and its `exp` claim is the material's expiry. The claim is
+parsed and **never verified**: it only says when to fetch again, never whom
+to trust. A token that is not a three-segment JWT, a payload over 16 KiB or
+not base64url JSON, an `exp` that is missing, not a whole number, already
+past, or more than a year away, all leave the material with no expiry, never
+a failed acquire; the reason is logged, and never any of the token.
+`heph.gh.actions_id_token` declares it. On every other source `expires` is a
+path, and the dict form is refused.
+
 **`$NAME` is a host variable**, in `url`, in a header value, and in a socket
 request's path, headers and body. It is read from the host environment when
 the credential is acquired, never by the HTTP client. `$$` is a literal `$`.
@@ -491,6 +501,18 @@ the credential's `ttl` (see [Caching acquired material](#caching-acquired-materi
 which then fills in only for sources that set none, so a chain can bound each
 source by its own token's life. Like the credential's, set it under the real
 lifetime. It reaches the resolution key, in whole seconds, only when set.
+
+**Which expiry wins.** A reported expiry wins over a declared `ttl`: the
+source's `expires` (or, on `http`, a JWT's `exp`) first, then the source's
+`ttl`, then the credential's `ttl`. A `ttl` only fills in for material that
+reports none.
+
+| Material's expiry comes from | When |
+|---|---|
+| the source's `expires` field, or a JWT's `exp` (`expires = {"jwt_exp": …}`, `http` only) | the response carries it, and for a JWT, its `exp` is usable |
+| the source's `ttl`, counted from the acquire | the source reported none |
+| the credential's `ttl`, counted from the acquire | neither did, and the source sets no `ttl` |
+| nothing: a snapshot | none of the above. `exec` id_tokens included: only an `http` source that declares `jwt_exp` reads a JWT's `exp` |
 
 `heph auth explain` shows both sides of the check under each source: `yields
 <kind>` (or the fields, when they make no single kind, or "a kind known at
@@ -754,7 +776,7 @@ the `heph.auth.*` source it stands for:
 |---|---|---|---|
 | `heph.gh.cli_token(tool, bin = "gh", hostname = None)` | `heph.auth.exec([bin, "auth", "token"], tools = [tool])`, `login` `gh auth login`; `--hostname` on both when given | `bearer`, no expiry: never written to disk | wherever `bin` runs |
 | `heph.gh.job_token()` | `heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")` | `bearer` | `when = "env:GITHUB_ACTIONS"` |
-| `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"})` | `id_token`, read from the job's environment: never written to disk | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
+| `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"}, expires = {"jwt_exp": "value"})` | `id_token`, read from the job's environment: never written to disk. It expires at the JWT's `exp` | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
 | `heph.gh.present(hosts = "github.com")` | a presentation: exactly `heph.auth.github(hosts)`, `GH_TOKEN` and the `git` helper | — | — |
 
 `heph.gh.present` is a second spelling of `heph.auth.github`, which stays in

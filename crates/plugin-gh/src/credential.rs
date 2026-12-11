@@ -55,6 +55,10 @@ fn source_ty() -> ParamType {
         ("url", ParamType::String),
         ("headers", ParamType::map(ParamType::String)),
         ("fields", ParamType::map(ParamType::String)),
+        (
+            "expires",
+            ParamType::strukt(vec![("jwt_exp", ParamType::String)]),
+        ),
     ])
 }
 
@@ -125,6 +129,10 @@ pub fn id_token_url(audience: Option<&str>) -> String {
 /// `heph.gh.actions_id_token`: one `heph.auth.http` request to the Actions
 /// OIDC endpoint. It reads `$ACTIONS_ID_TOKEN_REQUEST_*`, so its material is
 /// never persisted (D22).
+///
+/// The response's `value` is a JWT, and its `exp` claim (parsed, not
+/// verified) is the material's expiry (R-D11): the one source declared to
+/// read one, so an `exec` printing an id_token gains no expiry from it.
 pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
     let audience = opt_string(args, "heph.gh.actions_id_token", "audience")?;
     let mut out = HashMap::from([
@@ -140,6 +148,10 @@ pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
         (
             "fields".to_string(),
             Value::Map(HashMap::from([("id_token".to_string(), s("value"))])),
+        ),
+        (
+            "expires".to_string(),
+            Value::Map(HashMap::from([("jwt_exp".to_string(), s("value"))])),
         ),
         ("yields".to_string(), s(MaterialKind::IdToken.as_str())),
     ]);
@@ -272,6 +284,7 @@ mod tests {
                 map(&[("Authorization", s("Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"))]),
             ),
             ("fields", map(&[("id_token", s("value"))])),
+            ("expires", map(&[("jwt_exp", s("value"))])),
             ("yields", s("id_token")),
             ("when", s("env:GITHUB_ACTIONS")),
             ("hint", s(ID_TOKEN_HINT)),

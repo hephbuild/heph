@@ -132,6 +132,15 @@ fn aws_profile_fields(args: &FnArgs) -> Vec<(&'static str, Value)> {
     out
 }
 
+/// An `http` source's `expires`: a JSON path, or `{"jwt_exp": <path>}`
+/// naming a JWT whose `exp` is the expiry (R-D11).
+pub(crate) fn http_expires_ty() -> ParamType {
+    ParamType::union(vec![
+        ParamType::String,
+        ParamType::strukt(vec![("jwt_exp", ParamType::String)]),
+    ])
+}
+
 /// The shape a source constructor returns: one struct covering every inline
 /// kind's fields, which is what the driver's own schema says too.
 pub(crate) fn source_ty() -> ParamType {
@@ -148,7 +157,7 @@ pub(crate) fn source_ty() -> ParamType {
         ("path", ParamType::String),
         ("run", strs()),
         ("fields", field_map_ty()),
-        ("expires", ParamType::String),
+        ("expires", http_expires_ty()),
         // One argv, or a list of argvs each of which may be a bare string —
         // `parse_login`'s two shapes.
         ("login", ParamType::list(strs())),
@@ -672,7 +681,7 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
             vec![
                 Param::optional("headers", str_map(), Value::Null()),
                 Param::optional("fields", field_map_ty(), Value::Null()),
-                Param::optional("expires", ParamType::String, Value::Null()),
+                Param::optional("expires", http_expires_ty(), Value::Null()),
                 Param::optional("probe", ParamType::one_of(["connect"]), Value::Null()),
                 Param::optional("timeout", ParamType::String, Value::Null()),
                 Param::optional("kind", material_kind_ty(), Value::Null()),
@@ -680,7 +689,10 @@ pub fn definitions(functions: Arc<FunctionSlot>) -> Vec<PluginFnDef> {
             ],
             "A source making one GET whose response is the credential, read as \
              `heph.auth.exec` reads stdout (`fields`, `expires`, `kind`, `ttl` alike): a \
-             cloud metadata server, a local token endpoint. `$NAME` in `url` or a header \
+             cloud metadata server, a local token endpoint. `expires` may also be \
+             `{\"jwt_exp\": <path>}`: the JSON value at the path is a JWT whose `exp` claim, \
+             parsed and not verified, is the expiry; a token without a usable `exp` has none. \
+             `$NAME` in `url` or a header \
              value is a host variable, read when the credential is acquired (`$$` is a \
              literal `$`); material fetched with one is never kept on disk, since the next \
              job's environment may be another identity. Redirects are not followed, no \

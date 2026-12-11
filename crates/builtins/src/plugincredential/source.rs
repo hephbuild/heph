@@ -440,7 +440,8 @@ pub enum SourceKind {
         headers: BTreeMap<String, String>,
         /// As [`SourceKind::File`]'s.
         fields: FieldMap,
-        expires: Option<String>,
+        /// As [`SourceKind::File`]'s, or a JWT's `exp` ([`Expires::JwtExp`]).
+        expires: Option<Expires>,
         /// What the probe does beyond checking each `$NAME` is set. It does
         /// not decide which material the request yields: never in the key.
         #[serde(skip)]
@@ -489,6 +490,82 @@ pub enum SourceKind {
     /// is a producer whose outputs become material.
     Target { addr: String },
 }
+
+/// Where an `http` source reads its material's expiry (R-D11).
+///
+/// Untagged, so a path serializes as the bare string every `expires` always
+/// was: an existing source keeps its resolution key. Only `http` takes the
+/// JWT form; every other text source's `expires` is a path, and an `exec`
+/// printing an id_token gains no expiry from it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Expires {
+    /// A JSON path to a duration or a timestamp
+    /// ([`super::sources::parse_expiry`]).
+    Path(String),
+    /// A JSON path to a JWT whose `exp` claim, parsed and never verified, is
+    /// the absolute expiry ([`super::sources::jwt_exp`]). Written
+    /// `expires = {"jwt_exp": "value"}`.
+    JwtExp { jwt_exp: String },
+}
+
+impl Expires {
+    /// The JSON path the expiry is read from, whichever form.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Path(p) | Self::JwtExp { jwt_exp: p } => p,
+        }
+    }
+
+    /// The form a source's reader takes.
+    pub fn at(&self) -> super::sources::ExpiryAt<'_> {
+        match self {
+            Self::Path(p) => super::sources::ExpiryAt::Path(p),
+            Self::JwtExp { jwt_exp } => super::sources::ExpiryAt::JwtExp(jwt_exp),
+        }
+    }
+
+    /// `expires` as written: a path, or `{"jwt_exp": <path>}`.
+    fn parse(v: &Value) -> anyhow::Result<Self> {
+        let Value::Map(m) = v else {
+            return Ok(Self::Path(string(v, "expires")?));
+        };
+        match m.get(JWT_EXP_KEY) {
+            Some(p) if m.len() == 1 => {
+                let jwt_exp = string(p, "expires.jwt_exp")?;
+                if jwt_exp.is_empty() {
+                    anyhow::bail!("`expires = {{\"jwt_exp\": …}}` names an empty JSON path");
+                }
+                Ok(Self::JwtExp { jwt_exp })
+            }
+            _ => {
+                let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                anyhow::bail!(
+                    "a credential source's `expires` is a JSON path, or \
+                     `{{\"jwt_exp\": <path>}}` naming a JWT whose `exp` is the expiry; \
+                     got a dict with keys {keys:?}"
+                )
+            }
+        }
+    }
+
+    /// The path of a source kind that reads no JWT: every text source but
+    /// `http` (R-D11).
+    fn path_only(e: Option<Self>, kind: &str) -> anyhow::Result<Option<String>> {
+        match e {
+            None => Ok(None),
+            Some(Self::Path(p)) => Ok(Some(p)),
+            Some(Self::JwtExp { .. }) => anyhow::bail!(
+                "`expires = {{\"jwt_exp\": …}}` is the `http` source's alone; a `{kind}` \
+                 source's `expires` is a JSON path to a duration or a timestamp"
+            ),
+        }
+    }
+}
+
+/// The key of [`Expires::JwtExp`]'s dict.
+const JWT_EXP_KEY: &str = "jwt_exp";
 
 /// What an `http` source's probe does beyond checking that each `$NAME` it
 /// reads is set.
@@ -896,7 +973,9 @@ impl SourceDecl {
             .map(|v| field_map(v, "fields"))
             .transpose()?
             .unwrap_or_default();
-        let expires = m.get("expires").map(|v| string(v, "expires")).transpose()?;
+        // A path for every text source; `http` alone may name a JWT (R-D11),
+        // so each other kind takes the path back out with `path_only`.
+        let expires = m.get("expires").map(Expires::parse).transpose()?;
         let login = m
             .get("login")
             .map(parse_login)
@@ -966,6 +1045,7 @@ impl SourceDecl {
                     ],
                     "file",
                 )?;
+                let expires = Expires::path_only(expires, "file")?;
                 text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::File {
                     path,
@@ -1036,6 +1116,7 @@ impl SourceDecl {
                     ],
                     "exec",
                 )?;
+                let expires = Expires::path_only(expires, "exec")?;
                 text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::Exec {
                     run,
@@ -1168,7 +1249,11 @@ impl SourceDecl {
                     "http",
                 )?;
                 super::requests::check_http(&url, &headers)?;
-                text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
+                text_raw_field(
+                    yields,
+                    &fields,
+                    reads_raw(&fields, expires.as_ref().map(Expires::key)),
+                )?;
                 SourceKind::Http {
                     url,
                     headers,
@@ -1216,6 +1301,7 @@ impl SourceDecl {
                     "socket",
                 )?;
                 super::requests::check_socket(&path, &request)?;
+                let expires = Expires::path_only(expires, "socket")?;
                 text_raw_field(yields, &fields, reads_raw(&fields, expires.as_deref()))?;
                 SourceKind::Socket {
                     path,
@@ -1618,6 +1704,51 @@ mod tests {
             serde_json::to_string(&d).expect("serialize"),
             r#"{"kind":{"Exec":{"run":["aws"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":{"env":{},"files":{},"helper":{"dialect":"Aws","registries":[],"hosts":[],"audience":null,"impersonate":null}},"hint":null}"#
         );
+    }
+
+    /// R-D11: an `http` source's `expires` path keeps the bare-string key it
+    /// always had; the JWT form is a dict in the key, so a source that
+    /// switches between the two never shares material.
+    #[test]
+    fn an_http_expires_path_keeps_its_key_and_jwt_exp_is_a_dict() {
+        let http = |expires: Value| {
+            let d = SourceDecl::parse(&map(&[
+                ("kind", s("http")),
+                ("url", s("http://127.0.0.1:1/t")),
+                ("fields", map(&[("token", s("value"))])),
+                ("expires", expires),
+            ]))
+            .expect("parse");
+            serde_json::to_string(&d.kind).expect("serialize")
+        };
+        assert_eq!(
+            http(s("expires_in")),
+            r#"{"Http":{"url":"http://127.0.0.1:1/t","fields":{"token":"value"},"expires":"expires_in"}}"#
+        );
+        assert_eq!(
+            http(map(&[("jwt_exp", s("value"))])),
+            r#"{"Http":{"url":"http://127.0.0.1:1/t","fields":{"token":"value"},"expires":{"jwt_exp":"value"}}}"#
+        );
+        for (bad, says) in [
+            (
+                map(&[("jwt", s("value"))]),
+                "got a dict with keys [\"jwt\"]",
+            ),
+            (
+                map(&[("jwt_exp", s("value")), ("x", s("y"))]),
+                "got a dict with keys [\"jwt_exp\", \"x\"]",
+            ),
+            (map(&[("jwt_exp", s(""))]), "names an empty JSON path"),
+        ] {
+            let err = SourceDecl::parse(&map(&[
+                ("kind", s("http")),
+                ("url", s("http://127.0.0.1:1/t")),
+                ("fields", map(&[("token", s("value"))])),
+                ("expires", bad),
+            ]))
+            .expect_err(says);
+            assert!(format!("{err:#}").contains(says), "{err:#}");
+        }
     }
 
     /// D8: a declared `kind` and a source `ttl` reach the resolution key

@@ -1083,6 +1083,14 @@ async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Res
 /// request with `{"value": token}` and sends each request's head on the
 /// returned channel. The thread outlives the test, blocked on `accept`.
 fn actions_endpoint(token: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+    actions_endpoint_minting(move || token.to_string())
+}
+
+/// As [`actions_endpoint`], answering each request with a token `mint`
+/// makes for it.
+fn actions_endpoint_minting(
+    mint: impl Fn() -> String + Send + 'static,
+) -> (u16, std::sync::mpsc::Receiver<String>) {
     use std::io::{BufRead as _, Write as _};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -1099,7 +1107,7 @@ fn actions_endpoint(token: &'static str) -> (u16, std::sync::mpsc::Receiver<Stri
                 }
                 head.push_str(&line);
             }
-            let body = format!(r#"{{"value":"{token}"}}"#);
+            let body = format!(r#"{{"value":"{}"}}"#, mint());
             drop(write!(
                 conn,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -1123,6 +1131,7 @@ fn actions_endpoint(token: &'static str) -> (u16, std::sync::mpsc::Receiver<Stri
 #[tokio::test]
 async fn oidc_github_actions_maps_to_the_gh_http_source() -> anyhow::Result<()> {
     const TOKEN: &str = "jwt-from-the-actions-endpoint";
+    let _job_env = ACTIONS_JOB.lock().await;
     let (port, requests) = actions_endpoint(TOKEN);
     let _job = EnvVar::set("HEPH_E2E_ACTIONS_JOB", "true");
     let _url = EnvVar::set(
@@ -1166,6 +1175,181 @@ async fn oidc_github_actions_maps_to_the_gh_http_source() -> anyhow::Result<()> 
             f.display()
         );
     }
+    Ok(())
+}
+
+/// Held by every test that points `$ACTIONS_ID_TOKEN_REQUEST_*` and
+/// `HEPH_E2E_ACTIONS_JOB` at its own endpoint: on threads of one process,
+/// two such tests would ask each other's.
+static ACTIONS_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The job environment `heph.gh.actions_id_token` reads, pointed at a
+/// loopback endpoint on `port`, restored when the guards drop. Hold
+/// [`ACTIONS_JOB`] while they live.
+fn actions_job(port: u16) -> [EnvVar; 3] {
+    [
+        EnvVar::set("HEPH_E2E_ACTIONS_JOB", "true"),
+        EnvVar::set(
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            &format!("http://127.0.0.1:{port}/tok?api-version=2.0"),
+        ),
+        EnvVar::set("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "job-request-bearer"),
+    ]
+}
+
+/// A JWT whose payload is `claims`. Header and signature are arbitrary:
+/// heph parses the claims and never verifies them (R-D11).
+fn jwt(claims: &str) -> String {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!(
+        "{}.{}.unverified",
+        b.encode(r#"{"alg":"RS256"}"#),
+        b.encode(claims)
+    )
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `//auth:t`, `heph.gh.actions_id_token` gated on `HEPH_E2E_ACTIONS_JOB`,
+/// presented as `present`.
+fn actions_id_token_workspace(present: &str) -> Workspace {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.gh.actions_id_token(audience = "sts.amazonaws.com",
+                                           when = "env:HEPH_E2E_ACTIONS_JOB")],
+       present = {present})"#
+        ),
+    );
+    ws
+}
+
+/// One acquire of `//auth:t`, bounded.
+async fn acquire_actions_token(
+    ws: &Workspace,
+) -> anyhow::Result<heph::engine::credential::Acquired> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        ws.engine.acquire_credential(
+            &ws.engine.new_state(),
+            &heph::htaddr::parse_addr("//auth:t")?,
+            &heph::engine::credential::Chain::root(),
+        ),
+    )
+    .await?
+}
+
+/// R-D11: `heph.gh.actions_id_token`'s material expires at its JWT's `exp`,
+/// read through the engine from what the endpoint answered; and it is still
+/// never persisted (D22), expiry or not.
+#[tokio::test]
+async fn a_gh_id_token_expires_at_its_jwt_exp() -> anyhow::Result<()> {
+    let _job_env = ACTIONS_JOB.lock().await;
+    let exp = unix_now() + 3600;
+    let token = jwt(&format!(
+        r#"{{"sub":"repo:o/r:ref:refs/heads/main","exp":{exp}}}"#
+    ));
+    let minted = token.clone();
+    let (port, _requests) = actions_endpoint_minting(move || minted.clone());
+    let _job = actions_job(port);
+    let ws = actions_id_token_workspace(r#"{"env": {"TOK": "${id_token}"}}"#);
+
+    let got = acquire_actions_token(&ws).await?;
+    assert_eq!(got.material.fields.get("id_token"), Some(&token));
+    assert_eq!(got.material.expires_at, Some(exp), "the JWT's exp");
+    assert!(
+        walkdir(&ws.engine.home.join("auth"))
+            .iter()
+            .all(
+                |f| !String::from_utf8_lossy(&std::fs::read(f).unwrap_or_default())
+                    .contains(&token)
+            ),
+        "an expiry must not make env-derived material persistable"
+    );
+    Ok(())
+}
+
+/// R-D11: a token with no usable `exp` (here an opaque one) is still the
+/// credential, with no expiry: a snapshot. The target gets it.
+///
+/// "Says so": the acquire logs the typed reason today; U8 adds the
+/// `auth explain` assertion (`expiry` absent, the reason named) here.
+#[tokio::test]
+async fn an_id_token_without_exp_is_a_snapshot_and_says_so() -> anyhow::Result<()> {
+    const TOKEN: &str = "an-opaque-token-not-a-jwt";
+    let _job_env = ACTIONS_JOB.lock().await;
+    let (port, _requests) = actions_endpoint(TOKEN);
+    let _job = actions_job(port);
+    let ws = actions_id_token_workspace(r#"{"env": {"TOK": "${id_token}"}}"#);
+
+    let got = acquire_actions_token(&ws).await?;
+    assert_eq!(
+        got.material.fields.get("id_token").map(String::as_str),
+        Some(TOKEN)
+    );
+    assert_eq!(
+        got.material.expires_at, None,
+        "an opaque token has no expiry"
+    );
+
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], run = ["printf '%s' \"$TOK\" > o.txt"])"#,
+    );
+    assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), TOKEN);
+    Ok(())
+}
+
+/// R-D11 with refresh-ahead: the web identity token file a long run reads is
+/// rewritten with a newer id_token before the first one's `exp`. The
+/// endpoint mints a JWT living 90s, numbered, per request; the target waits
+/// for the file to change, bounded, and writes both tokens out.
+#[tokio::test]
+#[ignore = "needs the refresh-ahead run task (refresh-ahead U7); U7 un-ignores it"]
+async fn id_token_with_exp_refreshes_the_web_identity_file() -> anyhow::Result<()> {
+    let _job_env = ACTIONS_JOB.lock().await;
+    let minted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = minted.clone();
+    let (port, _requests) = actions_endpoint_minting(move || {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        jwt(&format!(r#"{{"jti":"{n}","exp":{}}}"#, unix_now() + 90))
+    });
+    let _job = actions_job(port);
+    let ws = actions_id_token_workspace(
+        r#"{"files": {"token": "${id_token}"},
+                  "helper": {"dialect": "aws", "profile": "ci", "default": True,
+                             "role": "arn:aws:iam::222:role/deployer",
+                             "session_name": "ci"}}"#,
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:t"], timeout = "5m",
+       run = ["f=$(sed -n 's/^web_identity_token_file = //p' \"$AWS_CONFIG_FILE\" | head -n 1)",
+              "first=$(cat \"$f\")",
+              "i=0",
+              "while [ \"$(cat \"$f\")\" = \"$first\" ] && [ $i -lt 180 ]; do sleep 1; i=$((i+1)); done",
+              "printf '%s\\n%s\\n' \"$first\" \"$(cat \"$f\")\" > o.txt"])"#,
+    );
+    let out = common::artifact_string(&*ws.run("//app:a").await?);
+    let mut lines = out.lines();
+    let (first, second) = (
+        lines.next().unwrap_or_default(),
+        lines.next().unwrap_or_default(),
+    );
+    assert_ne!(first, second, "the file was never rewritten: {out}");
+    assert!(
+        minted.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the endpoint was asked again"
+    );
     Ok(())
 }
 

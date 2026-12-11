@@ -240,6 +240,7 @@ fn oidc_github_actions_maps_to_the_gh_http_source() {
                 map(&[("Authorization", s("Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"))]),
             ),
             ("fields", map(&[("id_token", s("value"))])),
+            ("expires", map(&[("jwt_exp", s("value"))])),
             ("kind", s("id_token")),
             ("when", s("env:GITHUB_ACTIONS")),
             (
@@ -751,7 +752,12 @@ const GOLDEN_SOURCES: &[(&str, &str)] = &[
     // its key) is the request itself. Was 6f2347c38ce69880. The material is
     // minted from the job's environment and never stored (D22), so the move
     // costs nothing beyond the mint every run does anyway.
-    ("oidc_github_actions", "e9e00ce01d424d15"),
+    //
+    // Moved again by refresh-ahead R-D11: the source now declares
+    // `expires = {"jwt_exp": "value"}`, which is part of the declaration and
+    // so of the key. Was e9e00ce01d424d15. Never stored (D22), so again
+    // nobody re-acquires anything they had.
+    ("oidc_github_actions", "bf4e48fc4f76803f"),
     // Before stage 4 this row passed `provider` by name, which the function
     // ignores, so it keyed `github_actions` with audience `aud`
     // (5714be054c837ca6). It now passes it positionally and keys `generic`.

@@ -639,3 +639,70 @@ async fn a_changed_env_value_moves_the_request_digest() {
     // two requests, two digests.
     assert_ne!(digests[&(0, "one")], digests[&(1, "one")]);
 }
+
+/// A JWT whose payload is `claims`; header and signature are never read.
+fn jwt(claims: &str) -> String {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    format!("{}.{}.sig", b.encode("{}"), b.encode(claims))
+}
+
+/// The id_token shape `heph.gh.actions_id_token` declares, with a source
+/// `ttl`, against `base`.
+fn jwt_http(base: &str) -> serde_json::Value {
+    config_of(&[
+        ("kind", s("http")),
+        ("url", s(&format!("{base}/tok"))),
+        ("fields", map(&[("id_token", s("value"))])),
+        ("expires", map(&[("jwt_exp", s("value"))])),
+        ("yields", s("id_token")),
+        ("ttl", s("1m")),
+    ])
+}
+
+/// R-D11 and the precedence CREDENTIALS.md states: an expiry the source
+/// reports, here a JWT's `exp`, wins over a declared `ttl`, through the
+/// parser, the config and the request. A token with no usable `exp`
+/// reports none, so the declared `ttl` is what it has; and the warning
+/// that says so quotes no byte of the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_jwt_exp_wins_over_a_declared_ttl() {
+    /// In the unusable token's claims: no log line may quote it.
+    const SUB: &str = "JWT-CANARY-SUBJECT-9";
+    let logs = captured_logs();
+    let ctx = ctx(&[]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs();
+    let exp = now + 7200;
+    let token = jwt(&format!(r#"{{"sub":"repo:o/r","exp":{exp}}}"#));
+    let (base, _) = serve_tcp(ok(&format!(r#"{{"count":1,"value":"{token}"}}"#)));
+    let m = acquire(&Http, &ctx, &jwt_http(&base))
+        .await
+        .expect("acquire");
+    assert_eq!(m.fields.get("id_token"), Some(&token));
+    assert_eq!(m.expires_at, Some(exp), "the JWT's exp, not the 1m ttl");
+
+    // No usable exp: one a year and a day away.
+    let far = jwt(&format!(
+        r#"{{"sub":"{SUB}","exp":{}}}"#,
+        now + 366 * 24 * 60 * 60
+    ));
+    let (base, _) = serve_tcp(ok(&format!(r#"{{"value":"{far}"}}"#)));
+    let m = acquire(&Http, &ctx, &jwt_http(&base))
+        .await
+        .expect("acquire");
+    let at = m.expires_at.expect("the ttl filled in");
+    assert!((now + 60..=now + 120).contains(&at), "the 1m ttl: {at}");
+    let logged = String::from_utf8_lossy(&logs.lock().expect("logs")).into_owned();
+    assert!(
+        logged.contains("no usable `exp`") && logged.contains("more than a year away"),
+        "the reason is logged: {logged}"
+    );
+    assert!(
+        !logged.contains(SUB),
+        "a log line quoted the token's claims"
+    );
+    assert!(!logged.contains(&far), "a log line quoted the token");
+}

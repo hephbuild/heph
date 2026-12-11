@@ -59,13 +59,31 @@ pub(super) fn expand_home(ctx: &dyn SourceContext, path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// How a text source reads what it got: its field map, the JSON key of its
-/// expiry, and the material kind it declares (D4).
+/// How a text source reads what it got: its field map, where its expiry is,
+/// and the material kind it declares (D4).
 #[derive(Clone, Copy)]
 pub struct TextShape<'a> {
     pub fields: &'a FieldMap,
-    pub expires: Option<&'a str>,
+    pub expires: Option<ExpiryAt<'a>>,
     pub declared: Option<MaterialKind>,
+}
+
+/// Where a text source's expiry is: a JSON path to a duration or a timestamp
+/// ([`parse_expiry`]), or, for an `http` source only, to a JWT whose `exp` is
+/// the expiry ([`jwt_exp`], R-D11).
+#[derive(Clone, Copy, Debug)]
+pub enum ExpiryAt<'a> {
+    Path(&'a str),
+    JwtExp(&'a str),
+}
+
+impl<'a> ExpiryAt<'a> {
+    /// The JSON path, whichever form.
+    fn key(self) -> &'a str {
+        match self {
+            Self::Path(k) | Self::JwtExp(k) => k,
+        }
+    }
 }
 
 impl TextShape<'_> {
@@ -74,7 +92,7 @@ impl TextShape<'_> {
         text_raw_field(
             self.declared,
             self.fields,
-            reads_raw(self.fields, self.expires),
+            reads_raw(self.fields, self.expires.map(ExpiryAt::key)),
         )
     }
 
@@ -95,10 +113,7 @@ pub(super) fn fill_in_ttl(mut material: Material, ttl_secs: Option<u64>) -> Mate
     if material.expires_at.is_none()
         && let Some(ttl) = ttl_secs
     {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        material.expires_at = Some(now.saturating_add(ttl));
+        material.expires_at = Some(now_secs().saturating_add(ttl));
     }
     material
 }
@@ -189,7 +204,7 @@ impl FileConfig {
     fn shape(&self) -> TextShape<'_> {
         TextShape {
             fields: &self.fields,
-            expires: self.expires.as_deref(),
+            expires: self.expires.as_deref().map(ExpiryAt::Path),
             declared: self.yields,
         }
     }
@@ -253,7 +268,7 @@ impl ExecConfig {
     fn shape(&self) -> TextShape<'_> {
         TextShape {
             fields: &self.fields,
-            expires: self.expires.as_deref(),
+            expires: self.expires.as_deref().map(ExpiryAt::Path),
             declared: self.yields,
         }
     }
@@ -509,10 +524,30 @@ pub fn material_from_text(text: &str, shape: TextShape<'_>) -> anyhow::Result<Ma
         };
         out.insert(field.clone(), s);
     }
-    let expires_at = expires
-        .and_then(|key| json_path(&doc, key))
-        .map(parse_expiry)
-        .transpose()?;
+    let expires_at = match expires {
+        None => None,
+        Some(ExpiryAt::Path(key)) => json_path(&doc, key).map(parse_expiry).transpose()?,
+        Some(ExpiryAt::JwtExp(key)) => {
+            let token = json_path(&doc, key).and_then(serde_json::Value::as_str);
+            match token
+                .ok_or(NoJwtExp::NotAString)
+                .and_then(|t| jwt_exp(t, now_secs()))
+            {
+                Ok(at) => Some(at),
+                // A snapshot rather than a failure: the token is still the
+                // credential, it just says nothing usable about when it
+                // ends (R-D11). The reason names no byte of the token.
+                Err(reason) => {
+                    tracing::warn!(
+                        field = key,
+                        %reason,
+                        "the source's JWT gives no usable `exp`, so its material has no expiry"
+                    );
+                    None
+                }
+            }
+        }
+    };
     Ok(Material {
         fields: out,
         expires_at,
@@ -548,9 +583,7 @@ fn json_path<'a>(doc: &'a serde_json::Value, key: &str) -> Option<&'a serde_json
 /// (AWS's `Credentials` rather than `Credentials.Expiration`) holds the
 /// source's material (I7). It names the JSON type instead.
 pub fn parse_expiry(v: &serde_json::Value) -> anyhow::Result<u64> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = now_secs();
     match v {
         serde_json::Value::Number(n) => {
             let secs = n.as_u64().ok_or_else(|| {
@@ -576,6 +609,118 @@ pub fn parse_expiry(v: &serde_json::Value) -> anyhow::Result<u64> {
     }
 }
 
+/// Seconds since the Unix epoch, 0 for a clock before it.
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The largest JWT payload [`jwt_exp`] decodes, in bytes: an id_token's
+/// claims are well under a kilobyte.
+pub const MAX_JWT_PAYLOAD: usize = 16 * 1024;
+
+/// How far ahead a JWT's `exp` may be, in seconds: a year. Anything later is
+/// not a short-lived token's expiry, and believing it would keep material
+/// forever.
+pub const MAX_JWT_LIFETIME: u64 = 365 * 24 * 60 * 60;
+
+/// Why a JWT gave no expiry (R-D11). Carries no byte of the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoJwtExp {
+    /// The named field is absent, or not a string.
+    NotAString,
+    /// Not three `.`-separated segments: opaque, or encrypted (JWE).
+    NotAJwt,
+    /// The payload is over [`MAX_JWT_PAYLOAD`].
+    TooLarge,
+    /// The payload is not base64url.
+    NotBase64,
+    /// The payload is not a JSON object.
+    NotJson,
+    /// The claims have no `exp`.
+    NoExp,
+    /// `exp` is not a non-negative whole number of seconds.
+    NotAnInteger,
+    /// `exp` is not after now.
+    Past,
+    /// `exp` is more than [`MAX_JWT_LIFETIME`] from now.
+    TooFar,
+}
+
+impl std::fmt::Display for NoJwtExp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAString => "the field is missing or not a string",
+            Self::NotAJwt => "it is not a JWT (three dot-separated segments)",
+            Self::TooLarge => "its payload is over 16 KiB",
+            Self::NotBase64 => "its payload is not base64url",
+            Self::NotJson => "its payload is not a JSON object",
+            Self::NoExp => "its claims have no `exp`",
+            Self::NotAnInteger => "its `exp` is not a whole number of seconds",
+            Self::Past => "its `exp` has passed",
+            Self::TooFar => "its `exp` is more than a year away",
+        })
+    }
+}
+
+/// A JWT's `exp` claim: the absolute expiry, Unix seconds (R-D11).
+///
+/// Parsed and **never verified**: the signature is not checked, because the
+/// claim only says when to fetch again, never whom to trust. A token that
+/// lied about its `exp` would only make heph ask its issuer sooner or later.
+/// Anything unusable is an `Err`, which leaves the material without an
+/// expiry, never fails the acquire.
+pub fn jwt_exp(token: &str, now: u64) -> Result<u64, NoJwtExp> {
+    use base64::Engine as _;
+    /// base64url, padded or not: RFC 7515 says unpadded, and a lenient
+    /// reader costs nothing.
+    const B64URL: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+    );
+    let mut segments = token.split('.');
+    let (Some(_header), Some(payload), Some(_signature), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return Err(NoJwtExp::NotAJwt);
+    };
+    // Before decoding, so an oversized segment is never allocated for.
+    if payload.len() > MAX_JWT_PAYLOAD.div_ceil(3).saturating_mul(4) {
+        return Err(NoJwtExp::TooLarge);
+    }
+    // Each decoder's own error is dropped: base64's names the offending
+    // byte, which is the token's.
+    let bytes = B64URL
+        .decode(payload)
+        .map_err(|_quotes_the_token| NoJwtExp::NotBase64)?;
+    if bytes.len() > MAX_JWT_PAYLOAD {
+        return Err(NoJwtExp::TooLarge);
+    }
+    // An object, not a derived struct: serde would read `[exp]` as one.
+    let claims: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_quotes_the_token| NoJwtExp::NotJson)?;
+    let exp = claims
+        .as_object()
+        .ok_or(NoJwtExp::NotJson)?
+        .get("exp")
+        .filter(|v| !v.is_null())
+        .ok_or(NoJwtExp::NoExp)?
+        .as_u64()
+        .ok_or(NoJwtExp::NotAnInteger)?;
+    if exp <= now {
+        return Err(NoJwtExp::Past);
+    }
+    match now.checked_add(MAX_JWT_LIFETIME) {
+        Some(limit) if exp <= limit => Ok(exp),
+        _ => Err(NoJwtExp::TooFar),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,7 +743,7 @@ mod tests {
     fn shape<'a>(fields: &'a FieldMap, expires: Option<&'a str>) -> TextShape<'a> {
         TextShape {
             fields,
-            expires,
+            expires: expires.map(ExpiryAt::Path),
             declared: None,
         }
     }
@@ -813,6 +958,277 @@ mod tests {
                 "{err}"
             );
             assert!(!err.contains("s3cr3t"), "the error quoted material: {err}");
+        }
+    }
+
+    fn b64(s: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s)
+    }
+
+    /// A JWT carrying `claims`, its header and signature arbitrary: neither
+    /// is read.
+    fn jwt(claims: &str) -> String {
+        format!(
+            "{}.{}.sig",
+            b64(r#"{"alg":"RS256","typ":"JWT"}"#),
+            b64(claims)
+        )
+    }
+
+    /// R-D11: every token shape the `exp` reader meets, and what it makes of
+    /// each. Anything but a usable `exp` is "no expiry", never an error that
+    /// fails the acquire, and the reason names no byte of the token.
+    #[test]
+    fn actions_id_token_exp_table() {
+        use base64::Engine as _;
+        const NOW: u64 = 1_700_000_000;
+        let exp = |e: &str| jwt(&format!(r#"{{"sub":"repo:o/r","exp":{e}}}"#));
+        let in_an_hour = NOW + 3600;
+        let padded = format!(
+            "{}.{}.sig",
+            b64("{}"),
+            // 19 bytes, so the encoding ends in `==`.
+            base64::engine::general_purpose::URL_SAFE.encode(format!(r#"{{"exp": {in_an_hour}}}"#))
+        );
+        assert!(padded.contains('='), "the case must carry padding");
+        let over = format!(
+            r#"{{"exp":{in_an_hour},"pad":"{}"}}"#,
+            "x".repeat(MAX_JWT_PAYLOAD)
+        );
+        let table: Vec<(&str, String, Result<u64, NoJwtExp>)> = vec![
+            (
+                "an exp in an hour",
+                exp(&in_an_hour.to_string()),
+                Ok(in_an_hour),
+            ),
+            (
+                "an unverified signature is accepted",
+                format!(
+                    "{}.{}.AAAA-forged",
+                    b64("{}"),
+                    b64(&format!(r#"{{"exp":{in_an_hour}}}"#))
+                ),
+                Ok(in_an_hour),
+            ),
+            (
+                "an empty signature is accepted",
+                format!(
+                    "{}.{}.",
+                    b64("{}"),
+                    b64(&format!(r#"{{"exp":{in_an_hour}}}"#))
+                ),
+                Ok(in_an_hour),
+            ),
+            ("padded base64url", padded, Ok(in_an_hour)),
+            (
+                "exactly a year away",
+                exp(&(NOW + MAX_JWT_LIFETIME).to_string()),
+                Ok(NOW + MAX_JWT_LIFETIME),
+            ),
+            (
+                "opaque, not a JWT",
+                "ghs_0paqueT0ken".to_string(),
+                Err(NoJwtExp::NotAJwt),
+            ),
+            ("empty", String::new(), Err(NoJwtExp::NotAJwt)),
+            (
+                "two segments",
+                format!("{}.{}", b64("{}"), b64(r#"{"exp":1}"#)),
+                Err(NoJwtExp::NotAJwt),
+            ),
+            (
+                "five segments (an encrypted JWE)",
+                "a.b.c.d.e".to_string(),
+                Err(NoJwtExp::NotAJwt),
+            ),
+            (
+                "a non-base64 payload",
+                "h.!!not*base64!!.s".to_string(),
+                Err(NoJwtExp::NotBase64),
+            ),
+            (
+                "standard, not url-safe, base64",
+                "h.+/+/.s".to_string(),
+                Err(NoJwtExp::NotBase64),
+            ),
+            (
+                "a payload that is not JSON",
+                format!("h.{}.s", b64("not json")),
+                Err(NoJwtExp::NotJson),
+            ),
+            (
+                "a payload that is an array",
+                format!("h.{}.s", b64(&format!("[{in_an_hour}]"))),
+                Err(NoJwtExp::NotJson),
+            ),
+            (
+                "missing exp",
+                jwt(r#"{"sub":"repo:o/r"}"#),
+                Err(NoJwtExp::NoExp),
+            ),
+            ("a null exp", exp("null"), Err(NoJwtExp::NoExp)),
+            (
+                "a float exp",
+                exp(&format!("{in_an_hour}.5")),
+                Err(NoJwtExp::NotAnInteger),
+            ),
+            (
+                "a float exp with no fraction",
+                exp(&format!("{in_an_hour}.0")),
+                Err(NoJwtExp::NotAnInteger),
+            ),
+            (
+                "a string exp",
+                exp(&format!("\"{in_an_hour}\"")),
+                Err(NoJwtExp::NotAnInteger),
+            ),
+            ("a negative exp", exp("-1"), Err(NoJwtExp::NotAnInteger)),
+            (
+                "an exp past u64",
+                exp("18446744073709551616"),
+                Err(NoJwtExp::NotAnInteger),
+            ),
+            (
+                "an exp in the past",
+                exp(&(NOW - 1).to_string()),
+                Err(NoJwtExp::Past),
+            ),
+            (
+                "an exp of exactly now",
+                exp(&NOW.to_string()),
+                Err(NoJwtExp::Past),
+            ),
+            ("an exp of zero", exp("0"), Err(NoJwtExp::Past)),
+            (
+                "a year and a second away",
+                exp(&(NOW + MAX_JWT_LIFETIME + 1).to_string()),
+                Err(NoJwtExp::TooFar),
+            ),
+            (
+                "an exp of ~u64::MAX",
+                exp(&u64::MAX.to_string()),
+                Err(NoJwtExp::TooFar),
+            ),
+            ("a payload over 16 KiB", jwt(&over), Err(NoJwtExp::TooLarge)),
+            (
+                "an oversized segment, refused before decoding",
+                format!("h.{}.s", "!".repeat(MAX_JWT_PAYLOAD * 2)),
+                Err(NoJwtExp::TooLarge),
+            ),
+        ];
+        for (what, token, want) in table {
+            assert_eq!(jwt_exp(&token, NOW), want, "{what}");
+        }
+        // A clock so late that `now + a year` overflows: `checked_add`, and
+        // no expiry rather than a wrapped one.
+        assert_eq!(
+            jwt_exp(&exp(&u64::MAX.to_string()), u64::MAX - 1),
+            Err(NoJwtExp::TooFar)
+        );
+    }
+
+    /// The JWT form read off a source's JSON: a usable `exp` is the expiry;
+    /// anything else, a missing field included, is material with no expiry,
+    /// never a failed acquire.
+    #[test]
+    fn a_jwt_exp_field_is_the_expiry_or_none() {
+        let fields = paths(&[("id_token", "value")]);
+        let shape = TextShape {
+            fields: &fields,
+            expires: Some(ExpiryAt::JwtExp("value")),
+            declared: Some(MaterialKind::IdToken),
+        };
+        let at = now_secs() + 600;
+        let token = jwt(&format!(r#"{{"exp":{at}}}"#));
+        let m = material_from_text(&format!(r#"{{"value":"{token}"}}"#), shape).expect("jwt");
+        assert_eq!(m.expires_at, Some(at));
+        assert_eq!(m.fields.get("id_token"), Some(&token));
+
+        for body in [
+            r#"{"value":"opaque"}"#.to_string(),
+            format!(r#"{{"value":"{}"}}"#, jwt(r#"{"sub":"x"}"#)),
+        ] {
+            let m = material_from_text(&body, shape).expect("still material");
+            assert_eq!(m.expires_at, None, "{body}");
+            assert!(m.fields.contains_key("id_token"));
+        }
+        // The JWT under another key than the token's own.
+        let other = TextShape {
+            expires: Some(ExpiryAt::JwtExp("meta.jwt")),
+            ..shape
+        };
+        let m = material_from_text(
+            &format!(r#"{{"value":"t","meta":{{"jwt":"{token}"}}}}"#),
+            other,
+        )
+        .expect("nested");
+        assert_eq!(m.expires_at, Some(at));
+        let m = material_from_text(r#"{"value":"t","meta":{"jwt":7}}"#, other).expect("not a str");
+        assert_eq!(m.expires_at, None);
+    }
+
+    /// R-D11's scope: only the `http` source reads a JWT's `exp`. An `exec`
+    /// printing an id_token with a perfectly good `exp` gains no expiry from
+    /// it, and `{"jwt_exp": …}` on any other text source is refused at the
+    /// declaration rather than quietly ignored.
+    #[test]
+    fn an_exec_id_token_is_not_parsed_for_exp() {
+        use hcore::htvalue::Value;
+        let s = |v: &str| Value::String(v.to_string());
+        let map = |pairs: &[(&str, Value)]| {
+            Value::Map(
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), v.clone()))
+                    .collect(),
+            )
+        };
+        let token = jwt(&format!(r#"{{"exp":{}}}"#, now_secs() + 600));
+
+        // Raw stdout, declared an id_token.
+        let decl = super::super::source::SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", Value::List(vec![s("mint")])),
+            ("yields", s("id_token")),
+        ]))
+        .expect("parse");
+        let cfg: ExecConfig = config("exec", &decl.config().expect("config")).expect("cfg");
+        let m = material_from_text(&token, cfg.shape()).expect("raw");
+        assert_eq!(m.fields.get("id_token"), Some(&token));
+        assert_eq!(m.expires_at, None, "an exec id_token gained an expiry");
+
+        // JSON stdout with a field map: still no implicit expiry.
+        let decl = super::super::source::SourceDecl::parse(&map(&[
+            ("kind", s("exec")),
+            ("run", Value::List(vec![s("mint")])),
+            ("fields", map(&[("id_token", s("value"))])),
+            ("yields", s("id_token")),
+        ]))
+        .expect("parse");
+        let cfg: ExecConfig = config("exec", &decl.config().expect("config")).expect("cfg");
+        let m =
+            material_from_text(&format!(r#"{{"value":"{token}"}}"#), cfg.shape()).expect("json");
+        assert_eq!(m.expires_at, None, "an exec id_token gained an expiry");
+
+        // The JWT form is refused on every text source but `http`.
+        let jwt_exp = map(&[("jwt_exp", s("value"))]);
+        for (kind, own) in [
+            ("exec", ("run", Value::List(vec![s("mint")]))),
+            ("file", ("path", s("/tok.json"))),
+            ("socket", ("path", s("/run/tok.sock"))),
+        ] {
+            let err = super::super::source::SourceDecl::parse(&map(&[
+                ("kind", s(kind)),
+                own,
+                ("fields", map(&[("id_token", s("value"))])),
+                ("expires", jwt_exp.clone()),
+            ]))
+            .expect_err(kind);
+            assert!(
+                format!("{err:#}").contains("is the `http` source's alone"),
+                "{kind}: {err:#}"
+            );
         }
     }
 }

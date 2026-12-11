@@ -717,6 +717,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "core",
  "enclose",
@@ -1790,6 +1791,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "attach",
+ "base64 0.22.1",
  "buffa",
  "builtins",
  "core",
