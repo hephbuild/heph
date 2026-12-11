@@ -124,6 +124,13 @@ fn env_var<'e>(env: &'e [(String, String)], name: &str) -> Option<&'e str> {
         .find_map(|(k, v)| (k == name).then_some(v.as_str()))
 }
 
+/// The store for one cache, as [`GcsBackend::open`] builds it. Synchronous:
+/// nothing here touches the network, so no credential is read until the first
+/// operation.
+pub fn build(req: &OpenRequest, ctx: Arc<dyn BackendContext>) -> anyhow::Result<ObjStoreBackend> {
+    open_gcs(ctx, req).map(|(backend, _)| backend)
+}
+
 /// The store for one cache, and the command that renews its credential when
 /// that is a gcloud login. Synchronous: nothing here touches the network, so
 /// the first request surfaces a refused credential.
