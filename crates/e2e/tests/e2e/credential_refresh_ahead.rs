@@ -602,6 +602,15 @@ fn timing() -> Timing {
 /// `.heph/auth/<addr>/` as a directory at the same path, not a copy and not
 /// a bind mount of the one file.
 async fn assert_rename_seen(ws: &Workspace, runner: Option<&str>) -> anyhow::Result<()> {
+    assert_rename_seen_after(ws, runner, &[]).await
+}
+
+/// [`assert_rename_seen`], the consumer running `guard` (bash) first.
+async fn assert_rename_seen_after(
+    ws: &Workspace,
+    runner: Option<&str>,
+    guard: &[&str],
+) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let counter = dir.path().join("runs");
     write_credential(ws, &counting_source(&counter, None), Some("20s"), FILE);
@@ -609,7 +618,8 @@ async fn assert_rename_seen(ws: &Workspace, runner: Option<&str>) -> anyhow::Res
         || "cache = False,".to_string(),
         |r| format!("cache = False, runner = {r:?},"),
     );
-    write_consumer(ws, WAIT_FOR_A_NEW_TOKEN, &extra);
+    let lines: Vec<&str> = guard.iter().chain(WAIT_FOR_A_NEW_TOKEN).copied().collect();
+    write_consumer(ws, &lines, &extra);
     let rs = ws.engine.new_state();
     let out = output_in(&ws.engine, rs, USE).await?;
     assert_eq!(
@@ -619,11 +629,11 @@ async fn assert_rename_seen(ws: &Workspace, runner: Option<&str>) -> anyhow::Res
     Ok(())
 }
 
-/// O-R3: the rename is seen locally and through a `wrap` runner (an argv
-/// prefix and env over a local process). The `oci` and devenv runners are
-/// not checked here: the `oci` runner needs a daemon and its own plugin
-/// parts (which clash with the harness's `oci` presenter plugin), devenv
-/// an opt-in environment.
+/// O-R3: the rename is seen locally, through a `wrap` runner (an argv
+/// prefix and env over a local process) and through the `oci` runner (a
+/// container that bind-mounts heph's home; skipped where no docker daemon
+/// answers, as the `oci_runner` suite is). The devenv runners are not
+/// checked here: they need an opt-in environment.
 #[tokio::test]
 async fn a_rename_is_seen_through_each_runner() -> anyhow::Result<()> {
     assert_rename_seen(&workspace(), None).await?;
@@ -638,6 +648,96 @@ JSON""")
 "#,
     );
     assert_rename_seen(&ws, Some("//xr:runner")).await?;
+
+    if !super::oci_runner::docker_ready() {
+        eprintln!("skipping the oci row: no docker daemon is answering on this host");
+        return Ok(());
+    }
+    if !super::oci_runner::build_marker_image() {
+        eprintln!("skipping the oci row: could not build the fixture image");
+        return Ok(());
+    }
+    let ws = Workspace::with_refresh_timing_and(
+        timing(),
+        common::Extras {
+            oci_runner: true,
+            ..Default::default()
+        },
+    );
+    ws.write_build_file(
+        "xo",
+        &format!(
+            r#"target(name = "runner", driver = "oci.runner", image = "{}")
+"#,
+            super::oci_runner::MARKER_IMAGE
+        ),
+    );
+    // The marker exists only inside the image: a consumer that quietly ran
+    // on the host fails here rather than passing.
+    assert_rename_seen_after(
+        &ws,
+        Some("//xo:runner"),
+        &["test -f /etc/heph-e2e-marker || { echo 'not in the container' >&2; exit 9; }"],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Under FUSE (the fake form: the engine maps build sandboxes through
+/// lower and upper roots, nothing mounted), the presented file is still
+/// rewritten where the target reads it, and it is the plain sandbox's
+/// `.heph/auth`, never the overlay: `$TOK_FILE` is under neither root and
+/// nothing is written to the upper one.
+#[tokio::test]
+async fn token_env_file_is_refreshed_under_fuse() -> anyhow::Result<()> {
+    let fake = tempfile::tempdir()?;
+    let (lower, upper) = (fake.path().join("lower"), fake.path().join("upper"));
+    std::fs::create_dir_all(&upper)?;
+    let ws = Workspace::with_refresh_timing_and(
+        timing(),
+        common::Extras {
+            fake_fuse_dirs: Some((lower.clone(), upper.clone())),
+            ..Default::default()
+        },
+    );
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let seen = dir.path().join("tok_file");
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    let record = format!(
+        r#"printf '%s' "$TOK_FILE" > {:?}"#,
+        seen.display().to_string()
+    );
+    let lines: Vec<&str> = std::iter::once(record.as_str())
+        .chain(WAIT_FOR_A_NEW_TOKEN.iter().copied())
+        .collect();
+    write_consumer(&ws, &lines, "cache = False,");
+    let out = output_in(&ws.engine, ws.engine.new_state(), USE).await?;
+    assert_eq!(out, "t1 t2", "the target sees the file rewritten");
+
+    let tok_file = std::path::PathBuf::from(std::fs::read_to_string(&seen)?);
+    assert!(
+        tok_file.starts_with(ws.engine.home.join("sandbox")),
+        "$TOK_FILE is in the plain sandbox: {}",
+        tok_file.display()
+    );
+    for root in [&lower, &upper] {
+        assert!(
+            !tok_file.starts_with(root),
+            "$TOK_FILE is not under {}: {}",
+            root.display(),
+            tok_file.display()
+        );
+    }
+    let written: Vec<_> = std::fs::read_dir(&upper)?.collect::<Result<_, _>>()?;
+    assert!(
+        written.is_empty(),
+        "nothing is written to the upper root: {:?}",
+        written
+            .iter()
+            .map(std::fs::DirEntry::path)
+            .collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -733,9 +833,28 @@ printf '{{"credential":{{"access_token":"ya29.t%s"}}}}' "$n"
 /// How many consumers a storm test runs at once.
 const STORM: usize = 50;
 
+/// A [`workspace`] that runs all [`STORM`] consumers at once on any host.
+/// `cpu: 0` is granted at once, but each run of a managed driver also takes
+/// a `sandbox` slot, [`SANDBOXES_PER_CPU`] per CPU of the engine's
+/// parallelism: on a 4-CPU runner that is 16, and the consumers would start
+/// in waves 8 s apart, the third after the first token stopped being usable
+/// (its expiry less the skew margin, 10 s in). Such a consumer fetches anew
+/// rather than holding the token the storm is about.
+///
+/// [`SANDBOXES_PER_CPU`]: heph::engine::resource_pool::SANDBOXES_PER_CPU
+fn storm_workspace() -> Workspace {
+    let per_cpu = usize::try_from(heph::engine::resource_pool::SANDBOXES_PER_CPU).expect("small");
+    Workspace::with_refresh_timing_and(
+        timing(),
+        common::Extras {
+            parallelism: Some(STORM.div_ceil(per_cpu)),
+            ..Default::default()
+        },
+    )
+}
+
 /// `//app:u0` … `//app:u{STORM-1}`, each holding `//auth:c` as [`FILE`] and
-/// running `lines`. `cpu: 0` is granted at once, so every consumer runs at
-/// the same time whatever `-j` is.
+/// running `lines`, in a [`storm_workspace`].
 fn write_storm(ws: &Workspace, lines: &[&str]) {
     let run = lines
         .iter()
@@ -769,7 +888,7 @@ async fn run_storm(engine: &Arc<Engine>) -> anyhow::Result<JsonRun> {
 async fn n_consumers_one_cli_at_the_refresh_point() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let counter = dir.path().join("runs");
-    let ws = workspace();
+    let ws = storm_workspace();
     write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
     // Until the file holds anything but the first token; a consumer that
     // starts after the refresh is done at once.
@@ -820,7 +939,7 @@ async fn a_failing_source_runs_once_for_n_consumers() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let counter = dir.path().join("runs");
     let marker = dir.path().join("failed");
-    let ws = workspace();
+    let ws = storm_workspace();
     write_credential(
         &ws,
         &counting_source(&counter, Some((2, &marker))),
@@ -830,6 +949,21 @@ async fn a_failing_source_runs_once_for_n_consumers() -> anyhow::Result<()> {
     // Past every consumer's refresh point, and several floors more.
     write_storm(&ws, &["sleep 8", "echo hi > o.txt"]);
     let run = run_storm(&ws.engine).await?;
+    // Before the run's own result: a consumer that started once the first
+    // token was no longer usable fails on a fetch of its own, which says
+    // nothing about the refresh this test is about.
+    let armed = run
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(&e.kind, BuildEventKind::CredentialRefresh(d)
+                if matches!(d.outcome, RefreshOutcome::Armed { .. }))
+        })
+        .count();
+    assert_eq!(
+        armed, STORM,
+        "every consumer started holding the first token"
+    );
     if let Err(e) = &run.res {
         anyhow::bail!("{e:#}");
     }

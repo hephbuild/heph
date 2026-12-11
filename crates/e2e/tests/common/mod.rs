@@ -253,6 +253,29 @@ pub async fn run_drain_events(
     (res, events)
 }
 
+/// What a [`Workspace::with_refresh_timing_and`] adds to the usual engine.
+#[derive(Debug, Default)]
+pub struct Extras {
+    /// The `oci.runner` driver and the `oci` exec runner, in the `oci`
+    /// plugin beside its presenters.
+    pub oci_runner: bool,
+    /// Build sandbox paths mapped through these FUSE lower and upper roots
+    /// (`Engine::set_fake_fuse_dirs`): path arithmetic only, nothing mounted.
+    pub fake_fuse_dirs: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// The engine's parallelism instead of the host's CPUs: what sizes the
+    /// `cpu` pool, and through it the `sandbox` pool, so a test that needs
+    /// a number of targets running at once gets it on any runner.
+    pub parallelism: Option<usize>,
+}
+
+impl Extras {
+    /// Whether these add nothing [`reopen`](Workspace::reopen) could not
+    /// rebuild: it keeps the parallelism.
+    fn is_empty(&self) -> bool {
+        !self.oci_runner && self.fake_fuse_dirs.is_none()
+    }
+}
+
 pub struct Workspace {
     inner: htestkit::Workspace,
     /// The configuration [`reopen`](Workspace::reopen) must reproduce. `None`
@@ -317,7 +340,16 @@ impl Workspace {
     /// [`new`](Self::new) whose refresh-ahead timers run with `timing` (a
     /// shorter floor and slice); [`reopen`](Self::reopen) keeps it.
     pub fn with_refresh_timing(timing: heph::engine::credential_refresh::Timing) -> Self {
-        Self::build_with(None, false, Vec::new(), Some(timing))
+        Self::build_with(None, false, Vec::new(), Some(timing), Extras::default())
+    }
+
+    /// [`with_refresh_timing`](Self::with_refresh_timing) plus `extras`. Such
+    /// a workspace cannot be [`reopen`](Self::reopen)ed.
+    pub fn with_refresh_timing_and(
+        timing: heph::engine::credential_refresh::Timing,
+        extras: Extras,
+    ) -> Self {
+        Self::build_with(None, false, Vec::new(), Some(timing), extras)
     }
 
     fn build(
@@ -325,7 +357,13 @@ impl Workspace {
         keep_failed_sandboxes: bool,
         remote_caches: Vec<heph::engine::RemoteCacheDef>,
     ) -> Self {
-        Self::build_with(p, keep_failed_sandboxes, remote_caches, None)
+        Self::build_with(
+            p,
+            keep_failed_sandboxes,
+            remote_caches,
+            None,
+            Extras::default(),
+        )
     }
 
     fn build_with(
@@ -333,7 +371,15 @@ impl Workspace {
         keep_failed_sandboxes: bool,
         remote_caches: Vec<heph::engine::RemoteCacheDef>,
         refresh_timing: Option<heph::engine::credential_refresh::Timing>,
+        extras: Extras,
     ) -> Self {
+        let reopenable = extras.is_empty();
+        let Extras {
+            oci_runner,
+            fake_fuse_dirs,
+            parallelism,
+        } = extras;
+        let p = p.or(parallelism);
         let builder = WorkspaceBuilder::new()
             .expect("workspace tempdir")
             .with_remote_caches(remote_caches.clone())
@@ -346,10 +392,29 @@ impl Workspace {
             PRESENTER_PLUGINS
                 .into_iter()
                 .fold(builder, |b, (name, presenters, functions)| {
-                    b.with_plugin(name, move |_| {
-                        presenter_plugin_parts(name, presenters, functions)
+                    b.with_plugin(name, move |init| {
+                        let mut parts = presenter_plugin_parts(name, presenters, functions)?;
+                        // The runner is what the oci cdylib hands the host
+                        // through `NamedRunner`; in process it joins the
+                        // plugin's presenters, one plugin named `oci`.
+                        if oci_runner && name == "oci" {
+                            parts = parts.with_managed_driver(Box::new(
+                                hplugin_oci::pluginoci::runner::Driver::new(
+                                    init.home.to_path_buf(),
+                                ),
+                            ));
+                            parts.runners.push(Arc::new(
+                                hplugin_oci::pluginoci::exec_runner::OciRunner::new(),
+                            ));
+                        }
+                        Ok(parts)
                     })
                 });
+        let builder = if let Some((lower, upper)) = fake_fuse_dirs {
+            builder.with_engine(move |e| e.set_fake_fuse_dirs(lower, upper))
+        } else {
+            builder
+        };
         let builder = if let Some(p) = p {
             builder.with_parallelism(p)
         } else {
@@ -367,7 +432,7 @@ impl Workspace {
         };
         Self {
             inner: builder.build().expect("build workspace"),
-            reopen_with: Some(ReopenConfig {
+            reopen_with: reopenable.then_some(ReopenConfig {
                 parallelism: p,
                 fs_skip: Vec::new(),
                 keep_failed_sandboxes,
