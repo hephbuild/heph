@@ -680,7 +680,9 @@ fn a_backend_round_trips_through_the_seam() {
             let src = dir.path().join("src");
             std::fs::write(&src, bytes).expect("write src");
             b.put_from_file(key, &src).await.expect("put_from_file");
+            // Created first, as the host does: the backend only opens it.
             let dest = dir.path().join("dest");
+            std::fs::write(&dest, b"").expect("create dest");
             let got = b.get_to_file(key, &dest).await.expect("get_to_file");
             assert_eq!(got, Some(bytes.len() as u64), "{key}");
             assert!(std::fs::read(&dest).expect("read dest") == bytes, "{key}");

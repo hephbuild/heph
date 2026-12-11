@@ -114,7 +114,9 @@ async fn a_backend_round_trips() {
     let empty = dir.path().join("empty");
     std::fs::write(&empty, b"").expect("write");
     backend.put_from_file("t/empty", &empty).await.expect("put");
+    // Created first, as the host does: the backend only opens it.
     let got = dir.path().join("got-empty");
+    std::fs::write(&got, b"").expect("create dest");
     assert_eq!(
         backend.get_to_file("t/empty", &got).await.expect("get"),
         Some(0)
@@ -130,6 +132,7 @@ async fn a_backend_round_trips() {
     backend.put_from_file("t/big", &src).await.expect("put");
     assert!(fake.state().parts >= 2, "went up in parts");
     let got = dir.path().join("got-big");
+    std::fs::write(&got, b"").expect("create dest");
     assert_eq!(
         backend.get_to_file("t/big", &got).await.expect("get"),
         Some(big.len() as u64)

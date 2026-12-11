@@ -384,3 +384,65 @@ impl StableBackendContext for HostBackendContext {
         dynify(stabby::boxed::Box::new(fut))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::StableBackendContextDyn as _;
+    use hplugin::credential::Material;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    /// Tells `dropped` when the fetch holding it is gone.
+    struct Guard(Arc<Notify>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    /// A credential that never arrives.
+    struct Pending {
+        started: Arc<Notify>,
+        dropped: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl BackendContext for Pending {
+        async fn material(&self) -> anyhow::Result<Material> {
+            let _guard = Guard(Arc::clone(&self.dropped));
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// The plugin dropping its material request (its own call was dropped)
+    /// stops the fetch the host spawned for it, rather than leaving it
+    /// running on the host's runtime.
+    #[test]
+    fn a_dropped_material_request_stops_the_hosts_fetch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (started, dropped) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let ctx: Arc<dyn BackendContext> = Arc::new(Pending {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+        let slot = Arc::new(CtxSlot(Mutex::new(Some(ctx))));
+        let handle = HostBackendContext::wrap(slot, Some(rt.handle().clone()));
+        rt.block_on(async {
+            tokio::select! {
+                _ = handle.invoke(CONTEXT_MATERIAL, SVec::new()) => {
+                    panic!("a pending credential answered");
+                }
+                () = started.notified() => {}
+            }
+            tokio::time::timeout(Duration::from_secs(10), dropped.notified())
+                .await
+                .expect("the host's fetch outlived the request that wanted it");
+        });
+    }
+}

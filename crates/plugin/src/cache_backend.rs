@@ -123,7 +123,9 @@ pub trait CacheBackend: Send + Sync {
     /// Write the object at `key` to `dest`, which the host owns: the bytes
     /// written, or `None` when there is no such object.
     ///
-    /// `dest` is absolute. Write bytes to it as they arrive, not all at the
+    /// `dest` is absolute, and the host has created it empty: open it, never
+    /// create it, so a call the host abandoned cannot recreate a file the
+    /// host already removed. Write bytes to it as they arrive, not all at the
     /// end: the host fails a transfer whose file stops growing for a minute.
     /// The count returned must be `dest`'s length, or the host refuses it.
     async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>>;

@@ -389,3 +389,227 @@ fn retry_config_widens_budget_within_token_lifetime() {
     // ...but under the ~1h GCS bearer lifetime.
     assert!(r.retry_timeout < Duration::from_secs(60 * 60));
 }
+
+/// How [`Hooked`] misbehaves.
+#[derive(Debug, Clone)]
+enum Hook {
+    /// A read's body arrives `chunk` bytes at a time, and each chunk only
+    /// once the one before it is in `dest`: the reader the host's stall
+    /// watchdog needs, which sees nothing but `dest` growing.
+    Trickle {
+        chunk: usize,
+        dest: std::path::PathBuf,
+    },
+    /// Every write request hangs: a single put and a multipart upload alike.
+    HangWrites,
+}
+
+/// An in-memory store with a [`Hook`].
+#[derive(Debug)]
+struct Hooked {
+    inner: object_store::memory::InMemory,
+    hook: Hook,
+}
+
+impl std::fmt::Display for Hooked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hooked")
+    }
+}
+
+/// How long [`Hook::Trickle`] waits for a chunk to reach the file.
+const TRICKLE_WAIT: Duration = Duration::from_secs(5);
+
+#[async_trait::async_trait]
+impl ObjectStore for Hooked {
+    async fn put_opts(
+        &self,
+        location: &ObjPath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if matches!(self.hook, Hook::HangWrites) {
+            return futures::future::pending().await;
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjPath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        if matches!(self.hook, Hook::HangWrites) {
+            return futures::future::pending().await;
+        }
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &ObjPath,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        use futures::StreamExt as _;
+
+        let mut res = self.inner.get_opts(location, opts).await?;
+        let Hook::Trickle { chunk, dest } = &self.hook else {
+            return Ok(res);
+        };
+        let (chunk, dest) = (*chunk, dest.clone());
+        let whole = std::mem::replace(
+            &mut res.payload,
+            object_store::GetResultPayload::Stream(futures::stream::empty().boxed()),
+        );
+        let object_store::GetResultPayload::Stream(body) = whole else {
+            return Err(object_store::Error::Generic {
+                store: "Hooked",
+                source: "an in-memory store answered with a file".into(),
+            });
+        };
+        let mut bytes = body
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|b| b.map(|b| b.to_vec()))
+            .collect::<object_store::Result<Vec<_>>>()?
+            .concat();
+        let chunks: Vec<Vec<u8>> = std::iter::from_fn(|| {
+            (!bytes.is_empty()).then(|| bytes.drain(..chunk.min(bytes.len())).collect())
+        })
+        .collect();
+        let stream = futures::stream::iter(chunks.into_iter().enumerate()).then(move |(i, c)| {
+            let dest = dest.clone();
+            async move {
+                // Each chunk waits for the bytes before it to be on disk.
+                let want = (i * chunk) as u64;
+                let start = tokio::time::Instant::now();
+                while std::fs::metadata(&dest).map_or(0, |m| m.len()) < want {
+                    if start.elapsed() > TRICKLE_WAIT {
+                        return Err(object_store::Error::Generic {
+                            store: "Hooked",
+                            source: format!("{want} bytes never reached the file").into(),
+                        });
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Ok(c.into())
+            }
+        });
+        res.payload = object_store::GetResultPayload::Stream(stream.boxed());
+        Ok(res)
+    }
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+        self.inner.delete_stream(locations)
+    }
+    fn list(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+fn hooked(hook: Hook) -> ObjStoreBackend {
+    ObjStoreBackend::over(
+        Arc::new(Hooked {
+            inner: object_store::memory::InMemory::new(),
+            hook,
+        }),
+        ObjPath::from("repo"),
+        None,
+    )
+}
+
+/// A slow but steady download reaches `dest` chunk by chunk, so the host's
+/// stall watchdog, which sees only the file grow, never takes it for a
+/// stalled one. Each chunk is held back until the one before it is on disk:
+/// a download that kept its chunks in a buffer until the buffer filled
+/// would never get the next one.
+#[tokio::test]
+async fn a_slow_download_reaches_the_file_chunk_by_chunk() {
+    const CHUNK: usize = 1024;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dest = dir.path().join("blob");
+    let backend = hooked(Hook::Trickle {
+        chunk: CHUNK,
+        dest: dest.clone(),
+    });
+    // Smaller than the largest write buffer, so a buffer sized to the blob
+    // holds every chunk.
+    let blob: Vec<u8> = (0..32 * CHUNK).map(|i| (i % 251) as u8).collect();
+    let src = dir.path().join("src");
+    std::fs::write(&src, &blob).expect("write src");
+    backend.put_from_file("k", &src).await.expect("put");
+    std::fs::write(&dest, b"").expect("create dest");
+    let got = backend.get_to_file("k", &dest).await.expect("get_to_file");
+    assert_eq!(got, Some(blob.len() as u64));
+    assert_eq!(std::fs::read(&dest).expect("read dest"), blob);
+}
+
+/// The host creates `dest` and removes it when it abandons a call; a call
+/// that runs on after that must not bring the file back.
+#[tokio::test]
+async fn a_download_never_creates_its_destination() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = ObjStoreBackend::over(
+        Arc::new(object_store::memory::InMemory::new()),
+        ObjPath::from("repo"),
+        None,
+    );
+    let src = dir.path().join("src");
+    std::fs::write(&src, b"blob bytes").expect("write src");
+    backend.put_from_file("k", &src).await.expect("put");
+    let removed = dir.path().join("removed.blob");
+    backend
+        .get_to_file("k", &removed)
+        .await
+        .expect_err("a removed destination fails the download");
+    assert!(!removed.exists(), "the download recreated its destination");
+}
+
+/// An upload whose store request never answers fails after
+/// [`BLOB_WRITE_STALL_TIMEOUT`], whichever step wedged: the final put of a
+/// small blob, or the multipart upload a large one goes through.
+#[tokio::test(start_paused = true)]
+async fn a_wedged_upload_fails_after_the_stall_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Under and over object_store's 10 MiB single-put capacity.
+    for len in [1024, (10 << 20) + 1] {
+        let backend = hooked(Hook::HangWrites);
+        let src = dir.path().join("src");
+        std::fs::write(&src, vec![7u8; len]).expect("write src");
+        let start = tokio::time::Instant::now();
+        let put = tokio::time::timeout(
+            BLOB_WRITE_STALL_TIMEOUT * 2,
+            backend.put_from_file("k", &src),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("a {len}-byte upload outlived its stall bound"));
+        let err = put.expect_err("a wedged upload fails");
+        assert!(
+            err.chain().any(|c| c.is::<tokio::time::error::Elapsed>()),
+            "{len} bytes: not the stall bound: {err:#}"
+        );
+        assert!(
+            start.elapsed() >= BLOB_WRITE_STALL_TIMEOUT,
+            "{len} bytes failed after {:?}",
+            start.elapsed()
+        );
+    }
+}

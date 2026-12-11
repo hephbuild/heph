@@ -910,7 +910,9 @@ async fn round_trip(backend: &dyn CacheBackend, fake: &FakeS3, dir: &Path) {
         .put_from_file("rev/zero", &empty)
         .await
         .expect("put 0-byte");
+    // Created first, as the host does: the backend only opens it.
     let dest = dir.join("zero.out");
+    std::fs::write(&dest, b"").expect("create dest");
     assert_eq!(
         backend
             .get_to_file("rev/zero", &dest)
@@ -934,6 +936,7 @@ async fn round_trip(backend: &dyn CacheBackend, fake: &FakeS3, dir: &Path) {
         fake.requests()
     );
     let dest = dir.join("big.out");
+    std::fs::write(&dest, b"").expect("create dest");
     assert_eq!(
         backend
             .get_to_file("rev/big", &dest)
