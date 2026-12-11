@@ -2902,24 +2902,39 @@ pub const AUTH_HELPER_SUBCOMMAND: &str = "__auth-helper";
 /// through a helper: the engine frame around the run holds this guard, so the
 /// socket closes and its file is unlinked when the run exits, is cancelled or
 /// is abandoned on a timeout (D26).
+///
+/// When the run's files are rewritten before expiry, it also owns the run's
+/// [`RunFiles`]: teardown takes their mutex, marks them closed and removes the
+/// directories while still holding it, so a rewrite lands wholly before the
+/// removal or not at all (R-I1, R-I4).
 pub struct CredentialTeardown {
     dirs: Vec<PathBuf>,
     socket: Option<crate::engine::credential_socket::HelperSocket>,
+    files: Option<Arc<RunFiles>>,
 }
 
 impl CredentialTeardown {
-    fn none() -> Self {
+    /// A run with no credentials: allocates nothing (R-I14).
+    pub(crate) fn none() -> Self {
         Self {
             dirs: Vec::new(),
             socket: None,
+            files: None,
         }
     }
 
-    fn at(dir: PathBuf) -> Self {
+    pub(crate) fn at(dir: PathBuf) -> Self {
         Self {
             dirs: vec![dir],
             socket: None,
+            files: None,
         }
+    }
+
+    /// The run's rewritable files, created on first use: a run with no
+    /// qualifying file has none (R-I14).
+    pub fn run_files(&mut self) -> &Arc<RunFiles> {
+        self.files.get_or_insert_with(Arc::default)
     }
 
     /// The run's helper socket, bound on first use: a run whose credentials
@@ -2968,9 +2983,190 @@ impl Drop for CredentialTeardown {
     fn drop(&mut self) {
         // The socket first: no request is answered once teardown begins.
         drop(self.socket.take());
+        // Then the files' mutex, held until the directories are gone: a
+        // rewrite holding it finishes first, and one that comes after sees
+        // `closed` and writes nothing (R-I4). The rewrite never creates a
+        // directory, so none comes back.
+        let mut files = self.files.as_ref().map(|f| f.state.lock());
+        if let Some(state) = files.as_deref_mut() {
+            state.closed = true;
+        }
         for dir in self.dirs.drain(..) {
             drop(std::fs::remove_dir_all(dir));
         }
+        drop(files);
+    }
+}
+
+/// Why a presented file stays the snapshot the run started with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotReason {
+    /// The rename over it was refused with `EBUSY`: a runner bind-mounted
+    /// this one file, so its reader holds the old inode (R-E3).
+    FilePinned,
+}
+
+/// One credential's part of a run's rewritable files: what re-rendering them
+/// needs (R-D9).
+#[derive(Default)]
+pub struct CredentialFiles {
+    /// The credential's address, as presented.
+    pub credential: String,
+    /// The sections it contributed to the consumer's merged documents, by
+    /// presenter component.
+    pub sections: Vec<(String, Vec<ConfigSection>)>,
+    /// The files its presentation wrote, by name.
+    pub files: BTreeMap<String, PathBuf>,
+}
+
+/// Names only: a section's entries hold material (a netrc password).
+impl std::fmt::Debug for CredentialFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialFiles")
+            .field("credential", &self.credential)
+            .field(
+                "sections",
+                &self.sections.iter().map(|(c, _)| c).collect::<Vec<_>>(),
+            )
+            .field("files", &self.files.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// What a [`RunFiles`] write did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FilesWritten {
+    /// Teardown came first: nothing was updated or written (R-I4).
+    Closed,
+    /// The files were renamed into place, one by one in path order (R-E2).
+    Written {
+        /// The files replaced.
+        replaced: Vec<PathBuf>,
+        /// Files this write found it cannot replace. Each is reported once
+        /// and never rewritten again.
+        snapshot_only: Vec<(PathBuf, SnapshotReason)>,
+    },
+}
+
+/// A run's presented files that are rewritten before their material expires,
+/// with what re-rendering them needs (R-D9).
+///
+/// One per run, shared by every qualifying credential of it, so that two
+/// credentials of one consumer refreshing together cannot lose each other's
+/// netrc or AWS-config section: the update, the merge and the write all
+/// happen under one `parking_lot` mutex, inside one blocking closure with no
+/// `.await` in it (R-I4). The run's [`CredentialTeardown`] takes the same
+/// mutex, sets `closed` and removes the directories before releasing it.
+#[derive(Default)]
+pub struct RunFiles {
+    state: parking_lot::Mutex<RunFilesState>,
+}
+
+#[derive(Default)]
+struct RunFilesState {
+    /// Set by teardown; nothing is written after.
+    closed: bool,
+    credentials: Vec<CredentialFiles>,
+    /// Files a rename was refused for: never rewritten again.
+    pinned: std::collections::BTreeSet<PathBuf>,
+    /// Called between a file's write and its rename.
+    #[cfg(test)]
+    before_rename: Option<BeforeRename>,
+}
+
+#[cfg(test)]
+type BeforeRename = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
+impl std::fmt::Debug for RunFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock();
+        f.debug_struct("RunFiles")
+            .field("closed", &state.closed)
+            .field("credentials", &state.credentials.len())
+            .field("pinned", &state.pinned)
+            .finish()
+    }
+}
+
+impl RunFiles {
+    /// Keep a credential's part, and return its index for later writes.
+    pub fn add(&self, files: CredentialFiles) -> usize {
+        let mut state = self.state.lock();
+        state.credentials.push(files);
+        state.credentials.len() - 1
+    }
+
+    /// [`write_blocking`](Self::write_blocking) on the blocking pool.
+    ///
+    /// Dropping the future does not stop a write already started: it runs
+    /// to its end under the mutex, so teardown still sees it whole or not
+    /// at all.
+    pub async fn write<F>(self: &Arc<Self>, update: F) -> anyhow::Result<FilesWritten>
+    where
+        F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>
+            + Send
+            + 'static,
+    {
+        let this = Arc::clone(self);
+        hcore::blocking::run(move || this.write_blocking(update)).await
+    }
+
+    /// Under the run's file mutex: unless teardown has closed the files,
+    /// let `update` change the kept parts and return the files to write,
+    /// then replace each in path order (R-I4, R-E2).
+    ///
+    /// A file a rename refused with `EBUSY` is reported once as
+    /// [`SnapshotReason::FilePinned`] and skipped from then on. Any other
+    /// failure stops the write with an error: the files already renamed
+    /// stay, the rest keep their old bytes.
+    pub fn write_blocking<F>(&self, update: F) -> anyhow::Result<FilesWritten>
+    where
+        F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>,
+    {
+        use crate::engine::credential_store::{Replaced, replace_private_file_with};
+        let mut state = self.state.lock();
+        if state.closed {
+            return Ok(FilesWritten::Closed);
+        }
+        let mut files = update(&mut state.credentials)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut replaced = Vec::with_capacity(files.len());
+        let mut snapshot_only = Vec::new();
+        for (path, body) in files {
+            if state.pinned.contains(&path) {
+                continue;
+            }
+            #[cfg(test)]
+            let hook = state.before_rename.clone();
+            let outcome = replace_private_file_with(&path, &body, |_p| {
+                #[cfg(test)]
+                if let Some(hook) = &hook {
+                    return hook(_p);
+                }
+                Ok(())
+            })?;
+            match outcome {
+                Replaced::Written => replaced.push(path),
+                Replaced::Pinned => {
+                    snapshot_only.push((path.clone(), SnapshotReason::FilePinned));
+                    state.pinned.insert(path);
+                }
+            }
+        }
+        Ok(FilesWritten::Written {
+            replaced,
+            snapshot_only,
+        })
+    }
+
+    /// Call `hook` between each file's write and its rename. It runs under
+    /// the mutex; its error stands for the rename's.
+    #[cfg(test)]
+    pub(crate) fn set_before_rename(
+        &self,
+        hook: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.state.lock().before_rename = Some(Arc::new(hook));
     }
 }
 
@@ -4342,3 +4538,7 @@ mod keys_golden;
 #[cfg(test)]
 #[path = "credential_kinds_tests.rs"]
 mod kinds_tests;
+
+#[cfg(test)]
+#[path = "credential_files_tests.rs"]
+mod files_tests;

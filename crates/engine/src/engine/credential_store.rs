@@ -413,6 +413,69 @@ pub fn write_private_file(path: &Path, body: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What [`replace_private_file`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replaced {
+    /// The new bytes are in place under the same name.
+    Written,
+    /// The rename was refused with `EBUSY`: the path is a mount point, as when
+    /// a runner bind-mounts this one file into its environment. Nothing
+    /// changed, and the reader keeps the inode it was given (R-E3).
+    Pinned,
+}
+
+/// Replace a presented file's bytes so that a reader sees either the old file
+/// or the new one, never a partial or a missing one (R-I4).
+///
+/// The new bytes go to a temporary sibling (`.<random>.tmp`, created at
+/// `0600` by `open(2)` itself), which is then renamed over `path`. Same
+/// directory, so the rename is atomic. Unlike [`write_private_file`], this
+/// never removes `path` first and never creates a directory: once the
+/// directory is gone (the run's teardown removed it), the write fails rather
+/// than bring it back.
+///
+/// A symlink at `path` is replaced, not written through. Any failure leaves
+/// the old file as it was and no temporary file behind.
+pub fn replace_private_file(path: &Path, body: &[u8]) -> anyhow::Result<Replaced> {
+    replace_private_file_with(path, body, |_| Ok(()))
+}
+
+/// [`replace_private_file`], with `before_rename` called between the write and
+/// the rename. A test pauses there, or answers with the rename's error.
+pub(crate) fn replace_private_file_with(
+    path: &Path,
+    body: &[u8],
+    before_rename: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> anyhow::Result<Replaced> {
+    use std::io::Write as _;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .with_context(|| format!("{} names no directory", path.display()))?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    // Dropped on every early return below, which removes the temporary file.
+    let mut tmp = builder
+        .tempfile_in(dir)
+        .with_context(|| format!("create a temporary file beside {}", path.display()))?;
+    tmp.write_all(body)
+        .with_context(|| format!("write the replacement for {}", path.display()))?;
+    let renamed = match before_rename(path) {
+        Ok(()) => tmp.persist(path).map(drop).map_err(|e| e.error),
+        Err(e) => Err(e),
+    };
+    match renamed {
+        Ok(()) => Ok(Replaced::Written),
+        Err(e) if e.raw_os_error() == Some(libc::EBUSY) => Ok(Replaced::Pinned),
+        Err(e) => Err(e).with_context(|| format!("rename the replacement over {}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +765,197 @@ mod tests {
             .expect("ensure");
         let mode = std::fs::metadata(&root).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    /// The `.<random>.tmp` siblings in `dir`, other than `keep`.
+    fn temps(dir: &Path, keep: &[&str]) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.') && n.ends_with(".tmp") && !keep.contains(&n.as_str()))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(path)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn replace_private_file_never_shows_a_reader_a_partial_or_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("token");
+        // A long and a short body: a truncate-then-write would show a reader
+        // an empty file, and a write in place a long body's tail.
+        let long = vec![b'a'; 64 * 1024];
+        let short = b"bbbbbbbbbbbbbbbbb".to_vec();
+        write_private_file(&path, &long).expect("seed");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let reads = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut reads = 0u64;
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let got = std::fs::read(&path).expect("a reader never sees the file missing");
+                    assert!(
+                        got == long || got == short,
+                        "a reader saw a partial file of {} bytes",
+                        got.len()
+                    );
+                    reads += 1;
+                }
+                reads
+            });
+            for i in 0..2000 {
+                let body = if i % 2 == 0 { &short } else { &long };
+                assert_eq!(
+                    replace_private_file(&path, body).expect("replace"),
+                    Replaced::Written
+                );
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            reader.join().expect("reader")
+        });
+        assert!(reads > 0, "the reader never ran");
+        assert_eq!(std::fs::read(&path).expect("read"), long);
+        #[cfg(unix)]
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn replace_private_file_never_creates_a_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gone = dir.path().join("auth").join("cred");
+        let err = replace_private_file(&gone.join("token"), b"new")
+            .expect_err("a removed directory is not brought back");
+        assert!(
+            err.chain().any(|c| c
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)),
+            "{err:#}"
+        );
+        assert!(!dir.path().join("auth").exists());
+    }
+
+    #[test]
+    fn replace_private_file_adversarial_table() {
+        // The temporary file cannot be created (the directory went
+        // read-only): the old file is kept as it was.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("token");
+            write_private_file(&path, b"old").expect("seed");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500))
+                .expect("chmod");
+            let res = replace_private_file(&path, b"new");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod back");
+            assert!(res.is_err(), "a read-only directory must refuse the write");
+            assert_eq!(std::fs::read(&path).expect("read"), b"old");
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
+
+        // The target is a directory: refused, the directory kept, no
+        // temporary file left behind.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("token");
+            std::fs::create_dir(&path).expect("mkdir");
+            std::fs::write(path.join("inside"), b"x").expect("write");
+            let res = replace_private_file(&path, b"new");
+            assert!(res.is_err(), "a directory is not replaced by a file");
+            assert!(path.join("inside").is_file());
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
+
+        // The target is a symlink: the link is replaced, never written
+        // through to what it points at.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::write(&elsewhere, b"not yours").expect("write");
+            let path = dir.path().join("token");
+            std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+            assert_eq!(
+                replace_private_file(&path, b"new").expect("replace"),
+                Replaced::Written
+            );
+            assert!(!std::fs::symlink_metadata(&path).expect("stat").is_symlink());
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(std::fs::read(&elsewhere).expect("read"), b"not yours");
+        }
+
+        // A name at NAME_MAX (255 bytes): the temporary name does not derive
+        // from it, so it cannot overflow.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("n".repeat(255));
+            write_private_file(&path, b"old").expect("seed");
+            assert_eq!(
+                replace_private_file(&path, b"new").expect("replace"),
+                Replaced::Written
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
+
+        // A stale temporary file from a crashed writer is neither reused nor
+        // removed: it is not this write's.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("token");
+            write_private_file(&path, b"old").expect("seed");
+            let stale = dir.path().join(".stale1.tmp");
+            std::fs::write(&stale, b"stale").expect("write");
+            assert_eq!(
+                replace_private_file(&path, b"new").expect("replace"),
+                Replaced::Written
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+            assert_eq!(std::fs::read(&stale).expect("read"), b"stale");
+            assert_eq!(temps(dir.path(), &[".stale1.tmp"]), Vec::<String>::new());
+        }
+
+        // A non-ASCII name.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("jéton-ключ-🔑.json");
+            write_private_file(&path, b"old").expect("seed");
+            assert_eq!(
+                replace_private_file(&path, b"new").expect("replace"),
+                Replaced::Written
+            );
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
+
+        // A rename refused with EBUSY (a bind-mounted file) is `Pinned`, not
+        // an error; the old file is kept and the temporary file removed.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("token");
+            write_private_file(&path, b"old").expect("seed");
+            let got = replace_private_file_with(&path, b"new", |_| {
+                Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+            })
+            .expect("EBUSY is an outcome");
+            assert_eq!(got, Replaced::Pinned);
+            assert_eq!(std::fs::read(&path).expect("read"), b"old");
+            assert_eq!(temps(dir.path(), &[]), Vec::<String>::new());
+        }
     }
 }
