@@ -183,7 +183,7 @@ libc = "0.2"
 # it too): an entrypoint's relayed Ctrl-C recorded as a cancel, `bootstrap.rs`.
 signal-hook-registry = "1.4"
 mimalloc = { version = "0.1", default-features = false }
-object_store = { version = "0.14.2", features = ["aws", "gcp", "azure", "http", "tokio"] }
+object_store = { version = "0.14.2", features = ["http", "tokio"] }
 url = "2.5.8"
 
 [features]

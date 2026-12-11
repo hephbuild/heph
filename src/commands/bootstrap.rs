@@ -543,14 +543,8 @@ fn new_engine_at(
     }
 
     // Captured before `config` is moved into the engine: the nix driver's state
-    // dir hangs off `home_dir`, and telemetry reports the remote-cache backend
-    // kinds (scheme only — never the URIs).
+    // dir hangs off `home_dir`.
     let home_dir = config.home_dir.clone();
-    let remote_cache_backends: Vec<String> = config
-        .remote_caches
-        .iter()
-        .map(|d| d.backend_kind().to_string())
-        .collect();
 
     let mut e = engine::Engine::new(config)?;
     // Each run's live log becomes a `RunLog` record of the session, so
@@ -587,6 +581,9 @@ fn new_engine_at(
     // Every plugin is registered: a remote cache's backend is now known, or
     // it is missing (D23), fatal or left out as the command chose.
     e.finish_remote_caches(missing)?;
+    // Telemetry reports the remote-cache backend kinds (a plugin backend's
+    // declared label, never the URIs), known now that every plugin is in.
+    let remote_cache_backends = e.remote_cache_kinds();
 
     // Usage telemetry is a built-in, auto-enabled hook: it folds the build-event
     // stream into the process-global counters the exit reporter flushes to

@@ -32,17 +32,10 @@ use super::plugin_agnostic_gate::{non_test_sources, scan};
 const ENGINE: &[&str] = &["crates/engine"];
 
 /// Files outside this gate for now, each with the stage that brings it in.
-const NOT_YET: &[(&str, &str)] = &[
-    (
-        "crates/engine/src/engine/remote_cache",
-        "remote cache backends leave core in stage 5 (D16), which extends this \
-         gate to remote_cache*.rs",
-    ),
-    (
-        "crates/engine/src/engine/resource_pool",
-        "`docker` is a resource pool's example name there, not a credential",
-    ),
-];
+const NOT_YET: &[(&str, &str)] = &[(
+    "crates/engine/src/engine/resource_pool",
+    "`docker` is a resource pool's example name there, not a credential",
+)];
 
 /// Kinds, dialects and vendors (compared in lower case, as whole words or
 /// identifier segments).

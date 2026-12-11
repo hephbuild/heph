@@ -1283,6 +1283,14 @@ impl Engine {
         self.remote_caches.finish(missing).map(|_| ())
     }
 
+    /// Each configured remote cache's backend kind (`http`, `file`, or the
+    /// `kind_label` its plugin backend declares), for telemetry. Call it
+    /// once every plugin has registered: before, a plugin's scheme reads
+    /// `other`.
+    pub fn remote_cache_kinds(&self) -> Vec<String> {
+        self.remote_caches.kind_labels()
+    }
+
     /// Seal the function registry: from here on every plugin's slot resolves
     /// it, and registering another plugin is an error. Idempotent and cheap —
     /// called at the top of every provider dispatch, by which point

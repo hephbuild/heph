@@ -233,6 +233,19 @@ impl RemoteCacheSlot {
     pub(crate) fn is_finished(&self) -> bool {
         self.set.get().is_some()
     }
+
+    /// Each configured cache's backend kind, for telemetry: the registered
+    /// backend's `kind_label`, else core's own (`http`, `file`, `memory`,
+    /// `other`). Schemes only, never a URI.
+    pub(crate) fn kind_labels(&self) -> Vec<String> {
+        self.defs
+            .iter()
+            .map(|def| match self.backends.get(&def.scheme()) {
+                Some(registered) => registered.decl.kind_label.clone(),
+                None => def.backend_kind().to_owned(),
+            })
+            .collect()
+    }
 }
 
 impl std::ops::Deref for RemoteCacheSlot {

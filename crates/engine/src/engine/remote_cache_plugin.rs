@@ -9,7 +9,6 @@
 
 use super::cache_backend_registry::RegisteredBackend;
 use super::cache_credential::CacheCredentialCell;
-use super::remote_cache_credential::ClientMaterial;
 use anyhow::Context;
 use hplugin::cache_backend::{BackendContext, CacheBackend, OpenRequest};
 use hplugin::credential::Material;
@@ -106,39 +105,8 @@ impl BackendContext for CellContext {
         let Some(cell) = &self.0 else {
             anyhow::bail!("this cache names no credential");
         };
-        let client = cell.material_for_op().await?;
-        Ok(material_of(&client))
-    }
-}
-
-/// The cell's material back in the generic shape a backend reads. Until the
-/// cell holds the material itself (stage 5's last step), it holds the client
-/// shape its kind check produced; the fields are the material kinds' own
-/// names.
-fn material_of(client: &ClientMaterial) -> Material {
-    let mut fields = std::collections::BTreeMap::new();
-    match client {
-        ClientMaterial::Aws {
-            key_id,
-            secret,
-            token,
-        } => {
-            fields.insert("access_key_id".to_owned(), key_id.clone());
-            fields.insert("secret_access_key".to_owned(), secret.clone());
-            if let Some(token) = token {
-                fields.insert("session_token".to_owned(), token.clone());
-            }
-        }
-        ClientMaterial::Bearer(token) => {
-            fields.insert("token".to_owned(), token.clone());
-        }
-        ClientMaterial::Basic { username, password } => {
-            fields.insert("username".to_owned(), username.clone());
-            fields.insert("password".to_owned(), password.clone());
-        }
-    }
-    Material {
-        fields,
-        ..Default::default()
+        // Already checked against the kinds the backend declared it accepts.
+        let material = cell.material_for_op().await?;
+        Ok(Material::clone(&material))
     }
 }

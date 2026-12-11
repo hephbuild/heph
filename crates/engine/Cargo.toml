@@ -48,19 +48,11 @@ enclose = "1"
 flate2 = "1.1.11"
 futures = "0.3.34"
 glob = "0.3"
-# GCP auth that understands `external_account` ADC (workload identity
-# federation), which object_store's GCS builder cannot decode. Used only to mint
-# a bearer token for `gs://` caches whose ADC is external_account; every other
-# credential type stays on object_store's native path. `default-features = false`
-# drops the id-token backend (pulls aws-lc C build) we don't need; we install the
-# ring rustls provider ourselves (see `ensure_rustls_provider_installed`).
-google-cloud-auth = { version = "1.19", default-features = false }
 indexmap = "2"
 object_store = { version = "0.14.2", features = ["http", "tokio"] }
-# The object-store backend kit. Its vendor features are the in-engine fallback
-# for `s3://`/`gs://`/`az://` caches until their backend plugins replace it;
-# core's own schemes need none of them.
-cache-objstore = { path = "../cache-objstore", features = ["aws", "gcp", "azure"] }
+# The object-store backend kit, for core's own `http(s)://`, `file://` and
+# `memory://` caches: no vendor feature (every other scheme is a plugin's).
+cache-objstore = { path = "../cache-objstore" }
 parking_lot = "0.13"
 quick_cache = "0.7"
 r2d2 = "0.8"
@@ -89,10 +81,6 @@ rustc-hash = "2"
 # one call on Linux and macOS alike (already in the tree via execrunner).
 # `geteuid` for the credential helper socket's peer check.
 rustix = { version = "1.1", features = ["fs", "process"] }
-# Needed only to install a process-wide rustls crypto provider for
-# `google-cloud-auth` (its reqwest uses `rustls-no-provider`). `ring` keeps us
-# off the aws-lc C toolchain.
-rustls = { version = "0.23", features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 # Cache blobs at rest and on the remote (see `engine::cache_codec`). The same
@@ -119,8 +107,6 @@ xattr = "1"
 tempfile = "3.27"
 
 [dev-dependencies]
-# `ObjStoreBackend::open_read`, for the objstore module's auth tests.
-cache-objstore = { path = "../cache-objstore", features = ["aws", "gcp", "azure", "test-support"] }
 hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
 # The vendor presenters (D7), which the credential tests register beside auth's.
 hplugin-aws = { package = "plugin-aws", path = "../plugin-aws" }

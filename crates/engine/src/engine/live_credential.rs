@@ -25,7 +25,6 @@ use crate::engine::credential::{
 };
 use crate::engine::credential_refresh::Clock;
 use crate::engine::credential_store::CredentialStore;
-use crate::engine::remote_cache_credential::ClientMaterial;
 use crate::engine::request_state::RequestState;
 use crate::engine::run_log::RunLog;
 use futures::FutureExt as _;
@@ -58,17 +57,18 @@ pub(crate) async fn refresh_cli_permit() -> Option<tokio::sync::SemaphorePermit<
     REFRESH_CLI.acquire().await.ok()
 }
 
-/// Material the cache client signs with, and when it lapses.
+/// Material the cache client signs with, checked against the kinds the
+/// cache's backend accepts, and when it lapses.
 pub(crate) struct Held {
-    pub(crate) client: Arc<ClientMaterial>,
+    pub(crate) fitted: Arc<Material>,
     pub(crate) expires_at: Option<u64>,
     pub(crate) acquired_at: SystemTime,
 }
 
 impl Held {
-    pub(crate) fn of(client: ClientMaterial, acquired: &Acquired) -> Self {
+    pub(crate) fn of(acquired: &Acquired) -> Self {
         Self {
-            client: Arc::new(client),
+            fitted: Arc::new(acquired.material.clone()),
             expires_at: acquired.material.expires_at,
             acquired_at: acquired.acquired_at,
         }

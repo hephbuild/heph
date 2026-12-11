@@ -67,6 +67,7 @@ use crate::engine::local_cache::{
     MANIFEST_CURRENT, MANIFEST_V3_VERSION, Manifest, ManifestArtifact, ManifestArtifactContentType,
     ManifestArtifactEncoding, ManifestArtifactType,
 };
+use crate::engine::remote_cache_credential::HTTP_ACCEPTS;
 use crate::engine::remote_cache_latency::{UNREACHABLE, load_order, store_order};
 use crate::engine::remote_cache_objstore::{self, StoreOptions, cache_env_prefix};
 use crate::engine::remote_cache_plugin::PluginCacheBackend;
@@ -365,25 +366,26 @@ pub struct RemoteCacheDef {
 }
 
 impl RemoteCacheDef {
-    /// Coarse backend kind from the URI scheme — `s3`, `gcs`, `azure`, `http`,
-    /// `file`, `memory`, or `other`. The bucket/host/path is dropped, so this is
-    /// non-PII and safe to report in telemetry.
+    /// Coarse kind of core's own backend for the URI scheme — `http`, `file`,
+    /// `memory`, or `other` for a scheme core does not serve (a plugin
+    /// backend's kind is its declaration's `kind_label`; see
+    /// [`Engine::remote_cache_kinds`]). The bucket/host/path is dropped, so
+    /// this is non-PII and safe to report in telemetry.
     pub fn backend_kind(&self) -> &'static str {
-        let scheme = self
-            .uri
-            .split("://")
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        match scheme.as_str() {
-            "s3" | "s3a" => "s3",
-            "gs" => "gcs",
-            "az" | "adl" | "azure" | "abfs" | "abfss" => "azure",
+        match self.scheme().as_str() {
             "http" | "https" => "http",
             "file" => "file",
             "memory" => "memory",
             _ => "other",
         }
+    }
+
+    /// The URI's scheme, lower case; empty when it has none.
+    pub(crate) fn scheme(&self) -> String {
+        self.uri
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_default()
     }
 }
 
@@ -653,7 +655,7 @@ impl ConfiguredCache {
     /// [`Self::with_credential`] so the backend's client and the set share one.
     #[cfg(test)]
     fn new(def: RemoteCacheDef, backend: impl stub::IntoBackend) -> Self {
-        let credential = CacheCredentialCell::for_def(&def);
+        let credential = CacheCredentialCell::for_def(&def, HTTP_ACCEPTS);
         Self::with_credential(def, backend.into_backend(), Arc::default(), credential)
     }
 
@@ -1218,8 +1220,6 @@ impl RemoteCacheSet {
         let mut kept = Vec::with_capacity(defs.len());
         for def in defs {
             let cache_env_prefix = cache_env_prefix(&def.name);
-            // One cell, read by the backend's client and settled by the engine.
-            let credential = CacheCredentialCell::for_def(def);
             // A URI with no scheme falls to the object store, which refuses it
             // with its own message.
             let scheme = def
@@ -1232,6 +1232,9 @@ impl RemoteCacheSet {
                 .map(|s| (s, backends.get(s)));
             match plugin {
                 Some((_, Some(registered))) => {
+                    // One cell, read by the backend through its context and
+                    // settled by the engine, against what the backend accepts.
+                    let credential = CacheCredentialCell::for_def(def, &registered.decl.accepts);
                     let remedy: Arc<std::sync::OnceLock<String>> = Arc::default();
                     let backend = PluginCacheBackend::new(
                         Arc::clone(registered),
@@ -1260,9 +1263,9 @@ impl RemoteCacheSet {
                     kept.push(def.clone());
                     continue;
                 }
-                // `other` is the object store's own answer for a scheme it
-                // does not serve.
-                Some((scheme, None)) if def.backend_kind() == "other" => {
+                // Core serves only its own schemes: every other one is a
+                // plugin's to provide (D23).
+                Some((scheme, None)) => {
                     let err = MissingCacheBackend {
                         cache: def.name.clone(),
                         scheme: scheme.to_owned(),
@@ -1275,8 +1278,15 @@ impl RemoteCacheSet {
                         }
                     }
                 }
-                _ => {}
+                None => {}
             }
+            // Core's own backend: `http(s)://` signs with a bearer token or a
+            // username and password, `file://` and `memory://` with nothing.
+            let accepts = match def.backend_kind() {
+                "http" => HTTP_ACCEPTS,
+                _ => &[],
+            };
+            let credential = CacheCredentialCell::for_def(def, accepts);
             let backend = remote_cache_objstore::from_uri(
                 &def.uri,
                 def.concurrency,
@@ -3023,11 +3033,11 @@ mod tests {
     #[test]
     fn backend_kind_maps_scheme() {
         let k = |uri: &str| def("c", uri, true, true).backend_kind();
-        assert_eq!(k("s3://bucket/p"), "s3");
-        assert_eq!(k("s3a://bucket/p"), "s3");
-        assert_eq!(k("gs://bucket/p"), "gcs");
-        assert_eq!(k("abfs://c@acct.dfs.core.windows.net/p"), "azure");
+        // A plugin's scheme is not core's: its label is the declaration's.
+        assert_eq!(k("s3://bucket/p"), "other");
+        assert_eq!(k("gs://bucket/p"), "other");
         assert_eq!(k("https://example.com/cache"), "http");
+        assert_eq!(k("HTTP://example.com/cache"), "http");
         assert_eq!(k("file:///tmp/c"), "file");
         assert_eq!(k("memory:///x"), "memory");
         assert_eq!(k("weird:///x"), "other");
