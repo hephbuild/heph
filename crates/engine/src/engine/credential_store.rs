@@ -203,12 +203,9 @@ impl CredentialStore {
     /// file got truncated would be a poor trade.
     pub fn get(&self, key: &str, now: SystemTime) -> Option<Hit> {
         let path = self.entry_path(key);
-        let raw = std::fs::read(&path).ok()?;
-        let entry: Entry = serde_json::from_slice(&raw).ok()?;
-        if entry.format != STORE_FORMAT {
-            return None;
-        }
-        let acquired_at = UNIX_EPOCH + Duration::from_secs(entry.acquired_at);
+        let entry = read_entry(&path)?;
+        // Past what a `SystemTime` holds is a malformed entry (R-I15).
+        let acquired_at = UNIX_EPOCH.checked_add(Duration::from_secs(entry.acquired_at))?;
         // An entry with no expiry should not be here at all (see `put`), but if
         // one is — an older heph, a hand-written file — do not honour it: the rule
         // is that unbounded material is not trusted across processes.
@@ -231,11 +228,39 @@ impl CredentialStore {
         })
     }
 
+    /// Read an entry only while it is before its **own** refresh point (R-D5):
+    /// what a refresher takes instead of running the source, when another
+    /// process or run already refreshed. An entry past its point is a miss
+    /// here, though [`get`](Self::get) may still serve it to a first fetch:
+    /// taking it would only re-arm the timer at once.
+    pub fn get_fresher(&self, key: &str, now: SystemTime) -> Option<Hit> {
+        let hit = self.get(key, now)?;
+        let point =
+            crate::engine::credential_refresh::refresh_point(&hit.material, hit.acquired_at)?;
+        (now < point).then_some(hit)
+    }
+
+    /// The stamp of one key's entry: its file's modification time, which a
+    /// `put` or a removal of **that** entry moves and no other entry's write
+    /// does. `None` when there is no entry. A failed refresh remembered on a
+    /// credential is held until this moves (R-I7).
+    pub fn entry_stamp(&self, key: &str) -> Option<SystemTime> {
+        std::fs::metadata(self.entry_path(key))
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
     /// Write an entry, if it may be written at all.
     ///
     /// Returns whether it was persisted, so a caller can say so in
     /// `heph auth explain` rather than leaving "why is this re-acquired every
     /// time?" unanswerable.
+    ///
+    /// An entry already holding identical material from the same source keeps
+    /// the earlier of the two acquisition times, and is not rewritten when that
+    /// is its own (R-D5): the same token re-published must neither look newer
+    /// than it is, which would move its refresh point later, nor move the
+    /// entry's stamp.
     pub fn put(
         &self,
         key: &str,
@@ -248,15 +273,26 @@ impl CredentialStore {
             return Ok(false);
         }
         self.ensure_root()?;
+        let path = self.entry_path(key);
+        let acquired_at = unix_secs(acquired_at);
+        // Identical and at least as old: already what would be written.
+        if read_entry(&path).is_some_and(|old| {
+            old.acquired_at <= acquired_at
+                && old.addr == addr
+                && old.source == source
+                && same_material(&old.material, material)
+        }) {
+            return Ok(true);
+        }
         let entry = Entry {
             format: STORE_FORMAT,
             addr: addr.to_string(),
             source: source.to_string(),
-            acquired_at: unix_secs(acquired_at),
+            acquired_at,
             material: material.clone(),
         };
         let body = serde_json::to_vec(&entry).context("serialize credential entry")?;
-        write_private_file(&self.entry_path(key), &body)?;
+        write_private_file(&path, &body)?;
         Ok(true)
     }
 
@@ -312,6 +348,21 @@ impl CredentialStore {
             Err(e) => Err(e).with_context(|| format!("clear {}", self.root.display())),
         }
     }
+}
+
+/// The entry at `path`, when it is readable and of this format.
+fn read_entry(path: &Path) -> Option<Entry> {
+    let raw = std::fs::read(path).ok()?;
+    let entry: Entry = serde_json::from_slice(&raw).ok()?;
+    (entry.format == STORE_FORMAT).then_some(entry)
+}
+
+/// Whether two materials are the same token: every field, file and the expiry.
+fn same_material(a: &Material, b: &Material) -> bool {
+    a.expires_at == b.expires_at
+        && a.fields == b.fields
+        && a.files == b.files
+        && a.env_digest == b.env_digest
 }
 
 /// `t` in whole seconds since the epoch; `0` for a time before it.
@@ -455,6 +506,115 @@ mod tests {
         // Past its expiry, the entry is both a miss and gone.
         assert!(store.get("k", now + Duration::from_secs(3601)).is_none());
         assert!(store.get("k", now).is_none(), "an expired entry is removed");
+    }
+
+    /// R-D5: the same token published again, later, must not look newer than
+    /// it is, or its refresh point would move past where the token needs it.
+    #[test]
+    fn put_of_identical_material_keeps_the_earliest_acquired_at() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
+        let m = material(Some(3600), t0);
+        let later = t0 + Duration::from_secs(600);
+        assert!(store.put("k", "//auth:a", "exec(x)", &m, t0).expect("put"));
+        let stamp = store.entry_stamp("k");
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &m, later)
+                .expect("put")
+        );
+        assert_eq!(store.get("k", t0).expect("hit").acquired_at, t0);
+        assert_eq!(
+            store.entry_stamp("k"),
+            stamp,
+            "an identical re-put is not a write"
+        );
+
+        // An earlier time for the same token wins.
+        let earlier = t0 - Duration::from_secs(60);
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &m, earlier)
+                .expect("put")
+        );
+        assert_eq!(store.get("k", t0).expect("hit").acquired_at, earlier);
+
+        // A different token is a new acquisition: its own time.
+        let other = Material {
+            fields: BTreeMap::from([("token".to_string(), "n3w".to_string())]),
+            ..material(Some(3600), later)
+        };
+        assert!(
+            store
+                .put("k", "//auth:a", "exec(x)", &other, later)
+                .expect("put")
+        );
+        let hit = store.get("k", later).expect("hit");
+        assert_eq!(hit.acquired_at, later);
+        assert_eq!(
+            hit.material.fields.get("token").map(String::as_str),
+            Some("n3w")
+        );
+    }
+
+    /// R-D5, R-I13: an entry another process refreshed is taken while it is
+    /// before its own refresh point, so the refresher runs no source; one past
+    /// its point is not, though a first fetch may still use it.
+    #[test]
+    fn a_fresher_store_entry_is_taken_without_a_cli_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let t0 = UNIX_EPOCH + Duration::from_secs(unix_secs(SystemTime::now()));
+        // A one-hour token: point at 54 minutes, usable until 59.
+        let m = material(Some(3600), t0);
+        assert!(store.put("k", "//auth:a", "exec(x)", &m, t0).expect("put"));
+
+        let hit = store
+            .get_fresher("k", t0 + Duration::from_secs(60))
+            .expect("fresher");
+        assert_eq!(hit.material.expires_at, m.expires_at);
+        assert_eq!(hit.acquired_at, t0);
+        assert!(
+            store
+                .get_fresher("k", t0 + Duration::from_secs(3239))
+                .is_some()
+        );
+
+        let past_point = t0 + Duration::from_secs(3240);
+        assert!(store.get_fresher("k", past_point).is_none());
+        assert!(
+            store.get("k", past_point).is_some(),
+            "still usable for a first fetch, and not removed"
+        );
+
+        // Nothing stored, or material that cannot expire: no hit.
+        assert!(store.get_fresher("absent", t0).is_none());
+    }
+
+    /// R-I7: a remembered failure re-arms on its own entry's stamp, which an
+    /// unrelated credential's write does not move.
+    #[test]
+    fn an_entry_stamp_moves_only_with_its_own_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path());
+        let now = SystemTime::now();
+        assert_eq!(store.entry_stamp("a"), None);
+        assert!(
+            store
+                .put("a", "//auth:a", "exec(x)", &material(Some(3600), now), now)
+                .expect("put")
+        );
+        let stamp = store.entry_stamp("a");
+        assert!(stamp.is_some());
+        assert!(
+            store
+                .put("b", "//auth:b", "exec(x)", &material(Some(3600), now), now)
+                .expect("put")
+        );
+        assert_eq!(store.entry_stamp("a"), stamp, "another entry's write");
+        store.forget("//auth:a").expect("forget");
+        assert_eq!(store.entry_stamp("a"), None, "a removal moves it");
     }
 
     /// `login --force` forgets one credential under every key it was stored

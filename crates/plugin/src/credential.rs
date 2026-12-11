@@ -90,16 +90,25 @@ impl Material {
     /// The margin shrinks for genuinely short-lived material: a token whose total
     /// life is under a minute would otherwise be born unusable, and those are
     /// exactly the credentials a callback presentation exists to serve.
+    ///
+    /// An `expires_at` too far out for a `SystemTime` is no expiry (R-I15).
     pub fn usable_at(&self, now: SystemTime, acquired_at: SystemTime) -> bool {
-        let Some(expires_at) = self.expires_at else {
+        let Some(expiry) = self.expiry() else {
             return true;
         };
-        let expiry = UNIX_EPOCH + Duration::from_secs(expires_at);
         let lifetime = expiry.duration_since(acquired_at).unwrap_or(Duration::ZERO);
         let margin = SKEW_MARGIN.min(lifetime / 2);
         expiry
             .checked_sub(margin)
             .is_some_and(|usable_until| now < usable_until)
+    }
+
+    /// The absolute expiry as a wall time, or `None` when there is none.
+    ///
+    /// `expires_at` comes from a source, so it can be any `u64`: one past what a
+    /// `SystemTime` holds is treated as no expiry rather than a panic (R-I15).
+    pub fn expiry(&self) -> Option<SystemTime> {
+        UNIX_EPOCH.checked_add(Duration::from_secs(self.expires_at?))
     }
 
     /// Every secret string in this material, for the log redactor.
@@ -694,6 +703,26 @@ pub fn declared_names(decl: &PresenterDecl) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usable_at_does_not_panic_on_a_huge_expiry() {
+        let now = SystemTime::now();
+        for expires_at in [u64::MAX, u64::MAX / 2] {
+            let m = Material {
+                expires_at: Some(expires_at),
+                ..Material::default()
+            };
+            // Too far out for a `SystemTime`: no expiry, so usable.
+            assert!(m.usable_at(now, now), "expires_at = {expires_at}");
+        }
+        // An ordinary expiry still works both ways.
+        let soon = Material {
+            expires_at: Some(10),
+            ..Material::default()
+        };
+        assert!(!soon.usable_at(now, UNIX_EPOCH));
+        assert!(soon.usable_at(UNIX_EPOCH, UNIX_EPOCH));
+    }
 
     fn decl_env(names: &[&str]) -> PresenterDecl {
         PresenterDecl {

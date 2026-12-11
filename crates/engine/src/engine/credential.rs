@@ -845,8 +845,24 @@ impl CredentialCell {
             .cloned()
     }
 
-    fn set(&self, acquired: Acquired) {
-        *self.current.write() = Some(acquired);
+    /// Publish `acquired`, only if it expires later than what the cell holds
+    /// (R-D6). No expiry counts as the latest. A publish that loses changes
+    /// nothing, so a consumer starting after a refresh presents the token that
+    /// refresh published, never an older one a slower fetch finished with.
+    /// Returns whether it replaced the current material.
+    fn set(&self, acquired: Acquired) -> bool {
+        let mut current = self.current.write();
+        let later = current.as_ref().is_none_or(|c| {
+            match (acquired.material.expires_at, c.material.expires_at) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(new), Some(old)) => new > old,
+            }
+        });
+        if later {
+            *current = Some(acquired);
+        }
+        later
     }
 
     /// Hold the fetch lock, as a frame walking the chain does.
@@ -3451,6 +3467,54 @@ mod tests {
 
     fn when_unmet(when: &When) -> Option<String> {
         when.unmet(&host_env)
+    }
+
+    /// R-D6: a publish replaces the cell's material only with a later expiry,
+    /// so a slower fetch finishing with an older token cannot un-publish a
+    /// refresh.
+    #[test]
+    fn cell_set_is_monotonic() {
+        let acquired = |token: &str, expires_at: Option<u64>| Acquired {
+            material: Material {
+                fields: [("token".to_string(), token.to_string())].into(),
+                expires_at,
+                ..Material::default()
+            },
+            source: "exec(x)".to_string(),
+            source_index: 0,
+            acquired_at: SystemTime::UNIX_EPOCH,
+            key: "k".to_string(),
+            from_disk: false,
+        };
+        let held = |cell: &CredentialCell| {
+            cell.current
+                .read()
+                .as_ref()
+                .and_then(|a| a.material.fields.get("token").cloned())
+        };
+        let cell = CredentialCell::default();
+        assert!(
+            cell.set(acquired("first", Some(100))),
+            "an empty cell takes anything"
+        );
+        assert!(cell.set(acquired("later", Some(200))));
+        assert_eq!(held(&cell).as_deref(), Some("later"));
+        assert!(
+            !cell.set(acquired("older", Some(150))),
+            "an earlier expiry loses"
+        );
+        assert!(
+            !cell.set(acquired("same", Some(200))),
+            "an equal expiry is not later"
+        );
+        assert_eq!(held(&cell).as_deref(), Some("later"));
+        assert!(
+            cell.set(acquired("forever", None)),
+            "no expiry is the latest"
+        );
+        assert!(!cell.set(acquired("bounded", Some(u64::MAX))));
+        assert!(!cell.set(acquired("forever too", None)));
+        assert_eq!(held(&cell).as_deref(), Some("forever"));
     }
 
     /// I8: a probe that never answers is a skip naming the bound, not a hang.
