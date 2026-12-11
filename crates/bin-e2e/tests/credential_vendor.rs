@@ -9,7 +9,8 @@
 //! re-run in the credential's kept sandbox (D6, D29). That last part is the
 //! spec's `a_mid_run_helper_refresh_works` row ("the GKE and EKS step 6
 //! case"): each test below makes two calls, the second after the first
-//! material has lapsed.
+//! material has lapsed. The last test is GKE on a laptop through
+//! `heph.gcp.token_env()`, a snapshot: one call, and no refresh.
 //!
 //! Here rather than in `crates/e2e` because the helper is a process: the
 //! presentation names `std::env::current_exe()`, which in-process is the test
@@ -317,4 +318,93 @@ esac
 
     let calls = f.deploy(&dist);
     f.assert_refreshed_in_the_kept_sandbox(&calls, |n| format!("k8s-aws-v1.AKIA{n}\""));
+}
+
+/// O12, option B for GKE on a laptop: `heph.gcp.access_token` over a fake
+/// gcloud (`config config-helper`), presented with `heph.gcp.token_env()`. The
+/// consumer carries gcloud and `gke-gcloud-auth-plugin` as tools; the fake
+/// plugin asks gcloud for the token, as the real one does by default, and the
+/// fake gcloud honours `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one's
+/// `auth/access_token_file` does: the token is the file's, and the login is
+/// not consulted. So the plugin's `ExecCredential` carries the token the
+/// credential's fetch minted, and so does `GOOGLE_OAUTH_ACCESS_TOKEN`.
+///
+/// A snapshot: nothing calls back, so the token is the one presented when
+/// the target started, and gcloud ran once, at the fetch, with `HOME`. The
+/// token file is gone once the run ends.
+#[test]
+fn gke_option_b_with_access_token_and_token_env() {
+    let dist = Dist::locate();
+    let f = Fixture::new();
+    f.configure(&dist, &["gcp"]);
+    let gcloud = f.tool(
+        "gcloud",
+        &format!(
+            r#"[ "$*" = "config config-helper --format=json" ] || {{ echo "unexpected: $*" >&2; exit 64; }}
+if [ -n "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE" ]; then
+    printf '{{"credential":{{"access_token":"%s"}}}}' "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")"
+    exit 0
+fi
+{prelude}printf '{{"credential":{{"access_token":"gcp-at-%s","token_expiry":"2099-01-01T00:00:00Z"}}}}' "$n"
+"#,
+            prelude = mint_prelude(&f.runs, &f.expiry)
+        ),
+    );
+    let plugin = f.tool(
+        "gke-gcloud-auth-plugin",
+        r#"resp=$(gcloud config config-helper --format=json) || exit 3
+tok=$(printf '%s' "$resp" | sed -n 's/.*"access_token": *"\([^"]*\)".*/\1/p')
+[ -n "$tok" ] || { echo "no access_token from gcloud: $resp" >&2; exit 2; }
+printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{"token":"%s"}}' "$tok"
+"#,
+    );
+    f.ws.write("tools/BUILD", &format!("{gcloud}\n{plugin}"))
+        .expect("write tools BUILD");
+    f.ws.write(
+        "auth/BUILD",
+        r#"target(name = "cred", driver = "auth.credential",
+       sources = [heph.gcp.access_token(tool = "//tools:gcloud", present = heph.gcp.token_env())])
+"#,
+    )
+    .expect("write auth BUILD");
+    f.ws.write(
+        "app/BUILD",
+        &format!(
+            r#"target(name = "deploy", driver = "bash", cache = False, out = [],
+       credentials = ["//auth:cred"],
+       tools = ["//tools:gcloud", "//tools:gke-gcloud-auth-plugin"],
+       run = ["out='{out}'",
+              "gke-gcloud-auth-plugin > \"$out/exec.json\"",
+              "printf '%s' \"$GOOGLE_OAUTH_ACCESS_TOKEN\" > \"$out/env\"",
+              "printf '%s' \"$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE\" > \"$out/path\""])
+"#,
+            out = f.out.display(),
+        ),
+    )
+    .expect("write app BUILD");
+
+    let run = f.ws.run(&dist, &["run", "//app:deploy"]).expect("run");
+    assert!(run.status.success(), "{}", describe(&run));
+    let read = |name: &str| std::fs::read_to_string(f.out.join(name)).expect(name);
+    let exec: serde_json::Value =
+        serde_json::from_str(&read("exec.json")).expect("an ExecCredential");
+    assert_eq!(exec["kind"], "ExecCredential", "{exec}");
+    assert_eq!(
+        exec["status"]["token"], "gcp-at-1",
+        "the plugin, through gcloud, read the presented token file"
+    );
+    assert_eq!(read("env"), "gcp-at-1", "GOOGLE_OAUTH_ACCESS_TOKEN");
+    let path = read("path");
+    assert!(path.ends_with("/access-token"), "the token file: {path}");
+    assert!(
+        !Path::new(&path).exists(),
+        "the token file is removed at run end: {path}"
+    );
+    let home = f.ws.home().display().to_string();
+    let homes: Vec<String> = f.mint_runs().into_iter().map(|(h, _)| h).collect();
+    assert_eq!(
+        homes,
+        [home],
+        "gcloud minted once, at the fetch, with HOME: a snapshot is not refreshed"
+    );
 }

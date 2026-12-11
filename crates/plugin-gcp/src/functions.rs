@@ -4,15 +4,17 @@
 //! hand over the gcloud CLI, taken from a tool target the workspace declares
 //! (I3: heph runs the declared program, never a host `gcloud`). They hold
 //! gcloud's conventions, and nothing else: the argv, the field map, the
-//! fallback ttl. Pure: they read only their arguments.
+//! fallback ttl; and, for `token_env`, the file and variable gcloud and
+//! Terraform read an access token from. Pure: they read only their arguments.
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
-    ExecSource, common_params, exec_source_ty, opt_string, pure_fn, req_string,
+    ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn, req_string,
 };
 use hplugin::credential::source::MaterialKind;
 use hplugin::function::{FnArgs, PluginFnDef};
+use std::collections::HashMap;
 
 /// The CLI's name in its tool, by default.
 const BIN: &str = "gcloud";
@@ -26,9 +28,68 @@ pub const ACCESS_TOKEN_TTL: &str = "45m";
 const TOKEN_PATH: &str = "credential.access_token";
 const EXPIRY_PATH: &str = "credential.token_expiry";
 
+/// The file `token_env` writes the access token to, under the target's
+/// presentation directory.
+pub const TOKEN_FILE: &str = "access-token";
+
+/// What `token_env` sets: gcloud's `auth/access_token_file` property (every
+/// property `<section>/<name>` is also `CLOUDSDK_<SECTION>_<NAME>`), and the
+/// variable Terraform's (and OpenTofu's) google provider reads its
+/// `access_token` from.
+pub const TOKEN_FILE_ENV: &str = "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE";
+pub const TOKEN_ENV: &str = "GOOGLE_OAUTH_ACCESS_TOKEN";
+
 /// The BUILD functions of the gcp plugin, named `plugin` (its configured name).
 pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
-    vec![pure_fn(
+    vec![
+        access_token_def(plugin),
+        pure_fn(
+            plugin,
+            "token_env",
+            vec![],
+            presentation_ty(),
+            "Present an OAuth access token (kind `bearer`, as `heph.gcp.access_token` yields) \
+             the way gcloud and Terraform read one: the token in a 0600 file named by \
+             `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` (gcloud's `auth/access_token_file`, so gcloud, \
+             and `gke-gcloud-auth-plugin` through it, use the token), and in \
+             `GOOGLE_OAUTH_ACCESS_TOKEN` (Terraform's google provider). A snapshot: the \
+             token is written once, when the target starts, and is not refreshed while it \
+             runs, so a run that outlives the token fails. It is exactly the template \
+             presentation written out in docs/CREDENTIALS.md.",
+            |_, _| Ok(token_env()),
+        ),
+    ]
+}
+
+/// `heph.gcp.token_env()`: the access token as a file gcloud reads and a
+/// variable Terraform reads. A template presentation, so the `auth` plugin
+/// renders it and the kind check reads `${token}` off it: a bearer passes, an
+/// `id_token` or an `aws` key does not (I14).
+fn token_env() -> Value {
+    let s = |v: String| Value::String(v);
+    Value::Map(HashMap::from([
+        (
+            "files".to_string(),
+            Value::Map(HashMap::from([(
+                TOKEN_FILE.to_string(),
+                s("${token}".to_string()),
+            )])),
+        ),
+        (
+            "env".to_string(),
+            Value::Map(HashMap::from([
+                (TOKEN_ENV.to_string(), s("${token}".to_string())),
+                (
+                    TOKEN_FILE_ENV.to_string(),
+                    s(format!("${{file:{TOKEN_FILE}}}")),
+                ),
+            ])),
+        ),
+    ]))
+}
+
+fn access_token_def(plugin: &str) -> PluginFnDef {
+    pure_fn(
         plugin,
         "access_token",
         with_common(vec![
@@ -50,7 +111,7 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
          whose expiry is missing. It is exactly the `heph.auth.exec(...)` written out in \
          docs/CREDENTIALS.md.",
         access_token,
-    )]
+    )
 }
 
 fn with_common(mut own: Vec<Param>) -> Vec<Param> {

@@ -128,8 +128,58 @@ fn convenience_functions_are_pure() {
     assert_pure_across_environments("functions::tests::convenience_functions_are_pure", || {
         let v = expand("access_token", &[("tool", s("//tools:gcloud"))])
             .unwrap_or_else(|e| panic!("access_token: {e:#}"));
+        let p = expand("token_env", &[]).unwrap_or_else(|e| panic!("token_env: {e:#}"));
         let every: Vec<String> = functions("gcp").into_iter().map(|d| d.name).collect();
-        assert_eq!(every, ["access_token"], "every function is rendered");
-        json!({ "access_token": v })
+        assert_eq!(
+            every,
+            ["access_token", "token_env"],
+            "every function is rendered"
+        );
+        json!({ "access_token": v, "token_env": p })
     });
+}
+
+/// D3: `token_env` is the template docs/CREDENTIALS.md writes out: the token
+/// in a file gcloud reads through `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, and in
+/// `GOOGLE_OAUTH_ACCESS_TOKEN`. No helper: nothing calls back for a fresh
+/// token, so it is a snapshot.
+#[test]
+fn token_env_presents_the_token_file_and_the_variable() -> anyhow::Result<()> {
+    assert_eq!(
+        expand("token_env", &[])?,
+        json!({
+            "files": {"access-token": "${token}"},
+            "env": {
+                "GOOGLE_OAUTH_ACCESS_TOKEN": "${token}",
+                "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:access-token}",
+            },
+        })
+    );
+    Ok(())
+}
+
+/// The presentation reads `token` and nothing else, so the kind check (I14)
+/// accepts a bearer and refuses an `id_token` or an `aws` key pair.
+#[test]
+fn token_env_reads_only_the_bearer_token() -> anyhow::Result<()> {
+    let got = expand("token_env", &[])?;
+    let templates = ["files", "env"]
+        .iter()
+        .flat_map(|k| got[k].as_object().into_iter().flat_map(|m| m.values()))
+        .filter_map(serde_json::Value::as_str);
+    let needs: Vec<String> = hplugin::credential::kit::template_requires(templates)?
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(needs, ["token"]);
+    assert!(MaterialKind::Bearer.fields().contains(&"token"));
+    assert!(!MaterialKind::IdToken.fields().contains(&"token"));
+    Ok(())
+}
+
+/// `token_env` takes no argument: one given is refused, naming it.
+#[test]
+fn token_env_refuses_an_argument() {
+    let err = expand("token_env", &[("file", s("t"))]).expect_err("an argument");
+    assert!(format!("{err:#}").contains("file"), "{err:#}");
 }
