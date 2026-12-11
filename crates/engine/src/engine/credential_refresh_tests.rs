@@ -198,6 +198,7 @@ impl Harness {
                 files: vec!["tok".to_string()],
                 ..Tally::default()
             }]),
+            emitted: parking_lot::Mutex::default(),
         }
     }
 }

@@ -3611,6 +3611,7 @@ impl CredentialTeardown {
         let Some(r) = &self.refresher else {
             return e;
         };
+        let e = e.context(hplugin::diagnostic::RefreshEventsFrame(r.emitted()));
         let hints = r.failure_hints(now);
         if hints.is_empty() {
             return e;

@@ -266,7 +266,7 @@ pub struct CredentialRefreshEntry {
 }
 
 impl CredentialRefreshEntry {
-    fn of(d: &hcore::events::CredentialRefreshData) -> Self {
+    pub(crate) fn of(d: &hcore::events::CredentialRefreshData) -> Self {
         Self {
             credential: d.credential.clone(),
             files: d.files.clone(),

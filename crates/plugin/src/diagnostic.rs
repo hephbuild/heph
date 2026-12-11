@@ -229,12 +229,28 @@ impl fmt::Display for HintFrame {
 
 impl std::error::Error for HintFrame {}
 
+/// The `credential_refresh` events of a run that failed (R-D12): the
+/// failure's record keeps them, and a rendered message leaves the frame
+/// out. They carry no material.
+#[derive(Debug, Clone)]
+pub struct RefreshEventsFrame(pub Vec<hcore::events::CredentialRefreshData>);
+
+impl fmt::Display for RefreshEventsFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} credential refresh event(s)", self.0.len())
+    }
+}
+
+impl std::error::Error for RefreshEventsFrame {}
+
 /// Whether `f` is an engine frame a rendered message leaves out: a
-/// [`StageFrame`], a [`DriverCall`] or a [`HintFrame`].
+/// [`StageFrame`], a [`DriverCall`], a [`HintFrame`] or a
+/// [`RefreshEventsFrame`].
 pub fn is_internal_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
     f.downcast_ref::<StageFrame>().is_some()
         || f.downcast_ref::<DriverCall>().is_some()
         || f.downcast_ref::<HintFrame>().is_some()
+        || f.downcast_ref::<RefreshEventsFrame>().is_some()
 }
 
 /// `e` under a [`StageFrame`] for `boundary` and `addr`.

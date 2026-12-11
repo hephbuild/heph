@@ -19,7 +19,7 @@
 //! cannot name).
 
 use crate::diagnostic::Diagnostic;
-use crate::events::{LeftBehindData, TimedOutData};
+use crate::events::{CredentialRefreshData, LeftBehindData, TimedOutData};
 use serde::{Deserialize, Serialize};
 
 /// The most bytes one cause ([`FailureRecord::causes`]) keeps.
@@ -152,7 +152,17 @@ pub struct FailureRecord {
     /// [`CredentialSource`](crate::diagnostic::HintKind::CredentialSource).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_walk: Option<CredentialWalkData>,
+    /// What the run's refresh-ahead timer did before the run failed (R-D12):
+    /// its `credential_refresh` events, oldest first, the last
+    /// [`REFRESH_EVENTS_CAP`]. Empty for a run that armed no timer. Never
+    /// material.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_refresh: Vec<CredentialRefreshData>,
 }
+
+/// The most `credential_refresh` events a record keeps
+/// ([`FailureRecord::credential_refresh`]): the latest, past the cap.
+pub const REFRESH_EVENTS_CAP: usize = 32;
 
 /// The most sources a [`CredentialWalkData`] keeps, in chain order; the rest
 /// are counted in [`CredentialWalkData::more`].
@@ -257,6 +267,7 @@ impl FailureRecord {
             missing_dep: None,
             family_unbound: None,
             credential_walk: None,
+            credential_refresh: Vec::new(),
         }
     }
 
