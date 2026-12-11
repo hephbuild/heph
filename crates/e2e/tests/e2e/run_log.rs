@@ -26,7 +26,7 @@ const SECRET: &str = "returned-log-s3cr3t-value";
 const RETURNED: &str = "returned log with ";
 
 /// The bytes of the cache entry's `Log` for `addr` at its current `hashin`.
-async fn cached_log(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<Option<String>> {
+pub(crate) async fn cached_log(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<Option<String>> {
     let addr = parse_addr(addr)?;
     let hashin = Arc::clone(engine)
         .meta(engine.new_state(), &addr)
