@@ -10757,7 +10757,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::engine::remote_cache::RemoteCacheBackend for EvictedBlobBackend {
+    impl crate::engine::remote_cache::stub::StreamStub for EvictedBlobBackend {
         async fn open_read(
             &self,
             key: &str,
@@ -10999,7 +10999,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::engine::remote_cache::RemoteCacheBackend for CountingRemoteBackend {
+    impl crate::engine::remote_cache::stub::StreamStub for CountingRemoteBackend {
         async fn open_read(
             &self,
             key: &str,
@@ -14835,7 +14835,7 @@ mod tests {
     struct ErroringRemoteBackend;
 
     #[async_trait::async_trait]
-    impl crate::engine::remote_cache::RemoteCacheBackend for ErroringRemoteBackend {
+    impl crate::engine::remote_cache::stub::StreamStub for ErroringRemoteBackend {
         async fn open_read(
             &self,
             key: &str,
