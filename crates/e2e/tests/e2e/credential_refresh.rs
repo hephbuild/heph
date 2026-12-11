@@ -1,8 +1,9 @@
-//! The helper socket's refresh (`refresh_credential_source`) is an acquire
-//! from the source the host chose: it keys its material as the first acquire
-//! did, a source's own credentials included, and gives material with no
-//! expiry the declaration's `ttl`, as the first acquire does. It runs under
-//! the consumer's lock, so it never builds a tool and waits on a sign-in's
+//! The helper socket's refresh (a live credential's `current`, over the
+//! lapsed material a run holds) is an acquire from the source the host
+//! chose: it keys its material as the first acquire did, a source's own
+//! credentials included, and gives material with no expiry the
+//! declaration's `ttl`, as the first acquire does. It runs under the
+//! consumer's lock, so it never builds a tool and waits on a sign-in's
 //! credential lock only up to D33's bound.
 #![expect(
     clippy::panic_in_result_fn,
@@ -10,26 +11,50 @@
 )]
 
 use crate::common::Workspace;
-use heph::engine::LockBackend;
-use heph::engine::credential::{Chain, CredentialLock, CredentialLockBusy};
+use heph::engine::credential::{Acquired, Chain, CredentialLock, CredentialLockBusy};
+use heph::engine::{Engine, LockBackend};
 use heph::htaddr::parse_addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The credential.
 const CRED: &str = "//auth:c";
 
-/// The refresh, bounded: a hang is a failure with a name.
+/// Material this engine never acquired, long lapsed, from source 0: what a
+/// helper's socket holds once it lapsed, under a key no cell or store entry
+/// has, so the refresh re-runs the source rather than adopting the first
+/// acquire's material from the cell or the store under its own key (the
+/// source's re-run still keys what it brings as the first acquire did).
+pub(crate) fn never_acquired() -> Acquired {
+    Acquired {
+        material: hplugin::credential::Material {
+            expires_at: Some(1),
+            ..Default::default()
+        },
+        source: "never".to_string(),
+        source_index: 0,
+        acquired_at: UNIX_EPOCH,
+        key: "never-acquired".to_string(),
+        from_disk: false,
+    }
+}
+
+/// The refresh a helper call makes over `held` on `engine`, bounded: a hang
+/// is a failure with a name.
+pub(crate) async fn refresh_held(
+    engine: &Arc<Engine>,
+    addr: &str,
+    held: Acquired,
+) -> anyhow::Result<hplugin::credential::Material> {
+    let live = engine
+        .live_credential(&engine.new_state(), &parse_addr(addr)?, held)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(60), live.current()).await?
+}
+
+/// The refresh over material this engine never acquired.
 async fn refresh(ws: &Workspace) -> anyhow::Result<hplugin::credential::Material> {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        ws.engine.refresh_credential_source(
-            &ws.engine.new_state(),
-            &parse_addr(CRED)?,
-            0,
-            &Chain::root(),
-        ),
-    )
-    .await?
+    refresh_held(&ws.engine, CRED, never_acquired()).await
 }
 
 /// Every store entry, as `(key, addr, token)`.

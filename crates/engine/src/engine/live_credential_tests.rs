@@ -158,6 +158,7 @@ async fn present(engine: &Arc<Engine>, logs_dir: &std::path::Path, held: &Acquir
             &consumer,
             sandbox.path(),
             &HeldCredentials::for_tests(vec![(rc, held.clone())]),
+            None,
         )
         .await
         .expect("present");
@@ -183,7 +184,7 @@ impl Run {
     fn live_run(&self) -> LiveRun {
         LiveRun::new(
             &self.rs,
-            &self.consumer,
+            Some(&self.consumer),
             Some(&self.log),
             Some((Arc::clone(&self.files), self.index)),
         )
@@ -789,4 +790,57 @@ async fn a_target_source_reports_cannot_refresh() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let err = live.current().await.expect_err("nothing usable");
     assert!(format!("{err:#}").contains("resolves a target"), "{err:#}");
+}
+
+/// A credential a credential command named is acquired under its parent's
+/// chain, whose keys are part of its cell and its store key. Its live hold
+/// is on that cell, and its refresher re-runs under the same keys (and
+/// nothing else of the walk), so a refresh reads and writes the entry the
+/// first fetch did rather than the consumer-level one.
+#[tokio::test]
+async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() {
+    let dir = tempfile::tempdir().expect("dir");
+    let engine = engine(dir.path());
+    let c = addr("c");
+    let nested = Chain::for_consumer(&addr("consumer")).with_key("parent-key".to_string());
+    let live = LiveCredential::new(
+        &engine,
+        &c,
+        &env_def(),
+        acquired(token("nested", 3600), "nested-key"),
+        &nested,
+        clock(),
+        LiveRun::detached(),
+    );
+    let keys = ["parent-key".to_string()];
+    assert!(Arc::ptr_eq(
+        &live.cell,
+        &engine.credential_cache.cell(&c.format(), &keys)
+    ));
+    assert!(!Arc::ptr_eq(
+        &live.cell,
+        &engine.credential_cache.cell(&c.format(), &[])
+    ));
+    assert_eq!(live.refresher.chain.keys(), keys);
+    assert!(
+        live.refresher.chain.consumer().is_none(),
+        "a refresh walks for no consumer"
+    );
+
+    // A target's own presentation of the same credential is the
+    // consumer-level cell, refreshed under no keys.
+    let direct = LiveCredential::new(
+        &engine,
+        &c,
+        &env_def(),
+        acquired(token("direct", 3600), "direct-key"),
+        &Chain::for_consumer(&addr("consumer")),
+        clock(),
+        LiveRun::detached(),
+    );
+    assert!(Arc::ptr_eq(
+        &direct.cell,
+        &engine.credential_cache.cell(&c.format(), &[])
+    ));
+    assert!(direct.refresher.chain.keys().is_empty());
 }

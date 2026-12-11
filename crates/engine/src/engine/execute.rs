@@ -807,7 +807,7 @@ impl Engine {
         // the token. Only presented: the material was
         // acquired before the run took any pool (`acquire_credentials`).
         let (credential_mounts, _credential_teardown) = self
-            .present_credentials(rs, addr, &sandbox_dir, &credentials)
+            .present_credentials(rs, addr, &sandbox_dir, &credentials, log.as_ref())
             .await
             .stage(Boundary::Credentials, addr)?;
         // The log's needles, set before the run so its first byte is

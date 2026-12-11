@@ -138,17 +138,14 @@ async fn gcp_access_token_reads_the_token_and_its_reported_expiry() -> anyhow::R
     );
     assert_eq!(consumer_output(&ws).await?, "ya29.fake");
 
-    let m = tokio::time::timeout(
-        BOUND,
-        ws.engine.refresh_credential_source(
-            &ws.engine.new_state(),
-            &heph::htaddr::parse_addr("//auth:c")?,
-            0,
-            &heph::engine::credential::Chain::root(),
-        ),
+    // A helper's refresh of lapsed material: the source's re-run, keyed as
+    // the first acquire was, reads that acquire's stored entry.
+    let m = crate::credential_refresh::refresh_held(
+        &ws.engine,
+        "//auth:c",
+        crate::credential_refresh::never_acquired(),
     )
-    .await
-    .context("the refresh hung")??;
+    .await?;
     assert_eq!(m.fields.get("token").map(String::as_str), Some("ya29.fake"));
     // 2099-01-01T00:00:00Z: the reported end, not now + 45m.
     assert_eq!(m.expires_at, Some(4_070_908_800));

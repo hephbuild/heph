@@ -191,7 +191,7 @@ pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
 /// a target's lock: well under the cache's 60s metadata timeout, so a sign-in
 /// waiting on a browser in another terminal costs one skipped operation, not
 /// a timed-out one (D33). A source's shorter `timeout` bounds it further.
-/// The helper socket's refresh (`Engine::refresh_credential_source`) waits
+/// A live credential's refresh (the helper socket's) waits
 /// under the same bound, for the same reason: a target holds its lock.
 pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
 
@@ -443,6 +443,7 @@ impl CacheCredentialCell {
                 &self.credential,
                 &refresher.def,
                 refresher.source_index,
+                &refresher.chain,
                 LAPSE_LOCK_WAIT,
             )
             .await;
@@ -1204,7 +1205,13 @@ impl Engine {
             .ok()?;
         let def = parse_declaration(&spec).ok()?;
         def.sources.get(acquired.source_index)?;
-        Some(Refresher::new(self, def, acquired.source_index))
+        // A cache credential is acquired under the root chain (above).
+        Some(Refresher::new(
+            self,
+            def,
+            acquired.source_index,
+            &Chain::root(),
+        ))
     }
 }
 
