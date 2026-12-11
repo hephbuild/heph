@@ -440,7 +440,7 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     );
     let first = live.refresh().await;
     assert!(
-        matches!(&first, Outcome::Failed { reason: FailReason::SourceExit { code: None }, message } if message.contains("says no")),
+        matches!(&first, Outcome::Failed { reason: FailReason::Other, message } if message.contains("says no")),
         "{first:?}"
     );
     // Another run on the same cell is told too, with no source run.
@@ -482,7 +482,7 @@ async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
     assert!(matches!(
         rearmed,
         Outcome::Failed {
-            reason: FailReason::SourceExit { .. },
+            reason: FailReason::Other,
             ..
         }
     ));
@@ -720,7 +720,10 @@ async fn a_sole_waiter_stopping_drops_the_run_and_a_shared_one_survives() {
         1,
         "the source's run dropped"
     );
-    assert!(cell.live.remembered(None).is_none(), "nothing remembered");
+    assert!(
+        cell.live.remembered(key, None).is_none(),
+        "nothing remembered"
+    );
 
     // Two waiters, one stopped: the other still gets the run's material.
     let (one, two) = (wait(live()), wait(live()));

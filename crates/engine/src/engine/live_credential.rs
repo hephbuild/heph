@@ -19,9 +19,9 @@
 use crate::engine::Engine;
 use crate::engine::cache_credential::LAPSE_LOCK_WAIT;
 use crate::engine::credential::{
-    Acquired, AuthRequiredError, Chain, CommandExit, CommandFailedError, CredentialCell,
-    CredentialLockBusy, DeclarationChanged, FilesWritten, Material, Rerun, RunFiles, RunRedaction,
-    StoreHit, expires_later, redact_adopted,
+    AcquireFailed, Acquired, AuthRequiredError, Chain, CommandExit, CommandFailedError,
+    CredentialCell, CredentialLockBusy, DeclarationChanged, FilesWritten, Material, RenderFailed,
+    Rerun, RunFiles, RunRedaction, StoreHit, expires_later, redact_adopted,
 };
 use crate::engine::credential_refresh::Clock;
 use crate::engine::credential_store::CredentialStore;
@@ -195,6 +195,27 @@ impl Refresher {
             Ok(path) => path,
             Err(cannot) => return Fetched::Cannot(cannot),
         };
+        let rerun = self.rerun(addr, path, held);
+        match path {
+            RefreshPath::Simple => rerun.await,
+            // Each lock wait inside is bounded (the nested credentials' too)
+            // and so is the source; the bound is on the rest: resolving the
+            // declaration, the nested credentials' own sources.
+            RefreshPath::Nested => match tokio::time::timeout(R_MAX, rerun).await {
+                Ok(fetched) => fetched,
+                Err(_) => Fetched::Failed {
+                    reason: FailReason::RefreshTimedOut,
+                    message: format!(
+                        "credential {addr}: the refresh did not finish within {}",
+                        hcore::units::format_duration(R_MAX)
+                    ),
+                },
+            },
+        }
+    }
+
+    /// [`run`](Self::run)'s re-run of the source along `path`, unbounded.
+    async fn rerun(&self, addr: &Addr, path: RefreshPath, held: Option<u64>) -> Fetched {
         #[cfg(test)]
         if let Some(fake) = &self.fake {
             // The fake stands in for the command: it runs under the permit
@@ -225,30 +246,16 @@ impl Refresher {
                     .await
             }
             RefreshPath::Nested => {
-                match tokio::time::timeout(
-                    R_MAX,
-                    engine.rerun_nested(
+                engine
+                    .rerun_nested(
                         addr,
                         &self.def,
                         self.source_index,
                         &self.chain,
                         LAPSE_LOCK_WAIT,
                         held,
-                    ),
-                )
-                .await
-                {
-                    Ok(rerun) => rerun,
-                    Err(_) => {
-                        return Fetched::Failed {
-                            reason: FailReason::TimedOut,
-                            message: format!(
-                                "credential {addr}: the refresh did not finish within {}",
-                                hcore::units::format_duration(R_MAX)
-                            ),
-                        };
-                    }
-                }
+                    )
+                    .await
             }
         };
         Fetched::of(addr, rerun)
@@ -275,8 +282,12 @@ pub enum FailReason {
     SourceExit { code: Option<i32> },
     /// The source needs a sign-in.
     LoginRequired { command: String },
-    /// The source, or the whole refresh, ran past its bound.
+    /// The source ran past its own bound.
     TimedOut,
+    /// The whole nested refresh ran past [`R_MAX`] (R-I5). Never
+    /// remembered: what it waited on may have been another holder, not the
+    /// source, so it is retried after the floor. Reported as `timed_out`.
+    RefreshTimedOut,
     /// A failure is remembered and the entry has not changed since (R-I7):
     /// no source ran.
     StoreStampUnchanged,
@@ -285,8 +296,29 @@ pub enum FailReason {
     /// The new material was held, but a presenter could not render the
     /// run's files from it: the old files stay (R-D3).
     RenderFailed,
+    /// The new material was held and rendered, but writing the run's files
+    /// failed (a full disk, a permission): the old files stay, and the
+    /// held material's files are written again after the floor.
+    WriteFailed,
     /// The declaration no longer declares the source as the run read it.
     DeclarationChanged,
+    /// A failure with no kind of its own: the declaration failing to
+    /// resolve, the material failing its kind check (E2), the store
+    /// refusing the write. The message says which.
+    Other,
+}
+
+impl FailReason {
+    /// Whether the cell remembers this failure against the entry's stamp
+    /// (D37, R-I7). Not a stop (D30), not a bound on a whole nested
+    /// refresh, which may have waited on another holder, and not a failure
+    /// of the run's own files: none of them is the source's answer.
+    fn remembered(&self) -> bool {
+        !matches!(
+            self,
+            Self::Cancelled | Self::RefreshTimedOut | Self::RenderFailed | Self::WriteFailed
+        )
+    }
 }
 
 /// Why a credential's material cannot be refreshed mid-run at all.
@@ -325,6 +357,26 @@ pub enum Origin {
     Source,
     /// The material store: another process refreshed first.
     Store,
+}
+
+impl Origin {
+    fn of(a: &Acquired) -> Self {
+        if a.from_disk {
+            Self::Store
+        } else {
+            Self::Source
+        }
+    }
+}
+
+/// Why rewriting a run's files failed, from the error's own types: a
+/// presenter's ([`RenderFailed`]), else the write's.
+fn files_failed(e: &anyhow::Error) -> FailReason {
+    if hcore::hmemoizer::find::<RenderFailed>(e).is_some() {
+        FailReason::RenderFailed
+    } else {
+        FailReason::WriteFailed
+    }
 }
 
 /// What one refresh came to, for the run that asked.
@@ -398,7 +450,12 @@ fn fail_reason(addr: &Addr, e: &anyhow::Error) -> FailReason {
     if hcore::hmemoizer::find::<DeclarationChanged>(e).is_some() {
         return FailReason::DeclarationChanged;
     }
-    FailReason::SourceExit { code: None }
+    // The source failed, but not as a command: an http source, a missing
+    // variable, a producer.
+    if hcore::hmemoizer::find::<AcquireFailed>(e).is_some() {
+        return FailReason::SourceExit { code: None };
+    }
+    FailReason::Other
 }
 
 type RefreshFuture = BoxFuture<'static, Fetched>;
@@ -413,15 +470,20 @@ pub(crate) struct CellLive {
 struct CellLiveState {
     /// The first fetch's choice, kept by the first live holder.
     refresher: Option<Arc<Refresher>>,
-    /// The refresh in flight. Weak: it lives only while a run or helper
-    /// waits on it, and dropping the last waiter drops the source's run,
-    /// which kills its process (R-I1, D25).
-    inflight: Option<WeakShared<RefreshFuture>>,
-    /// The last refresh's failure, until the entry's stamp moves (R-I7).
-    failure: Option<Failure>,
+    /// The refresh in flight, per holders' resolution key: holders under
+    /// another key (another source of the chain) share the cell, not its
+    /// refresh, whose material is not theirs (R-I5). Weak: it lives only
+    /// while a run or helper waits on it, and dropping the last waiter
+    /// drops the source's run, which kills its process (R-I1, D25). Almost
+    /// always one entry.
+    inflight: Vec<(String, WeakShared<RefreshFuture>)>,
+    /// The last refresh's failure per key, until that key's entry's stamp
+    /// moves (R-I7).
+    failures: Vec<Failure>,
 }
 
 struct Failure {
+    key: String,
     remembered: Remembered,
     message: String,
 }
@@ -439,44 +501,59 @@ impl CellLive {
         }
     }
 
-    /// The remembered failure's message, while `stamp` is the entry's stamp
-    /// it was remembered against. A moved stamp forgets it.
-    fn remembered(&self, stamp: Option<SystemTime>) -> Option<String> {
+    /// The failure remembered for `key`, while `stamp` is the stamp of its
+    /// entry it was remembered against. A moved stamp forgets it.
+    fn remembered(&self, key: &str, stamp: Option<SystemTime>) -> Option<String> {
         let mut st = self.state.lock();
-        let f = st.failure.as_ref()?;
+        let i = st.failures.iter().position(|f| f.key == key)?;
+        let f = st.failures.get(i)?;
         if f.remembered.store != stamp {
-            st.failure = None;
+            st.failures.swap_remove(i);
             return None;
         }
         Some(f.message.clone())
     }
 
-    /// The refresh in flight, or `start`'s, now in flight.
-    fn join(&self, start: impl FnOnce() -> RefreshFuture) -> Shared<RefreshFuture> {
+    /// The refresh in flight for holders under `key`, or `start`'s, now in
+    /// flight.
+    fn join(&self, key: &str, start: impl FnOnce() -> RefreshFuture) -> Shared<RefreshFuture> {
         let mut st = self.state.lock();
-        if let Some(shared) = st.inflight.as_ref().and_then(WeakShared::upgrade) {
+        st.inflight.retain(|(_, w)| w.upgrade().is_some());
+        if let Some(shared) = st
+            .inflight
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, w)| w.upgrade())
+        {
             return shared;
         }
         let shared = start().shared();
-        st.inflight = shared.downgrade();
+        if let Some(weak) = shared.downgrade() {
+            st.inflight.push((key.to_string(), weak));
+        }
         shared
     }
 
-    /// The refresh in flight ended with `fetched`, the entry's stamp now
-    /// `stamp`: remember a failure, forget one on success.
-    fn finish(&self, fetched: &Fetched, stamp: impl FnOnce() -> Option<SystemTime>) {
+    /// The refresh in flight for `key` ended with `fetched`, the entry's
+    /// stamp now `stamp`: remember a failure, forget one on success.
+    fn finish(&self, key: &str, fetched: &Fetched, stamp: impl FnOnce() -> Option<SystemTime>) {
         let mut st = self.state.lock();
-        st.inflight = None;
+        st.inflight.retain(|(k, _)| k != key);
         match fetched {
-            Fetched::Acquired(_) => st.failure = None,
-            Fetched::Failed { reason, message } if *reason != FailReason::Cancelled => {
-                st.failure = Some(Failure {
+            Fetched::Acquired(_) => st.failures.retain(|f| f.key != key),
+            Fetched::Failed { reason, message } if reason.remembered() => {
+                let failure = Failure {
+                    key: key.to_string(),
                     remembered: Remembered {
                         request: None,
                         store: stamp(),
                     },
                     message: message.clone(),
-                });
+                };
+                match st.failures.iter_mut().find(|f| f.key == key) {
+                    Some(f) => *f = failure,
+                    None => st.failures.push(failure),
+                }
             }
             Fetched::Failed { .. } | Fetched::Busy | Fetched::Cannot(_) => {}
         }
@@ -550,6 +627,10 @@ pub struct LiveCredential {
     /// steps and the write of one material finish before the next begins.
     adopting: tokio::sync::Mutex<()>,
     closed: AtomicBool,
+    /// `held`'s files failed to write ([`FailReason::WriteFailed`]): the
+    /// next refresh writes them again before it fetches anything. Only read
+    /// and set under `adopting`.
+    unwritten: AtomicBool,
 }
 
 impl std::fmt::Debug for LiveCredential {
@@ -614,6 +695,7 @@ impl LiveCredential {
             held: parking_lot::Mutex::new(acquired),
             adopting: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
+            unwritten: AtomicBool::new(false),
         })
     }
 
@@ -703,7 +785,45 @@ impl LiveCredential {
             Some((files, index)) => Some(files.rerender(*index, material).await),
             None => None,
         };
+        self.note_written(written.as_ref());
         Adopted::Held { written }
+    }
+
+    /// Remember whether `held`'s files are still to be written: only after
+    /// a write failure. A render failure is retried with the next material,
+    /// at its point (R-D3).
+    fn note_written(&self, written: Option<&anyhow::Result<FilesWritten>>) {
+        let unwritten =
+            matches!(written, Some(Err(e)) if files_failed(e) == FailReason::WriteFailed);
+        self.unwritten.store(unwritten, Ordering::Release);
+    }
+
+    /// Write `held`'s files again, after a write failure: the material was
+    /// held and scrubbed already. `None` when there is nothing to write: the
+    /// files were written since, or the run is closed.
+    async fn rewrite_held(&self) -> Option<Outcome> {
+        let _one = self.adopting.lock().await;
+        if !self.unwritten.load(Ordering::Acquire) || self.is_closed() {
+            return None;
+        }
+        let (files, index) = self.run.files.get()?;
+        let held = self.held();
+        let expires_at = held.material.expires_at;
+        let from = Origin::of(&held);
+        let written = files.rerender(*index, held.material).await;
+        self.note_written(Some(&written));
+        Some(match written {
+            Ok(written) => Outcome::Refreshed {
+                from,
+                old_expires_at: expires_at,
+                new_expires_at: expires_at,
+                written: Some(written),
+            },
+            Err(e) => Outcome::Failed {
+                reason: files_failed(&e),
+                message: format!("{e:#}"),
+            },
+        })
     }
 
     /// Refresh the run's material (R-I13): adopt the cell's when it is
@@ -713,20 +833,37 @@ impl LiveCredential {
     /// source under a permit of [`REFRESH_CLI_MAX`] — and adopt what it
     /// brings.
     ///
+    /// Files of the held material that failed to write are written again
+    /// first, while it is usable, and nothing else is done: a write failure
+    /// is retried after the floor, not at the new material's point.
+    ///
+    /// The refresh in flight joined is the one of holders under this
+    /// holder's key: a holder under another key in the cell runs its own.
+    ///
     /// Dropping this future stops waiting; the source's run stops only when
     /// nothing else waits on it (R-I1).
     pub async fn refresh(&self) -> Outcome {
         if let Some(a) = self.fresher_in_cell() {
             return self.adopted(a).await;
         }
-        if let Some(message) = self.cell.live.remembered(self.store.entry_stamp(&self.key)) {
+        if self.unwritten.load(Ordering::Acquire)
+            && self.held_usable().is_some()
+            && let Some(outcome) = self.rewrite_held().await
+        {
+            return outcome;
+        }
+        if let Some(message) = self
+            .cell
+            .live
+            .remembered(&self.key, self.store.entry_stamp(&self.key))
+        {
             return Outcome::Failed {
                 reason: FailReason::StoreStampUnchanged,
                 message,
             };
         }
         let baseline = self.held.lock().material.expires_at;
-        let shared = self.cell.live.join(|| self.start(baseline));
+        let shared = self.cell.live.join(&self.key, || self.start(baseline));
         match shared.await {
             Fetched::Acquired(a) => self.adopted(a).await,
             Fetched::Failed { reason, message } => Outcome::Failed { reason, message },
@@ -746,18 +883,14 @@ impl LiveCredential {
         let addr = self.addr.clone();
         async move {
             let fetched = fetch(&cell, &refresher, &store, &clock, &key, &addr, baseline).await;
-            cell.live.finish(&fetched, || store.entry_stamp(&key));
+            cell.live.finish(&key, &fetched, || store.entry_stamp(&key));
             fetched
         }
         .boxed()
     }
 
     async fn adopted(&self, a: Acquired) -> Outcome {
-        let from = if a.from_disk {
-            Origin::Store
-        } else {
-            Origin::Source
-        };
+        let from = Origin::of(&a);
         let new_expires_at = a.material.expires_at;
         let old_expires_at = self.held.lock().material.expires_at;
         match self.adopt(a).await {
@@ -765,7 +898,7 @@ impl LiveCredential {
             Adopted::Held {
                 written: Some(Err(e)),
             } => Outcome::Failed {
-                reason: FailReason::RenderFailed,
+                reason: files_failed(&e),
                 message: format!("{e:#}"),
             },
             Adopted::Held { written } => Outcome::Refreshed {
@@ -777,6 +910,14 @@ impl LiveCredential {
         }
     }
 
+    /// The held material, while it is usable on this hold's clock.
+    fn held_usable(&self) -> Option<Material> {
+        let held = self.held.lock();
+        held.material
+            .usable_at(self.clock.wall(), held.acquired_at)
+            .then(|| held.material.clone())
+    }
+
     /// The material to serve now (the helper's question): the cell's when
     /// it is fresher, adopted first; the held material while usable; else a
     /// refresh's. A helper never serves material that was not adopted
@@ -785,17 +926,11 @@ impl LiveCredential {
         if let Some(a) = self.fresher_in_cell() {
             self.adopt(a).await;
         }
-        let usable = || {
-            let held = self.held.lock();
-            held.material
-                .usable_at(self.clock.wall(), held.acquired_at)
-                .then(|| held.material.clone())
-        };
-        if let Some(m) = usable() {
+        if let Some(m) = self.held_usable() {
             return Ok(m);
         }
         let outcome = self.refresh().await;
-        if let Some(m) = usable() {
+        if let Some(m) = self.held_usable() {
             return Ok(m);
         }
         let addr = &self.addr;

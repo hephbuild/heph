@@ -20,6 +20,7 @@ use hcore::events::{
 };
 use hmodel::htaddr::Addr;
 use hplugin::credential::{Material, SKEW_MARGIN};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -266,6 +267,10 @@ pub enum Memory {
     /// The credential lock was busy (R-I6): not remembered, retried after the
     /// floor plus the jitter.
     Busy,
+    /// The last attempt failed in a way the cell does not remember: a write
+    /// of the run's files, or a nested refresh past `R_MAX`. Retried once
+    /// the floor has passed.
+    Retry,
     /// A failed refresh is remembered on the cell (R-I7): only a moved stamp of
     /// the credential's own store entry re-arms it, checked every floor.
     Remembered { stamp_moved: bool },
@@ -322,6 +327,7 @@ pub fn next_action(
             floor_wake = Wake::BusyRetry;
             None
         }
+        Memory::Retry => None,
         Memory::Remembered { stamp_moved } | Memory::StillCurrent { stamp_moved, .. }
             if stamp_moved =>
         {
@@ -503,6 +509,9 @@ struct Shared {
     ///
     /// [`REFRESH_EVENTS_CAP`]: hcore::failure::REFRESH_EVENTS_CAP
     emitted: parking_lot::Mutex<std::collections::VecDeque<CredentialRefreshData>>,
+    /// Teardown reported `stopped`: nothing is emitted after it. Set and
+    /// read under `tallies`' lock, which orders it.
+    stopped: AtomicBool,
 }
 
 impl Shared {
@@ -510,9 +519,15 @@ impl Shared {
     /// identical to the one emitted last for `i` (same outcome, reason and
     /// payload other than time and the attempt count) is not emitted again;
     /// `refreshed` always is, since each carries its new expiry (R-D12).
+    /// Nothing but `stopped` itself is emitted once the run stopped.
     fn emit(&self, i: usize, mut data: CredentialRefreshData, collapse: bool) {
         {
             let mut tallies = self.tallies.lock();
+            if self.stopped.load(Ordering::Relaxed)
+                && !matches!(data.outcome, RefreshOutcome::Stopped { .. })
+            {
+                return;
+            }
             let Some(t) = tallies.get_mut(i) else {
                 return;
             };
@@ -596,6 +611,7 @@ impl RunRefresher {
             consumer,
             tallies: parking_lot::Mutex::new(tallies),
             emitted: parking_lot::Mutex::default(),
+            stopped: AtomicBool::new(false),
         });
         for (i, t) in timed.iter().enumerate() {
             let point = t.schedule.point();
@@ -687,13 +703,14 @@ impl RunRefresher {
     /// calls it after the files are closed and removed (R-I1).
     pub(crate) fn stop(&self) {
         self.task.abort();
-        let counts: Vec<(u32, u32, u32)> = self
-            .shared
-            .tallies
-            .lock()
-            .iter()
-            .map(|t| (t.attempts, t.refreshed, t.failed))
-            .collect();
+        let counts: Vec<(u32, u32, u32)> = {
+            let tallies = self.shared.tallies.lock();
+            self.shared.stopped.store(true, Ordering::Relaxed);
+            tallies
+                .iter()
+                .map(|t| (t.attempts, t.refreshed, t.failed))
+                .collect()
+        };
         for (i, (attempts, refreshed, failed)) in counts.into_iter().enumerate() {
             self.shared.emit(
                 i,
@@ -722,8 +739,10 @@ fn fail_reason_name(r: &RefreshFailReason) -> &'static str {
         RefreshFailReason::LoginRequired { .. } => "login_required",
         RefreshFailReason::TimedOut => "timed_out",
         RefreshFailReason::RenderFailed => "render_failed",
+        RefreshFailReason::WriteFailed => "write_failed",
         RefreshFailReason::FilePinned => "file_pinned",
         RefreshFailReason::DeclarationChanged => "declaration_changed",
+        RefreshFailReason::Other => "other",
         RefreshFailReason::Unknown => "unknown",
     }
 }
@@ -732,11 +751,13 @@ fn fail_reason(r: FailReason) -> RefreshFailReason {
     match r {
         FailReason::SourceExit { code } => RefreshFailReason::SourceExit { code },
         FailReason::LoginRequired { command } => RefreshFailReason::LoginRequired { command },
-        FailReason::TimedOut => RefreshFailReason::TimedOut,
+        FailReason::TimedOut | FailReason::RefreshTimedOut => RefreshFailReason::TimedOut,
         FailReason::StoreStampUnchanged => RefreshFailReason::StoreStampUnchanged,
         FailReason::Cancelled => RefreshFailReason::Cancelled,
         FailReason::RenderFailed => RefreshFailReason::RenderFailed,
+        FailReason::WriteFailed => RefreshFailReason::WriteFailed,
         FailReason::DeclarationChanged => RefreshFailReason::DeclarationChanged,
+        FailReason::Other => RefreshFailReason::Other,
     }
 }
 
@@ -754,7 +775,7 @@ fn planned(t: &Timed, now: SystemTime, timing: &Timing) -> Option<SystemTime> {
     let floor = now.checked_add(timing.floor)?;
     match t.memory {
         Memory::CannotRefresh | Memory::Remembered { stamp_moved: false } => None,
-        Memory::Remembered { stamp_moved: true } => Some(floor),
+        Memory::Remembered { stamp_moved: true } | Memory::Retry => Some(floor),
         Memory::Busy => floor.checked_add(t.schedule.jitter),
         Memory::None => Some(t.schedule.point().max(floor)),
         Memory::StillCurrent { at, .. } => {
@@ -858,6 +879,12 @@ fn record(
     outcome: Outcome,
     timing: &Timing,
 ) -> bool {
+    // An attempt that finished after teardown closed the run: the run has
+    // reported `stopped`, and nothing is counted or emitted after it
+    // (R-I16). The timer's abort is lazy, so this does happen.
+    if t.live.is_closed() {
+        return false;
+    }
     let now = t.live.clock().wall();
     let held = t.live.held();
     let mut data = CredentialRefreshData {
@@ -916,14 +943,24 @@ fn record(
             data.outcome = RefreshOutcome::StillCurrent;
         }
         Outcome::Failed { reason, message } => {
-            let reason = fail_reason(reason);
             t.memory = match reason {
                 // Never remembered (D30); the new material was held, and
-                // only its files failed: retried at its own point.
-                RefreshFailReason::Cancelled | RefreshFailReason::RenderFailed => Memory::None,
-                _ => Memory::Remembered { stamp_moved: false },
+                // only a presenter failed: retried at its own point.
+                FailReason::Cancelled | FailReason::RenderFailed => Memory::None,
+                // The new material was held and its files failed to write,
+                // or a nested refresh ran past its bound: not the source's
+                // answer, so not remembered, and retried after the floor.
+                FailReason::WriteFailed | FailReason::RefreshTimedOut => Memory::Retry,
+                FailReason::SourceExit { .. }
+                | FailReason::LoginRequired { .. }
+                | FailReason::TimedOut
+                | FailReason::StoreStampUnchanged
+                | FailReason::DeclarationChanged
+                | FailReason::Other => Memory::Remembered { stamp_moved: false },
             };
-            if matches!(reason, RefreshFailReason::RenderFailed)
+            let held_moved = matches!(reason, FailReason::RenderFailed | FailReason::WriteFailed);
+            let reason = fail_reason(reason);
+            if held_moved
                 && let Some(s) = Schedule::new(
                     &held.material,
                     held.acquired_at,
