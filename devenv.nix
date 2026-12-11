@@ -173,9 +173,10 @@ let
   };
 
   binLocation = "$HOME/.local/bin/heph3";
-  # `install-<p>-plugin` for a credential presenter plugin `p` (crate
-  # `plugin-<p>-cdylib`): the body of `install-gh-plugin` with the name filled in.
-  installPresenterPlugin = p: ''
+  # `install-<p>-plugin` for a cloud plugin `p` (crate `plugin-<p>-cdylib`:
+  # credential presenters and/or remote-cache backends): the body of
+  # `install-gh-plugin` with the name filled in.
+  installCloudPlugin = p: ''
     cargo build --release -p plugin-${p}-cdylib
     target="$(target-dir .)"
     if [ "$(uname -s)" = "Darwin" ]; then
@@ -194,7 +195,7 @@ let
         && go run . -name ${p} -host-path "$name" -checksum-from "$dest/$name" -out "$dest/heph-${p}-plugin.json" )
     echo "installed ${p} plugin -> $dest"
   '';
-  qualityCrates = "-p heph -p e2e -p bin-e2e -p testkit -p plugingo-e2e -p htspec-derive -p core -p config -p coreutils -p template -p sqlite -p walk -p proc -p execrunner -p model -p attach -p sandboxfuse -p plugin -p plugin-abi -p plugin-sdk -p plugin-stabby -p plugin-go-cdylib -p builtins -p plugin-buildfile -p driver-support -p driver-bridge -p plugin-exec -p plugin-nix -p plugin-devenv -p plugin-devenv-cdylib -p plugin-http -p plugin-oci -p plugin-query -p plugin-go -p plugin-gh -p plugin-gh-cdylib -p plugin-aws -p plugin-aws-cdylib -p plugin-gcp -p plugin-gcp-cdylib -p plugin-k8s -p plugin-k8s-cdylib -p archive -p plugin-archive -p plugin-oci-cdylib -p plugin-entrypoint-test-cdylib -p telemetry -p tui -p lock -p fetch -p selfupdate -p cache-objstore -p engine -p xstarlark-fmt -p bench-corpus -p bench -p output -p output-derive";
+  qualityCrates = "-p heph -p e2e -p bin-e2e -p testkit -p plugingo-e2e -p htspec-derive -p core -p config -p coreutils -p template -p sqlite -p walk -p proc -p execrunner -p model -p attach -p sandboxfuse -p plugin -p plugin-abi -p plugin-sdk -p plugin-stabby -p plugin-go-cdylib -p builtins -p plugin-buildfile -p driver-support -p driver-bridge -p plugin-exec -p plugin-nix -p plugin-devenv -p plugin-devenv-cdylib -p plugin-http -p plugin-oci -p plugin-query -p plugin-go -p plugin-gh -p plugin-gh-cdylib -p plugin-aws -p plugin-aws-cdylib -p plugin-gcp -p plugin-gcp-cdylib -p plugin-k8s -p plugin-k8s-cdylib -p plugin-azure -p plugin-azure-cdylib -p archive -p plugin-archive -p plugin-oci-cdylib -p plugin-entrypoint-test-cdylib -p telemetry -p tui -p lock -p fetch -p selfupdate -p cache-objstore -p engine -p xstarlark-fmt -p bench-corpus -p bench -p output -p output-derive";
 in
 {
   # https://devenv.sh/basics/
@@ -665,7 +666,7 @@ in
       cp "$src/heph-go-plugin_''${os}_''${arch}.$ext"  "$dist/heph-go-plugin.$ext"
       cp "$src/heph-gh-plugin_''${os}_''${arch}.$ext" "$dist/heph-gh-plugin.$ext"
       cp "$src/heph-oci-plugin_''${os}_''${arch}.$ext" "$dist/heph-oci-plugin.$ext"
-      for p in aws gcp k8s; do
+      for p in aws gcp k8s azure; do
         cp "$src/heph-$p-plugin_''${os}_''${arch}.$ext" "$dist/heph-$p-plugin.$ext"
       done
       cp "$src/heph-devenv-plugin_''${os}_''${arch}.$ext" "$dist/heph-devenv-plugin.$ext"
@@ -679,7 +680,7 @@ in
       # (and uploads unpublished). Without the local shell's workspace-wide
       # feature unification (see `enterShell`): the build job does not have it.
       env -u __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS -u CARGO_UNSTABLE_FEATURE_UNIFICATION -u CARGO_RESOLVER_FEATURE_UNIFICATION \
-        cargo build --release --locked --bin heph --lib -p heph -p plugin-go-cdylib -p plugin-gh-cdylib -p plugin-oci-cdylib -p plugin-aws-cdylib -p plugin-gcp-cdylib -p plugin-k8s-cdylib -p plugin-devenv-cdylib -p plugin-entrypoint-test-cdylib
+        cargo build --release --locked --bin heph --lib -p heph -p plugin-go-cdylib -p plugin-gh-cdylib -p plugin-oci-cdylib -p plugin-aws-cdylib -p plugin-gcp-cdylib -p plugin-k8s-cdylib -p plugin-azure-cdylib -p plugin-devenv-cdylib -p plugin-entrypoint-test-cdylib
       out="$target/release"
 
       # cargo's build lock covers the build but not the gap between it and the
@@ -696,7 +697,7 @@ in
       fingerprint() {
         stat -c '%i %s %Y' "$@" 2>/dev/null || stat -f '%i %z %m' "$@"
       }
-      before="$(fingerprint "$out/heph" "$out/libplugin_go_cdylib.$ext" "$out/libplugin_gh_cdylib.$ext" "$out/libplugin_oci_cdylib.$ext" "$out/libplugin_aws_cdylib.$ext" "$out/libplugin_gcp_cdylib.$ext" "$out/libplugin_k8s_cdylib.$ext" "$out/libplugin_devenv_cdylib.$ext" "$out/libplugin_entrypoint_test_cdylib.$ext")"
+      before="$(fingerprint "$out/heph" "$out/libplugin_go_cdylib.$ext" "$out/libplugin_gh_cdylib.$ext" "$out/libplugin_oci_cdylib.$ext" "$out/libplugin_aws_cdylib.$ext" "$out/libplugin_gcp_cdylib.$ext" "$out/libplugin_k8s_cdylib.$ext" "$out/libplugin_azure_cdylib.$ext" "$out/libplugin_devenv_cdylib.$ext" "$out/libplugin_entrypoint_test_cdylib.$ext")"
 
       cp "$out/heph"                       "$dist/heph"
       cp "$out/libplugin_go_cdylib.$ext"   "$dist/heph-go-plugin.$ext"
@@ -705,10 +706,11 @@ in
       cp "$out/libplugin_aws_cdylib.$ext"  "$dist/heph-aws-plugin.$ext"
       cp "$out/libplugin_gcp_cdylib.$ext"  "$dist/heph-gcp-plugin.$ext"
       cp "$out/libplugin_k8s_cdylib.$ext"  "$dist/heph-k8s-plugin.$ext"
+      cp "$out/libplugin_azure_cdylib.$ext" "$dist/heph-azure-plugin.$ext"
       cp "$out/libplugin_devenv_cdylib.$ext" "$dist/heph-devenv-plugin.$ext"
       cp "$out/libplugin_entrypoint_test_cdylib.$ext" "$dist/test-entrypoint-plugin.$ext"
 
-      after="$(fingerprint "$out/heph" "$out/libplugin_go_cdylib.$ext" "$out/libplugin_gh_cdylib.$ext" "$out/libplugin_oci_cdylib.$ext" "$out/libplugin_aws_cdylib.$ext" "$out/libplugin_gcp_cdylib.$ext" "$out/libplugin_k8s_cdylib.$ext" "$out/libplugin_devenv_cdylib.$ext" "$out/libplugin_entrypoint_test_cdylib.$ext")"
+      after="$(fingerprint "$out/heph" "$out/libplugin_go_cdylib.$ext" "$out/libplugin_gh_cdylib.$ext" "$out/libplugin_oci_cdylib.$ext" "$out/libplugin_aws_cdylib.$ext" "$out/libplugin_gcp_cdylib.$ext" "$out/libplugin_k8s_cdylib.$ext" "$out/libplugin_azure_cdylib.$ext" "$out/libplugin_devenv_cdylib.$ext" "$out/libplugin_entrypoint_test_cdylib.$ext")"
       if [ "$before" != "$after" ]; then
         echo "e2e: $out changed while staging — another build in this" >&2
         echo "e2e: worktree raced this one. Re-run." >&2
@@ -718,7 +720,7 @@ in
       if [ "$os" = "darwin" ]; then
         # Same post-processing the shipped macOS artifacts get, so a local run
         # tests the same bytes CI would publish.
-        for f in "$dist/heph" "$dist/heph-go-plugin.$ext" "$dist/heph-gh-plugin.$ext" "$dist/heph-oci-plugin.$ext" "$dist/heph-aws-plugin.$ext" "$dist/heph-gcp-plugin.$ext" "$dist/heph-k8s-plugin.$ext" "$dist/heph-devenv-plugin.$ext" "$dist/test-entrypoint-plugin.$ext"; do
+        for f in "$dist/heph" "$dist/heph-go-plugin.$ext" "$dist/heph-gh-plugin.$ext" "$dist/heph-oci-plugin.$ext" "$dist/heph-aws-plugin.$ext" "$dist/heph-gcp-plugin.$ext" "$dist/heph-k8s-plugin.$ext" "$dist/heph-azure-plugin.$ext" "$dist/heph-devenv-plugin.$ext" "$dist/test-entrypoint-plugin.$ext"; do
           bash "$DEVENV_ROOT/scripts/macos-portable.sh" "$f"
         done
       fi
@@ -734,7 +736,7 @@ in
       # After macos-portable.sh, not before: both re-sign, and this one must
       # have the last word or the signature covers pre-patch bytes.
       version="$(bash "$DEVENV_ROOT/.github/workflows/version.sh")"
-      for f in "$dist/heph" "$dist/heph-go-plugin.$ext" "$dist/heph-gh-plugin.$ext" "$dist/heph-oci-plugin.$ext" "$dist/heph-aws-plugin.$ext" "$dist/heph-gcp-plugin.$ext" "$dist/heph-k8s-plugin.$ext" "$dist/heph-devenv-plugin.$ext" "$dist/test-entrypoint-plugin.$ext"; do
+      for f in "$dist/heph" "$dist/heph-go-plugin.$ext" "$dist/heph-gh-plugin.$ext" "$dist/heph-oci-plugin.$ext" "$dist/heph-aws-plugin.$ext" "$dist/heph-gcp-plugin.$ext" "$dist/heph-k8s-plugin.$ext" "$dist/heph-azure-plugin.$ext" "$dist/heph-devenv-plugin.$ext" "$dist/test-entrypoint-plugin.$ext"; do
         bash "$DEVENV_ROOT/scripts/patch-slot.sh" "$f" "version=$version"
       done
     fi
@@ -879,13 +881,15 @@ in
     echo "installed oci plugin -> $dest"
   '';
 
-  # Build + install the credential presenter plugins (`aws`, `gcp`, `k8s`: a
-  # cdylib + manifest each, presenters only), the same publish flow as
-  # `install-gh-plugin`. Reference one from config with a
+  # Build + install the cloud plugins (`aws`, `gcp`, `k8s`, `azure`: a cdylib +
+  # manifest each; credential presenters, and the `s3://`/`gs://`/`az://`
+  # remote-cache backends), the same publish flow as `install-gh-plugin`.
+  # Reference one from config with a
   # `path: ~/.heph/plugins/aws/heph-aws-plugin.json` entry.
-  scripts.install-aws-plugin.exec = installPresenterPlugin "aws";
-  scripts.install-gcp-plugin.exec = installPresenterPlugin "gcp";
-  scripts.install-k8s-plugin.exec = installPresenterPlugin "k8s";
+  scripts.install-aws-plugin.exec = installCloudPlugin "aws";
+  scripts.install-gcp-plugin.exec = installCloudPlugin "gcp";
+  scripts.install-k8s-plugin.exec = installCloudPlugin "k8s";
+  scripts.install-azure-plugin.exec = installCloudPlugin "azure";
 
   scripts.install-devenv-plugin.exec = ''
     cargo build --release -p plugin-devenv-cdylib
