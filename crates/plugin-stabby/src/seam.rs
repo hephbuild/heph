@@ -103,6 +103,7 @@ impl PluginComponents {
             presenters: SVec::new(),
             credential_decl: SVec::new(),
             sources: SVec::new(),
+            backends: SVec::new(),
             meta: SVec::new(),
         }
     }
