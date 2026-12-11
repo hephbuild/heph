@@ -1598,6 +1598,164 @@ target(name = "cf", driver = "auth.credential",
     Ok(())
 }
 
+/// An `exec` source counting its runs in `counter`, yielding `{"token": token}`
+/// and presented as `var`. The `ttl` gives it an expiry, without which the
+/// store files nothing.
+fn counting_credential(name: &str, counter: &std::path::Path, token: &str, var: &str) -> String {
+    format!(
+        r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c",
+           "echo x >> {c}; printf '{{\"token\":\"{token}\"}}'"],
+           fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"{var}": "${{token}}"}}}})
+"#,
+        c = counter.display()
+    )
+}
+
+/// The keys of the store entries filed for `addr`, sorted.
+fn store_keys_of(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<String>> {
+    let store = ws.engine.home.join("auth");
+    let mut keys = Vec::new();
+    for entry in std::fs::read_dir(&store)
+        .with_context(|| format!("list the credential store {}", store.display()))?
+    {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
+            .with_context(|| format!("parse store entry {}", path.display()))?;
+        if v.pointer("/addr").and_then(serde_json::Value::as_str) != Some(addr) {
+            continue;
+        }
+        keys.extend(
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string),
+        );
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+/// The resolution key `addr`'s first source is filed under when the
+/// credentials acquired before it have the keys `parents`: the engine's
+/// source config key (the serialized declaration, then its `env` when it has
+/// one) through the store's `resolution_key`.
+async fn first_source_key(
+    ws: &Workspace,
+    addr: &str,
+    parents: &[String],
+) -> anyhow::Result<String> {
+    let spec = ws.get_spec(addr).await?;
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    let source = def.sources.first().context("a declaration with a source")?;
+    let mut config = serde_json::to_string(source)?;
+    let env = source.own_env(ws.dir.path())?;
+    if !env.is_empty() {
+        config.push('\n');
+        config.push_str(&serde_json::to_string(&env)?);
+    }
+    Ok(heph::engine::credential_store::resolution_key(
+        addr, &config, parents,
+    ))
+}
+
+/// A credential a source names is fetched once, under the chain it was first
+/// fetched with. Presenting it to the source's command reuses that fetch:
+/// re-acquiring it under the chain that already holds its own key ran its
+/// command a second time and filed a second entry nothing reads.
+#[tokio::test]
+async fn a_source_credential_is_fetched_once_under_its_first_fetch_key() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let counter = ws.dir.path().join("b-runs");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{b}
+target(name = "a", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "printf '{{\"token\":\"a-with-%s\"}}' \"$B\""],
+           fields = {{"token": "token"}},
+           credentials = ["//auth:b"])],
+       present = {{"env": {{"A": "${{token}}"}}}})
+"#,
+            b = counting_credential("b", &counter, "b1", "B"),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:a"], run = ["printf '%s' \"$A\" > o.txt"])"#,
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:x").await?),
+        "a-with-b1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&counter)?.lines().count(),
+        1,
+        "b's command runs once"
+    );
+    assert_eq!(
+        store_keys_of(&ws, "//auth:b")?,
+        vec![first_source_key(&ws, "//auth:b", &[]).await?],
+        "b has one entry, under the root chain it was first fetched with"
+    );
+    Ok(())
+}
+
+/// With two credentials on a source, the second is fetched under the first's
+/// key — the chain its first fetch used — and each is fetched once: the
+/// presentation finds each one under the chain that was current when it was
+/// acquired, not the chain holding every key.
+#[tokio::test]
+async fn each_source_credential_is_fetched_once_under_the_keys_before_it() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let (c0, c1) = (ws.dir.path().join("b0-runs"), ws.dir.path().join("b-runs"));
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"{b0}{b}
+target(name = "a", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "printf '{{\"token\":\"a-with-%s-%s\"}}' \"$B0\" \"$B\""],
+           fields = {{"token": "token"}},
+           credentials = ["//auth:b0", "//auth:b"])],
+       present = {{"env": {{"A": "${{token}}"}}}})
+"#,
+            b0 = counting_credential("b0", &c0, "zero", "B0"),
+            b = counting_credential("b", &c1, "one", "B"),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        r#"target(name = "x", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:a"], run = ["printf '%s' \"$A\" > o.txt"])"#,
+    );
+    assert_eq!(
+        common::artifact_string(&*ws.run("//app:x").await?),
+        "a-with-zero-one"
+    );
+    for (counter, name) in [(&c0, "b0"), (&c1, "b")] {
+        assert_eq!(
+            std::fs::read_to_string(counter)?.lines().count(),
+            1,
+            "{name}'s command runs once"
+        );
+    }
+    let k0 = first_source_key(&ws, "//auth:b0", &[]).await?;
+    assert_eq!(store_keys_of(&ws, "//auth:b0")?, vec![k0.clone()]);
+    assert_eq!(
+        store_keys_of(&ws, "//auth:b")?,
+        vec![first_source_key(&ws, "//auth:b", &[k0]).await?],
+        "b is keyed under b0's key, the chain its first fetch had"
+    );
+    Ok(())
+}
+
 /// One acquisition serves every **concurrent** consumer. This is a
 /// single-flighting property, not a memoization one — running the consumers one
 /// after another would prove only that the second read a cache the first filled,

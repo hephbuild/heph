@@ -148,6 +148,9 @@ pub struct Chain {
     visited: Vec<Addr>,
     keys: Vec<String>,
     consumer: Option<Addr>,
+    /// `keys.len()` at the last `descend`: the keys from here on are those of
+    /// the credentials the source this chain descended into names, in order.
+    own_from: usize,
 }
 
 impl Chain {
@@ -186,6 +189,7 @@ impl Chain {
             visited,
             keys: self.keys.clone(),
             consumer: self.consumer.clone(),
+            own_from: self.keys.len(),
         }
     }
 
@@ -196,6 +200,19 @@ impl Chain {
             visited: self.visited.clone(),
             keys,
             consumer: self.consumer.clone(),
+            own_from: self.own_from,
+        }
+    }
+
+    /// The chain the `i`th credential of the source this chain descended
+    /// into was acquired under: the keys before the source's own, then those
+    /// of its credentials before the `i`th. Never the `i`th's own key, so
+    /// presenting it finds the acquisition rather than starting another.
+    fn for_source_credential(&self, i: usize) -> Self {
+        let n = self.own_from.saturating_add(i).min(self.keys.len());
+        Self {
+            keys: self.keys.get(..n).unwrap_or_default().to_vec(),
+            ..self.clone()
         }
     }
 
@@ -1827,11 +1844,16 @@ impl Engine {
         );
         let mut presented = CredentialTeardown::none();
         let mut source_mounts = Vec::with_capacity(source.credentials.len());
-        for cred in &source.credentials {
+        for (i, cred) in source.credentials.iter().enumerate() {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
             let cred_spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
             let cred_def = parse_declaration(&cred_spec)?;
-            let acquired = self.acquire_credential(rs, &cred_addr, chain).await?;
+            // `chain` already holds every one of the source's credential keys,
+            // this one's included; acquiring under it would key this
+            // credential apart from the fetch `acquire_source` just made, and
+            // run its source a second time. Present the first fetch.
+            let under = chain.for_source_credential(i);
+            let acquired = self.acquire_credential(rs, &cred_addr, &under).await?;
             let source_decl = cred_def.sources.get(acquired.source_index);
             let present = match source_decl {
                 Some(sd) => cred_def.presentation_for(sd)?,
@@ -1849,7 +1871,7 @@ impl Engine {
             let slot = HelperSlot {
                 rs,
                 teardown: &mut presented,
-                chain,
+                chain: &under,
             };
             source_mounts.push(
                 self.present_material(&cred_addr, present, &acquired, &dir, &values, slot)
