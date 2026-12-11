@@ -896,7 +896,7 @@ when a token expires while a target is still running.
 | | Survives expiry | |
 |---|---|---|
 | `helper` | **yes** | heph writes a config file naming `heph __auth-helper` as the tool's own credential process. The tool calls back whenever it needs a fresh credential. No loopback server, no file rewriting, no background refresh task. |
-| `files` | sometimes | Written by the host at `0600`, destroyed at run end. `${file:name}` resolves to the absolute path. Rewritten before expiry when the material has one (see "Refresh ahead" below); it survives expiry if the consuming SDK re-reads the file, and the runner does not pin it (R-E3). |
+| `files` | sometimes | Written by the host at `0600`, destroyed at run end. `${file:name}` resolves to the absolute path. Rewritten before expiry when the material has one (see "Refresh ahead" below); it survives expiry if the consuming SDK re-reads the file, and the runner does not pin it (see "A runner that pins the file" under "Refresh ahead"). |
 | `env` | **no** | Static material handed over once. If it expires mid-target, the target fails. |
 
 ### Refresh ahead: files rewritten before they expire
@@ -996,7 +996,9 @@ expiry, the attempt and the next one planned. Its `outcome.kind` is one of:
 | `busy` | Another process held the credential's lock past its bound; retried after the floor. |
 | `cannot_refresh` | The source cannot be re-run mid-run (`target_source`: a target or runner-target source; `no_sandbox`; `no_source`). The task stops for this credential. |
 | `short_lifetime` | The material lives under 60 s: refreshes are paced by the floor. |
-| `snapshot_only` | Material that cannot be refreshed in place: `file_pinned` (a file the runner bind-mounted, R-E3) or `env` (a variable holding material that expires within 15 minutes, or within the target's `timeout`, reported once when the run starts, with a warning). |
+| `snapshot_only` | Material that cannot be refreshed in place; `reason` says which: |
+| ↳ `reason: file_pinned` | A presented file the runner bind-mounted (see "A runner that pins the file" below): rewriting it failed with `EBUSY`. Reported once; the file is not rewritten again. |
+| ↳ `reason: env` | An environment variable holds material that expires within 15 minutes, or within the target's `timeout`. Reported once when the run starts, with a warning naming the variables. |
 | `stopped` | The run ended: the task stopped. Counts `attempts`, `refreshed` and `failed` over the run. |
 
 A repeat collapses: an attempt whose outcome (its reason included), `via`
@@ -1020,13 +1022,16 @@ only from material already held, by this process or by the credential store
 (`from: process|store`). `explain` acquires nothing. Before a run or
 `heph auth login` has acquired the material, and for material the store
 never keeps (an `env` source's, an Actions id_token), it says "not predicted:
-nothing holds the material yet". It is a prediction, not a guarantee: a runner that
-pins the file (R-E3) or a tool that reads it once is not visible to it.
+nothing holds the material yet" (`--json`: `mode: not_predicted`, `reason:
+nothing_held`); a presentation it cannot render without a build is
+`not_predicted` with `render_failed`, the expiry still given. It is a
+prediction, not a guarantee: a runner that pins the file or a tool that
+reads it once is not visible to it.
 
 **What it does not cover.**
 
-- **R-E3. A runner that copies the auth directory, or bind-mounts one file,
-  pins the old inode.** That target keeps a snapshot. A rename that fails
+- **A runner that pins the file.** A runner that copies the auth directory,
+  or bind-mounts one file, pins the old inode. That target keeps a snapshot. A rename that fails
   with `EBUSY` marks the file `snapshot_only{file_pinned}` once and stops
   rewriting it. See `docs/EXEC_RUNNERS.md`.
 - **An SDK that reads the file once** keeps the token it read. Refresh ahead
@@ -1035,7 +1040,7 @@ pins the file (R-E3) or a tool that reads it once is not visible to it.
   handed over once. The Terraform (and OpenTofu) google provider's
   `GOOGLE_OAUTH_ACCESS_TOKEN`, for one, is a snapshot: an apply that outlives
   the token fails with it expired.
-- **R-E6. A run without log capture** (an invocation run, such as an
+- **A run without log capture** (an invocation run, such as an
   interactive rollout) keeps the scrub needles it started with for the
   terminal and the session recording: a refreshed token the target itself
   prints there is not scrubbed. Its failure scrub still learns every
@@ -1830,8 +1835,9 @@ set, not only of the values presented to it: a presented token minted from a
 source's own credential can carry that credential, and a run that prints a part
 of it is scrubbed too. A refresh, whether the run's refresh-ahead task or the
 helper socket ran it, reaches that scrub and the run log before the new
-material is served or written to a file (but see R-E6 and R-E7 under
-"Refresh ahead").
+material is served or written to a file (but see "A run without log
+capture", and how many old tokens a redaction set keeps, under "Refresh
+ahead").
 
 A source command that fails has its **stderr recorded**: the failure keeps its
 last 20 lines (at most 4 KiB, saying how many earlier lines are not shown), and
