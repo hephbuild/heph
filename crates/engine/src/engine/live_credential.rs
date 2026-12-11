@@ -48,6 +48,16 @@ pub const R_MAX: Duration = Duration::from_secs(120);
 /// The permits of [`REFRESH_CLI_MAX`]. Never closed.
 static REFRESH_CLI: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REFRESH_CLI_MAX);
 
+/// A permit of [`REFRESH_CLI_MAX`] for one refresh's source command
+/// (R-I13). Taken under the credential lock, once the store was checked
+/// again, so nothing but a running command holds one: not a cell or store
+/// hit, not a wait on the lock (up to `LAPSE_LOCK_WAIT`), not a nested
+/// refresh resolving its declaration and its own credentials. `None` never
+/// happens: the semaphore is never closed.
+pub(crate) async fn refresh_cli_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    REFRESH_CLI.acquire().await.ok()
+}
+
 /// Material the cache client signs with, and when it lapses.
 pub(crate) struct Held {
     pub(crate) client: Arc<ClientMaterial>,
@@ -143,12 +153,12 @@ impl Refresher {
         }
     }
 
-    /// The permits a source run waits on: the process's, unless a test
+    /// The permits a fake source run waits on: the process's, unless a test
     /// gave this refresher its own. A paused-clock test needs its own: a
     /// wait on a permit another test's runtime holds lets its clock
     /// auto-advance.
+    #[cfg(test)]
     fn permits(&self) -> &tokio::sync::Semaphore {
-        #[cfg(test)]
         if let Some(own) = &self.permits {
             return own;
         }
@@ -176,19 +186,22 @@ impl Refresher {
         })
     }
 
-    /// Re-run the source, under a permit of [`REFRESH_CLI_MAX`].
-    async fn run(&self, addr: &Addr) -> Fetched {
+    /// Re-run the source for material expiring at `held`: a store entry
+    /// stands in for the run only when it expires later (R-D5), and the
+    /// source's command runs under a permit of [`REFRESH_CLI_MAX`]
+    /// ([`refresh_cli_permit`]).
+    async fn run(&self, addr: &Addr, held: Option<u64>) -> Fetched {
         let path = match self.path() {
             Ok(path) => path,
             Err(cannot) => return Fetched::Cannot(cannot),
         };
-        // Never closed, so never an error; a refresh that could not wait
-        // would be one more CLI run than the cap.
-        let Ok(_permit) = self.permits().acquire().await else {
-            return Fetched::Busy;
-        };
         #[cfg(test)]
         if let Some(fake) = &self.fake {
+            // The fake stands in for the command: it runs under the permit
+            // the command would.
+            let Ok(_permit) = self.permits().acquire().await else {
+                return Fetched::Busy;
+            };
             return Fetched::of(addr, fake().await);
         }
         let Some(engine) = self.engine.upgrade() else {
@@ -207,7 +220,7 @@ impl Refresher {
                         self.source_index,
                         &self.chain,
                         LAPSE_LOCK_WAIT,
-                        StoreHit::Fresher,
+                        StoreHit::FresherThan(held),
                     )
                     .await
             }
@@ -220,6 +233,7 @@ impl Refresher {
                         self.source_index,
                         &self.chain,
                         LAPSE_LOCK_WAIT,
+                        held,
                     ),
                 )
                 .await
@@ -843,7 +857,7 @@ async fn fetch(
         cell.publish(a.clone());
         return Fetched::Acquired(a);
     }
-    let fetched = refresher.run(addr).await;
+    let fetched = refresher.run(addr, baseline).await;
     if let Fetched::Acquired(a) = &fetched {
         cell.publish(a.clone());
     }

@@ -487,6 +487,56 @@ async fn refresh_ahead_neither_resolves_a_spec_nor_probes() -> anyhow::Result<()
     Ok(())
 }
 
+/// R-I13, R-D5: a refresh ahead of the held entry's own refresh point — a
+/// jittered timer's always is — runs the source. The store's entry is the
+/// held material itself, and still before its point, so `get_fresher`
+/// accepts it; under the credential lock it was taken as the refresh's
+/// result, which then did not move (`StillCurrent`). A timer told that
+/// waits a floor, and a short-lived token lapses waiting: the stall seen as
+/// "the run's timer never refreshed".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_before_the_held_entrys_point_runs_the_source() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let root = ws.dir.path().to_path_buf();
+    let (counter, fresh) = (root.join("runs"), root.join("fresh"));
+    let script = counting_source(&ws, "c", &counter, &fresh);
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "{script}"], fields = {{"token": "token"}},
+                                 expires = "exp")],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            script = script.display(),
+        ),
+    );
+    // Hour-long tokens, each a second after the last: `t2` expires later.
+    std::fs::write(&fresh, "")?;
+    let addr = parse_addr(CRED)?;
+    let def = kept_def(&ws.engine, &addr).await?;
+    let live = live_on(&ws.engine, &addr, &def, never_acquired());
+    let first = tokio::time::timeout(BOUND, live.refresh()).await?;
+    assert!(matches!(first, Outcome::Refreshed { .. }), "{first:?}");
+    assert_eq!(token(&live.held().material), "t1");
+    assert_eq!(entries_of(&ws, CRED)?.len(), 1, "t1 is in the store");
+
+    let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Refreshed {
+                from: heph::engine::live_credential::Origin::Source,
+                ..
+            }
+        ),
+        "the held entry is not a refresh's result: {outcome:?}"
+    );
+    assert_eq!(runs(&counter), 2, "the source ran again");
+    assert_eq!(token(&live.held().material), "t2");
+    Ok(())
+}
+
 /// The nested-path workspace: `//auth:c`'s one source names `//auth:p` as a
 /// credential of its own. `c`'s command, when `edited`, yields another
 /// token.

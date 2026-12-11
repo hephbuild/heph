@@ -652,11 +652,13 @@ pub(crate) enum StoreHit {
     /// Any entry still usable: a first fetch, and a cache client whose
     /// material lapsed.
     Usable,
-    /// Only an entry before its own refresh point (R-I3): a run refreshing
-    /// ahead of expiry holds an entry past that point, and a usable one is
-    /// the very material it is replacing. A fresher one is another
+    /// Only an entry before its own refresh point (R-I3, R-D5) that expires
+    /// later than the material a run holds, expiring at the given time (R-D6):
+    /// a usable entry is the very material the run is replacing, and so is
+    /// one still before its point, which the held entry is whenever the
+    /// run's timer fires inside its jitter. A fresher one is another
     /// process's refresh (R-I13).
-    Fresher,
+    FresherThan(Option<u64>),
 }
 
 impl StoreHit {
@@ -668,7 +670,9 @@ impl StoreHit {
     ) -> Option<crate::engine::credential_store::Hit> {
         match self {
             Self::Usable => store.get(key, now),
-            Self::Fresher => store.get_fresher(key, now),
+            Self::FresherThan(held) => store
+                .get_fresher(key, now)
+                .filter(|hit| expires_later(hit.material.expires_at, held)),
         }
     }
 }
@@ -1614,6 +1618,12 @@ impl Engine {
             }));
         }
 
+        // A live refresh's command counts against the process cap (R-I13);
+        // the lock wait and the store checks above held no permit.
+        let _permit = match stand_in {
+            StoreHit::FresherThan(_) => crate::engine::live_credential::refresh_cli_permit().await,
+            StoreHit::Usable => None,
+        };
         let acquired_at = SystemTime::now();
         let mut material = self
             .acquire_from(rs, addr, source, &key, &inner)
@@ -1807,6 +1817,7 @@ impl Engine {
         source_index: usize,
         chain: &Chain,
         lock_wait: std::time::Duration,
+        held: Option<u64>,
     ) -> anyhow::Result<Rerun> {
         let rs = self.new_state();
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
@@ -1831,7 +1842,7 @@ impl Engine {
                 &label,
                 chain,
                 Some(lock_wait),
-                StoreHit::Fresher,
+                StoreHit::FresherThan(held),
             )
             .await
         {

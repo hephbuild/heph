@@ -936,9 +936,11 @@ which is still usable.
 A refresh is the source the first fetch chose, re-run as a lapse would re-run
 it (see "The callback asks the run, not the chain"): the same `ttl`, kind
 check and store key, never a walk of the chain and never a build. Before it
-runs the source it takes a fresher store entry another process wrote, and one
-refresh runs per credential at a time in a process, at most four at once across
-credentials. The new file is written beside the old one and renamed over it,
+runs the source it takes a fresher store entry another process wrote (one
+that expires later than the material the run holds), and one refresh runs per
+credential at a time in a process, at most four source commands at once across
+credentials. Only a running command counts against the four: a refresh waiting
+on another process's lock does not. The new file is written beside the old one and renamed over it,
 so a reader sees the old bytes or the new ones, never a partial file. The
 rewrite reaches nothing hashed: not the def, not `hashin`, not a stored
 artifact.
