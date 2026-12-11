@@ -1066,11 +1066,17 @@ const STORM: usize = 50;
 ///
 /// [`SANDBOXES_PER_CPU`]: heph::engine::resource_pool::SANDBOXES_PER_CPU
 fn storm_workspace() -> Workspace {
+    workspace_running_at_once(STORM)
+}
+
+/// A workspace whose engine runs `n` managed `cpu: 0` targets at once, on
+/// any host (see [`storm_workspace`]).
+fn workspace_running_at_once(n: usize) -> Workspace {
     let per_cpu = usize::try_from(heph::engine::resource_pool::SANDBOXES_PER_CPU).expect("small");
     Workspace::with_refresh_timing_and(
         timing(),
         common::Extras {
-            parallelism: Some(STORM.div_ceil(per_cpu)),
+            parallelism: Some(n.div_ceil(per_cpu)),
             ..Default::default()
         },
     )
@@ -1210,15 +1216,181 @@ async fn a_failing_source_runs_once_for_n_consumers() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How many consumers start once the first token is no longer usable.
+const LATE: usize = 5;
+
+/// The hint a failure of a source with a `login` offers.
+const SIGN_IN: &str = "run `heph auth login //auth:c`";
+
+/// `source` (an `exec` source) with a `login`: its command failing reads as
+/// a lapsed sign-in, and offers [`SIGN_IN`].
+fn signing_in(source: &str) -> String {
+    let open = source.strip_suffix(')').expect("a source call");
+    format!(r#"{open}, login = [["true"]])"#)
+}
+
+/// `//app:early`, holding `//auth:c` from the start and running `early`
+/// (bash), and `//app:late0` … `//app:late{LATE-1}`, which depend on
+/// `//app:wait` (12 s) and so start once the first token of a 20 s `ttl`
+/// is no longer usable (its expiry less the 10 s skew margin), each writing
+/// the token it was presented to `<dir>/late<i>`.
+fn write_late_consumers(ws: &Workspace, early: &[&str], dir: &Path) {
+    let early = early
+        .iter()
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut build = format!(
+        r#"
+target(name = "early", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], resources = {{"cpu": 0}}, run = [{early}])
+target(name = "wait", driver = "bash", out = "o.txt", cache = False,
+       resources = {{"cpu": 0}}, run = ["sleep 12", "echo > o.txt"])
+"#
+    );
+    for i in 0..LATE {
+        let out = dir.join(format!("late{i}"));
+        build.push_str(&format!(
+            r#"target(name = "late{i}", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], deps = [":wait"], resources = {{"cpu": 0}},
+       run = ['cat "$TOK_FILE" > {out:?}', "echo > o.txt"])
+"#
+        ));
+    }
+    ws.write_build_file("app", &build);
+}
+
+/// D37: consumers that start once the first token is no longer usable,
+/// after its refresh failed, take the remembered failure as their own
+/// fetch's answer: the source runs for the first fetch and the failed
+/// refresh, not once more per late consumer. Each still fails with the
+/// source's typed failure, as a fetch of its own would.
+#[tokio::test]
+async fn late_consumers_reuse_a_failed_refresh() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let ws = workspace_running_at_once(LATE + 2);
+    write_credential(
+        &ws,
+        &signing_in(&counting_source(&counter, Some((2, &marker)))),
+        Some("20s"),
+        FILE,
+    );
+    // Past the refresh point, so the refresh runs (and fails) while held.
+    write_late_consumers(&ws, &["sleep 8", "echo hi > o.txt"], dir.path());
+    let run = run_storm(&ws.engine).await?;
+    let Err(e) = &run.res else {
+        anyhow::bail!("the late consumers fail");
+    };
+    assert!(marker.exists(), "the refresh ran and failed");
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "the first fetch and the failed refresh, for all {LATE} late consumers: {e:#}"
+    );
+    for i in 0..LATE {
+        let entry = run.entry(&format!("//app:late{i}"));
+        assert_eq!(
+            entry["error"], "credential //auth:c via exec(sh): `sh` exited with code 3",
+            "{entry}"
+        );
+        // The source's typed failure (its `AcquireFailed`), as a fetch of
+        // its own carries it: the sign-in hint is read off it, not off the
+        // text.
+        assert!(
+            entry["hints"]
+                .as_array()
+                .is_some_and(|hs| hs.iter().any(|h| h["text"] == SIGN_IN)),
+            "{entry}"
+        );
+    }
+    for i in 0..LATE {
+        assert!(
+            !dir.path().join(format!("late{i}")).exists(),
+            "late{i} did not run"
+        );
+    }
+    Ok(())
+}
+
+/// D37: the memory lasts until the store entry's stamp moves. Another
+/// process writing a fresh entry after the refresh failed lifts it: a
+/// consumer starting later takes that entry, and runs no source.
+#[tokio::test]
+async fn a_store_write_lifts_the_memory_for_late_consumers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let done = dir.path().join("early-done");
+    let ws = workspace_running_at_once(LATE + 2);
+    write_credential(
+        &ws,
+        &counting_source(&counter, Some((2, &marker))),
+        Some("20s"),
+        FILE,
+    );
+    // The early consumer ends before the entry is written, so no timer of
+    // its own adopts the entry for the late ones.
+    let touch = format!(": > '{}'", done.display());
+    write_late_consumers(&ws, &["sleep 8", &touch, "echo hi > o.txt"], dir.path());
+    let store = heph::engine::credential_store::CredentialStore::new(&ws.engine.home);
+    let sign_in = async {
+        wait_until_exists(&done).await?;
+        anyhow::ensure!(marker.exists(), "the refresh failed first");
+        // Another process signs in: the entry is written with fresh material.
+        let entry = std::fs::read_dir(store.root())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+            .context("the first fetch's entry")?;
+        let key = entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("entry key")?
+            .to_owned();
+        let old: serde_json::Value = serde_json::from_slice(&std::fs::read(&entry)?)?;
+        let source = old["source"].as_str().context("entry source")?;
+        let now = std::time::SystemTime::now();
+        let expires_at = now.duration_since(std::time::UNIX_EPOCH)?.as_secs() + 600;
+        let fresh = hplugin::credential::Material {
+            fields: [("token".to_owned(), "signed-in".to_owned())].into(),
+            expires_at: Some(expires_at),
+            ..Default::default()
+        };
+        store.put(&key, CRED, source, &fresh, now)?;
+        anyhow::Ok(())
+    };
+    let (run, signed_in) = tokio::join!(run_storm(&ws.engine), sign_in);
+    signed_in?;
+    let run = run?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "the first fetch and the failed refresh only"
+    );
+    for i in 0..LATE {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("late{i}")))?,
+            "signed-in",
+            "late{i} was presented the entry written after the failure"
+        );
+    }
+    Ok(())
+}
+
 /// R-D7: a refresh whose source hangs does not hold back another
 /// credential of the same run. `//slow:c` lives 12 s, so its refresh is
 /// due about 3 s in, before `//auth:c`'s (about 5 s in), and its second run
-/// takes 15 s; `//auth:c` is rewritten long before that run ends.
-#[tokio::test]
-async fn a_slow_refresh_does_not_starve_another_credential() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let counter = dir.path().join("runs");
-    let slow = dir.path().join("slow");
+/// sleeps 10 s, then marks that it returned; `//auth:c` is rewritten while
+/// that run still sleeps.
+async fn a_slow_refresh_does_not_hold_back(dir: &Path) -> anyhow::Result<()> {
+    let counter = dir.join("runs");
+    let slow = dir.join("slow");
+    let returned = dir.join("slow-returned");
     let ws = workspace();
     write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
     ws.write_build_file(
@@ -1226,10 +1398,11 @@ async fn a_slow_refresh_does_not_starve_another_credential() -> anyhow::Result<(
         &format!(
             r#"
 target(name = "c", driver = "auth.credential", ttl = "12s",
-       sources = [heph.auth.exec(["sh", "-c", "echo >> '{s}'; n=0; while read -r l; do n=$((n+1)); done < '{s}'; if [ $n -ge 2 ]; then sleep 15; fi; printf '{{\"token\":\"s%s\"}}' $n"], fields = {{"token": "token"}})],
+       sources = [heph.auth.exec(["sh", "-c", "echo >> '{s}'; n=0; while read -r l; do n=$((n+1)); done < '{s}'; if [ $n -ge 2 ]; then sleep 10; : > '{r}'; fi; printf '{{\"token\":\"s%s\"}}' $n"], fields = {{"token": "token"}})],
        present = {{"files": {{"slow": "${{token}}"}}, "env": {{"SLOW_FILE": "${{file:slow}}"}}}})
 "#,
             s = slow.display(),
+            r = returned.display(),
         ),
     );
     ws.write_build_file(
@@ -1246,17 +1419,35 @@ target(name = "use", driver = "bash", out = "o.txt", cache = False,
                 .join(", ")
         ),
     );
-    let started = std::time::Instant::now();
     let rs = ws.engine.new_state();
     let out = output_in(&ws.engine, rs, USE).await?;
-    let took = started.elapsed();
     assert_eq!(out, "t1 t2", "//auth:c was rewritten");
     assert!(
-        took < Duration::from_secs(14),
-        "rewritten while //slow:c's refresh still ran: {took:?}"
+        !returned.exists(),
+        "//auth:c was rewritten only after //slow:c's refresh command returned \
+         ({} source runs)",
+        source_runs(&slow)
     );
     assert_eq!(source_runs(&slow), 2, "//slow:c's refresh had started");
     Ok(())
+}
+
+/// On one thread the source command's wait is async, so it never holds
+/// the timer.
+#[tokio::test]
+async fn a_slow_refresh_does_not_starve_another_credential() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    a_slow_refresh_does_not_hold_back(dir.path()).await
+}
+
+/// On a multi-thread runtime a source command's wait on macOS parks its
+/// worker in `block_in_place` until the command exits, so a refresh polled
+/// inside the timer's own task stops the timer with it. Each attempt runs
+/// as its own task, and the run's other credentials are still refreshed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocking_refresh_command_does_not_stop_the_runs_timer() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    a_slow_refresh_does_not_hold_back(dir.path()).await
 }
 
 // -- redaction (R-I11, R-I16, R-I10) -------------------------------------------

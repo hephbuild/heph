@@ -917,7 +917,8 @@ no task and allocates nothing for it, and a cache hit runs no source and arms
 nothing.
 
 **When it refreshes.** One task per run serves every qualifying credential of
-that run. Let `L` be the material's lifetime (`expires_at − acquired_at`) and
+that run. Each attempt runs on its own, so a source that takes its whole
+timeout delays no other credential's refresh. Let `L` be the material's lifetime (`expires_at − acquired_at`) and
 `s = min(60s, L/2)` the skew margin. The refresh point is
 
 ```

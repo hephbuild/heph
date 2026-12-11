@@ -865,16 +865,19 @@ fn planned(t: &Timed, now: SystemTime, timing: &Timing) -> Option<SystemTime> {
 /// refresh or sleep again. Ends when every credential has stopped; the
 /// run's teardown aborts it otherwise.
 ///
-/// Due refreshes run concurrently inside this one task: a slow nested
+/// Each due refresh runs as its own task in `in_flight`: a slow nested
 /// refresh (a login helper, up to its timeout) must not hold another
-/// credential of the run past its expiry. The process semaphore
-/// (`REFRESH_CLI_MAX`) still bounds the source runs. A credential in flight
-/// is out of the heap until its attempt is recorded, so it never has two.
+/// credential of the run past its expiry. Polled inside this task, it would:
+/// a source command's wait parks its worker in `block_in_place` on macOS,
+/// and the timer with it. The process semaphore (`REFRESH_CLI_MAX`) still
+/// bounds the source runs. A credential in flight is out of the heap until
+/// its attempt is recorded, so it never has two. Aborting this task drops
+/// `in_flight`, which aborts every attempt still running, as dropping its
+/// future did when the attempts were polled here.
 async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
-    use futures::StreamExt as _;
     use std::cmp::Reverse;
     let mut heap = std::collections::BinaryHeap::new();
-    let mut in_flight = futures::stream::FuturesUnordered::new();
+    let mut in_flight = tokio::task::JoinSet::new();
     let start = tokio::time::Instant::now();
     for i in 0..timed.len() {
         heap.push(Reverse((start, i)));
@@ -886,7 +889,15 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
         }
         tokio::select! {
             biased;
-            Some((i, attempt, outcome, stamp)) = in_flight.next(), if !in_flight.is_empty() => {
+            Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                let (i, attempt, outcome, stamp) = match joined {
+                    Ok(done) => done,
+                    // A panicking attempt ends the timer, as it did when the
+                    // attempts were polled inside it.
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    // Cancelled: only `in_flight`'s drop aborts an attempt.
+                    Err(_) => continue,
+                };
                 let Some(t): Option<&mut Timed> = timed.get_mut(i) else {
                     continue;
                 };
@@ -940,7 +951,7 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
                             tally.attempts
                         };
                         let live = Arc::clone(&t.live);
-                        in_flight.push(async move {
+                        in_flight.spawn(async move {
                             let outcome = live.refresh().await;
                             // The entry's stamp as the attempt left it (a
                             // stat, on the blocking pool).
