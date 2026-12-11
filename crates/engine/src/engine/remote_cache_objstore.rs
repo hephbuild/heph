@@ -195,10 +195,12 @@ pub(super) fn from_uri_with_env(
                 .with_context(|| format!("open remote cache store for {uri}"))?
                 .0
         }
+        scheme if url.scheme() == "https" => {
+            return Err(CloudHostUri::new(uri, &url, &scheme).into());
+        }
         _ => anyhow::bail!(
-            "remote cache uri {uri} names a cloud object store's host, which heph's core \
-             does not serve: write the cache with that store's own scheme and add the plugin \
-             that provides it to `plugins:` in `.hephconfig`"
+            "remote cache uri {uri} uses a scheme a plugin serves; add the plugin that provides \
+             it to `plugins:` in `.hephconfig`"
         ),
     };
     // Read bytes are counted by the host for every backend (`watch_growth`),
@@ -247,6 +249,103 @@ impl HttpPlan {
         })
     }
 }
+
+/// A cache URI that reaches a cloud object store's own host over `https://`
+/// (`*.amazonaws.com`, `*.r2.cloudflarestorage.com`, `*.blob.core.windows.net`,
+/// `*.dfs.core.windows.net`, the Fabric hosts: whatever object_store's
+/// `ObjectStoreScheme::parse` recognizes). Read as a plain HTTP cache it would
+/// stop signing, so it is refused, with the URI rewritten onto the store's own
+/// scheme, which a plugin serves. Typed so a caller can tell it from a URI
+/// that does not parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudHostUri {
+    /// The cache URI as written.
+    pub uri: String,
+    /// The store's own scheme, without `://`: `s3` or `az`.
+    pub scheme: &'static str,
+    /// The cache URI on [`scheme`](Self::scheme), when the URI says enough to
+    /// write it (a bucket or container).
+    pub rewrite: Option<String>,
+    /// The `endpoint:` the rewrite needs: an S3-compatible store not on AWS.
+    pub endpoint: Option<String>,
+}
+
+impl CloudHostUri {
+    fn new(uri: &str, url: &Url, scheme: &ObjectStoreScheme) -> Self {
+        let host = url.host_str().unwrap_or_default();
+        // The first path segment (a bucket or container) and the rest.
+        let path = url.path().trim_start_matches('/');
+        let (first, rest) = path.split_once('/').unwrap_or((path, ""));
+        let on = |scheme: &str, root: &str, rest: &str| {
+            let rest = rest.trim_matches('/');
+            if rest.is_empty() {
+                format!("{scheme}://{root}")
+            } else {
+                format!("{scheme}://{root}/{rest}")
+            }
+        };
+        let (scheme, rewrite, endpoint) = match scheme {
+            ObjectStoreScheme::MicrosoftAzure => {
+                // `az://<container>@<account host>/…` keeps the account, which
+                // object_store reads from the user part's host.
+                let rewrite =
+                    (!first.is_empty()).then(|| on("az", &format!("{first}@{host}"), rest));
+                ("az", rewrite, None)
+            }
+            _ if host.ends_with("r2.cloudflarestorage.com") => {
+                let rewrite = (!first.is_empty()).then(|| on("s3", first, rest));
+                ("s3", rewrite, Some(format!("https://{host}")))
+            }
+            // Path style: `s3.<region>.amazonaws.com/<bucket>/…`.
+            _ if host.starts_with("s3") => {
+                let rewrite = (!first.is_empty()).then(|| on("s3", first, rest));
+                ("s3", rewrite, None)
+            }
+            // Virtual-hosted style: `<bucket>.s3[.-]<region>.amazonaws.com/…`.
+            _ => {
+                let bucket = host
+                    .rmatch_indices(".s3")
+                    .map(|(i, _)| i)
+                    .find(|&i| matches!(host.as_bytes().get(i + 3), Some(b'.' | b'-')))
+                    .and_then(|i| host.get(..i))
+                    .filter(|b| !b.is_empty());
+                ("s3", bucket.map(|b| on("s3", b, path)), None)
+            }
+        };
+        Self {
+            uri: uri.to_owned(),
+            scheme,
+            rewrite,
+            endpoint,
+        }
+    }
+}
+
+impl std::fmt::Display for CloudHostUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "remote cache uri {} is a cloud object store's own host over https://, which a \
+             plain HTTP cache would reach without signing: write it as ",
+            self.uri
+        )?;
+        match &self.rewrite {
+            Some(rewrite) => write!(f, "`{rewrite}`")?,
+            None => write!(f, "`{}://<bucket>/<path>`", self.scheme)?,
+        }
+        if let Some(endpoint) = &self.endpoint {
+            write!(f, " with `endpoint: {endpoint}`")?;
+        }
+        write!(
+            f,
+            " and add the plugin that provides `{}://` to `plugins:` in `.hephconfig` (`heph \
+             tool plugins` lists the schemes each configured plugin serves)",
+            self.scheme
+        )
+    }
+}
+
+impl std::error::Error for CloudHostUri {}
 
 #[cfg(test)]
 mod tests {
@@ -349,14 +448,81 @@ mod tests {
     /// it would quietly stop signing. Refused, pointing at the plugins.
     #[test]
     fn a_cloud_store_host_behind_https_is_refused() {
-        let err = from_uri(
-            "https://some-bucket.s3.us-east-1.amazonaws.com/prefix",
+        // (uri, scheme, rewrite, endpoint)
+        let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+            (
+                "https://some-bucket.s3.us-east-1.amazonaws.com/prefix",
+                "s3",
+                Some("s3://some-bucket/prefix"),
+                None,
+            ),
+            (
+                "https://my.dotted.bucket.s3-eu-west-1.amazonaws.com/a/b",
+                "s3",
+                Some("s3://my.dotted.bucket/a/b"),
+                None,
+            ),
+            (
+                "https://s3.eu-west-1.amazonaws.com/bucket/prefix/",
+                "s3",
+                Some("s3://bucket/prefix"),
+                None,
+            ),
+            // Not a bucket host: nothing to rewrite onto, still refused.
+            ("https://api.execute-api.amazonaws.com/p", "s3", None, None),
+            (
+                "https://acct.r2.cloudflarestorage.com/bucket/repo",
+                "s3",
+                Some("s3://bucket/repo"),
+                Some("https://acct.r2.cloudflarestorage.com"),
+            ),
+            (
+                "https://acct.blob.core.windows.net/container/repo",
+                "az",
+                Some("az://container@acct.blob.core.windows.net/repo"),
+                None,
+            ),
+            (
+                "https://acct.dfs.core.windows.net/fs",
+                "az",
+                Some("az://fs@acct.dfs.core.windows.net"),
+                None,
+            ),
+            (
+                "https://acct.dfs.fabric.microsoft.com/ws/repo",
+                "az",
+                Some("az://ws@acct.dfs.fabric.microsoft.com/repo"),
+                None,
+            ),
+        ];
+        for (uri, scheme, rewrite, endpoint) in cases {
+            let err = from_uri(uri, 10, &StoreOptions::default())
+                .err()
+                .unwrap_or_else(|| panic!("{uri}: a cloud store's host is not core's"));
+            let typed = err
+                .downcast_ref::<CloudHostUri>()
+                .unwrap_or_else(|| panic!("{uri}: typed: {err:#}"));
+            assert_eq!(typed.scheme, *scheme, "{uri}");
+            assert_eq!(typed.rewrite.as_deref(), *rewrite, "{uri}");
+            assert_eq!(typed.endpoint.as_deref(), *endpoint, "{uri}");
+            let msg = err.to_string();
+            assert!(msg.contains("`plugins:`"), "{msg}");
+            if let Some(rewrite) = rewrite {
+                assert!(msg.contains(&format!("`{rewrite}`")), "{msg}");
+            }
+        }
+    }
+
+    /// GCS's own host is not one object_store recognizes behind `https://`,
+    /// and it was a plain HTTP cache in N-1 too: still served, not refused.
+    #[test]
+    fn the_gcs_host_behind_https_stays_an_http_cache() {
+        from_uri(
+            "https://storage.googleapis.com/bucket/repo",
             10,
             &StoreOptions::default(),
         )
-        .err()
-        .expect("a cloud store's host is not core's");
-        assert!(format!("{err:#}").contains("`plugins:`"), "{err:#}");
+        .expect("an HTTP cache, as before");
     }
 
     #[test]
