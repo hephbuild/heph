@@ -370,17 +370,58 @@ mod tests {
     type Kept = Arc<Mutex<Option<Arc<dyn BackendContext>>>>;
 
     /// A backend over a map. Some keys misbehave on purpose: `auth` is a
-    /// refused credential, `fail` any other failure, `panic` a panic, and
-    /// `material` reads the context's token.
+    /// refused credential, `fail` any other failure, `panic` a panic,
+    /// `pend` never answers, and `material` reads the context's token. An
+    /// open of `mem://pend` never answers either.
     #[derive(Default)]
     struct MemFactory {
         /// The context the last `open` got, as the backend keeps it.
         kept: Kept,
+        pend: Pend,
     }
 
     struct Mem {
         objects: Mutex<BTreeMap<String, Vec<u8>>>,
         ctx: Arc<dyn BackendContext>,
+        pend: Pend,
+    }
+
+    /// Calls that never answer, and what tells the test about them:
+    /// `started` once one runs, `dropped` once it is gone (its task
+    /// aborted).
+    #[derive(Clone, Default)]
+    struct Pend {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    /// Tells `dropped` when the call holding it is gone.
+    struct PendGuard(Arc<tokio::sync::Notify>);
+
+    impl Drop for PendGuard {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    impl Pend {
+        async fn forever<T>(&self) -> T {
+            let _guard = PendGuard(Arc::clone(&self.dropped));
+            self.started.notify_one();
+            std::future::pending().await
+        }
+
+        async fn started(&self) {
+            self.started.notified().await;
+        }
+
+        /// Waits for the pending call to be dropped, failing as `what` if
+        /// it is not within seconds.
+        async fn dropped(&self, what: &str) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.dropped.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{what}"));
+        }
     }
 
     impl Mem {
@@ -392,6 +433,7 @@ mod tests {
                 .context("reading `auth`"),
                 "fail" => anyhow::bail!("connection reset"),
                 "panic" => panic!("the backend fell over"),
+                "pend" => self.pend.forever().await,
                 _ => Ok(()),
             }
         }
@@ -422,6 +464,9 @@ mod tests {
             req: OpenRequest,
         ) -> anyhow::Result<Opened> {
             anyhow::ensure!(req.uri != "mem://refused", "no such bucket");
+            if req.uri == "mem://pend" {
+                return self.pend.forever().await;
+            }
             *self.kept.lock().unwrap() = Some(Arc::clone(&ctx));
             // Every request field reaches the answer, so one lost on the way
             // shows up as a different remedy.
@@ -439,6 +484,7 @@ mod tests {
                 backend: Arc::new(Mem {
                     objects: Mutex::default(),
                     ctx,
+                    pend: self.pend.clone(),
                 }),
                 remedy: Some(remedy),
             })
@@ -534,6 +580,16 @@ mod tests {
     impl BackendContext for SkipCtx {
         async fn material(&self) -> anyhow::Result<Material> {
             Err(BackendFailure::skip(anyhow::anyhow!("credential lapsed")))
+        }
+    }
+
+    /// A context whose credential never arrives.
+    struct PendCtx(Pend);
+
+    #[async_trait::async_trait]
+    impl BackendContext for PendCtx {
+        async fn material(&self) -> anyhow::Result<Material> {
+            self.0.forever().await
         }
     }
 
@@ -883,5 +939,75 @@ mod tests {
 
     fn json<T: Serialize>(v: &T) -> SVec<u8> {
         SVec::from(serde_json::to_vec(v).expect("encode").as_slice())
+    }
+
+    /// The host dropping a call (a cancel, a stall, a timeout) stops the
+    /// plugin's task for it, rather than leaving it running on the plugin's
+    /// runtime with its connection and its store permit.
+    #[test]
+    fn a_dropped_call_stops_the_plugins_task() {
+        let factory = MemFactory::default();
+        let pend = factory.pend.clone();
+        let host = loaded(factory);
+        rt().block_on(async {
+            let h = open(&host).await.backend;
+            tokio::select! {
+                _ = h.read_small("pend") => panic!("a pending call answered"),
+                () = pend.started() => {}
+            }
+            pend.dropped("the plugin's task outlived the call the host dropped")
+                .await;
+        });
+    }
+
+    /// An open the host drops half way stops the plugin's task and leaves
+    /// no instance behind in the plugin's table.
+    #[test]
+    fn a_dropped_open_leaves_no_instance_behind() {
+        let factory = MemFactory::default();
+        let pend = factory.pend.clone();
+        let instances = Arc::<Instances>::default();
+        let handle = dynify(stabby::boxed::Box::new(GuestBackend {
+            factory: Arc::new(factory),
+            instances: Arc::clone(&instances),
+        }));
+        let host = PluginBackend::new("test", "mem".to_owned(), handle).expect("load");
+        let req = OpenRequest {
+            uri: "mem://pend".to_owned(),
+            ..open_request()
+        };
+        rt().block_on(async {
+            tokio::select! {
+                _ = host.open(ctx("t0k"), req) => panic!("a pending open answered"),
+                () = pend.started() => {}
+            }
+            pend.dropped("the plugin's open outlived the host's").await;
+        });
+        assert!(
+            instances.lock().is_empty(),
+            "a dropped open left {} instance(s) behind",
+            instances.lock().len()
+        );
+    }
+
+    /// A call dropped while the plugin waits on the host for material stops
+    /// the host's fetch too, across both runtimes.
+    #[test]
+    fn a_dropped_call_stops_the_hosts_material_fetch() {
+        let pend = Pend::default();
+        let host = loaded(MemFactory::default());
+        rt().block_on(async {
+            let h = host
+                .open(Arc::new(PendCtx(pend.clone())), open_request())
+                .await
+                .expect("open")
+                .backend;
+            tokio::select! {
+                _ = h.read_small("material") => panic!("a pending credential answered"),
+                () = pend.started() => {}
+            }
+            pend.dropped("the host's material fetch outlived the dropped call")
+                .await;
+        });
     }
 }

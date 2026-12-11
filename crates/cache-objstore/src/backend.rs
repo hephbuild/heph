@@ -237,7 +237,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// The download side has [`InactivityReader`] bounding a stalled stream; without
 /// this the *upload* side had no stall bound at all short of the host's whole-push
 /// deadline, so a wedged push held one of the cache's bulk slots for half an hour.
-const BLOB_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const BLOB_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Chunk a file is uploaded in. One part of object_store's `BufWriter` (10 MiB)
 /// is flushed per full buffer, so the part is the granularity a stall is
@@ -333,9 +333,21 @@ impl ObjStoreBackend {
         // trip: ~131k blocking-pool dispatches per GiB pulled. The buffer turns
         // that into one per MiB, or one per reader stall (`copy` flushes when
         // the reader is pending). `shutdown` below flushes the tail.
-        let file = tokio::fs::File::create(dest)
+        //
+        // That flush is also what the host's stall watchdog sees: it watches
+        // `dest` grow, so a slow but steady download must reach the file chunk
+        // by chunk, never only once a whole buffer fills.
+        //
+        // Opened, never created: the host created `dest` before asking. A
+        // call the host abandoned (a cancel, a stall) can still run its open
+        // after the host removed the file, and a create there would leave an
+        // empty file behind in the host's temp directory.
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(dest)
             .await
-            .with_context(|| format!("create {}", dest.display()))?;
+            .with_context(|| format!("open {}", dest.display()))?;
         let mut file = tokio::io::BufWriter::with_capacity(blob_temp_write_buffer(size), file);
         let n = tokio::io::copy(&mut reader, &mut file)
             .await
