@@ -588,6 +588,176 @@ async fn inspect_failure_json_carries_the_refresh_events() -> anyhow::Result<()>
     Ok(())
 }
 
+// -- storm control (R-I13, R-I7, R-D7) -----------------------------------------
+
+/// How many consumers a storm test runs at once.
+const STORM: usize = 50;
+
+/// `//app:u0` … `//app:u{STORM-1}`, each holding `//auth:c` as [`FILE`] and
+/// running `lines`. `cpu: 0` is granted at once, so every consumer runs at
+/// the same time whatever `-j` is.
+fn write_storm(ws: &Workspace, lines: &[&str]) {
+    let run = lines
+        .iter()
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let targets: String = (0..STORM)
+        .map(|i| {
+            format!(
+                r#"target(name = "u{i}", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], resources = {{"cpu": 0}}, run = [{run}])
+"#
+            )
+        })
+        .collect();
+    ws.write_build_file("app", &targets);
+}
+
+/// `heph run //app: --json`, bounded.
+async fn run_storm(engine: &Arc<Engine>) -> anyhow::Result<JsonRun> {
+    let m = Matcher::Package(heph::htpkg::PkgBuf::from("app"));
+    tokio::time::timeout(BOUND, run_json(engine, &m, &["--json"], None))
+        .await
+        .context("the run hung")
+}
+
+/// R-I13: fifty consumers of one token reach its refresh point together and
+/// run its source once between them; the first fetch is one run too. Their
+/// attempts are spread by the per-consumer jitter, not in lockstep (R-D7).
+#[tokio::test]
+async fn n_consumers_one_cli_at_the_refresh_point() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    // Until the file holds anything but the first token; a consumer that
+    // starts after the refresh is done at once.
+    write_storm(
+        &ws,
+        &[
+            r#"i=0; while [ "$(cat "$TOK_FILE")" = t1 ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done"#,
+            r#"cat "$TOK_FILE" > o.txt"#,
+        ],
+    );
+    let run = run_storm(&ws.engine).await?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "one CLI run for the first fetch, one for the refresh point"
+    );
+    // Each consumer's first attempt, when it was reported.
+    let mut first_attempt = std::collections::BTreeMap::new();
+    for e in &run.events {
+        if let BuildEventKind::CredentialRefresh(d) = &e.kind
+            && !matches!(d.outcome, RefreshOutcome::Armed { .. })
+        {
+            first_attempt
+                .entry(d.consumer.clone())
+                .or_insert(e.at_unix_ms);
+        }
+    }
+    assert_eq!(first_attempt.len(), STORM, "every consumer refreshed");
+    let (lo, hi) = first_attempt
+        .values()
+        .fold((u64::MAX, 0), |(lo, hi), &at| (lo.min(at), hi.max(at)));
+    assert!(
+        hi - lo >= 200,
+        "the consumers' attempts are spread by their jitter, not in lockstep: {} ms",
+        hi - lo
+    );
+    Ok(())
+}
+
+/// R-I7: a source that fails at the refresh point fails once for every
+/// consumer of the cell: the failure is remembered, and no consumer runs
+/// the source again until its store entry changes.
+#[tokio::test]
+async fn a_failing_source_runs_once_for_n_consumers() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let ws = workspace();
+    write_credential(
+        &ws,
+        &counting_source(&counter, Some((2, &marker))),
+        Some("20s"),
+        FILE,
+    );
+    // Past every consumer's refresh point, and several floors more.
+    write_storm(&ws, &["sleep 8", "echo hi > o.txt"]);
+    let run = run_storm(&ws.engine).await?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert!(marker.exists(), "the refresh ran and failed");
+    assert_eq!(
+        source_runs(&counter),
+        2,
+        "the first fetch, then one failing run for all {STORM} consumers"
+    );
+    let events = refreshes(&run.events);
+    let failed: std::collections::BTreeSet<_> = events
+        .iter()
+        .filter(|d| matches!(d.outcome, RefreshOutcome::Failed { .. }))
+        .map(|d| d.consumer.as_str())
+        .collect();
+    assert_eq!(failed.len(), STORM, "every consumer reports it: {failed:?}");
+    Ok(())
+}
+
+/// R-D7: a refresh whose source hangs does not hold back another
+/// credential of the same run. `//slow:c` lives 12 s, so its refresh is
+/// due about 3 s in, before `//auth:c`'s (about 5 s in), and its second run
+/// takes 15 s; `//auth:c` is rewritten long before that run ends.
+#[tokio::test]
+async fn a_slow_refresh_does_not_starve_another_credential() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let slow = dir.path().join("slow");
+    let ws = workspace();
+    write_credential(&ws, &counting_source(&counter, None), Some("20s"), FILE);
+    ws.write_build_file(
+        "slow",
+        &format!(
+            r#"
+target(name = "c", driver = "auth.credential", ttl = "12s",
+       sources = [heph.auth.exec(["sh", "-c", "echo >> '{s}'; n=0; while read -r l; do n=$((n+1)); done < '{s}'; if [ $n -ge 2 ]; then sleep 15; fi; printf '{{\"token\":\"s%s\"}}' $n"], fields = {{"token": "token"}})],
+       present = {{"files": {{"slow": "${{token}}"}}, "env": {{"SLOW_FILE": "${{file:slow}}"}}}})
+"#,
+            s = slow.display(),
+        ),
+    );
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c", "//slow:c"], run = [{}])
+"#,
+            WAIT_FOR_A_NEW_TOKEN
+                .iter()
+                .map(|l| format!("{l:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    let started = std::time::Instant::now();
+    let rs = ws.engine.new_state();
+    let out = output_in(&ws.engine, rs, USE).await?;
+    let took = started.elapsed();
+    assert_eq!(out, "t1 t2", "//auth:c was rewritten");
+    assert!(
+        took < Duration::from_secs(14),
+        "rewritten while //slow:c's refresh still ran: {took:?}"
+    );
+    assert_eq!(source_runs(&slow), 2, "//slow:c's refresh had started");
+    Ok(())
+}
+
 // -- redaction (R-I11, R-I16, R-I10) -------------------------------------------
 
 /// A source like [`counting_source`] whose tokens are long enough to be
