@@ -2271,8 +2271,10 @@ mod tests {
                 assert!(format!("{err:#}").contains("`$$`"), "{bad:?}: {err:#}");
             }
         }
-        // The URL is http or https; a header name is a header name.
-        for url in ["ftp://h/t", "$URL", "h/t"] {
+        // The URL is http or https; a header name is a header name. A URL
+        // that starts with a `$NAME` is checked once expanded, at acquire
+        // (`an_http_url_may_start_with_a_host_variable`).
+        for url in ["ftp://h/t", "h/t"] {
             http(url, &[]).expect_err(url);
         }
         http("https://h/", &[("headers", map(&[("bad name", s("v"))]))])
