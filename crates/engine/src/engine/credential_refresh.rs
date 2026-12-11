@@ -464,10 +464,19 @@ struct Tally {
     attempts: u32,
     refreshed: u32,
     failed: u32,
-    last: Option<RefreshOutcome>,
+    last: Option<Repeat>,
     failure: Option<RefreshFailReason>,
     /// The held material's expiry, Unix seconds.
     expires_at: Option<u64>,
+}
+
+/// What two attempts' events must share for the second to collapse into the
+/// first: everything but times and the attempt count.
+#[derive(Debug, PartialEq, Eq)]
+struct Repeat {
+    outcome: RefreshOutcome,
+    via: RefreshVia,
+    from: Option<RefreshFrom>,
 }
 
 /// What the task and the run's teardown share.
@@ -479,8 +488,10 @@ struct Shared {
 }
 
 impl Shared {
-    /// Emit `data` for credential `i`, filling its names in. An attempt's
-    /// outcome equal to the one emitted last for `i` is not emitted again.
+    /// Emit `data` for credential `i`, filling its names in. An attempt
+    /// identical to the one emitted last for `i` (same outcome, reason and
+    /// payload other than time and the attempt count) is not emitted again;
+    /// `refreshed` always is, since each carries its new expiry (R-D12).
     fn emit(&self, i: usize, mut data: CredentialRefreshData, collapse: bool) {
         {
             let mut tallies = self.tallies.lock();
@@ -488,10 +499,15 @@ impl Shared {
                 return;
             };
             if collapse {
-                if t.last.as_ref() == Some(&data.outcome) {
+                let key = Repeat {
+                    outcome: data.outcome.clone(),
+                    via: data.via,
+                    from: data.from,
+                };
+                if key.outcome != RefreshOutcome::Refreshed && t.last.as_ref() == Some(&key) {
                     return;
                 }
-                t.last = Some(data.outcome.clone());
+                t.last = Some(key);
             }
             data.credential.clone_from(&t.credential);
             data.files.clone_from(&t.files);
@@ -668,7 +684,6 @@ impl RunRefresher {
 fn fail_reason_name(r: &RefreshFailReason) -> &'static str {
     match r {
         RefreshFailReason::SourceExit { .. } => "source_exit",
-        RefreshFailReason::LockBusy => "lock_busy",
         RefreshFailReason::StoreStampUnchanged => "store_stamp_unchanged",
         RefreshFailReason::Cancelled => "cancelled",
         RefreshFailReason::LoginRequired { .. } => "login_required",

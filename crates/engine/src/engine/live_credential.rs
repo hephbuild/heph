@@ -21,7 +21,7 @@ use crate::engine::cache_credential::LAPSE_LOCK_WAIT;
 use crate::engine::credential::{
     Acquired, AuthRequiredError, Chain, CommandExit, CommandFailedError, CredentialCell,
     CredentialLockBusy, DeclarationChanged, FilesWritten, Material, Rerun, RunFiles, RunRedaction,
-    expires_later, redact_adopted,
+    StoreHit, expires_later, redact_adopted,
 };
 use crate::engine::credential_refresh::Clock;
 use crate::engine::credential_store::CredentialStore;
@@ -207,6 +207,7 @@ impl Refresher {
                         self.source_index,
                         &self.chain,
                         LAPSE_LOCK_WAIT,
+                        StoreHit::Fresher,
                     )
                     .await
             }

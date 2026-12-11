@@ -645,6 +645,34 @@ impl std::fmt::Display for CredentialLockBusy {
 
 impl std::error::Error for CredentialLockBusy {}
 
+/// Which credential-store entry a source acquisition takes instead of
+/// running the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreHit {
+    /// Any entry still usable: a first fetch, and a cache client whose
+    /// material lapsed.
+    Usable,
+    /// Only an entry before its own refresh point (R-I3): a run refreshing
+    /// ahead of expiry holds an entry past that point, and a usable one is
+    /// the very material it is replacing. A fresher one is another
+    /// process's refresh (R-I13).
+    Fresher,
+}
+
+impl StoreHit {
+    fn get(
+        self,
+        store: &CredentialStore,
+        key: &str,
+        now: SystemTime,
+    ) -> Option<crate::engine::credential_store::Hit> {
+        match self {
+            Self::Usable => store.get(key, now),
+            Self::Fresher => store.get_fresher(key, now),
+        }
+    }
+}
+
 /// A refresh through a source with credentials of its own found the
 /// declaration no longer declaring that source as the run's first fetch read
 /// it (R-I5): the run keeps the material it has.
@@ -1441,8 +1469,17 @@ impl Engine {
             }
             .into());
         };
-        self.acquire_source(rs, addr, def, step.index, &step.label, chain, None)
-            .await
+        self.acquire_source(
+            rs,
+            addr,
+            def,
+            step.index,
+            &step.label,
+            chain,
+            None,
+            StoreHit::Usable,
+        )
+        .await
     }
 
     /// Acquire from the source at `index` in `def`'s chain, under `chain`.
@@ -1460,7 +1497,9 @@ impl Engine {
     ///
     /// `lock_wait` bounds the wait for the cross-process lock; past it, a
     /// typed [`CredentialLockBusy`]. `None` waits as long as it takes (a
-    /// first fetch, outside every result lock).
+    /// first fetch, outside every result lock). `stand_in` says which store
+    /// entry is taken instead of running the source, before the lock and
+    /// again under it.
     #[expect(
         clippy::too_many_arguments,
         reason = "one source of one chain, as walked"
@@ -1474,6 +1513,7 @@ impl Engine {
         label: &str,
         chain: &Chain,
         lock_wait: Option<std::time::Duration>,
+        stand_in: StoreHit,
     ) -> anyhow::Result<Walked> {
         let source = def.sources.get(index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
@@ -1516,7 +1556,7 @@ impl Engine {
         // exactly the entries that have been sitting longest, so a one-hour token
         // read with seventy seconds left would be handed out with a 35-second
         // margin instead of the sixty it was written to have.
-        if let Some(hit) = store.get(&key, now) {
+        if let Some(hit) = stand_in.get(&store, &key, now) {
             redact_plugin_logs(&hit.material);
             return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
@@ -1562,7 +1602,7 @@ impl Engine {
         let _guard = guard.with_context(|| format!("lock credential {addr}"))?;
         // Re-check under the lock: the process we waited for may have just
         // written the entry.
-        if let Some(hit) = store.get(&key, SystemTime::now()) {
+        if let Some(hit) = stand_in.get(&store, &key, SystemTime::now()) {
             redact_plugin_logs(&hit.material);
             return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
@@ -1699,6 +1739,7 @@ impl Engine {
     /// whose tools have no kept sandbox here, is [`Rerun::NoSandbox`]. The
     /// cross-process credential lock is waited on for at most `lock_wait`, or
     /// the source's own `timeout` when shorter: past it, [`Rerun::Busy`].
+    /// `stand_in` says which store entry stands in for the run.
     pub(crate) async fn rerun_without_engine(
         self: &Arc<Self>,
         addr: &Addr,
@@ -1706,6 +1747,7 @@ impl Engine {
         source_index: usize,
         chain: &Chain,
         lock_wait: std::time::Duration,
+        stand_in: StoreHit,
     ) -> anyhow::Result<Rerun> {
         let source = def.sources.get(source_index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: no source at position {source_index}")
@@ -1725,7 +1767,16 @@ impl Engine {
         let rs = self.new_state();
         let label = source.label();
         match self
-            .acquire_source(&rs, addr, def, source_index, &label, chain, Some(lock_wait))
+            .acquire_source(
+                &rs,
+                addr,
+                def,
+                source_index,
+                &label,
+                chain,
+                Some(lock_wait),
+                stand_in,
+            )
             .await
         {
             Ok(Walked::Acquired(acquired)) => Ok(Rerun::Acquired(acquired)),
@@ -1780,6 +1831,7 @@ impl Engine {
                 &label,
                 chain,
                 Some(lock_wait),
+                StoreHit::Fresher,
             )
             .await
         {

@@ -570,7 +570,6 @@ mod tests {
             "RefreshFailReason" => Hand(&[
                 (".kind", "\"source_exit\""),
                 ("{kind=source_exit}.code", "number?"),
-                (".kind", "\"lock_busy\""),
                 (".kind", "\"store_stamp_unchanged\""),
                 (".kind", "\"cancelled\""),
                 (".kind", "\"login_required\""),

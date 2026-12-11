@@ -273,6 +273,7 @@ struct ReopenConfig {
     fs_skip: Vec<String>,
     keep_failed_sandboxes: bool,
     remote_caches: Vec<heph::engine::RemoteCacheDef>,
+    refresh_timing: Option<heph::engine::credential_refresh::Timing>,
 }
 
 impl std::ops::Deref for Workspace {
@@ -313,10 +314,25 @@ impl Workspace {
         Self::build(Some(parallelism), false, caches)
     }
 
+    /// [`new`](Self::new) whose refresh-ahead timers run with `timing` (a
+    /// shorter floor and slice); [`reopen`](Self::reopen) keeps it.
+    pub fn with_refresh_timing(timing: heph::engine::credential_refresh::Timing) -> Self {
+        Self::build_with(None, false, Vec::new(), Some(timing))
+    }
+
     fn build(
         p: Option<usize>,
         keep_failed_sandboxes: bool,
         remote_caches: Vec<heph::engine::RemoteCacheDef>,
+    ) -> Self {
+        Self::build_with(p, keep_failed_sandboxes, remote_caches, None)
+    }
+
+    fn build_with(
+        p: Option<usize>,
+        keep_failed_sandboxes: bool,
+        remote_caches: Vec<heph::engine::RemoteCacheDef>,
+        refresh_timing: Option<heph::engine::credential_refresh::Timing>,
     ) -> Self {
         let builder = WorkspaceBuilder::new()
             .expect("workspace tempdir")
@@ -344,6 +360,11 @@ impl Workspace {
         } else {
             builder
         };
+        let builder = if let Some(t) = refresh_timing {
+            builder.with_engine(move |e| e.set_refresh_timing(t))
+        } else {
+            builder
+        };
         Self {
             inner: builder.build().expect("build workspace"),
             reopen_with: Some(ReopenConfig {
@@ -351,6 +372,7 @@ impl Workspace {
                 fs_skip: Vec::new(),
                 keep_failed_sandboxes,
                 remote_caches,
+                refresh_timing,
             }),
         }
     }
@@ -410,6 +432,9 @@ impl Workspace {
             ..Config::for_tests(root.clone())
         })
         .context("reopen: build engine over the existing workspace root")?;
+        if let Some(t) = cfg.refresh_timing {
+            engine.set_refresh_timing(t);
+        }
         engine
             .register_provider(move |init| buildfile_provider(root, init))
             .context("reopen: register buildfile provider")?;

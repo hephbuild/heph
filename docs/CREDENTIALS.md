@@ -655,17 +655,17 @@ heph.auth.exec(
 It reads `${token}` and nothing else, so a source that yields an `id_token`
 or an `aws` key pair is refused by kind (I14).
 
-**It is a snapshot.** The file and the variable are written once, when the
+**The variable is a snapshot; the file is not.** Both are written when the
 target starts, from material at least the skew margin (`min(60s,
-lifetime/2)`) from its end, and nothing rewrites them: gcloud reads a file
-and calls nothing back, and heph has no timer that rewrites a presented file
-before it lapses. A gcloud token lives an hour and `config-helper` can hand
-back one minted up to an hour ago, so a target can get anywhere from about a
-minute to an hour. A command that ends before then works, which covers most
-`gcloud` calls and short deploys. A longer one, or a Terraform apply that
-runs past the hour (Terraform says it cannot renew these tokens), fails with
-an expired token. For those, use a presentation that calls back (see "GKE and
-EKS use no function"), or the CI path.
+lifetime/2)`) from its end. The file is then rewritten ahead of expiry (see
+"Refresh ahead" under "Presentation"), so a `gcloud` command started late in
+a long run reads a live token. The variable is handed over once: the
+Terraform google provider reads it when it starts and says it cannot renew
+these tokens. A gcloud token lives an hour and `config-helper` can hand back
+one minted up to an hour ago, so a Terraform apply can get anywhere from
+about a minute to an hour. One that runs past it fails with an expired token.
+For that, use a presentation that calls back (see "GKE and EKS use no
+function"), or the CI path.
 
 **`heph.k8s.exec_credential(user, env = "KUBECONFIG")`** is a presentation,
 not a source: put it in a credential's `present`. It is for clusters with no
@@ -896,8 +896,106 @@ when a token expires while a target is still running.
 | | Survives expiry | |
 |---|---|---|
 | `helper` | **yes** | heph writes a config file naming `heph __auth-helper` as the tool's own credential process. The tool calls back whenever it needs a fresh credential. No loopback server, no file rewriting, no background refresh task. |
-| `files` | sometimes | Written by the host at `0600`, destroyed at run end. `${file:name}` resolves to the absolute path. Whether it survives expiry depends on whether the consuming SDK re-reads the file on refresh. |
+| `files` | sometimes | Written by the host at `0600`, destroyed at run end. `${file:name}` resolves to the absolute path. Rewritten before expiry when the material has one (see "Refresh ahead" below); it survives expiry if the consuming SDK re-reads the file, and the runner does not pin it (R-E3). |
 | `env` | **no** | Static material handed over once. If it expires mid-target, the target fails. |
+
+### Refresh ahead: files rewritten before they expire
+
+A presented file of expiring material is rewritten in place before the
+material in it expires, for as long as the run lasts. Nothing is declared:
+it is on for every file that qualifies.
+
+**What qualifies.** A file a presenter renders from material that has an
+expiry: the source's own (an `expires_at`, a JWT's `exp` on an `http` source
+that declares it) or the credential's `ttl`. A file qualifies only if its
+bytes depend on the material: heph renders the presentation twice with two
+dummy materials and keeps the files whose bytes differ, so a `helper`
+kubeconfig or an `external_account` document, which name the helper and hold
+no token, never arm anything. Material with no expiry arms nothing, and
+neither does an `env` presentation. A run with nothing that qualifies spawns
+no task and allocates nothing for it, and a cache hit runs no source and arms
+nothing.
+
+**When it refreshes.** One task per run serves every qualifying credential of
+that run. Let `L` be the material's lifetime (`expires_at − acquired_at`) and
+`s = min(60s, L/2)` the skew margin. The refresh point is
+
+```
+expires_at − (s + min(L/4, 5 min)) − j
+```
+
+where `j`, in `[0, min(L/20, 30s))`, is a jitter derived from the run and the
+credential, so many runs holding one token do not refresh in lockstep. A one-hour
+token refreshes about 6 minutes before it expires, a two-minute one about
+90 seconds before. Two attempts for one credential in one run are at least
+**15 s** apart; a lifetime under 60 s (four floors) refreshes at that floor and
+says so once (`short_lifetime`). If the point has already passed when the
+run starts, the task tries at once while the target starts with the old file,
+which is still usable.
+
+A refresh is the source the first fetch chose, re-run as a lapse would re-run
+it (see "The callback asks the run, not the chain"): the same `ttl`, kind
+check and store key, never a walk of the chain and never a build. Before it
+runs the source it takes a fresher store entry another process wrote, and one
+refresh runs per credential at a time in a process, at most four at once across
+credentials. The new file is written beside the old one and renamed over it,
+so a reader sees the old bytes or the new ones, never a partial file. The
+rewrite reaches nothing hashed: not the def, not `hashin`, not a stored
+artifact.
+
+**When it fails.** The target keeps the old file until it expires; heph does
+not fail the target for it. The failure is remembered against the store entry,
+and the task tries again only once the entry changes (a `heph auth login`, or
+another process's refresh); a cancelled refresh is never remembered. If the target then fails, its failure report
+names the credential, its files, the old expiry, whether the target ended
+before or after it, and `heph auth login <addr>`.
+
+**The event.** Each step is a `credential_refresh` build event, recorded in the
+session and carried on the target's `heph run --json` entry as
+`credential_refresh` (see `docs/JSON_OUTPUT.md`). It names the credential, the
+consumer, the files, `via` (`file`: the run's task; `helper`: a tool that
+called back), `from` (`source` or `store`, when it refreshed), the old and new
+expiry, the attempt and the next one planned. Its `outcome.kind` is one of:
+
+| `kind` | Meaning |
+|---|---|
+| `armed` | The task took this credential: once per run, with the first point, the lead and the floor. |
+| `refreshed` | New material was adopted and the files rewritten. |
+| `still_current` | The source gave material expiring no later than what the run holds; nothing rewritten. |
+| `failed` | The refresh failed; `reason.kind` is `source_exit` (with `code`), `store_stamp_unchanged`, `cancelled`, `login_required` (with `command`), `timed_out`, `render_failed`, `file_pinned` or `declaration_changed`. |
+| `busy` | Another process held the credential's lock past its bound; retried after the floor. |
+| `cannot_refresh` | The source cannot be re-run mid-run (`target_source`: a target or runner-target source; `no_sandbox`; `no_source`). The task stops for this credential. |
+| `short_lifetime` | The material lives under 60 s: refreshes are paced by the floor. |
+| `snapshot_only` | Material that cannot be refreshed in place: `file_pinned` (a file the runner bind-mounted, R-E3) or `env` (a variable holding material that expires within 15 minutes, or within the target's `timeout`, reported once when the run starts, with a warning). |
+| `stopped` | The run ended: the task stopped. Counts `attempts`, `refreshed` and `failed` over the run. |
+
+A repeat collapses: an attempt whose outcome, reason and payload other than
+time are those of the last event for that credential is not emitted again.
+`refreshed` never collapses, since each carries its new expiry. The event and
+its warnings carry no material.
+
+**What it does not cover.**
+
+- **R-E3. A runner that copies the auth directory, or bind-mounts one file,
+  pins the old inode.** That target keeps a snapshot. A rename that fails
+  with `EBUSY` marks the file `snapshot_only{file_pinned}` once and stops
+  rewriting it. See `docs/EXEC_RUNNERS.md`.
+- **An SDK that reads the file once** keeps the token it read. Refresh ahead
+  rewrites the file; it cannot make a tool read it again.
+- **Environment variables are snapshots.** Every variable holding material is
+  handed over once. The Terraform (and OpenTofu) google provider's
+  `GOOGLE_OAUTH_ACCESS_TOKEN`, for one, is a snapshot: an apply that outlives
+  the token fails with it expired.
+- **R-E6. A run without log capture** (an invocation run, such as an
+  interactive rollout) keeps the scrub needles it started with for the
+  terminal and the session recording: a refreshed token the target itself
+  prints there is not scrubbed. Its failure scrub still learns every
+  refreshed token.
+- **R-E7. A token more than four refreshes old leaves every redaction set.**
+  Each set keeps, per credential, the current token and the previous four. A
+  target that prints an older one later, or writes it into a `failure_out`
+  file, has it recorded in clear. Lines already written were scrubbed when
+  they were written.
 
 ### Where the files go, and why the path is load-bearing
 
@@ -1676,9 +1774,10 @@ material is held: its credentials' and the credentials their sources need
 was handed is recorded scrubbed. The consumer's run log is scrubbed of the same
 set, not only of the values presented to it: a presented token minted from a
 source's own credential can carry that credential, and a run that prints a part
-of it is scrubbed too. A refresh the helper socket runs for a lapsed
-credential has no consumer in hand, and its material does not reach that scrub
-yet.
+of it is scrubbed too. A refresh, whether the run's refresh-ahead task or the
+helper socket ran it, reaches that scrub and the run log before the new
+material is served or written to a file (but see R-E6 and R-E7 under
+"Refresh ahead").
 
 A source command that fails has its **stderr recorded**: the failure keeps its
 last 20 lines (at most 4 KiB, saying how many earlier lines are not shown), and
