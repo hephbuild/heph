@@ -5363,6 +5363,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-azure"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cache-objstore",
+ "plugin",
+ "plugin-sdk",
+ "plugin-stabby",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "plugin-azure-cdylib"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "plugin-azure",
+ "plugin-sdk",
+ "stabby",
+]
+
+[[package]]
 name = "plugin-buildfile"
 version = "0.1.0"
 dependencies = [
