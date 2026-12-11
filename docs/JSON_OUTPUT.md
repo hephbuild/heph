@@ -674,6 +674,27 @@ recorded failure. Before contract 2, `query` and
 `inspect revdeps` printed `[]`, and `inspect failure` printed `null`, and
 each exited 0 for a missing target.
 
+### `heph tool plugins`
+
+One element per registered plugin, sorted by name; each component under the
+full name it is reachable by (`<plugin>` or `<plugin>.<local>`), each list
+sorted.
+
+| Field | Meaning |
+|---|---|
+| `name`, `source` | the plugin's name, and where it came from (`builtin plugin "fs"`, or a cdylib's path and manifest). `source`'s wording is not contract |
+| `provider` | its provider; null when it has none |
+| `drivers`, `runners` | its drivers and exec runners |
+| `functions` | its functions, as a source file calls them: `heph.<plugin>.<fn>` |
+| `hooks` | how many hooks it registered |
+| `cache_backends` | its remote cache backends, each `{name, schemes}`: `schemes` are the URI schemes it serves, without `://` (`["s3", "s3a"]`). A cache whose URI has one of them needs this plugin in `plugins:` |
+| `presenters`, `sources` | its credential presenters and credential sources (see `docs/CREDENTIALS.md`) |
+
+`cache_backends`, `presenters` and `sources` were added in contract 2; a
+plugin with none has an empty list. The command works while a configured
+cache's plugin is missing, which is when it is most wanted: it lists what is
+configured, and the missing scheme is in nobody's `schemes`.
+
 ### `heph inspect deps`
 
 One element per input the target's def declares, in the order it declares
