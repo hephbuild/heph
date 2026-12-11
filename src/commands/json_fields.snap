@@ -20,11 +20,13 @@ auth explain	expiry.origin	"source"	free	default
 auth explain	expiry.origin	"ttl"	free	default
 auth explain	expiry.origin	string	free	default
 auth explain	refresh	object?	free	default
+auth explain	refresh.from	"nothing"	free	default
 auth explain	refresh.from	"process"	free	default
 auth explain	refresh.from	"store"	free	default
 auth explain	refresh.from	string	free	default
 auth explain	refresh.lead_secs	number?	free	default
 auth explain	refresh.mode	"file_rewrite"	free	default
+auth explain	refresh.mode	"not_predicted"	free	default
 auth explain	refresh.mode	"on_demand"	free	default
 auth explain	refresh.mode	"snapshot"	free	default
 auth explain	refresh.mode	string	free	default
@@ -41,6 +43,8 @@ auth explain	refresh.no_jwt_exp	string?	free	default
 auth explain	refresh.point	string?	free	default
 auth explain	refresh.reason	"no_expiry"	free	default
 auth explain	refresh.reason	"no_qualifying_file"	free	default
+auth explain	refresh.reason	"nothing_held"	free	default
+auth explain	refresh.reason	"render_failed"	free	default
 auth explain	refresh.reason	"short_lifetime"	free	default
 auth explain	refresh.reason	string?	free	default
 auth explain	sources	[object]	free	default
