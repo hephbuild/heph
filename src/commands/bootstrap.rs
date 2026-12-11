@@ -326,17 +326,30 @@ pub fn new_engine(
 }
 
 /// [`new_engine`] for a command that must work while a remote cache's
-/// backend plugin is missing (`heph auth`): such a cache is left out with a
-/// warning instead of refusing to start (D23). Every other cache is kept, so
-/// signing in still fetches tools through them (D13).
+/// backend plugin is missing: one that uses no cache (`heph auth`, `heph
+/// query`, the graph `inspect`s, `heph log`, `heph tool plugins`, the LSP).
+/// Such a cache is left out with a warning instead of refusing to start
+/// (D23). Every other cache is kept, so signing in still fetches tools
+/// through them (D13).
 pub fn new_lenient_engine(
     global: &super::GlobalOptions,
     session: &Arc<SessionSlot>,
 ) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
-    new_engine_with(
+    new_lenient_engine_at(&workspace_root()?, global, Some(session))
+}
+
+/// [`new_lenient_engine`] over the workspace at `root` instead of the one the
+/// cwd resolves to, so a test can build that engine through the same path.
+pub fn new_lenient_engine_at(
+    root: &std::path::Path,
+    global: &super::GlobalOptions,
+    session: Option<&Arc<SessionSlot>>,
+) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
+    new_engine_at(
+        root,
         global,
         BadEnv::Refuse,
-        Some(session),
+        session,
         pluginbuildfile::ShadowedChecks::default(),
         engine::MissingBackend::Skip,
     )

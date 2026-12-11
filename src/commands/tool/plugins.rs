@@ -62,7 +62,9 @@ async fn execute_async(
     session: &Arc<SessionSlot>,
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
-    let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
+    // Lists plugins and uses no cache: it must work while a cache's backend
+    // plugin is missing, which is when it is most wanted (D23).
+    let (engine, _shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     let plugins = engine.plugins();
     if args.out.enabled() {
         return args.out.list_iter(

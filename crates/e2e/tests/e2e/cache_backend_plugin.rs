@@ -217,6 +217,79 @@ async fn a_scheme_without_its_plugin_is_refused_when_the_engine_starts() {
     assert!(!run_drain(&lenient, "//pkg:t").await.trim().is_empty());
 }
 
+/// A workspace whose `.hephconfig` names two caches: `kept`, a `file://` one
+/// at `remote` that needs no credential, and `missing`, at a scheme no plugin
+/// provides.
+fn workspace_with_a_missing_backend(remote: &Path) -> hcore::fsutil::TempDir {
+    let ws = hcore::fsutil::tempdir().expect("workspace");
+    std::fs::write(
+        ws.path().join(".hephconfig"),
+        format!(
+            "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n\
+             telemetry:\n  enabled: false\n\
+             caches:\n  kept:\n    uri: file://{}\n    read: true\n    write: true\n  \
+             missing:\n    uri: {URI}\n    read: true\n    write: true\n",
+            remote.display()
+        ),
+    )
+    .expect("write .hephconfig");
+    write_random_target(ws.path());
+    ws
+}
+
+/// D23, D13: the engine `heph auth` and `heph query` build (and the graph
+/// `inspect`s, `heph log`, `heph tool plugins`) leaves the cache whose plugin
+/// is missing out with a warning naming it, and keeps the uncredentialed one,
+/// which still serves: a second workspace, with an empty local cache, reads
+/// the first's output from it, as login's step 1 fetches its tools. The strict
+/// engine every building command uses refuses the same config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_and_query_engines_keep_uncredentialed_caches_and_skip_a_missing_backend() {
+    use heph::commands::{GlobalOptions, bootstrap};
+
+    let remote = hcore::fsutil::tempdir().expect("remote");
+    let first = workspace_with_a_missing_backend(remote.path());
+    let global = GlobalOptions::default();
+
+    let Err(err) = bootstrap::new_validate_engine_at(first.path(), &global, None) else {
+        panic!("the strict engine starts with no plugin for blob://");
+    };
+    assert!(
+        err.chain().any(|e| e
+            .downcast_ref::<heph::engine::MissingCacheBackend>()
+            .is_some()),
+        "{err:#}"
+    );
+
+    let (built, warnings) = crate::cache_credential::capture_warnings(async {
+        bootstrap::new_lenient_engine_at(first.path(), &global, None)
+    })
+    .await;
+    let (engine, _shutdown) = built.expect("the lenient engine starts");
+    assert!(
+        warnings.contains("missing") && warnings.contains("left out of this command"),
+        "no warning names the left-out cache: {warnings}"
+    );
+    let caches: Vec<String> = engine
+        .remote_caches()
+        .writable_backends()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(caches, ["kept"]);
+    let out_first = run_drain(&engine, "//pkg:t").await;
+    drop(engine);
+
+    let second = workspace_with_a_missing_backend(remote.path());
+    let (engine, _shutdown) =
+        bootstrap::new_lenient_engine_at(second.path(), &global, None).expect("second engine");
+    assert_eq!(
+        run_drain(&engine, "//pkg:t").await,
+        out_first,
+        "the second workspace re-executed instead of reading the kept cache"
+    );
+}
+
 /// Two plugins declaring one scheme: the second is refused, naming both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scheme_two_plugins_provide_is_refused_naming_both() {

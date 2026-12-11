@@ -732,3 +732,53 @@ target(name = "cache", driver = "auth.credential",
     );
     Ok(())
 }
+
+/// D23: an `s3://` cache in a workspace that does not load the `aws` plugin
+/// stops only the commands that use a cache. `--help`, `heph version` and
+/// `heph tool config-schema` build no engine; `heph query` and `heph auth status`
+/// build one that leaves the cache out with a warning. `heph run`, which
+/// would use it, refuses to start and prints the plugin entry to add.
+#[test]
+fn a_missing_backend_plugin_does_not_block_commands_that_use_no_cache() -> anyhow::Result<()> {
+    let dist = Dist::locate();
+    let ws = Workspace::new()?;
+    ws.config(&format!(
+        "{BASE_CONFIG}caches:\n  remote:\n    uri: s3://{BUCKET}/heph\n    read: true\n    write: true\n"
+    ))?;
+    ws.write(
+        "p/BUILD",
+        r#"target(name = "t", driver = "bash", out = "t", run = ": > $OUT")"#,
+    )?;
+
+    for args in [
+        &["--help"][..],
+        &["version"],
+        &["tool", "config-schema"],
+        &["auth", "status"],
+    ] {
+        let out = run(&ws, &dist, args)?;
+        assert!(out.status.success(), "heph {args:?}\n{}", describe(&out));
+    }
+
+    let out = run(&ws, &dist, &["query", "//p:t"])?;
+    assert!(out.status.success(), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("//p:t"),
+        "{}",
+        describe(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("left out of this command"),
+        "the cache is left out silently\n{}",
+        describe(&out)
+    );
+
+    let out = run(&ws, &dist, &["run", "//p:t"])?;
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("plugins:"),
+        "the refusal names no plugin entry\n{}",
+        describe(&out)
+    );
+    Ok(())
+}
