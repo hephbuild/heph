@@ -729,9 +729,11 @@ async fn provider_get(
         Ok(gr) => Body::from(pb::GetResponse {
             target_spec: convert::target_spec_to_pb(&gr.target_spec).into(),
             meta: gr.meta.as_deref().map(convert::target_meta_to_pb).into(),
+            address_args: convert::address_args_to_pb(gr.address_args.as_deref()).into(),
             ..Default::default()
         }),
         Err(GetError::NotFound) => Body::from(convert::get_not_found_pb()),
+        Err(GetError::ArgRefused(r)) => Body::from(convert::get_arg_refused_pb(&r)),
         Err(GetError::Other(e)) => Body::from(convert::get_error_to_pb(&e)),
     };
     frame_bytes(body)
@@ -3359,7 +3361,7 @@ mod tests {
         ));
         match got {
             Err(GetError::Other(e)) => assert_diag_crossed(&e, "get", DIAG_PROVIDER),
-            Err(GetError::NotFound) => panic!("get fails with its error, not NotFound"),
+            Err(e) => panic!("get fails with its error, not {e:?}"),
             Ok(_) => panic!("get fails"),
         }
     }
@@ -3442,12 +3444,25 @@ mod tests {
                     // A param that shares a listed arg's name (I3).
                     meta.listed_args.insert("test".into());
                 }
+                if req.addr.name == "refuse" {
+                    return Err(GetError::ArgRefused(hplugin::provider::ArgRefused {
+                        arg: "tool".into(),
+                        address_args: vec!["v".into()],
+                        params: vec![hmodel::htaddr::ParamName::new("test").expect("name")],
+                        required: vec![hmodel::htaddr::ParamName::new("test").expect("name")],
+                    }));
+                }
                 let spec = hplugin::provider::TargetSpec {
                     addr: req.addr.clone(),
                     driver: "exec".into(),
                     ..Default::default()
                 };
-                Ok(GetResponse::with_meta(spec, Some(Arc::new(meta))))
+                let resp = GetResponse::with_meta(spec, Some(Arc::new(meta)));
+                Ok(match req.addr.name.as_str() {
+                    "own" => resp.with_address_args(["tool", "runner"]),
+                    "none" => resp.with_address_args(Vec::<String>::new()),
+                    _ => resp,
+                })
             })
         }
         fn probe<'a>(
@@ -3473,6 +3488,41 @@ mod tests {
             },
             &ct,
         ))
+    }
+
+    /// A cdylib target's own address args reach the host with their presence
+    /// (absent = the provider's, empty = none), and a refused arg crosses as
+    /// itself, not as a not-found or a failed `get` (0.25.0, #772).
+    #[test]
+    fn target_address_args_and_refusals_cross_the_seam() {
+        let host = hplugin_stabby::load_stable::StableRemoteProvider::new(
+            make_dyn_plugin_provider("metap", Arc::new(MetaProvider)),
+            "metap",
+        )
+        .expect("load");
+        let args = |name: &str| match meta_get(&host, name) {
+            Ok(r) => r.address_args,
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        assert_eq!(
+            args("own"),
+            Some(vec!["tool".to_owned(), "runner".to_owned()])
+        );
+        assert_eq!(args("none"), Some(vec![]));
+        assert_eq!(args("t"), None);
+        match meta_get(&host, "refuse") {
+            Err(GetError::ArgRefused(r)) => assert_eq!(
+                r,
+                hplugin::provider::ArgRefused {
+                    arg: "tool".into(),
+                    address_args: vec!["v".into()],
+                    params: vec![hmodel::htaddr::ParamName::new("test").expect("name")],
+                    required: vec![hmodel::htaddr::ParamName::new("test").expect("name")],
+                }
+            ),
+            Ok(_) => panic!("refuse resolved"),
+            Err(e) => panic!("expected the refusal, got {e:?}"),
+        }
     }
 
     /// `abi_meta_roundtrip` (0.24.0): a cdylib provider's `get` meta and its
@@ -3523,7 +3573,7 @@ mod tests {
                     "{msg}"
                 );
             }
-            Err(GetError::NotFound) => panic!("refused, not NotFound"),
+            Err(e) => panic!("refused with an error, not {e:?}"),
             Ok(_) => panic!("an invalid meta must be refused"),
         }
     }
@@ -3807,7 +3857,7 @@ mod tests {
         ));
         let err = match got {
             Err(GetError::Other(e)) => e,
-            Err(GetError::NotFound) => panic!("get cycles, not NotFound"),
+            Err(e) => panic!("get cycles, not {e:?}"),
             Ok(_) => panic!("get fails"),
         };
         assert_cycle_crossed(&err, "get", &cycle_path());
@@ -7246,6 +7296,7 @@ mod tests {
                             artifacts_meta: vec![],
                         })),
                         Ok(_) => anyhow::bail!("dep get unexpectedly found a spec"),
+                        Err(GetError::ArgRefused(r)) => anyhow::bail!("dep get refused {r:?}"),
                         Err(GetError::Other(e)) => Err(e.context("nested dep get")),
                     }
                 })
@@ -7302,7 +7353,7 @@ mod tests {
                     "nested chain must have completed: {msg}"
                 );
             }
-            Err(GetError::NotFound) => panic!("top get must run the nested body"),
+            Err(e) => panic!("top get must run the nested body, got {e:?}"),
             Ok(_) => panic!("top get returns the marker error"),
         }
     }

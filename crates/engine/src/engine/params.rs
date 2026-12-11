@@ -5,8 +5,9 @@
 //! never substitute it themselves. Two steps:
 //!
 //! - **The address's args**, on every target, must each be a declared param,
-//!   one of the provider's address args ([`Provider::address_args`]: plugin-go's
-//!   `os`, fs's `f`), or an arg the provider lists the target with
+//!   one of its address args (the target's own when `get` names them,
+//!   [`GetResponse::address_args`]: plugin-go's probe's `tool`; else its
+//!   provider's, [`Provider::address_args`]: fs's `f`), or an arg the provider lists the target with
 //!   (`TargetMeta::listed_args`), and a param's value must be a
 //!   [`ParamValue`]. A target with no params takes only its provider's args;
 //!   a BUILD target, whose provider declares none, takes no args at all.
@@ -23,6 +24,12 @@
 //!
 //! [`DriverField::deferred`]: hplugin::driver::DriverField::deferred
 //! [`Provider::address_args`]: hplugin::provider::Provider::address_args
+//! [`GetResponse::address_args`]: hplugin::provider::GetResponse::address_args
+//!
+//! A provider may also refuse an arg itself ([`GetError::ArgRefused`]);
+//! [`refused_by_provider`] says it as this check would.
+//!
+//! [`GetError::ArgRefused`]: hplugin::provider::GetError::ArgRefused
 
 use hcore::diagnostic::{Diagnostic, Hint, HintKind, Stage};
 use hcore::htvalue::Value;
@@ -33,7 +40,7 @@ use hplugin::error::{BindForm, FamilyUnbound, TargetFailure};
 use hplugin::param_ref::{
     PARAM_OPEN, claimed_in, claims, mentions, nested_claim, refused_outside_deferrable,
 };
-use hplugin::provider::{TargetMeta, TargetSpec};
+use hplugin::provider::{ArgRefused, TargetMeta, TargetSpec};
 use std::fmt;
 
 /// Why a target's params refused its address or its config. Matched by type,
@@ -55,9 +62,10 @@ pub enum ParamError {
         /// the arg. A `Box<str>`, not a `String`, to keep the error within
         /// `result_large_err`'s bound.
         provider: Box<str>,
-        /// The args its provider gives it, sorted: the provider's address
-        /// args ([`Provider::address_args`]) and those the target is listed
-        /// with, less any that is also a param.
+        /// The args its provider gives it, sorted: its address args (its own
+        /// when `get` named them, else the provider's,
+        /// [`Provider::address_args`]) and those the target is listed with,
+        /// less any that is also a param.
         ///
         /// [`Provider::address_args`]: hplugin::provider::Provider::address_args
         provider_args: Vec<String>,
@@ -276,6 +284,52 @@ fn check_args(
         }
     }
     Ok(())
+}
+
+/// The refusal `provider`'s `get` made of one of `addr`'s args
+/// ([`GetError::ArgRefused`]), as the engine's own check would have said it:
+/// what it takes, sorted, an arg that is also a param said once, as a param,
+/// and the required params `addr` leaves unbound.
+///
+/// [`GetError::ArgRefused`]: hplugin::provider::GetError::ArgRefused
+pub(crate) fn refused_by_provider(addr: &Addr, provider: &str, r: ArgRefused) -> ParamError {
+    let mut declared = r.params;
+    declared.sort_unstable();
+    declared.dedup();
+    let mut provider_args: Vec<String> = r
+        .address_args
+        .into_iter()
+        .filter(|a| declared.binary_search_by(|p| p.as_str().cmp(a)).is_err())
+        .collect();
+    provider_args.sort_unstable();
+    provider_args.dedup();
+    let mut required: Vec<ParamName> = r
+        .required
+        .into_iter()
+        .filter(|p| !addr.args.contains_key(p.as_str()))
+        .collect();
+    required.sort_unstable();
+    required.dedup();
+    ParamError::UndeclaredArg {
+        addr: addr.clone(),
+        arg: r.arg,
+        declared,
+        provider: provider.into(),
+        provider_args,
+        required,
+    }
+}
+
+/// Whether `e` says `addr` names no target: no provider has one by that
+/// name ([`TargetNotFoundError`] anywhere in the chain), or the target that
+/// answers it takes no such arg ([`refused_arg`]). What gc and the matcher
+/// walks read as "gone"; any other error is a failure to resolve, not an
+/// absence.
+///
+/// [`TargetNotFoundError`]: crate::engine::error::TargetNotFoundError
+pub(crate) fn names_no_target(addr: &Addr, e: &anyhow::Error) -> bool {
+    hcore::hmemoizer::downcast_chain_ref::<crate::engine::error::TargetNotFoundError>(e).is_some()
+        || refused_arg(addr, e).is_some()
 }
 
 /// The refusal of `arg`, naming everything `addr`'s target takes.

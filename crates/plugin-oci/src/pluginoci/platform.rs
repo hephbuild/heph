@@ -203,6 +203,7 @@ impl EProvider for Provider {
             if req.addr.name == BLOBS_TARGET {
                 return Ok(GetResponse {
                     meta: None,
+                    address_args: None,
                     target_spec: TargetSpec {
                         addr: req.addr,
                         driver: "scratch".to_string(),
@@ -240,6 +241,7 @@ impl EProvider for Provider {
             }
             Ok(GetResponse {
                 meta: None,
+                address_args: None,
                 target_spec: TargetSpec {
                     addr: req.addr,
                     driver: self.driver.clone(),

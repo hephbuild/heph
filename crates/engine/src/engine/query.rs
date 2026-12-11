@@ -4,7 +4,7 @@ use crate::engine::discovery::{
 };
 use crate::engine::error::{CancelledError, CycleError, TargetNotFoundError};
 use crate::engine::packages::merge_packages;
-use crate::engine::params::refused_arg;
+use crate::engine::params::{names_no_target, refused_arg};
 use crate::engine::provider::ListRequest;
 use crate::engine::request_state::RequestState;
 use crate::engine::spec::EngineTargetSpec;
@@ -463,13 +463,12 @@ impl Engine {
                             let spec_rs = rs.speculative();
                             let spec = match Arc::clone(&self).get_spec(spec_rs.clone(), &addr).await {
                                 Ok(spec) => spec,
-                                // A candidate that was never there. (Any not-found in
-                                // the chain reads as this one: `get_spec_no_track`
-                                // rewrites it to the candidate's own addr.)
-                                Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => continue,
-                                // A target that refuses the candidate's args
-                                // (see `skip_unresolvable`).
-                                Err(e) if refused_arg(&addr, &e).is_some() => continue,
+                                // A candidate that was never there, or whose target
+                                // refuses its args (see `skip_unresolvable`). (Any
+                                // not-found in the chain reads as this one:
+                                // `get_spec_no_track` rewrites it to the candidate's
+                                // own addr.)
+                                Err(e) if names_no_target(&addr, &e) => continue,
                                 Err(e) if downcast_chain_ref::<CycleError>(&e).is_some() => continue,
                                 Err(e) => match &gaps {
                                     Some(gaps) if !is_cancellation(&rs, &e) => {
@@ -2988,6 +2987,411 @@ mod tests {
                         if *addr == refused && arg == "v"
                 ),
                 "{err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    /// #772: a target `get` names its own address args for takes those, in
+    /// place of its provider's: an arg only the provider declares is refused
+    /// on it, naming the target's own list, and an arg only it declares is
+    /// accepted. A target that names none keeps the provider's.
+    #[tokio::test]
+    async fn a_targets_own_address_args_replace_its_providers() -> anyhow::Result<()> {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use crate::engine::params::ParamError;
+        use anyhow::Context as _;
+
+        let a = hmodel::htaddr::parse_addr("//p:a@v=1")?;
+        let own_v = hmodel::htaddr::parse_addr("//p:b@v=1")?;
+        let own_tool = hmodel::htaddr::parse_addr("//p:c@tool=1")?;
+        let root = tempdir()?;
+        let mut engine = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(root.path())
+        })?;
+        let provider = FaultProvider::new(
+            vec![
+                target("p", "a@v=1", &[]),
+                target("p", "b@v=1", &[]),
+                target("p", "c@tool=1", &[]),
+            ],
+            Faults {
+                address_args: Some(vec!["v".to_owned()]),
+                target_address_args: vec![
+                    (own_v.clone(), vec!["tool".to_owned()]),
+                    (own_tool.clone(), vec!["tool".to_owned()]),
+                ],
+                ..Default::default()
+            },
+        )?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+
+        for ok in [&a, &own_tool] {
+            Arc::clone(&engine)
+                .get_spec(engine.new_state(), ok)
+                .await
+                .with_context(|| format!("{ok} resolves"))?;
+        }
+        let err = Arc::clone(&engine)
+            .get_spec(engine.new_state(), &own_v)
+            .await
+            .err()
+            .context("`v` is not an arg of a target that names only `tool`")?;
+        assert!(
+            matches!(
+                downcast_chain_ref::<ParamError>(&err),
+                Some(ParamError::UndeclaredArg { addr, arg, provider_args, .. })
+                    if *addr == own_v && arg == "v" && provider_args == &["tool".to_owned()]
+            ),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    /// #772: a provider that refuses an arg of a target it has
+    /// (`GetError::ArgRefused`) does not end the walk: a later provider that
+    /// answers the address wins. When none does, the refusal is the answer,
+    /// typed as the engine's own (what the target takes, sorted, a param
+    /// said as a param), never a not-found, and every selection skips it as
+    /// it does a not-found of this address.
+    #[tokio::test]
+    async fn a_providers_arg_refusal_is_typed_and_falls_through() -> anyhow::Result<()> {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use crate::engine::params::ParamError;
+        use anyhow::Context as _;
+        use hplugin::provider::ArgRefused;
+
+        let answered = hmodel::htaddr::parse_addr("//p:t@v=1")?;
+        let refused = hmodel::htaddr::parse_addr("//p:t@zz=1")?;
+        let refusal = |arg: &str| ArgRefused {
+            arg: arg.to_owned(),
+            address_args: ["vp", "v", "test"]
+                .into_iter()
+                .filter(|a| *a != arg)
+                .map(str::to_owned)
+                .collect(),
+            params: vec![hmodel::htaddr::ParamName::new("test").expect("name")],
+            required: vec![hmodel::htaddr::ParamName::new("test").expect("name")],
+        };
+        let root = tempdir()?;
+        let mut engine = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(root.path())
+        })?;
+        let first = FaultProvider::new(
+            vec![],
+            Faults {
+                name: Some("first"),
+                refuse: vec![
+                    (answered.clone(), refusal("v")),
+                    (refused.clone(), refusal("zz")),
+                ],
+                ..Default::default()
+            },
+        )?;
+        let second = FaultProvider::new(
+            vec![target("p", "t@v=1", &[])],
+            Faults {
+                name: Some("second"),
+                address_args: Some(vec!["v".to_owned()]),
+                ..Default::default()
+            },
+        )?;
+        engine.register_provider(move |_| Box::new(first))?;
+        engine.register_provider(move |_| Box::new(second))?;
+        let engine = Arc::new(engine);
+
+        let spec = Arc::clone(&engine)
+            .get_spec(engine.new_state(), &answered)
+            .await
+            .context("a later provider answers what an earlier one refused")?;
+        assert_eq!(spec.provider.as_str(), "second");
+
+        let err = Arc::clone(&engine)
+            .get_spec(engine.new_state(), &refused)
+            .await
+            .err()
+            .context("nobody answers `zz`")?;
+        assert!(
+            downcast_chain_ref::<TargetNotFoundError>(&err).is_none(),
+            "a refusal, not a not-found: {err:#}"
+        );
+        match downcast_chain_ref::<ParamError>(&err) {
+            Some(ParamError::UndeclaredArg {
+                addr,
+                arg,
+                declared,
+                provider,
+                provider_args,
+                required,
+            }) => {
+                assert_eq!((addr, arg.as_str()), (&refused, "zz"));
+                assert_eq!(declared, &[hmodel::htaddr::ParamName::new("test")?]);
+                assert_eq!(&**provider, "first");
+                assert_eq!(provider_args, &["v".to_owned(), "vp".to_owned()]);
+                assert_eq!(required, &[hmodel::htaddr::ParamName::new("test")?]);
+            }
+            other => panic!("expected the typed refusal, got {other:?}: {err:#}"),
+        }
+        assert!(
+            skip_unresolvable(&refused, Err::<(), _>(err))?.is_none(),
+            "a selection skips it"
+        );
+        Ok(())
+    }
+
+    /// An engine over `providers`, registered in order.
+    fn engine_over(
+        providers: Vec<crate::engine::fault_provider::FaultProvider>,
+    ) -> anyhow::Result<(Arc<Engine>, tempfile::TempDir)> {
+        let root = tempdir()?;
+        let mut engine = Engine::new(Config {
+            parallelism: None,
+            ..Config::for_tests(root.path())
+        })?;
+        for p in providers {
+            engine.register_provider(move |_| Box::new(p))?;
+        }
+        Ok((Arc::new(engine), root))
+    }
+
+    /// A refusal of `arg` naming `address_args` as what the target takes.
+    fn refusal(arg: &str, address_args: &[&str]) -> hplugin::provider::ArgRefused {
+        hplugin::provider::ArgRefused {
+            arg: arg.to_owned(),
+            address_args: address_args.iter().map(|a| (*a).to_owned()).collect(),
+            params: vec![],
+            required: vec![],
+        }
+    }
+
+    /// #772 precedence: a cycle outranks a refusal whichever provider said
+    /// which; of two refusals the first provider's is the answer; and a
+    /// refusal never hides a later provider's hard failure.
+    #[tokio::test]
+    async fn a_refusal_ranks_below_a_cycle_and_a_failure() -> anyhow::Result<()> {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use crate::engine::params::ParamError;
+        use anyhow::Context as _;
+
+        let a = hmodel::htaddr::parse_addr("//p:t@zz=1")?;
+        let refusing = |name: &'static str, takes: &[&str]| {
+            FaultProvider::new(
+                vec![],
+                Faults {
+                    name: Some(name),
+                    refuse: vec![(a.clone(), refusal("zz", takes))],
+                    ..Default::default()
+                },
+            )
+        };
+        let cycling = || {
+            FaultProvider::new(
+                vec![],
+                Faults {
+                    name: Some("cycling"),
+                    cycle: vec![a.clone()],
+                    ..Default::default()
+                },
+            )
+        };
+
+        for (order, providers) in [
+            (
+                "refusal, then cycle",
+                vec![refusing("first", &[])?, cycling()?],
+            ),
+            (
+                "cycle, then refusal",
+                vec![cycling()?, refusing("first", &[])?],
+            ),
+        ] {
+            let (engine, _root) = engine_over(providers)?;
+            let err = Arc::clone(&engine)
+                .get_spec(engine.new_state(), &a)
+                .await
+                .err()
+                .with_context(|| format!("{order}: nobody answers"))?;
+            assert!(
+                downcast_chain_ref::<CycleError>(&err).is_some(),
+                "{order}: the cycle wins: {err:#}"
+            );
+            assert!(
+                downcast_chain_ref::<ParamError>(&err).is_none(),
+                "{order}: {err:#}"
+            );
+        }
+
+        let (engine, _root) = engine_over(vec![
+            refusing("first", &["v"])?,
+            refusing("second", &["tool"])?,
+        ])?;
+        let err = Arc::clone(&engine)
+            .get_spec(engine.new_state(), &a)
+            .await
+            .err()
+            .context("two refusals")?;
+        assert!(
+            matches!(
+                downcast_chain_ref::<ParamError>(&err),
+                Some(ParamError::UndeclaredArg { provider, provider_args, .. })
+                    if &**provider == "first" && provider_args == &["v".to_owned()]
+            ),
+            "the first provider's refusal: {err:#}"
+        );
+
+        let failing = FaultProvider::new(
+            vec![],
+            Faults {
+                name: Some("failing"),
+                fail_get: vec![a.clone()],
+                ..Default::default()
+            },
+        )?;
+        let (engine, _root) = engine_over(vec![refusing("first", &[])?, failing])?;
+        let err = Arc::clone(&engine)
+            .get_spec(engine.new_state(), &a)
+            .await
+            .err()
+            .context("a refusal, then a failure")?;
+        assert!(
+            downcast_chain_ref::<ParamError>(&err).is_none(),
+            "the failure, not the refusal: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("go list: exit status 1"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    /// #772: a refusal of an arg the address does not carry, or of one the
+    /// target says it takes (as an address arg or a param), is the
+    /// provider's broken contract: a hard failure naming it, never a
+    /// refusal a later provider (or a not-found) could stand in for.
+    #[tokio::test]
+    async fn an_incoherent_refusal_is_the_providers_failure() -> anyhow::Result<()> {
+        use crate::engine::discovery::InProvider;
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use crate::engine::params::ParamError;
+        use anyhow::Context as _;
+
+        let a = hmodel::htaddr::parse_addr("//p:t@zz=1")?;
+        let not_carried = refusal("other", &[]);
+        let says_it_takes = refusal("zz", &["zz"]);
+        let as_param = hplugin::provider::ArgRefused {
+            params: vec![hmodel::htaddr::ParamName::new("zz")?],
+            ..refusal("zz", &[])
+        };
+        for r in [not_carried, says_it_takes, as_param] {
+            let liar = FaultProvider::new(
+                vec![],
+                Faults {
+                    name: Some("liar"),
+                    refuse: vec![(a.clone(), r.clone())],
+                    ..Default::default()
+                },
+            )?;
+            // A later provider that would answer: it must not be asked.
+            let honest = FaultProvider::new(
+                vec![target("p", "t@zz=1", &[])],
+                Faults {
+                    name: Some("honest"),
+                    ..Default::default()
+                },
+            )?;
+            let (engine, _root) = engine_over(vec![liar, honest])?;
+            let err = Arc::clone(&engine)
+                .get_spec(engine.new_state(), &a)
+                .await
+                .err()
+                .with_context(|| format!("{r:?} is the provider's failure"))?;
+            assert!(
+                downcast_chain_ref::<ParamError>(&err).is_none(),
+                "{r:?}: not a refusal: {err:#}"
+            );
+            assert!(
+                downcast_chain_ref::<TargetNotFoundError>(&err).is_none(),
+                "{r:?}: {err:#}"
+            );
+            assert!(
+                matches!(
+                    downcast_chain_ref::<InProvider>(&err),
+                    Some(p) if p.provider == "liar"
+                ),
+                "{r:?}: names the provider: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    /// #772: a target's own address args are sorted and deduplicated, and
+    /// replace its provider's whole: each of its own is accepted, the
+    /// provider's refused; an empty list refuses even the provider's; an
+    /// arg the target is listed with is accepted beside its own list.
+    #[tokio::test]
+    async fn a_targets_own_list_replaces_the_providers_and_keeps_listed_args() -> anyhow::Result<()>
+    {
+        use crate::engine::fault_provider::{FaultProvider, Faults};
+        use crate::engine::params::ParamError;
+        use anyhow::Context as _;
+
+        let own = |s: &[&str]| s.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        let names = [
+            "t@v=1",
+            "t@vp=1",
+            "t@debug=1",
+            "t@zz=1",
+            "none@zz=1",
+            "lst@lst=1,v=1",
+        ];
+        let addr = |n: &str| hmodel::htaddr::parse_addr(&format!("//p:{n}"));
+        let mut target_address_args = Vec::new();
+        for n in &names[..4] {
+            target_address_args.push((addr(n)?, own(&["vp", "v", "debug", "v"])));
+        }
+        target_address_args.push((addr(names[4])?, own(&[])));
+        target_address_args.push((addr(names[5])?, own(&["v"])));
+        let listed = Arc::new(hplugin::provider::TargetMeta {
+            listed_args: std::collections::BTreeSet::from([Arc::<str>::from("lst")]),
+            ..Default::default()
+        });
+        let provider = FaultProvider::new(
+            names.iter().map(|n| target("p", n, &[])).collect(),
+            Faults {
+                address_args: Some(own(&["zz"])),
+                target_address_args,
+                meta: vec![(addr(names[5])?, listed)],
+                ..Default::default()
+            },
+        )?;
+        let (engine, _root) = engine_over(vec![provider])?;
+
+        for ok in ["t@v=1", "t@vp=1", "t@debug=1", "lst@lst=1,v=1"] {
+            Arc::clone(&engine)
+                .get_spec(engine.new_state(), &addr(ok)?)
+                .await
+                .with_context(|| format!("{ok} resolves"))?;
+        }
+        for (refused, takes) in [
+            ("t@zz=1", &["debug", "v", "vp"][..]),
+            ("none@zz=1", &[][..]),
+        ] {
+            let a = addr(refused)?;
+            let err = Arc::clone(&engine)
+                .get_spec(engine.new_state(), &a)
+                .await
+                .err()
+                .with_context(|| format!("{refused}: `zz` is only the provider's"))?;
+            assert!(
+                matches!(
+                    downcast_chain_ref::<ParamError>(&err),
+                    Some(ParamError::UndeclaredArg { addr, arg, provider_args, .. })
+                        if *addr == a && arg == "zz" && provider_args.iter().map(String::as_str).eq(takes.iter().copied())
+                ),
+                "{refused}: {err:#}"
             );
         }
         Ok(())

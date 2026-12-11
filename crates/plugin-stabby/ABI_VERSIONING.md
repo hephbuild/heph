@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.24.0` = `>=0.24.0, <0.25.0`), compared as semver. A plugin
+   pre-1.0, `^0.25.0` = `>=0.25.0, <0.26.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -241,6 +241,21 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.25.0** (break, wire) — per-target address args.
+  `GetResponse.address_args` (3, a `StringSet`: the args the target takes,
+  in place of its provider's `PROVIDER_METHOD_ADDRESS_ARGS`; absent = the
+  provider's, present and empty = none) and the `GetError` outcome
+  `arg_refused` (8, `ArgRefused`: the plugin has a target by this name and it
+  does not take `arg`; `address_args` and `params` are what it takes,
+  `required` the params among them with no default). A refusal of an arg
+  the address does not carry, or of one it says the target takes, is the
+  plugin's failure, not a refusal. The host
+  reports a refusal as its own arg check does (`ParamError::UndeclaredArg`),
+  after asking the remaining providers, and gc reclaims an address refused
+  that way as it does a not-found. A break rather than a patch: a 0.24 host
+  would read the new outcome as a missing one and fail the `get`.
+  `MIN_PLUGIN_ABI` rises to 0.25.0 and every plugin is rebuilt — BREAKING
+  for third-party plugins.
 - **0.24.0** (break, wire) — attached targets. `GetResponse.meta` (2, a
   `TargetMeta`: doc, params with optional defaults, attach entries as
   declared, listed args, and `endpoints` (6, `EndpointDecl`: name,

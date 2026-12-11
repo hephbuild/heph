@@ -192,6 +192,7 @@ impl EProvider for Provider {
                 if t.addr == req.addr {
                     return Ok(GetResponse {
                         meta: None,
+                        address_args: None,
                         target_spec: t.clone(),
                     });
                 }

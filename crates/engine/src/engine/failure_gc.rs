@@ -5,8 +5,9 @@
 //! rebuilt. The sweep removes:
 //!
 //! - a slot whose address no longer resolves to a target — the same
-//!   `get_spec` → [`TargetNotFoundError`] test [`Engine::gc_all`] drops cache
-//!   revisions on. Any *other* resolution error keeps the slot: "can't resolve"
+//!   `get_spec` → [`TargetNotFoundError`] (or a refusal of the address's own
+//!   args) test [`Engine::gc_all`] drops cache revisions on. Any *other*
+//!   resolution error keeps the slot: "can't resolve"
 //!   is not "dead";
 //! - a slot older than the max age, measured from its manifest's `failed_at`.
 //!   An age of zero removes every slot;
@@ -41,13 +42,12 @@
 //! [`failure_slot`]: crate::engine::failure_slot
 //! [`file_key`]: crate::engine::failure_slot::file_key
 //! [`FailureSlots::clear`]: crate::engine::failure_slot::FailureSlots::clear
+//! [`TargetNotFoundError`]: crate::engine::error::TargetNotFoundError
 
 use crate::engine::Engine;
-use crate::engine::error::TargetNotFoundError;
 use crate::engine::failure_slot::{SlotFor, TEMP_PREFIX, read_any_manifest, temp_name};
 use crate::engine::gc::bounded_join;
 use crate::engine::request_state::RequestState;
-use hcore::hmemoizer::downcast_chain_ref;
 use hmodel::htaddr::Addr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -186,7 +186,8 @@ impl Engine {
                     let verdict = match &slot.of {
                         SlotOf::Target(addr) => match engine.get_spec(rrs, addr).await {
                             Ok(_) => Verdict::Live,
-                            Err(e) if downcast_chain_ref::<TargetNotFoundError>(&e).is_some() => {
+                            // No target, or its target takes no such arg.
+                            Err(e) if crate::engine::params::names_no_target(addr, &e) => {
                                 Verdict::Dead
                             }
                             Err(e) => {
@@ -561,8 +562,9 @@ mod tests {
         parse_addr(s).expect("addr")
     }
 
-    /// An engine whose provider resolves `//live:t` and fails to resolve
-    /// `//broken:t`; everything else is not found.
+    /// An engine whose provider resolves `//live:t`, fails to resolve
+    /// `//broken:t` and refuses `//refused:t@goos=linux`'s arg; everything
+    /// else is not found.
     fn engine() -> (Arc<Engine>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let _rt = crate::engine::test_rt_enter();
@@ -579,6 +581,15 @@ mod tests {
             }],
             Faults {
                 broken: vec![addr("//broken:t")],
+                refuse: vec![(
+                    addr("//refused:t@goos=linux"),
+                    hplugin::provider::ArgRefused {
+                        arg: "goos".to_owned(),
+                        address_args: vec!["v".to_owned()],
+                        params: vec![],
+                        required: vec![],
+                    },
+                )],
                 ..Default::default()
             },
         )
@@ -622,6 +633,26 @@ mod tests {
         assert_eq!(stats.removed, 1, "{stats:?}");
         assert!(stats.bytes_removed >= 4, "{stats:?}");
         assert_eq!(stats.errored, 0, "{stats:?}");
+    }
+
+    /// #772: a slot whose address its target refuses (an arg it does not
+    /// take) names no target, and goes like a not-found's; one whose
+    /// resolution fails any other way stays.
+    #[tokio::test]
+    async fn gc_removes_slot_whose_own_args_are_refused() {
+        let (engine, _dir) = engine();
+        let now = SystemTime::now();
+        let refused = write_test_slot(
+            &root(&engine),
+            &addr("//refused:t@goos=linux"),
+            ms(now),
+            b"boom",
+        );
+        let broken = write_test_slot(&root(&engine), &addr("//broken:t"), ms(now), b"boom");
+        let stats = sweep(&engine, 7 * DAY, now).await;
+        assert!(!refused.exists(), "a refused address is dead: {stats:?}");
+        assert!(broken.exists(), "a failed resolution is kept: {stats:?}");
+        assert_eq!(stats.removed, 1, "{stats:?}");
     }
 
     #[tokio::test]
