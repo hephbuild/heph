@@ -17,8 +17,8 @@
 //! two new problems: an unbounded set of mutable objects, and no way to relate the
 //! heads that a cross-branch restore has to compare.
 //!
-//! **And the store could not maintain one safely anyway.** [`RemoteCacheBackend`]
-//! has `open_read`, `open_write`, `exists` and `list_names` — no compare-and-swap
+//! **And the store could not maintain one safely anyway.** A cache backend
+//! can get, put, check and list objects — no compare-and-swap
 //! and no delete. So even for a single branch, two jobs finishing together race,
 //! and the *loser* can be the one that finishes last: a job that started from an
 //! older cache would overwrite the pointer with older content. "Latest" would mean
@@ -43,14 +43,14 @@
 //! parent it was last seeded from, and `heph tool scratch push` is the commit.
 
 use crate::engine::Engine;
-use crate::engine::remote_cache::{RemoteCacheBackend, SNAPSHOT_STREAM_BUF, ScratchSource};
+use crate::engine::remote_cache::{SNAPSHOT_STREAM_BUF, ScratchSource};
 use crate::engine::scratch_store::head_meta_path;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
 use futures::StreamExt as _;
 use std::io::Seek as _;
 use std::path::Path;
-use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 
 /// Key-layout version. Bumping it makes every older entry invisible rather than
 /// misread, which is the right failure for a cache.
@@ -446,27 +446,26 @@ impl Engine {
         };
         let meta_bytes = borsh::to_vec(&meta).context("encode scratch snapshot meta")?;
 
-        let mut blob = tokio::io::BufReader::with_capacity(
-            SNAPSHOT_STREAM_BUF,
-            tokio::fs::File::from_std(file),
-        );
+        // U2a-2: `pack_to_temp` writes a named temp file beside `dir` and this
+        // copy goes. Until then the anonymous archive is copied to a path the
+        // backend can read.
+        let d = dir.to_path_buf();
+        let archive = hcore::blocking::run(move || {
+            named_copy_beside(&d, file).map_err(std::io::Error::other)
+        })
+        .await?;
         for (name, backend) in &backends {
             // Payload first, meta last. A reader only ever discovers an entry via
             // its meta, so a half-finished publish is invisible rather than a
             // head pointing at bytes that are not there yet.
-            blob.seek(std::io::SeekFrom::Start(0))
-                .await
-                .context("rewind scratch snapshot temp file")?;
-            write_all(backend.as_ref(), &format!("{stem}.tar.gz"), &mut blob)
+            backend
+                .put_from_file(&format!("{stem}.tar.gz"), archive.path())
                 .await
                 .with_context(|| format!("upload scratch snapshot to `{name}`"))?;
-            write_all(
-                backend.as_ref(),
-                &format!("{stem}.meta"),
-                &mut meta_bytes.as_slice(),
-            )
-            .await
-            .with_context(|| format!("upload scratch meta to `{name}`"))?;
+            backend
+                .write_small(&format!("{stem}.meta"), &meta_bytes)
+                .await
+                .with_context(|| format!("upload scratch meta to `{name}`"))?;
         }
         // Recorded locally so the next publish knows its parent, and so an
         // unchanged re-publish is recognized above.
@@ -475,16 +474,19 @@ impl Engine {
     }
 }
 
-/// Stream `src` to `key` on `backend`, whole.
-async fn write_all(
-    backend: &dyn RemoteCacheBackend,
-    key: &str,
-    src: &mut (impl tokio::io::AsyncBufRead + Unpin + ?Sized),
-) -> anyhow::Result<()> {
-    let mut w = backend.open_write(key).await?;
-    tokio::io::copy_buf(src, &mut w).await?;
-    tokio::io::AsyncWriteExt::shutdown(&mut w).await?;
-    Ok(())
+/// U2a-2: goes with the path-based push. `file` (rewound) copied into a named
+/// temp file beside `dir`, removed when the returned guard drops.
+fn named_copy_beside(
+    dir: &Path,
+    mut file: std::fs::File,
+) -> anyhow::Result<tempfile::NamedTempFile> {
+    let mut named = match dir.parent() {
+        Some(parent) => tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("create scratch snapshot temp file in {parent:?}"))?,
+        None => tempfile::NamedTempFile::new().context("create scratch snapshot temp file")?,
+    };
+    std::io::copy(&mut file, &mut named).context("copy scratch snapshot to a named temp file")?;
+    Ok(named)
 }
 
 /// The best head in one lineage across every source, by [`better`].
@@ -747,7 +749,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl RemoteCacheBackend for OneObject {
+    impl crate::engine::remote_cache::stub::StreamStub for OneObject {
         async fn open_read(
             &self,
             _key: &str,
@@ -785,7 +787,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl RemoteCacheBackend for Lineage {
+    impl crate::engine::remote_cache::stub::StreamStub for Lineage {
         async fn open_read(
             &self,
             key: &str,
