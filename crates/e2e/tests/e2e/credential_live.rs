@@ -1,0 +1,712 @@
+//! A run's live credential end to end (refresh-ahead R-I5, R-I13, R-D10):
+//! the refresh re-runs the source the host chose from the def kept at the
+//! first fetch, a source with credentials of its own through the bounded
+//! nested path under the chain keys it was acquired with, a target source
+//! never; and a helper call shares the one CLI run of the refresh in flight,
+//! rewriting the run's files as any refresh does.
+//!
+//! The helper cases run a real consumer: a bash target whose git helper
+//! points at the run's socket. In-process, the helper subcommand cannot be
+//! executed (the current exe is this test binary), so the target writes the
+//! helper's argv to a file and waits, and the test asks the socket itself,
+//! as `heph __auth-helper git` would.
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use crate::common::Workspace;
+use crate::credential_refresh::never_acquired;
+use anyhow::Context as _;
+use heph::engine::Engine;
+use heph::engine::credential::{Acquired, Chain};
+use heph::engine::credential_refresh::Clock;
+use heph::engine::live_credential::{CannotRefresh, FailReason, LiveCredential, LiveRun, Outcome};
+use heph::engine::wall_clock::WallClock;
+use heph::htaddr::{Addr, parse_addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The credential every case refreshes.
+const CRED: &str = "//auth:c";
+
+/// The host the git helper is configured for.
+const HOST: &str = "git.example";
+
+/// How long any wait here may take before it is a failure with a name.
+const BOUND: Duration = Duration::from_secs(60);
+
+/// The number a counter file holds, 0 when it was never written.
+fn runs(counter: &Path) -> usize {
+    std::fs::read_to_string(counter)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// A source script that counts its runs in `counter` and yields
+/// `{"token": "t<n>", "exp": …}`: a 3-second expiry until `fresh` exists,
+/// then an hour after a 1-second pause, so concurrent askers overlap the
+/// run they share.
+fn counting_source(ws: &Workspace, name: &str, counter: &Path, fresh: &Path) -> PathBuf {
+    let rel = format!("scripts/{name}.sh");
+    ws.write_file(
+        &rel,
+        &format!(
+            r#"#!/bin/sh
+c='{counter}'
+n=$(( $(cat "$c" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$c"
+if [ -e '{fresh}' ]; then
+  sleep 1
+  printf '{{"token":"t%s","exp":3600}}' "$n"
+else
+  printf '{{"token":"t%s","exp":3}}' "$n"
+fi
+"#,
+            counter = counter.display(),
+            fresh = fresh.display(),
+        ),
+    );
+    ws.dir.path().join(rel)
+}
+
+/// Shell lines that publish the git helper's argv at `helper`, then wait (at
+/// most a minute) for `go`.
+fn publish_and_wait(helper: &Path, go: &Path) -> String {
+    format!(
+        r#"printf '%s' "$GIT_CONFIG_VALUE_0" > '{helper}.tmp' && mv '{helper}.tmp' '{helper}'
+i=0; while [ ! -e '{go}' ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done"#,
+        helper = helper.display(),
+        go = go.display(),
+    )
+}
+
+/// The contents of `path` once it exists.
+async fn wait_for(path: &Path) -> anyhow::Result<String> {
+    let deadline = tokio::time::Instant::now() + BOUND;
+    loop {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            return Ok(s);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The socket and token a git helper value (`!<exe> __auth-helper git
+/// --socket <path> --token <token>`, shell-quoted) names.
+fn helper_args(value: &str) -> anyhow::Result<(PathBuf, String)> {
+    let words: Vec<String> = value
+        .trim_start_matches('!')
+        .split_whitespace()
+        .map(|w| w.trim_matches('\'').to_string())
+        .collect();
+    let after = |flag: &str| {
+        words
+            .iter()
+            .position(|w| w == flag)
+            .and_then(|i| words.get(i + 1))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no {flag} in the helper value {value:?}"))
+    };
+    Ok((PathBuf::from(after("--socket")?), after("--token")?))
+}
+
+/// What `git credential fill` would get for [`HOST`] from the helper: the
+/// password line of the socket's answer.
+async fn ask_git(socket: PathBuf, token: String) -> anyhow::Result<String> {
+    let answer = tokio::task::spawn_blocking(move || {
+        heph::engine::credential_socket::ask(
+            &socket,
+            &token,
+            "git",
+            Some("get"),
+            format!("protocol=https\nhost={HOST}\n\n").as_bytes(),
+        )
+    })
+    .await??;
+    let text = String::from_utf8(answer)?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("password="))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("no password in the helper's answer {text:?}"))
+}
+
+/// The store entry of `addr`, as `(key, token, expires_at)`, one per key.
+fn entries_of(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<(String, String, u64)>> {
+    let mut out = Vec::new();
+    let store = ws.engine.home.join("auth");
+    let listing = std::fs::read_dir(&store)
+        .with_context(|| format!("list the credential store {}", store.display()))?;
+    for entry in listing {
+        let path = entry?.path();
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if v.pointer("/addr").and_then(serde_json::Value::as_str) != Some(addr) {
+            continue;
+        }
+        let key = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let token = v
+            .pointer("/material/fields/token")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let exp = v
+            .pointer("/material/expires_at")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default();
+        out.push((key, token, exp));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Until the wall clock is past `expires_at` (Unix seconds): material
+/// expiring then is no longer usable by anyone's margin.
+async fn until_lapsed(expires_at: u64) -> anyhow::Result<()> {
+    let at = UNIX_EPOCH + Duration::from_secs(expires_at) + Duration::from_millis(100);
+    let wait = at.duration_since(SystemTime::now()).unwrap_or_default();
+    anyhow::ensure!(wait < BOUND, "expiry {expires_at} is {wait:?} away");
+    tokio::time::sleep(wait).await;
+    Ok(())
+}
+
+/// `addr`'s declaration as `engine` reads it now: what a run's first fetch
+/// keeps.
+async fn kept_def(
+    engine: &Arc<Engine>,
+    addr: &Addr,
+) -> anyhow::Result<hbuiltins::plugincredential::CredentialDef> {
+    let spec = Arc::clone(engine)
+        .get_spec(engine.new_state(), addr)
+        .await?;
+    hbuiltins::plugincredential::parse_declaration(&spec)
+}
+
+/// A live hold of `held` on `engine`, over a def kept earlier, perhaps by
+/// another engine. A provider keeps a package it evaluated for its whole
+/// life, so a declaration edited mid-run reaches only an engine that had
+/// not read it yet: the reopened one, standing in for a provider that
+/// resolves the edit.
+fn live_on(
+    engine: &Arc<Engine>,
+    addr: &Addr,
+    def: &hbuiltins::plugincredential::CredentialDef,
+    held: Acquired,
+) -> Arc<LiveCredential> {
+    LiveCredential::new(
+        engine,
+        addr,
+        def,
+        held,
+        &Chain::root(),
+        Clock::new(Arc::new(WallClock::default())),
+        LiveRun::detached(),
+    )
+}
+
+fn token(m: &hplugin::credential::Material) -> &str {
+    m.fields.get("token").map_or("", String::as_str)
+}
+
+/// A consumer whose credential is presented through the git helper and as a
+/// file, running and waiting on the test.
+struct HelperRun {
+    ws: Workspace,
+    run: tokio::task::JoinHandle<anyhow::Result<()>>,
+    socket: PathBuf,
+    token: String,
+    counter: PathBuf,
+    fresh: PathBuf,
+    go: PathBuf,
+    /// The file's contents before the consumer was let go, then after.
+    before: PathBuf,
+    after: PathBuf,
+}
+
+impl HelperRun {
+    async fn start() -> anyhow::Result<Self> {
+        let ws = Workspace::new();
+        let root = ws.dir.path().to_path_buf();
+        let (counter, fresh, go) = (root.join("runs"), root.join("fresh"), root.join("go"));
+        let (helper, before, after) =
+            (root.join("helper"), root.join("before"), root.join("after"));
+        let script = counting_source(&ws, "c", &counter, &fresh);
+        ws.write_build_file(
+            "auth",
+            &format!(
+                r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "{script}"], fields = {{"token": "token"}},
+                                 expires = "exp")],
+       present = {{"helper": {{"dialect": "git", "hosts": ["{HOST}"]}},
+                  "files": {{"tok": "${{token}}"}},
+                  "env": {{"TOK": "${{file:tok}}"}}}})
+"#,
+                script = script.display(),
+            ),
+        );
+        ws.write_build_file(
+            "app",
+            &format!(
+                r#"target(name = "use", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["{CRED}"],
+       run = """cat "$TOK" > '{before}'
+{wait}
+cat "$TOK" > '{after}'
+echo done > o.txt""")
+"#,
+                before = before.display(),
+                after = after.display(),
+                wait = publish_and_wait(&helper, &go),
+            ),
+        );
+        let engine = Arc::clone(&ws.engine);
+        let run = tokio::spawn(async move {
+            let addr = parse_addr("//app:use")?;
+            let rs = engine.new_state();
+            Arc::clone(&engine)
+                .result_addr(
+                    rs,
+                    &addr,
+                    heph::engine::OutputMatcher::All,
+                    &heph::engine::ResultOptions::default(),
+                )
+                .await
+                .map(drop)
+        });
+        let (socket, token) = helper_args(&wait_for(&helper).await?)?;
+        Ok(Self {
+            ws,
+            run,
+            socket,
+            token,
+            counter,
+            fresh,
+            go,
+            before,
+            after,
+        })
+    }
+
+    fn ask(&self) -> impl Future<Output = anyhow::Result<String>> + use<> {
+        ask_git(self.socket.clone(), self.token.clone())
+    }
+
+    /// The one store entry of [`CRED`].
+    fn entry(&self) -> anyhow::Result<(String, String, u64)> {
+        let mut all = entries_of(&self.ws, CRED)?;
+        anyhow::ensure!(all.len() == 1, "one store entry, not {all:?}");
+        all.pop().ok_or_else(|| anyhow::anyhow!("no store entry"))
+    }
+
+    /// Let the consumer finish, and wait for it.
+    async fn finish(self) -> anyhow::Result<Workspace> {
+        std::fs::write(&self.go, "")?;
+        tokio::time::timeout(BOUND, self.run).await???;
+        Ok(self.ws)
+    }
+}
+
+/// R-D10: a helper call's refresh is adopted like any other, so the run's
+/// files are rewritten with what the helper served; the consumer reading
+/// its file again sees the refreshed token, not the lapsed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_refresh_rewrites_the_files() -> anyhow::Result<()> {
+    let run = HelperRun::start().await?;
+    assert_eq!(runs(&run.counter), 1);
+    let (_, first, exp) = run.entry()?;
+    assert_eq!(first, "t1");
+    until_lapsed(exp).await?;
+    std::fs::write(&run.fresh, "")?;
+
+    let served = tokio::time::timeout(BOUND, run.ask()).await??;
+    assert_eq!(served, "t2", "the helper serves the refreshed token");
+    assert_eq!(runs(&run.counter), 2, "one source run for the lapse");
+
+    let (before, after) = (run.before.clone(), run.after.clone());
+    // Held: the files live in its directory.
+    let _ws = run.finish().await?;
+    assert_eq!(std::fs::read_to_string(before)?, "t1");
+    assert_eq!(
+        std::fs::read_to_string(after)?,
+        "t2",
+        "the helper's refresh rewrote the run's file"
+    );
+    Ok(())
+}
+
+/// R-I13, R-D2: a refresh-ahead and helper calls of the same credential,
+/// lapsing together, share the cell's one CLI run and all get its token.
+/// The refresh-ahead here is a live credential of the same cell, as the
+/// timer's is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_call_during_refresh_ahead_shares_one_cli_run() -> anyhow::Result<()> {
+    let run = HelperRun::start().await?;
+    assert_eq!(runs(&run.counter), 1);
+    let (key, _, exp) = run.entry()?;
+    // What the run holds: the first fetch's material, under its key.
+    let held = Acquired {
+        material: hplugin::credential::Material {
+            fields: [("token".to_string(), "t1".to_string())].into(),
+            expires_at: Some(exp),
+            ..Default::default()
+        },
+        source: "exec".to_string(),
+        source_index: 0,
+        acquired_at: UNIX_EPOCH,
+        key,
+        from_disk: false,
+    };
+    let ahead = run
+        .ws
+        .engine
+        .live_credential(&run.ws.engine.new_state(), &parse_addr(CRED)?, held)
+        .await?;
+    until_lapsed(exp).await?;
+    std::fs::write(&run.fresh, "")?;
+
+    let refresh = tokio::spawn({
+        let ahead = Arc::clone(&ahead);
+        async move { ahead.refresh().await }
+    });
+    // Inside the source's 1-second run.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (a, b) = tokio::try_join!(
+        tokio::time::timeout(BOUND, run.ask()),
+        tokio::time::timeout(BOUND, run.ask())
+    )?;
+    let outcome = tokio::time::timeout(BOUND, refresh).await??;
+
+    assert_eq!((a?, b?), ("t2".to_string(), "t2".to_string()));
+    assert!(
+        matches!(outcome, Outcome::Refreshed { .. }),
+        "the refresh-ahead adopted it too: {outcome:?}"
+    );
+    assert_eq!(token(&ahead.held().material), "t2");
+    assert_eq!(runs(&run.counter), 2, "one CLI run for every caller");
+
+    let after = run.after.clone();
+    let _ws = run.finish().await?;
+    assert_eq!(std::fs::read_to_string(after)?, "t2");
+    Ok(())
+}
+
+/// R-I5: a simple source's refresh resolves no spec and probes nothing. The
+/// BUILD file is broken once the live credential exists, and the only
+/// source's `when` is unmet on this host (a probe would skip it): the
+/// refresh still re-runs the source the first fetch chose, from the kept
+/// def.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_ahead_neither_resolves_a_spec_nor_probes() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let root = ws.dir.path().to_path_buf();
+    let (counter, fresh) = (root.join("runs"), root.join("fresh"));
+    let script = counting_source(&ws, "c", &counter, &fresh);
+    let elsewhere = if cfg!(target_os = "macos") {
+        "linux"
+    } else {
+        "darwin"
+    };
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "{script}"], fields = {{"token": "token"}},
+                                 expires = "exp", when = "os:{elsewhere}")],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            script = script.display(),
+        ),
+    );
+    let addr = parse_addr(CRED)?;
+    let def = kept_def(&ws.engine, &addr).await?;
+    ws.write_build_file("auth", "this is not starlark(\n");
+    let engine = ws.reopen()?;
+    assert!(
+        Arc::clone(&engine)
+            .get_spec(engine.new_state(), &addr)
+            .await
+            .is_err(),
+        "the declaration no longer resolves"
+    );
+    let live = live_on(&engine, &addr, &def, never_acquired());
+
+    let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Refreshed {
+                from: heph::engine::live_credential::Origin::Source,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(runs(&counter), 1, "the kept source ran, unprobed");
+    assert_eq!(token(&live.held().material), "t1");
+    Ok(())
+}
+
+/// The nested-path workspace: `//auth:c`'s one source names `//auth:p` as a
+/// credential of its own. `c`'s command, when `edited`, yields another
+/// token.
+fn nested_workspace(ws: &Workspace, ran: &Path, edited: bool) {
+    let token = if edited { "edited" } else { "kept" };
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "p", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"p\"}}'"],
+                                 fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"P": "${{token}}"}}}})
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo x >> '{ran}'; printf '{{\"token\":\"{token}\"}}'"],
+                                 fields = {{"token": "token"}}, credentials = ["//auth:p"])],
+       ttl = "10m",
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            ran = ran.display(),
+        ),
+    );
+}
+
+/// R-I5: a source with credentials of its own refreshes through the nested
+/// path (its declaration resolved again, its credentials acquired), and
+/// brings the source's material.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_with_its_own_credentials_refreshes_through_the_bounded_nested_path()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("ran");
+    nested_workspace(&ws, &ran, false);
+    let live = ws
+        .engine
+        .live_credential(&ws.engine.new_state(), &parse_addr(CRED)?, never_acquired())
+        .await?;
+    let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
+    assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+    assert_eq!(token(&live.held().material), "kept");
+    assert_eq!(runs_lines(&ran), 1);
+    Ok(())
+}
+
+/// R-I5: a nested source whose declaration was edited mid-run is not
+/// refreshed from the edit: the outcome is `failed{declaration_changed}`,
+/// and the edited command never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declaration_edited_mid_run_reports_failed_declaration_changed() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("ran");
+    nested_workspace(&ws, &ran, false);
+    let addr = parse_addr(CRED)?;
+    let def = kept_def(&ws.engine, &addr).await?;
+    nested_workspace(&ws, &ran, true);
+    let engine = ws.reopen()?;
+    assert_ne!(
+        kept_def(&engine, &addr).await?,
+        def,
+        "the engine reads the edit"
+    );
+    let live = live_on(&engine, &addr, &def, never_acquired());
+
+    let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Failed {
+                reason: FailReason::DeclarationChanged,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(runs_lines(&ran), 0, "nothing ran from the edit");
+    assert_eq!(token(&live.held().material), "", "nothing adopted");
+    Ok(())
+}
+
+/// R-I5: a simple source's declaration edited mid-run does not reach the
+/// refresh, which re-runs the def kept from the first fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declaration_edited_mid_run_refreshes_from_the_kept_def() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let declare = |token: &str| {
+        ws.write_build_file(
+            "auth",
+            &format!(
+                r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "printf '{{\"token\":\"{token}\"}}'"],
+                                 fields = {{"token": "token"}})],
+       ttl = "10m",
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#
+            ),
+        );
+    };
+    declare("kept");
+    let addr = parse_addr(CRED)?;
+    let def = kept_def(&ws.engine, &addr).await?;
+    declare("edited");
+    let engine = ws.reopen()?;
+    assert_ne!(
+        kept_def(&engine, &addr).await?,
+        def,
+        "the engine reads the edit"
+    );
+    let live = live_on(&engine, &addr, &def, never_acquired());
+
+    let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
+    assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+    assert_eq!(token(&live.held().material), "kept");
+    Ok(())
+}
+
+/// The number of lines in `path`, 0 when it does not exist.
+fn runs_lines(path: &Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+}
+
+/// R-I5, O-R8: a target source is never re-run by a refresh (that would
+/// resolve a target under the run's result lock). Each refresh reports
+/// `cannot_refresh{target_source}`, nothing is remembered as a failure, and
+/// the target ran only for the first fetch. The timer reporting it once and
+/// stopping is U7's half.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_source_reports_cannot_refresh_once() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("ran");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "fetch", driver = "bash", out = {{"credential": "cred.json"}},
+       cache = False,
+       run = ["echo x >> '{ran}'", "printf '{{\"token\":\"t\"}}' > cred.json"])
+target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl = "10m",
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            ran = ran.display(),
+        ),
+    );
+    let addr = parse_addr(CRED)?;
+    let first = ws
+        .engine
+        .acquire_credential(&ws.engine.new_state(), &addr, &Chain::root())
+        .await?;
+    assert_eq!(token(&first.material), "t");
+    assert_eq!(runs_lines(&ran), 1);
+
+    let live = ws
+        .engine
+        .live_credential(&ws.engine.new_state(), &addr, never_acquired())
+        .await?;
+    for attempt in ["first", "again"] {
+        let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
+        assert!(
+            matches!(outcome, Outcome::CannotRefresh(CannotRefresh::TargetSource)),
+            "{attempt}: {outcome:?}"
+        );
+    }
+    assert_eq!(runs_lines(&ran), 1, "the target never re-ran");
+    Ok(())
+}
+
+/// R-I5 with the chain keys (`a_nested_helper_presentation_refreshes_under_its_chain_keys`,
+/// end to end): a credential presented through a helper to another
+/// credential's command was acquired under that command's chain keys, and
+/// its refresh re-runs under the same keys, so it replaces the entry it
+/// was served from rather than writing one under the root chain's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_helper_presentation_refreshes_under_its_chain_keys() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let root = ws.dir.path().to_path_buf();
+    let (counter, fresh, go, helper) = (
+        root.join("runs"),
+        root.join("fresh"),
+        root.join("go"),
+        root.join("helper"),
+    );
+    let inner = counting_source(&ws, "c", &counter, &fresh);
+    ws.write_file(
+        "scripts/o.sh",
+        &format!(
+            "#!/bin/sh\n{}\nprintf '{{\"token\":\"o\"}}'\n",
+            publish_and_wait(&helper, &go)
+        ),
+    );
+    let outer = root.join("scripts/o.sh");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "{inner}"], fields = {{"token": "token"}},
+                                 expires = "exp")],
+       present = heph.auth.git(["{HOST}"]))
+target(name = "o", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "{outer}"], fields = {{"token": "token"}},
+                                 credentials = ["{CRED}"])],
+       ttl = "10m",
+       present = {{"env": {{"O": "${{token}}"}}}})
+"#,
+            inner = inner.display(),
+            outer = outer.display(),
+        ),
+    );
+    let engine = Arc::clone(&ws.engine);
+    let acquire = tokio::spawn(async move {
+        let addr = parse_addr("//auth:o")?;
+        engine
+            .acquire_credential(&engine.new_state(), &addr, &Chain::root())
+            .await
+    });
+    let (socket, token_arg) = helper_args(&wait_for(&helper).await?)?;
+    // `c` was acquired twice: under the root chain for `o`'s key (`t1`), then
+    // for the presentation to `o`'s command, under `o`'s chain keys (`t2`).
+    // The helper serves the second.
+    let before = entries_of(&ws, CRED)?;
+    let key_of = |entries: &[(String, String, u64)], t: &str| {
+        entries
+            .iter()
+            .find(|(_, tok, _)| tok == t)
+            .map(|(k, _, _)| k.clone())
+    };
+    let (Some(root_key), Some(nested_key)) = (key_of(&before, "t1"), key_of(&before, "t2")) else {
+        panic!("one entry per chain: {before:?}");
+    };
+    assert_eq!(before.len(), 2, "{before:?}");
+    let lapse = before
+        .iter()
+        .map(|(_, _, exp)| *exp)
+        .max()
+        .unwrap_or_default();
+    until_lapsed(lapse).await?;
+    std::fs::write(&fresh, "")?;
+
+    let served = tokio::time::timeout(BOUND, ask_git(socket, token_arg)).await??;
+    assert_eq!(served, "t3", "the helper serves a refresh");
+    assert_eq!(runs(&counter), 3, "one source run for the refresh");
+    let after = entries_of(&ws, CRED)?;
+    assert_eq!(
+        (key_of(&after, "t1"), key_of(&after, "t3"), after.len()),
+        (Some(root_key), Some(nested_key), 2),
+        "the refresh replaced the entry under the chain keys it was served from, and left the \
+         root chain's alone: {after:?}"
+    );
+
+    std::fs::write(&go, "")?;
+    let outer_material = tokio::time::timeout(BOUND, acquire).await???;
+    assert_eq!(token(&outer_material.material), "o");
+    Ok(())
+}
