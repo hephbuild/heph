@@ -488,6 +488,117 @@ async fn assert_stops(run: &JsonRun, counter: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// R-I1, R-I12: a run cancelled while its refresh's source command runs
+/// kills that command (it was the only waiter), and remembers nothing: the
+/// next run's refresh runs the source again.
+#[tokio::test]
+async fn a_cancelled_run_kills_its_refresh_cli() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (counter, pid, marker) = (
+        dir.path().join("runs"),
+        dir.path().join("pid"),
+        dir.path().join("refreshing"),
+    );
+    let ws = workspace();
+    // The second run (the first refresh) records its pid and hangs.
+    let source = format!(
+        r#"heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; if [ $n -eq 2 ]; then echo $$ > '{p}'; : > '{m}'; exec sleep 60; fi; printf '{{\"token\":\"t%s\"}}' $n"], fields = {{"token": "token"}})"#,
+        c = counter.display(),
+        p = pid.display(),
+        m = marker.display(),
+    );
+    write_credential(&ws, &source, Some("20s"), FILE);
+    let wait = WAIT_FOR_A_NEW_TOKEN
+        .iter()
+        .map(|l| format!("{l:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"
+target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = ["sleep 60"])
+target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"],
+       cache = False, run = [{wait}])
+"#
+        ),
+    );
+    let m = Matcher::Addr(parse_addr(USE)?);
+    let run = tokio::time::timeout(
+        BOUND,
+        run_json_cancel_on_file(&ws.engine, &m, &["--json"], &marker),
+    )
+    .await
+    .context("the run hung")?;
+    assert!(run.res.is_err(), "cancelled");
+    let pid: libc::pid_t = std::fs::read_to_string(&pid)?.trim().parse()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !crate::run_timeout::process_gone(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refresh's source command {pid} still runs after the cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Nothing remembered: the next run refreshes from the source.
+    let rs = ws.engine.new_state();
+    let out = output_in(&ws.engine, rs, "//app:again").await?;
+    let tokens: Vec<&str> = out.split(' ').collect();
+    assert!(
+        matches!(tokens[..], [first, last] if first != last),
+        "the next run's file was rewritten: {out:?}"
+    );
+    assert!(source_runs(&counter) >= 3, "the source ran again");
+    Ok(())
+}
+
+/// R-I3: a timer that wakes past the held token's expiry (a host that
+/// slept) still refreshes and rewrites the file; past the token's usable
+/// end it does not wait on the store entry's stamp alone. The sleep is the
+/// engine's wall clock moved two hours on while the target runs.
+#[tokio::test]
+async fn a_refresh_after_the_old_token_lapsed_still_rewrites() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (counter, started) = (dir.path().join("runs"), dir.path().join("started"));
+    let ws = workspace();
+    // An hour-long token: only the jump reaches its refresh point.
+    write_credential(&ws, &counting_source(&counter, None), Some("1h"), FILE);
+    let touch = format!(": > '{}'", started.display());
+    let lines: Vec<&str> = std::iter::once(touch.as_str())
+        .chain(WAIT_FOR_A_NEW_TOKEN.iter().copied())
+        .collect();
+    write_consumer(&ws, &lines, "cache = False,");
+    let jump = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Expiries are whole seconds: past the first token's second, so the
+        // refresh's token expires later whichever clock stamps it.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        ws.engine.advance_wall_clock(Duration::from_secs(2 * 3600));
+    };
+    let (run, ()) = tokio::join!(run(&ws.engine, USE), jump);
+    let run = run?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}: {:?}", refreshes(&run.events));
+    }
+    let events = refreshes(&run.events);
+    assert!(
+        events
+            .iter()
+            .any(|d| d.outcome == RefreshOutcome::Refreshed),
+        "{events:?}"
+    );
+    let entry = run.entry(USE);
+    assert!(
+        source_runs(&counter) >= 2,
+        "the source ran past the lapse: {entry}"
+    );
+    Ok(())
+}
+
 // -- failures --------------------------------------------------------------------
 
 /// R-I8: a refresh that failed does not fail the target; when the target
