@@ -151,6 +151,7 @@ pub(crate) fn source_ty() -> ParamType {
         // `parse_login`'s two shapes.
         ("login", ParamType::list(strs())),
         ("runner", ParamType::String),
+        ("tools", strs()),
         ("env", str_map()),
         ("timeout", ParamType::String),
         ("paths", str_map()),
@@ -377,11 +378,18 @@ pub fn definitions() -> Vec<PluginFnDef> {
                 Param::optional("expires", ParamType::String, Value::Null()),
                 Param::optional("login", ParamType::list(strs()), Value::Null()),
                 Param::optional("runner", ParamType::String, Value::Null()),
+                Param::optional("tools", strs(), Value::Null()),
                 Param::optional("env", str_map(), Value::Null()),
                 Param::optional("timeout", ParamType::String, Value::Null()),
             ],
             "A source running one command whose **stdout** is the credential. Probes \
-             that `run[0]` resolves inside `runner`, then runs it there. Stdout is JSON \
+             that `run[0]` resolves inside `runner`, then runs it there. With `tools` \
+             (target addresses, optionally `|output`) the program comes from those \
+             targets instead: the probe resolves their definitions and builds nothing, \
+             the first fetch builds and stages them into a sandbox kept for the run, \
+             and `run[0]` and each `login` argv[0] must name a file a tool provides — \
+             a host binary of the same name is never run. `tools` and `runner` are \
+             exclusive. Stdout is JSON \
              and `fields` maps material field → JSON key (keys may be dotted paths), \
              or → `heph.auth.literal(\"…\")`, a fixed value; with literals only, \
              stdout stays raw as `${value}`. `login` is a *list* of argvs, because some tools keep more than one login \
@@ -405,7 +413,9 @@ pub fn definitions() -> Vec<PluginFnDef> {
                         Value::List(run.into_iter().map(Value::String).collect()),
                     ),
                 ]);
-                for k in ["fields", "expires", "login", "runner", "env", "timeout"] {
+                for k in [
+                    "fields", "expires", "login", "runner", "tools", "env", "timeout",
+                ] {
                     if let Some(v) = args.named.get(k)
                         && !matches!(v, Value::Null())
                     {

@@ -155,7 +155,7 @@ fn assert_no<'a>(secrets: impl IntoIterator<Item = &'a str>, what: &str, text: &
 }
 
 /// `heph inspect failure --json <addr>`.
-fn inspect_json(engine: &Engine, addr: &str) -> anyhow::Result<String> {
+pub(crate) fn inspect_json(engine: &Engine, addr: &str) -> anyhow::Result<String> {
     let addr = parse_addr(addr)?;
     let view = inspect_view(engine, &addr)?;
     let json = output::JsonArgs::<FailureView>::try_parse_from(["--json"])?;

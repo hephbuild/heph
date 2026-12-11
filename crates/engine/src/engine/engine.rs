@@ -1115,6 +1115,9 @@ impl Engine {
         };
         // Ended hephs' run logs, off the hot path: never awaited by a build.
         engine.run_logs.start_sweep(&engine.runtime);
+        // Fetch sandboxes a crashed or hard-exited heph left (D29). One failing
+        // `read_dir` when there are none.
+        crate::engine::credential_sandbox::sweep_dead_fetch_sandboxes(&engine.home);
         engine.register_plugin("group", |_| {
             Ok(PluginParts::default().with_driver(Box::new(hbuiltins::plugingroup::Driver)))
         })?;

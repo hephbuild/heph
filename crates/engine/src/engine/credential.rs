@@ -262,6 +262,30 @@ pub struct Acquired {
     pub from_disk: bool,
 }
 
+/// What one chain walk under the cell's lock came to.
+enum Walked {
+    Acquired(Acquired),
+    /// The winning source (`source_index`, labelled `label`) runs its command
+    /// from tools, and the store had nothing: its kept fetch sandbox must be
+    /// prepared, outside the cell's lock, before the command can run.
+    NeedsSandbox {
+        source_index: usize,
+        label: String,
+    },
+}
+
+/// One entry of an `exec` source's `tools`, relative to the credential's
+/// package, as a target's tools are relative to the target's.
+fn parse_tool(raw: &str, credential: &Addr) -> anyhow::Result<hplugin::driver::TargetAddr> {
+    hplugin::driver::TargetAddr::parse(raw, &credential.package)
+        .with_context(|| format!("credential {credential}: tool {raw:?} is not an address"))
+}
+
+/// Whether `source` runs its command from `tools` rather than the host PATH.
+fn has_tools(source: &SourceDecl) -> bool {
+    !source.tools().is_empty()
+}
+
 /// One line of a chain walk: a source, and what happened to it.
 #[derive(Debug, Clone)]
 pub struct WalkStep {
@@ -754,6 +778,10 @@ pub(crate) fn is_credential_input(i: &Input) -> bool {
 #[derive(Default)]
 pub struct CredentialCache {
     cells: parking_lot::Mutex<std::collections::HashMap<String, Arc<CredentialCell>>>,
+    /// The kept fetch sandboxes of sources with `tools` (D29). Apart from the
+    /// cells: neither `clear` nor `forget` touches them, since material lapses
+    /// and a sandbox stays until engine exit.
+    sandboxes: crate::engine::credential_sandbox::KeptSandboxes,
 }
 
 /// One credential's slot in the [`CredentialCache`].
@@ -798,6 +826,27 @@ impl CredentialCell {
 }
 
 impl CredentialCache {
+    /// The kept fetch sandbox of `addr`'s source whose `source_config_key` is
+    /// `source_key`, if this engine installed one.
+    pub(crate) fn kept_sandbox(
+        &self,
+        addr: &str,
+        source_key: &str,
+    ) -> Option<Arc<crate::engine::credential_sandbox::KeptSandbox>> {
+        self.sandboxes.get(addr, source_key)
+    }
+
+    /// Install `sb` as the kept sandbox unless one is installed already, and
+    /// return the installed one; a losing `sb` is removed before this returns.
+    pub(crate) fn install_sandbox(
+        &self,
+        addr: &str,
+        source_key: &str,
+        sb: crate::engine::credential_sandbox::KeptSandbox,
+    ) -> Arc<crate::engine::credential_sandbox::KeptSandbox> {
+        self.sandboxes.install(addr, source_key, sb)
+    }
+
     /// The cell for one credential *under one root identity*.
     ///
     /// Keyed on the address **and** the parents' resolution keys, not the address
@@ -955,27 +1004,217 @@ impl Engine {
         def: &CredentialDef,
         chain: &Chain,
     ) -> anyhow::Result<Acquired> {
+        /// Rounds of "prepare the sandbox, then fetch": one is enough, since
+        /// an installed sandbox is never removed before engine exit; the bound
+        /// only keeps a bug from becoming a spin.
+        const MAX_SANDBOX_ROUNDS: usize = 3;
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
-        if let Some(a) = cell.usable(SystemTime::now()) {
-            scrub_for_consumer(rs, chain, &a);
-            return Ok(a);
-        }
-        // Single-flighted; re-checked under the fetch lock, since the fetch
-        // this waited on may have stored usable material.
-        let _fetch = cell.fetch.lock().await;
-        if let Some(a) = cell.usable(SystemTime::now()) {
-            scrub_for_consumer(rs, chain, &a);
-            return Ok(a);
-        }
+        for _ in 0..MAX_SANDBOX_ROUNDS {
+            if let Some(a) = cell.usable(SystemTime::now()) {
+                scrub_for_consumer(rs, chain, &a);
+                return Ok(a);
+            }
+            // Single-flighted; re-checked under the fetch lock, since the fetch
+            // this waited on may have stored usable material.
+            let fetch = cell.fetch.lock().await;
+            if let Some(a) = cell.usable(SystemTime::now()) {
+                scrub_for_consumer(rs, chain, &a);
+                return Ok(a);
+            }
 
-        // No context naming `addr` here: every error `walk_and_acquire`
-        // returns names it already, and a consumer's failure names the
-        // credential once.
-        let acquired = self.walk_and_acquire(rs, addr, def, chain).await?;
-        scrub_for_consumer(rs, chain, &acquired);
-        cell.set(acquired.clone());
-        Ok(acquired)
+            // No context naming `addr` here: every error `walk_and_acquire`
+            // returns names it already, and a consumer's failure names the
+            // credential once.
+            match self.walk_and_acquire(rs, addr, def, chain).await? {
+                Walked::Acquired(acquired) => {
+                    scrub_for_consumer(rs, chain, &acquired);
+                    cell.set(acquired.clone());
+                    return Ok(acquired);
+                }
+                // The winning source runs its command from tools and this
+                // engine keeps no sandbox for it yet. The tools are built and
+                // staged outside the cell's fetch lock (D19, D34): a build can
+                // take minutes, and a waiter for material another request
+                // already fetched must not queue behind it.
+                Walked::NeedsSandbox {
+                    source_index,
+                    label,
+                } => {
+                    drop(fetch);
+                    let source = def.sources.get(source_index).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "credential {addr}: chain walk named a source that is not in the chain"
+                        )
+                    })?;
+                    self.kept_fetch_sandbox(rs, addr, source)
+                        .await
+                        .map_err(|e| {
+                            e.context(AcquireFailed {
+                                addr: addr.clone(),
+                                source: label,
+                                sign_in: false,
+                            })
+                        })?;
+                }
+            }
+        }
+        anyhow::bail!(
+            "credential {addr}: its fetch sandbox was not kept after {MAX_SANDBOX_ROUNDS} rounds"
+        )
+    }
+
+    /// The kept fetch sandbox of `addr`'s `source`, prepared on the first call.
+    ///
+    /// A first fetch resolves each tool on the edge credential → tool, so a
+    /// tool that needs this credential itself is a [`CycleError`] naming the
+    /// cycle (D19, I13), builds it, stages it into a sandbox of its own and
+    /// installs that for the engine's life (D29). Concurrent first fetches in
+    /// one request share one memo cell; another request stages on its own
+    /// edges, and the first to install wins (D34).
+    ///
+    /// [`CycleError`]: hplugin::error::CycleError
+    pub(crate) async fn kept_fetch_sandbox(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        source: &SourceDecl,
+    ) -> anyhow::Result<Arc<crate::engine::credential_sandbox::KeptSandbox>> {
+        let tools = source.tools();
+        if tools.is_empty() {
+            anyhow::bail!(
+                "credential {addr}: source {} has no tools to stage",
+                source.label()
+            );
+        }
+        let source_key = source_config_key(source, &self.cfg.root)
+            .with_context(|| format!("credential {addr} via {}", source.label()))?;
+        let addr_s = addr.format();
+        if let Some(sb) = self.credential_cache.kept_sandbox(&addr_s, &source_key) {
+            return Ok(sb);
+        }
+        let memo_key = format!("{addr_s}\u{1f}{source_key}");
+        let tools = tools.to_vec();
+        rs.data
+            .mem_credential_sandbox
+            .once(
+                memo_key,
+                enclose::enclose!((self => engine, rs, addr) move || async move {
+                    let rs_cred = rs.with_parent(addr.clone());
+                    let mut results = Vec::with_capacity(tools.len());
+                    for tool in tools {
+                        let ta = parse_tool(&tool, &addr)?;
+                        let outputs = match ta.output {
+                            Some(o) => crate::engine::result::OutputMatcher::Exact(vec![o]),
+                            None => crate::engine::result::OutputMatcher::All,
+                        };
+                        let result = Arc::clone(&engine)
+                            .result_addr(
+                                rs_cred.clone(),
+                                &ta.r#ref,
+                                outputs,
+                                &crate::engine::result::ResultOptions::default(),
+                            )
+                            .await
+                            .with_context(|| format!("build credential {addr}'s tool {tool}"))?;
+                        results.push(crate::engine::credential_sandbox::ToolResult {
+                            addr: tool,
+                            result,
+                        });
+                    }
+                    let addr_s = addr.format();
+                    let sb = crate::engine::credential_sandbox::prepare(
+                        &engine.home,
+                        &addr_s,
+                        results,
+                        rs.ctoken(),
+                    )
+                    .await?;
+                    Ok(engine.credential_cache.install_sandbox(&addr_s, &source_key, sb))
+                }),
+            )
+            .await
+            .map_err(hcore::hmemoizer::unwrap_arc_err)
+    }
+
+    /// Prepare, before a target takes its result lock, the kept fetch sandbox
+    /// of every credential it references whose winning source has tools (D19).
+    ///
+    /// Runs no credential command: it builds and stages the tools only, so
+    /// the fetch under the lock — and a refresh during the run — runs the
+    /// command in a sandbox already kept, resolving nothing. It also covers
+    /// material taken from the disk store (D29): the sandbox a mid-run lapse
+    /// needs is kept although no command ran. A credential none of whose
+    /// sources has tools costs nothing past the reference scan.
+    pub(crate) async fn prepare_credential_sandboxes(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        inputs: &[Input],
+    ) -> anyhow::Result<()> {
+        if !inputs.iter().any(is_credential_input) {
+            return Ok(());
+        }
+        let mut seen = Vec::new();
+        for rc in self.resolve_credentials(rs, consumer, inputs).await? {
+            self.prepare_sandboxes_of(rs, &rc.addr, &rc.def, &mut seen)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::prepare_credential_sandboxes`] for one credential and the
+    /// credentials its winning source names, each once.
+    #[async_recursion::async_recursion]
+    async fn prepare_sandboxes_of<'a>(
+        self: &'a Arc<Self>,
+        rs: &'a Arc<RequestState>,
+        addr: &'a Addr,
+        def: &'a CredentialDef,
+        seen: &'a mut Vec<Addr>,
+    ) -> anyhow::Result<()> {
+        // A loop is the acquire's to report (`CredentialLoop`), with its path.
+        if seen.contains(addr) {
+            return Ok(());
+        }
+        seen.push(addr.clone());
+        let nested = |s: &SourceDecl| !s.credentials.is_empty();
+        if !def.sources.iter().any(|s| has_tools(s) || nested(s)) {
+            return Ok(());
+        }
+        let walk = self.walk_chain(rs, addr, def).await;
+        // No applicable source is the acquire's failure to report, with the
+        // whole walk.
+        let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
+            return Ok(());
+        };
+        let Some(source) = def.sources.get(step.index) else {
+            return Ok(());
+        };
+        if has_tools(source) {
+            self.kept_fetch_sandbox(rs, addr, source)
+                .await
+                .map_err(|e| {
+                    e.context(AcquireFailed {
+                        addr: addr.clone(),
+                        source: step.label.clone(),
+                        sign_in: false,
+                    })
+                })?;
+        }
+        for cred in &source.credentials {
+            let cred_addr = self.parse_credential_addr(cred, addr)?;
+            let spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
+            if spec.driver != DRIVER_NAME {
+                // The acquire refuses it, naming the driver.
+                continue;
+            }
+            let cred_def =
+                parse_declaration(&spec).with_context(|| format!("credential {cred_addr}"))?;
+            self.prepare_sandboxes_of(rs, &cred_addr, &cred_def, seen)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Walk the chain and acquire from the first applicable source.
@@ -993,7 +1232,7 @@ impl Engine {
         addr: &Addr,
         def: &CredentialDef,
         chain: &Chain,
-    ) -> anyhow::Result<Acquired> {
+    ) -> anyhow::Result<Walked> {
         let walk = self.walk_chain(rs, addr, def).await;
         let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
             // A chain that applies nowhere but *could* be repaired by signing in
@@ -1041,6 +1280,11 @@ impl Engine {
     /// own credentials first, whose keys make this one's identity-specific;
     /// then the store; then the source itself under the cross-process lock,
     /// checked for its kind, bounded by `ttl` and stored.
+    ///
+    /// A source with `tools` whose kept fetch sandbox is not installed yet
+    /// comes back as [`Walked::NeedsSandbox`] after a store miss and before
+    /// the cross-process lock: preparing the sandbox builds targets, which the
+    /// caller does outside every lock (D19), or refuses (a refresh, D29).
     async fn acquire_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1049,7 +1293,7 @@ impl Engine {
         index: usize,
         label: &str,
         chain: &Chain,
-    ) -> anyhow::Result<Acquired> {
+    ) -> anyhow::Result<Walked> {
         let source = def.sources.get(index).ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: chain walk named a source that is not in the chain")
         })?;
@@ -1093,13 +1337,32 @@ impl Engine {
         // margin instead of the sixty it was written to have.
         if let Some(hit) = store.get(&key, now) {
             redact_plugin_logs(&hit.material);
-            return Ok(Acquired {
+            return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
                 source: hit.source,
                 source_index: index,
                 acquired_at: hit.acquired_at,
                 key,
                 from_disk: true,
+            }));
+        }
+
+        // A command run from tools runs in the kept sandbox, and preparing it
+        // builds targets: never under the cell's lock or the cross-process
+        // one, which a waiter for this credential would queue behind (D19).
+        if has_tools(source)
+            && self
+                .credential_cache
+                .kept_sandbox(
+                    &addr.format(),
+                    &source_config_key(source, &self.cfg.root)
+                        .with_context(|| format!("credential {addr} via {label}"))?,
+                )
+                .is_none()
+        {
+            return Ok(Walked::NeedsSandbox {
+                source_index: index,
+                label: label.to_owned(),
             });
         }
 
@@ -1113,14 +1376,14 @@ impl Engine {
         // written the entry.
         if let Some(hit) = store.get(&key, SystemTime::now()) {
             redact_plugin_logs(&hit.material);
-            return Ok(Acquired {
+            return Ok(Walked::Acquired(Acquired {
                 material: hit.material,
                 source: hit.source,
                 source_index: index,
                 acquired_at: hit.acquired_at,
                 key,
                 from_disk: true,
-            });
+            }));
         }
 
         let acquired_at = SystemTime::now();
@@ -1188,14 +1451,14 @@ impl Engine {
             .put(&key, &addr.format(), label, &material, acquired_at)
             .with_context(|| format!("cache credential {addr}"))?;
 
-        Ok(Acquired {
+        Ok(Walked::Acquired(Acquired {
             material,
             source: label.to_owned(),
             source_index: index,
             acquired_at,
             key,
             from_disk: false,
-        })
+        }))
     }
 
     /// Re-acquire from **one named source**, for the helper socket when the
@@ -1227,11 +1490,33 @@ impl Engine {
                  declaration changed while a target was running"
             )
         })?;
-        if let Some(Skip { reason, .. }) = self
-            .probe_source(rs, addr, source)
-            .await
-            .unwrap_or_else(|e| Some(Skip::because(format!("{e:#}"))))
-        {
+        // A source with tools refreshes only in the sandbox its first fetch
+        // kept (D29): a refresh runs under a target's result lock, so
+        // resolving or building a tool here could wait on the very lock the
+        // target holds. No probe either, since the probe resolves the tools.
+        let skip = if has_tools(source) {
+            source
+                .when
+                .as_ref()
+                .and_then(|w| w.unmet(&host_env))
+                .or_else(|| {
+                    let key = source_config_key(source, &self.cfg.root).ok()?;
+                    self.credential_cache
+                        .kept_sandbox(&addr.format(), &key)
+                        .is_none()
+                        .then(|| {
+                            "this engine kept no fetch sandbox for its tools, and a refresh never \
+                         builds one"
+                                .to_string()
+                        })
+                })
+        } else {
+            self.probe_source(rs, addr, source)
+                .await
+                .unwrap_or_else(|e| Some(Skip::because(format!("{e:#}"))))
+                .map(|s| s.reason)
+        };
+        if let Some(reason) = skip {
             anyhow::bail!(
                 "credential {addr} expired while a target used it, and the source the host \
                  chose, {}, no longer applies: {reason}. A refresh uses that source and no other",
@@ -1241,11 +1526,21 @@ impl Engine {
         // The E2 check included: a source that now yields what the presenter
         // cannot read is refused here rather than handed to the helper.
         let label = source.label();
-        let acquired = self
+        match self
             .acquire_source(rs, addr, &def, source_index, &label, chain)
             .await
-            .with_context(|| format!("refresh credential {addr} via {label}"))?;
-        Ok(acquired.material)
+            .with_context(|| format!("refresh credential {addr} via {label}"))?
+        {
+            Walked::Acquired(acquired) => Ok(acquired.material),
+            // Checked above; kept sandboxes are never removed before engine
+            // exit, so this is only reachable if that ever changes. A refresh
+            // still never builds one (D29).
+            Walked::NeedsSandbox { .. } => anyhow::bail!(
+                "credential {addr} expired while a target used it, and its source {label} \
+                 cannot be re-run here: this engine kept no fetch sandbox for its tools, and a \
+                 refresh never builds one"
+            ),
+        }
     }
 
     /// Run one sign-in command, in the environment its source runs in.
@@ -1275,9 +1570,24 @@ impl Engine {
             .runner()
             .map(|r| self.parse_credential_addr(r, addr))
             .transpose()?;
-        let program_path = match runner_addr {
-            None => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
-            Some(_) => PathBuf::from(program),
+        // A source with tools signs in with its tools, so the tools are built
+        // and staged first (D13), into the sandbox its fetches run in, and
+        // argv[0] is looked up among them as run[0] is.
+        let sandbox = if has_tools(source) {
+            Some(
+                self.kept_fetch_sandbox(rs, addr, source)
+                    .await
+                    .with_context(|| format!("prepare the tools of {addr}'s sign-in"))?,
+            )
+        } else {
+            None
+        };
+        let program_path = match (&sandbox, &runner_addr) {
+            (Some(sb), _) => sb
+                .resolve_run0(std::ffi::OsStr::new(program))
+                .with_context(|| format!("credential {addr} via {}", source.label()))?,
+            (None, None) => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
+            (None, Some(_)) => PathBuf::from(program),
         };
         // A login is interactive and belongs to the user, not to a build, so it
         // gets the user's own environment rather than the acquire allowlist: a
@@ -1285,8 +1595,9 @@ impl Engine {
         // else the vendor CLI needs to open a page. The source's own `env` goes
         // on top: a login that read a different `AWS_CONFIG_FILE` from the one
         // its command reads would sign in to a session the command never sees.
+        // With tools, the tools go first on the user's PATH.
         let own_env = source_env(source, &self.cfg.root)?;
-        let env = std::env::vars_os()
+        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
             .filter(|(k, _)| !own_env.iter().any(|(n, _)| k.as_os_str() == n.as_str()))
             .chain(
                 own_env
@@ -1294,6 +1605,9 @@ impl Engine {
                     .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
             )
             .collect();
+        if let Some(sb) = &sandbox {
+            set_tools_path(&mut env, sb)?;
+        }
         let spec = hproc::proc_exec::Spec {
             program: program_path,
             args: args.iter().map(std::ffi::OsString::from).collect(),
@@ -1576,6 +1890,35 @@ impl Engine {
             }
         }
         refused
+    }
+
+    /// Whether every tool of a source resolves, building none of them (I8).
+    ///
+    /// Each tool's def is resolved on the edge credential → tool, so `heph
+    /// auth status` and a walk stay as cheap as a def lookup. A tool that does
+    /// not resolve skips the source, naming the tool. A cycle through the
+    /// credential does not: it is a configuration error, not "not applicable
+    /// here", so the source applies and its first fetch fails hard, naming the
+    /// cycle (I13). run[0] is not checked: it is looked up in the staged tools,
+    /// and a miss there is the fetch's failure.
+    async fn probe_tools(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &Addr,
+        tools: &[String],
+    ) -> anyhow::Result<Option<String>> {
+        let rs_cred = rs.with_parent(addr.clone());
+        for tool in tools {
+            let ta = parse_tool(tool, addr)?;
+            if let Err(e) = Arc::clone(self).get_def(rs_cred.clone(), &ta.r#ref).await {
+                if hcore::hmemoizer::downcast_chain_ref::<hplugin::error::CycleError>(&e).is_some()
+                {
+                    return Ok(None);
+                }
+                return Ok(Some(format!("tool {tool} does not resolve: {e:#}")));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether `program` resolves where this source would run it.
@@ -1912,9 +2255,32 @@ impl Engine {
         // which is `/usr/bin:/bin` — where neither `aws` nor `gcloud` nor `vault`
         // is installed on any supported target. Under a runner the runner supplies
         // the PATH and resolves the name itself, so leave it alone there.
-        let program_path = match runner_addr {
-            None => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
-            Some(_) => PathBuf::from(program),
+        //
+        // With tools, run[0] is the tools' and only theirs: looked up among
+        // the kept sandbox's `bin/` entries, byte-exact (O17), and the tools go
+        // first on PATH. The sandbox is the one the first fetch kept; this
+        // never prepares one, so a refresh under a target's lock resolves and
+        // builds nothing (D29). It is held until the command exits.
+        let sandbox = if has_tools(source) {
+            let key = source_config_key(source, &self.cfg.root)?;
+            let sb = self
+                .credential_cache
+                .kept_sandbox(&addr.format(), &key)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "credential {addr}: no fetch sandbox is kept for the tools of {}",
+                        source.label()
+                    )
+                })?;
+            set_tools_path(&mut env, &sb)?;
+            Some(sb)
+        } else {
+            None
+        };
+        let program_path = match (&sandbox, runner_addr.as_ref()) {
+            (Some(sb), _) => sb.resolve_run0(std::ffi::OsStr::new(program))?,
+            (None, None) => which::which(program).unwrap_or_else(|_e| PathBuf::from(program)),
+            (None, Some(_)) => PathBuf::from(program),
         };
         let spec = hproc::proc_exec::Spec {
             program: program_path,
@@ -1963,11 +2329,15 @@ impl Engine {
         }
         let out = out.with_context(|| format!("run {program}"))?;
         if let Some(exit) = CommandExit::of(out.status) {
-            // stderr, never stdout: stdout is the credential.
+            // stderr, never stdout: stdout is the credential. A command that
+            // printed its material and then failed may have said it on
+            // stderr too, so the tail is scrubbed of it, and of every value
+            // this request scrubs, before any sink sees it (D35).
+            let stderr = scrubbed_stderr(&out.stderr, &out.stdout, &rs.scrub_all());
             return Err(CommandFailedError {
                 program: program.clone(),
                 exit,
-                stderr: StderrTail::of(&out.stderr),
+                stderr: StderrTail::of(stderr.as_bytes()),
             }
             .into());
         }
@@ -2578,6 +2948,19 @@ fn acquire_base_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         .collect()
 }
 
+/// Put the kept sandbox's tools first on `env`'s `PATH`, keeping the rest of
+/// it as it was, in raw bytes.
+fn set_tools_path(
+    env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    sandbox: &crate::engine::credential_sandbox::KeptSandbox,
+) -> anyhow::Result<()> {
+    let at = env.iter().position(|(k, _)| k == "PATH");
+    let base = at.map(|i| env.swap_remove(i).1);
+    let path = sandbox.path_env(base.as_deref())?;
+    env.push((std::ffi::OsString::from("PATH"), path));
+    Ok(())
+}
+
 /// The part of a source declaration that decides which material it yields.
 ///
 /// The **whole** declaration, not just its `kind`. Two `exec` sources running one
@@ -2657,6 +3040,45 @@ pub(crate) async fn bounded_probe(
     }
 }
 
+/// A failed credential command's stderr, scrubbed of whatever its stdout
+/// holds and of `request`'s values, before the tail is kept (D35).
+///
+/// The command failed, so its stdout was never made into material, and
+/// what it would have been is unknown: a mapping can fail on a document it
+/// half printed. So every value stdout holds is scrubbed: each string and
+/// number in it when it is JSON, else the whole text and each of its lines.
+/// A value under [`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN) is
+/// left, as everywhere.
+fn scrubbed_stderr(
+    stderr: &[u8],
+    stdout: &[u8],
+    request: &crate::engine::failure_record::Scrub,
+) -> String {
+    fn leaves(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Number(n) => out.push(n.to_string()),
+            serde_json::Value::Array(a) => a.iter().for_each(|v| leaves(v, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|v| leaves(v, out)),
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+        }
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    let printed = String::from_utf8_lossy(stdout);
+    let printed = printed.trim();
+    let mut values = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(printed) {
+        Ok(doc) => leaves(&doc, &mut values),
+        Err(_) => {
+            values.push(printed.to_owned());
+            values.extend(printed.lines().map(|l| l.trim().to_owned()));
+        }
+    }
+    let mut scrub = request.clone();
+    scrub.extend(values);
+    scrub.apply(&stderr).into_owned()
+}
+
 /// The host side of a source's context: the environment, the program lookup
 /// and `run_command` through the exec runner, with the source's nested
 /// credentials presented (D25).
@@ -2679,11 +3101,20 @@ impl SourceContext for EngineSourceCtx<'_> {
         host_env(name)
     }
 
+    /// With `tools` on the declaration, `program` is looked up only in the
+    /// staged tools, at the fetch: the probe asks whether every tool's def
+    /// resolves and builds none of them (I8). The host's PATH (or a runner's)
+    /// is never asked, so a host binary of the same name never makes the
+    /// source apply.
     async fn resolves(
         &self,
         program: &str,
         runner: Option<&str>,
     ) -> anyhow::Result<Option<String>> {
+        let tools = self.source.tools();
+        if !tools.is_empty() {
+            return self.engine.probe_tools(self.rs, self.addr, tools).await;
+        }
         self.engine
             .probe_program(self.rs, self.addr, program, runner)
             .await
@@ -2922,6 +3353,28 @@ mod tests {
         let cred = hdriver_support::credential::inputs(&["//infra:version".to_string()], &pkg)
             .expect("credential inputs");
         assert!(is_credential_input(&cred[0]));
+    }
+
+    #[test]
+    fn a_fetch_stderr_is_scrubbed_of_its_material() {
+        const TOKEN: &str = "FETCH-TOKEN-SECRET-77";
+        const HELD: &str = "HELD-BY-THE-REQUEST-88";
+        let request = crate::engine::failure_record::Scrub::new([HELD.to_owned()]);
+        let stderr = format!("got {TOKEN}\nand {HELD}\n");
+        // JSON on stdout, the field the mapping wanted or not.
+        for stdout in [
+            format!(r#"{{"t":"{TOKEN}"}}"#),
+            format!(r#"{{"nested":{{"list":["{TOKEN}"]}}}}"#),
+            // Not JSON: a bare token, and one line of several.
+            format!("{TOKEN}\n"),
+            format!("header line\n  {TOKEN}  \n"),
+        ] {
+            let kept = scrubbed_stderr(stderr.as_bytes(), stdout.as_bytes(), &request);
+            let tail = StderrTail::of(kept.as_bytes());
+            assert!(tail.text.contains("got [redacted]"), "{stdout:?}: {tail:?}");
+            assert!(!tail.text.contains(TOKEN), "{stdout:?}: {tail:?}");
+            assert!(!tail.text.contains(HELD), "{stdout:?}: {tail:?}");
+        }
     }
 
     #[test]
@@ -3576,6 +4029,7 @@ mod tests {
                 expires: None,
                 login: vec![],
                 runner: None,
+                tools: vec![],
                 env,
                 timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
             },
@@ -3613,6 +4067,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The unit half of `tools_do_not_move_the_resolution_key` (D8, E1): the
+    /// tools a source declares are part of the declaration, so adding or
+    /// changing them is another key; a source without tools keys byte for byte
+    /// as it did before `tools` existed, so its stored material survives the
+    /// upgrade. (What the tools *contain* never reaches the key: crates/e2e.)
+    #[test]
+    fn tools_do_not_move_the_resolution_key() {
+        let exec = |tools: &[&str]| SourceDecl {
+            kind: SourceKind::Exec {
+                run: vec!["aws".to_string()],
+                fields: BTreeMap::new(),
+                expires: None,
+                login: vec![],
+                runner: None,
+                tools: tools.iter().map(|t| (*t).to_string()).collect(),
+                env: BTreeMap::new(),
+                timeout: hbuiltins::plugincredential::source::EXEC_DEFAULT_TIMEOUT,
+            },
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        };
+        let root = Path::new("/ws");
+        let key = |tools: &[&str]| source_config_key(&exec(tools), root).expect("key");
+        let plain = key(&[]);
+        assert_eq!(
+            plain,
+            r#"{"kind":{"Exec":{"run":["aws"],"fields":{},"expires":null,"login":[],"runner":null}},"when":null,"credentials":[],"present":null,"hint":null}"#,
+            "a source without tools keys as before `tools` existed"
+        );
+        let with = key(&["//tools:aws"]);
+        assert_ne!(plain, with, "adding tools is another key");
+        assert_ne!(with, key(&["//tools:aws2"]), "another tool, another key");
+        assert_eq!(with, key(&["//tools:aws"]), "the same tools, the same key");
     }
 
     #[test]
