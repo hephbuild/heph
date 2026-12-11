@@ -37,4 +37,4 @@ tokio-util = { version = "0.7.20", features = ["io"] }
 
 [dev-dependencies]
 tempfile = "3.27"
-tokio = { version = "1.54.1", features = ["fs", "io-util", "time", "rt", "macros"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "time", "rt", "macros", "test-util"] }

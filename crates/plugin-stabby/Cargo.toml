@@ -53,5 +53,7 @@ host = ["dep:hplugin", "dep:hcore", "dep:hdriver-support", "dep:hproc", "dep:hex
 
 [dev-dependencies]
 futures = "0.3.34"
+# The backend tests bound a wait with a timer.
+tokio = { version = "1.54", features = ["rt", "sync", "macros", "time"] }
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
