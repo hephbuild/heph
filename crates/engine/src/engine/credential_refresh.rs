@@ -1141,7 +1141,11 @@ pub(crate) fn warn_env_snapshots<'a>(
     {
         // Names, never values: a variable's name is not material. `vars` is a
         // `BTreeSet`, so already sorted and without duplicates.
-        let names = vars.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+        let names = vars
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
         let left = material
             .expiry()
             .and_then(|e| e.duration_since(now).ok())
