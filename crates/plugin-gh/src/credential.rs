@@ -8,14 +8,18 @@
 //!
 //! Each returns the same dict the matching `heph.auth.*` constructor returns
 //! for the same declaration, so it keys exactly like a hand-written source.
+//! They are built with the SDK's vendor kit (`hplugin::credential::declare`),
+//! as the aws, gcp and k8s plugins' are.
 
-use async_trait::async_trait;
 use hcore::htvalue::Value;
-use hcore::htvalue::signature::{FnSignature, Param, ParamType};
-use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+use hcore::htvalue::signature::{Param, ParamType};
+use hplugin::credential::declare::{
+    self, ExecSource, common_params, exec_source_ty, opt_string, presentation_ty, pure_fn,
+};
+use hplugin::credential::source::MaterialKind;
+use hplugin::function::{FnArgs, PluginFnDef};
 use percent_encoding::utf8_percent_encode;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// The variable GitHub Actions sets in every job, and what each function's
 /// default `when` names.
@@ -36,41 +40,17 @@ fn s(v: impl Into<String>) -> Value {
     Value::String(v.into())
 }
 
-fn strs(vs: impl IntoIterator<Item = String>) -> Value {
-    Value::List(vs.into_iter().map(Value::String).collect())
-}
-
-/// One string or a list of them.
-fn strs_ty() -> ParamType {
-    ParamType::union(vec![ParamType::String, ParamType::list(ParamType::String)])
-}
-
-/// What `present` takes. The auth plugin's parser checks it in full.
-fn presentation_arg_ty() -> ParamType {
-    let leaf = ParamType::union(vec![
-        ParamType::String,
-        ParamType::Bool,
-        ParamType::list(ParamType::String),
-    ]);
-    ParamType::map(ParamType::union(vec![
-        ParamType::String,
-        ParamType::map(leaf),
-    ]))
-}
-
-/// The fields these functions' sources hold: a subset of the auth plugin's
-/// source shape.
+/// The fields `job_token`'s `env` and `actions_id_token`'s `http` sources
+/// hold: a subset of the auth plugin's source shape. `cli_token`'s is the
+/// kit's [`exec_source_ty`].
 fn source_ty() -> ParamType {
     ParamType::strukt(vec![
-        ("kind", ParamType::one_of(["env", "exec", "http"])),
+        ("kind", ParamType::one_of(["env", "http"])),
         ("when", ParamType::String),
-        ("credentials", strs_ty()),
-        ("present", presentation_arg_ty()),
+        ("credentials", declare::strs()),
+        ("present", presentation_ty()),
         ("hint", ParamType::String),
-        ("names", strs_ty()),
-        ("run", strs_ty()),
-        ("tools", strs_ty()),
-        ("login", ParamType::list(strs_ty())),
+        ("names", declare::strs()),
         ("yields", ParamType::one_of(["bearer", "id_token"])),
         ("url", ParamType::String),
         ("headers", ParamType::map(ParamType::String)),
@@ -78,124 +58,54 @@ fn source_ty() -> ParamType {
     ])
 }
 
-/// The presentation `present` returns.
-fn presentation_ty() -> ParamType {
-    ParamType::strukt(vec![
-        ("env", ParamType::map(ParamType::String)),
-        (
-            "helper",
-            ParamType::strukt(vec![("dialect", ParamType::String), ("hosts", strs_ty())]),
-        ),
-    ])
-}
-
-/// `when`, `credentials`, `present` and `hint`, as every `heph.auth.*`
-/// source constructor takes them.
-fn common_params() -> Vec<Param> {
-    vec![
-        Param::optional("when", ParamType::String, Value::Null()),
-        Param::optional("credentials", strs_ty(), Value::Null()),
-        Param::optional("present", presentation_arg_ty(), Value::Null()),
-        Param::optional("hint", ParamType::String, Value::Null()),
-    ]
-}
-
-/// The common fields set on a call, onto `out`; `when` defaults to
-/// `env:GITHUB_ACTIONS` where `in_actions`, and `hint` to `hint`.
-fn apply_common(
-    out: &mut HashMap<String, Value>,
-    args: &FnArgs,
-    in_actions: bool,
-    hint: Option<&str>,
-) {
-    for key in ["when", "credentials", "present", "hint"] {
+/// The common fields set on a call, onto `out` (as [`ExecSource::common`]
+/// copies them); `when` defaults to `env:GITHUB_ACTIONS`, and `hint` to
+/// `hint`.
+fn apply_actions_common(out: &mut HashMap<String, Value>, args: &FnArgs, hint: Option<&str>) {
+    for key in declare::COMMON_KEYS {
         if let Some(v) = args.named.get(key)
             && !matches!(v, Value::Null())
         {
             out.insert(key.to_string(), v.clone());
         }
     }
-    if in_actions {
-        out.entry("when".to_string())
-            .or_insert_with(|| s(format!("env:{ACTIONS_ENV}")));
-    }
+    out.entry("when".to_string())
+        .or_insert_with(|| s(format!("env:{ACTIONS_ENV}")));
     if let Some(h) = hint {
         out.entry("hint".to_string()).or_insert_with(|| s(h));
     }
 }
 
-fn opt_str<'a>(args: &'a FnArgs, name: &str) -> Option<&'a str> {
-    match args.named.get(name) {
-        Some(Value::String(v)) if !v.is_empty() => Some(v),
-        _ => None,
-    }
-}
-
-struct PureFn(fn(&FnArgs) -> anyhow::Result<Value>);
-
-#[async_trait]
-impl PluginFn for PureFn {
-    async fn call(&self, _ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
-        (self.0)(&args).map(FnOutcome::from)
-    }
-}
-
-fn def(
-    name: &str,
-    mut named: Vec<Param>,
-    returns: ParamType,
-    doc: &str,
-    f: fn(&FnArgs) -> anyhow::Result<Value>,
-) -> PluginFnDef {
-    named.sort_by_key(|p| p.name);
-    PluginFnDef {
-        name: name.to_string(),
-        signature: FnSignature {
-            positional: vec![],
-            named,
-            variadic: None,
-            returns,
-        },
-        doc: doc.to_string(),
-        func: Arc::new(PureFn(f)),
-    }
-}
-
 /// `heph.gh.cli_token`: `gh auth token`, run from `tool`.
 pub fn cli_token(args: &FnArgs) -> anyhow::Result<Value> {
-    let Some(tool) = opt_str(args, "tool") else {
-        anyhow::bail!("heph.gh.cli_token: `tool` is required: the target that provides `gh`")
-    };
-    let bin = opt_str(args, "bin").unwrap_or("gh");
-    let host: Vec<String> = opt_str(args, "hostname")
-        .map(|h| vec!["--hostname".to_string(), h.to_string()])
-        .unwrap_or_default();
+    const F: &str = "heph.gh.cli_token";
+    let tool = opt_string(args, F, "tool")?
+        .ok_or_else(|| anyhow::anyhow!("{F}: `tool` is required: the target that provides `gh`"))?;
+    let bin = opt_string(args, F, "bin")?.unwrap_or_else(|| "gh".to_string());
+    let host = opt_string(args, F, "hostname")?;
     let argv = |verb: &str| {
-        [bin, "auth", verb]
+        [bin.as_str(), "auth", verb]
             .into_iter()
+            .chain(host.as_deref().into_iter().flat_map(|h| ["--hostname", h]))
             .map(str::to_string)
-            .chain(host.iter().cloned())
             .collect::<Vec<_>>()
     };
-    let mut out = HashMap::from([
-        ("kind".to_string(), s("exec")),
-        ("run".to_string(), strs(argv("token"))),
-        ("tools".to_string(), strs([tool.to_string()])),
-        ("login".to_string(), Value::List(vec![strs(argv("login"))])),
-        ("yields".to_string(), s("bearer")),
-    ]);
-    apply_common(&mut out, args, false, None);
-    Ok(Value::Map(out))
+    Ok(ExecSource::new(argv("token"))
+        .tool(&tool)
+        .login(argv("login"))
+        .kind(MaterialKind::Bearer)
+        .common(args)
+        .build())
 }
 
 /// `heph.gh.job_token`: the job's `GITHUB_TOKEN`, inside Actions.
 pub fn job_token(args: &FnArgs) -> anyhow::Result<Value> {
     let mut out = HashMap::from([
         ("kind".to_string(), s("env")),
-        ("names".to_string(), strs([JOB_TOKEN_ENV.to_string()])),
-        ("yields".to_string(), s("bearer")),
+        ("names".to_string(), Value::List(vec![s(JOB_TOKEN_ENV)])),
+        ("yields".to_string(), s(MaterialKind::Bearer.as_str())),
     ]);
-    apply_common(&mut out, args, true, None);
+    apply_actions_common(&mut out, args, None);
     Ok(Value::Map(out))
 }
 
@@ -216,12 +126,10 @@ pub fn id_token_url(audience: Option<&str>) -> String {
 /// OIDC endpoint. It reads `$ACTIONS_ID_TOKEN_REQUEST_*`, so its material is
 /// never persisted (D22).
 pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
+    let audience = opt_string(args, "heph.gh.actions_id_token", "audience")?;
     let mut out = HashMap::from([
         ("kind".to_string(), s("http")),
-        (
-            "url".to_string(),
-            s(id_token_url(opt_str(args, "audience"))),
-        ),
+        ("url".to_string(), s(id_token_url(audience.as_deref()))),
         (
             "headers".to_string(),
             Value::Map(HashMap::from([(
@@ -233,9 +141,9 @@ pub fn actions_id_token(args: &FnArgs) -> anyhow::Result<Value> {
             "fields".to_string(),
             Value::Map(HashMap::from([("id_token".to_string(), s("value"))])),
         ),
-        ("yields".to_string(), s("id_token")),
+        ("yields".to_string(), s(MaterialKind::IdToken.as_str())),
     ]);
-    apply_common(&mut out, args, true, Some(ID_TOKEN_HINT));
+    apply_actions_common(&mut out, args, Some(ID_TOKEN_HINT));
     Ok(Value::Map(out))
 }
 
@@ -263,37 +171,41 @@ pub fn present(args: &FnArgs) -> anyhow::Result<Value> {
     ])))
 }
 
-/// The credential functions, `heph.gh.<name>`. They declare no target.
-pub fn functions() -> Vec<PluginFnDef> {
+/// The credential functions of `plugin` (`gh` as configured), `heph.gh.<name>`.
+/// They declare no target.
+pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
     let with_common = |own: Vec<Param>| {
         let mut p = own;
         p.extend(common_params());
         p
     };
     vec![
-        def(
+        pure_fn(
+            plugin,
             "cli_token",
             with_common(vec![
                 Param::required("tool", ParamType::String),
                 Param::optional("bin", ParamType::String, s("gh")),
                 Param::optional("hostname", ParamType::String, Value::Null()),
             ]),
-            source_ty(),
+            exec_source_ty(),
             "A source running `gh auth token` from `tool` (a target providing `gh`; \
              `bin` if it names it otherwise), yielding a bearer `${token}`. The token \
              reports no expiry, so it is never written to disk. `heph auth login` runs \
              `gh auth login`. `hostname` selects a GitHub Enterprise server.",
-            cli_token,
+            |_, args| cli_token(args),
         ),
-        def(
+        pure_fn(
+            plugin,
             "job_token",
             with_common(vec![]),
             source_ty(),
             "A source reading the job's `GITHUB_TOKEN` as a bearer `${token}`, applying \
              only inside GitHub Actions (`when = \"env:GITHUB_ACTIONS\"` unless given).",
-            job_token,
+            |_, args| job_token(args),
         ),
-        def(
+        pure_fn(
+            plugin,
             "actions_id_token",
             with_common(vec![Param::optional(
                 "audience",
@@ -307,16 +219,17 @@ pub fn functions() -> Vec<PluginFnDef> {
              inside GitHub Actions; the job needs `permissions: { id-token: write }`. \
              It reads the job's environment, so its material is never written to disk. \
              `heph.auth.oidc(\"github_actions\", …)` is this function.",
-            actions_id_token,
+            |_, args| actions_id_token(args),
         ),
-        def(
+        pure_fn(
+            plugin,
             "present",
-            vec![Param::optional("hosts", strs_ty(), s("github.com"))],
+            vec![Param::optional("hosts", declare::strs(), s("github.com"))],
             presentation_ty(),
             "Present a GitHub token as `GH_TOKEN` and a git credential helper for \
              `hosts`, so `gh`, `git` and `go mod download` over HTTPS authenticate. \
              The same presentation as `heph.auth.github`.",
-            present,
+            |_, args| present(args),
         ),
     ]
 }
@@ -324,6 +237,7 @@ pub fn functions() -> Vec<PluginFnDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hplugin::function::FnCallContext;
 
     fn args(named: &[(&str, Value)]) -> FnArgs {
         FnArgs {
@@ -459,7 +373,7 @@ mod tests {
             ("actions_id_token", args(&[("audience", s("a"))])),
             ("present", args(&[])),
         ];
-        let defs = functions();
+        let defs = functions("gh");
         for (name, a) in cases {
             let d = defs.iter().find(|d| d.name == name).expect("defined");
             let v = futures_lite_block_on(d.func.call(

@@ -54,7 +54,7 @@ pub(super) fn call_fn(
         )
         .expect("auth functions");
     registry
-        .insert("gh", hplugin_gh::credential::functions())
+        .insert("gh", hplugin_gh::credential::functions("gh"))
         .expect("gh functions");
     let registry = Arc::new(registry);
     slot.seal(&registry);

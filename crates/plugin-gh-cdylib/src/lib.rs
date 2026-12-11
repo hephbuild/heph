@@ -61,7 +61,7 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
     // manifest name.
     let mut defs = release::functions(&cfg.name);
     // `heph.<name>.cli_token`, `job_token`, `actions_id_token`, `present`.
-    defs.extend(credential::functions());
+    defs.extend(credential::functions(&cfg.name));
     let (functions, function_handle) = make_plugin_functions(&cfg.name, defs)?;
 
     let mut drivers = stabby::vec::Vec::new();
