@@ -588,6 +588,93 @@ async fn inspect_failure_json_carries_the_refresh_events() -> anyhow::Result<()>
     Ok(())
 }
 
+// -- GKE shaped (the Goal) -----------------------------------------------------
+
+/// The Goal, GKE-shaped: `heph.gcp.access_token` over a fake gcloud with
+/// `ttl = "20s"` (it reports no `token_expiry`), presented with
+/// `heph.gcp.token_env()`. The consumer carries gcloud as a tool and asks
+/// it for the token again and again, as a long deploy's
+/// `gke-gcloud-auth-plugin` does; the fake honours
+/// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one does. Mid-run, gcloud
+/// starts answering with the refreshed token, before the first one
+/// expired; `GOOGLE_OAUTH_ACCESS_TOKEN` stays the snapshot it was (R-E1).
+#[tokio::test]
+async fn token_env_file_is_refreshed_ahead_during_a_long_run() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let ws = workspace();
+    ws.write_file(
+        "tools/gcloud.sh",
+        &format!(
+            r#"#!/bin/sh
+[ "$*" = "config config-helper --format=json" ] || {{ echo "unexpected: $*" >&2; exit 64; }}
+if [ -n "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE" ]; then
+    printf '{{"credential":{{"access_token":"%s"}}}}' "$(cat "$CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")"
+    exit 0
+fi
+echo >> '{c}'
+n=0; while read -r l; do n=$((n+1)); done < '{c}'
+printf '{{"credential":{{"access_token":"ya29.t%s"}}}}' "$n"
+"#,
+            c = counter.display()
+        ),
+    );
+    ws.write_build_file(
+        "tools",
+        r#"target(name = "gcloud", driver = "bash", out = "gcloud",
+       deps = {"s": "//@heph/fs:file@f=tools/gcloud.sh"},
+       run = "cp $SRC_S $OUT && chmod +x $OUT")
+"#,
+    );
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.gcp.access_token(tool = "//tools:gcloud", ttl = "20s",
+                                        present = heph.gcp.token_env())])
+"#,
+    );
+    // What it saw goes outside the sandbox: an uncached target's output
+    // would run it again.
+    let seen = dir.path().join("seen");
+    ws.write_build_file(
+        "app",
+        &format!(
+            r#"target(name = "use", driver = "bash", out = "o.txt", cache = False,
+       credentials = ["//auth:c"], tools = ["//tools:gcloud"],
+       run = ['ask() {{ gcloud config config-helper --format=json; }}',
+              'first=$(ask); i=0',
+              'while [ "$(ask)" = "$first" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done',
+              'printf "%s|%s|%s" "$first" "$(ask)" "$GOOGLE_OAUTH_ACCESS_TOKEN" > {seen:?}',
+              'echo done > o.txt'])
+"#,
+        ),
+    );
+    let started = std::time::Instant::now();
+    let run = run(&ws.engine, USE).await?;
+    if let Err(e) = &run.res {
+        anyhow::bail!("{e:#}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "refreshed before the 20 s token expired: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&seen)?,
+        r#"{"credential":{"access_token":"ya29.t1"}}|{"credential":{"access_token":"ya29.t2"}}|ya29.t1"#,
+        "gcloud read the rewritten file; the variable is a snapshot"
+    );
+    assert_eq!(source_runs(&counter), 2, "the fetch, then one refresh");
+    let events = refreshes(&run.events);
+    assert!(
+        events.iter().any(|d| d.outcome == RefreshOutcome::Refreshed
+            && d.credential == CRED
+            && d.from == Some(RefreshFrom::Source)),
+        "{events:?}"
+    );
+    Ok(())
+}
+
 // -- storm control (R-I13, R-I7, R-D7) -----------------------------------------
 
 /// How many consumers a storm test runs at once.
