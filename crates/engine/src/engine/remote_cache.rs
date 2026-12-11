@@ -568,25 +568,17 @@ fn xml_reason(text: &str) -> Option<String> {
 
 /// `e`'s cause chain joined with `": "`, as
 /// [`hcore::hmemoizer::chain_message`] writes it, without the
-/// [`BackendFailure`] marker's link.
-///
-/// The marker is attached as anyhow context, whose chain link is anyhow's
-/// private `ContextError` type, so it cannot be recognized by type. It is the
-/// first link reading as the marker does: a backend adds it outside its own
-/// words, so a backend's own "authentication failed" sits further in.
-// U2a-2: recognize the marker link by type, not text (e.g. an empty Display
-// for the marker in `hplugin`, which `chain_frames` already drops).
+/// [`BackendFailure`] wrapper's own link: the contexts around it, then the
+/// backend's error it wraps (its `source`). The link is recognized by type,
+/// never by its text.
 fn chain_without_marker(e: &anyhow::Error) -> String {
-    let marker = BackendFailure::AUTH.to_string();
-    let mut skipped = false;
     let mut out = String::new();
     for link in e.chain() {
-        let text = link.to_string();
-        if text.is_empty() {
+        if link.is::<BackendFailure>() {
             continue;
         }
-        if !skipped && text == marker {
-            skipped = true;
+        let text = link.to_string();
+        if text.is_empty() {
             continue;
         }
         if !out.is_empty() {
@@ -3092,9 +3084,7 @@ mod tests {
     async fn auth_failure_disables_the_cache_for_the_run() {
         let cache =
             ConfiguredCache::new(def("x", "memory:///x", true, true), Arc::new(FailBackend));
-        let e = anyhow::anyhow!("invalid_grant")
-            .context(BackendFailure::AUTH)
-            .context("manifest read");
+        let e = BackendFailure::auth(anyhow::anyhow!("invalid_grant")).context("manifest read");
         assert!(is_auth_failure(&e));
         cache.note_err("op", &e);
         assert!(cache.broken(), "one auth failure must disable the cache");
@@ -3176,10 +3166,10 @@ mod tests {
     fn auth_warning_falls_back_to_the_chain() {
         // As a backend reports it: its own words, then the typed marker,
         // which the warning leaves out.
-        let e = anyhow::anyhow!("token file unreadable")
-            .context("authentication failed")
-            .context(BackendFailure::AUTH)
-            .context("open remote object k");
+        let e = BackendFailure::auth(
+            anyhow::anyhow!("token file unreadable").context("authentication failed"),
+        )
+        .context("open remote object k");
         assert_eq!(
             auth_warning("main", &e, None),
             "remote cache \"main\": authentication failed (open remote object k: \
@@ -3196,9 +3186,7 @@ mod tests {
         // A body nothing recognizes (a proxy's HTML page) is one line, capped,
         // and says where the rest is.
         let page = format!("<html>\n<body>{}</body>\n</html>", "denied ".repeat(100));
-        let e = anyhow::anyhow!(page)
-            .context("authentication failed")
-            .context(BackendFailure::AUTH)
+        let e = BackendFailure::auth(anyhow::anyhow!(page).context("authentication failed"))
             .context("open remote object k");
         let msg = auth_warning("main", &e, None);
         assert!(!msg.contains('\n'), "{msg}");
@@ -3229,9 +3217,7 @@ mod tests {
     /// nothing else: an error that merely reads like a refusal is not one.
     #[test]
     fn auth_failure_is_the_backends_typed_kind() {
-        let typed = anyhow::anyhow!("401")
-            .context(BackendFailure::AUTH)
-            .context("open remote object");
+        let typed = BackendFailure::auth(anyhow::anyhow!("401")).context("open remote object");
         assert!(is_auth_failure(&typed));
         assert!(is_auth_failure(&typed.context("manifest read")));
         assert!(!is_auth_failure(&anyhow::anyhow!("authentication failed")));

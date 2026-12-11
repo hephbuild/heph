@@ -178,7 +178,7 @@ fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<
                 None,
             );
             Err(match kind {
-                KIND_AUTH => err.context(BackendFailure::AUTH),
+                KIND_AUTH => BackendFailure::auth(err),
                 _ => err,
             })
         }
@@ -379,9 +379,10 @@ mod tests {
     impl Mem {
         async fn check(&self, key: &str) -> anyhow::Result<()> {
             match key {
-                "auth" => Err(anyhow::anyhow!("403 Forbidden: bad token"))
-                    .context(BackendFailure::AUTH)
-                    .context("reading `auth`"),
+                "auth" => Err(BackendFailure::auth(anyhow::anyhow!(
+                    "403 Forbidden: bad token"
+                )))
+                .context("reading `auth`"),
                 "fail" => anyhow::bail!("connection reset"),
                 "panic" => panic!("the backend fell over"),
                 _ => Ok(()),
@@ -495,7 +496,9 @@ mod tests {
     impl BackendContext for FakeCtx {
         async fn material(&self) -> anyhow::Result<Material> {
             let Some(token) = &self.token else {
-                return Err(anyhow::anyhow!("the token was revoked")).context(BackendFailure::AUTH);
+                return Err(BackendFailure::auth(anyhow::anyhow!(
+                    "the token was revoked"
+                )));
             };
             Ok(Material {
                 fields: BTreeMap::from([("token".to_owned(), token.clone())]),
