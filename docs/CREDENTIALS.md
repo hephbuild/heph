@@ -936,14 +936,31 @@ which is still usable.
 A refresh is the source the first fetch chose, re-run as a lapse would re-run
 it (see "The callback asks the run, not the chain"): the same `ttl`, kind
 check and store key, never a walk of the chain and never a build. Before it
-runs the source it takes a fresher store entry another process wrote (one
-that expires later than the material the run holds), and one refresh runs per
-credential at a time in a process, at most four source commands at once across
-credentials. Only a running command counts against the four: a refresh waiting
-on another process's lock does not. The new file is written beside the old one and renamed over it,
-so a reader sees the old bytes or the new ones, never a partial file. The
-rewrite reaches nothing hashed: not the def, not `hashin`, not a stored
-artifact.
+runs the source it takes a fresher store entry another process wrote, checked
+before the credential's lock and again under it. Fresher means it expires
+later than the material the run holds: the run's own entry, still in the
+store, is never taken as the result, so a timer that fires before that
+entry's own refresh point (its jitter moves it earlier) runs the source
+rather than reporting `still_current`. One refresh runs per credential at a
+time in a process, and at most four source commands at once across
+credentials. A permit is taken around the source command only, under the
+lock and after the store's second look: a refresh waiting on another
+process's lock, or resolving a nested source's credentials, holds none. The
+new file is written beside the old one and renamed over it, so a reader sees
+the old bytes or the new ones, never a partial file. The rewrite reaches
+nothing hashed: not the def, not `hashin`, not a stored artifact.
+
+A source that names credentials of its own is the heavier path. Its
+declaration is resolved again, in a request of its own, and must still
+declare the chosen source, and the same `ttl`, as the run's first fetch read
+them. If it does not, the refresh fails with `declaration_changed` and the
+run keeps the material it has: a refresh never switches a running target to
+a declaration it did not start with. The source's credentials are then
+acquired as a first fetch would acquire them, and the source re-run, the
+whole of it bounded at 120 s (`timed_out` past it). A source that is a
+target, or runs through a runner target, is never re-run mid-run: it would
+need a build. The task reports `cannot_refresh` (`target_source`) once for
+it and stops for that credential.
 
 **When it fails.** The target keeps the old file until it expires; heph does
 not fail the target for it. The failure is remembered against the store entry,
@@ -971,10 +988,29 @@ expiry, the attempt and the next one planned. Its `outcome.kind` is one of:
 | `snapshot_only` | Material that cannot be refreshed in place: `file_pinned` (a file the runner bind-mounted, R-E3) or `env` (a variable holding material that expires within 15 minutes, or within the target's `timeout`, reported once when the run starts, with a warning). |
 | `stopped` | The run ended: the task stopped. Counts `attempts`, `refreshed` and `failed` over the run. |
 
-A repeat collapses: an attempt whose outcome, reason and payload other than
-time are those of the last event for that credential is not emitted again.
-`refreshed` never collapses, since each carries its new expiry. The event and
-its warnings carry no material.
+A repeat collapses: an attempt whose outcome (its reason included), `via`
+and `from` are those of the last event for that credential is not emitted
+again; times and the attempt count do not tell two attempts apart.
+`refreshed` never collapses, since each carries its new expiry, and
+`stopped` counts every attempt, collapsed or not. The event and its warnings
+carry no material. A failed target's record keeps the last 32 of its events
+(`heph inspect failure --json`'s `credential_refresh`, see
+`docs/FAILURE_OUTPUTS.md`).
+
+**Predicting it: `heph auth explain`.** `explain` says what refresh ahead
+would do for a credential (`refresh:` and `expires` lines; `refresh` and
+`expiry` in `--json`, see `docs/JSON_OUTPUT.md`): `file_rewrite` with the lead
+and the point, `on_demand` when a helper fetches on each call, or `snapshot`
+with why (no expiry, and the JWT's reason when the source reads one; no
+presented file carries the material), and where the expiry came from
+(`source`, `ttl` or `jwt_exp`). It computes this with the function a run's
+timer uses, over the same two dummy renders, and writes nothing. It predicts
+only from material already held, by this process or by the credential store
+(`from: process|store`). `explain` acquires nothing. Before a run or
+`heph auth login` has acquired the material, and for material the store
+never keeps (an `env` source's, an Actions id_token), it says "not predicted:
+nothing holds the material yet". It is a prediction, not a guarantee: a runner that
+pins the file (R-E3) or a tool that reads it once is not visible to it.
 
 **What it does not cover.**
 
@@ -1740,7 +1776,7 @@ restores reproducibility, not access control.
 | Command | Does |
 |---|---|
 | `heph auth status` | one row per declared credential. Exits non-zero unless every row is `ok`. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, expires_at, login, needs_plugin}` per credential (`expires_at`, `login` and `needs_plugin` absent when they do not apply); the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. |
-| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), and one per remote cache naming the credential (see "Remote caches"); it exits 0 when nothing applies. |
+| `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches, refresh, expiry}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), one per remote cache naming the credential (see "Remote caches"), and the refresh-ahead prediction from material already held (absent when nothing holds it; see "Predicting it" under "Refresh ahead"); it exits 0 when nothing applies. |
 | `heph auth login [addr] [--force]` | runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. `--force` runs the chosen source's login regardless and forgets the credential's cached material. Never requires a terminal. No `--json`: it is interactive, and `heph auth status --json` lists what needs signing in to. |
 | `heph auth logout` | clears the disk tier. `--json` is `{cleared}`, the store's directory. |
 | `heph __auth-helper` | hidden. Speaks one callback dialect; parsed before the argument parser, since its argv and stdin belong to the calling tool. |

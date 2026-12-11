@@ -1279,15 +1279,21 @@ async fn a_gh_id_token_expires_at_its_jwt_exp() -> anyhow::Result<()> {
 /// R-D11: a token with no usable `exp` (here an opaque one) is still the
 /// credential, with no expiry: a snapshot. The target gets it.
 ///
-/// "Says so": the acquire logs the typed reason today; U8 adds the
-/// `auth explain` assertion (`expiry` absent, the reason named) here.
+/// "Says so": the material this process then holds names why the JWT gave
+/// no expiry, and the prediction `heph auth explain` makes from it is a
+/// snapshot for want of one, even through a presented file. The explain
+/// text and JSON over that note are the heph crate's
+/// `auth_explain_json_has_refresh_and_expiry` and
+/// `the_explain_refresh_lines_render_unchanged`.
 #[tokio::test]
 async fn an_id_token_without_exp_is_a_snapshot_and_says_so() -> anyhow::Result<()> {
     const TOKEN: &str = "an-opaque-token-not-a-jwt";
     let _job_env = ACTIONS_JOB.lock().await;
     let (port, _requests) = actions_endpoint(TOKEN);
     let _job = actions_job(port);
-    let ws = actions_id_token_workspace(r#"{"env": {"TOK": "${id_token}"}}"#);
+    let ws = actions_id_token_workspace(
+        r#"{"env": {"TOK": "${id_token}"}, "files": {"token": "${id_token}"}}"#,
+    );
 
     let got = acquire_actions_token(&ws).await?;
     assert_eq!(
@@ -1297,6 +1303,38 @@ async fn an_id_token_without_exp_is_a_snapshot_and_says_so() -> anyhow::Result<(
     assert_eq!(
         got.material.expires_at, None,
         "an opaque token has no expiry"
+    );
+
+    let addr = heph::htaddr::parse_addr("//auth:t")?;
+    let held = ws
+        .engine
+        .held_credential(&addr)
+        .expect("the acquire left the material in this process");
+    assert_eq!(
+        held.material.expiry_note,
+        Some(hplugin::credential::ExpiryNote::NoJwtExp(
+            hplugin::credential::NoJwtExp::NotAJwt
+        )),
+        "the material names why the JWT gave no expiry"
+    );
+    let spec = Arc::clone(&ws.engine)
+        .get_spec(ws.engine.new_state(), &addr)
+        .await?;
+    let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
+    let source = def.sources.get(held.source_index).expect("the source");
+    let plan = ws.engine.predict_refresh(
+        &addr,
+        def.presentation_for(source)?,
+        &held.material,
+        held.acquired_at,
+    )?;
+    assert_eq!(
+        (plan.mode, plan.reason),
+        (
+            heph::engine::credential_refresh::RefreshMode::Snapshot,
+            Some(heph::engine::credential_refresh::PlanReason::NoExpiry)
+        ),
+        "no expiry: a snapshot, though a file presents it"
     );
 
     ws.write_build_file(
