@@ -60,6 +60,11 @@ pub(crate) async fn refresh_cli_permit() -> Option<tokio::sync::SemaphorePermit<
 /// Material the cache client signs with, checked against the kinds the
 /// cache's backend accepts, and when it lapses.
 pub(crate) struct Held {
+    /// The whole material, admitted because `fit_kind` found a kind the
+    /// backend accepts in it. The kind is not kept: core's HTTP client runs
+    /// `fit_kind` again over the same list (`CellHttpConnector`), and a
+    /// plugin backend picks from the material by its own `accepts`, the list
+    /// `fit_kind` checked here.
     pub(crate) fitted: Arc<Material>,
     pub(crate) expires_at: Option<u64>,
     pub(crate) acquired_at: SystemTime,
