@@ -17,10 +17,11 @@
 //! [`super::remote_cache_credential`].
 
 use crate::engine::Engine;
-use crate::engine::credential::{Acquired, Chain, Material, Rerun};
+use crate::engine::credential::{Acquired, Chain, Rerun};
 use crate::engine::credential_store::store_stamp;
 use crate::engine::driver::targetdef::InputOrigin;
 use crate::engine::error::CycleError;
+use crate::engine::live_credential::{Held, Refresher, Remembered};
 use crate::engine::remote_cache_credential::{ClientMaterial, client_material};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
@@ -30,8 +31,8 @@ pub use hcore::events::CacheDisablePhase;
 use hcore::hasync::StdCancellationToken;
 use hmodel::htaddr::Addr;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// Where a credentialed cache stands for this engine.
@@ -197,51 +198,6 @@ pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
 /// another process's hold of the credential lock (D33). Either way the waiter
 /// detaches: the flight runs on and publishes (D-W12).
 pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
-
-/// Material the client signs with, and when it lapses.
-struct Held {
-    client: Arc<ClientMaterial>,
-    expires_at: Option<u64>,
-    acquired_at: SystemTime,
-}
-
-impl Held {
-    fn of(client: ClientMaterial, acquired: &Acquired) -> Self {
-        Self {
-            client: Arc::new(client),
-            expires_at: acquired.material.expires_at,
-            acquired_at: acquired.acquired_at,
-        }
-    }
-
-    fn usable_at(&self, now: SystemTime) -> bool {
-        // The store's rule, margin included: no copy of it here.
-        Material {
-            expires_at: self.expires_at,
-            ..Material::default()
-        }
-        .usable_at(now, self.acquired_at)
-    }
-}
-
-/// What re-runs the source the first fetch chose, with no engine call (D11,
-/// D29). Weak: the engine owns the cache set that owns the cell.
-struct Refresher {
-    engine: Weak<Engine>,
-    /// The resolution the first fetch produced the material with, which a
-    /// refresh re-runs and walks nothing.
-    kept: Arc<crate::engine::credential::Resolution>,
-}
-
-/// A failed fetch or refresh, remembered (D37).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Remembered {
-    /// The root request it failed in, when known: a refresh under a lock
-    /// belongs to none.
-    request: Option<String>,
-    /// The material store as it stood after the failure.
-    store: Option<SystemTime>,
-}
 
 /// One credentialed cache's credential: its state and its current material.
 /// Shared by the engine, which fetches, and the cache's client, which only
@@ -483,12 +439,13 @@ impl CacheCredentialCell {
         if !self.enabled() {
             return Err(self.skip(self.not_enabled()));
         }
-        let Some(engine) = refresher.engine.upgrade() else {
+        let (Some(engine), Some(kept)) = (refresher.engine.upgrade(), refresher.kept.as_ref())
+        else {
             self.unfetch();
             return Err(self.skip(CacheSkipReason::LapsedUnderLock));
         };
         let rerun = engine
-            .rerun_without_engine(&self.credential, &refresher.kept, engine.lapse_lock_wait())
+            .rerun_without_engine(&self.credential, kept, engine.lapse_lock_wait())
             .await;
         match rerun {
             Ok(Rerun::Acquired(acquired)) => {
@@ -1606,10 +1563,13 @@ impl Engine {
     /// under a lock reads nothing through the engine. `None` (material
     /// built outside a fetch) leaves a lapse to skip the operation.
     fn refresher(self: &Arc<Self>, acquired: &Acquired) -> Option<Refresher> {
-        Some(Refresher {
-            engine: Arc::downgrade(self),
-            kept: acquired.kept.clone()?,
-        })
+        let kept = acquired.kept.clone()?;
+        Some(Refresher::new(
+            self,
+            kept.def().clone(),
+            kept.index(),
+            Some(kept),
+        ))
     }
 }
 
@@ -1646,6 +1606,7 @@ fn emit_closure_disabled(rs: &RequestState, caches: &[&str], credential: &Addr, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::credential::Material;
     use object_store::client::{HttpError, HttpErrorKind};
 
     fn material(fields: &[(&str, &str)]) -> Material {
