@@ -1,0 +1,215 @@
+//! Remote cache backends as a plugin component (D16): a plugin registers the
+//! URI schemes it serves, the material kinds it accepts, its environment
+//! namespace and how it classifies an authentication failure. Core keeps the
+//! cache's keys, manifests, codec and breaker; a backend only moves objects.
+//!
+//! Two levels:
+//! - [`CacheBackendFactory`], one per plugin component: a static
+//!   [`BackendDecl`] read once at load, and [`open`](CacheBackendFactory::open),
+//!   which builds one [`CacheBackend`] per configured cache.
+//! - [`CacheBackend`], one per cache: the object operations. A blob crosses as
+//!   a path the host owns (`get_to_file`, `put_from_file`); a small object as
+//!   bytes, in one call.
+//!
+//! A failure the cache should treat as refused credentials carries a
+//! [`BackendFailure`] marker of kind [`FailureKind::Auth`]; anything else is
+//! [`FailureKind::Other`]. The kind is typed end to end, never inferred from an
+//! error's text.
+
+pub mod wire;
+
+use crate::credential::Material;
+use crate::credential::source::MaterialKind;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+
+/// What a backend serves, reported once at load. Static: the same answer on
+/// every call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendDecl {
+    /// The URI schemes it serves (`s3`, `s3a`), without `://`.
+    pub schemes: Vec<String>,
+    /// The material kinds a cache credential may have, in order of
+    /// preference.
+    pub accepts: Vec<MaterialKind>,
+    /// The prefix of the environment variables it reads (`HEPH_S3_`).
+    pub env_namespace: String,
+    /// Its label in telemetry and diagnostics (`s3`).
+    pub kind_label: String,
+}
+
+/// One configured cache, as the host opens it.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRequest {
+    /// The cache's URI, scheme included.
+    pub uri: String,
+    /// The most requests in flight at once.
+    pub concurrency: usize,
+    /// A service to talk to instead of the vendor's default.
+    pub endpoint: Option<String>,
+    pub region: Option<String>,
+    /// This cache's own environment namespace (`HEPH_CACHE_<NAME>_`).
+    pub cache_env_prefix: String,
+    /// The environment the backend reads, handed by the host: a plugin reads
+    /// no process environment of its own.
+    pub env: Vec<(String, String)>,
+    /// Whether the cache names a credential. When it does, the backend gets
+    /// its material from the context and nowhere else.
+    pub credentialed: bool,
+}
+
+/// Names only: `env` may hold a secret (`HEPH_S3_SECRET_ACCESS_KEY`).
+impl std::fmt::Debug for OpenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenRequest")
+            .field("uri", &self.uri)
+            .field("concurrency", &self.concurrency)
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("cache_env_prefix", &self.cache_env_prefix)
+            .field(
+                "env",
+                &self.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            )
+            .field("credentialed", &self.credentialed)
+            .finish()
+    }
+}
+
+/// An opened cache.
+pub struct Opened {
+    pub backend: Arc<dyn CacheBackend>,
+    /// The command that renews the credential this cache uses (`az login`),
+    /// shown when it is refused. Only for a credential with a known way to
+    /// renew it; a remedy that is a guess sends the user the wrong way.
+    pub remedy: Option<String>,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opened")
+            .field("remedy", &self.remedy)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a backend asks of the host.
+#[async_trait::async_trait]
+pub trait BackendContext: Send + Sync {
+    /// The cache credential's current material, acquired or refreshed by the
+    /// host. Asked again whenever the backend needs it: the host decides
+    /// whether a cached answer is still good.
+    async fn material(&self) -> anyhow::Result<Material>;
+}
+
+/// A backend kind: one per plugin component.
+#[async_trait::async_trait]
+pub trait CacheBackendFactory: Send + Sync {
+    /// The local name it is exported under (`<plugin>.<name>`).
+    fn name(&self) -> &str;
+
+    fn declaration(&self) -> BackendDecl;
+
+    /// One cache. `ctx` is the backend's for the cache's life: it may keep it.
+    async fn open(&self, ctx: Arc<dyn BackendContext>, req: OpenRequest) -> anyhow::Result<Opened>;
+}
+
+/// One opened cache's objects.
+#[async_trait::async_trait]
+pub trait CacheBackend: Send + Sync {
+    /// Write the object at `key` to `dest`, which the host owns: the bytes
+    /// written, or `None` when there is no such object.
+    async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>>;
+    /// Store the file at `src` as the object at `key`.
+    async fn put_from_file(&self, key: &str, src: &Path) -> anyhow::Result<()>;
+    /// The whole object at `key`, or `None` when there is none. For small
+    /// objects (manifests): the bytes cross in one call.
+    async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>>;
+    async fn write_small(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()>;
+    /// Whether an object exists, without fetching it.
+    async fn exists(&self, key: &str) -> anyhow::Result<bool>;
+    /// The final key segment of every object under `prefix`.
+    async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
+}
+
+/// How a backend failure counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    /// Anything that is not a refused credential.
+    #[default]
+    Other,
+    /// The store refused the credential: the cache is turned off with the
+    /// remedy, not retried.
+    Auth,
+}
+
+/// The typed kind of a backend failure, carried as an error's context
+/// (`.context(BackendFailure::AUTH)`) so it survives any wrapping;
+/// [`BackendFailure::kind_of`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendFailure {
+    pub kind: FailureKind,
+}
+
+impl BackendFailure {
+    pub const AUTH: Self = Self {
+        kind: FailureKind::Auth,
+    };
+
+    /// The kind `err` carries: [`FailureKind::Other`] unless a marker says
+    /// otherwise, at any depth.
+    pub fn kind_of(err: &anyhow::Error) -> FailureKind {
+        if let Some(f) = err.downcast_ref::<Self>() {
+            return f.kind;
+        }
+        err.chain()
+            .find_map(|e| e.downcast_ref::<Self>())
+            .map_or(FailureKind::Other, |f| f.kind)
+    }
+}
+
+impl std::fmt::Display for BackendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.kind {
+            FailureKind::Auth => "authentication failed",
+            FailureKind::Other => "cache backend failure",
+        })
+    }
+}
+
+impl std::error::Error for BackendFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context as _;
+
+    #[test]
+    fn an_auth_marker_is_found_at_any_depth() {
+        let err = Err::<(), _>(anyhow::anyhow!("403 Forbidden"))
+            .context(BackendFailure::AUTH)
+            .context("reading the manifest")
+            .unwrap_err();
+        assert_eq!(BackendFailure::kind_of(&err), FailureKind::Auth);
+        let root = anyhow::Error::new(BackendFailure::AUTH).context("listing");
+        assert_eq!(BackendFailure::kind_of(&root), FailureKind::Auth);
+        let plain = anyhow::anyhow!("authentication failed").context("x");
+        assert_eq!(
+            BackendFailure::kind_of(&plain),
+            FailureKind::Other,
+            "text is never the signal"
+        );
+    }
+
+    #[test]
+    fn an_open_request_debug_shows_env_names_only() {
+        let req = OpenRequest {
+            env: vec![("HEPH_S3_SECRET".to_owned(), "hunter2".to_owned())],
+            ..OpenRequest::default()
+        };
+        let shown = format!("{req:?}");
+        assert!(shown.contains("HEPH_S3_SECRET"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+}

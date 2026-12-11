@@ -183,6 +183,20 @@ where
     .await
 }
 
+/// A cache backend's `open` or per-instance call on this cdylib's runtime,
+/// its panic the call's error ([`spawn_seam`]). The body's answer is already
+/// the seam reply.
+pub(crate) async fn spawn_backend_call<F>(body: F, name: String, method: &'static str) -> SVec<u8>
+where
+    F: Future<Output = SVec<u8>> + Send + 'static,
+{
+    let label = Arc::new(SeamLabel::new(None, "cache backend", &name));
+    spawn_seam(&label, method, String::new(), body, |m| {
+        crate::backend::failure_reply(&anyhow::anyhow!(m))
+    })
+    .await
+}
+
 /// A component's local name for seam diagnostics: what its `config()`
 /// reports (empty for a component with no local name), `<unnamed>` when
 /// `config()` failed or panicked.
@@ -5134,6 +5148,7 @@ mod tests {
             runners: SVec::new(),
             presenters: SVec::new(),
             sources: SVec::new(),
+            backends: SVec::new(),
             meta: SVec::new(),
         };
         let provider: Option<hplugin_stabby::abi::DynProvider> = comps.provider.into();

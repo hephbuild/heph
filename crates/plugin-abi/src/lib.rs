@@ -32,6 +32,21 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// the new `x.y.0`. The 0.14.0 and 0.15.0 entries below predate it — they were
 /// additive minors, and there was no version check to read them.
 ///
+/// 0.26.0 (a break): remote cache backends cross the seam. `PluginComponents`
+/// gains `backends` (`NamedBackend`: a `StableCacheBackend` under its local
+/// name), a layout change, so `MIN_PLUGIN_ABI` rises to 0.26.0 and every
+/// plugin must be rebuilt. The handle has three frozen methods: a synchronous
+/// `call` (`BACKEND_DECLARATION`, `BACKEND_CLOSE`), an `open` future that
+/// takes a `StableBackendContext` the plugin owns from then on (one call,
+/// `CONTEXT_MATERIAL`) and answers the instance's id and remedy, and an
+/// `invoke` future for the per-instance operations (`BACKEND_GET_TO_FILE`,
+/// `BACKEND_PUT_FROM_FILE`, `BACKEND_READ_SMALL`, `BACKEND_WRITE_SMALL`,
+/// `BACKEND_EXISTS`, `BACKEND_LIST_NAMES`). Requests are serde-JSON of
+/// `hplugin::cache_backend::wire`, small objects cross as raw bytes, and a
+/// failure reply carries a 4-byte kind (0 other, 1 refused credential; an
+/// unknown kind reads as other) before its `plugin.v1.Error`
+/// (`plugin_stabby::backend_wire`).
+///
 /// 0.25.1 (additive, a patch): `CacheConfig.max_age_local_ms` (4, `uint64`) —
 /// how old a target's local cache entry may be and still hit (D17); absent is
 /// no max age, a present 0 is refused. Never hashed. The skew, both ways: a
@@ -474,11 +489,11 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// 0.3.0: `PluginComponents` gained a `hooks` field (a layout change to the
 /// create-entry struct) for the Hook plugin kind — a hard break, so every plugin
 /// must be rebuilt against this ABI.
-pub const ABI_SEMVER: &str = "0.25.1";
+pub const ABI_SEMVER: &str = "0.26.0";
 
 /// The start of the ABI lane this host loads: a plugin is accepted iff its
 /// version matches the caret requirement `^MIN_PLUGIN_ABI` — pre-1.0, one
-/// minor (`^0.25.0` = `>=0.25.0, <0.26.0`). A patch is additive, so host and
+/// minor (`^0.26.0` = `>=0.26.0, <0.27.0`). A patch is additive, so host and
 /// plugin may differ in patch either way; a plugin from a later minor is a
 /// break the host cannot know and is refused.
 ///
@@ -487,11 +502,11 @@ pub const ABI_SEMVER: &str = "0.25.1";
 /// structural check passes it and nothing but this check refuses the old
 /// plugin. A test holds `ABI_SEMVER` inside `^MIN_PLUGIN_ABI`, so bumping one
 /// without the other fails.
-pub const MIN_PLUGIN_ABI: &str = "0.25.0";
+pub const MIN_PLUGIN_ABI: &str = "0.26.0";
 
 /// [`ABI_SEMVER`], NUL-terminated: what a plugin's `heph_plugin_abi_semver`
 /// entry returns a pointer to. Bumped with it; a test holds the two equal.
-pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.25.1";
+pub const ABI_SEMVER_C: &std::ffi::CStr = c"0.26.0";
 
 /// The prefix of every `ManagedRunRequest.cancel_key`. A plugin sees cancels
 /// for request ids and for run keys through the one `cancel` entry; one with

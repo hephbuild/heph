@@ -151,6 +151,10 @@ fn load_dylib_plugins(
                 runners,
                 presenters,
                 sources,
+                // Loaded (each declaration read and checked to decode), but
+                // nothing dispatches a cache scheme to a plugin yet: the
+                // engine's backend registry is not built.
+                backends: _,
             } = hplugin_stabby::load_stable::load(
                 dylib,
                 &hplugin_abi::convert::CreateConfig::new(

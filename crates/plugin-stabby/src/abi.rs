@@ -540,6 +540,84 @@ pub struct NamedSource {
     pub source: DynCredentialSource,
 }
 
+/// A remote cache backend kind (since 0.26.0),
+/// `hplugin::cache_backend::CacheBackendFactory` and the instances it opens,
+/// across the seam. Three FROZEN methods, each a dispatch on a method id:
+/// - `call`, synchronous: `BACKEND_DECLARATION` (read once, at load) and
+///   `BACKEND_CLOSE`, so the host's drop of an instance needs no executor.
+/// - `open`: one cache, with the host's context, which the plugin owns from
+///   then on and may keep for the instance's life. Answers an
+///   `hplugin::cache_backend::wire::OpenReply` (the instance id and remedy).
+/// - `invoke`: the per-instance operations, each naming its instance id.
+///
+/// Requests are serde-JSON of the `hplugin::cache_backend::wire` types,
+/// except `BACKEND_WRITE_SMALL`'s, which is framed with its raw bytes; replies
+/// a [`crate::backend_wire`] envelope whose failure carries a typed kind
+/// (refused credential or not). An unknown id answers an error naming it; a
+/// new method is a new id, the vtable is untouched.
+#[stabby::stabby]
+pub trait StableCacheBackend {
+    extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8>;
+    extern "C" fn open<'a>(
+        &'a self,
+        req: SVec<u8>,
+        ctx: DynBackendContext,
+    ) -> DynFuture<'a, SVec<u8>>;
+    extern "C" fn invoke<'a>(&'a self, method: u32, req: SVec<u8>) -> DynFuture<'a, SVec<u8>>;
+}
+
+/// `call`: empty request, a `BackendDecl`.
+pub const BACKEND_DECLARATION: u32 = 1;
+/// `call`: an `InstanceRequest`; the instance is dropped, and a later call
+/// naming it is an error.
+pub const BACKEND_CLOSE: u32 = 2;
+/// `invoke`: a `FileRequest` (the host-owned destination), the bytes written
+/// as an optional JSON number (`null`: no such object).
+pub const BACKEND_GET_TO_FILE: u32 = 3;
+/// `invoke`: a `FileRequest` (the source).
+pub const BACKEND_PUT_FROM_FILE: u32 = 4;
+/// `invoke`: a `KeyRequest`; the answer body is `backend_wire::small_reply`'s.
+pub const BACKEND_READ_SMALL: u32 = 5;
+/// `invoke`: `backend_wire::write_small_request` of a `KeyRequest` and the
+/// bytes.
+pub const BACKEND_WRITE_SMALL: u32 = 6;
+/// `invoke`: a `KeyRequest`, a JSON bool.
+pub const BACKEND_EXISTS: u32 = 7;
+/// `invoke`: a `PrefixRequest`, a JSON array of names.
+pub const BACKEND_LIST_NAMES: u32 = 8;
+
+/// An owned, ABI-stable handle to a plugin's cache backend kind.
+pub type DynCacheBackend =
+    stabby::dynptr!(stabby::boxed::Box<dyn StableCacheBackend + Send + Sync>);
+
+/// A named cache backend kind in a plugin's component bundle: reachable as
+/// `<plugin>.<name>`.
+#[stabby::stabby]
+pub struct NamedBackend {
+    pub name: SString,
+    pub backend: DynCacheBackend,
+}
+
+/// What a cache backend calls back into the host for (since 0.26.0),
+/// `hplugin::cache_backend::BackendContext` across the seam. Same frozen
+/// dispatch as [`StableSourceContext`]: `call` for synchronous lookups (none
+/// yet), `invoke` for the ones that wait (`CONTEXT_MATERIAL`). Replies are a
+/// [`crate::backend_wire`] envelope. Once the instance it was opened for is
+/// closed, every call answers an error.
+#[stabby::stabby]
+pub trait StableBackendContext {
+    extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8>;
+    extern "C" fn invoke<'a>(&'a self, method: u32, req: SVec<u8>) -> DynFuture<'a, SVec<u8>>;
+}
+
+/// `material()`: empty request, the cache credential's `Material` as JSON.
+pub const CONTEXT_MATERIAL: u32 = 1;
+
+/// An owned, ABI-stable handle to the host's backend context, handed into
+/// `open` and owned by the plugin from then on.
+pub type DynBackendContext =
+    stabby::dynptr!(stabby::boxed::Box<dyn StableBackendContext + Send + Sync>);
+
 /// What a cdylib's create entry returns: an optional provider + named drivers +
 /// functions + named hooks + runners, all as owned ABI-stable handles that the
 /// host wraps with [`crate::load_stable`]. A plugin populates only what it
@@ -577,6 +655,8 @@ pub struct PluginComponents {
     pub presenters: SVec<NamedPresenter>,
     /// Credential source kinds the plugin exports (since 0.25.0).
     pub sources: SVec<NamedSource>,
+    /// Remote cache backend kinds the plugin exports (since 0.26.0).
+    pub backends: SVec<NamedBackend>,
     pub meta: SVec<u8>,
 }
 
