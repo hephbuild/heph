@@ -712,7 +712,7 @@ impl Engine {
 
         // Invocation sandboxes a SIGKILLed heph left; a live one holds its
         // `.owner` lock and is skipped.
-        let sandbox_root = self.home.join("sandbox");
+        let sandbox_root = self.home.join(hcore::sandbox_layout::SANDBOX_DIR);
         stats.invoke_sandboxes_removed =
             hcore::blocking::run(move || crate::engine::invoke_sandbox::sweep_all(&sandbox_root))
                 .await;
