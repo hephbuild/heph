@@ -14,7 +14,7 @@ use crate::abi::{
     BACKEND_PUT_FROM_FILE, BACKEND_READ_SMALL, BACKEND_WRITE_SMALL, CONTEXT_MATERIAL,
     DynBackendContext, DynCacheBackend, StableBackendContext, StableCacheBackendDyn,
 };
-use crate::backend_wire::{self, KIND_AUTH, KIND_OTHER, Reply};
+use crate::backend_wire::{self, KIND_AUTH, KIND_OTHER, KIND_SKIP, Reply};
 use crate::seam::panic_text;
 use crate::vtable::dynify;
 use anyhow::Context as _;
@@ -44,6 +44,7 @@ fn failure(kind: u32, error: &[u8], plugin: Option<&str>) -> anyhow::Error {
     let err = plugin_abi::convert::error_from_bytes(error, Stage::Run, plugin, None);
     match kind {
         KIND_AUTH => BackendFailure::auth(err),
+        KIND_SKIP => BackendFailure::skip(err),
         _ => err,
     }
 }
@@ -74,6 +75,7 @@ fn host_reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
         Err(e) => {
             let kind = match BackendFailure::kind_of(&e) {
                 FailureKind::Auth => KIND_AUTH,
+                FailureKind::Skip => KIND_SKIP,
                 FailureKind::Other => KIND_OTHER,
             };
             backend_wire::err(kind, &plugin_abi::convert::callback_error_bytes(&e))

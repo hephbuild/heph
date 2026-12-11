@@ -168,10 +168,17 @@ impl std::error::Error for CacheCredentialSkip {}
 /// Whether `e` is, anywhere in its chain, an operation a credentialed cache
 /// skipped. An `io::Error` built around another error (object_store's
 /// `BufWriter` reports a failed upload that way) hides it from `source()`, so
-/// it is unwrapped by hand, as `is_auth_failure` does.
+/// it is unwrapped by hand, as `is_auth_failure` does. A plugin backend's
+/// failure carries the skip as its kind ([`FailureKind::Skip`]): the skip's
+/// own type does not cross the seam.
+///
+/// [`FailureKind::Skip`]: hplugin::cache_backend::FailureKind::Skip
 pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
+    use hplugin::cache_backend::{BackendFailure, FailureKind};
     fn link(e: &(dyn std::error::Error + 'static)) -> bool {
         e.is::<CacheCredentialSkip>()
+            || e.downcast_ref::<BackendFailure>()
+                .is_some_and(|f| f.kind() == FailureKind::Skip)
             || e.downcast_ref::<std::io::Error>()
                 .and_then(std::io::Error::get_ref)
                 .is_some_and(|inner| {
@@ -384,6 +391,19 @@ impl CacheCredentialCell {
             }),
             expires_at: None,
             acquired_at: SystemTime::now(),
+        }));
+        cell
+    }
+
+    /// An enabled cell whose bearer has lapsed, with nothing to refresh it:
+    /// each operation skips (`LapsedUnderLock`).
+    #[cfg(test)]
+    pub(crate) fn lapsed_for_tests(cache: &str, credential: &Addr) -> Arc<Self> {
+        let cell = Self::enabled_for_tests(cache, credential);
+        *cell.material.write() = Some(Arc::new(Held {
+            fitted: Arc::new(Material::default()),
+            expires_at: Some(1),
+            acquired_at: SystemTime::UNIX_EPOCH,
         }));
         cell
     }

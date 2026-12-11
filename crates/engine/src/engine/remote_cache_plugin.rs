@@ -10,7 +10,7 @@
 use super::cache_backend_registry::RegisteredBackend;
 use super::cache_credential::CacheCredentialCell;
 use anyhow::Context;
-use hplugin::cache_backend::{BackendContext, CacheBackend, OpenRequest};
+use hplugin::cache_backend::{BackendContext, BackendFailure, CacheBackend, OpenRequest};
 use hplugin::credential::Material;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -106,7 +106,12 @@ impl BackendContext for CellContext {
             anyhow::bail!("this cache names no credential");
         };
         // Already checked against the kinds the backend declared it accepts.
-        let material = cell.material_for_op().await?;
+        // A skip crosses typed: its own type does not survive the seam, and
+        // the backend hands the kind back on the op's failure (D33).
+        let material = cell
+            .material_for_op()
+            .await
+            .map_err(|skip| BackendFailure::skip(anyhow::Error::new(skip)))?;
         Ok(Material::clone(&material))
     }
 }

@@ -31,7 +31,7 @@ use hplugin_stabby::abi::{
     DynBackendContext, DynCacheBackend, NamedBackend, StableBackendContextDyn as _,
     StableCacheBackend,
 };
-use hplugin_stabby::backend_wire::{self, KIND_AUTH, KIND_OTHER, Reply};
+use hplugin_stabby::backend_wire::{self, KIND_AUTH, KIND_OTHER, KIND_SKIP, Reply};
 use hplugin_stabby::vtable::dynify;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) fn failure_reply(err: &anyhow::Error) -> SVec<u8> {
     let kind = match BackendFailure::kind_of(err) {
         FailureKind::Auth => KIND_AUTH,
+        FailureKind::Skip => KIND_SKIP,
         FailureKind::Other => KIND_OTHER,
     };
     backend_wire::err(kind, &plugin_abi::convert::error_bytes(err))
@@ -177,10 +178,16 @@ fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<
                 None,
                 None,
             );
+            // The kind's marker under a link of its own: a backend that hands
+            // this error to its store as a `Box<dyn Error>` loses anyhow's
+            // outermost type, and the marker must survive that to come back
+            // on the op's failure (a skip that does not is a breaker count).
             Err(match kind {
                 KIND_AUTH => BackendFailure::auth(err),
+                KIND_SKIP => BackendFailure::skip(err),
                 _ => err,
-            })
+            }
+            .context(format!("the host's answer to {what}")))
         }
         None => anyhow::bail!("the host sent a malformed answer to {what}"),
     }
@@ -462,6 +469,15 @@ mod tests {
                 let m = self.ctx.material().await?;
                 return Ok(m.fields.get("token").map(|t| t.clone().into_bytes()));
             }
+            if key == "boxed-material" {
+                // As a store's credential provider reports it: boxed, which
+                // drops anyhow's outermost type.
+                let m = self.ctx.material().await.map_err(|e| {
+                    let boxed: Box<dyn std::error::Error + Send + Sync> = e.into();
+                    anyhow::Error::from_boxed(boxed).context("signing the request")
+                })?;
+                return Ok(m.fields.get("token").map(|t| t.clone().into_bytes()));
+            }
             if key == "thread" {
                 let t = std::thread::current();
                 return Ok(Some(format!("{:?} {:?}", t.name(), t.id()).into_bytes()));
@@ -508,6 +524,16 @@ mod tests {
                 fields: BTreeMap::from([("token".to_owned(), token.clone())]),
                 ..Material::default()
             })
+        }
+    }
+
+    /// A context whose credential made every operation skip.
+    struct SkipCtx;
+
+    #[async_trait::async_trait]
+    impl BackendContext for SkipCtx {
+        async fn material(&self) -> anyhow::Result<Material> {
+            Err(BackendFailure::skip(anyhow::anyhow!("credential lapsed")))
         }
     }
 
@@ -696,6 +722,16 @@ mod tests {
             let (kind, text) = kind_and_text(&h.read_small("material").await.unwrap_err());
             assert_eq!(kind, FailureKind::Auth, "{text}");
             assert!(text.contains("the token was revoked"), "{text}");
+            // D33: so does the host's skip, both ways, so the host keeps it
+            // out of the breaker.
+            let h = host.open(Arc::new(SkipCtx), open_request()).await;
+            let h = h.unwrap().backend;
+            let (kind, text) = kind_and_text(&h.read_small("material").await.unwrap_err());
+            assert_eq!(kind, FailureKind::Skip, "{text}");
+            assert!(text.contains("credential lapsed"), "{text}");
+            let boxed = h.read_small("boxed-material").await.unwrap_err();
+            let (kind, text) = kind_and_text(&boxed);
+            assert_eq!(kind, FailureKind::Skip, "a boxed skip stays one: {text}");
             let refused = OpenRequest {
                 uri: "mem://refused".to_owned(),
                 ..open_request()

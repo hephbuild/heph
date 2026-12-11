@@ -43,8 +43,9 @@ pub use hproto_gen::heph::plugin::v1 as pb;
 /// `BACKEND_PUT_FROM_FILE`, `BACKEND_READ_SMALL`, `BACKEND_WRITE_SMALL`,
 /// `BACKEND_EXISTS`, `BACKEND_LIST_NAMES`). Requests are serde-JSON of
 /// `hplugin::cache_backend::wire`, small objects cross as raw bytes, and a
-/// failure reply carries a 4-byte kind (0 other, 1 refused credential; an
-/// unknown kind reads as other) before its `plugin.v1.Error`
+/// failure reply carries a 4-byte kind (0 other, 1 refused credential, 2 an
+/// operation the host's credential skipped; an unknown kind reads as other)
+/// before its `plugin.v1.Error`
 /// (`plugin_stabby::backend_wire`).
 ///
 /// 0.25.1 (additive, a patch): `CacheConfig.max_age_local_ms` (4, `uint64`) —

@@ -256,8 +256,11 @@ skipped in silence.
   the host's runtime), and every call errors once its instance is closed.
   Requests are serde-JSON of `hplugin::cache_backend::wire`; replies a
   `backend_wire` envelope: tag 0 and the answer, or tag 1, a 4-byte
-  little-endian failure kind (0 other, 1 refused credential; zero, unknown
-  or missing reads as other) and a `plugin.v1.Error`. A small object
+  little-endian failure kind (0 other, 1 refused credential, 2 an operation
+  the host's credential skipped; zero, unknown or missing reads as other)
+  and a `plugin.v1.Error`. A skip goes out as `CONTEXT_MATERIAL`'s failure
+  and comes back on the op's: the host keeps it out of the cache's breaker
+  by that kind alone. A small object
   crosses as raw bytes: `READ_SMALL`'s answer is a present byte and the
   bytes, `WRITE_SMALL`'s request a 4-byte header length, the JSON header and
   the bytes. A layout change to the component bundle, so `MIN_PLUGIN_ABI`

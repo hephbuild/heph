@@ -5,7 +5,7 @@
 //! - [`OK`]: the answer, serde-JSON for every call but `READ_SMALL`, whose
 //!   body is [`small_reply`]'s: one present byte, then the object's raw bytes.
 //! - [`ERR`]: a 4-byte little-endian failure kind ([`KIND_OTHER`],
-//!   [`KIND_AUTH`]), then an encoded `plugin.v1.Error` (a chain stays a
+//!   [`KIND_AUTH`], [`KIND_SKIP`]), then an encoded `plugin.v1.Error` (a chain stays a
 //!   chain). Zero, an unknown kind, or a body too short to hold one all read
 //!   as [`KIND_OTHER`]: a kind this end does not know is never taken for a
 //!   refused credential.
@@ -27,6 +27,8 @@ pub const ERR: u8 = 1;
 pub const KIND_OTHER: u32 = 0;
 /// The store refused the credential.
 pub const KIND_AUTH: u32 = 1;
+/// The host's credential made the operation skip (`FailureKind::Skip`).
+pub const KIND_SKIP: u32 = 2;
 
 /// An answer, as one seam reply.
 pub fn ok(body: &[u8]) -> SVec<u8> {
@@ -60,7 +62,7 @@ pub fn decode(bytes: &[u8]) -> Option<Reply<'_>> {
         Some((&ERR, body)) => Some(match body.split_first_chunk::<4>() {
             Some((kind, error)) => Reply::Err {
                 kind: match u32::from_le_bytes(*kind) {
-                    KIND_AUTH => KIND_AUTH,
+                    k @ (KIND_AUTH | KIND_SKIP) => k,
                     _ => KIND_OTHER,
                 },
                 error,
@@ -125,6 +127,13 @@ mod tests {
                 error: b"\x08\x01".as_slice()
             })
         );
+        assert_eq!(
+            decode(&err(KIND_SKIP, b"s")),
+            Some(Reply::Err {
+                kind: KIND_SKIP,
+                error: b"s".as_slice()
+            })
+        );
         assert_eq!(decode(&[]), None);
         assert_eq!(decode(&[7, 1, 2]), None);
     }
@@ -133,7 +142,7 @@ mod tests {
     /// credential to this one.
     #[test]
     fn an_unknown_auth_failure_kind_is_a_generic_failure() {
-        for unknown in [2, 7, u32::MAX] {
+        for unknown in [3, 7, u32::MAX] {
             assert_eq!(
                 decode(&err(unknown, b"e")),
                 Some(Reply::Err {

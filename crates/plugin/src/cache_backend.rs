@@ -13,8 +13,10 @@
 //!
 //! A failure the cache should treat as refused credentials carries a
 //! [`BackendFailure`] marker of kind [`FailureKind::Auth`]; anything else is
-//! [`FailureKind::Other`]. The kind is typed end to end, never inferred from an
-//! error's text.
+//! [`FailureKind::Other`]. An operation the host's credential made skip
+//! arrives at the backend as a [`FailureKind::Skip`] failure of
+//! [`BackendContext::material`], and goes back on the op's failure unchanged.
+//! The kind is typed end to end, never inferred from an error's text.
 
 pub mod wire;
 
@@ -146,6 +148,12 @@ pub enum FailureKind {
     /// The store refused the credential: the cache is turned off with the
     /// remedy, not retried.
     Auth,
+    /// The host's credential made this operation skip (it lapsed, or is
+    /// still being worked out): the host's own verdict, sent to the backend
+    /// as the context's `material()` failure and carried back on the op's
+    /// failure untouched. Says nothing about the cache, so it never counts
+    /// against its breaker.
+    Skip,
 }
 
 /// A backend failure typed with its [`FailureKind`]: a wrapper around the
@@ -170,6 +178,12 @@ impl BackendFailure {
     /// `err` typed as a refused credential ([`FailureKind::Auth`]).
     pub fn auth(err: anyhow::Error) -> anyhow::Error {
         anyhow::Error::new(Self::new(FailureKind::Auth, err))
+    }
+
+    /// `err` typed as an operation the host's credential skipped
+    /// ([`FailureKind::Skip`]).
+    pub fn skip(err: anyhow::Error) -> anyhow::Error {
+        anyhow::Error::new(Self::new(FailureKind::Skip, err))
     }
 
     pub fn kind(&self) -> FailureKind {
@@ -198,6 +212,7 @@ impl std::fmt::Display for BackendFailure {
         f.write_str(match self.kind {
             FailureKind::Auth => "authentication failed",
             FailureKind::Other => "cache backend failure",
+            FailureKind::Skip => "skipped by its credential",
         })
     }
 }

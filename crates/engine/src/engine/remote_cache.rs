@@ -3325,6 +3325,121 @@ mod tests {
         );
     }
 
+    /// A plugin backend that signs with the context's material and fails as
+    /// a seam-crossed failure does: the kind and the text, never the type.
+    struct SignsWithContext(Arc<dyn hplugin::cache_backend::BackendContext>);
+
+    impl SignsWithContext {
+        async fn sign(&self) -> anyhow::Result<()> {
+            self.0.material().await.map(drop).map_err(|e| {
+                let kind = BackendFailure::kind_of(&e);
+                BackendFailure::new(kind, anyhow::anyhow!("{e:#}")).into()
+            })
+        }
+    }
+
+    #[async_trait]
+    impl CacheBackend for SignsWithContext {
+        async fn get_to_file(&self, _: &str, _: &Path) -> anyhow::Result<Option<u64>> {
+            self.sign().await.map(|()| None)
+        }
+        async fn put_from_file(&self, _: &str, _: &Path) -> anyhow::Result<()> {
+            self.sign().await
+        }
+        async fn read_small(&self, _: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            self.sign().await.map(|()| None)
+        }
+        async fn write_small(&self, _: &str, _: &[u8]) -> anyhow::Result<()> {
+            self.sign().await
+        }
+        async fn exists(&self, _: &str) -> anyhow::Result<bool> {
+            self.sign().await.map(|()| false)
+        }
+        async fn list_names(&self, _: &str) -> anyhow::Result<Vec<String>> {
+            self.sign().await.map(|()| Vec::new())
+        }
+    }
+
+    struct SignsWithContextFactory;
+
+    #[async_trait]
+    impl hplugin::cache_backend::CacheBackendFactory for SignsWithContextFactory {
+        fn name(&self) -> &str {
+            "signs"
+        }
+        fn declaration(&self) -> hplugin::cache_backend::BackendDecl {
+            hplugin::cache_backend::BackendDecl::default()
+        }
+        async fn open(
+            &self,
+            ctx: Arc<dyn hplugin::cache_backend::BackendContext>,
+            _: hplugin::cache_backend::OpenRequest,
+        ) -> anyhow::Result<hplugin::cache_backend::Opened> {
+            Ok(hplugin::cache_backend::Opened {
+                backend: Arc::new(SignsWithContext(ctx)),
+                remedy: None,
+            })
+        }
+    }
+
+    /// D33 through a plugin backend: a lapsed credential's skips reach the
+    /// backend through its context and come back on its ops' failures as
+    /// their kind alone, as across the seam. More of them than the breaker's
+    /// threshold leave the cache unbroken, unwarned, and counted on the cell.
+    #[tokio::test]
+    async fn a_skip_through_a_plugin_backend_never_trips_the_breaker() {
+        use crate::engine::cache_backend_registry::RegisteredBackend;
+        use crate::engine::cache_credential::{CacheCredentialCell, CacheSkipReason};
+        use crate::engine::remote_cache_plugin::PluginCacheBackend;
+        let home = tempfile::tempdir().expect("home");
+        let credential = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
+        let cell = CacheCredentialCell::lapsed_for_tests("x", &credential);
+        let registered = Arc::new(RegisteredBackend {
+            plugin: "signs".into(),
+            component: "signs".into(),
+            factory: Arc::new(SignsWithContextFactory),
+            decl: hplugin::cache_backend::BackendDecl::default(),
+        });
+        let remedy: Arc<std::sync::OnceLock<String>> = Arc::default();
+        let backend = PluginCacheBackend::new(
+            registered,
+            hplugin::cache_backend::OpenRequest::default(),
+            Some(Arc::clone(&cell)),
+            Arc::clone(&remedy),
+        );
+        let cache = ConfiguredCache::with_credential(
+            RemoteCacheDef {
+                credential: Some(credential),
+                ..def("x", "signs://bucket/x", true, true)
+            },
+            Arc::new(backend),
+            remedy,
+            Some(Arc::clone(&cell)),
+        );
+        // Each op straight at the backend: past the first skip the cell is
+        // not enabled, and the cache's own entry points would skip it
+        // before the backend is asked.
+        let ops = FAILURE_THRESHOLD * 3;
+        for _ in 0..ops {
+            let e = cache.backend.read_small("k").await.expect_err("skipped");
+            cache.note_err("manifest read", &e);
+            let e = cache.backend.put_from_file("k", home.path()).await;
+            cache.note_err("blob upload", &e.expect_err("skipped"));
+        }
+        assert!(!cache.health.auth_failed.load(Ordering::Relaxed));
+        assert_eq!(cache.health.disabled_until_ms.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.health.consecutive_failures.load(Ordering::Relaxed), 0);
+        assert!(
+            !cache.health.warned.load(Ordering::Relaxed),
+            "no warning names a skip as an outage"
+        );
+        assert_eq!(
+            cell.skip_count(CacheSkipReason::LapsedUnderLock),
+            u64::try_from(ops * 2).expect("small"),
+            "every op skipped on the cell"
+        );
+    }
+
     /// A rejected credential cannot heal within a run, so the first one
     /// disables the cache for good: no threshold, no cooldown to wait out, and
     /// a straggling in-flight success does not re-arm it.

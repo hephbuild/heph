@@ -1,7 +1,7 @@
 //! Which failures are a refused credential, typed for the host.
 
 use async_trait::async_trait;
-use hplugin::cache_backend::BackendFailure;
+use hplugin::cache_backend::{BackendFailure, FailureKind};
 use object_store::CredentialProvider;
 use std::sync::Arc;
 
@@ -60,9 +60,36 @@ fn is_auth_link(e: &(dyn std::error::Error + 'static)) -> bool {
         .is_some_and(|inner| is_auth_link(inner))
 }
 
+/// Whether `link`, or any error under it, is the host's
+/// [`FailureKind::Skip`]: the operation's credential made it skip. Unwraps an
+/// `io::Error` by hand, as [`is_auth_link`] does.
+fn is_host_skip(link: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = Some(link);
+    while let Some(e) = cur {
+        if e.downcast_ref::<BackendFailure>()
+            .is_some_and(|f| f.kind() == FailureKind::Skip)
+        {
+            return true;
+        }
+        if let Some(inner) = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            && is_host_skip(inner)
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 /// Type `e` for the host: wrapped in [`BackendFailure::auth`] when the store refused the
-/// credential, unchanged otherwise.
+/// credential, unchanged otherwise. An operation the host's credential skipped
+/// stays a skip, whatever wraps it: it was never the store's verdict.
 pub fn mark(e: anyhow::Error) -> anyhow::Error {
+    if is_host_skip(e.as_ref()) {
+        return e;
+    }
     if is_auth_chain(&e) {
         BackendFailure::auth(e)
     } else {
@@ -129,7 +156,8 @@ pub fn classify_credential_error(
     e: object_store::Error,
     transient: TransientCheck,
 ) -> object_store::Error {
-    if credential_error_is_transient(&e, transient) {
+    // The host's skip is its own verdict, not a refusal: left as it came.
+    if is_host_skip(&e) || credential_error_is_transient(&e, transient) {
         return e;
     }
     match e {
