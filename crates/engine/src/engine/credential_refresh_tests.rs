@@ -294,10 +294,13 @@ async fn each_outcome_emits_its_typed_event() {
             ),
             (FailReason::Cancelled, RefreshFailReason::Cancelled),
             (FailReason::RenderFailed, RefreshFailReason::RenderFailed),
+            (FailReason::WriteFailed, RefreshFailReason::WriteFailed),
+            (FailReason::RefreshTimedOut, RefreshFailReason::TimedOut),
             (
                 FailReason::DeclarationChanged,
                 RefreshFailReason::DeclarationChanged,
             ),
+            (FailReason::Other, RefreshFailReason::Other),
         ]
         .into_iter()
         .map(|(r, want)| (failed(r), vec![RefreshOutcome::Failed { reason: want }])),
@@ -933,7 +936,18 @@ async fn a_lifetime_under_the_margin_refreshes_at_the_floor_and_reports_short_li
 /// the floor: 4 s tokens give at most five runs in a minute.
 #[tokio::test(start_paused = true)]
 async fn attempts_are_never_closer_than_the_floor() {
-    let h = harness();
+    let mut h = harness();
+    // Expiries are whole seconds, and the first attempt comes under a
+    // second after the held token was minted (at a quarter of its life).
+    // From an anchor in the first quarter of a second, the first refresh
+    // mints the held token's expiry again: `still_current`, and past the
+    // held token's usable end the timer waits on the entry's stamp alone,
+    // so the source runs once. Half a second in, the first refresh lands
+    // in the next second whatever the jitter (< life / 20).
+    let anchor = SystemTime::UNIX_EPOCH
+        + Duration::from_secs(unix(SystemTime::now()))
+        + Duration::from_millis(500);
+    h.clock = Clock::fake(anchor).0;
     let life = Duration::from_secs(4);
     let calls = Calls::default();
     let live = h.live(
@@ -950,7 +964,6 @@ async fn attempts_are_never_closer_than_the_floor() {
     tokio::time::sleep(Duration::from_secs(60)).await;
     run.stop();
     let n = calls.lock().len();
-    let mut h = h;
     assert!(
         (4..=5).contains(&n),
         "{n} source runs in 60 s: {:?}",
@@ -958,5 +971,140 @@ async fn attempts_are_never_closer_than_the_floor() {
     );
     for g in gaps(&calls) {
         assert!(g >= Timing::default().floor, "a gap of {g:?}");
+    }
+}
+
+/// R-I16: the timer's abort is lazy, so an attempt can finish after the
+/// run's teardown. Once its hold is closed it is neither counted nor
+/// emitted, and once the run reported `stopped`, nothing else is emitted.
+#[tokio::test]
+async fn nothing_is_counted_or_emitted_after_teardown() {
+    let mut h = harness();
+    let refreshed = || Outcome::Refreshed {
+        from: Origin::Source,
+        old_expires_at: Some(1),
+        new_expires_at: Some(2),
+        written: None,
+    };
+    let live = |h: &Harness, name: &str| {
+        h.live(
+            name,
+            minting(
+                &h.clock,
+                &Calls::default(),
+                name,
+                Duration::from_secs(3600),
+                Duration::ZERO,
+            ),
+            acquired(
+                &h.clock,
+                token(&h.clock, "held", Duration::from_secs(3600)),
+                name,
+                Duration::ZERO,
+            ),
+        )
+    };
+
+    // An attempt that finished after its hold was closed.
+    let closed = live(&h, "closed");
+    let shared = h.shared("closed");
+    let mut t = timed(Arc::clone(&closed));
+    closed.close();
+    assert!(
+        !record(&shared, 0, &mut t, 1, refreshed(), &Timing::default()),
+        "the timer stops timing it"
+    );
+    assert_eq!(outcomes(&h.events()), Vec::<&RefreshOutcome>::new());
+    let counts = shared
+        .tallies
+        .lock()
+        .iter()
+        .map(|t| (t.refreshed, t.failed))
+        .collect::<Vec<_>>();
+    assert_eq!(counts, [(0, 0)], "nothing counted");
+
+    // An attempt that finished after the run reported `stopped`, its hold
+    // not closed yet.
+    let open = live(&h, "open");
+    let run = h.arm(&[&open], Timing::default()).expect("armed");
+    run.stop();
+    let mut t = timed(Arc::clone(&open));
+    record(&run.shared, 0, &mut t, 1, refreshed(), &Timing::default());
+    record(
+        &run.shared,
+        0,
+        &mut t,
+        2,
+        Outcome::Failed {
+            reason: FailReason::SourceExit { code: Some(1) },
+            message: "the vendor CLI says no".to_string(),
+        },
+        &Timing::default(),
+    );
+    let events = h.events();
+    assert!(
+        matches!(
+            outcomes(&events)[..],
+            [RefreshOutcome::Armed { .. }, RefreshOutcome::Stopped { .. }]
+        ),
+        "{events:?}"
+    );
+}
+
+/// A write of the run's files that failed, and a nested refresh past
+/// `R_MAX`, are not the source's answer: neither is remembered against the
+/// entry, and the next attempt is planned at the floor, not left to the
+/// entry's stamp.
+#[tokio::test]
+async fn a_write_failure_or_a_nested_timeout_is_retried_after_the_floor() {
+    let mut h = harness();
+    for (i, reason) in [FailReason::WriteFailed, FailReason::RefreshTimedOut]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("c{i}");
+        let live = h.live(
+            &name,
+            minting(
+                &h.clock,
+                &Calls::default(),
+                &name,
+                Duration::from_secs(3600),
+                Duration::ZERO,
+            ),
+            acquired(
+                &h.clock,
+                token(&h.clock, "held", Duration::from_secs(3600)),
+                &name,
+                Duration::ZERO,
+            ),
+        );
+        let shared = h.shared(&name);
+        let mut t = timed(live);
+        let row = format!("{reason:?}");
+        record(
+            &shared,
+            0,
+            &mut t,
+            1,
+            Outcome::Failed {
+                reason,
+                message: "the disk is full".to_string(),
+            },
+            &Timing::default(),
+        );
+        let events = h.events();
+        let [event] = &events[..] else {
+            panic!("{row}: one event: {events:?}");
+        };
+        assert!(
+            matches!(event.outcome, RefreshOutcome::Failed { .. }),
+            "{row}: {event:?}"
+        );
+        assert_eq!(
+            event.next_attempt_at,
+            Some(unix(h.clock.wall() + Timing::default().floor)),
+            "{row}: retried after the floor"
+        );
     }
 }
