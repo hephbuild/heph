@@ -1562,7 +1562,7 @@ mod tests {
             let home = engine.home.to_path_buf();
             Arc::get_mut(&mut engine)
                 .expect("engine is not shared yet")
-                .remote_caches = crate::engine::RemoteCacheSet::with_backend(
+                .remote_caches = crate::engine::RemoteCacheSet::backend_slot(
                 Arc::new(WedgedRemote { at, meta }),
                 home,
             );

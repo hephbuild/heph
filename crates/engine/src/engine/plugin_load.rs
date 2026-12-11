@@ -152,10 +152,7 @@ fn load_dylib_plugins(
                 presenters,
                 credential_decl,
                 sources,
-                // Loaded (each declaration read and checked to decode), but
-                // nothing dispatches a cache scheme to a plugin yet: the
-                // engine's backend registry is not built.
-                backends: _,
+                backends,
             } = hplugin_stabby::load_stable::load(
                 dylib,
                 &hplugin_abi::convert::CreateConfig::new(
@@ -184,6 +181,9 @@ fn load_dylib_plugins(
                 presenters,
                 credential_decl,
                 sources,
+                // Each behind the host wrapper; dispatched by scheme exactly
+                // as a builtin's.
+                backends,
                 ..Default::default()
             };
             for (_local, drv) in drivers {
