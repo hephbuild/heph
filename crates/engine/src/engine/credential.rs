@@ -36,7 +36,9 @@
 //! useful, not the token.
 
 use crate::engine::Engine;
-use crate::engine::credential_presenter::{PresenterPluginMissing, PresenterRegistry};
+use crate::engine::credential_presenter::{
+    PresenterPluginMissing, PresenterRegistry, RegisteredPresenter,
+};
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
 use crate::engine::request_state::RequestState;
@@ -2367,6 +2369,7 @@ impl Engine {
                 rs,
                 teardown: &mut presented,
                 chain: &under,
+                rewritable: false,
             };
             source_mounts.push(
                 self.present_material(&cred_addr, present, &acquired, &dir, &values, slot)
@@ -2589,6 +2592,7 @@ impl Engine {
                 rs,
                 teardown: &mut teardown,
                 chain: &chain,
+                rewritable: true,
             };
             match self.present_material(&rc.addr, present, acquired, &dir, &values, slot) {
                 Ok(p) => presented.push(p),
@@ -2605,9 +2609,37 @@ impl Engine {
                 }
             }
         }
-        let mounts = finish_presented(&self.presenters, presented, || Ok(root.clone()))
-            .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
-        Ok((mounts, teardown))
+        // Taken out before the merge consumes the rest; collected only when
+        // something qualified, so a run with nothing to rewrite allocates
+        // nothing for it (R-I14).
+        let qualifying: Option<Vec<(String, Option<Qualifying>)>> =
+            presented.iter().any(|p| p.qualifying.is_some()).then(|| {
+                presented
+                    .iter_mut()
+                    .map(|p| (p.mount.addr.format(), p.qualifying.take()))
+                    .collect()
+            });
+        let finished =
+            finish_presented_keeping(&self.presenters, presented, || Ok(root.clone()))
+                .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
+        if let Some(qualifying) = qualifying {
+            let credentials = qualifying
+                .into_iter()
+                .zip(finished.sections)
+                .map(|((credential, qualifying), sections)| KeptCredential {
+                    credential,
+                    sections,
+                    qualifying,
+                })
+                .collect();
+            teardown.files = RunFiles::keep(Kept {
+                credentials,
+                merged: finished.merged,
+                merge_dir: finished.merge_dir,
+            })
+            .map(Arc::new);
+        }
+        Ok((finished.mounts, teardown))
     }
 
     /// Turn material plus a presentation into a mount, writing any files.
@@ -2629,9 +2661,19 @@ impl Engine {
         deferred: &BTreeMap<String, String>,
         slot: HelperSlot<'_>,
     ) -> anyhow::Result<Presented> {
+        let qualify = slot.rewritable;
         let material = &acquired.material;
         let calls = present.calls()?;
         let credential = addr.format();
+        // R-I2: the expiry first. Material with none renders no dummy and
+        // keeps nothing.
+        let dummies = (qualify && material.expiry().is_some())
+            .then(|| crate::engine::credential_presenter::dummy_materials(material));
+        let mut kept: Vec<RenderCall> = Vec::new();
+        let mut first_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        // Files earlier presenters of this presentation wrote, for a kept
+        // call's `earlier`.
+        let mut presented_files: BTreeMap<String, PathBuf> = BTreeMap::new();
 
         // Registered on the consumer's helper socket before anything that
         // might name it, because every helper document's argv points at it.
@@ -2693,7 +2735,33 @@ impl Engine {
                 files: files.clone(),
                 helper: helper.clone(),
             };
-            let out = self.presenter(component)?.present(&req)?;
+            let presenter = self.presenter(component)?;
+            let rendered = presenter.render(&req)?;
+            if let Some(dummies) = &dummies {
+                let q = presenter.qualify(&req, &rendered, dummies);
+                if !q.is_empty() {
+                    let files_dir = presenter.files_dir(dir);
+                    let mut files = Vec::with_capacity(q.files.len());
+                    for name in q.files {
+                        let path = files_dir.join(&name);
+                        if let Some(body) = rendered.files.get(&name) {
+                            first_bytes.push((path.clone(), body.clone()));
+                        }
+                        files.push((name, path));
+                    }
+                    kept.push(RenderCall {
+                        presenter: Arc::clone(presenter),
+                        config: req.config.clone(),
+                        earlier: presented_files.clone(),
+                        files,
+                        sections: q.sections,
+                    });
+                }
+            }
+            let out = presenter.write_rendered(&req, rendered)?;
+            if dummies.is_some() {
+                presented_files.extend(out.files.iter().map(|(n, p)| (n.clone(), p.clone())));
+            }
             for (name, value) in out.env {
                 // Two presenters of one credential must not silently shadow
                 // each other: the same value is no conflict.
@@ -2759,7 +2827,21 @@ impl Engine {
                 .collect(),
             netrc: own_netrc,
         };
-        Ok(Presented { mount, sections })
+        let qualifying = (!kept.is_empty()).then(|| Qualifying {
+            inputs: RenderInputs {
+                package: addr.package.to_string(),
+                dir: dir.to_path_buf(),
+                deferred: deferred.clone(),
+                helper,
+                calls: kept,
+            },
+            written: first_bytes,
+        });
+        Ok(Presented {
+            mount,
+            sections,
+            qualifying,
+        })
     }
 
     /// Drop every credential this process has acquired. `heph auth logout`.
@@ -2844,6 +2926,11 @@ pub(crate) struct HelperSlot<'a> {
     pub(crate) teardown: &'a mut CredentialTeardown,
     /// The chain the material was acquired under, which names its cache cell.
     pub(crate) chain: &'a Chain,
+    /// Whether the presentation is a target's run, whose files are
+    /// rewritten before expiry when they qualify (R-I2). A credential
+    /// command's presentation lives only as long as the command: it keeps
+    /// nothing and renders no dummy.
+    pub(crate) rewritable: bool,
 }
 
 /// The engine, as the helper socket sees it.
@@ -2937,6 +3024,12 @@ impl CredentialTeardown {
         self.files.get_or_insert_with(Arc::default)
     }
 
+    /// The run's rewritable files, when any of its credentials qualified
+    /// (R-I2): what a refresher is armed over. `None` arms nothing (R-I14).
+    pub fn files(&self) -> Option<&Arc<RunFiles>> {
+        self.files.as_ref()
+    }
+
     /// The run's helper socket, bound on first use: a run whose credentials
     /// present no helper opens none.
     fn helper_socket(
@@ -3006,17 +3099,22 @@ pub enum SnapshotReason {
     FilePinned,
 }
 
-/// One credential's part of a run's rewritable files: what re-rendering them
-/// needs (R-D9).
+/// One credential's part of a run's rewritable files (R-D9).
+///
+/// A credential that qualifies (R-I2) keeps its render inputs. One that does
+/// not is here only when it shares a merged document (a netrc, an AWS
+/// config) with one that does, and then keeps only its sections of that
+/// document, which the re-merge needs: never its presentation or its
+/// deferred values.
 #[derive(Default)]
 pub struct CredentialFiles {
     /// The credential's address, as presented.
     pub credential: String,
-    /// The sections it contributed to the consumer's merged documents, by
-    /// presenter component.
+    /// The sections it contributed to the merged documents a rewrite
+    /// re-merges, by presenter component.
     pub sections: Vec<(String, Vec<ConfigSection>)>,
-    /// The files its presentation wrote, by name.
-    pub files: BTreeMap<String, PathBuf>,
+    /// What re-rendering it needs: `None` when it does not qualify.
+    pub(crate) inputs: Option<RenderInputs>,
 }
 
 /// Names only: a section's entries hold material (a netrc password).
@@ -3028,10 +3126,105 @@ impl std::fmt::Debug for CredentialFiles {
                 "sections",
                 &self.sections.iter().map(|(c, _)| c).collect::<Vec<_>>(),
             )
-            .field("files", &self.files.keys().collect::<Vec<_>>())
+            .field("inputs", &self.inputs)
             .finish()
     }
 }
+
+impl CredentialFiles {
+    /// Whether it keeps what re-rendering it needs: it qualified (R-I2).
+    pub fn rewritable(&self) -> bool {
+        self.inputs.is_some()
+    }
+}
+
+/// What re-rendering a qualifying credential needs (R-I2): retained only for
+/// a credential with a file whose bytes move with its material.
+pub(crate) struct RenderInputs {
+    /// The declaring package, as the presenters were handed it.
+    package: String,
+    /// The credential's presentation directory.
+    dir: PathBuf,
+    /// The deferred values its declaration names, as resolved at
+    /// presentation: a rewrite resolves nothing.
+    deferred: BTreeMap<String, String>,
+    helper: Option<HelperCall>,
+    /// Only the calls something of which qualifies, in presentation order.
+    calls: Vec<RenderCall>,
+}
+
+/// Names only: deferred values and the helper's token are not secrets, but
+/// nothing here needs them shown either.
+impl std::fmt::Debug for RenderInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderInputs")
+            .field("dir", &self.dir)
+            .field(
+                "calls",
+                &self
+                    .calls
+                    .iter()
+                    .map(|c| c.presenter.component())
+                    .collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// One presenter call of a qualifying credential, kept to re-render it.
+pub(crate) struct RenderCall {
+    presenter: Arc<RegisteredPresenter>,
+    config: serde_json::Value,
+    /// The files earlier calls of the same presentation wrote, name → path:
+    /// with the new material's own files, its `PresentRequest::files`.
+    earlier: BTreeMap<String, PathBuf>,
+    /// Its qualifying files, name → path.
+    files: Vec<(String, PathBuf)>,
+    /// Whether its sections of a merged document qualify.
+    sections: bool,
+}
+
+/// One merged document a rewrite re-merges: a presenter's merge of every
+/// contributing credential's sections, written into the consumer's
+/// directory.
+struct MergedDoc {
+    presenter: Arc<RegisteredPresenter>,
+    dir: PathBuf,
+    /// Indices into [`RunFilesState::credentials`], in the order the first
+    /// merge took them.
+    contributors: Vec<usize>,
+    /// Every file the merge wrote, name → path.
+    files: Vec<(String, PathBuf)>,
+}
+
+/// A re-render a rewrite refused to write: the presenter failed, or no
+/// longer rendered a file it rendered at first. The old files stay
+/// (R-D3, `failed{render_failed}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderFailed {
+    /// The credential's address.
+    pub credential: String,
+    /// The presenter component that failed.
+    pub presenter: String,
+    /// The file it failed for, when it is one.
+    pub file: Option<String>,
+}
+
+impl std::fmt::Display for RenderFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rewrite credential {} through `{}`",
+            self.credential, self.presenter
+        )?;
+        if let Some(file) = &self.file {
+            write!(f, ": it no longer renders `{file}`")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RenderFailed {}
 
 /// What a [`RunFiles`] write did.
 #[derive(Debug, PartialEq, Eq)]
@@ -3067,6 +3260,11 @@ struct RunFilesState {
     /// Set by teardown; nothing is written after.
     closed: bool,
     credentials: Vec<CredentialFiles>,
+    merged: Vec<MergedDoc>,
+    /// Every rewritable file's bytes as they are on disk: a rewrite writes
+    /// only a file whose bytes it changes (R-I2), and a file whose write
+    /// failed keeps its old bytes here, so the next rewrite tries it again.
+    on_disk: BTreeMap<PathBuf, Vec<u8>>,
     /// Files a rename was refused for: never rewritten again.
     pinned: std::collections::BTreeSet<PathBuf>,
     /// Called between a file's write and its rename.
@@ -3082,7 +3280,8 @@ impl std::fmt::Debug for RunFiles {
         let state = self.state.lock();
         f.debug_struct("RunFiles")
             .field("closed", &state.closed)
-            .field("credentials", &state.credentials.len())
+            .field("credentials", &state.credentials)
+            .field("files", &state.on_disk.keys().collect::<Vec<_>>())
             .field("pinned", &state.pinned)
             .finish()
     }
@@ -3123,39 +3322,251 @@ impl RunFiles {
     where
         F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>,
     {
-        use crate::engine::credential_store::{Replaced, replace_private_file_with};
         let mut state = self.state.lock();
         if state.closed {
             return Ok(FilesWritten::Closed);
         }
-        let mut files = update(&mut state.credentials)?;
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut replaced = Vec::with_capacity(files.len());
-        let mut snapshot_only = Vec::new();
-        for (path, body) in files {
-            if state.pinned.contains(&path) {
+        let files = update(&mut state.credentials)?;
+        state.replace_all(files)
+    }
+
+    /// Every credential that keeps its render inputs (R-I2), with its index
+    /// for [`rerender`](Self::rerender): what a refresher is armed for.
+    pub fn rewritable(&self) -> Vec<(usize, String)> {
+        self.state
+            .lock()
+            .credentials
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.rewritable())
+            .map(|(i, c)| (i, c.credential.clone()))
+            .collect()
+    }
+
+    /// [`rerender_blocking`](Self::rerender_blocking) on the blocking pool.
+    /// Like [`write`](Self::write), dropping the future does not stop a
+    /// rewrite already started.
+    pub async fn rerender(
+        self: &Arc<Self>,
+        index: usize,
+        material: Material,
+    ) -> anyhow::Result<FilesWritten> {
+        let this = Arc::clone(self);
+        hcore::blocking::run(move || this.rerender_blocking(index, &material)).await
+    }
+
+    /// Re-render credential `index` with `material` and rewrite whatever of
+    /// it changed, all under the run's file mutex (R-D9, R-I4): its
+    /// qualifying files, and every merged document its qualifying sections
+    /// are part of, re-merged from the sections every contributor keeps.
+    ///
+    /// Everything is rendered before anything is written, so a presenter
+    /// that fails (or no longer renders a file) writes nothing and the old
+    /// files stay ([`RenderFailed`], R-D3). A file whose bytes did not
+    /// change is not touched (R-I2). Changed environment values and shims
+    /// are ignored: a running process's environment is fixed (R-E1).
+    pub fn rerender_blocking(
+        &self,
+        index: usize,
+        material: &Material,
+    ) -> anyhow::Result<FilesWritten> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Ok(FilesWritten::Closed);
+        }
+        let state = &mut *state;
+        let cred = state
+            .credentials
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("no rewritable credential at {index}"))?;
+        let Some(inputs) = &cred.inputs else {
+            anyhow::bail!("credential {} keeps nothing to re-render", cred.credential);
+        };
+        let failed = |presenter: &RegisteredPresenter, file: Option<&str>| RenderFailed {
+            credential: cred.credential.clone(),
+            presenter: presenter.component().to_string(),
+            file: file.map(str::to_string),
+        };
+
+        let mut writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let mut sections: Vec<(String, Vec<ConfigSection>)> = Vec::new();
+        for call in &inputs.calls {
+            let mut files = material.files.clone();
+            files.extend(call.earlier.iter().map(|(n, p)| (n.clone(), p.clone())));
+            let req = PresentRequest {
+                credential: cred.credential.clone(),
+                package: inputs.package.clone(),
+                material: material.clone(),
+                config: call.config.clone(),
+                deferred: inputs.deferred.clone(),
+                dir: inputs.dir.clone(),
+                files,
+                helper: inputs.helper.clone(),
+            };
+            let mut rendered = call
+                .presenter
+                .render(&req)
+                .map_err(|e| e.context(failed(&call.presenter, None)))?;
+            for (name, path) in &call.files {
+                let body = rendered
+                    .files
+                    .remove(name)
+                    .ok_or_else(|| anyhow::Error::new(failed(&call.presenter, Some(name))))?;
+                if state.on_disk.get(path) != Some(&body) {
+                    writes.push((path.clone(), body));
+                }
+            }
+            if call.sections {
+                sections.push((call.presenter.component().to_string(), rendered.sections));
+            }
+        }
+
+        // Re-merge each document whose sections from this credential moved,
+        // from every contributor's kept sections and this one's new ones.
+        sections.retain(|(component, new)| {
+            cred.sections
+                .iter()
+                .find(|(c, _)| c == component)
+                .is_none_or(|(_, old)| old != new)
+        });
+        for doc in &state.merged {
+            let component = doc.presenter.component();
+            let Some((_, new)) = sections.iter().find(|(c, _)| c == component) else {
+                continue;
+            };
+            if !doc.contributors.contains(&index) {
                 continue;
             }
-            #[cfg(test)]
-            let hook = state.before_rename.clone();
-            let outcome = replace_private_file_with(&path, &body, |_p| {
-                #[cfg(test)]
-                if let Some(hook) = &hook {
-                    return hook(_p);
-                }
-                Ok(())
-            })?;
-            match outcome {
-                Replaced::Written => replaced.push(path),
-                Replaced::Pinned => {
-                    snapshot_only.push((path.clone(), SnapshotReason::FilePinned));
-                    state.pinned.insert(path);
+            let parts = doc
+                .contributors
+                .iter()
+                .filter_map(|&i| {
+                    let c = state.credentials.get(i)?;
+                    let sections = if i == index {
+                        new.clone()
+                    } else {
+                        c.sections
+                            .iter()
+                            .find(|(s, _)| s == component)
+                            .map(|(_, s)| s.clone())
+                            .unwrap_or_default()
+                    };
+                    Some(MergePart {
+                        credential: c.credential.clone(),
+                        sections,
+                    })
+                })
+                .collect();
+            let mut merged = doc
+                .presenter
+                .merge_render(&MergeRequest {
+                    dir: doc.dir.clone(),
+                    parts,
+                })
+                .map_err(|e| e.context(failed(&doc.presenter, None)))?;
+            for (name, path) in &doc.files {
+                let body = merged
+                    .files
+                    .remove(name)
+                    .ok_or_else(|| anyhow::Error::new(failed(&doc.presenter, Some(name))))?;
+                if state.on_disk.get(path) != Some(&body) {
+                    writes.push((path.clone(), body));
                 }
             }
         }
-        Ok(FilesWritten::Written {
-            replaced,
-            snapshot_only,
+
+        // Rendered whole: keep the new sections, then write.
+        if let Some(cred) = state.credentials.get_mut(index) {
+            for (component, new) in sections {
+                match cred.sections.iter_mut().find(|(c, _)| *c == component) {
+                    Some((_, kept)) => *kept = new,
+                    None => cred.sections.push((component, new)),
+                }
+            }
+        }
+        state.replace_all(writes)
+    }
+
+    /// Keep what rewriting a run's qualifying files needs (R-I2, R-D9), from
+    /// one consumer's presentation: each credential's qualifying calls,
+    /// the sections and the merges. `None` when nothing qualifies, so a run
+    /// that has nothing to rewrite keeps nothing (R-I14).
+    fn keep(presented: Kept) -> Option<Self> {
+        let Kept {
+            mut credentials,
+            merged,
+            merge_dir,
+        } = presented;
+        // A merged document is rewritten when some contributor's sections
+        // of it qualify; then every contributor's sections of it are kept.
+        let qualifies = |i: usize, component: &str| {
+            credentials
+                .get(i)
+                .and_then(|c| c.qualifying.as_ref())
+                .is_some_and(|q| {
+                    q.inputs
+                        .calls
+                        .iter()
+                        .any(|c| c.sections && c.presenter.component() == component)
+                })
+        };
+        let merged: Vec<_> = merged
+            .into_iter()
+            .filter(|m| m.contributors.iter().any(|&i| qualifies(i, &m.component)))
+            .collect();
+        if merged.is_empty() && credentials.iter().all(|c| c.qualifying.is_none()) {
+            return None;
+        }
+        let mut state = RunFilesState::default();
+        let mut index = vec![None; credentials.len()];
+        for (i, c) in credentials.iter_mut().enumerate() {
+            let contributes = merged.iter().any(|m| m.contributors.contains(&i));
+            if c.qualifying.is_none() && !contributes {
+                continue;
+            }
+            let mut sections = std::mem::take(&mut c.sections);
+            sections.retain(|(component, _)| {
+                merged
+                    .iter()
+                    .any(|m| m.component == *component && m.contributors.contains(&i))
+            });
+            let inputs = c.qualifying.take().map(|q| {
+                state.on_disk.extend(q.written);
+                q.inputs
+            });
+            if let Some(slot) = index.get_mut(i) {
+                *slot = Some(state.credentials.len());
+            }
+            state.credentials.push(CredentialFiles {
+                credential: std::mem::take(&mut c.credential),
+                sections,
+                inputs,
+            });
+        }
+        let dir = merge_dir.unwrap_or_default();
+        for m in merged {
+            let files = m
+                .files
+                .into_iter()
+                .map(|(name, body)| {
+                    let path = dir.join(&name);
+                    state.on_disk.insert(path.clone(), body);
+                    (name, path)
+                })
+                .collect();
+            state.merged.push(MergedDoc {
+                presenter: m.presenter,
+                dir: dir.clone(),
+                contributors: m
+                    .contributors
+                    .iter()
+                    .filter_map(|&i| index.get(i).copied().flatten())
+                    .collect(),
+                files,
+            });
+        }
+        Some(Self {
+            state: parking_lot::Mutex::new(state),
         })
     }
 
@@ -3168,6 +3579,103 @@ impl RunFiles {
     ) {
         self.state.lock().before_rename = Some(Arc::new(hook));
     }
+
+    /// Every file a rewrite may replace.
+    #[cfg(test)]
+    pub(crate) fn kept_files(&self) -> Vec<PathBuf> {
+        self.state.lock().on_disk.keys().cloned().collect()
+    }
+
+    /// Each kept credential: its address, whether it keeps its render
+    /// inputs, and the components whose sections it keeps.
+    #[cfg(test)]
+    pub(crate) fn kept_credentials(&self) -> Vec<(String, bool, Vec<String>)> {
+        self.state
+            .lock()
+            .credentials
+            .iter()
+            .map(|c| {
+                (
+                    c.credential.clone(),
+                    c.rewritable(),
+                    c.sections.iter().map(|(s, _)| s.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl RunFilesState {
+    /// Replace each of `files` in path order (R-E2), skipping a pinned
+    /// one, and record the bytes of each written. A file a rename refused
+    /// with `EBUSY` is reported once and pinned.
+    fn replace_all(&mut self, mut files: Vec<(PathBuf, Vec<u8>)>) -> anyhow::Result<FilesWritten> {
+        use crate::engine::credential_store::{Replaced, replace_private_file_with};
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut replaced = Vec::with_capacity(files.len());
+        let mut snapshot_only = Vec::new();
+        for (path, body) in files {
+            if self.pinned.contains(&path) {
+                continue;
+            }
+            #[cfg(test)]
+            let hook = self.before_rename.clone();
+            let outcome = replace_private_file_with(&path, &body, |_p| {
+                #[cfg(test)]
+                if let Some(hook) = &hook {
+                    return hook(_p);
+                }
+                Ok(())
+            })?;
+            match outcome {
+                Replaced::Written => {
+                    if let Some(kept) = self.on_disk.get_mut(&path) {
+                        *kept = body;
+                    }
+                    replaced.push(path);
+                }
+                Replaced::Pinned => {
+                    snapshot_only.push((path.clone(), SnapshotReason::FilePinned));
+                    self.pinned.insert(path);
+                }
+            }
+        }
+        Ok(FilesWritten::Written {
+            replaced,
+            snapshot_only,
+        })
+    }
+}
+
+/// One consumer's presentation, as [`RunFiles::keep`] takes it.
+struct Kept {
+    credentials: Vec<KeptCredential>,
+    merged: Vec<MergedOut>,
+    /// Where the merges wrote, when anything merged.
+    merge_dir: Option<PathBuf>,
+}
+
+/// One credential of a [`Kept`].
+struct KeptCredential {
+    credential: String,
+    sections: Vec<(String, Vec<ConfigSection>)>,
+    qualifying: Option<Qualifying>,
+}
+
+/// A qualifying credential's render inputs, and its qualifying files' bytes
+/// as first written.
+pub(crate) struct Qualifying {
+    inputs: RenderInputs,
+    written: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// One merge [`finish_presented`] ran: the presenter, the contributing
+/// credentials (indices into what it was handed), and the files it wrote.
+struct MergedOut {
+    component: String,
+    presenter: Arc<RegisteredPresenter>,
+    contributors: Vec<usize>,
+    files: BTreeMap<String, Vec<u8>>,
 }
 
 /// A source's own `env`, rendered for this workspace. Its command, its login
@@ -3185,6 +3693,20 @@ pub(crate) fn source_env(
 pub(crate) struct Presented {
     pub(crate) mount: CredentialMount,
     sections: Vec<(String, Vec<ConfigSection>)>,
+    /// What re-rendering it needs, when it qualifies (R-I2). Only a
+    /// target's presentation asks.
+    qualifying: Option<Qualifying>,
+}
+
+/// What [`finish_presented`] did: the mounts, and what a rewrite of the
+/// run's files needs from the merge.
+struct Finished {
+    mounts: Vec<CredentialMount>,
+    /// Each credential's sections, in the order it was handed them.
+    sections: Vec<Vec<(String, Vec<ConfigSection>)>>,
+    merged: Vec<MergedOut>,
+    /// Where the merges wrote, when anything merged.
+    merge_dir: Option<PathBuf>,
 }
 
 /// A presenter call, as a message names it: the template presenter is the
@@ -3215,6 +3737,16 @@ fn finish_presented(
     presented: Vec<Presented>,
     dir: impl FnOnce() -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<Vec<CredentialMount>> {
+    Ok(finish_presented_keeping(presenters, presented, dir)?.mounts)
+}
+
+/// [`finish_presented`], also returning each credential's sections and each
+/// merge's presenter, contributors and bytes: what [`RunFiles::keep`] needs.
+fn finish_presented_keeping(
+    presenters: &PresenterRegistry,
+    presented: Vec<Presented>,
+    dir: impl FnOnce() -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Finished> {
     // In the order the consumer's credentials first rendered for them.
     let mut components: Vec<&str> = Vec::new();
     for (component, _) in presented.iter().flat_map(|p| &p.sections) {
@@ -3223,11 +3755,17 @@ fn finish_presented(
         }
     }
     if components.is_empty() {
-        return Ok(presented.into_iter().map(|p| p.mount).collect());
+        let (mounts, sections) = presented.into_iter().map(|p| (p.mount, p.sections)).unzip();
+        return Ok(Finished {
+            mounts,
+            sections,
+            merged: Vec::new(),
+            merge_dir: None,
+        });
     }
     let dir = dir()?;
-    let mut merged: Vec<(String, Vec<usize>, BTreeMap<String, String>)> =
-        Vec::with_capacity(components.len());
+    let mut merged: Vec<MergedOut> = Vec::with_capacity(components.len());
+    let mut merged_env: Vec<BTreeMap<String, String>> = Vec::with_capacity(components.len());
     for component in components {
         let mut contributors = Vec::new();
         let mut parts = Vec::new();
@@ -3242,19 +3780,28 @@ fn finish_presented(
                 }
             }
         }
-        let env = presenters.get(component)?.merge(&MergeRequest {
+        let presenter = presenters.get(component)?;
+        let out = presenter.merge_and_write(&MergeRequest {
             dir: dir.clone(),
             parts,
         })?;
-        merged.push((component.to_string(), contributors, env));
+        merged_env.push(out.env);
+        merged.push(MergedOut {
+            component: component.to_string(),
+            presenter: Arc::clone(presenter),
+            contributors,
+            files: out.files,
+        });
     }
-    let mut mounts: Vec<CredentialMount> = presented.into_iter().map(|p| p.mount).collect();
-    for (component, contributors, env) in merged {
-        for i in contributors {
+    let (mut mounts, sections): (Vec<CredentialMount>, Vec<_>) =
+        presented.into_iter().map(|p| (p.mount, p.sections)).unzip();
+    for (doc, env) in merged.iter().zip(&merged_env) {
+        let component = &doc.component;
+        for &i in &doc.contributors {
             let Some(mount) = mounts.get_mut(i) else {
                 continue;
             };
-            for (k, v) in &env {
+            for (k, v) in env {
                 if let Some(existing) = mount.env.get(k)
                     && existing != v
                 {
@@ -3269,7 +3816,12 @@ fn finish_presented(
             }
         }
     }
-    Ok(mounts)
+    Ok(Finished {
+        mounts,
+        sections,
+        merged,
+        merge_dir: Some(dir),
+    })
 }
 
 /// The host variables an acquire subprocess is handed, and nothing else.
@@ -4132,6 +4684,7 @@ mod tests {
                     )],
                 }],
             )],
+            qualifying: None,
         }
     }
 
@@ -4154,6 +4707,7 @@ mod tests {
                 netrc: None,
             },
             sections: vec![],
+            qualifying: None,
         };
         let mounts = finish(
             vec![
@@ -4266,6 +4820,7 @@ mod tests {
                 .map(|mount| Presented {
                     mount,
                     sections: vec![],
+                    qualifying: None,
                 })
                 .collect(),
             || anyhow::bail!("must not be asked"),
@@ -4300,6 +4855,7 @@ mod tests {
                     })
                     .collect(),
             )],
+            qualifying: None,
         }
     }
 
@@ -4542,3 +5098,7 @@ mod kinds_tests;
 #[cfg(test)]
 #[path = "credential_files_tests.rs"]
 mod files_tests;
+
+#[cfg(test)]
+#[path = "credential_rewrite_tests.rs"]
+mod rewrite_tests;

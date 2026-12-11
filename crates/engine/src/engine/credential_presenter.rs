@@ -17,8 +17,9 @@
 use crate::engine::credential_store::write_private_file;
 use anyhow::Context as _;
 use hplugin::credential::{
-    AcceptedField, CredentialPresenter, MergeRequest, Merged, PresentRequest, PresenterDecl,
-    Rendered, RespondRequest, check_declaration, check_merged, check_rendered, guarded,
+    AcceptedField, CredentialPresenter, Material, MergeRequest, Merged, PresentRequest,
+    PresenterDecl, Rendered, RespondRequest, check_declaration, check_merged, check_rendered,
+    guarded,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -114,6 +115,52 @@ pub struct PresentedCall {
     pub sections: Vec<hplugin::credential::ConfigSection>,
 }
 
+/// What of one presenter call is rewritten when its material is refreshed
+/// (R-I2): what [`RegisteredPresenter::qualify`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Qualified {
+    /// The files, by name, whose bytes depend on the material.
+    pub files: std::collections::BTreeSet<String>,
+    /// Whether its sections of the consumer's merged documents do.
+    pub sections: bool,
+}
+
+impl Qualified {
+    /// Nothing of the call moves with its material.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && !self.sections
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Dummy renders [`RegisteredPresenter::qualify`] ran on this thread.
+    pub(crate) static DUMMY_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The two dummy materials qualification renders with (R-I2): the same
+/// field names, files and kind as `material`, each field value replaced by a
+/// marker distinct per field and per dummy, and two distinct expiries. Only
+/// for material that has an expiry: the caller checks that first.
+pub fn dummy_materials(material: &Material) -> [Material; 2] {
+    let dummy = |which: char, expires_at: Option<u64>| Material {
+        fields: material
+            .fields
+            .keys()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), format!("hephprobe{which}{i}")))
+            .collect(),
+        files: material.files.clone(),
+        expires_at,
+        env_digest: None,
+    };
+    let at = material.expires_at;
+    [
+        dummy('a', at),
+        dummy('b', at.map(|t| t.checked_add(3600).unwrap_or(t / 2))),
+    ]
+}
+
 impl RegisteredPresenter {
     /// `<plugin>.<local>`.
     pub fn component(&self) -> &str {
@@ -131,24 +178,48 @@ impl RegisteredPresenter {
         guarded(&self.component, || self.presenter.requires(config))
     }
 
-    /// Render one credential's presentation and write it: guarded `present`,
-    /// then [`check_rendered`], then files at `0600` under `req.dir` (or the
-    /// declared `subdir`), then shims into [`SHIM_DIR`] calling back
-    /// `req.helper`. Nothing is written when the check refuses.
-    pub fn present(&self, req: &PresentRequest) -> anyhow::Result<PresentedCall> {
+    /// Render one credential's presentation without writing anything:
+    /// guarded `present`, then [`check_rendered`] (D25, R-D3). No IO, so a
+    /// rewrite can call it under the run's file mutex, and qualification can
+    /// call it with dummy material.
+    pub fn render(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let component = self.component.as_str();
         let rendered: Rendered = guarded(component, || self.presenter.present(req))?;
         check_rendered(component, &self.decl, &rendered)?;
+        Ok(rendered)
+    }
 
+    /// The directory this presenter's files land in under a credential's
+    /// presentation directory `dir`: `dir` itself, or the declared `subdir`.
+    pub fn files_dir(&self, dir: &Path) -> PathBuf {
+        match &self.decl.subdir {
+            Some(sub) => dir.join(sub),
+            None => dir.to_path_buf(),
+        }
+    }
+
+    /// Render one credential's presentation and write it:
+    /// [`render`](Self::render), then [`write_rendered`](Self::write_rendered).
+    pub fn present(&self, req: &PresentRequest) -> anyhow::Result<PresentedCall> {
+        let rendered = self.render(req)?;
+        self.write_rendered(req, rendered)
+    }
+
+    /// Write what [`render`](Self::render) returned for `req`: files at
+    /// `0600` under `req.dir` (or the declared `subdir`), then shims into
+    /// [`SHIM_DIR`] calling back `req.helper`.
+    pub fn write_rendered(
+        &self,
+        req: &PresentRequest,
+        rendered: Rendered,
+    ) -> anyhow::Result<PresentedCall> {
+        let component = self.component.as_str();
         let mut out = PresentedCall {
             env: rendered.env,
             sections: rendered.sections,
             ..PresentedCall::default()
         };
-        let files_dir = match &self.decl.subdir {
-            Some(sub) => req.dir.join(sub),
-            None => req.dir.clone(),
-        };
+        let files_dir = self.files_dir(&req.dir);
         for (name, body) in &rendered.files {
             let path = files_dir.join(name);
             write_private_file(&path, body).with_context(|| {
@@ -189,14 +260,64 @@ impl RegisteredPresenter {
     /// [`check_merged`], then the files at `0600`. Returns the environment
     /// every contributing credential carries.
     pub fn merge(&self, req: &MergeRequest) -> anyhow::Result<BTreeMap<String, String>> {
+        Ok(self.merge_and_write(req)?.env)
+    }
+
+    /// [`merge`](Self::merge), returning the merged files' bytes as well as
+    /// the environment: what a rewrite compares the next merge against.
+    pub fn merge_and_write(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let component = self.component.as_str();
-        let merged: Merged = guarded(component, || self.presenter.merge(req))?;
-        check_merged(component, &self.decl, &merged)?;
+        let merged = self.merge_render(req)?;
         for (name, body) in &merged.files {
             write_private_file(&req.dir.join(name), body)
                 .with_context(|| format!("write `{name}`, merged by `{component}`"))?;
         }
-        Ok(merged.env)
+        Ok(merged)
+    }
+
+    /// Merge without writing: guarded `merge`, then [`check_merged`]. No IO.
+    pub fn merge_render(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+        let component = self.component.as_str();
+        let merged: Merged = guarded(component, || self.presenter.merge(req))?;
+        check_merged(component, &self.decl, &merged)?;
+        Ok(merged)
+    }
+
+    /// Which of one call's outputs move with its material (R-I2): `req`
+    /// rendered again with each of `dummies` in place of its material. A
+    /// file qualifies when its bytes differ between the two, the sections
+    /// when they differ. A dummy render that fails qualifies everything the
+    /// real render (`rendered`) produced. No IO.
+    pub fn qualify(
+        &self,
+        req: &PresentRequest,
+        rendered: &Rendered,
+        dummies: &[Material; 2],
+    ) -> Qualified {
+        let render_with = |m: &Material| {
+            #[cfg(test)]
+            DUMMY_RENDERS.with(|n| n.set(n.get() + 1));
+            self.render(&PresentRequest {
+                material: m.clone(),
+                ..req.clone()
+            })
+        };
+        let [a, b] = dummies;
+        match (render_with(a), render_with(b)) {
+            (Ok(a), Ok(b)) => Qualified {
+                files: rendered
+                    .files
+                    .keys()
+                    .filter(|name| a.files.get(*name) != b.files.get(*name))
+                    .cloned()
+                    .collect(),
+                sections: !rendered.sections.is_empty() && a.sections != b.sections,
+            },
+            _ => Qualified {
+                files: rendered.files.keys().cloned().collect(),
+                sections: !rendered.sections.is_empty(),
+            },
+        }
     }
 
     /// Answer one helper request: guarded `respond`, refused up front for a
