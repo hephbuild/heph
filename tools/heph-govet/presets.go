@@ -1,100 +1,34 @@
 package main
 
-// This file encodes golangci-lint's built-in exclusion presets — the `EXCxxxx`
-// default-exclude patterns a user opts into via `linters.exclusions.presets`.
+// This file encodes golangci-lint v2's built-in exclusion presets — the `EXCxxxx`
+// default-exclude rules a user opts into via `linters.exclusions.presets`.
 //
-// Each pattern is a (linters, text-regex) exclude rule tagged with the preset
-// group it belongs to. golangci-lint v2 folded gosimple/stylecheck into
-// `staticcheck`, so honnef patterns are scoped to `staticcheck` here (matching
-// [`nolintLinterName`]). Patterns scoped to linters heph-govet does not run
-// (errcheck, gosec, revive, golint, gocritic) are kept for fidelity but are
-// inert — those findings never appear, so the rule simply never matches.
-//
-// Preset names mirror golangci-lint: "comments", "common-false-positives",
-// "legacy", "std-error-handling".
+// It is a transcription of golangci-lint v2.16.0's
+// pkg/result/processors/exclusion_presets.go: the same ids, the same preset
+// groups, the same linters and the same text regexes, matched against the same
+// analyzer-prefixed message form (see matchText). v2 regrouped and rewrote
+// several of v1's patterns — the staticcheck comment rule is a list of check
+// codes, not v1's golint message text — so a v1 transcription suppresses
+// different findings. Rules scoped to linters heph-govet does not run (errcheck,
+// gosec, revive) are kept for fidelity but are inert: those findings never
+// appear, so the rule never matches.
 
 // presetPattern is one built-in default-exclude entry.
 type presetPattern struct {
 	id      string   // golangci EXC id, for reference
 	preset  string   // the preset group this belongs to
-	linters []string // golangci linter names it is scoped to (v2 names)
+	linters []string // golangci linter names it is scoped to
 	text    string   // message regex it matches
 }
 
-// presetPatterns is golangci-lint's default exclude list. The `text` regexes and
-// linter scoping are taken from golangci-lint's documented defaults; the honnef
-// ones are re-scoped to the v2 `staticcheck` name.
+// presetPatterns is golangci-lint v2's exclusion preset table.
 var presetPatterns = []presetPattern{
-	// --- std-error-handling: unchecked errors on common stdlib calls ---
-	{
-		id:      "EXC0001",
-		preset:  "std-error-handling",
-		linters: []string{"errcheck"},
-		text:    `Error return value of .((os\.)?std(out|err)\..*|.*Close|.*Flush|os\.Remove(All)?|.*print(f|ln)?|os\.(Un)?Setenv). is not checked`,
-	},
-
-	// --- legacy: the original golangci default excludes ---
-	{
-		id:      "EXC0002",
-		preset:  "legacy",
-		linters: []string{"golint"},
-		text:    `(comment on exported (method|function|type|const)|should have( a package)? comment|comment should be of the form)`,
-	},
-	{
-		id:      "EXC0003",
-		preset:  "legacy",
-		linters: []string{"golint"},
-		text:    `func name will be used as test\.Test.* by other packages, and that stutters; consider calling this`,
-	},
-	{
-		id:      "EXC0004",
-		preset:  "legacy",
-		linters: []string{"govet"},
-		text:    `(possible misuse of unsafe\.Pointer|should have signature)`,
-	},
-	{
-		id:      "EXC0005",
-		preset:  "legacy",
-		linters: []string{"staticcheck"},
-		text:    `ineffective break statement\. Did you mean to break out of the outer loop`,
-	},
-	{
-		id:      "EXC0006",
-		preset:  "legacy",
-		linters: []string{"gosec"},
-		text:    `Use of unsafe calls should be audited`,
-	},
-	{
-		id:      "EXC0007",
-		preset:  "legacy",
-		linters: []string{"gosec"},
-		text:    `Subprocess launch(ed with variable|ing should be audited)`,
-	},
-	{
-		id:      "EXC0008",
-		preset:  "legacy",
-		linters: []string{"gosec"},
-		text:    `(G104|G307)`,
-	},
-	{
-		id:      "EXC0009",
-		preset:  "legacy",
-		linters: []string{"gosec"},
-		text:    `(Expect directory permissions to be 0750 or less|Expect file permissions to be 0600 or less)`,
-	},
-	{
-		id:      "EXC0010",
-		preset:  "legacy",
-		linters: []string{"gosec"},
-		text:    `Potential file inclusion via variable`,
-	},
-
-	// --- comments: exported/package comment style rules ---
+	// --- comments ---
 	{
 		id:      "EXC0011",
 		preset:  "comments",
 		linters: []string{"staticcheck"},
-		text:    `(comment on exported (method|function|type|const)|should have( a package)? comment|comment should be of the form)`,
+		text:    `(ST1000|ST1020|ST1021|ST1022)`,
 	},
 	{
 		id:      "EXC0012",
@@ -121,12 +55,59 @@ var presetPatterns = []presetPattern{
 		text:    `should have a package comment`,
 	},
 
+	// --- std-error-handling ---
+	{
+		id:      "EXC0001",
+		preset:  "std-error-handling",
+		linters: []string{"errcheck"},
+		text: `(?i)Error return value of .((os\.)?std(out|err)\..*|.*Close` +
+			`|.*Flush|os\.Remove(All)?|.*print(f|ln)?|os\.(Un)?Setenv). is not checked`,
+	},
+
 	// --- common-false-positives ---
 	{
-		id:      "EXC0016",
+		id:      "EXC0006",
 		preset:  "common-false-positives",
-		linters: []string{"gocritic"},
-		text:    `(commentFormatting|exitAfterDefer|ifElseChain)`,
+		linters: []string{"gosec"},
+		text:    `G103: Use of unsafe calls should be audited`,
+	},
+	{
+		id:      "EXC0007",
+		preset:  "common-false-positives",
+		linters: []string{"gosec"},
+		text:    `G204: Subprocess launched with variable`,
+	},
+	{
+		id:      "EXC0010",
+		preset:  "common-false-positives",
+		linters: []string{"gosec"},
+		text:    `G304: Potential file inclusion via variable`,
+	},
+
+	// --- legacy ---
+	{
+		id:      "EXC0004",
+		preset:  "legacy",
+		linters: []string{"govet"},
+		text:    `(possible misuse of unsafe.Pointer|should have signature)`,
+	},
+	{
+		id:      "EXC0005",
+		preset:  "legacy",
+		linters: []string{"staticcheck"},
+		text:    `SA4011`,
+	},
+	{
+		id:      "EXC0008",
+		preset:  "legacy",
+		linters: []string{"gosec"},
+		text:    `G104`,
+	},
+	{
+		id:      "EXC0009",
+		preset:  "legacy",
+		linters: []string{"gosec"},
+		text:    `(G301|G302|G307): Expect (directory permissions to be 0750|file permissions to be 0600) or less`,
 	},
 }
 

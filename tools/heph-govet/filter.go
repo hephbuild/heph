@@ -1,10 +1,14 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -27,12 +31,18 @@ type suppressor struct {
 	// them is dropped.
 	paths       []*regexp.Regexp
 	pathsExcept []*regexp.Regexp
+	// base is the directory path regexes are relative to (see relPath).
+	base string
+	// matchesPaths is whether any path condition exists (`paths`,
+	// `paths-except`, a rule's `path`/`path-except`): without one, a finding's
+	// relative path is never computed.
+	matchesPaths bool
 	// generated is "lax" (default), "strict", or "disable".
 	generated string
-	// mu guards the two lazily-filled caches below. unitchecker runs the
-	// selected analyzers concurrently, and every one of them reports through
-	// this single shared suppressor (see withFilter), so both maps are read and
-	// written from several goroutines at once.
+	// mu guards the lazily-filled caches below. unitchecker runs the selected
+	// analyzers concurrently, and every one of them reports through this single
+	// shared suppressor (see withFilter), so the maps are read and written from
+	// several goroutines at once.
 	//
 	// Unsynchronized, this is not a subtle corruption: Go aborts the process
 	// with "fatal error: concurrent map writes", which is unrecoverable and
@@ -40,11 +50,12 @@ type suppressor struct {
 	// default analyzer set was small — widening it to `go vet`'s full suite
 	// made two analyzers report at the same instant often enough to hit it.
 	mu sync.Mutex
-	// nolint is the lazily-scanned per-file directive index: file -> line ->
-	// set of golangci linter names ("*" = all linters).
-	nolint map[string]map[int]map[string]bool
+	// nolint is the lazily-parsed per-file directive index (see nolintRanges).
+	nolint map[string][]nolintRange
 	// genCache memoizes the per-file generated-detection result.
 	genCache map[string]bool
+	// lines memoizes the files a `source` rule had to read, split into lines.
+	lines map[string][]string
 }
 
 type excludeRule struct {
@@ -52,21 +63,27 @@ type excludeRule struct {
 	path       *regexp.Regexp  // nil → any path
 	pathExcept *regexp.Regexp  // non-nil → rule skipped when the path matches
 	text       *regexp.Regexp  // nil → any message
+	source     *regexp.Regexp  // nil → any source line
 }
 
 func newSuppressor(cfg golangciConfig) (*suppressor, error) {
 	ex := cfg.Linters.Exclusions
 	s := &suppressor{
-		nolint:    map[string]map[int]map[string]bool{},
+		nolint:    map[string][]nolintRange{},
 		genCache:  map[string]bool{},
+		lines:     map[string][]string{},
+		base:      cfg.baseDir,
 		generated: normalizeGenerated(ex.Generated),
 	}
 
 	// Explicit rules first, then the expansion of any enabled presets.
 	for i, r := range ex.Rules {
-		er, err := compileExcludeRule(r.Linters, r.Path, r.PathExcept, r.Text)
+		if err := validateRule(r); err != nil {
+			return nil, fmt.Errorf("linters.exclusions.rules[%d]: %w", i, err)
+		}
+		er, err := compileExcludeRule(r.Linters, r.Path, r.PathExcept, r.Text, r.Source)
 		if err != nil {
-			return nil, fmt.Errorf("exclusions.rules[%d]: %w", i, err)
+			return nil, fmt.Errorf("linters.exclusions.rules[%d]: %w", i, err)
 		}
 		s.excludes = append(s.excludes, er)
 	}
@@ -79,16 +96,20 @@ func newSuppressor(cfg golangciConfig) (*suppressor, error) {
 	for i, p := range ex.Paths {
 		re, err := regexp.Compile(p)
 		if err != nil {
-			return nil, fmt.Errorf("exclusions.paths[%d]: %w", i, err)
+			return nil, fmt.Errorf("linters.exclusions.paths[%d]: %w", i, err)
 		}
 		s.paths = append(s.paths, re)
 	}
 	for i, p := range ex.PathsExcept {
 		re, err := regexp.Compile(p)
 		if err != nil {
-			return nil, fmt.Errorf("exclusions.paths-except[%d]: %w", i, err)
+			return nil, fmt.Errorf("linters.exclusions.paths-except[%d]: %w", i, err)
 		}
 		s.pathsExcept = append(s.pathsExcept, re)
+	}
+	s.matchesPaths = len(s.paths) > 0 || len(s.pathsExcept) > 0
+	for _, er := range s.excludes {
+		s.matchesPaths = s.matchesPaths || er.path != nil || er.pathExcept != nil
 	}
 	return s, nil
 }
@@ -104,13 +125,38 @@ func normalizeGenerated(v string) string {
 	}
 }
 
+// minRuleConditions is golangci's excludeRuleMinConditionsCount.
+const minRuleConditions = 2
+
+// validateRule is golangci's `BaseRule.Validate` for an `exclusions.rules`
+// entry (presets are golangci's own and not validated): `path` and
+// `path-except` are exclusive, and a rule needs at least two conditions, the
+// path filter counting as one. A rule with only `linters: [govet]` would
+// otherwise drop every govet finding in the module — golangci refuses it, so
+// a config written against heph-govet must not come to rely on it.
+func validateRule(r excludeRuleYAML) error {
+	if r.Path != "" && r.PathExcept != "" {
+		return fmt.Errorf("path and path-except should not be set at the same time")
+	}
+	n := 0
+	for _, set := range []bool{len(r.Linters) > 0, r.Path != "" || r.PathExcept != "", r.Text != "", r.Source != ""} {
+		if set {
+			n++
+		}
+	}
+	if n < minRuleConditions {
+		return fmt.Errorf("at least %d of (text, source, path[-except], linters) should be set", minRuleConditions)
+	}
+	return nil
+}
+
 // compileExcludeRule builds an excludeRule from its raw config strings.
-func compileExcludeRule(linters []string, path, pathExcept, text string) (excludeRule, error) {
+func compileExcludeRule(linters []string, path, pathExcept, text, source string) (excludeRule, error) {
 	var er excludeRule
 	if len(linters) > 0 {
 		er.linters = map[string]bool{}
 		for _, l := range linters {
-			er.linters[nolintLinterName(l)] = true
+			er.linters[l] = true
 		}
 	}
 	if path != "" {
@@ -134,6 +180,13 @@ func compileExcludeRule(linters []string, path, pathExcept, text string) (exclud
 		}
 		er.text = re
 	}
+	if source != "" {
+		re, err := regexp.Compile(source)
+		if err != nil {
+			return er, fmt.Errorf("source: %w", err)
+		}
+		er.source = re
+	}
 	return er, nil
 }
 
@@ -146,7 +199,7 @@ func expandPresets(presets []string) ([]excludeRule, error) {
 	enabled := map[string]bool{}
 	for _, p := range presets {
 		if !knownPresets[p] {
-			return nil, fmt.Errorf("exclusions.presets: unknown preset %q "+
+			return nil, fmt.Errorf("linters.exclusions.presets: unknown preset %q "+
 				"(known: comments, common-false-positives, legacy, std-error-handling)", p)
 		}
 		enabled[p] = true
@@ -156,7 +209,7 @@ func expandPresets(presets []string) ([]excludeRule, error) {
 		if !enabled[pp.preset] {
 			continue
 		}
-		er, err := compileExcludeRule(pp.linters, "", "", pp.text)
+		er, err := compileExcludeRule(pp.linters, "", "", pp.text, "")
 		if err != nil {
 			return nil, fmt.Errorf("preset %s (%s): %w", pp.preset, pp.id, err)
 		}
@@ -172,15 +225,19 @@ func (s *suppressor) suppressed(linter, file string, line int, msg string) bool 
 	if s.generated != "disable" && s.isGenerated(file) {
 		return true
 	}
+	var rel string
+	if s.matchesPaths {
+		rel = relPath(s.base, file)
+	}
 	for _, re := range s.paths {
-		if re.MatchString(file) {
+		if re.MatchString(rel) {
 			return true
 		}
 	}
 	if len(s.pathsExcept) > 0 {
 		matched := false
 		for _, re := range s.pathsExcept {
-			if re.MatchString(file) {
+			if re.MatchString(rel) {
 				matched = true
 				break
 			}
@@ -194,58 +251,137 @@ func (s *suppressor) suppressed(linter, file string, line int, msg string) bool 
 		if len(er.linters) > 0 && !er.linters[linter] {
 			continue
 		}
-		if er.path != nil && !er.path.MatchString(file) {
+		if er.path != nil && !er.path.MatchString(rel) {
 			continue
 		}
-		if er.pathExcept != nil && er.pathExcept.MatchString(file) {
+		if er.pathExcept != nil && er.pathExcept.MatchString(rel) {
 			continue
 		}
 		if er.text != nil && !er.text.MatchString(msg) {
 			continue
+		}
+		// The only condition that reads the file, so last, as golangci does.
+		if er.source != nil {
+			src, ok := s.sourceLine(file, line)
+			if !ok || !er.source.MatchString(src) {
+				continue
+			}
 		}
 		return true
 	}
 	return s.nolintCovers(linter, file, line)
 }
 
-func (s *suppressor) nolintCovers(linter, file string, line int) bool {
-	s.mu.Lock()
-	byLine, ok := s.nolint[file]
-	if !ok {
-		// Held across the scan on purpose: the miss happens once per file, and
-		// serializing it means concurrent reporters on the same file wait for
-		// one scan rather than each running their own.
-		byLine = scanNolint(file)
-		s.nolint[file] = byLine
+// relPath is the form every exclusion path regex matches `file` in: relative to
+// base, the config file's directory, as golangci's default
+// `run.relative-path-mode: cfg` makes it. So `path: ^internal/` anchors at the
+// module root, not at wherever heph staged the sources. With no base, or a path
+// that cannot be made relative, the path is matched as reported.
+//
+// A file that lands outside base (`../…`) may only be reached through a
+// symlink on one side (macOS's /var → /private/var): it is retried with both
+// base and the file's directory resolved, the file itself need not exist. Only
+// a result that then lands inside base replaces the first one.
+func relPath(base, file string) string {
+	if base == "" {
+		return file
 	}
-	s.mu.Unlock()
-	set, ok := byLine[line]
-	if !ok {
-		return false
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		return file
 	}
-	return set["*"] || set[linter]
+	rel, err := filepath.Rel(base, abs)
+	if err != nil {
+		return file
+	}
+	if escapesBase(rel) {
+		if resolved, ok := relResolved(base, abs); ok {
+			rel = resolved
+		}
+	}
+	return filepath.ToSlash(rel)
 }
 
-// strictGeneratedRe is the Go convention for a generated-file marker
-// (https://go.dev/s/generatedcode): a line comment of exactly this form.
-var strictGeneratedRe = regexp.MustCompile(`^//\s*Code generated .* DO NOT EDIT\.$`)
+// escapesBase reports whether a filepath.Rel result climbs out of its base.
+func escapesBase(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
 
-// laxGeneratedMarkers are the case-insensitive header substrings golangci-lint's
-// "lax" mode also treats as marking a generated file.
+// relResolved is filepath.Rel(base, abs) with symlinks resolved in base and in
+// abs's directory; ok is false when either cannot be resolved or the result
+// still climbs out of base.
+func relResolved(base, abs string) (string, bool) {
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		return "", false
+	}
+	realDir, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(realBase, filepath.Join(realDir, filepath.Base(abs)))
+	if err != nil || escapesBase(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+// sourceLine is line `line` (1-based) of `file`, as golangci's
+// fsutils.LineCache.GetLine has it: line 0 means line 1, the file is split on
+// "\n" (so a trailing newline makes one more, empty, line), and `\r` is trimmed
+// from both ends. ok is false when the file cannot be read or has no such line;
+// golangci's source rule then does not match, so neither does heph-govet's,
+// even for a pattern that matches "". A file is read once, on the first
+// `source` rule that gets to it.
+func (s *suppressor) sourceLine(file string, line int) (string, bool) {
+	s.mu.Lock()
+	lines, ok := s.lines[file]
+	if !ok {
+		if data, err := os.ReadFile(file); err == nil {
+			lines = strings.Split(string(data), "\n")
+		}
+		s.lines[file] = lines
+	}
+	s.mu.Unlock()
+	if line == 0 {
+		line = 1
+	}
+	if line < 1 || line > len(lines) {
+		return "", false
+	}
+	return strings.Trim(lines[line-1], "\r"), true
+}
+
+func (s *suppressor) nolintCovers(linter, file string, line int) bool {
+	s.mu.Lock()
+	ranges, ok := s.nolint[file]
+	if !ok {
+		// Held across the parse on purpose: the miss happens once per file, and
+		// serializing it means concurrent reporters on the same file wait for
+		// one parse rather than each running their own.
+		ranges = nolintRanges(file)
+		s.nolint[file] = ranges
+	}
+	s.mu.Unlock()
+	for _, r := range ranges {
+		if r.covers(linter, line) {
+			return true
+		}
+	}
+	return false
+}
+
+// laxGeneratedMarkers are the case-insensitive substrings golangci-lint's "lax"
+// mode looks for in a file's header comments (GeneratedFileMatcher).
 var laxGeneratedMarkers = []string{
-	"autogenerated by",
-	"automatically generated",
 	"code generated",
 	"do not edit",
-	"@generated",
-	"generated by",
-	"generated file",
-	"this file was generated",
+	"autogenerated file",
+	"* generated by: swagger codegen ",
 }
 
 // isGenerated reports whether `file` is a generated file under the configured
-// mode, memoized per file. "strict" honors only the Go-convention marker; "lax"
-// (the default) also accepts the looser header substrings golangci uses.
+// mode, memoized per file (see detectGenerated).
 func (s *suppressor) isGenerated(file string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -257,112 +393,142 @@ func (s *suppressor) isGenerated(file string) bool {
 	return g
 }
 
-// generatedScanLines bounds how far into a file we look for a generated marker.
-// Generators put it in the header, but not always above the `package` clause
-// (some tools emit `package foo` first, then the `// Code generated … DO NOT
-// EDIT` comment). golangci scans the file, not just the pre-package lines, so we
-// scan a generous prefix rather than stopping at `package` — while capping the
-// work on large hand-written files that will never carry a marker.
-const generatedScanLines = 200
-
-// detectGenerated scans a file's leading lines for a generated-file marker. The
-// marker may sit above or just below the `package` clause, so the scan does not
-// stop at `package`. "strict" honors only the Go-convention `// Code generated
-// … DO NOT EDIT.` line; "lax" also accepts golangci's looser comment substrings.
+// detectGenerated reports whether `file` is generated, as golangci-lint's
+// GeneratedFileMatcher decides it: the file is parsed up to its package clause,
+// comments included. That covers the header and the comments between the
+// package clause and the next token, so a generator that writes `package foo`
+// first and its marker just below still counts; a marker further down does not.
+//
+//   - "strict" is the Go convention (https://go.dev/s/generatedcode), as
+//     ast.IsGenerated has it: `// Code generated … DO NOT EDIT.` above `package`;
+//   - "lax" is any of laxGeneratedMarkers in those comments' text.
+//
+// golangci's lax markers are deliberately few. A wider set ("generated by",
+// "automatically generated") reads a hand-written header such as "tokens
+// generated by the auth server" as a marker, and drops every finding in the
+// file.
+//
+// A file that does not parse (an assembly file) is not generated.
 func detectGenerated(file, mode string) bool {
-	f, err := os.Open(file)
+	f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.PackageClauseOnly|parser.ParseComments)
 	if err != nil {
 		return false
 	}
-	defer f.Close()
-
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for line := 0; line < generatedScanLines && sc.Scan(); line++ {
-		trimmed := strings.TrimSpace(sc.Text())
-		if strictGeneratedRe.MatchString(trimmed) {
-			return true
-		}
-		if mode == "lax" && strings.HasPrefix(trimmed, "//") {
-			lower := strings.ToLower(trimmed)
-			for _, m := range laxGeneratedMarkers {
-				if strings.Contains(lower, m) {
-					return true
-				}
+	if mode == "strict" {
+		return ast.IsGenerated(f)
+	}
+	for _, c := range f.Comments {
+		text := strings.ToLower(c.Text())
+		for _, m := range laxGeneratedMarkers {
+			if strings.Contains(text, m) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
-// nolintRe matches a `//nolint` directive comment. The `\b` after `nolint` is
-// load-bearing: without it, `//nolintlint`, `//nolinter`, etc. would match the
-// `nolint` prefix with an empty linter group and be treated as a bare
-// `//nolint` — silently suppressing *every* linter on that line. The boundary
-// requires `nolint` to be followed by `:`, whitespace, or end-of-comment, as
-// golangci-lint does.
-var nolintRe = regexp.MustCompile(`//\s*nolint\b(:\s*([\w,\s-]+))?`)
-
-// scanNolint indexes a file's `//nolint[:l1,l2]` directives by the lines they
-// cover. A trailing directive covers its own line; a directive on its own line
-// also covers the next line (golangci's leading-comment form). A missing or
-// unreadable file yields an empty index.
-func scanNolint(file string) map[int]map[string]bool {
-	out := map[int]map[string]bool{}
-	f, err := os.Open(file)
-	if err != nil {
-		return out
-	}
-	defer f.Close()
-
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	lineNo := 0
-	for sc.Scan() {
-		lineNo++
-		text := sc.Text()
-		m := nolintRe.FindStringSubmatch(text)
-		if m == nil {
-			continue
-		}
-		set := map[string]bool{}
-		names := strings.TrimSpace(m[2])
-		if names == "" {
-			set["*"] = true
-		} else {
-			for _, n := range strings.Split(names, ",") {
-				n = strings.TrimSpace(n)
-				switch {
-				case n == "":
-					// skip empty entries (e.g. trailing comma)
-				case n == "all":
-					// golangci's `//nolint:all` is the wildcard — same as bare
-					// `//nolint`, it suppresses every linter on the line.
-					set["*"] = true
-				default:
-					set[n] = true
-				}
-			}
-		}
-		addNolint(out, lineNo, set)
-		// Own-line directive (only the comment on the line) also covers the
-		// following line.
-		if strings.HasPrefix(strings.TrimSpace(text), "//") {
-			addNolint(out, lineNo+1, set)
-		}
-	}
-	return out
+// nolintRange is the lines one `//nolint` directive covers, and for which
+// linters.
+type nolintRange struct {
+	from, to int
+	// col is the column of the directive's comment group: a node starting on
+	// the line below at this column extends the range (see nolintRanges).
+	col int
+	// linters are the lowercased names listed; nil means every linter.
+	linters map[string]bool
 }
 
-func addNolint(out map[int]map[string]bool, line int, set map[string]bool) {
-	dst, ok := out[line]
-	if !ok {
-		dst = map[string]bool{}
-		out[line] = dst
+func (r nolintRange) covers(linter string, line int) bool {
+	return line >= r.from && line <= r.to && (r.linters == nil || r.linters[linter])
+}
+
+// nolintPrefixRe is golangci's test for a directive, applied to a comment's
+// text after its leading slashes and spaces: `nolint` followed by a space, a
+// colon or nothing. So `//nolintlint` and `//nolinter:x` are not directives,
+// and neither is `nolint` anywhere but at the start of a comment.
+var nolintPrefixRe = regexp.MustCompile(`^nolint( |:|$)`)
+
+// parseNolint reads one comment as golangci's nolint filter does
+// (extractInlineRangeFromComment). ok is false when it is not a directive.
+// linters is nil for every linter: a bare `//nolint`, anything not followed by
+// a colon (`//nolint // reason`), and any list naming `all`. A list ends at a
+// second `//`, so `//nolint:govet // reason` names govet. Names are lowercased;
+// one heph-govet does not run is kept as written and simply never matches.
+func parseNolint(comment string) (linters map[string]bool, ok bool) {
+	text := strings.TrimLeft(comment, "/ ")
+	if !nolintPrefixRe.MatchString(text) {
+		return nil, false
 	}
-	for k := range set {
-		dst[k] = true
+	if strings.HasPrefix(text, "nolint:all") || !strings.HasPrefix(text, "nolint:") {
+		return nil, true
 	}
+	text, _, _ = strings.Cut(text, "//")
+	linters = map[string]bool{}
+	for _, item := range strings.Split(strings.TrimPrefix(text, "nolint:"), ",") {
+		name := strings.ToLower(strings.TrimSpace(item))
+		if name == "all" {
+			return nil, true
+		}
+		linters[name] = true
+	}
+	return linters, true
+}
+
+// nolintRanges is every range the `//nolint` directives in `file` cover, as
+// golangci's nolint filter computes them: a directive covers the lines of its
+// comment group, and when an AST node starts on the line just below the group,
+// at the group's column, the whole node as well. So a directive
+//
+//   - trailing a statement covers that line;
+//   - above a statement, a declaration or a `func` covers all of it, body
+//     included;
+//   - above the `package` clause covers the file.
+//
+// A file that does not parse, cannot be read, or is not Go (an assembly file)
+// has none: golangci reads directives from the AST only, and drops a partial
+// one, so a syntax error anywhere in the file voids every directive in it.
+func nolintRanges(file string) []nolintRange {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, file, nil, parser.ParseComments)
+	if err != nil {
+		return nil
+	}
+	var direct []nolintRange
+	for _, g := range f.Comments {
+		for _, c := range g.List {
+			linters, ok := parseNolint(c.Text)
+			if !ok {
+				continue
+			}
+			start := fset.Position(g.Pos())
+			direct = append(direct, nolintRange{
+				from:    start.Line,
+				to:      fset.Position(g.End()).Line,
+				col:     start.Column,
+				linters: linters,
+			})
+		}
+	}
+	if len(direct) == 0 {
+		return nil
+	}
+	out := slices.Clone(direct)
+	ast.Inspect(f, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		start := fset.Position(n.Pos())
+		for _, r := range direct {
+			if r.to == start.Line-1 && r.col == start.Column {
+				r.to = max(r.to, fset.Position(n.End()).Line)
+				out = append(out, r)
+				break
+			}
+		}
+		return true
+	})
+	return out
 }
 
 // wrapAnalyzers returns the selected analyzers with their emission filtered by
@@ -409,7 +575,7 @@ func withFilter(a *analysis.Analyzer, linter string, s *suppressor) *analysis.An
 	w.Run = func(pass *analysis.Pass) (any, error) {
 		shim := *pass
 		shim.Report = func(d analysis.Diagnostic) {
-			pos := pass.Fset.Position(d.Pos)
+			pos := filePosition(pass.Fset, d.Pos)
 			if s.suppressed(linter, pos.Filename, pos.Line, matchText(linter, a.Name, d.Message)) {
 				return
 			}
@@ -420,15 +586,34 @@ func withFilter(a *analysis.Analyzer, linter string, s *suppressor) *analysis.An
 	return &w
 }
 
-// matchText renders the message form that `exclusions.rules[].text` (and preset
-// patterns) are matched against, mirroring golangci-lint. golangci prefixes
-// honnef (staticcheck) messages with the check code — `SA1019: <message>` — and
-// matches text rules against that form, so a golangci config's rule like
-// `text: "SA1019: nrn.ResourceSite is deprecated"` works verbatim here. go vet
-// messages are matched unprefixed, as golangci does.
-func matchText(linter, analyzerName, message string) string {
-	if linter == "staticcheck" {
-		return analyzerName + ": " + message
+// filePosition is the position every filter judges a finding at, as
+// golangci's goanalysis computes it (GetFilePositionFor): adjusted by `//line`
+// directives, unless they point outside Go — a parser generated from
+// `parser.y` — in which case it is the real .go file's. Without this, a
+// goyacc file's findings were judged at `parser.y`: neither its generated
+// header nor its `//nolint` directives were ever read, since no `.y` file
+// parses as Go.
+//
+// golangci then drops every finding whose file, so computed, is not a .go
+// file (its InvalidIssue processor) — an asmdecl finding in a `.s` file, for
+// one. heph-govet does not, and still reports it.
+func filePosition(fset *token.FileSet, p token.Pos) token.Position {
+	pos := fset.PositionFor(p, true)
+	if filepath.Ext(pos.Filename) != ".go" {
+		return fset.PositionFor(p, false)
 	}
-	return message
+	return pos
+}
+
+// matchText renders the message form that `exclusions.rules[].text` (and preset
+// patterns) are matched against, mirroring golangci-lint's goanalysis runner: a
+// diagnostic from an analyzer not named like its linter is prefixed with the
+// analyzer's name. That is every honnef check (`SA1019: <message>`) and every
+// govet pass (`shadow: declaration of "err" shadows …`), so a golangci rule like
+// `text: 'shadow: declaration of "(err|ctx)"'` works verbatim here.
+func matchText(linter, analyzerName, message string) string {
+	if analyzerName == linter {
+		return message
+	}
+	return analyzerName + ": " + message
 }

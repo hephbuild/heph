@@ -3,18 +3,31 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"gopkg.in/yaml.v3"
 )
 
 // golangciConfig is the subset of `.golangci.yml` (schema version 2) this driver
-// understands: linter selection, per-linter `settings`, exclusions, and the
-// `formatters` block. `run:`/`output:`/`severity:`/`issues:` and
-// `exclusions.rules[].source` are not parsed — see the package doc.
+// understands: linter selection, per-linter `settings`, exclusions, the
+// `formatters` block, and `run.relative-path-mode` (checked, see
+// checkRelativePathMode). `output:`/`severity:`/`issues:` and the rest of
+// `run:` are not parsed — see the package doc.
 type golangciConfig struct {
+	// baseDir is the directory holding the config file, which exclusion paths
+	// are relative to (golangci's default `run.relative-path-mode: cfg`). Empty
+	// when no config was given: paths then match as the analyzer reports them.
+	baseDir string
+
 	Version string `yaml:"version"`
+	Run     struct {
+		RelativePathMode string `yaml:"relative-path-mode"`
+	} `yaml:"run"`
 	Linters struct {
 		// "standard" (default), "all", "none", or "fast". Only standard/all/none
 		// are meaningful here; "fast" is treated as "standard".
@@ -29,7 +42,8 @@ type golangciConfig struct {
 
 // exclusionsConfig mirrors golangci-lint v2's `linters.exclusions`: generated-
 // file handling, built-in exclusion presets, per-rule scoping, and whole-file
-// path filters. `rules[].source` matching is the only sub-feature not parsed.
+// path filters. Every path regex matches the file's path relative to the config
+// file's directory, as golangci's default `run.relative-path-mode: cfg` does.
 type exclusionsConfig struct {
 	// "lax" (default), "strict", or "disable" — how generated files are
 	// detected and excluded. Empty is treated as "lax", matching golangci.
@@ -45,21 +59,23 @@ type exclusionsConfig struct {
 }
 
 // excludeRuleYAML is one `exclusions.rules` entry. All present conditions are
-// AND-ed; `path-except` negates (the rule does not apply to matching paths).
+// AND-ed; `path-except` negates (the rule does not apply to matching paths), and
+// `source` matches the text of the line the finding is on.
 type excludeRuleYAML struct {
 	Linters    []string `yaml:"linters"`
 	Path       string   `yaml:"path"`
 	PathExcept string   `yaml:"path-except"`
 	Text       string   `yaml:"text"`
+	Source     string   `yaml:"source"`
 }
 
 // linterSettings is `linters.settings` — per-linter configuration for the
-// families this driver ships.
+// linters this driver ships. golangci v2 has no `gosimple` or `stylecheck`
+// settings: their checks and knobs live under `staticcheck` (refuseV1 refuses
+// the v1 names).
 type linterSettings struct {
 	Govet       govetSettings  `yaml:"govet"`
 	Staticcheck honnefSettings `yaml:"staticcheck"`
-	Gosimple    honnefSettings `yaml:"gosimple"`
-	Stylecheck  honnefSettings `yaml:"stylecheck"`
 }
 
 // govetSettings mirrors golangci-lint's `linters.settings.govet`: which vet
@@ -74,10 +90,10 @@ type govetSettings struct {
 	Settings map[string]map[string]any `yaml:"settings"`
 }
 
-// honnefSettings mirrors golangci-lint's `linters.settings.{staticcheck,
-// gosimple,stylecheck}`. `checks` selects which checks in the family run
-// (patterns: "all", "SA1000", "-ST1003", globs like "SA1*"); the remaining
-// fields feed honnef's config (consumed by stylecheck's ST1001/ST1003/ST1013).
+// honnefSettings mirrors golangci-lint v2's `linters.settings.staticcheck`.
+// `checks` selects which honnef checks run (patterns: "all", "SA1000",
+// "-ST1003", globs like "SA1*"); the remaining fields feed honnef's config
+// (consumed by the ST checks ST1001/ST1003/ST1013).
 type honnefSettings struct {
 	Checks                  []string `yaml:"checks"`
 	Initialisms             []string `yaml:"initialisms"`
@@ -100,7 +116,8 @@ type formattersConfig struct {
 	} `yaml:"exclusions"`
 	Settings struct {
 		Gofmt struct {
-			Simplify     bool `yaml:"simplify"`
+			// Simplify is gofmt's -s. Unset means true, golangci's default.
+			Simplify     *bool `yaml:"simplify"`
 			RewriteRules []struct {
 				Pattern     string `yaml:"pattern"`
 				Replacement string `yaml:"replacement"`
@@ -123,6 +140,13 @@ func loadConfig(path string) (golangciConfig, error) {
 	if path == "" {
 		return cfg, nil
 	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return cfg, fmt.Errorf("resolve %s: %w", path, err)
+	}
+	// Set before the parse (which leaves unexported fields alone), so a missing
+	// file — the zero config — still has it.
+	cfg.baseDir = filepath.Dir(abs)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -130,15 +154,146 @@ func loadConfig(path string) (golangciConfig, error) {
 		}
 		return cfg, fmt.Errorf("read %s: %w", path, err)
 	}
+	// Before the struct parse: a v1 config can fail it on a v1-shaped value,
+	// and that error would say nothing about the config being v1.
+	if err := refuseV1(data); err != nil {
+		return cfg, fmt.Errorf("%s: %w", path, err)
+	}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if err := checkRelativePathMode(cfg.Run.RelativePathMode); err != nil {
+		return cfg, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
 }
 
+// checkRelativePathMode accepts the `run.relative-path-mode` values whose base
+// heph-govet uses: the config file's directory. That is golangci's default
+// ("" and "cfg"), and "gomod" too: heph stages the `.golangci.yml` heph-govet
+// reads from the module root, next to go.mod, so the go.mod's directory is the
+// config's. "gitroot" and "wd" name a directory heph-govet does not know (the
+// sandbox has no repository, and its working directory is not the user's), so
+// a config using them is refused rather than matched against the wrong base.
+func checkRelativePathMode(mode string) error {
+	switch mode {
+	case "", "cfg", "gomod":
+		return nil
+	default:
+		return fmt.Errorf("run.relative-path-mode: %q is not supported: heph-govet matches "+
+			"exclusion paths relative to the config file's directory (\"cfg\", or \"gomod\": "+
+			"the config sits next to go.mod)", mode)
+	}
+}
+
+// v1Keys are golangci-lint v1 config keys that v2 moved or removed (none of
+// them is in v2's config structs). heph-govet reads only v2's, so a v1 config
+// parses as an empty one: every setting and exclusion in it would be dropped
+// without a word, and the module linted with the defaults.
+//
+// `linters.settings.gosimple` / `.stylecheck` are v2-shaped, but name linters
+// v2 folded into `staticcheck`: a half-migrated config.
+var v1Keys = [][]string{
+	{"linters-settings"},
+	{"linters", "disable-all"},
+	{"linters", "enable-all"},
+	{"linters", "presets"},
+	{"linters", "fast"},
+	{"linters", "settings", "gosimple"},
+	{"linters", "settings", "stylecheck"},
+	{"issues", "exclude"},
+	{"issues", "exclude-rules"},
+	{"issues", "exclude-dirs"},
+	{"issues", "exclude-files"},
+	{"issues", "exclude-use-default"},
+	{"issues", "exclude-generated"},
+	{"issues", "include"},
+	{"run", "skip-dirs"},
+	{"run", "skip-files"},
+}
+
+// v1Linters are linter names golangci v2 removed by folding them into
+// `staticcheck`. v2 refuses them in `linters.enable`/`disable` as unknown.
+var v1Linters = []string{"gosimple", "stylecheck"}
+
+// migrateHint ends every v1 refusal.
+const migrateHint = "heph-govet reads v2 configs only; convert it with `golangci-lint migrate` " +
+	"(https://golangci-lint.run/docs/product/migration-guide/)"
+
+// refuseV1 fails on a config golangci-lint v2 would refuse as a v1 one: a
+// `version` other than "2", a key only v1 has, or a v1 linter name in
+// `linters.enable`/`disable`. (A config with no `version` key at all is read
+// as v2: golangci requires the key, heph-govet does not. An explicit
+// `version:` with no value is refused, as golangci refuses it.)
+func refuseV1(data []byte) error {
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if v, ok := raw["version"]; ok {
+		if shown, isV2 := configVersion(v); !isV2 {
+			return fmt.Errorf("unsupported config version %s (want \"2\"): %s", shown, migrateHint)
+		}
+	}
+	var found []string
+	for _, key := range v1Keys {
+		if _, present := lookup(raw, key); present {
+			found = append(found, strings.Join(key, "."))
+		}
+	}
+	for _, list := range []string{"enable", "disable"} {
+		names, _ := lookup(raw, []string{"linters", list})
+		items, _ := names.([]any)
+		for _, item := range items {
+			if name, ok := item.(string); ok && slices.Contains(v1Linters, name) {
+				found = append(found, fmt.Sprintf("linters.%s: %s", list, name))
+			}
+		}
+	}
+	if len(found) > 0 {
+		return fmt.Errorf("looks like a golangci-lint v1 config (v1-only keys: %s): %s",
+			strings.Join(found, ", "), migrateHint)
+	}
+	return nil
+}
+
+// configVersion renders a `version` value for an error and says whether it is
+// v2: the string "2", or the number 2 (golangci decodes either to "2").
+func configVersion(v any) (shown string, isV2 bool) {
+	switch t := v.(type) {
+	case nil:
+		return "null", false
+	case string:
+		return strconv.Quote(t), t == "2"
+	case int:
+		return strconv.Itoa(t), t == 2
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64), t == 2
+	default:
+		return fmt.Sprint(t), false
+	}
+}
+
+// lookup walks a parsed YAML document along key.
+func lookup(doc map[string]any, key []string) (any, bool) {
+	node := any(doc)
+	for _, k := range key {
+		m, ok := node.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if node, ok = m[k]; !ok {
+			return nil, false
+		}
+	}
+	return node, true
+}
+
 // selectAnalyzers resolves the enabled linter set from cfg against the registry,
 // then flattens to the concrete analyzers to run. It also returns the
-// analyzer→golangci-linter-name map (for `//nolint:<linter>` matching). Unknown
+// analyzer→golangci-linter-name map (for `//nolint:<linter>` and
+// `exclusions.rules[].linters` matching; registry names are golangci v2's, so
+// every honnef check is `staticcheck`). Unknown
 // linter names (e.g. a formatter or a linter not yet mapped here) are reported
 // so they fail loudly rather than being silently ignored.
 func selectAnalyzers(cfg golangciConfig, r map[string][]*analysis.Analyzer) ([]*analysis.Analyzer, map[*analysis.Analyzer]string, []string, error) {
@@ -184,25 +339,11 @@ func selectAnalyzers(cfg golangciConfig, r map[string][]*analysis.Analyzer) ([]*
 		for _, a := range r[n] {
 			if !seen[a] {
 				seen[a] = true
-				linterOf[a] = nolintLinterName(n)
+				linterOf[a] = n
 				out = append(out, a)
 			}
 		}
 	}
 	sort.Strings(unknown)
 	return out, linterOf, unknown, nil
-}
-
-// nolintLinterName maps a registry linter name to the golangci-lint v2 linter
-// name used for `//nolint` and `exclusions.rules` matching. golangci v2 removed
-// the separate `gosimple` and `stylecheck` linters and folded their checks into
-// `staticcheck`, so every honnef check (SA/S/ST) is suppressed with
-// `//nolint:staticcheck` — the name heph-govet reports for these findings too.
-func nolintLinterName(registryName string) string {
-	switch registryName {
-	case "staticcheck", "gosimple", "stylecheck":
-		return "staticcheck"
-	default:
-		return registryName
-	}
 }

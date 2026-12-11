@@ -56,6 +56,7 @@ func runFormat(args []string) {
 	if err != nil {
 		fatal(err.Error())
 	}
+	skip.base = cfg.baseDir
 
 	var unformatted []string
 	for _, file := range files {
@@ -121,10 +122,12 @@ func expandArgFiles(args []string) ([]string, error) {
 
 // formatSkip decides which files formatting leaves untouched, mirroring
 // golangci-lint v2's `formatters.exclusions`: generated files (mode "lax" by
-// default, "strict", or "disable") and whole-file path regexes.
+// default, "strict", or "disable") and whole-file path regexes, matched against
+// the path relative to base (the config file's directory) as golangci does.
 type formatSkip struct {
 	generated string // "lax" | "strict" | "disable"
 	paths     []*regexp.Regexp
+	base      string
 }
 
 // newFormatSkip compiles the exclusion config once. An invalid path regex fails
@@ -146,8 +149,12 @@ func (s formatSkip) excluded(file string) bool {
 	if s.generated != "disable" && detectGenerated(file, s.generated) {
 		return true
 	}
+	if len(s.paths) == 0 {
+		return false
+	}
+	rel := relPath(s.base, file)
 	for _, re := range s.paths {
-		if re.MatchString(file) {
+		if re.MatchString(rel) {
 			return true
 		}
 	}
@@ -210,8 +217,9 @@ func formatBytes(filename string, src []byte, enabled []string, fc formattersCon
 		for _, r := range fc.Settings.Gofmt.RewriteRules {
 			rules = append(rules, golangcigofmt.RewriteRule{Pattern: r.Pattern, Replacement: r.Replacement})
 		}
+		simplify := fc.Settings.Gofmt.Simplify
 		res, err := golangcigofmt.Source(filename, out, golangcigofmt.Options{
-			NeedSimplify: fc.Settings.Gofmt.Simplify,
+			NeedSimplify: simplify == nil || *simplify,
 			RewriteRules: rules,
 		})
 		if err != nil {
