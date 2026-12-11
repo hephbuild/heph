@@ -48,9 +48,7 @@ use crate::engine::scratch_store::head_meta_path;
 use anyhow::Context as _;
 use borsh::{BorshDeserialize, BorshSerialize};
 use futures::StreamExt as _;
-use std::io::Seek as _;
 use std::path::Path;
-use tokio::io::AsyncWriteExt as _;
 
 /// Key-layout version. Bumping it makes every older entry invisible rather than
 /// misread, which is the right failure for a cache.
@@ -186,9 +184,10 @@ fn pack<W: std::io::Write>(dir: &Path, out: W) -> anyhow::Result<(Digesting<W>, 
     Ok((enc.finish().context("finish scratch gzip")?, bytes))
 }
 
-/// A snapshot packed into an anonymous temp file, rewound to its start.
+/// A snapshot packed into a named temp file beside the scratch dir, which the
+/// upload reads by path; removed when this drops.
 struct Packed {
-    file: std::fs::File,
+    archive: tempfile::NamedTempFile,
     /// Content hash of the archive, as the key and meta spell it.
     hash: String,
     /// Compressed size: what the upload moves.
@@ -202,15 +201,13 @@ fn pack_to_temp(dir: &Path) -> anyhow::Result<Packed> {
     let out = std::io::BufWriter::with_capacity(SNAPSHOT_STREAM_BUF, temp_file_beside(dir)?);
     let (digest, bytes) = pack(dir, out)?;
     let hash = digest.hash();
-    let mut file = digest
+    let archive = digest
         .inner
         .into_inner()
         .map_err(std::io::IntoInnerError::into_error)
         .context("flush scratch snapshot temp file")?;
-    file.seek(std::io::SeekFrom::Start(0))
-        .context("rewind scratch snapshot temp file")?;
     Ok(Packed {
-        file,
+        archive,
         hash,
         len: digest.len,
         bytes,
@@ -224,25 +221,19 @@ fn pack_to_temp(dir: &Path) -> anyhow::Result<Packed> {
 /// the download completed, so a transfer that dies part way leaves `dir`
 /// exactly as it was.
 async fn pull_snapshot(source: &ScratchSource<'_>, key: &str, dir: &Path) -> anyhow::Result<u64> {
-    let mut dest = tokio::io::BufWriter::with_capacity(
-        SNAPSHOT_STREAM_BUF,
-        tokio::fs::File::from_std(temp_file_beside(dir)?),
-    );
+    let temp = temp_file_beside(dir)?;
     let n = source
-        .read_snapshot_into(key, &mut dest)
+        .read_snapshot_into(key, temp.path())
         .await
         .with_context(|| format!("read scratch snapshot {key}"))?
         .ok_or_else(|| anyhow::anyhow!("scratch snapshot {key} vanished"))?;
-    dest.flush()
-        .await
-        .with_context(|| format!("write scratch snapshot {key} locally"))?;
-    let mut file = dest.into_inner().into_std().await;
 
     let dir = dir.to_path_buf();
     hcore::blocking::run(move || {
-        file.seek(std::io::SeekFrom::Start(0))
-            .context("rewind scratch snapshot temp file")
-            .and_then(|_| unpack(file, &dir))
+        // Opened by path: the backend wrote the path, whatever handle it used.
+        std::fs::File::open(temp.path())
+            .with_context(|| format!("open scratch snapshot temp file {:?}", temp.path()))
+            .and_then(|file| unpack(file, &dir))
             .map_err(std::io::Error::other)
     })
     .await
@@ -250,21 +241,24 @@ async fn pull_snapshot(source: &ScratchSource<'_>, key: &str, dir: &Path) -> any
     Ok(n)
 }
 
-/// An anonymous temp file next to `dir`, never inside it.
+/// A named temp file next to `dir`, never inside it, at an absolute path;
+/// removed when it drops.
 ///
 /// Beside the directory rather than in memory, because a snapshot is a whole
 /// compressed cache; and beside it rather than in it, so neither a pack nor a
-/// failed download ever touches the tree itself. Anonymous, so a process that
-/// dies mid-transfer leaves nothing behind.
-fn temp_file_beside(dir: &Path) -> anyhow::Result<std::fs::File> {
+/// failed download ever touches the tree itself. Named, because a backend
+/// moves a blob by path; a process killed mid-transfer leaves it behind.
+fn temp_file_beside(dir: &Path) -> anyhow::Result<tempfile::NamedTempFile> {
     match dir.parent() {
         Some(parent) => {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create scratch lineage dir {parent:?}"))?;
-            tempfile::tempfile_in(parent)
+            let parent = std::path::absolute(parent)
+                .with_context(|| format!("resolve scratch lineage dir {parent:?}"))?;
+            tempfile::NamedTempFile::new_in(&parent)
                 .with_context(|| format!("create scratch snapshot temp file in {parent:?}"))
         }
-        None => tempfile::tempfile().context("create scratch snapshot temp file"),
+        None => tempfile::NamedTempFile::new().context("create scratch snapshot temp file"),
     }
 }
 
@@ -407,7 +401,7 @@ impl Engine {
 
         let d = dir.to_path_buf();
         let Packed {
-            file,
+            archive,
             hash,
             len: blob_len,
             bytes,
@@ -446,14 +440,6 @@ impl Engine {
         };
         let meta_bytes = borsh::to_vec(&meta).context("encode scratch snapshot meta")?;
 
-        // U2a-2: `pack_to_temp` writes a named temp file beside `dir` and this
-        // copy goes. Until then the anonymous archive is copied to a path the
-        // backend can read.
-        let d = dir.to_path_buf();
-        let archive = hcore::blocking::run(move || {
-            named_copy_beside(&d, file).map_err(std::io::Error::other)
-        })
-        .await?;
         for (name, backend) in &backends {
             // Payload first, meta last. A reader only ever discovers an entry via
             // its meta, so a half-finished publish is invisible rather than a
@@ -472,21 +458,6 @@ impl Engine {
         write_local_meta(&self.home, slot, scope, &meta);
         Ok((generation, blob_len))
     }
-}
-
-/// U2a-2: goes with the path-based push. `file` (rewound) copied into a named
-/// temp file beside `dir`, removed when the returned guard drops.
-fn named_copy_beside(
-    dir: &Path,
-    mut file: std::fs::File,
-) -> anyhow::Result<tempfile::NamedTempFile> {
-    let mut named = match dir.parent() {
-        Some(parent) => tempfile::NamedTempFile::new_in(parent)
-            .with_context(|| format!("create scratch snapshot temp file in {parent:?}"))?,
-        None => tempfile::NamedTempFile::new().context("create scratch snapshot temp file")?,
-    };
-    std::io::copy(&mut file, &mut named).context("copy scratch snapshot to a named temp file")?;
-    Ok(named)
 }
 
 /// The best head in one lineage across every source, by [`better`].
@@ -713,18 +684,25 @@ mod tests {
         );
         assert_eq!(digest.len, digest.inner.len() as u64);
 
-        let mut packed = pack_to_temp(&src).expect("pack to temp");
+        let packed = pack_to_temp(&src).expect("pack to temp");
         assert_eq!(packed.hash, digest.hash(), "same tree, same archive");
         assert_eq!(packed.len, digest.len);
-        let mut on_disk = Vec::new();
-        std::io::Read::read_to_end(&mut packed.file, &mut on_disk).expect("read temp");
+        let path = packed.archive.path().to_path_buf();
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(
+            path.parent(),
+            Some(src.parent().expect("lineage")),
+            "beside `head`"
+        );
+        let on_disk = std::fs::read(&path).expect("read temp");
         assert_eq!(on_disk, digest.inner, "the temp file holds the archive");
+        drop(packed);
         assert_eq!(
             std::fs::read_dir(tmp.path().join("lineage"))
                 .expect("ls lineage")
                 .count(),
             1,
-            "the temp file is anonymous: nothing but `head` in the lineage",
+            "the temp file goes with the guard: nothing but `head` in the lineage",
         );
     }
 
