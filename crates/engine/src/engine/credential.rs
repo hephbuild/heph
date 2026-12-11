@@ -112,6 +112,12 @@ impl HeldCredentials {
         Self { held: Vec::new() }
     }
 
+    /// Credentials already acquired, for a test that presents them.
+    #[cfg(test)]
+    pub(crate) fn for_tests(held: Vec<(ResolvedCredential, Acquired)>) -> Self {
+        Self { held }
+    }
+
     /// The first credential whose material is no longer usable at `now` —
     /// expired, or inside its skew margin — when any is. Material can lapse
     /// while its consumer waits for its pools.
@@ -614,6 +620,27 @@ impl std::fmt::Display for CredentialLockBusy {
 
 impl std::error::Error for CredentialLockBusy {}
 
+/// A refresh through a source with credentials of its own found the
+/// declaration no longer declaring that source as the run's first fetch read
+/// it (R-I5): the run keeps the material it has.
+#[derive(Debug)]
+pub struct DeclarationChanged {
+    pub addr: Addr,
+}
+
+impl std::fmt::Display for DeclarationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "credential {}'s declaration changed while a target used it: its source is not \
+             refreshed from a declaration other than the one the run started with",
+            self.addr
+        )
+    }
+}
+
+impl std::error::Error for DeclarationChanged {}
+
 impl AcquireFailed {
     /// What to run about it, when a sign-in may repair it.
     pub fn hint(&self) -> Option<hcore::diagnostic::Hint> {
@@ -872,13 +899,40 @@ pub struct CredentialCache {
 /// finds usable material — and `fetch` single-flights the walk that replaces
 /// it. A fetch in flight leaves the previous material readable until it
 /// stores the new.
+///
+/// It is also the identity a refresh mid-run is single-flighted and
+/// remembered on (R-I7, R-I13): `live` holds the refresh in flight, the
+/// failure memory and the source the first fetch chose, shared by every run
+/// and helper holding this credential.
 #[derive(Default)]
 pub(crate) struct CredentialCell {
     fetch: tokio::sync::Mutex<()>,
     current: parking_lot::RwLock<Option<Acquired>>,
+    pub(crate) live: crate::engine::live_credential::CellLive,
+}
+
+/// Whether material expiring at `new` expires later than material expiring
+/// at `old`. No expiry counts as the latest (R-D6).
+pub(crate) fn expires_later(new: Option<u64>, old: Option<u64>) -> bool {
+    match (new, old) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(new), Some(old)) => new > old,
+    }
 }
 
 impl CredentialCell {
+    /// The current material, usable or not. Never waits on a fetch.
+    pub(crate) fn current(&self) -> Option<Acquired> {
+        self.current.read().clone()
+    }
+
+    /// Publish `acquired` as [`set`](Self::set) does: only a later expiry
+    /// replaces the current material.
+    pub(crate) fn publish(&self, acquired: Acquired) -> bool {
+        self.set(acquired)
+    }
+
     /// The current material, when it is usable at `now`. Never waits on a
     /// fetch.
     pub(crate) fn usable(&self, now: SystemTime) -> Option<Acquired> {
@@ -896,13 +950,9 @@ impl CredentialCell {
     /// Returns whether it replaced the current material.
     fn set(&self, acquired: Acquired) -> bool {
         let mut current = self.current.write();
-        let later = current.as_ref().is_none_or(|c| {
-            match (acquired.material.expires_at, c.material.expires_at) {
-                (_, None) => false,
-                (None, Some(_)) => true,
-                (Some(new), Some(old)) => new > old,
-            }
-        });
+        let later = current
+            .as_ref()
+            .is_none_or(|c| expires_later(acquired.material.expires_at, c.material.expires_at));
         if later {
             *current = Some(acquired);
         }
@@ -1735,6 +1785,58 @@ impl Engine {
             // never builds one (D29).
             Ok(Walked::NeedsSandbox { .. }) => Ok(Rerun::NoSandbox),
             Err(e) if e.is::<CredentialLockBusy>() => Ok(Rerun::Busy),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Re-run the source a live credential's first fetch chose when that
+    /// source names credentials of its own: the heavier path (R-I5). The
+    /// declaration is resolved again, in a request of its own, and must
+    /// still declare the chosen source as it was kept (`kept`), or the
+    /// refresh fails with [`DeclarationChanged`]; the source's credentials
+    /// are then acquired as a first fetch would, and the source re-run.
+    ///
+    /// Not bounded here: the caller bounds the whole of it
+    /// ([`R_MAX`](crate::engine::live_credential::R_MAX)). The cross-process
+    /// lock wait is bounded as in
+    /// [`rerun_without_engine`](Self::rerun_without_engine): past it,
+    /// [`Rerun::Busy`].
+    pub(crate) async fn rerun_nested(
+        self: &Arc<Self>,
+        addr: &Addr,
+        kept: &CredentialDef,
+        source_index: usize,
+        lock_wait: std::time::Duration,
+    ) -> anyhow::Result<Rerun> {
+        let rs = self.new_state();
+        let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
+        let def = parse_declaration(&spec).with_context(|| format!("credential {addr}"))?;
+        let source = match (
+            def.sources.get(source_index),
+            kept.sources.get(source_index),
+        ) {
+            (Some(now), Some(then)) if now == then && def.ttl == kept.ttl => now,
+            _ => {
+                return Err(DeclarationChanged { addr: addr.clone() }.into());
+            }
+        };
+        let lock_wait = source.timeout().map_or(lock_wait, |t| lock_wait.min(t));
+        let label = source.label();
+        match self
+            .acquire_source(
+                &rs,
+                addr,
+                &def,
+                source_index,
+                &label,
+                &Chain::root(),
+                Some(lock_wait),
+            )
+            .await
+        {
+            Ok(Walked::Acquired(acquired)) => Ok(Rerun::Acquired(acquired)),
+            Ok(Walked::NeedsSandbox { .. }) => Ok(Rerun::NoSandbox),
+            Err(e) if hcore::hmemoizer::find::<CredentialLockBusy>(&e).is_some() => Ok(Rerun::Busy),
             Err(e) => Err(e),
         }
     }
@@ -3330,6 +3432,11 @@ impl std::fmt::Debug for RunFiles {
 }
 
 impl RunFiles {
+    /// Whether teardown has closed the files: nothing is written after.
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+
     /// Keep a credential's part, and return its index for later writes.
     pub fn add(&self, files: CredentialFiles) -> usize {
         let mut state = self.state.lock();

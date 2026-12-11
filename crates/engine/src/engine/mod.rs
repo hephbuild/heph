@@ -41,6 +41,7 @@ pub mod deferred;
 pub mod discovery;
 pub mod file_targets;
 pub mod file_view;
+pub mod live_credential;
 pub use file_targets::{
     Explain, ExplainReason, ExplainTarget, FileTargets, FileTargetsRefused, MAX_ROWS, PatternCount,
     Skipped,

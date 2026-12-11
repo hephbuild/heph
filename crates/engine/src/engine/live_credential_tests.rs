@@ -1,0 +1,792 @@
+//! The single adopt path (R-I16) and the cell's refresh: single flight,
+//! failure memory on the entry's own stamp, busy, the process cap, and the
+//! sources a refresh cannot re-run (R-I5, R-I7, R-I13).
+
+use super::*;
+use crate::engine::credential::{HeldCredentials, ResolvedCredential};
+use crate::engine::run_log::RunLogs;
+use hbuiltins::plugincredential::{Presentation, SourceKind};
+use hdriver_support::redact::Needles;
+use hplugin::driver::Deferred;
+use hplugin_stabby::host::log_redaction_holds;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+
+fn addr(name: &str) -> Addr {
+    Addr::new(
+        hmodel::htpkg::PkgBuf::from("auth"),
+        name.to_string(),
+        Default::default(),
+    )
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `{token}`, expiring `life` seconds from now.
+fn token(value: &str, life: u64) -> Material {
+    Material {
+        fields: [("token".to_string(), value.to_string())].into(),
+        expires_at: Some(now_secs() + life),
+        ..Material::default()
+    }
+}
+
+fn acquired(material: Material, key: &str) -> Acquired {
+    Acquired {
+        material,
+        source: "env(X)".to_string(),
+        source_index: 0,
+        acquired_at: SystemTime::now(),
+        key: key.to_string(),
+        from_disk: false,
+    }
+}
+
+fn def_of(kind: SourceKind, present: Option<Presentation>) -> CredentialDef {
+    CredentialDef {
+        sources: vec![SourceDecl {
+            kind,
+            when: None,
+            credentials: vec![],
+            present: None,
+            hint: None,
+        }],
+        present,
+        ttl: None,
+    }
+}
+
+fn env_def() -> CredentialDef {
+    def_of(
+        SourceKind::Env {
+            names: vec!["X".to_string()],
+            yields: None,
+        },
+        None,
+    )
+}
+
+/// A source run counting its calls, giving `token-<n>` for the n-th.
+fn counting(calls: &Arc<AtomicUsize>, key: &str, life: u64) -> FakeRun {
+    let calls = Arc::clone(calls);
+    let key = key.to_string();
+    Arc::new(move || {
+        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let a = acquired(token(&format!("{key}-token-{n}"), life), &key);
+        async move { Ok(Rerun::Acquired(a)) }.boxed()
+    })
+}
+
+/// A source run that always fails, counting its calls.
+fn failing(calls: &Arc<AtomicUsize>) -> FakeRun {
+    let calls = Arc::clone(calls);
+    Arc::new(move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Err(anyhow::anyhow!("the vendor CLI says no")) }.boxed()
+    })
+}
+
+fn clock() -> Clock {
+    Clock::fake(SystemTime::now()).0
+}
+
+/// A live credential holding `held` under `key`, on its own cell.
+fn live_on(
+    cell: &Arc<CredentialCell>,
+    run: FakeRun,
+    home: &std::path::Path,
+    held: Material,
+    key: &str,
+    live_run: LiveRun,
+) -> Arc<LiveCredential> {
+    LiveCredential::with_parts(
+        &addr("c"),
+        acquired(held, key),
+        Arc::clone(cell),
+        Arc::new(Refresher::fake(env_def(), 0, run)),
+        CredentialStore::new(home),
+        clock(),
+        live_run,
+    )
+}
+
+fn engine(dir: &std::path::Path) -> Arc<Engine> {
+    let _rt = crate::engine::test_rt_enter();
+    Arc::new(Engine::new(crate::engine::Config::for_tests(dir)).expect("engine"))
+}
+
+/// A run of `//auth:consumer` presented `held` as a templated file
+/// (`tok` = `${token}`): its rs, its log (seeded with the held token's
+/// needles), its teardown and the qualifying credential's index.
+struct Run {
+    rs: Arc<RequestState>,
+    consumer: Addr,
+    log: Arc<RunLog>,
+    _log_guard: crate::engine::run_log::LiveGuard,
+    teardown: crate::engine::credential::CredentialTeardown,
+    files: Arc<RunFiles>,
+    index: usize,
+    _sandbox: tempfile::TempDir,
+}
+
+async fn present(engine: &Arc<Engine>, logs_dir: &std::path::Path, held: &Acquired) -> Run {
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let rs = engine.new_state();
+    let consumer = addr("consumer");
+    let present = Presentation {
+        files: [("tok".to_string(), Deferred::new("${token}"))].into(),
+        ..Presentation::default()
+    };
+    let rc = ResolvedCredential {
+        addr: addr("c"),
+        def: def_of(
+            SourceKind::Env {
+                names: vec!["X".to_string()],
+                yields: None,
+            },
+            Some(present),
+        ),
+        deferred: vec![],
+    };
+    let (_mounts, teardown) = engine
+        .present_credentials(
+            &rs,
+            &consumer,
+            sandbox.path(),
+            &HeldCredentials::for_tests(vec![(rc, held.clone())]),
+        )
+        .await
+        .expect("present");
+    let files = Arc::clone(teardown.files().expect("the file qualifies"));
+    let [(index, _)] = files.rewritable()[..] else {
+        panic!("one rewritable credential");
+    };
+    let (log, guard) = RunLogs::new(logs_dir).create();
+    log.set_needles(Needles::new(held.material.secrets()));
+    Run {
+        rs,
+        consumer,
+        log,
+        _log_guard: guard,
+        teardown,
+        files,
+        index,
+        _sandbox: sandbox,
+    }
+}
+
+impl Run {
+    fn live_run(&self) -> LiveRun {
+        LiveRun::new(
+            &self.rs,
+            &self.consumer,
+            Some(&self.log),
+            Some((Arc::clone(&self.files), self.index)),
+        )
+    }
+
+    fn scrubs(&self, value: &str) -> bool {
+        self.rs.scrub_for(&[&self.consumer]).apply(value) != value
+    }
+
+    fn file(&self) -> PathBuf {
+        let files = self.files.kept_files();
+        let [file] = &files[..] else {
+            panic!("one kept file: {files:?}");
+        };
+        file.clone()
+    }
+}
+
+/// R-I16: by the time the refreshed token's file is renamed into place, it
+/// is already in every redaction set (plugin logs, the consumer's failure
+/// scrub, the run's live log) and held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshed_material_is_scrubbed_before_the_file_is_renamed() {
+    let home = tempfile::tempdir().expect("home");
+    let engine = engine(home.path());
+    let key = "scrubbed-before-rename-key";
+    let held = acquired(token("scrubbed-before-rename-old", 3600), key);
+    let run = present(&engine, home.path(), &held).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let live = live_on(
+        &cell,
+        counting(&calls, key, 7200),
+        home.path(),
+        held.material.clone(),
+        key,
+        run.live_run(),
+    );
+    let new = format!("{key}-token-1");
+
+    let seen = Arc::new(parking_lot::Mutex::new(None));
+    {
+        let (seen, rs, consumer, log, new, live) = (
+            Arc::clone(&seen),
+            Arc::clone(&run.rs),
+            run.consumer.clone(),
+            Arc::clone(&run.log),
+            new.clone(),
+            Arc::downgrade(&live),
+        );
+        run.files.set_before_rename(move |_| {
+            let scrubbed = rs.scrub_for(&[&consumer]).apply(&new) != new;
+            let held = live
+                .upgrade()
+                .is_some_and(|l| l.held().material.fields.get("token") == Some(&new));
+            *seen.lock() = Some((
+                log_redaction_holds(&new),
+                scrubbed,
+                log.needle_count(),
+                held,
+            ));
+            Ok(())
+        });
+    }
+    let outcome = live.refresh().await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Refreshed {
+                from: Origin::Source,
+                written: Some(FilesWritten::Written { .. }),
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        *seen.lock(),
+        Some((true, true, 2, true)),
+        "(plugin log set, failure scrub, run log needles, held) at the rename"
+    );
+    assert_eq!(std::fs::read_to_string(run.file()).expect("read"), new);
+    drop(run.teardown);
+}
+
+/// R-I16, the BLOCKER: run A refreshes and publishes in the cell; run B's
+/// helper, asked next, serves the cell's material only after adopting it,
+/// so it is in B's consumer's failure scrub and B's files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cell_material_served_by_another_runs_helper_is_scrubbed_for_this_consumer() {
+    let home = tempfile::tempdir().expect("home");
+    let engine = engine(home.path());
+    let key = "cell-served-blocker-key";
+    let held = acquired(token("cell-served-blocker-old", 30), key);
+    let a = present(&engine, home.path(), &held).await;
+    let b = present(&engine, home.path(), &held).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let refresher = Arc::new(Refresher::fake(env_def(), 0, counting(&calls, key, 7200)));
+    let live = |run: &Run| {
+        LiveCredential::with_parts(
+            &addr("c"),
+            held.clone(),
+            Arc::clone(&cell),
+            Arc::clone(&refresher),
+            CredentialStore::new(home.path()),
+            clock(),
+            run.live_run(),
+        )
+    };
+    let (live_a, live_b) = (live(&a), live(&b));
+    let new = format!("{key}-token-1");
+
+    assert!(matches!(live_a.refresh().await, Outcome::Refreshed { .. }));
+    assert!(a.scrubs(&new));
+    assert!(!b.scrubs(&new), "B has not adopted it yet");
+
+    // B's helper: the held token is inside its skew margin, the cell has a
+    // fresher one.
+    let served = live_b.current().await.expect("served");
+    assert_eq!(served.fields.get("token"), Some(&new));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no second source run");
+    assert!(b.scrubs(&new), "B's consumer scrubs what B's helper served");
+    assert_eq!(b.log.needle_count(), 2);
+    assert_eq!(std::fs::read_to_string(b.file()).expect("read"), new);
+    drop((a.teardown, b.teardown));
+}
+
+/// R-I1, R-I16: a refresh that finishes after teardown is held and scrubbed
+/// from plugin logs only: no file comes back, the run's own redaction sets
+/// are untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_finishing_after_teardown_publishes_no_file_event_or_scrub() {
+    let home = tempfile::tempdir().expect("home");
+    let engine = engine(home.path());
+    let key = "after-teardown-key";
+    let held = acquired(token("after-teardown-old", 3600), key);
+    let run = present(&engine, home.path(), &held).await;
+    let file = run.file();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let fake: FakeRun = {
+        let gate = Arc::clone(&gate);
+        let key = key.to_string();
+        Arc::new(move || {
+            let gate = Arc::clone(&gate);
+            let a = acquired(token(&format!("{key}-token-1"), 7200), &key);
+            async move {
+                gate.notified().await;
+                Ok(Rerun::Acquired(a))
+            }
+            .boxed()
+        })
+    };
+    let cell = Arc::new(CredentialCell::default());
+    let live = live_on(
+        &cell,
+        fake,
+        home.path(),
+        held.material.clone(),
+        key,
+        run.live_run(),
+    );
+    let refreshing = tokio::spawn({
+        let live = Arc::clone(&live);
+        async move { live.refresh().await }
+    });
+    tokio::task::yield_now().await;
+    let Run {
+        teardown,
+        rs,
+        consumer,
+        log,
+        ..
+    } = run;
+    drop(teardown);
+    assert!(!file.exists());
+    gate.notify_one();
+    let outcome = refreshing.await.expect("join");
+    let new = format!("{key}-token-1");
+    assert!(
+        matches!(outcome, Outcome::Refreshed { written: None, .. }),
+        "{outcome:?}"
+    );
+    assert!(!file.exists() && !file.parent().is_some_and(Path::exists));
+    assert_eq!(rs.scrub_for(&[&consumer]).apply(&new), new, "no scrub");
+    assert_eq!(log.needle_count(), 1, "no needle");
+    assert!(log_redaction_holds(&new), "plugin logs, always");
+    assert_eq!(live.held().material.fields.get("token"), Some(&new));
+}
+
+/// R-I7: a failed refresh is remembered on the cell until the entry's own
+/// stamp moves; a sign-in writing the entry re-arms it.
+#[tokio::test]
+async fn a_failed_refresh_ahead_is_remembered_until_the_entry_changes() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "remembered-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let held = token("remembered-old", 3600);
+    let live = live_on(
+        &cell,
+        failing(&calls),
+        home.path(),
+        held.clone(),
+        key,
+        LiveRun::detached(),
+    );
+    let first = live.refresh().await;
+    assert!(
+        matches!(&first, Outcome::Failed { reason: FailReason::SourceExit { code: None }, message } if message.contains("says no")),
+        "{first:?}"
+    );
+    // Another run on the same cell is told too, with no source run.
+    let other = live_on(
+        &cell,
+        failing(&calls),
+        home.path(),
+        held,
+        key,
+        LiveRun::detached(),
+    );
+    for l in [&live, &other] {
+        let again = l.refresh().await;
+        assert!(
+            matches!(
+                again,
+                Outcome::Failed {
+                    reason: FailReason::StoreStampUnchanged,
+                    ..
+                }
+            ),
+            "{again:?}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // A sign-in: the entry is written.
+    let store = CredentialStore::new(home.path());
+    store
+        .put(
+            key,
+            "//auth:c",
+            "env(X)",
+            &token("signed-in", 3600),
+            SystemTime::now(),
+        )
+        .expect("put");
+    let rearmed = live.refresh().await;
+    assert!(matches!(
+        rearmed,
+        Outcome::Failed {
+            reason: FailReason::SourceExit { .. },
+            ..
+        }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// R-I7: another credential's entry moving is not this entry moving.
+#[tokio::test]
+async fn an_unrelated_credential_write_does_not_rearm_a_failed_refresh() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "unrelated-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let live = live_on(
+        &cell,
+        failing(&calls),
+        home.path(),
+        token("unrelated-old", 3600),
+        key,
+        LiveRun::detached(),
+    );
+    live.refresh().await;
+    CredentialStore::new(home.path())
+        .put(
+            "another-key",
+            "//auth:other",
+            "env(Y)",
+            &token("y", 3600),
+            SystemTime::now(),
+        )
+        .expect("put");
+    let again = live.refresh().await;
+    assert!(matches!(
+        again,
+        Outcome::Failed {
+            reason: FailReason::StoreStampUnchanged,
+            ..
+        }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// R-I6: a credential lock held past the bound is `busy`, not remembered:
+/// the next attempt runs the source.
+#[tokio::test]
+async fn a_busy_credential_lock_is_retried_and_not_remembered() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "busy-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fake: FakeRun = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let a = acquired(token("busy-new", 7200), "busy-key");
+            async move {
+                if n == 0 {
+                    Err(CredentialLockBusy {
+                        addr: addr("c"),
+                        waited: LAPSE_LOCK_WAIT,
+                    }
+                    .into())
+                } else {
+                    Ok(Rerun::Acquired(a))
+                }
+            }
+            .boxed()
+        })
+    };
+    let cell = Arc::new(CredentialCell::default());
+    let live = live_on(
+        &cell,
+        fake,
+        home.path(),
+        token("busy-old", 3600),
+        key,
+        LiveRun::detached(),
+    );
+    assert!(matches!(live.refresh().await, Outcome::Busy));
+    assert!(matches!(live.refresh().await, Outcome::Refreshed { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// R-I13: however many credentials lapse together, at most
+/// [`REFRESH_CLI_MAX`] source runs are in flight in the process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_cli_runs_never_exceed_the_process_cap() {
+    let home = tempfile::tempdir().expect("home");
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for i in 0..(REFRESH_CLI_MAX * 3) {
+        let key = format!("cap-key-{i}");
+        let fake: FakeRun = {
+            let (running, peak, key) = (Arc::clone(&running), Arc::clone(&peak), key.clone());
+            Arc::new(move || {
+                let (running, peak) = (Arc::clone(&running), Arc::clone(&peak));
+                let a = acquired(token("cap-new", 7200), &key);
+                async move {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Ok(Rerun::Acquired(a))
+                }
+                .boxed()
+            })
+        };
+        let cell = Arc::new(CredentialCell::default());
+        let live = live_on(
+            &cell,
+            fake,
+            home.path(),
+            token("cap-old", 3600),
+            &key,
+            LiveRun::detached(),
+        );
+        tasks.push(tokio::spawn(async move { live.refresh().await }));
+    }
+    for t in tasks {
+        let outcome = t.await.expect("join");
+        assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+    }
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(peak <= REFRESH_CLI_MAX, "{peak} source runs at once");
+}
+
+/// R-I13: every holder of a cell that lapses together shares one source
+/// run, and each adopts its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holders_of_one_cell_share_one_source_run() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "shared-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fake: FakeRun = {
+        let (calls, gate) = (Arc::clone(&calls), Arc::clone(&gate));
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let gate = Arc::clone(&gate);
+            let a = acquired(token("shared-new", 7200), "shared-key");
+            async move {
+                drop(gate.acquire().await);
+                Ok(Rerun::Acquired(a))
+            }
+            .boxed()
+        })
+    };
+    let cell = Arc::new(CredentialCell::default());
+    let refresher = Arc::new(Refresher::fake(env_def(), 0, fake));
+    let tasks: Vec<_> = (0..8)
+        .map(|_| {
+            let live = LiveCredential::with_parts(
+                &addr("c"),
+                acquired(token("shared-old", 3600), key),
+                Arc::clone(&cell),
+                Arc::clone(&refresher),
+                CredentialStore::new(home.path()),
+                clock(),
+                LiveRun::detached(),
+            );
+            tokio::spawn(async move { (live.refresh().await, live) })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    gate.add_permits(8);
+    for t in tasks {
+        let (outcome, live) = t.await.expect("join");
+        assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+        assert_eq!(
+            live.held().material.fields.get("token").map(String::as_str),
+            Some("shared-new")
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// R-I1, R-I12: the sole waiter stopping kills the source's run and
+/// remembers nothing; a waiter stopping while another waits does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sole_waiter_stopping_drops_the_run_and_a_shared_one_survives() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "stop-key";
+    let started = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    struct OnDrop(Arc<AtomicUsize>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let fake: FakeRun = {
+        let (started, dropped, gate) = (
+            Arc::clone(&started),
+            Arc::clone(&dropped),
+            Arc::clone(&gate),
+        );
+        Arc::new(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            let guard = OnDrop(Arc::clone(&dropped));
+            let gate = Arc::clone(&gate);
+            let a = acquired(token("stop-new", 7200), "stop-key");
+            async move {
+                gate.notified().await;
+                drop(guard);
+                Ok(Rerun::Acquired(a))
+            }
+            .boxed()
+        })
+    };
+    let cell = Arc::new(CredentialCell::default());
+    let refresher = Arc::new(Refresher::fake(env_def(), 0, fake));
+    let live = || {
+        LiveCredential::with_parts(
+            &addr("c"),
+            acquired(token("stop-old", 3600), key),
+            Arc::clone(&cell),
+            Arc::clone(&refresher),
+            CredentialStore::new(home.path()),
+            clock(),
+            LiveRun::detached(),
+        )
+    };
+    let wait = |l: Arc<LiveCredential>| tokio::spawn(async move { l.refresh().await });
+
+    // Sole waiter, stopped: the run is dropped, nothing remembered.
+    let sole = wait(live());
+    while started.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    sole.abort();
+    drop(sole.await);
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the source's run dropped"
+    );
+    assert!(cell.live.remembered(None).is_none(), "nothing remembered");
+
+    // Two waiters, one stopped: the other still gets the run's material.
+    let (one, two) = (wait(live()), wait(live()));
+    while started.load(Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    one.abort();
+    drop(one.await);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1, "still running");
+    gate.notify_one();
+    let outcome = two.await.expect("join");
+    assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+    assert_eq!(started.load(Ordering::SeqCst), 2);
+}
+
+/// R-D5, R-I13: a store entry another process refreshed, before its own
+/// refresh point, is adopted with no source run, `from: store`.
+#[tokio::test]
+async fn a_fresher_store_entry_is_adopted_without_a_source_run() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "store-hit-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    CredentialStore::new(home.path())
+        .put(
+            key,
+            "//auth:c",
+            "env(X)",
+            &token("store-hit-new", 7200),
+            SystemTime::now(),
+        )
+        .expect("put");
+    let cell = Arc::new(CredentialCell::default());
+    let live = live_on(
+        &cell,
+        counting(&calls, key, 7200),
+        home.path(),
+        token("store-hit-old", 3600),
+        key,
+        LiveRun::detached(),
+    );
+    let outcome = live.refresh().await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Refreshed {
+                from: Origin::Store,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(log_redaction_holds("store-hit-new"));
+    assert!(cell.current().is_some_and(|a| a.from_disk), "published");
+}
+
+/// R-D4: a source giving material that expires no later than what is held
+/// is `still_current`, and nothing is adopted.
+#[tokio::test]
+async fn a_token_that_did_not_move_is_still_current() {
+    let home = tempfile::tempdir().expect("home");
+    let key = "still-current-key";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let live = live_on(
+        &cell,
+        counting(&calls, key, 60),
+        home.path(),
+        token("still-current-old", 3600),
+        key,
+        LiveRun::detached(),
+    );
+    assert!(matches!(live.refresh().await, Outcome::StillCurrent));
+    assert_eq!(
+        live.held().material.fields.get("token").map(String::as_str),
+        Some("still-current-old")
+    );
+}
+
+/// R-I5 (user decision O-R8): a target or runner-target source reports
+/// `cannot_refresh{target_source}` and runs nothing.
+#[tokio::test]
+async fn a_target_source_reports_cannot_refresh() {
+    let home = tempfile::tempdir().expect("home");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    let def = def_of(
+        SourceKind::Target {
+            addr: "//tok:gen".to_string(),
+        },
+        None,
+    );
+    let live = LiveCredential::with_parts(
+        &addr("c"),
+        // Expiring now: not usable, so the helper's question refreshes.
+        acquired(token("target-old", 0), "target-key"),
+        cell,
+        Arc::new(Refresher::fake(
+            def,
+            0,
+            counting(&calls, "target-key", 7200),
+        )),
+        CredentialStore::new(home.path()),
+        clock(),
+        LiveRun::detached(),
+    );
+    let outcome = live.refresh().await;
+    assert!(
+        matches!(outcome, Outcome::CannotRefresh(CannotRefresh::TargetSource)),
+        "{outcome:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let err = live.current().await.expect_err("nothing usable");
+    assert!(format!("{err:#}").contains("resolves a target"), "{err:#}");
+}
