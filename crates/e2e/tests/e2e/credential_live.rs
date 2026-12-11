@@ -616,6 +616,84 @@ async fn a_declaration_edited_mid_run_reports_failed_declaration_changed() -> an
     Ok(())
 }
 
+/// R-I5, R-I6: a nested refresh waits on its own credentials' locks as
+/// boundedly as on its source's: a sign-in holding the nested credential's
+/// lock makes the refresh `busy` after that credential's source `timeout`
+/// (2s, under the 20s bound), not `timed_out` at `R_MAX`, and the busy is
+/// not remembered: once the lock is free, the next refresh runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_refresh_is_bounded_by_the_lock_wait_and_timeout() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran_p = ws.dir.path().join("ran-p");
+    let ran_c = ws.dir.path().join("ran-c");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "p", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo x >> '{ran_p}'; printf '{{\"token\":\"p\"}}'"],
+                                 fields = {{"token": "token"}}, timeout = "2s")],
+       ttl = "10m",
+       present = {{"env": {{"P": "${{token}}"}}}})
+target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo x >> '{ran_c}'; printf '{{\"token\":\"c\"}}'"],
+                                 fields = {{"token": "token"}}, credentials = ["//auth:p"])],
+       ttl = "10m",
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            ran_p = ran_p.display(),
+            ran_c = ran_c.display(),
+        ),
+    );
+    // `p`'s key, as the nested acquire keys it: no parent keys.
+    let p = ws
+        .engine
+        .acquire_credential(
+            &ws.engine.new_state(),
+            &parse_addr("//auth:p")?,
+            &Chain::root(),
+        )
+        .await?;
+    assert_eq!(runs_lines(&ran_p), 1);
+    // `p` lapsed: its entry is gone, and an engine that never held it
+    // refreshes `c`.
+    std::fs::remove_file(ws.engine.home.join("auth").join(format!("{}.json", p.key)))?;
+    let engine = ws.reopen()?;
+    let login = heph::engine::credential::CredentialLock::new(
+        heph::engine::LockBackend::Fs,
+        engine.home.join("lock").join("auth"),
+    );
+    let held = login.write(&p.key).await?;
+    let live = engine
+        .live_credential(&engine.new_state(), &parse_addr(CRED)?, never_acquired())
+        .await?;
+
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), live.refresh())
+        .await
+        .context("the nested credential's lock wait is bounded")?;
+    let took = started.elapsed();
+    assert!(matches!(outcome, Outcome::Busy), "{outcome:?}");
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(15),
+        "bounded by the nested source's timeout: {took:?}"
+    );
+    assert_eq!(runs_lines(&ran_p), 1, "nothing ran under the held lock");
+    assert_eq!(runs_lines(&ran_c), 0);
+
+    drop(held);
+    let outcome = tokio::time::timeout(BOUND, live.refresh()).await?;
+    assert!(
+        matches!(outcome, Outcome::Refreshed { .. }),
+        "a busy is not remembered: {outcome:?}"
+    );
+    assert_eq!(token(&live.held().material), "c");
+    // `p` ran again (twice, today: the command's presentation acquires it
+    // a second time under `c`'s chain keys), `c` once.
+    assert!(runs_lines(&ran_p) > 1, "{}", runs_lines(&ran_p));
+    assert_eq!(runs_lines(&ran_c), 1);
+    Ok(())
+}
+
 /// R-I5: a simple source's declaration edited mid-run does not reach the
 /// refresh, which re-runs the def kept from the first fetch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
