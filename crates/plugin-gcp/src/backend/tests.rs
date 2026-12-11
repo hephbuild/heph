@@ -2,7 +2,8 @@ use super::fake_gcs::FakeGcs;
 use super::*;
 use cache_objstore::object_store::gcp::GcpCredentialProvider;
 use cache_objstore::object_store::{ObjectStore, RetryConfig};
-use hplugin::cache_backend::CacheBackend;
+use cache_objstore::{auth_classifying, no_transient_source};
+use hplugin::cache_backend::{CacheBackend, FailureKind};
 use hplugin::credential::Material;
 
 const BUCKET: &str = "bucket";

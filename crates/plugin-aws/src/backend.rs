@@ -21,12 +21,11 @@ use cache_objstore::object_store::{
     self, CredentialProvider, ObjectStore, ObjectStoreScheme, path::Path as ObjPath,
 };
 use cache_objstore::{
-    AuthError, ObjStoreBackend, SchemeEnv, auth_classifying, build_with_opts,
-    ensure_rustls_provider_installed, no_transient_source, retry_config,
+    AuthError, ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts,
+    ensure_rustls_provider_installed, env_prefixes, material_error, retry_config,
 };
 use hplugin::cache_backend::{
-    BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, FailureKind, OpenRequest,
-    Opened,
+    BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
 use hplugin::credential::source::MaterialKind;
@@ -113,11 +112,7 @@ pub fn build(
     let uri = req.uri.as_str();
     let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
     let prefix = reject_non_s3(&url)?;
-    let prefixes: Vec<&str> = Some(req.cache_env_prefix.as_str())
-        .filter(|p| !p.is_empty())
-        .into_iter()
-        .chain(std::iter::once(S3_ENV_PREFIX))
-        .collect();
+    let prefixes = env_prefixes(req, S3_ENV_PREFIX);
     // Each builder's `ConfigKey::from_str` accepts only its own known aliases,
     // so unrelated variables are skipped — unless they carry heph's prefix,
     // which replaces the ambient environment outright ([`SchemeEnv`]). The
@@ -148,22 +143,7 @@ pub fn build(
             .with_credentials(Arc::new(ContextAwsProvider(ctx)))
             .build()
             .with_context(|| format!("build S3 store for {uri}"))?,
-        None => {
-            // Built twice: the first build resolves the credential provider
-            // the builder would pick, the second runs it behind the kit's
-            // auth classification. Neither build touches the network.
-            let resolved = builder
-                .clone()
-                .build()
-                .with_context(|| format!("build S3 store for {uri}"))?;
-            builder
-                .with_credentials(auth_classifying(
-                    resolved.credentials(),
-                    no_transient_source,
-                ))
-                .build()
-                .with_context(|| format!("build S3 store for {uri}"))?
-        }
+        None => build_auth_classified(builder, uri)?,
     };
     Ok(assemble(Box::new(store), prefix, req.concurrency))
 }
@@ -250,20 +230,11 @@ impl CredentialProvider for ContextAwsProvider {
     type Credential = AwsCredential;
 
     async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
-        let material = self.0.material().await.map_err(|e| {
-            // A refusal the host typed stays one; anything else (a skipped
-            // or lapsed credential) is the host's to read.
-            let auth = BackendFailure::kind_of(&e) == FailureKind::Auth;
-            let source: Box<dyn std::error::Error + Send + Sync> = e.into();
-            object_store::Error::Generic {
-                store: "S3",
-                source: if auth {
-                    Box::new(AuthError::new(source))
-                } else {
-                    source
-                },
-            }
-        })?;
+        let material = self
+            .0
+            .material()
+            .await
+            .map_err(|e| material_error("S3", e))?;
         aws_credential(&material)
             .map(Arc::new)
             .map_err(|e| object_store::Error::Generic {
@@ -273,23 +244,19 @@ impl CredentialProvider for ContextAwsProvider {
     }
 }
 
-/// The first of `names` that `material` has a field for.
-fn field<'m>(material: &'m Material, names: &[&str]) -> Option<&'m String> {
-    names.iter().find_map(|n| material.fields.get(*n))
-}
-
 /// `material` as an S3 signing credential: `access_key_id` and
-/// `secret_access_key` (PascalCase too, as the AWS CLI spells them) with an
-/// optional `session_token`. Any other material is refused naming what is
-/// missing, never with a value.
+/// `secret_access_key` with an optional `session_token`, each under any of
+/// the spellings [`MaterialKind::Aws`] accepts (PascalCase too, as the AWS
+/// CLI spells them) — the same ones the host checked the material against.
+/// Any other material is refused naming what is missing, never with a value.
 pub fn aws_credential(material: &Material) -> anyhow::Result<AwsCredential> {
-    let key_id = field(material, AWS_ACCESS_KEY_ID);
-    let secret = field(material, AWS_SECRET_ACCESS_KEY);
+    let key_id = material.field(AWS_ACCESS_KEY_ID);
+    let secret = material.field(AWS_SECRET_ACCESS_KEY);
     match (key_id, secret) {
         (Some(key_id), Some(secret)) => Ok(AwsCredential {
-            key_id: key_id.clone(),
-            secret_key: secret.clone(),
-            token: field(material, AWS_SESSION_TOKEN).cloned(),
+            key_id: key_id.to_owned(),
+            secret_key: secret.to_owned(),
+            token: material.field(AWS_SESSION_TOKEN).map(str::to_owned),
         }),
         (key_id, _) => {
             let missing = if key_id.is_some() {

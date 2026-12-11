@@ -19,6 +19,9 @@
 //!   [`retry_config`], [`transfer_opts`], [`build_with_opts!`].
 //! - [`SchemeEnv`]: how a store's environment is split between heph's own
 //!   namespaces and the ambient one.
+//! - What every backend plugin builds the same way: [`env_prefixes`],
+//!   [`reject_endpoint_and_region`], [`material_error`] and
+//!   [`build_auth_classified`].
 //!
 //! `object_store` is re-exported so a backend builds its store against the same
 //! version, with the features this crate turned on.
@@ -27,6 +30,7 @@ mod auth;
 mod backend;
 mod client;
 mod env;
+mod plugin_support;
 
 pub use auth::{
     AuthError, TransientCheck, auth_classifying, classify_credential_error, is_auth_chain, mark,
@@ -39,6 +43,10 @@ pub use client::{
 };
 pub use env::SchemeEnv;
 pub use object_store;
+pub use plugin_support::{
+    ClassifiedBuilder, build_auth_classified, env_prefixes, material_error,
+    reject_endpoint_and_region,
+};
 
 #[cfg(test)]
 mod tests;
