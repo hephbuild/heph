@@ -768,7 +768,7 @@ fn a_missing_backend_plugin_does_not_block_commands_that_use_no_cache() -> anyho
         describe(&out)
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("left out of this command"),
+        String::from_utf8_lossy(&out.stderr).contains("remote cache `remote` (s3://) skipped"),
         "the cache is left out silently\n{}",
         describe(&out)
     );
