@@ -66,6 +66,25 @@ impl Scrub {
         self.needles = OnceLock::new();
     }
 
+    /// Also scrub `added` (those not scrubbed already), and stop scrubbing
+    /// `removed`: a refreshed credential's swap
+    /// ([`RequestState::rotate_scrub`](crate::engine::request_state::RequestState::rotate_scrub)).
+    pub(crate) fn rotate(&mut self, added: &[Arc<str>], removed: &[Arc<str>]) {
+        self.values.retain(|v| !removed.iter().any(|r| **r == **v));
+        for v in added {
+            if !self.values.iter().any(|x| **x == **v) {
+                self.values.push(v.to_string());
+            }
+        }
+        self.needles = OnceLock::new();
+    }
+
+    /// How many values it scrubs.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
     /// Also scrub what `other` scrubs.
     pub fn extend_from(&mut self, other: &Self) {
         self.extend(other.values.iter().cloned());

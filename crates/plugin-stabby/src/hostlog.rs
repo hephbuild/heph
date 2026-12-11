@@ -21,7 +21,7 @@
 //! A plugin's lines reach the host unredacted, so the host scrubs each one of
 //! the credential material this process holds ([`add_log_redaction`], D14).
 
-use hdriver_support::redact::{Needles, redact_str};
+use hdriver_support::redact::{MaterialHistory, Needles, redact_str};
 use hplugin::driver::REDACT_MIN_LEN;
 use plugin_abi::pb;
 use std::borrow::Cow;
@@ -217,6 +217,9 @@ struct LiveRedactions {
     /// The scrubber over `order`; `None` when it is empty. Rebuilt on each
     /// change, which is an acquire, never a log line.
     needles: Option<Arc<Needles>>,
+    /// Which of `order` are which refreshed credential's
+    /// ([`rotate_log_redaction`]); empty until a refresh.
+    history: MaterialHistory,
 }
 
 impl LiveRedactions {
@@ -238,6 +241,36 @@ impl LiveRedactions {
             if let Some(old) = self.order.pop_front() {
                 self.known.remove(&old);
             }
+        }
+        if changed {
+            self.needles = Needles::new(&self.order);
+        }
+        changed
+    }
+
+    /// Add `new`, the material that replaced `held` for the credential
+    /// resolved under `key`, and drop the values of that credential's
+    /// material [`KEPT_MATERIALS`] refreshes old. Returns whether the set
+    /// changed.
+    fn rotate<'a>(
+        &mut self,
+        key: &str,
+        held: impl IntoIterator<Item = &'a str>,
+        new: impl IntoIterator<Item = &'a str>,
+        max: usize,
+    ) -> bool {
+        let rotated = self.history.rotate(key, held, new);
+        let mut changed = false;
+        if !rotated.removed.is_empty() {
+            let before = self.order.len();
+            self.order.retain(|v| !rotated.removed.contains(v));
+            for v in &rotated.removed {
+                self.known.remove(v);
+            }
+            changed = self.order.len() != before;
+        }
+        if self.add(rotated.added.iter().map(|v| &**v), max) {
+            return true;
         }
         if changed {
             self.needles = Needles::new(&self.order);
@@ -283,6 +316,36 @@ pub fn add_log_redaction<'a>(values: impl IntoIterator<Item = &'a str>) {
     set.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add(values, MAX_LOG_REDACTIONS);
+}
+
+/// Scrub `new`, the material that replaced `held` for the credential
+/// resolved under `key` (a refresh), out of every plugin log line forwarded
+/// from now on, and stop scrubbing the values of that credential's material
+/// [`KEPT_MATERIALS`] refreshes old, which [`add_log_redaction`] may have
+/// added when it was acquired. Within [`MAX_LOG_REDACTIONS`] still.
+///
+/// [`KEPT_MATERIALS`]: hdriver_support::redact::KEPT_MATERIALS
+pub fn rotate_log_redaction<'a>(
+    key: &str,
+    held: impl IntoIterator<Item = &'a str>,
+    new: impl IntoIterator<Item = &'a str>,
+) {
+    live_redactions()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .rotate(key, held, new, MAX_LOG_REDACTIONS);
+}
+
+/// Whether plugin log lines are scrubbed of `value` now: for a test of a
+/// caller that adds or rotates values.
+#[doc(hidden)]
+pub fn log_redaction_holds(value: &str) -> bool {
+    value.len() >= REDACT_MIN_LEN
+        && live_redactions()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .known
+            .contains(value)
 }
 
 fn live_needles() -> Option<Arc<Needles>> {
@@ -773,6 +836,35 @@ mod tests {
                 "value-one-0123 value-two-0123 value-three-0123"
             ),
             "value-one-0123 [redacted] [redacted]"
+        );
+    }
+
+    /// R-I11: a refreshed credential keeps its current material and the 4
+    /// before it; the one acquired first (added unattributed, as every
+    /// acquire is) leaves at the fifth refresh, and the scrubber with it.
+    #[test]
+    fn a_rotation_keeps_the_current_material_and_the_four_before_it() {
+        use hdriver_support::redact::KEPT_MATERIALS;
+        let mut set = super::LiveRedactions::default();
+        let tok = |i: usize| format!("rotating-token-{i:04}");
+        assert!(set.add([tok(0).as_str(), "unrelated-value-0123"], 1024));
+        for i in 1..=1000 {
+            assert!(set.rotate("cred", [tok(i - 1).as_str()], [tok(i).as_str()], 1024));
+            assert!(set.order.len() <= KEPT_MATERIALS + 1, "{i}");
+        }
+        assert_eq!(set.order.len(), KEPT_MATERIALS + 1);
+        assert!(set.holds([
+            tok(1000 - KEPT_MATERIALS + 1).as_str(),
+            "unrelated-value-0123"
+        ]));
+        assert!(!set.holds([tok(1000 - KEPT_MATERIALS).as_str()]));
+        assert!(!set.holds([tok(0).as_str()]));
+        // A rotation to a kept material changes nothing.
+        assert!(!set.rotate("cred", [], [tok(998).as_str()], 1024));
+        let needles = set.needles.as_ref().expect("needles");
+        assert_eq!(
+            hdriver_support::redact::redact_str(needles, &format!("{} {}", tok(995), tok(996))),
+            format!("{} [redacted]", tok(995))
         );
     }
 }

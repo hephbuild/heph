@@ -248,6 +248,48 @@ fn redact_plugin_logs(material: &Material) {
     hplugin_stabby::host::add_log_redaction(material.secrets());
 }
 
+/// A run's own redaction sets, which [`redact_adopted`] adds a refreshed
+/// material to: the failure scrub of the run's consumer and its live log
+/// (`None` for a run without log capture, R-E6).
+#[derive(Debug, Clone, Copy)]
+pub struct RunRedaction<'a> {
+    pub(crate) consumer: Option<&'a Addr>,
+    pub(crate) log: Option<&'a crate::engine::run_log::RunLog>,
+}
+
+/// The redaction steps of adopting `new`, which replaces `held` as the
+/// material of the credential resolved under `key` mid-run (R-I16 steps 1 to
+/// 3, in that order), done before the material is held, served or written:
+///
+/// 1. every plugin log line, process-wide (D14);
+/// 2. the consumer's recorded failure ([`RequestState::rotate_scrub`]);
+/// 3. the run's live log, from its next byte ([`RunLog::add_needles`]).
+///
+/// `run` is `None` once the run is closed: steps 2 and 3 are skipped, as
+/// R-I16 asks. Each set keeps the credential's current material and the 4
+/// before it, `held` (the material the run started with) among them; an
+/// older value leaves every set (R-E7).
+///
+/// [`RunLog::add_needles`]: crate::engine::run_log::RunLog::add_needles
+pub fn redact_adopted(
+    rs: &RequestState,
+    key: &str,
+    held: &Material,
+    new: &Material,
+    run: Option<RunRedaction<'_>>,
+) {
+    hplugin_stabby::host::rotate_log_redaction(key, held.secrets(), new.secrets());
+    let Some(run) = run else {
+        return;
+    };
+    if let Some(consumer) = run.consumer {
+        rs.rotate_scrub(consumer, key, held.secrets(), new.secrets());
+    }
+    if let Some(log) = run.log {
+        log.add_needles(key, held.secrets(), new.secrets());
+    }
+}
+
 /// Material plus everything a human needs to know about how it got here.
 #[derive(Debug, Clone)]
 pub struct Acquired {
@@ -5102,3 +5144,7 @@ mod files_tests;
 #[cfg(test)]
 #[path = "credential_rewrite_tests.rs"]
 mod rewrite_tests;
+
+#[cfg(test)]
+#[path = "credential_redaction_tests.rs"]
+mod redaction_tests;
