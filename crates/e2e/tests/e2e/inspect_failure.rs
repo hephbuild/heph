@@ -404,9 +404,10 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
         .collect();
     assert_eq!(
         keys.len(),
-        22,
+        23,
         "addr, file, slot, stage, message, location, hints, causes, truncated, \
-         message_is_end, message_without_end, boundary, credential_walk, hashin, \
+         message_is_end, message_without_end, boundary, credential_walk, \
+         credential_refresh, hashin, \
          failed_at, log, log_lines, log_replaced, out, not_kept, fixes, \
          fixes_not_written: {json}"
     );

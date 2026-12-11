@@ -313,6 +313,52 @@ async fn cell_material_served_by_another_runs_helper_is_scrubbed_for_this_consum
     drop((a.teardown, b.teardown));
 }
 
+/// R-E6, the documented exemption: a run without log capture (an
+/// invocation's, `log: None`) keeps its spawn-time needles, so a refreshed
+/// token the target prints to the terminal is not scrubbed there; its
+/// failure scrub still learns the refreshed token, and the file is
+/// rewritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_without_log_capture_still_updates_the_failure_scrub() {
+    let home = tempfile::tempdir().expect("home");
+    let engine = engine(home.path());
+    let key = "no-log-capture-key";
+    let held = acquired(token("no-log-capture-old", 3600), key);
+    let run = present(&engine, home.path(), &held).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cell = Arc::new(CredentialCell::default());
+    // The run's log stands in for what the terminal would have scrubbed
+    // with: this run hands the live credential none.
+    let uncaptured = LiveRun::new(
+        &run.rs,
+        Some(&run.consumer),
+        None,
+        Some((Arc::clone(&run.files), run.index)),
+    );
+    let live = live_on(
+        &cell,
+        counting(&calls, key, 7200),
+        home.path(),
+        held.material.clone(),
+        key,
+        uncaptured,
+    );
+    let new = format!("{key}-token-1");
+    assert!(!run.scrubs(&new), "the fixture has teeth");
+
+    let outcome = live.refresh().await;
+    assert!(matches!(outcome, Outcome::Refreshed { .. }), "{outcome:?}");
+    assert!(run.scrubs(&new), "the failure scrub learned the new token");
+    assert!(log_redaction_holds(&new), "and the plugin log set");
+    assert_eq!(
+        run.log.needle_count(),
+        1,
+        "no log capture: the spawn-time needles stay as they were"
+    );
+    assert_eq!(std::fs::read_to_string(run.file()).expect("read"), new);
+    drop(run.teardown);
+}
+
 /// R-I1, R-I16: a refresh that finishes after teardown is held and scrubbed
 /// from plugin logs only: no file comes back, the run's own redaction sets
 /// are untouched.

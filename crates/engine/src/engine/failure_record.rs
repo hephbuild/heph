@@ -298,6 +298,11 @@ pub(crate) fn compact_as(
     );
     rec.entry = entry.map(Addr::format).unwrap_or_default();
     rec.causes = causes;
+    // What the run's refresh-ahead timer did before it failed (R-D12).
+    if let Some(r) = downcast_chain_ref::<hplugin::diagnostic::RefreshEventsFrame>(e) {
+        let skip = r.0.len().saturating_sub(hcore::failure::REFRESH_EVENTS_CAP);
+        rec.credential_refresh = r.0.iter().skip(skip).cloned().collect();
+    }
     rec.more_causes = more_causes;
     match end_in {
         EndIn::Absent => {}
@@ -652,6 +657,9 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         cancelled: _,
         surface_top: _,
         streamed: _,
+        // Addresses, file names, typed outcomes and times (R-D12): the
+        // timer's events carry no material.
+        credential_refresh: _,
         left_behind,
         diagnostic,
         causes,

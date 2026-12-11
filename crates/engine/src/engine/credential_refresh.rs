@@ -485,6 +485,11 @@ struct Shared {
     rs: Weak<RequestState>,
     consumer: String,
     tallies: parking_lot::Mutex<Vec<Tally>>,
+    /// The events emitted so far, the last [`REFRESH_EVENTS_CAP`]: what a
+    /// failure's record keeps (R-D12).
+    ///
+    /// [`REFRESH_EVENTS_CAP`]: hcore::failure::REFRESH_EVENTS_CAP
+    emitted: parking_lot::Mutex<std::collections::VecDeque<CredentialRefreshData>>,
 }
 
 impl Shared {
@@ -513,6 +518,13 @@ impl Shared {
             data.files.clone_from(&t.files);
         }
         data.consumer.clone_from(&self.consumer);
+        {
+            let mut emitted = self.emitted.lock();
+            if emitted.len() >= hcore::failure::REFRESH_EVENTS_CAP {
+                emitted.pop_front();
+            }
+            emitted.push_back(data.clone());
+        }
         if let Some(rs) = self.rs.upgrade() {
             rs.emit(BuildEventKind::CredentialRefresh(Box::new(data)));
         }
@@ -570,6 +582,7 @@ impl RunRefresher {
             rs: Arc::downgrade(rs),
             consumer,
             tallies: parking_lot::Mutex::new(tallies),
+            emitted: parking_lot::Mutex::default(),
         });
         for (i, t) in timed.iter().enumerate() {
             let point = t.schedule.point();
@@ -648,6 +661,13 @@ impl RunRefresher {
                 ))
             })
             .collect()
+    }
+
+    /// The events emitted so far, oldest first: what the failure's record
+    /// keeps (R-D12). `stopped` is not among them: teardown reports it after
+    /// the failure is made.
+    pub(crate) fn emitted(&self) -> Vec<CredentialRefreshData> {
+        self.shared.emitted.lock().iter().cloned().collect()
     }
 
     /// Stop the task and report `stopped` for each credential. Teardown

@@ -534,6 +534,60 @@ async fn a_failed_refresh_ahead_is_named_in_the_targets_failure_report() -> anyh
     Ok(())
 }
 
+/// R-D12: `heph inspect failure --json` carries what the run's timer did
+/// before the target failed: `armed`, then the failed refresh, read from the
+/// failure slot alone.
+#[tokio::test]
+async fn inspect_failure_json_carries_the_refresh_events() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let counter = dir.path().join("runs");
+    let marker = dir.path().join("failed");
+    let ws = workspace();
+    write_credential(
+        &ws,
+        &counting_source(&counter, Some((2, &marker))),
+        Some("20s"),
+        FILE,
+    );
+    let wait = format!(
+        "i=0; while [ ! -e '{}' ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done",
+        marker.display()
+    );
+    write_consumer(&ws, &[&wait, "sleep 1", "exit 1"], "cache = False,");
+    let run = run(&ws.engine, USE).await?;
+    assert!(run.res.is_err(), "the target fails on its own");
+    ws.engine.failure_slots().writes_drained().await;
+
+    let addr = parse_addr(USE)?;
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &addr)?
+        .context("a recorded failure")?;
+    let json = serde_json::to_value(&view)?;
+    let events = json["credential_refresh"]
+        .as_array()
+        .with_context(|| format!("credential_refresh: {json}"))?;
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|e| e["outcome"]["kind"].as_str())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"armed"), "{json}");
+    let failed = events
+        .iter()
+        .find(|e| e["outcome"]["kind"] == "failed")
+        .with_context(|| format!("a failed refresh: {json}"))?;
+    assert_eq!(failed["credential"], CRED, "{failed}");
+    assert_eq!(failed["files"], serde_json::json!(["tok"]), "{failed}");
+    assert_eq!(
+        failed["outcome"]["reason"],
+        serde_json::json!({"kind": "source_exit", "code": 3}),
+        "{failed}"
+    );
+    assert!(
+        !kinds.contains(&"stopped"),
+        "teardown reports `stopped` after the failure is made: {json}"
+    );
+    Ok(())
+}
+
 /// R-I5, O-R8: a target source cannot be re-run mid-run. The timer reports
 /// `cannot_refresh{target_source}` once and stops trying: one event, and
 /// the producer ran once.
