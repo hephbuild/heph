@@ -13,7 +13,7 @@ use hattach::{Row, ScanSkip};
 
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
-use crate::commands::progress_app::run_engine_command_out;
+use crate::commands::progress_app::run_lenient_engine_command_out;
 use crate::engine::file_view::{failure_names_target, failure_text};
 use crate::engine::{
     Explain, ExplainReason, FileTargets, FileTargetsRefused, FileView, Skipped, get_cwp, get_root,
@@ -334,7 +334,7 @@ async fn execute_async(
     let file = root_relative(path, get_cwp()?.as_str(), &get_root()?);
     let explain = args.explain;
     let json = args.out.clone();
-    run_engine_command_out(
+    run_lenient_engine_command_out(
         format!("Attached to {path}"),
         sink,
         session,

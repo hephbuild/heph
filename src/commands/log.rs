@@ -111,7 +111,8 @@ async fn execute_async(
     global: GlobalOptions,
 ) -> anyhow::Result<Shown> {
     let addr = parse_addr_arg(&args.addr)?;
-    let (engine, _shutdown) = bootstrap::new_engine(&global, session)?;
+    // Reads local logs only: a missing cache backend is no reason to fail (D23).
+    let (engine, _shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     // Runs going on in other hephs: found through the sessions under HOME.
     // `HEPH_NO_SESSION` turns recording off, not looking.
     let sessions = SessionRoot::for_reading(std::env::var_os("HOME").as_deref());

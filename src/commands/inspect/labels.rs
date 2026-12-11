@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
-use crate::commands::progress_app::run_engine_command_out;
+use crate::commands::progress_app::run_lenient_engine_command_out;
 use crate::commands::utils::package_matcher_or_all;
 use crate::tui::{BufferedStdout, LogSink};
 
@@ -57,7 +57,7 @@ async fn execute_async(
     let matcher = package_matcher_or_all(args.matcher.as_deref())?;
     let source = args.source();
     let json = args.out.clone();
-    run_engine_command_out(
+    run_lenient_engine_command_out(
         format!("Labels {matcher:?}"),
         sink,
         session,
