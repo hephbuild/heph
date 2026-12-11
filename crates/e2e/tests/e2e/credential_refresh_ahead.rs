@@ -16,8 +16,7 @@ use crate::common::{self, Workspace};
 use crate::run_json::{JsonRun, run_json, run_json_cancel_on_file};
 use anyhow::Context as _;
 use hcore::events::{
-    CannotRefreshReason, CredentialRefreshData, RefreshFailReason, RefreshFrom, RefreshOutcome,
-    RefreshVia,
+    CredentialRefreshData, RefreshFailReason, RefreshFrom, RefreshOutcome, RefreshVia,
 };
 use heph::engine::credential_refresh::Timing;
 use heph::engine::event::{BuildEvent, BuildEventKind};
@@ -29,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The consumer.
-const USE: &str = "//app:use";
+pub(super) const USE: &str = "//app:use";
 /// The credential.
 const CRED: &str = "//auth:c";
 /// Long enough for any run here, short enough that a hang fails the test.
@@ -39,7 +38,7 @@ const BOUND: Duration = Duration::from_secs(90);
 const PAST_THE_POINT: Duration = Duration::from_secs(8);
 
 /// A workspace whose timers run with a 1 s floor and slice.
-fn workspace() -> Workspace {
+pub(super) fn workspace() -> Workspace {
     Workspace::with_refresh_timing(timing())
 }
 
@@ -74,10 +73,11 @@ target(name = "c", driver = "auth.credential", sources = [{source}], {ttl}
 }
 
 /// The file presentation every test but the zero-cost ones uses.
-const FILE: &str = r#"{"files": {"tok": "${token}"}, "env": {"TOK_FILE": "${file:tok}"}}"#;
+pub(super) const FILE: &str =
+    r#"{"files": {"tok": "${token}"}, "env": {"TOK_FILE": "${file:tok}"}}"#;
 
 /// `//app:use` running `lines` (bash), holding `//auth:c`.
-fn write_consumer(ws: &Workspace, lines: &[&str], extra: &str) {
+pub(super) fn write_consumer(ws: &Workspace, lines: &[&str], extra: &str) {
     let run = lines
         .iter()
         .map(|l| format!("{l:?}"))
@@ -103,7 +103,7 @@ const WAIT_FOR_A_NEW_TOKEN: &[&str] = &[
 ];
 
 /// `heph run <addr> --json`, bounded.
-async fn run(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<JsonRun> {
+pub(super) async fn run(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<JsonRun> {
     let m = Matcher::Addr(parse_addr(addr)?);
     let run = tokio::time::timeout(BOUND, run_json(engine, &m, &["--json"], None))
         .await
@@ -112,7 +112,7 @@ async fn run(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<JsonRun> {
 }
 
 /// Every `credential_refresh` event in `events`.
-fn refreshes(events: &[BuildEvent]) -> Vec<&CredentialRefreshData> {
+pub(super) fn refreshes(events: &[BuildEvent]) -> Vec<&CredentialRefreshData> {
     events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -132,7 +132,7 @@ fn source_runs(counter: &Path) -> usize {
 }
 
 /// `ExecuteStart`s of `addr` in `events`.
-fn starts(events: &[BuildEvent], addr: &str) -> usize {
+pub(super) fn starts(events: &[BuildEvent], addr: &str) -> usize {
     events
         .iter()
         .filter(|e| matches!(&e.kind, BuildEventKind::ExecuteStart { addr: a, .. } if a == addr))
@@ -156,7 +156,9 @@ async fn output_in(
 }
 
 /// The one `stopped` among `events`, which must be the last.
-fn assert_stopped_last(events: &[&CredentialRefreshData]) -> anyhow::Result<(u32, u32, u32)> {
+pub(super) fn assert_stopped_last(
+    events: &[&CredentialRefreshData],
+) -> anyhow::Result<(u32, u32, u32)> {
     let stopped: Vec<_> = events
         .iter()
         .filter(|d| matches!(d.outcome, RefreshOutcome::Stopped { .. }))
@@ -1037,48 +1039,5 @@ async fn a_refreshed_token_printed_by_the_target_is_scrubbed_from_log_and_failur
     for t in &tokens {
         assert!(!failed.boxes.contains(t.as_str()), "{t} in the failure box");
     }
-    Ok(())
-}
-
-/// R-I5, O-R8: a target source cannot be re-run mid-run. The timer reports
-/// `cannot_refresh{target_source}` once and stops trying: one event, and
-/// the producer ran once.
-#[tokio::test]
-async fn the_timer_reports_a_target_sources_cannot_refresh_once() -> anyhow::Result<()> {
-    let ws = workspace();
-    ws.write_build_file(
-        "auth",
-        &format!(
-            r#"
-target(name = "fetch", driver = "bash", out = {{"credential": "cred.json"}}, cache = False,
-       run = "printf '{{\"token\":\"t\"}}' > cred.json")
-target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], ttl = "20s",
-       present = {FILE})
-"#
-        ),
-    );
-    // Long enough for several floors past the refresh point.
-    write_consumer(&ws, &["sleep 9", "echo hi > o.txt"], "cache = False,");
-    let run = run(&ws.engine, USE).await?;
-    run.res?;
-    let events = refreshes(&run.events);
-    let cannot: Vec<_> = events
-        .iter()
-        .filter(|d| matches!(d.outcome, RefreshOutcome::CannotRefresh { .. }))
-        .collect();
-    assert_eq!(cannot.len(), 1, "reported once: {events:?}");
-    assert_eq!(
-        cannot.first().map(|d| &d.outcome),
-        Some(&RefreshOutcome::CannotRefresh {
-            reason: CannotRefreshReason::TargetSource
-        })
-    );
-    let (attempts, refreshed, _) = assert_stopped_last(&events)?;
-    assert_eq!((attempts, refreshed), (1, 0), "{events:?}");
-    assert_eq!(
-        starts(&run.events, "//auth:fetch"),
-        1,
-        "the producer ran once"
-    );
     Ok(())
 }
