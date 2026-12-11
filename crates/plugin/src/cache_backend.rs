@@ -144,21 +144,41 @@ pub enum FailureKind {
     Auth,
 }
 
-/// The typed kind of a backend failure, carried as an error's context
-/// (`.context(BackendFailure::AUTH)`) so it survives any wrapping;
+/// A backend failure typed with its [`FailureKind`]: a wrapper around the
+/// backend's own error ([`source`](std::error::Error::source) is that error),
+/// so it is a link of its own in any chain and survives any wrapping;
 /// [`BackendFailure::kind_of`] finds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Its Display is a fixed short marker. A renderer that wants only the
+/// backend's words skips the link by type (`downcast_ref::<BackendFailure>`),
+/// never by its text.
+#[derive(Debug)]
 pub struct BackendFailure {
-    pub kind: FailureKind,
+    kind: FailureKind,
+    inner: anyhow::Error,
 }
 
 impl BackendFailure {
-    pub const AUTH: Self = Self {
-        kind: FailureKind::Auth,
-    };
+    pub fn new(kind: FailureKind, inner: anyhow::Error) -> Self {
+        Self { kind, inner }
+    }
 
-    /// The kind `err` carries: [`FailureKind::Other`] unless a marker says
-    /// otherwise, at any depth.
+    /// `err` typed as a refused credential ([`FailureKind::Auth`]).
+    pub fn auth(err: anyhow::Error) -> anyhow::Error {
+        anyhow::Error::new(Self::new(FailureKind::Auth, err))
+    }
+
+    pub fn kind(&self) -> FailureKind {
+        self.kind
+    }
+
+    /// The backend's own error, which this one wraps.
+    pub fn inner(&self) -> &anyhow::Error {
+        &self.inner
+    }
+
+    /// The kind `err` carries: [`FailureKind::Other`] unless a
+    /// [`BackendFailure`] link says otherwise, at any depth.
     pub fn kind_of(err: &anyhow::Error) -> FailureKind {
         if let Some(f) = err.downcast_ref::<Self>() {
             return f.kind;
@@ -178,7 +198,11 @@ impl std::fmt::Display for BackendFailure {
     }
 }
 
-impl std::error::Error for BackendFailure {}
+impl std::error::Error for BackendFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.inner.as_ref())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -187,19 +211,56 @@ mod tests {
 
     #[test]
     fn an_auth_marker_is_found_at_any_depth() {
-        let err = Err::<(), _>(anyhow::anyhow!("403 Forbidden"))
-            .context(BackendFailure::AUTH)
+        let err = Err::<(), _>(BackendFailure::auth(anyhow::anyhow!("403 Forbidden")))
             .context("reading the manifest")
             .unwrap_err();
         assert_eq!(BackendFailure::kind_of(&err), FailureKind::Auth);
-        let root = anyhow::Error::new(BackendFailure::AUTH).context("listing");
+        let root = BackendFailure::auth(anyhow::anyhow!("401"));
         assert_eq!(BackendFailure::kind_of(&root), FailureKind::Auth);
+        // Further in than anyhow's own context walk reaches: under a foreign
+        // error's `source`.
+        #[derive(Debug)]
+        struct Foreign(anyhow::Error);
+        impl std::fmt::Display for Foreign {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("foreign")
+            }
+        }
+        impl std::error::Error for Foreign {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        let deep = anyhow::Error::new(Foreign(BackendFailure::auth(anyhow::anyhow!("401"))));
+        assert_eq!(BackendFailure::kind_of(&deep), FailureKind::Auth);
         let plain = anyhow::anyhow!("authentication failed").context("x");
         assert_eq!(
             BackendFailure::kind_of(&plain),
             FailureKind::Other,
             "text is never the signal"
         );
+    }
+
+    #[test]
+    fn the_wrapper_keeps_the_backend_error_as_its_source() {
+        let err = BackendFailure::auth(anyhow::anyhow!("token expired").context("refreshing"))
+            .context("open remote object k");
+        let links: Vec<String> = err.chain().map(ToString::to_string).collect();
+        assert_eq!(
+            links,
+            [
+                "open remote object k",
+                "authentication failed",
+                "refreshing",
+                "token expired"
+            ]
+        );
+        let marker = err
+            .chain()
+            .find_map(|l| l.downcast_ref::<BackendFailure>())
+            .expect("the marker is a typed link");
+        assert_eq!(marker.kind(), FailureKind::Auth);
+        assert_eq!(format!("{:#}", marker.inner()), "refreshing: token expired");
     }
 
     #[test]
