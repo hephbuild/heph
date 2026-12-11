@@ -512,27 +512,45 @@ client-go `ExecCredential`, the Docker helper's three keys. Hand-rolling those i
 how you get a subtly wrong one, and the set is closed because the number of such
 formats is small and known.
 
-**Source presets do not.** There is no `heph.auth.vault()`, no `heph.auth.op()`,
-no `heph.auth.aws_sso()`. That list has no end — every secret manager, every cloud
-CLI, every internal tool at every company — and each entry would be a workflow
-frozen into a plugin, ageing badly, for no gain over four lines of `exec` with a
-field map. **A source is `exec` (or, for an endpoint, `http` or `socket`) with
-a field map, or it is a target.**
+**Core has no source presets.** `auth` ships no `heph.auth.vault()`, no
+`heph.auth.op()`, no `heph.auth.aws_sso()`. That list has no end — every secret
+manager, every cloud CLI, every internal tool at every company — and each entry
+would be a workflow frozen into heph, ageing badly, for no gain over four lines
+of `exec` with a field map. **A source is `exec` (or, for an endpoint, `http`
+or `socket`) with a field map, or it is a target.**
+
+**A vendor plugin may ship pure functions that write one for you.** The
+command, the field map, the expiry key and the login command of a vendor's
+CLI are conventions a user should not have to look up, so the vendor's plugin
+can ship a BUILD function that returns the `heph.auth.exec(...)` (or `http`,
+or `env`) source a user would have written, over a CLI the user declares as a
+tool target. The function is pure: it reads no environment, runs nothing and
+adds no source kind. What acquires is the generic source it returns, so the
+expansion parses, keys and runs exactly as the hand-written form does, and an
+engine test holds each expansion's resolution key to the hand-written one's.
+The functions heph's own plugins ship are the next section.
 
 ### Vendor functions
 
-The `aws`, `gcp` and `k8s` plugins ship BUILD functions that write a vendor's
-conventions for you. They are pure and add no source kind: each returns exactly
-the `heph.auth.exec(...)` (or presentation) written out below, so it parses,
-keys and runs as the hand-written form does. An engine test holds each
-expansion's resolution key to the hand-written one's. The CLI comes from a tool
-target you declare (`tool`), never from the host. A function needs its plugin's
-entry in `plugins:` in `.hephconfig`; without it the BUILD file is refused
-naming the plugin and that entry.
+The `aws`, `gcp`, `k8s` and `gh` plugins ship these. Each is written out
+below as the source or presentation it returns. A CLI comes from a tool target
+you declare (`tool`), never from the host. A function needs its plugin's entry
+in `plugins:` in `.hephconfig` (see "What to list in `plugins:`"); without it
+the BUILD file is refused at evaluation, naming the plugin and saying to add
+its entry:
+
+```
+auth/BUILD:3:18-36: heph.aws.sso_profile: no plugin named "aws"; plugins with functions: auth, fs.
+A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in
+`.hephconfig`. See `heph inspect functions`
+```
 
 Every source function also takes `when`, `credentials`, `present` and `hint`,
-copied onto the source as written, and `bin`, the CLI's file name in the tool
-(`run[0]` and each `login` argv's first word).
+copied onto the source as written (a given `when` or `hint` replaces a
+function's default), and the ones that run a CLI take `bin`, the CLI's file
+name in the tool (`run[0]` and each `login` argv's first word). An empty
+string is refused for `bin` and for every other optional text argument, rather
+than read as "not given".
 
 **`heph.aws.sso_profile(profile, tool, bin = "aws", ttl = None)`**: an AWS SSO
 (IAM Identity Center) profile. With `profile = "main"`, `tool =
@@ -626,6 +644,80 @@ update-kubeconfig`): it holds no secret, so it is an artifact (see "Does the
 produced file hold a secret?"). Give the consumer the plugin's CLI as a tool and
 the gcp or aws credential in `credentials`, and the vendor plugin reads that
 presentation.
+
+Present the credential through a helper (`{"helper": {"dialect": "gcp",
+"audience": …}}`, or the `aws_process` profile `heph.aws.sso_profile` presents
+by default), and a deploy that outlives the material keeps working: the plugin
+asks the helper again, and the host re-runs the CLI in the credential's kept
+sandbox, with `HOME`, and answers with fresh material (D29). A snapshot
+presentation (an environment variable, a token file, `heph.auth.gcp(...)`'s
+file-sourced external account) does not refresh.
+
+The `gcp` presentations carry a *subject token* for workload identity
+federation, so their source must yield `id_token` (the CI source,
+`heph.gh.actions_id_token`, does). `heph.gcp.access_token` yields `bearer`,
+and a credential that pairs it with a `gcp` presentation is refused by kind.
+On a laptop, present the access token as gcloud reads one, a snapshot that
+does not refresh mid-run:
+
+```python
+present = {"files": {"token": "${token}"},
+           "env":   {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": "${file:token}"}}
+```
+
+What the real plugins need, as far as their sources say (O12; the tests run
+fakes, not the vendors' binaries):
+
+- `gke-gcloud-auth-plugin` asks `gcloud` for the token by default, and reads
+  Application Default Credentials only with
+  `--use_application_default_credentials`. So in the default mode the
+  consumer carries `gcloud` as a tool too, and gcloud finds the presented
+  external account through `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. The plugin
+  reads `CLOUDSDK_CONFIG` and `CLOUDSDK_ACTIVE_CONFIG_NAME` itself, but not
+  `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`.
+- Its token cache, `gke_gcloud_auth_plugin_cache`, is written beside the
+  kubeconfig, best effort: a directory it cannot write is ignored, so the
+  plugin needs no writable `HOME` for it. Whether gcloud itself needs one in a
+  sandbox has not been checked.
+- `aws eks get-token` signs with the SDK's credential chain, which runs the
+  presented profile's `credential_process`.
+
+`crates/bin-e2e/tests/credential_vendor.rs` runs both end to end, with fake
+CLIs and the shipped `gcp` and `aws` plugins: the plugin's second call, made
+after the first material lapsed, gets the material of the CLI's second run, in
+the kept sandbox.
+
+**GitHub's functions** are the `gh` plugin's. Each returns the same dict as
+the `heph.auth.*` source it stands for:
+
+| Function | Expands to | Yields | Applies |
+|---|---|---|---|
+| `heph.gh.cli_token(tool, bin = "gh", hostname = None)` | `heph.auth.exec([bin, "auth", "token"], tools = [tool])`, `login` `gh auth login`; `--hostname` on both when given | `bearer`, no expiry: never written to disk | wherever `bin` runs |
+| `heph.gh.job_token()` | `heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")` | `bearer` | `when = "env:GITHUB_ACTIONS"` |
+| `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"})` | `id_token`, read from the job's environment: never written to disk | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
+| `heph.gh.present(hosts = "github.com")` | a presentation: exactly `heph.auth.github(hosts)`, `GH_TOKEN` and the `git` helper | — | — |
+
+`heph.gh.present` is a second spelling of `heph.auth.github`, which stays in
+`auth`: its presentation is part of its source's resolution key, so routing it
+elsewhere would move every key it made. The two return the same presentation
+and key alike.
+
+`heph.auth.oidc("github_actions", …)`, and `heph.auth.oidc(…)` with no
+provider, is `heph.gh.actions_id_token(…)`: the function calls it through the
+function registry with the same arguments. Without the `gh` plugin it fails
+at BUILD evaluation:
+
+```
+heph.auth.oidc("github_actions") is the `gh` plugin's `heph.gh.actions_id_token`, and this
+workspace does not configure the `gh` plugin: add its entry (`path:` or `url:` of its
+manifest) to `plugins:` in `.hephconfig`
+```
+
+A hand-written `{"kind": "oidc"}` dict cannot reach a plugin, so one naming
+`github_actions`, or no provider, is refused at parse and pointed at the
+function. The mapping moved that source's resolution key once: it is the
+`http` request's now. The token was minted from the job's environment and
+never stored, so nothing re-acquires that was not already minted every run.
 
 ## Sources with dependencies
 
@@ -884,41 +976,11 @@ gives each entry's reason.
 and `auth.socket`. It names no vendor's endpoint or environment:
 `auth_plugin_names_no_vendor_source_namespace` in the same gate file fails on
 one. A vendor's source is a function of the vendor's plugin that expands to
-these. The BUILD surface is unchanged: `heph.auth.exec(...)` is still how a
-source is written, and a source's resolution key keeps its bytes (a golden
-test pins every kind and preset), except `heph.auth.oidc("github_actions")`'s,
-which moved once (below).
-
-**GitHub's functions** are the `gh` plugin's (`heph-gh-plugin`), pure, and
-each returns the same dict as the `heph.auth.*` source it stands for, so it
-keys like the hand-written one:
-
-| Function | Expands to | Yields | Applies |
-|---|---|---|---|
-| `heph.gh.cli_token(tool, bin = "gh", hostname = None)` | `heph.auth.exec([bin, "auth", "token"], tools = [tool])`, `login` `gh auth login` | `bearer`, no expiry: never written to disk | wherever `bin` runs |
-| `heph.gh.job_token()` | `heph.auth.env(["GITHUB_TOKEN"], kind = "bearer")` | `bearer` | `when = "env:GITHUB_ACTIONS"` |
-| `heph.gh.actions_id_token(audience = None)` | `heph.auth.http("$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<audience, percent-encoded>", headers = {"Authorization": "Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"}, fields = {"id_token": "value"})` | `id_token`, read from the job's environment: never written to disk | `when = "env:GITHUB_ACTIONS"`; the hint names `permissions: { id-token: write }` |
-| `heph.gh.present(hosts = "github.com")` | `heph.auth.github(hosts)`: `GH_TOKEN` and the `git` helper | — | — |
-
-Each source function takes `when`, `credentials`, `present` and `hint` like
-the `heph.auth.*` constructors; a given `when` or `hint` replaces the default.
-
-`heph.auth.oidc("github_actions", …)`, and `heph.auth.oidc(…)` with no
-provider, is `heph.gh.actions_id_token(…)`: the function calls it through the
-function registry with the same arguments. Without the `gh` plugin it fails
-at BUILD evaluation:
-
-```
-heph.auth.oidc("github_actions") is the `gh` plugin's `heph.gh.actions_id_token`, and this
-workspace does not configure the `gh` plugin: add its entry (`path:` or `url:` of its
-manifest) to `plugins:` in `.hephconfig`
-```
-
-A hand-written `{"kind": "oidc"}` dict cannot reach a plugin, so one naming
-`github_actions`, or no provider, is refused at parse and pointed at the
-function. The mapping moved that source's resolution key once: it is the
-`http` request's now. The token was minted from the job's environment and
-never stored, so nothing re-acquires that was not already minted every run.
+these (see "Vendor functions"). The BUILD surface is unchanged:
+`heph.auth.exec(...)` is still how a source is written, and a source's
+resolution key keeps its bytes (a golden test pins every kind and preset),
+except `heph.auth.oidc("github_actions")`'s, which moved once when it became
+the `gh` plugin's `http` request.
 
 **Presenters.** Each wire format belongs to the plugin that owns the format:
 
@@ -932,10 +994,32 @@ never stored, so nothing re-acquires that was not already minted every run.
 | `k8s.kubernetes` | `k8s` | the `kubernetes` dialect |
 | `oci.docker` | `oci` | the `docker` dialect, `heph.auth.docker` |
 
-`heph.auth.github` stays `auth`'s (a `GH_TOKEN` template plus `auth.git`): its
-presentation is part of its source's resolution key, so routing it elsewhere
-would move every key it made. `heph.gh.present()` returns the same
-presentation, so the two spellings key alike.
+`heph.auth.github` stays `auth`'s (a `GH_TOKEN` template plus `auth.git`); the
+`gh` plugin's `heph.gh.present()` is the same presentation under a second name
+(see "Vendor functions").
+
+### What to list in `plugins:`
+
+Everything under `heph.auth.*` is the builtin `auth` plugin's and needs no
+entry. Everything else does, and the entry is the plugin's cdylib manifest
+(`path:` or `url:`):
+
+| You write | Needs the entry for |
+|---|---|
+| `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, `git`, `github`, `azure_workload`, an `env`/`files` presentation | nothing (builtin `auth`) |
+| `heph.auth.oidc("github_actions")`, or `heph.auth.oidc()` with no provider | `gh` |
+| `heph.gh.cli_token`, `job_token`, `actions_id_token`, `present` | `gh` |
+| `heph.aws.sso_profile`, `heph.aws.ecr_login` | `aws` |
+| `heph.auth.aws_process`, `heph.auth.aws_web_identity`, a `helper` with `dialect = "aws"` (and so `sso_profile`'s default presentation) | `aws` |
+| `heph.gcp.access_token` | `gcp` |
+| `heph.auth.gcp`, a `helper` with `dialect = "gcp"` | `gcp` |
+| `heph.k8s.exec_credential`, a `helper` with `dialect = "kubernetes"` | `k8s` |
+| `heph.auth.docker`, a `helper` with `dialect = "docker"` | `oci` |
+
+A missing function's plugin fails the BUILD file at evaluation (the message is
+under "Vendor functions"); a missing presenter's plugin fails the consumer
+before anything is acquired (below). `heph inspect functions` lists the
+functions of every plugin the workspace configures.
 
 **A presentation needs its plugin configured.** The host does not link the
 vendor presenters. `aws`, `gcp` and `k8s` ship as cdylibs of their own

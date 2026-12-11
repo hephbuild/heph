@@ -1824,6 +1824,10 @@ mod tests {
         assert!(format!("{err:#}").contains("not both"), "{err:#}");
     }
 
+    /// O4: core (`heph.auth.*`) has no source preset for a product. This
+    /// guards `auth` only: a vendor's convenience functions live in its own
+    /// plugin (`heph.aws.*`, `heph.gcp.*`, `heph.gh.*`), as pure expansions
+    /// to these generic sources.
     #[test]
     fn there_is_no_source_preset_for_any_product() {
         let names: Vec<&str> = definitions(FunctionSlot::new())
@@ -1834,8 +1838,8 @@ mod tests {
         for banned in ["vault", "op", "onepassword", "aws_sso", "gcloud", "az"] {
             assert!(
                 !names.contains(&banned),
-                "`heph.auth.{banned}` must not exist: a source preset is a workflow frozen into a \
-                 plugin, and the list has no end"
+                "`heph.auth.{banned}` must not exist: core ships no source preset (the list has \
+                 no end); a vendor's function belongs to the vendor's plugin"
             );
         }
     }
