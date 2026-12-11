@@ -62,14 +62,23 @@ impl MaterialKind {
         }
     }
 
+    /// `aws` material's access key id, under each spelling it is accepted
+    /// under, canonical first: `AccessKeyId` is the AWS CLI's. A plugin that
+    /// reads `aws` material reads these, so it accepts exactly what
+    /// [`check`](Self::check) let through.
+    pub const AWS_ACCESS_KEY_ID: &'static [&'static str] = &["access_key_id", "AccessKeyId"];
+    /// `aws` material's secret access key; see [`Self::AWS_ACCESS_KEY_ID`].
+    pub const AWS_SECRET_ACCESS_KEY: &'static [&'static str] =
+        &["secret_access_key", "SecretAccessKey"];
+    /// `aws` material's optional session token; see
+    /// [`Self::AWS_ACCESS_KEY_ID`].
+    pub const AWS_SESSION_TOKEN: &'static [&'static str] = &["session_token", "SessionToken"];
+
     /// The fields material of this kind must hold, each with the spellings
     /// it is accepted under, canonical first. `Files` names files instead.
     pub fn required(self) -> &'static [&'static [&'static str]] {
         match self {
-            Self::Aws => &[
-                &["access_key_id", "AccessKeyId"],
-                &["secret_access_key", "SecretAccessKey"],
-            ],
+            Self::Aws => &[Self::AWS_ACCESS_KEY_ID, Self::AWS_SECRET_ACCESS_KEY],
             Self::Bearer => &[&["token"]],
             Self::IdToken => &[&["id_token"]],
             Self::Basic => &[&["username"], &["password"]],

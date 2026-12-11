@@ -1,6 +1,6 @@
 use super::*;
 use cache_objstore::object_store::memory::InMemory;
-use hplugin::cache_backend::CacheBackend;
+use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -28,12 +28,11 @@ use cache_objstore::object_store::gcp::{
 use cache_objstore::object_store::path::Path as ObjPath;
 use cache_objstore::object_store::{self, CredentialProvider};
 use cache_objstore::{
-    AuthError, NegotiatingConnector, ObjStoreBackend, SchemeEnv, auth_classifying, config_on,
-    no_transient_source, retry_config,
+    AuthError, NegotiatingConnector, ObjStoreBackend, SchemeEnv, build_auth_classified, config_on,
+    env_prefixes, material_error, reject_endpoint_and_region, retry_config,
 };
 use hplugin::cache_backend::{
-    BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, FailureKind, OpenRequest,
-    Opened,
+    BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, OpenRequest, Opened,
 };
 use hplugin::credential::source::MaterialKind;
 use std::path::{Path, PathBuf};
@@ -144,10 +143,7 @@ fn open_gcs(
     let uri = req.uri.as_str();
     let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
     reject_endpoint_and_region(req)?;
-    let prefixes: Vec<&str> = [req.cache_env_prefix.as_str(), GCS_ENV_PREFIX]
-        .into_iter()
-        .filter(|p| !p.is_empty())
-        .collect();
+    let prefixes = env_prefixes(req, GCS_ENV_PREFIX);
     let genv = SchemeEnv::split::<GoogleConfigKey>(&prefixes, req.env.iter().cloned())?;
     // Ambient: what object_store's own `from_env` reads, from the handed
     // environment: the bare `SERVICE_ACCOUNT` and `GOOGLE_*`. Folding the whole
@@ -209,39 +205,12 @@ fn open_gcs(
         (Some(gcloud), None) => gcloud_login_remedy(&builder, gcloud),
         _ => None,
     };
-    // Built twice: the first build resolves the credential provider the
-    // builder would pick, the second runs it behind `auth_classifying`, so a
-    // token endpoint's refusal reaches the host as an auth failure. Neither
-    // build touches the network.
-    let resolved = builder
-        .clone()
-        .build()
-        .with_context(|| format!("build GCS store for {uri}"))?;
-    let store = builder
-        .with_credentials(auth_classifying(
-            resolved.credentials(),
-            no_transient_source,
-        ))
-        .build()
-        .with_context(|| format!("build GCS store for {uri}"))?;
+    // A token endpoint's refusal reaches the host as an auth failure.
+    let store = build_auth_classified(builder, uri)?;
     Ok((
         ObjStoreBackend::new(Box::new(store), prefix, remedy, concurrency),
         remedy,
     ))
-}
-
-/// `endpoint` and `region` are S3's. Silently dropping them would leave a
-/// cache pointed at the wrong host with nothing in the output saying so.
-fn reject_endpoint_and_region(req: &OpenRequest) -> anyhow::Result<()> {
-    let field = match (&req.endpoint, &req.region) {
-        (Some(_), _) => "endpoint",
-        (_, Some(_)) => "region",
-        _ => return Ok(()),
-    };
-    anyhow::bail!(
-        "`{field}` is only supported for s3:// remote caches, not {}",
-        req.uri
-    )
 }
 
 /// object_store's `GoogleCloudStorageBuilder::from_env`, over `env` rather
@@ -328,17 +297,13 @@ impl CredentialProvider for ContextGcpProvider {
     type Credential = GcpCredential;
 
     async fn get_credential(&self) -> object_store::Result<Arc<GcpCredential>> {
-        let material = self.0.material().await.map_err(|e| {
-            // The host's own verdict on why there is no material is kept: a
-            // refusal stays a refusal, anything else stays retryable.
-            let auth = BackendFailure::kind_of(&e) == FailureKind::Auth;
-            let source: Box<dyn std::error::Error + Send + Sync> = e.into();
-            gcs_error(if auth {
-                Box::new(AuthError::new(source))
-            } else {
-                source
-            })
-        })?;
+        // The host's own verdict on why there is no material is kept: a
+        // refusal stays a refusal, anything else stays retryable.
+        let material = self
+            .0
+            .material()
+            .await
+            .map_err(|e| material_error("GCS", e))?;
         match material.fields.get("token") {
             Some(token) => Ok(Arc::new(GcpCredential {
                 bearer: token.clone(),

@@ -23,12 +23,12 @@ use cache_objstore::object_store::azure::{AzureConfigKey, AzureCredential, Micro
 use cache_objstore::object_store::path::Path as ObjPath;
 use cache_objstore::object_store::{CredentialProvider, ObjectStoreScheme};
 use cache_objstore::{
-    AuthError, ObjStoreBackend, SchemeEnv, auth_classifying, build_with_opts, config_on,
-    ensure_rustls_provider_installed, no_transient_source, retry_config,
+    ObjStoreBackend, SchemeEnv, build_auth_classified, build_with_opts, config_on,
+    ensure_rustls_provider_installed, env_prefixes, material_error, reject_endpoint_and_region,
+    retry_config,
 };
 use hplugin::cache_backend::{
-    BackendContext, BackendDecl, BackendFailure, CacheBackendFactory, FailureKind, OpenRequest,
-    Opened,
+    BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
 use hplugin::credential::source::MaterialKind;
@@ -136,14 +136,7 @@ pub fn open_backend(
     ctx: Arc<dyn BackendContext>,
 ) -> anyhow::Result<ObjStoreBackend> {
     let uri = req.uri.as_str();
-    let field = match (&req.endpoint, &req.region) {
-        (Some(_), _) => Some("endpoint"),
-        (_, Some(_)) => Some("region"),
-        _ => None,
-    };
-    if let Some(field) = field {
-        anyhow::bail!("`{field}` is only supported for s3:// remote caches, not {uri}");
-    }
+    reject_endpoint_and_region(req)?;
     let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
     let (scheme, path) = ObjectStoreScheme::parse(&url)
         .with_context(|| format!("recognize remote cache uri scheme {uri}"))?;
@@ -152,11 +145,7 @@ pub fn open_backend(
     }
     // The cache's own namespace first, then every Azure cache's: the most
     // specific one that says anything takes the store.
-    let prefixes: Vec<&str> = Some(req.cache_env_prefix.as_str())
-        .filter(|p| !p.is_empty())
-        .into_iter()
-        .chain([AZURE_ENV_PREFIX])
-        .collect();
+    let prefixes = env_prefixes(req, AZURE_ENV_PREFIX);
     let opts =
         SchemeEnv::split::<AzureConfigKey>(&prefixes, req.env.iter().cloned())?.opts(url.scheme());
     // A cdylib has its own statics, so its own TLS provider.
@@ -178,20 +167,7 @@ pub fn open_backend(
         ));
     }
     let remedy = azure_cli_login_remedy(&builder);
-    // Built twice: the first build resolves the credential provider the
-    // builder would pick, the second runs it behind the kit's auth
-    // classifier. Neither build touches the network.
-    let resolved = builder
-        .clone()
-        .build()
-        .with_context(|| format!("build Azure store for {uri}"))?;
-    let store = builder
-        .with_credentials(auth_classifying(
-            resolved.credentials(),
-            no_transient_source,
-        ))
-        .build()
-        .with_context(|| format!("build Azure store for {uri}"))?;
+    let store = build_auth_classified(builder, uri)?;
     Ok(ObjStoreBackend::new(
         Box::new(store),
         path,
@@ -248,29 +224,19 @@ impl CredentialProvider for ContextCredential {
     type Credential = AzureCredential;
 
     async fn get_credential(&self) -> cache_objstore::object_store::Result<Arc<AzureCredential>> {
-        let material = self.0.material().await.map_err(material_error)?;
+        // A refusal the host typed stays a refusal, so the cache is turned
+        // off with the remedy rather than retried.
+        let material = self
+            .0
+            .material()
+            .await
+            .map_err(|e| material_error(STORE, e))?;
         bearer_token(&material)
             .map(|token| Arc::new(AzureCredential::BearerToken(token.to_owned())))
             .map_err(|e| cache_objstore::object_store::Error::Generic {
                 store: STORE,
                 source: e.into(),
             })
-    }
-}
-
-/// A failure to get the material, as a store error. A refusal the host typed
-/// stays a refusal, so the cache is turned off with the remedy rather than
-/// retried.
-fn material_error(e: anyhow::Error) -> cache_objstore::object_store::Error {
-    let auth = BackendFailure::kind_of(&e) == FailureKind::Auth;
-    let source: Box<dyn std::error::Error + Send + Sync> = e.into();
-    cache_objstore::object_store::Error::Generic {
-        store: STORE,
-        source: if auth {
-            Box::new(AuthError::new(source))
-        } else {
-            source
-        },
     }
 }
 

@@ -65,10 +65,13 @@ const AWS_KEYS: &[&str] = &[
 ];
 
 // The material spellings accepted, first present wins: `AccessKeyId` from
-// the AWS CLI, `access_key_id` from a `fields` map an author wrote.
-const AWS_ACCESS_KEY_ID: &[&str] = &["access_key_id", "AccessKeyId"];
-const AWS_SECRET_ACCESS_KEY: &[&str] = &["secret_access_key", "SecretAccessKey"];
-const AWS_SESSION_TOKEN: &[&str] = &["session_token", "SessionToken"];
+// the AWS CLI, `access_key_id` from a `fields` map an author wrote. Core's
+// own, so the presenter, the cache backend and the host's kind check accept
+// the same material.
+const AWS_ACCESS_KEY_ID: &[&str] = hplugin::credential::source::MaterialKind::AWS_ACCESS_KEY_ID;
+const AWS_SECRET_ACCESS_KEY: &[&str] =
+    hplugin::credential::source::MaterialKind::AWS_SECRET_ACCESS_KEY;
+const AWS_SESSION_TOKEN: &[&str] = hplugin::credential::source::MaterialKind::AWS_SESSION_TOKEN;
 
 /// The helper fields this presenter reads (the auth plugin's `helper`
 /// presentation). Unknown keys — its `dialect`, other dialects' fields — are
