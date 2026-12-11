@@ -8,7 +8,7 @@ use std::io::Write as _;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
-use crate::commands::progress_app::run_engine_command_out;
+use crate::commands::progress_app::run_lenient_engine_command_out;
 use crate::commands::utils::{require_target, resolve_addr};
 use crate::htaddr::Addr;
 use crate::tui::LogSink;
@@ -59,7 +59,7 @@ async fn execute_async(
     let (a_label, b_label) = (a.format(), b.format());
     let no_transitive = args.no_transitive;
     let json = args.out.clone();
-    run_engine_command_out(
+    run_lenient_engine_command_out(
         format!("Path {a_label} ↔ {b_label}"),
         sink,
         session,
