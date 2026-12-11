@@ -19,7 +19,7 @@
 use crate::engine::Engine;
 use crate::engine::cache_credential::LAPSE_LOCK_WAIT;
 use crate::engine::credential::{
-    Acquired, AuthRequiredError, CommandExit, CommandFailedError, CredentialCell,
+    Acquired, AuthRequiredError, Chain, CommandExit, CommandFailedError, CredentialCell,
     CredentialLockBusy, DeclarationChanged, FilesWritten, Material, Rerun, RunFiles, RunRedaction,
     expires_later, redact_adopted,
 };
@@ -85,6 +85,11 @@ pub(crate) struct Refresher {
     /// The declaration as the first fetch read it.
     pub(crate) def: CredentialDef,
     pub(crate) source_index: usize,
+    /// The keys of the chain the first fetch acquired under (no visited
+    /// path, no consumer): a refresh re-runs under them, so it reads and
+    /// writes the store entry and cell the first fetch did. Empty for a
+    /// credential a target or a cache named.
+    pub(crate) chain: Chain,
     /// Replaces the engine's re-run, after the path and the permit.
     #[cfg(test)]
     pub(crate) fake: Option<FakeRun>,
@@ -102,11 +107,19 @@ enum RefreshPath {
 }
 
 impl Refresher {
-    pub(crate) fn new(engine: &Arc<Engine>, def: CredentialDef, source_index: usize) -> Self {
+    /// `chain` is the chain the first fetch acquired under; only its keys
+    /// are kept.
+    pub(crate) fn new(
+        engine: &Arc<Engine>,
+        def: CredentialDef,
+        source_index: usize,
+        chain: &Chain,
+    ) -> Self {
         Self {
             engine: Arc::downgrade(engine),
             def,
             source_index,
+            chain: chain.keys_only(),
             #[cfg(test)]
             fake: None,
         }
@@ -119,6 +132,7 @@ impl Refresher {
             engine: Weak::new(),
             def,
             source_index,
+            chain: Chain::root(),
             fake: Some(fake),
         }
     }
@@ -169,13 +183,25 @@ impl Refresher {
         let rerun = match path {
             RefreshPath::Simple => {
                 engine
-                    .rerun_without_engine(addr, &self.def, self.source_index, LAPSE_LOCK_WAIT)
+                    .rerun_without_engine(
+                        addr,
+                        &self.def,
+                        self.source_index,
+                        &self.chain,
+                        LAPSE_LOCK_WAIT,
+                    )
                     .await
             }
             RefreshPath::Nested => {
                 match tokio::time::timeout(
                     R_MAX,
-                    engine.rerun_nested(addr, &self.def, self.source_index, LAPSE_LOCK_WAIT),
+                    engine.rerun_nested(
+                        addr,
+                        &self.def,
+                        self.source_index,
+                        &self.chain,
+                        LAPSE_LOCK_WAIT,
+                    ),
                 )
                 .await
                 {
@@ -432,7 +458,9 @@ pub struct LiveRun {
     consumer: Option<Addr>,
     log: Option<Weak<RunLog>>,
     /// The run's rewritable files and this credential's index in them.
-    files: Option<(Arc<RunFiles>, usize)>,
+    /// Set once: a run's files are kept after its credentials are
+    /// presented ([`LiveCredential::attach_files`]).
+    files: std::sync::OnceLock<(Arc<RunFiles>, usize)>,
 }
 
 impl LiveRun {
@@ -441,27 +469,21 @@ impl LiveRun {
         Self::default()
     }
 
-    /// The run of `consumer` on `rs`, with its live log (`None` for a run
-    /// without log capture, R-E6) and its files, when this credential
-    /// qualified (R-I2).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the helper socket (U6b) and the run's timer (U7) build their run with it"
-        )
-    )]
+    /// The run on `rs` of `consumer` (`None` for a credential command's
+    /// presentation, whose output is material and has no failure of its
+    /// own to scrub), with its live log (`None` for a run without log
+    /// capture, R-E6) and its files, when this credential qualified (R-I2).
     pub(crate) fn new(
         rs: &Arc<RequestState>,
-        consumer: &Addr,
+        consumer: Option<&Addr>,
         log: Option<&Arc<RunLog>>,
         files: Option<(Arc<RunFiles>, usize)>,
     ) -> Self {
         Self {
             rs: Arc::downgrade(rs),
-            consumer: Some(consumer.clone()),
+            consumer: consumer.cloned(),
             log: log.map(Arc::downgrade),
-            files,
+            files: files.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
         }
     }
 }
@@ -509,20 +531,23 @@ impl std::fmt::Debug for LiveCredential {
 
 impl LiveCredential {
     /// `acquired`, as the run of `run` holds it, from the source `def`
-    /// declares at `acquired.source_index`. Its cell is the consumer-level
-    /// one (no parent keys), as presented credentials are acquired.
+    /// declares at `acquired.source_index`, acquired under `chain`. Its cell
+    /// is the one `chain`'s keys name: the consumer-level one (no parent
+    /// keys) for a credential a target named, a nested one for a credential
+    /// a credential command named; a refresh re-runs under the same keys.
     pub fn new(
         engine: &Arc<Engine>,
         addr: &Addr,
         def: &CredentialDef,
         acquired: Acquired,
+        chain: &Chain,
         clock: Clock,
         run: LiveRun,
     ) -> Arc<Self> {
-        let cell = engine.credential_cache.cell(&addr.format(), &[]);
+        let cell = engine.credential_cache.cell(&addr.format(), chain.keys());
         let source_index = acquired.source_index;
         let refresher = cell.live.refresher(
-            || Refresher::new(engine, def.clone(), source_index),
+            || Refresher::new(engine, def.clone(), source_index, chain),
             source_index,
         );
         Self::with_parts(
@@ -577,7 +602,13 @@ impl LiveCredential {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
-            || self.run.files.as_ref().is_some_and(|(f, _)| f.is_closed())
+            || self.run.files.get().is_some_and(|(f, _)| f.is_closed())
+    }
+
+    /// The run's files and this credential's index in them, kept once the
+    /// run's credentials are all presented. Only the first call counts.
+    pub fn attach_files(&self, files: Arc<RunFiles>, index: usize) {
+        drop(self.run.files.set((files, index)));
     }
 
     /// The cell's material, when it is this credential's and expires later
@@ -624,7 +655,7 @@ impl LiveCredential {
         if closed {
             return Adopted::Held { written: None };
         }
-        let written = match &self.run.files {
+        let written = match self.run.files.get() {
             Some((files, index)) => Some(files.rerender(*index, material).await),
             None => None,
         };

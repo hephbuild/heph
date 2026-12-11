@@ -143,7 +143,7 @@ async fn present(
     let rs = engine.new_state();
     let consumer = crate::engine::cache_test_support::addr("consumer");
     let (_mounts, teardown) = engine
-        .present_credentials(&rs, &consumer, sandbox.path(), &held(creds))
+        .present_credentials(&rs, &consumer, sandbox.path(), &held(creds), None)
         .await
         .expect("present");
     let root = credential_dir(sandbox.path());

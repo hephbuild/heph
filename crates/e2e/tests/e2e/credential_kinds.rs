@@ -223,31 +223,30 @@ async fn a_mismatching_target_source_writes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E2 on the helper socket's refresh: the host re-acquires from the chosen
-/// source alone (`refresh_credential_source`, what the socket calls on a
-/// lapse), and that acquire is checked exactly as the chain's is — refused
-/// typed, before the helper sees anything, and the producer's staged files
-/// go with the refusal.
+/// The helper half of `a_target_source_reports_cannot_refresh_once` (O-R8,
+/// R-I5): a helper refresh of a target source never re-runs it, since that
+/// resolves a target under the run's lock; the helper is told so, naming
+/// the credential, and nothing is acquired or stored. (A target source's
+/// kind is checked on its first acquire; no refresh re-checks it any more,
+/// since none re-runs it, and an exec source's kind is checked at parse.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_helper_refresh_checks_the_kind() -> anyhow::Result<()> {
+async fn a_helper_refresh_of_a_target_source_cannot_refresh() -> anyhow::Result<()> {
     let ws = target_source_workspace();
-    let res = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        ws.engine.refresh_credential_source(
-            &ws.engine.new_state(),
-            &parse_addr(CRED)?,
-            0,
-            &Chain::root(),
-        ),
+    let Err(e) = crate::credential_refresh::refresh_held(
+        &ws.engine,
+        CRED,
+        crate::credential_refresh::never_acquired(),
     )
-    .await?;
-    let Err(e) = res else {
-        panic!("the refresh must be refused for its kind");
+    .await
+    else {
+        panic!("a target source must not be refreshed");
     };
-    let (_, kind) = typed(e)?;
-    assert_eq!(
-        (kind.index, kind.label.as_str(), kind.presenter.as_str()),
-        (1, "target(//auth:fetch)", "auth.template"),
+    let msg = format!("{e:#}");
+    assert!(msg.contains(CRED), "names the credential: {msg}");
+    assert!(msg.contains("resolves a target"), "says why: {msg}");
+    assert!(
+        hcore::hmemoizer::find::<KindMismatch>(&e).is_none(),
+        "never re-run, so never kind-checked: {msg}"
     );
     let store = ws.engine.home.join("auth");
     for secret in [FIELD_SECRET, FILE_SECRET] {
