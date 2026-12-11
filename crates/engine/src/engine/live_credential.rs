@@ -93,6 +93,9 @@ pub(crate) struct Refresher {
     /// Replaces the engine's re-run, after the path and the permit.
     #[cfg(test)]
     pub(crate) fake: Option<FakeRun>,
+    /// Replaces the process's permits.
+    #[cfg(test)]
+    pub(crate) permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// How a refresh re-runs the chosen source (R-I5).
@@ -122,6 +125,8 @@ impl Refresher {
             chain: chain.keys_only(),
             #[cfg(test)]
             fake: None,
+            #[cfg(test)]
+            permits: None,
         }
     }
 
@@ -134,7 +139,20 @@ impl Refresher {
             source_index,
             chain: Chain::root(),
             fake: Some(fake),
+            permits: None,
         }
+    }
+
+    /// The permits a source run waits on: the process's, unless a test
+    /// gave this refresher its own. A paused-clock test needs its own: a
+    /// wait on a permit another test's runtime holds lets its clock
+    /// auto-advance.
+    fn permits(&self) -> &tokio::sync::Semaphore {
+        #[cfg(test)]
+        if let Some(own) = &self.permits {
+            return own;
+        }
+        &REFRESH_CLI
     }
 
     fn source(&self) -> Option<&SourceDecl> {
@@ -166,7 +184,7 @@ impl Refresher {
         };
         // Never closed, so never an error; a refresh that could not wait
         // would be one more CLI run than the cap.
-        let Ok(_permit) = REFRESH_CLI.acquire().await else {
+        let Ok(_permit) = self.permits().acquire().await else {
             return Fetched::Busy;
         };
         #[cfg(test)]

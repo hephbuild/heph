@@ -65,6 +65,33 @@ fn credential_teardown_none_does_not_allocate() {
         0,
         "a run with no credentials must not pay for refresh ahead (R-I14)"
     );
+    // Arming a run that kept no rewritable file spawns and allocates
+    // nothing either: the arm runs on every run with credentials.
+    let dir = tempfile::tempdir().expect("engine dir");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+    let engine =
+        Arc::new(Engine::new(crate::engine::Config::for_tests(dir.path())).expect("engine"));
+    let rs = engine.new_state();
+    let consumer = Addr::new(
+        hmodel::htpkg::PkgBuf::from("auth"),
+        "consumer".to_string(),
+        Default::default(),
+    );
+    let mut teardown = CredentialTeardown::none();
+    assert_eq!(
+        allocs_during(|| teardown.arm(
+            &rs,
+            &consumer,
+            crate::engine::credential_refresh::Timing::default()
+        )),
+        0,
+        "arming a run with no qualifying file must not pay for refresh ahead (R-I14)"
+    );
+    assert!(!teardown.is_armed());
 }
 
 #[test]

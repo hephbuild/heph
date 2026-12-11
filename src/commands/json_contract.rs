@@ -539,6 +539,59 @@ mod tests {
             "PatternRow" => Derived(crate::engine::file_view::PatternRow::__OUTPUT_SHAPE),
             // `hcore::events`', which cannot derive `output::Shape` either:
             // its `serde` names.
+            // `run --json`'s `credential_refresh` (O-R7): `hcore::events`'
+            // refresh types, their `serde` names.
+            "CredentialRefreshEntry" => {
+                Derived(crate::commands::run_json::CredentialRefreshEntry::__OUTPUT_SHAPE)
+            }
+            "RefreshVia" => Hand(&[("", "\"file\""), ("", "\"helper\""), ("", "\"unknown\"")]),
+            "RefreshFrom" => Hand(&[("", "\"source\""), ("", "\"store\""), ("", "\"unknown\"")]),
+            "RefreshOutcome" => Hand(&[
+                (".kind", "\"armed\""),
+                ("{kind=armed}.first_point", "number"),
+                ("{kind=armed}.lead_secs", "number"),
+                ("{kind=armed}.floor_secs", "number"),
+                (".kind", "\"refreshed\""),
+                (".kind", "\"still_current\""),
+                (".kind", "\"failed\""),
+                ("{kind=failed}.reason", "@RefreshFailReason"),
+                (".kind", "\"busy\""),
+                (".kind", "\"cannot_refresh\""),
+                ("{kind=cannot_refresh}.reason", "@CannotRefreshReason"),
+                (".kind", "\"short_lifetime\""),
+                (".kind", "\"snapshot_only\""),
+                ("{kind=snapshot_only}.reason", "@SnapshotOnlyReason"),
+                (".kind", "\"stopped\""),
+                ("{kind=stopped}.attempts", "number"),
+                ("{kind=stopped}.refreshed", "number"),
+                ("{kind=stopped}.failed", "number"),
+                (".kind", "\"unknown\""),
+            ]),
+            "RefreshFailReason" => Hand(&[
+                (".kind", "\"source_exit\""),
+                ("{kind=source_exit}.code", "number?"),
+                (".kind", "\"lock_busy\""),
+                (".kind", "\"store_stamp_unchanged\""),
+                (".kind", "\"cancelled\""),
+                (".kind", "\"login_required\""),
+                ("{kind=login_required}.command", "string"),
+                (".kind", "\"timed_out\""),
+                (".kind", "\"render_failed\""),
+                (".kind", "\"file_pinned\""),
+                (".kind", "\"declaration_changed\""),
+                (".kind", "\"unknown\""),
+            ]),
+            "CannotRefreshReason" => Hand(&[
+                ("", "\"target_source\""),
+                ("", "\"no_sandbox\""),
+                ("", "\"no_source\""),
+                ("", "\"unknown\""),
+            ]),
+            "SnapshotOnlyReason" => Hand(&[
+                ("", "\"file_pinned\""),
+                ("", "\"env\""),
+                ("", "\"unknown\""),
+            ]),
             "NotWrittenCause" => Hand(&[
                 ("", "\"signal\""),
                 ("", "\"high_exit\""),

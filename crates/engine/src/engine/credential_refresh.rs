@@ -723,51 +723,77 @@ fn planned(t: &Timed, now: SystemTime, timing: &Timing) -> Option<SystemTime> {
 /// The run's task: wake for the earliest credential, ask [`next_action`],
 /// refresh or sleep again. Ends when every credential has stopped; the
 /// run's teardown aborts it otherwise.
+///
+/// Due refreshes run concurrently inside this one task: a slow nested
+/// refresh (a login helper, up to its timeout) must not hold another
+/// credential of the run past its expiry. The process semaphore
+/// (`REFRESH_CLI_MAX`) still bounds the source runs. A credential in flight
+/// is out of the heap until its attempt is recorded, so it never has two.
 async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
+    use futures::StreamExt as _;
     use std::cmp::Reverse;
     let mut heap = std::collections::BinaryHeap::new();
+    let mut in_flight = futures::stream::FuturesUnordered::new();
     let start = tokio::time::Instant::now();
     for i in 0..timed.len() {
         heap.push(Reverse((start, i)));
     }
-    while let Some(Reverse((due, i))) = heap.pop() {
-        tokio::time::sleep_until(due).await;
-        let Some(t) = timed.get_mut(i) else {
-            continue;
-        };
-        if t.live.is_closed() {
-            continue;
+    loop {
+        let next_due = heap.peek().map(|Reverse((due, _))| *due);
+        if next_due.is_none() && in_flight.is_empty() {
+            return;
         }
-        match &mut t.memory {
-            Memory::Remembered { stamp_moved } | Memory::StillCurrent { stamp_moved, .. } => {
-                *stamp_moved = t.live.entry_stamp() != t.stamp;
-            }
-            _ => {}
-        }
-        let clock = t.live.clock().clone();
-        match next_action(
-            clock.wall(),
-            clock.mono(),
-            &t.schedule,
-            t.last_attempt,
-            t.memory,
-            &timing,
-        ) {
-            Action::Stop => {}
-            Action::Sleep(d, _) => heap.push(Reverse((clock.mono() + d, i))),
-            Action::Refresh => {
-                t.last_attempt = Some(clock.mono());
-                let attempt = {
-                    let mut tallies = shared.tallies.lock();
-                    let Some(tally) = tallies.get_mut(i) else {
-                        continue;
-                    };
-                    tally.attempts = tally.attempts.saturating_add(1);
-                    tally.attempts
+        tokio::select! {
+            biased;
+            Some((i, attempt, outcome)) = in_flight.next(), if !in_flight.is_empty() => {
+                let Some(t) = timed.get_mut(i) else {
+                    continue;
                 };
-                let outcome = t.live.refresh().await;
                 if record(&shared, i, t, attempt, outcome, &timing) {
-                    heap.push(Reverse((clock.mono(), i)));
+                    heap.push(Reverse((t.live.clock().mono(), i)));
+                }
+            }
+            () = tokio::time::sleep_until(next_due.unwrap_or(start)), if next_due.is_some() => {
+                let Some(Reverse((_, i))) = heap.pop() else {
+                    continue;
+                };
+                let Some(t) = timed.get_mut(i) else {
+                    continue;
+                };
+                if t.live.is_closed() {
+                    continue;
+                }
+                match &mut t.memory {
+                    Memory::Remembered { stamp_moved }
+                    | Memory::StillCurrent { stamp_moved, .. } => {
+                        *stamp_moved = t.live.entry_stamp() != t.stamp;
+                    }
+                    _ => {}
+                }
+                let clock = t.live.clock().clone();
+                match next_action(
+                    clock.wall(),
+                    clock.mono(),
+                    &t.schedule,
+                    t.last_attempt,
+                    t.memory,
+                    &timing,
+                ) {
+                    Action::Stop => {}
+                    Action::Sleep(d, _) => heap.push(Reverse((clock.mono() + d, i))),
+                    Action::Refresh => {
+                        t.last_attempt = Some(clock.mono());
+                        let attempt = {
+                            let mut tallies = shared.tallies.lock();
+                            let Some(tally) = tallies.get_mut(i) else {
+                                continue;
+                            };
+                            tally.attempts = tally.attempts.saturating_add(1);
+                            tally.attempts
+                        };
+                        let live = Arc::clone(&t.live);
+                        in_flight.push(async move { (i, attempt, live.refresh().await) });
+                    }
                 }
             }
         }
@@ -1356,3 +1382,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "credential_refresh_tests.rs"]
+mod run_tests;
