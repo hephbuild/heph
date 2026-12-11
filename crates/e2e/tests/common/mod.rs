@@ -25,8 +25,10 @@ pub use htestkit::{artifact_bytes, artifact_paths, artifact_string, root};
 
 /// The plugins whose presenters and BUILD functions a [`Workspace`] configures
 /// beside auth's (D7, D3): a workspace presenting through aws, gcp, gh,
-/// kubernetes or docker, or calling `heph.aws.*`, names these plugin entries,
-/// so the harness does too. `oci` here is its presenters only.
+/// kubernetes or docker, or calling `heph.aws.*` or `heph.gh.*`, names these
+/// plugin entries, so the harness does too. `oci` here is its presenters
+/// only: `heph.auth.oidc("github_actions")` is `heph.gh.actions_id_token`
+/// (D7).
 pub type PresenterPlugin = (
     &'static str,
     fn() -> Vec<Arc<dyn CredentialPresenter>>,
@@ -43,7 +45,11 @@ pub const PRESENTER_PLUGINS: [PresenterPlugin; 5] = [
         hplugin_gcp::presenters,
         hplugin_gcp::functions::functions,
     ),
-    ("gh", hplugin_gh::credential::presenters, |_| vec![]),
+    (
+        "gh",
+        hplugin_gh::credential::presenters,
+        hplugin_gh::credential::functions,
+    ),
     (
         hplugin_k8s::PLUGIN,
         hplugin_k8s::presenters,
@@ -71,14 +77,6 @@ fn presenter_plugin_parts(
     Ok(PluginParts::default()
         .with_presenters(presenters())
         .with_functions(functions))
-}
-
-/// The `gh` plugin's credential functions (`heph.gh.*`), which a
-/// [`Workspace`] configures: `heph.auth.oidc("github_actions")` is
-/// `heph.gh.actions_id_token` (D7).
-pub const GH_PLUGIN: &str = "gh";
-pub fn gh_credential_functions(_: &heph::engine::PluginInit) -> Result<PluginParts> {
-    Ok(PluginParts::default().with_functions(hplugin_gh::credential::functions()))
 }
 
 /// A fresh engine rooted at `root` — buildfile provider, bash driver — wired
@@ -340,7 +338,6 @@ impl Workspace {
                         presenter_plugin_parts(name, presenters, functions)
                     })
                 });
-        let builder = builder.with_plugin(GH_PLUGIN, gh_credential_functions);
         let builder = if let Some(p) = p {
             builder.with_parallelism(p)
         } else {
@@ -437,11 +434,8 @@ impl Workspace {
                 .register_plugin(name, |_| {
                     presenter_plugin_parts(name, presenters, functions)
                 })
-                .with_context(|| format!("reopen: register the {name} presenters"))?;
+                .with_context(|| format!("reopen: register the {name} plugin"))?;
         }
-        engine
-            .register_plugin(GH_PLUGIN, gh_credential_functions)
-            .context("reopen: register the gh credential functions")?;
         let engine = Arc::new(engine);
         engine.install_exec_runner_host();
         Ok(engine)
