@@ -603,7 +603,8 @@ async fn a_refresh_after_the_old_token_lapsed_still_rewrites() -> anyhow::Result
 
 /// R-I8: a refresh that failed does not fail the target; when the target
 /// then fails for its own reason, its failure report names the credential,
-/// the file, the old expiry and `heph auth login`.
+/// the file, the old expiry (RFC 3339), the exit code and the reason's own
+/// next action: no sign-in for a source that declares none.
 #[tokio::test]
 async fn a_failed_refresh_ahead_is_named_in_the_targets_failure_report() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -628,19 +629,22 @@ async fn a_failed_refresh_ahead_is_named_in_the_targets_failure_report() -> anyh
         events.iter().any(|d| matches!(
             d.outcome,
             RefreshOutcome::Failed {
-                reason: RefreshFailReason::SourceExit { code: Some(3) }
+                reason: RefreshFailReason::SourceExit { code: Some(3) },
+                ..
             }
         )),
         "{events:?}"
     );
     for needle in [
-        "credential //auth:c: refreshing its presented file ahead of expiry failed (source_exit)",
-        "so tok kept the material expiring at",
+        "credential //auth:c: refreshing tok ahead of expiry failed (source_exit, code 3)",
+        "it kept the material expiring at 20",
         "the target ended before it expired",
-        "heph auth login //auth:c",
+        "Fix the source",
     ] {
         assert!(run.boxes.contains(needle), "{needle:?} in:\n{}", run.boxes);
     }
+    // The source declares no `login`: a sign-in would not repair it.
+    assert!(!run.boxes.contains("auth login"), "{}", run.boxes);
     Ok(())
 }
 

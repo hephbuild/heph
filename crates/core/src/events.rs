@@ -1392,18 +1392,32 @@ pub enum RefreshOutcome {
     /// files are not rewritten.
     StillCurrent,
     /// The refresh failed: the old files stay until they expire, and the
-    /// target is not failed for it (R-I8).
-    Failed { reason: RefreshFailReason },
+    /// target is not failed for it (R-I8). `remedy` is the command that
+    /// signs in again, as argv, when signing in would help (the source
+    /// needs a sign-in, or its command failed and the source declares a
+    /// `login`); empty otherwise.
+    Failed {
+        #[serde(default)]
+        reason: RefreshFailReason,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remedy: Vec<String>,
+    },
     /// Another process held the credential's lock past its bound: retried.
     Busy,
     /// The source cannot be re-run mid-run: the timer stops for it.
-    CannotRefresh { reason: CannotRefreshReason },
+    CannotRefresh {
+        #[serde(default)]
+        reason: CannotRefreshReason,
+    },
     /// The material lives under four floors: refreshes are paced by the
     /// floor (R-D8).
     ShortLifetime,
     /// Material that cannot be refreshed in place: a pinned file, or an
     /// environment variable expiring within the run (R-I9).
-    SnapshotOnly { reason: SnapshotOnlyReason },
+    SnapshotOnly {
+        #[serde(default)]
+        reason: SnapshotOnlyReason,
+    },
     /// The run ended: the timer stopped. Counts over the whole run.
     Stopped {
         #[serde(default)]
@@ -3595,5 +3609,183 @@ mod tests {
         assert_eq!(value.get("paths"), Some(&serde_json::json!([])), "{value}");
         let back: FixesData = serde_json::from_value(value).expect("decode");
         assert_eq!(back, matched);
+    }
+
+    /// `CredentialRefresh` round-trips under its wire tag, a failure with
+    /// no remedy writes none, and a consumer built before it skips it as
+    /// `Unknown` and reads on.
+    #[test]
+    fn credential_refresh_round_trips_and_old_decoders_see_unknown() {
+        let failed = |reason, remedy: &[&str]| {
+            BuildEventKind::CredentialRefresh(Box::new(CredentialRefreshData {
+                credential: "//auth:gcp".into(),
+                consumer: "//d:deploy".into(),
+                files: vec!["kubeconfig".into()],
+                via: RefreshVia::File,
+                old_expires_at: Some(100),
+                new_expires_at: Some(100),
+                attempt: 2,
+                next_attempt_at: Some(115),
+                outcome: RefreshOutcome::Failed {
+                    reason,
+                    remedy: remedy.iter().map(|s| (*s).to_owned()).collect(),
+                },
+                ..CredentialRefreshData::default()
+            }))
+        };
+        for kind in [
+            failed(
+                RefreshFailReason::LoginRequired {
+                    command: "heph auth login //auth:gcp".into(),
+                },
+                &["heph", "auth", "login", "//auth:gcp"],
+            ),
+            failed(RefreshFailReason::TimedOut, &[]),
+            BuildEventKind::CredentialRefresh(Box::new(CredentialRefreshData {
+                from: Some(RefreshFrom::Store),
+                outcome: RefreshOutcome::Stopped {
+                    attempts: 3,
+                    refreshed: 1,
+                    failed: 2,
+                },
+                ..CredentialRefreshData::default()
+            })),
+        ] {
+            let ev = BuildEvent {
+                fetch: None,
+                at_unix_ms: 4,
+                kind,
+            };
+            let json = serde_json::to_string(&ev).expect("encode");
+            assert!(json.contains(r#""type":"CredentialRefresh""#), "{json}");
+            let back: BuildEvent = serde_json::from_str(&json).expect("decode");
+            match (back.kind, ev.kind) {
+                (BuildEventKind::CredentialRefresh(b), BuildEventKind::CredentialRefresh(e)) => {
+                    assert_eq!(b, e, "{json}");
+                }
+                (b, _) => panic!("{b:?}"),
+            }
+        }
+        let json =
+            serde_json::to_string(&failed(RefreshFailReason::TimedOut, &[])).expect("encode");
+        assert!(
+            !json.contains("remedy"),
+            "an empty remedy is left out: {json}"
+        );
+
+        #[derive(serde::Deserialize)]
+        struct OldEvent {
+            kind: OldKind,
+        }
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(tag = "type")]
+        enum OldKind {
+            ResultStart {
+                #[expect(dead_code, reason = "decoded only to prove the shape")]
+                addr: String,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        let ev = BuildEvent {
+            fetch: None,
+            at_unix_ms: 4,
+            kind: failed(RefreshFailReason::RenderFailed, &[]),
+        };
+        let stream = [
+            serde_json::to_string(&ev).expect("encode"),
+            r#"{"at_unix_ms":5,"kind":{"type":"ResultStart","addr":"//a:x"}}"#.into(),
+        ];
+        let old: Vec<OldKind> = stream
+            .iter()
+            .map(|l| {
+                serde_json::from_str::<OldEvent>(l)
+                    .expect("old decoder")
+                    .kind
+            })
+            .collect();
+        assert!(
+            matches!(
+                old.as_slice(),
+                [OldKind::Unknown, OldKind::ResultStart { .. }]
+            ),
+            "{old:?}"
+        );
+    }
+
+    /// A newer host's outcome, reason, `via` or `from` decodes as
+    /// `unknown`, and an outcome missing its `reason` (or any field) decodes
+    /// with the default rather than ending a hook's stream.
+    #[test]
+    fn credential_refresh_unknown_values_and_missing_fields_decode() {
+        let decode = |kind: &str| -> CredentialRefreshData {
+            let line =
+                format!(r#"{{"at_unix_ms":1,"kind":{{"type":"CredentialRefresh",{kind}}}}}"#);
+            let ev: BuildEvent =
+                serde_json::from_str(&line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            match ev.kind {
+                BuildEventKind::CredentialRefresh(d) => *d,
+                other => panic!("{other:?}"),
+            }
+        };
+        let d = decode(r#""via":"socket","from":"peer","outcome":{"kind":"rewound"}"#);
+        assert_eq!(d.via, RefreshVia::Unknown);
+        assert_eq!(d.from, Some(RefreshFrom::Unknown));
+        assert_eq!(d.outcome, RefreshOutcome::Unknown);
+        let d = decode(r#""outcome":{"kind":"failed","reason":{"kind":"quota"},"later":1}"#);
+        assert_eq!(
+            d.outcome,
+            RefreshOutcome::Failed {
+                reason: RefreshFailReason::Unknown,
+                remedy: Vec::new(),
+            }
+        );
+        let d = decode(r#""outcome":{"kind":"cannot_refresh","reason":"remote"}"#);
+        assert_eq!(
+            d.outcome,
+            RefreshOutcome::CannotRefresh {
+                reason: CannotRefreshReason::Unknown
+            }
+        );
+        let d = decode(r#""outcome":{"kind":"snapshot_only","reason":"fuse"}"#);
+        assert_eq!(
+            d.outcome,
+            RefreshOutcome::SnapshotOnly {
+                reason: SnapshotOnlyReason::Unknown
+            }
+        );
+        // Every reason left out: the defaults, never a decode error.
+        for (kind, want) in [
+            (
+                "failed",
+                RefreshOutcome::Failed {
+                    reason: RefreshFailReason::Unknown,
+                    remedy: Vec::new(),
+                },
+            ),
+            (
+                "cannot_refresh",
+                RefreshOutcome::CannotRefresh {
+                    reason: CannotRefreshReason::Unknown,
+                },
+            ),
+            (
+                "snapshot_only",
+                RefreshOutcome::SnapshotOnly {
+                    reason: SnapshotOnlyReason::Unknown,
+                },
+            ),
+        ] {
+            let d = decode(&format!(r#""outcome":{{"kind":"{kind}"}}"#));
+            assert_eq!(d.outcome, want, "{kind}");
+        }
+        let d = decode(r#""outcome":{"kind":"busy"}"#);
+        assert_eq!(
+            d,
+            CredentialRefreshData {
+                outcome: RefreshOutcome::Busy,
+                ..CredentialRefreshData::default()
+            }
+        );
     }
 }

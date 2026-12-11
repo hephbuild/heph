@@ -161,8 +161,29 @@ pub struct FailureRecord {
 }
 
 /// The most `credential_refresh` events a record keeps
-/// ([`FailureRecord::credential_refresh`]): the latest, past the cap.
+/// ([`FailureRecord::credential_refresh`]): the latest, past the cap. Their
+/// text counts toward [`RECORD_CAP`] too, and a record over it sheds them,
+/// oldest first, before anything else.
 pub const REFRESH_EVENTS_CAP: usize = 32;
+
+/// The bytes of text one `credential_refresh` event holds, as
+/// [`FailureRecord::text_len`] counts them: its names, its files, and a
+/// failure's sign-in command and remedy. Enum names and numbers are not
+/// text.
+fn refresh_text_len(e: &CredentialRefreshData) -> usize {
+    use crate::events::{RefreshFailReason, RefreshOutcome};
+    let outcome = match &e.outcome {
+        RefreshOutcome::Failed { reason, remedy } => {
+            remedy.iter().map(String::len).sum::<usize>()
+                + match reason {
+                    RefreshFailReason::LoginRequired { command } => command.len(),
+                    _ => 0,
+                }
+        }
+        _ => 0,
+    };
+    e.credential.len() + e.consumer.len() + e.files.iter().map(String::len).sum::<usize>() + outcome
+}
 
 /// The most sources a [`CredentialWalkData`] keeps, in chain order; the rest
 /// are counted in [`CredentialWalkData::more`].
@@ -354,6 +375,11 @@ impl FailureRecord {
                 .credential_walk
                 .as_ref()
                 .map_or(0, CredentialWalkData::text_len)
+            + self
+                .credential_refresh
+                .iter()
+                .map(refresh_text_len)
+                .sum::<usize>()
             + after_exit
     }
 

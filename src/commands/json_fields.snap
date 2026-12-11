@@ -128,6 +128,7 @@ inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"unknown"	
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"write_failed"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason{kind=login_required}.command	string	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason{kind=source_exit}.code	number?	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.remedy	[string]	free	default
 inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"env"	free	default
 inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"file_pinned"	free	default
 inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"unknown"	free	default
@@ -135,6 +136,7 @@ inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	string	f
 inspect failure	credential_refresh[].outcome{kind=stopped}.attempts	number	free	default
 inspect failure	credential_refresh[].outcome{kind=stopped}.failed	number	free	default
 inspect failure	credential_refresh[].outcome{kind=stopped}.refreshed	number	free	default
+inspect failure	credential_refresh[].via	"env"	free	default
 inspect failure	credential_refresh[].via	"file"	free	default
 inspect failure	credential_refresh[].via	"helper"	free	default
 inspect failure	credential_refresh[].via	"unknown"	free	default
@@ -351,6 +353,7 @@ run	credential_refresh[].outcome{kind=failed}.reason.kind	"unknown"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"write_failed"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason{kind=login_required}.command	string	free	default
 run	credential_refresh[].outcome{kind=failed}.reason{kind=source_exit}.code	number?	free	default
+run	credential_refresh[].outcome{kind=failed}.remedy	[string]	free	default
 run	credential_refresh[].outcome{kind=snapshot_only}.reason	"env"	free	default
 run	credential_refresh[].outcome{kind=snapshot_only}.reason	"file_pinned"	free	default
 run	credential_refresh[].outcome{kind=snapshot_only}.reason	"unknown"	free	default
@@ -358,6 +361,7 @@ run	credential_refresh[].outcome{kind=snapshot_only}.reason	string	free	default
 run	credential_refresh[].outcome{kind=stopped}.attempts	number	free	default
 run	credential_refresh[].outcome{kind=stopped}.failed	number	free	default
 run	credential_refresh[].outcome{kind=stopped}.refreshed	number	free	default
+run	credential_refresh[].via	"env"	free	default
 run	credential_refresh[].via	"file"	free	default
 run	credential_refresh[].via	"helper"	free	default
 run	credential_refresh[].via	"unknown"	free	default

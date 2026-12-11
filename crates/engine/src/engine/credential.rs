@@ -3168,8 +3168,9 @@ impl Engine {
         if credentials.held.is_empty() {
             return Ok((Vec::new(), CredentialTeardown::none()));
         }
+        let now = self.wall_clock.now();
         let snapshot_by = Some(crate::engine::credential_refresh::snapshot_by(
-            self.wall_clock.now(),
+            now,
             timeout,
         ));
         let root = credential_dir(sandbox_dir);
@@ -3251,6 +3252,7 @@ impl Engine {
                     vars,
                 })
             }),
+            now,
         );
         if let Some(qualifying) = qualifying {
             let kept = qualifying
