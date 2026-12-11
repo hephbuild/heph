@@ -47,7 +47,7 @@ async fn unknown_plugin_in_build_file_is_actionable() -> anyhow::Result<()> {
     );
     // The harness configures the vendor plugins, whose functions are listed.
     assert!(
-        msg.contains("plugins with functions: auth, aws, fs, gcp, k8s."),
+        msg.contains("plugins with functions: auth, aws, fs, gcp, gh, k8s."),
         "{msg}"
     );
     assert!(
