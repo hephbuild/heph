@@ -425,6 +425,7 @@ mod tests {
             files: BTreeMap::from([("key".to_owned(), PathBuf::from("/store/key"))]),
             expires_at: Some(1_900_000_000),
             env_digest: None,
+            expiry_note: None,
         }
     }
 
@@ -665,6 +666,7 @@ mod tests {
                 files: BTreeMap::new(),
                 expires_at: Some(42),
                 env_digest: None,
+                expiry_note: None,
             }))
         }
     }

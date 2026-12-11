@@ -232,7 +232,13 @@ impl Schedule {
 
     /// When the timer refreshes: the refresh point less the jitter.
     pub fn point(&self) -> SystemTime {
-        point_before(self.expiry, lead(self.life()).saturating_add(self.jitter))
+        point_before(self.unjittered_point(), self.jitter)
+    }
+
+    /// The refresh point before jitter: [`refresh_point`] of the held
+    /// material, the point `heph auth explain` predicts (R-D13).
+    pub fn unjittered_point(&self) -> SystemTime {
+        point_before(self.expiry, lead(self.life()))
     }
 
     /// The end of the material's usable window: where `Material::usable_at`
@@ -394,6 +400,9 @@ pub struct RefreshPlan {
     pub reason: Option<PlanReason>,
     /// How far ahead of expiry the file is rewritten, before jitter.
     pub lead: Option<Duration>,
+    /// When: the expiry less the lead, [`refresh_point`]. A run's timer
+    /// moves it earlier by its jitter, never later (R-I3).
+    pub point: Option<SystemTime>,
 }
 
 /// The prediction `heph auth explain` prints, from the same point the timer
@@ -413,22 +422,26 @@ pub fn refresh_plan(
                 mode: RefreshMode::FileRewrite,
                 reason: short.then_some(PlanReason::ShortLifetime),
                 lead: Some(lead(life)),
+                point: refresh_point(material, acquired_at),
             }
         }
         _ if shape.helper => RefreshPlan {
             mode: RefreshMode::OnDemand,
             reason: None,
             lead: None,
+            point: None,
         },
         None => RefreshPlan {
             mode: RefreshMode::Snapshot,
             reason: Some(PlanReason::NoExpiry),
             lead: None,
+            point: None,
         },
         Some(_) => RefreshPlan {
             mode: RefreshMode::Snapshot,
             reason: Some(PlanReason::NoQualifyingFile),
             lead: None,
+            point: None,
         },
     }
 }
@@ -1027,6 +1040,83 @@ pub(crate) fn warn_env_snapshots<'a>(
     }
 }
 
+impl crate::engine::Engine {
+    /// What `heph auth explain` predicts for `addr` holding `material`
+    /// through the presentation of the source that acquired it (R-D13):
+    /// [`refresh_plan`] over the shape a run's arm-time qualification would
+    /// find (R-I2), established the same way, by rendering the two dummy
+    /// materials through each presenter call. Writes nothing and calls no
+    /// source. A prediction, not a guarantee (R-E3, R-E4).
+    ///
+    /// A presentation naming a deferred value is rendered with none: the
+    /// values are a build's to resolve, and `explain` builds nothing. One
+    /// that cannot render without it is an error the caller reports as "not
+    /// predicted".
+    pub fn predict_refresh(
+        &self,
+        addr: &Addr,
+        present: &hbuiltins::plugincredential::Presentation,
+        material: &Material,
+        acquired_at: SystemTime,
+    ) -> anyhow::Result<RefreshPlan> {
+        let calls = present.calls()?;
+        let helper = present.helper.is_some()
+            && calls.iter().any(|c| {
+                c.helper.is_some()
+                    && self
+                        .presenter(c.component)
+                        .is_ok_and(|p| p.declaration().responds)
+            });
+        let mut qualifying_files = false;
+        if material.expiry().is_some() {
+            let dummies = crate::engine::credential_presenter::dummy_materials(material);
+            // Nothing is written: a placeholder directory and callback stand
+            // in for the run's, alike in both dummy renders.
+            let dir = std::path::PathBuf::from(".heph/auth/explain");
+            let callback = helper.then(|| hplugin::credential::HelperCall {
+                command: std::path::PathBuf::from("heph"),
+                args: Vec::new(),
+            });
+            let mut files = material.files.clone();
+            for call in calls {
+                let presenter = self.presenter(call.component)?;
+                let req = hplugin::credential::PresentRequest {
+                    credential: addr.format(),
+                    package: addr.package.to_string(),
+                    material: material.clone(),
+                    config: call.config,
+                    deferred: std::collections::BTreeMap::new(),
+                    dir: dir.clone(),
+                    files: files.clone(),
+                    helper: callback.clone(),
+                };
+                let rendered = presenter.render(&req)?;
+                qualifying_files |= !presenter.qualify(&req, &rendered, &dummies).is_empty();
+                let files_dir = presenter.files_dir(&dir);
+                for name in rendered.files.keys() {
+                    files.insert(name.clone(), files_dir.join(name));
+                }
+            }
+        }
+        Ok(refresh_plan(
+            material,
+            acquired_at,
+            PresentationShape {
+                qualifying_files,
+                helper,
+            },
+            &self.refresh_timing,
+        ))
+    }
+
+    /// The material this process holds for `addr` under the root identity
+    /// (a consumer's, not a parent credential's), usable or not; `None` when
+    /// nothing here acquired it. Never fetches, never waits on a fetch.
+    pub fn held_credential(&self, addr: &Addr) -> Option<crate::engine::credential::Acquired> {
+        self.credential_cache.peek(&addr.format(), &[])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,6 +1505,57 @@ mod tests {
             refresh_plan(&Material::default(), t0, files, &t).reason,
             Some(PlanReason::NoExpiry)
         );
+    }
+
+    /// R-D13: what `heph auth explain` prints is the timer's own schedule.
+    /// For each life, the predicted point is the timer's point before its
+    /// jitter, the lead is the distance to the expiry, a short life is the
+    /// one the timer paces by the floor, and the timer refreshes at the
+    /// jittered point and not a second before it.
+    #[test]
+    fn auth_explain_refresh_prediction_matches_the_timer() {
+        let t = Timing::default();
+        let t0 = at(1_000_000);
+        let files = PresentationShape {
+            qualifying_files: true,
+            helper: false,
+        };
+        let mono = tokio::time::Instant::now();
+        for life in [20, 59, 61, 120, 900, 3600, 12 * 3600] {
+            let m = expiring(t0, life);
+            let plan = refresh_plan(&m, t0, files, &t);
+            let held = Schedule::new(&m, t0, "run", "//auth:t").expect("expiring");
+            assert_eq!(plan.mode, RefreshMode::FileRewrite, "{life}");
+            assert_eq!(plan.point, Some(held.unjittered_point()), "{life}");
+            assert!(held.point() <= held.unjittered_point(), "{life}");
+            assert_eq!(
+                plan.lead,
+                held.expiry.duration_since(held.unjittered_point()).ok(),
+                "{life}"
+            );
+            assert_eq!(
+                plan.reason == Some(PlanReason::ShortLifetime),
+                held.is_short(&t),
+                "{life}"
+            );
+            assert_eq!(
+                next_action(held.point(), mono, &held, None, Memory::None, &t),
+                Action::Refresh,
+                "{life}: the timer refreshes at the predicted point less its jitter"
+            );
+            let before = held.point() - Duration::from_secs(1);
+            assert!(
+                matches!(
+                    next_action(before, mono, &held, None, Memory::None, &t),
+                    Action::Sleep(_, Wake::Point)
+                ),
+                "{life}: and not before it"
+            );
+        }
+        // Material the timer would not arm for (R-I2) is predicted as such.
+        assert!(Schedule::new(&Material::default(), t0, "run", "//auth:t").is_none());
+        let none = refresh_plan(&Material::default(), t0, files, &t);
+        assert_eq!((none.mode, none.point), (RefreshMode::Snapshot, None));
     }
 }
 
