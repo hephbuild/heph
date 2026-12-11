@@ -1,0 +1,479 @@
+//! [`ObjStoreBackend`]: the [`CacheBackend`] over any `ObjectStore`.
+//!
+//! All transfers are streamed: a read copies the object's byte stream into the
+//! host's file, and a write goes through object_store's multipart [`BufWriter`],
+//! so a blob is never held whole in memory. The backend bounds both directions'
+//! stalls itself (an [`InactivityReader`] on a read, [`BLOB_WRITE_STALL_TIMEOUT`]
+//! per write), and types a refused credential with [`BackendFailure::auth`].
+
+use crate::auth::mark;
+use crate::client::INACTIVITY_TIMEOUT;
+use anyhow::Context;
+use async_trait::async_trait;
+use enclose::enclose;
+use futures::TryStreamExt;
+#[cfg(doc)]
+use hplugin::cache_backend::BackendFailure;
+use hplugin::cache_backend::CacheBackend;
+use object_store::buffered::BufWriter;
+use object_store::limit::LimitStore;
+use object_store::{ObjectStore, ObjectStoreExt as _, path::Path as ObjPath};
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWriteExt as _, ReadBuf};
+use tokio::time::{Instant, Sleep, sleep};
+use tokio_util::io::StreamReader;
+
+/// Told how many bytes a read moved, in batches of about [`BYTES_FLUSH`]: how
+/// the host's diagnostics see a transfer that is slow from one that is stalled.
+pub type ReadCounter = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Rewrites a store error before it is reported, so a backend can mark as an
+/// [`AuthError`](crate::AuthError) a refusal its store reports untyped (S3
+/// answers an expired session token with a 400).
+pub type StoreErrorClassifier = fn(object_store::Error) -> object_store::Error;
+
+/// One remote object store plus the path prefix carved out of its URI. Object
+/// keys handed to [`CacheBackend`] are joined under `prefix`, so two
+/// repos can share a bucket by pointing at distinct prefixes (`s3://b/repo-a`,
+/// `s3://b/repo-b`).
+pub struct ObjStoreBackend {
+    store: Arc<dyn ObjectStore>,
+    prefix: ObjPath,
+    /// See [`ObjStoreBackend::auth_remedy`].
+    remedy: Option<&'static str>,
+    /// See [`ObjStoreBackend::with_store_error_classifier`].
+    classify: StoreErrorClassifier,
+    /// See [`ObjStoreBackend::with_read_counter`].
+    read_counter: Option<ReadCounter>,
+}
+
+impl ObjStoreBackend {
+    /// A backend over `store`, its keys under `prefix`. `max_concurrency` caps
+    /// in-flight requests to the store via [`LimitStore`], so a wide build
+    /// fan-out can't open thousands of simultaneous connections. `remedy`: see
+    /// [`ObjStoreBackend::auth_remedy`].
+    pub fn new(
+        store: Box<dyn ObjectStore>,
+        prefix: ObjPath,
+        remedy: Option<&'static str>,
+        max_concurrency: usize,
+    ) -> Self {
+        Self::over(
+            Arc::new(LimitStore::new(store, max_concurrency)),
+            prefix,
+            remedy,
+        )
+    }
+
+    /// [`new`](Self::new) over a store taken as is, with no request bound of
+    /// its own.
+    pub fn over(
+        store: Arc<dyn ObjectStore>,
+        prefix: ObjPath,
+        remedy: Option<&'static str>,
+    ) -> Self {
+        Self {
+            store,
+            prefix,
+            remedy,
+            classify: std::convert::identity,
+            read_counter: None,
+        }
+    }
+
+    /// Run every store error through `classify` before it is typed for the
+    /// host; see [`StoreErrorClassifier`].
+    #[must_use]
+    pub fn with_store_error_classifier(mut self, classify: StoreErrorClassifier) -> Self {
+        self.classify = classify;
+        self
+    }
+
+    /// Report the bytes each read moves to `counter`; see [`ReadCounter`].
+    #[must_use]
+    pub fn with_read_counter(mut self, counter: ReadCounter) -> Self {
+        self.read_counter = Some(counter);
+        self
+    }
+
+    /// The store, behind its request bound.
+    pub fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+
+    /// The path prefix every key is joined under.
+    pub fn prefix(&self) -> &ObjPath {
+        &self.prefix
+    }
+
+    /// Join a logical cache key under the configured prefix. `Path::from`
+    /// normalizes the segments, so a leading slash from an empty prefix (the
+    /// `memory://` / bucket-root case) is dropped.
+    pub fn object_path(&self, key: &str) -> ObjPath {
+        ObjPath::from(format!("{}/{}", self.prefix, key))
+    }
+}
+
+/// Flush interval for the diag byte counter.
+///
+/// Bumping a shared atomic per 8 KiB chunk would put ~100k contended RMWs on one
+/// cache line during a cold multi-GB pull. Accumulating locally and flushing per
+/// MiB keeps the counter useful — the reporting window is 60s, far longer than
+/// the time to move a MiB on any link worth diagnosing — at a fraction of the
+/// traffic.
+const BYTES_FLUSH: u64 = 1 << 20;
+
+/// `AsyncRead` adapter that fails a transfer stalled for `timeout` — no bytes
+/// delivered within the window. The object_store GCS client is HTTP/1.1 with no
+/// keep-alive ping, so without this a dead-but-not-closed connection would hang
+/// until the (generous) per-request timeout; this bounds a stall tightly. The
+/// deadline is extended on every read that yields bytes.
+pub struct InactivityReader<R> {
+    inner: R,
+    timeout: Duration,
+    deadline: Pin<Box<Sleep>>,
+    /// Bytes read since the last flush to `counter`.
+    pending: u64,
+    counter: Option<ReadCounter>,
+}
+
+impl<R> InactivityReader<R> {
+    pub fn new(inner: R, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            deadline: Box::pin(sleep(timeout)),
+            pending: 0,
+            counter: None,
+        }
+    }
+
+    /// Report the bytes read to `counter`, in batches of [`BYTES_FLUSH`].
+    #[must_use]
+    pub fn counting(mut self, counter: Option<ReadCounter>) -> Self {
+        self.counter = counter;
+        self
+    }
+
+    fn flush(&mut self) {
+        if let Some(counter) = &self.counter {
+            counter(self.pending);
+        }
+        self.pending = 0;
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for InactivityReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                // Any forward progress (bytes read) resets the inactivity clock.
+                // EOF (a ready read with no new bytes) passes through untouched.
+                let read = buf.filled().len().saturating_sub(before);
+                if read != 0 {
+                    let next = Instant::now() + this.timeout;
+                    this.deadline.as_mut().reset(next);
+                    // Bytes moving is what separates "stalled" from "slow" — with
+                    // only counts and ages, a wedged socket and a slow link look
+                    // identical.
+                    this.pending += read as u64;
+                    if this.pending >= BYTES_FLUSH {
+                        this.flush();
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => match this.deadline.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("remote read stalled: no data for {:?}", this.timeout),
+                ))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+impl<R> Drop for InactivityReader<R> {
+    fn drop(&mut self) {
+        // Flush the tail, including on a cancelled transfer — otherwise the last
+        // partial MiB of every pull is lost and a run that moved real bytes can
+        // report zero.
+        if self.pending != 0 {
+            self.flush();
+        }
+    }
+}
+
+/// Convert a mid-stream object_store error into the `io::Error` that
+/// [`StreamReader`] requires, folding the object path into the message so a
+/// body-read failure names the artifact instead of a bare HTTP error.
+pub(crate) fn stream_read_err(path: &ObjPath, e: object_store::Error) -> std::io::Error {
+    std::io::Error::other(format!("remote object {path} stream error: {e}"))
+}
+
+/// Bound on opening an object for a read: a request/response round trip with
+/// no body yet, while the body that follows is bounded by the
+/// [`InactivityReader`]. Without it a wedged GET rides `object_store`'s full
+/// retry budget while the host holds a bulk slot for it.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Hard cap on a single write call of a blob upload, queue-free (the host
+/// already holds the slot) but generous enough to cover a full multipart part
+/// plus object_store's retries of it.
+///
+/// The download side has [`InactivityReader`] bounding a stalled stream; without
+/// this the *upload* side had no stall bound at all short of the host's whole-push
+/// deadline, so a wedged push held one of the cache's bulk slots for half an hour.
+const BLOB_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Chunk a file is uploaded in. One part of object_store's `BufWriter` (10 MiB)
+/// is flushed per full buffer, so the part is the granularity a stall is
+/// detected at.
+const UPLOAD_CHUNK: usize = 256 * 1024;
+
+/// Write buffer in front of a downloading blob's file. Bounded memory: one per
+/// in-flight download, and downloads are capped by the host's bulk slots.
+pub(crate) const BLOB_TEMP_WRITE_BUFFER: usize = 1 << 20;
+
+/// The smallest such buffer: `tokio::io::copy`'s own chunk, below which a
+/// buffer saves no write.
+pub(crate) const BLOB_TEMP_WRITE_BUFFER_MIN: usize = 8 * 1024;
+
+/// The write buffer for an object the store says is `size` bytes: no larger
+/// than the object, so a small one does not allocate a whole
+/// [`BLOB_TEMP_WRITE_BUFFER`], and never under [`BLOB_TEMP_WRITE_BUFFER_MIN`].
+pub(crate) fn blob_temp_write_buffer(size: u64) -> usize {
+    usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .clamp(BLOB_TEMP_WRITE_BUFFER_MIN, BLOB_TEMP_WRITE_BUFFER)
+}
+
+/// Await one step of an upload under [`BLOB_WRITE_STALL_TIMEOUT`], naming the step
+/// and the object so a stall says which write wedged.
+async fn bounded<T, E, F>(fut: F, what: &str, path: &ObjPath) -> anyhow::Result<T>
+where
+    F: Future<Output = Result<T, E>>,
+    E: Into<anyhow::Error>,
+{
+    tokio::time::timeout(BLOB_WRITE_STALL_TIMEOUT, fut)
+        .await
+        .with_context(|| {
+            format!("{what} remote object {path} stalled for {BLOB_WRITE_STALL_TIMEOUT:?}")
+        })?
+        .map_err(Into::into)
+        .with_context(|| format!("{what} remote object {path}"))
+}
+
+impl ObjStoreBackend {
+    /// The command that renews this backend's credential (`az login`), shown
+    /// when it is refused. Only for a credential with a known way to renew it
+    /// — a CLI login — and `None` otherwise: a remedy that is a guess sends the
+    /// user the wrong way.
+    pub fn auth_remedy(&self) -> Option<&'static str> {
+        self.remedy
+    }
+
+    /// `key`'s object as a stream bounded by [`INACTIVITY_TIMEOUT`], with its
+    /// size; `None` when there is no such object. The open is bounded by
+    /// [`OPEN_TIMEOUT`].
+    async fn open_sized(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Option<(Pin<Box<dyn AsyncRead + Send>>, u64)>> {
+        let path = self.object_path(key);
+        let got = tokio::time::timeout(OPEN_TIMEOUT, self.store.get(&path))
+            .await
+            .with_context(|| {
+                format!("open remote object {path} timed out after {OPEN_TIMEOUT:?}")
+            })?;
+        match got {
+            Ok(res) => {
+                let size = res.meta.size;
+                let stream = res
+                    .into_stream()
+                    .map_err(enclose!((path) move |e| stream_read_err(&path, e)));
+                let reader = InactivityReader::new(StreamReader::new(stream), INACTIVITY_TIMEOUT)
+                    .counting(self.read_counter.clone());
+                Ok(Some((Box::pin(reader), size)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err((self.classify)(e)).with_context(|| format!("open remote object {path}")),
+        }
+    }
+
+    /// [`Self::open_sized`] without the size, its failure typed as the trait
+    /// methods type theirs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_read(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Option<Pin<Box<dyn AsyncRead + Send>>>> {
+        Ok(self.open_sized(key).await.map_err(mark)?.map(|(r, _)| r))
+    }
+
+    async fn get_to_file_inner(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+        let Some((mut reader, size)) = self.open_sized(key).await? else {
+            return Ok(None);
+        };
+        // Buffered because `tokio::io::copy` writes in 8 KiB chunks and every
+        // `poll_write` on a bare `tokio::fs::File` is a `spawn_blocking` round
+        // trip: ~131k blocking-pool dispatches per GiB pulled. The buffer turns
+        // that into one per MiB, or one per reader stall (`copy` flushes when
+        // the reader is pending). `shutdown` below flushes the tail.
+        let file = tokio::fs::File::create(dest)
+            .await
+            .with_context(|| format!("create {}", dest.display()))?;
+        let mut file = tokio::io::BufWriter::with_capacity(blob_temp_write_buffer(size), file);
+        let n = tokio::io::copy(&mut reader, &mut file)
+            .await
+            .with_context(|| format!("stream remote object {}", self.object_path(key)))?;
+        file.shutdown()
+            .await
+            .with_context(|| format!("flush {}", dest.display()))?;
+        Ok(Some(n))
+    }
+
+    /// Stream the file at `src` to `key` through the multipart writer.
+    ///
+    /// Copied by hand rather than with `tokio::io::copy` so every write can
+    /// carry a [`BLOB_WRITE_STALL_TIMEOUT`]: the host cannot see an upload's
+    /// progress, so without a per-write bound a wedged push holds one of the
+    /// cache's bulk slots until the host's whole-push deadline.
+    async fn put_from_file_inner(&self, key: &str, src: &Path) -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let path = self.object_path(key);
+        let mut file = tokio::fs::File::open(src)
+            .await
+            .with_context(|| format!("open temp blob {}", src.display()))?;
+        let mut w = self.writer(path.clone());
+        let mut buf = vec![0u8; UPLOAD_CHUNK];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .with_context(|| format!("read temp blob {}", src.display()))?;
+            if n == 0 {
+                break;
+            }
+            let chunk = buf.get(..n).context("short read from temp blob")?;
+            bounded(w.write_all(chunk), "stream blob to", &path).await?;
+        }
+        bounded(w.shutdown(), "finalize", &path).await
+    }
+
+    async fn write_small_inner(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let path = self.object_path(key);
+        let mut w = self.writer(path.clone());
+        bounded(w.write_all(bytes), "write", &path).await?;
+        bounded(w.shutdown(), "finalize", &path).await
+    }
+
+    /// A multipart writer for `path`.
+    fn writer(&self, path: ObjPath) -> BufWriter {
+        // `BufWriter` performs a multipart upload under the hood, finalized on
+        // `poll_shutdown`.
+        //
+        // `with_max_concurrency(1)` is load-bearing, not tuning. At its default
+        // of 8 the writer spawns up to eight `put_part` tasks, and **each one
+        // takes its own permit from the store-wide `LimitStore`** — so one heph
+        // blob slot expands to eight store requests. That breaks the 1:1
+        // slot-to-request invariant `split_request_budget` is built on: the
+        // metadata reserve's real store headroom is only the metadata share, so
+        // a few dozen concurrent uploads exhaust the whole store budget, a
+        // manifest read then starts its `METADATA_TIMEOUT` clock while queued
+        // behind blob parts whose own stall bound is ten minutes, and three such
+        // timeouts trip the breaker — dropping a *healthy* cache for the rest of
+        // the run. That is the failure PR #178 fixed one layer out.
+        //
+        // Raising the `LimitStore` ceiling instead would defeat the connection
+        // bound it exists to impose. The cost is losing part pipelining on a
+        // high-latency link for multi-GiB blobs; `REVISION_BLOB_CONCURRENCY`
+        // still fans out across blobs, and can be raised if throughput regresses.
+        BufWriter::new(self.store.clone(), path).with_max_concurrency(1)
+    }
+
+    async fn exists_inner(&self, key: &str) -> anyhow::Result<bool> {
+        let path = self.object_path(key);
+        match self.store.head(&path).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err((self.classify)(e)).with_context(|| format!("head remote object {path}")),
+        }
+    }
+
+    async fn list_names_inner(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let path = self.object_path(prefix);
+        let mut names = Vec::new();
+        let mut objects = self.store.list(Some(&path));
+        while let Some(meta) = objects
+            .try_next()
+            .await
+            .map_err(self.classify)
+            .with_context(|| format!("list remote objects under {path}"))?
+        {
+            // Keys never nest below a revision, so the filename is the artifact
+            // name as the host's key layout wrote it.
+            if let Some(name) = meta.location.filename() {
+                names.push(name.to_string());
+            }
+        }
+        Ok(names)
+    }
+}
+
+/// Every method's failure goes through [`mark`], so a refused credential
+/// reaches the host typed whichever call met it.
+#[async_trait]
+impl CacheBackend for ObjStoreBackend {
+    async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+        self.get_to_file_inner(key, dest).await.map_err(mark)
+    }
+
+    async fn put_from_file(&self, key: &str, src: &Path) -> anyhow::Result<()> {
+        self.put_from_file_inner(key, src).await.map_err(mark)
+    }
+
+    async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+
+        let read = async {
+            let Some((mut r, _)) = self.open_sized(key).await? else {
+                return Ok(None);
+            };
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf)
+                .await
+                .with_context(|| format!("read remote object {}", self.object_path(key)))?;
+            Ok(Some(buf))
+        };
+        read.await.map_err(mark)
+    }
+
+    async fn write_small(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.write_small_inner(key, bytes).await.map_err(mark)
+    }
+
+    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        self.exists_inner(key).await.map_err(mark)
+    }
+
+    async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        self.list_names_inner(prefix).await.map_err(mark)
+    }
+}
