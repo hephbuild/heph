@@ -39,29 +39,12 @@ fn workspace() -> htestkit::Workspace {
                 .with_managed_driver(Box::new(pluginoci::push::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::pull::Driver::new()))
                 .with_managed_driver(Box::new(pluginoci::exists::Driver::new()))
-                .with_managed_driver(Box::new(pluginoci::tag::Driver::new())))
+                .with_managed_driver(Box::new(pluginoci::tag::Driver::new()))
+                // `heph.auth.docker` presents through `oci.docker` (D7).
+                .with_presenters(pluginoci::credential::presenters()))
         })
         .build()
         .expect("build workspace")
-}
-
-/// Set a host variable for the duration of one test: an `env` source reads the
-/// process environment. Restored on drop.
-struct EnvVar(&'static str);
-
-impl EnvVar {
-    fn set(name: &'static str, value: &str) -> Self {
-        // SAFETY: each test uses its own variable, and the guard restores it.
-        unsafe { std::env::set_var(name, value) };
-        Self(name)
-    }
-}
-
-impl Drop for EnvVar {
-    fn drop(&mut self) {
-        // SAFETY: see `set`.
-        unsafe { std::env::remove_var(self.0) };
-    }
 }
 
 const PINNED: &str =
@@ -76,12 +59,11 @@ const PINNED: &str =
 #[tokio::test]
 async fn a_pull_whose_credentials_do_not_cover_the_registry_fails_before_the_network()
 -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_OCI_PULL_TOKEN", "oci-pull-material");
     let ws = workspace();
     ws.write_build_file(
         "auth",
         r#"target(name = "ghcr", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_OCI_PULL_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf oci-pull-material"])],
        present = heph.auth.docker(["ghcr.io"]))"#,
     );
     ws.write_build_file(
@@ -107,12 +89,11 @@ async fn a_pull_whose_credentials_do_not_cover_the_registry_fails_before_the_net
 #[tokio::test]
 async fn a_push_whose_credentials_do_not_cover_the_registry_fails_before_the_network()
 -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_OCI_PUSH_TOKEN", "oci-push-material");
     let ws = workspace();
     ws.write_build_file(
         "auth",
         r#"target(name = "ghcr", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_OCI_PUSH_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf oci-push-material"])],
        present = heph.auth.docker(["ghcr.io"]))"#,
     );
     ws.write_build_file(
@@ -140,12 +121,11 @@ target(name = "push", driver = "oci.push", image = ":img", ref = "quay.io/acme/a
 /// network, and the error names the reference it would have pushed.
 #[tokio::test]
 async fn a_push_resolves_its_ref_before_the_network() -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_OCI_PUSH_REF_TOKEN", "oci-push-material");
     let ws = workspace();
     ws.write_build_file(
         "auth",
         r#"target(name = "ghcr", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_OCI_PUSH_REF_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf oci-push-material"])],
        present = heph.auth.docker(["ghcr.io"]))"#,
     );
     ws.write_build_file(
@@ -185,12 +165,11 @@ target(name = "push", driver = "oci.push", image = ":img",
 #[tokio::test]
 async fn exists_and_tag_whose_credentials_do_not_cover_the_registry_fail_before_the_network()
 -> anyhow::Result<()> {
-    let _guard = EnvVar::set("HEPH_E2E_OCI_TAG_TOKEN", "oci-tag-material");
     let ws = workspace();
     ws.write_build_file(
         "auth",
         r#"target(name = "ghcr", driver = "auth.credential",
-       sources = [heph.auth.env(["HEPH_E2E_OCI_TAG_TOKEN"])],
+       sources = [heph.auth.exec(["sh", "-c", "printf oci-tag-material"])],
        present = heph.auth.docker(["ghcr.io"]))"#,
     );
     ws.write_build_file(

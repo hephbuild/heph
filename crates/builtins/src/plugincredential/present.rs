@@ -172,10 +172,10 @@ pub struct Helper {
 /// for a credential presented as `[default]`.
 pub const AWS_DEFAULT_PROFILE: &str = "default";
 
-/// `${netrc:<field>}`: a material field written as one netrc token, refused
-/// at render when it is empty, holds whitespace or starts with `"`. What
-/// `heph.auth.netrc` writes for its `login` and `password`.
-pub const NETRC_KIND: &str = "netrc";
+/// `${netrc:<field>}`, what `heph.auth.netrc` writes for its `login` and
+/// `password`, and why a value cannot be one netrc token: the template
+/// renderer's, which the SDK owns since presenters in several plugins share it.
+pub use hplugin::credential::kit::{NETRC_KIND, NetrcTokenProblem};
 
 /// The presented file an AWS web-identity helper (`role`) reads its token
 /// from: `files = {"token": …}`, which `heph.auth.aws_web_identity` writes.
@@ -368,40 +368,6 @@ pub const NETRC_ENV: &str = "NETRC";
 /// `files` entry beside a `netrc` presentation may not take.
 pub const NETRC_FILE: &str = "netrc";
 
-/// Why a value cannot be one netrc token: netrc splits on whitespace, and
-/// curl reads a leading `"` as a quote. Its `Display` never quotes the value,
-/// which may be material.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetrcTokenProblem {
-    Empty,
-    Whitespace,
-    LeadingQuote,
-}
-
-impl NetrcTokenProblem {
-    pub fn of(value: &str) -> Option<Self> {
-        if value.is_empty() {
-            Some(Self::Empty)
-        } else if value.chars().any(char::is_whitespace) {
-            Some(Self::Whitespace)
-        } else if value.starts_with('"') {
-            Some(Self::LeadingQuote)
-        } else {
-            None
-        }
-    }
-}
-
-impl std::fmt::Display for NetrcTokenProblem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Empty => "is empty",
-            Self::Whitespace => "holds whitespace",
-            Self::LeadingQuote => "starts with `\"`",
-        })
-    }
-}
-
 impl Netrc {
     /// The machines, lowercased: what two credentials are compared by, since
     /// a host name is case-insensitive.
@@ -449,6 +415,59 @@ impl Presentation {
             .find(|k| AWS_IDENTITY_ENV.contains(k))
     }
 
+    /// The presenter calls this presentation is rendered by, in order: the
+    /// template presenter for `env`/`files`, then `netrc`, then the helper's
+    /// dialect (D7's legacy names, `auth.<dialect>` for now).
+    ///
+    /// Each call carries the presenter's slice of the declaration and the
+    /// presentation's helper dialect, which the host turns into the callback
+    /// argv every presenter of it renders `${helper:…}` from.
+    pub fn calls(&self) -> anyhow::Result<Vec<PresenterCall>> {
+        use anyhow::Context as _;
+        let helper = self.helper.as_ref().map(Helper::dialect).transpose()?;
+        let mut out = Vec::with_capacity(3);
+        if !self.env.is_empty() || !self.files.is_empty() {
+            out.push(PresenterCall {
+                component: hplugin::credential::TEMPLATE_PRESENTER,
+                config: serde_json::json!({ "env": self.env, "files": self.files }),
+                helper,
+            });
+        }
+        if let Some(n) = &self.netrc {
+            out.push(PresenterCall {
+                component: NETRC_PRESENTER,
+                config: serde_json::to_value(n).context("serialize the netrc presentation")?,
+                helper,
+            });
+        }
+        if let (Some(h), Some(d)) = (&self.helper, helper) {
+            out.push(PresenterCall {
+                component: super::presenters::dialect_component(d),
+                config: serde_json::to_value(h).context("serialize the helper presentation")?,
+                helper,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// The builtin netrc presenter's component.
+pub const NETRC_PRESENTER: &str = "auth.netrc";
+
+/// One presenter call of a [`Presentation`]: which presenter, its slice of the
+/// declaration, and the presentation's helper dialect.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresenterCall {
+    /// `<plugin>.<local>`.
+    pub component: &'static str,
+    /// Handed to the presenter as `PresentRequest::config`.
+    pub config: serde_json::Value,
+    /// The presentation's helper dialect, if any: the host writes the pin and
+    /// passes the callback argv (`PresentRequest::helper`) to every call.
+    pub helper: Option<Dialect>,
+}
+
+impl Presentation {
     /// Parse a presentation from its BUILD-file value, then check it.
     ///
     /// Accepts the map form written by hand and the dicts the `heph.auth.*`
@@ -773,6 +792,58 @@ mod tests {
             assert!(!ty.matches(&s(near_miss)));
             Dialect::parse(near_miss).expect_err("near-miss refused");
         }
+    }
+
+    /// D7: a presentation is the template presenter, then netrc, then its
+    /// helper's `auth.<dialect>`, each with its slice of the declaration.
+    #[test]
+    fn a_presentation_maps_to_its_presenter_calls_in_order() {
+        let p = Presentation {
+            env: BTreeMap::from([("KUBECONFIG".to_string(), Deferred::new("${file:kc}"))]),
+            netrc: Some(Netrc {
+                machines: vec!["x.example".to_string()],
+                login: Deferred::new("${netrc:u}"),
+                password: Deferred::new("${netrc:p}"),
+            }),
+            helper: Some(Helper {
+                dialect: Some(Dialect::Git),
+                hosts: vec!["github.com".to_string()],
+                ..Helper::default()
+            }),
+            ..Presentation::default()
+        };
+        let calls = p.calls().expect("calls");
+        let names: Vec<&str> = calls.iter().map(|c| c.component).collect();
+        assert_eq!(names, ["auth.template", "auth.netrc", "auth.git"]);
+        assert!(calls.iter().all(|c| c.helper == Some(Dialect::Git)));
+        assert_eq!(
+            calls.first().map(|c| &c.config),
+            Some(&serde_json::json!({"env": {"KUBECONFIG": "${file:kc}"}, "files": {}}))
+        );
+        assert_eq!(
+            calls.get(1).map(|c| &c.config["login"]),
+            Some(&serde_json::json!("${netrc:u}"))
+        );
+        assert_eq!(
+            calls.get(2).map(|c| &c.config["hosts"]),
+            Some(&serde_json::json!(["github.com"]))
+        );
+
+        // A helper alone is one call, to the component of the plugin that owns
+        // its dialect's format (D7); nothing at all is none.
+        let only = Presentation {
+            helper: Some(Helper {
+                dialect: Some(Dialect::Kubernetes),
+                ..Helper::default()
+            }),
+            ..Presentation::default()
+        };
+        let calls = only.calls().expect("calls");
+        assert_eq!(
+            calls.iter().map(|c| c.component).collect::<Vec<_>>(),
+            ["k8s.kubernetes"]
+        );
+        assert!(Presentation::default().calls().expect("calls").is_empty());
     }
 
     #[test]

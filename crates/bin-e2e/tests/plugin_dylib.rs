@@ -1619,7 +1619,8 @@ fn cdylib_host_paths_reach_the_manifest() {
 /// With `HEPH_TEST_PLUGIN_ABI_0_21` the test cdylib reports 0.21.3, the last
 /// ABI before create errors: a create that failed there left `meta` empty,
 /// which this host would read as success, so the minimum (0.22 then, 0.23
-/// since `${runtime_read://}`, 0.24 since attached targets) refuses it,
+/// since `${runtime_read://}`, 0.24 since attached targets, 0.25 since
+/// credential presenters) refuses it,
 /// naming both versions, before calling anything in it.
 #[test]
 fn an_old_cdylib_is_refused_by_the_minimum() {
@@ -1639,8 +1640,97 @@ fn an_old_cdylib_is_refused_by_the_minimum() {
         &String::from_utf8_lossy(&out.stderr),
         &[
             "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.24.0)",
+            ", which loads ^0.25.0)",
         ],
+    );
+}
+
+/// **D24: a plugin from the 0.24 lane is refused at load**, naming both
+/// versions. 0.25.0 is the floor since presenters and sources joined
+/// `PluginComponents`, a layout a 0.24 plugin does not have: loaded, its
+/// create's return would be read with the wrong layout.
+#[test]
+fn a_plugin_below_the_abi_floor_is_refused() {
+    let dist = Dist::locate();
+    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.24.0")));
+    assert_contains_all(
+        &stderr,
+        &[
+            "was built against a different heph ABI (plugin 0.24.0; host ",
+            ", which loads ^0.25.0)",
+            "rebuild it against this heph",
+            &format!("plugin {} was built against", in_message(&ws, &dylib)),
+        ],
+    );
+}
+
+/// **O2, D20: a third-party presenter crosses a real `dlopen` and is held to
+/// its declaration.** The test cdylib's `vault` presenter loads, and the
+/// plugin with it. Made to also declare `PATH`, which the host reserves, the
+/// load is refused at registration, naming the presenter by its component and
+/// the name, before any presentation could use it.
+#[test]
+fn a_third_party_presenter_is_loaded_and_held_to_its_declaration() {
+    let dist = Dist::locate();
+    let ws = entrypoint_workspace(&dist, "");
+
+    let loaded = run_app(&ws, &dist, &["inspect", "functions"], &[]);
+    assert_eq!(loaded.status.code(), Some(0), "{}", describe(&loaded));
+
+    let refused = run_app(
+        &ws,
+        &dist,
+        &["inspect", "functions"],
+        &[("HEPH_TEST_PLUGIN_VAULT", "reserved")],
+    );
+    assert_eq!(refused.status.code(), Some(1), "{}", describe(&refused));
+    assert_contains_all(
+        &String::from_utf8_lossy(&refused.stderr),
+        &["presenter `entrypoint_test.vault` sets `PATH`, which the host reserves"],
+    );
+}
+
+/// **D14: a cdylib's log lines are scrubbed of the material this process
+/// holds.** The material is acquired after the plugin loaded (a credential
+/// of the run), and the test cdylib's `fault` driver logs it on the second
+/// line of a two-line event, as a careless plugin would. The host's scrub of
+/// the forwarded event replaces it; the first line, which holds no material,
+/// is kept, so the event did reach stderr.
+#[test]
+fn plugin_log_lines_are_scrubbed_with_the_live_redaction_set() {
+    let dist = Dist::locate();
+    let ws = entrypoint_workspace(
+        &dist,
+        "target(name = \"t\", driver = \"entrypoint_test.fault\", credentials = [\"//auth:c\"])\n",
+    );
+    // A `printf` format and its arguments: the BUILD file never holds the
+    // material in one piece.
+    ws.write(
+        "auth/BUILD",
+        r#"
+target(
+    name    = "c",
+    driver  = "auth.credential",
+    sources = [heph.auth.exec(
+        ["sh", "-c", "printf '{\"token\":\"%s-%s\"}' d14-plugin material"],
+        fields = {"token": "token"},
+    )],
+    present = {"env": {"TOKEN": "${token}"}},
+)
+"#,
+    )
+    .expect("write auth/BUILD");
+
+    let out = run_app(&ws, &dist, &["run", "//app:t"], &[("HEPH_LOG", "warn")]);
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_contains_all(
+        &stderr,
+        &["fault: logging a credential", "TOKEN=[redacted] (careless)"],
+    );
+    assert!(
+        !stderr.contains("d14-plugin-material"),
+        "the material reached stderr: {stderr}"
     );
 }
 

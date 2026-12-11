@@ -1,0 +1,16 @@
+[package]
+name = "plugin-k8s"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The presenter seam and the presenters' shared kit (`hplugin::credential`).
+hplugin = { package = "plugin", path = "../plugin" }
+anyhow = "1.0.104"
+serde_json = "1"
+
+[dev-dependencies]
+hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }

@@ -457,11 +457,22 @@ fn cfg_launch_hint(ctx: &RunnerCtx<'_>) -> Vec<String> {
 /// It is shared, so sockets go in a per-user subdirectory that
 /// [`ensure_private_dir`] vets: a directory someone else pre-created there
 /// would otherwise hand them the socket every target's stdio is passed through.
-const SOCKET_ROOT: &str = "/tmp";
+///
+/// The credential helper's per-consumer sockets go here too, through
+/// [`private_socket_path`], for the same reasons.
+pub const SOCKET_ROOT: &str = "/tmp";
 
 /// macOS `sun_path` is 104 bytes, Linux 108; the smaller is the budget, so the
 /// behavior is the same on both.
-const SUN_PATH_MIN: usize = 104;
+pub const SUN_PATH_MIN: usize = 104;
+
+/// The socket named `name`, in this user's private (`0700`) directory under
+/// `root` — [`SOCKET_ROOT`] outside tests — created if missing and vetted if
+/// not. Refused, naming the limit, when the path would not fit `sun_path` on
+/// every supported platform: never truncated.
+pub fn private_socket_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    socket_path(root, name)
+}
 
 /// The socket named `name`, in this user's private directory under `root`.
 fn socket_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
@@ -470,7 +481,7 @@ fn socket_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
     if !fits_sun_path(&socket) {
         // Only reachable with a deep test root; the real one is `/tmp`.
         anyhow::bail!(
-            "agent socket path is {} bytes, over the {SUN_PATH_MIN}-byte unix-socket limit: \
+            "socket path is {} bytes, over the {SUN_PATH_MIN}-byte unix-socket limit: \
              {socket:?}",
             socket.as_os_str().len()
         );

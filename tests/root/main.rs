@@ -30,6 +30,7 @@ mod codegen_json_cli;
 mod codegen_removed_cli;
 mod config_schema_cli;
 mod coreutils_cli;
+mod credential_kind_gate;
 mod darwin_linker;
 mod dev_debuginfo;
 mod endpoint_cli;

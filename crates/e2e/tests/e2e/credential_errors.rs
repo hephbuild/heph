@@ -18,8 +18,10 @@ use crate::run_json::{JsonRun, run_json, run_json_cancel_on_file};
 use heph::commands::inspect::failure::{FailureView, inspect_view, print_to};
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
+use hplugin::credential::source::{KindMismatch, Yield};
 use serde_json::Value;
 use std::io::{Read as _, Write as _};
+use std::sync::Arc;
 
 /// The held credential's material.
 const SECRET: &str = "CRED-ERRORS-SECRET-9";
@@ -123,6 +125,18 @@ fn assert_no_secret(ws: &Workspace, run: &JsonRun) -> anyhow::Result<()> {
 /// [`assert_no_secret`], reading `inspect failure --json` and the slot's
 /// `diagnostic.json` of each of `addrs`.
 fn assert_no_secret_for(ws: &Workspace, run: &JsonRun, addrs: &[&str]) -> anyhow::Result<()> {
+    assert_absent_from_outputs(ws, run, addrs, SECRET)
+}
+
+/// Panic if `needle` is in any output of `run` — `run --json`, the CI boxes,
+/// the report, the events — or in `inspect failure --json` or the slot's
+/// `diagnostic.json` of any of `addrs`.
+pub(crate) fn assert_absent_from_outputs(
+    ws: &Workspace,
+    run: &JsonRun,
+    addrs: &[&str],
+    needle: &str,
+) -> anyhow::Result<()> {
     let mut outputs = vec![
         ("run --json", serde_json::to_string(&run.entries)?),
         ("the CI boxes", run.boxes.clone()),
@@ -152,7 +166,7 @@ fn assert_no_secret_for(ws: &Workspace, run: &JsonRun, addrs: &[&str]) -> anyhow
         }
     }
     for (what, text) in outputs {
-        assert!(!text.contains(SECRET), "{what} holds the secret:\n{text}");
+        assert!(!text.contains(needle), "{what} holds the secret:\n{text}");
     }
     Ok(())
 }
@@ -287,7 +301,9 @@ async fn a_netrc_value_with_whitespace_is_refused_at_render() -> anyhow::Result<
 /// 3c: a `present` naming a field the source does not yield is the
 /// credential's declaration defect, as a missing dep is its declarer's: the
 /// credential is the culprit, located at its `present`, and the consumer is
-/// skipped with the edge to it in its path.
+/// skipped with the edge to it in its path. It is refused when the
+/// declaration is parsed (I14), before the source runs: a typed
+/// [`KindMismatch`] naming the source and the field it lacks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unknown_present_field_blames_the_credential() -> anyhow::Result<()> {
     let ws = workspace(
@@ -313,8 +329,29 @@ async fn an_unknown_present_field_blames_the_credential() -> anyhow::Result<()> 
     let c = run.entry("//auth:c");
     assert_eq!(c["outcome"], "failed", "{c}");
     assert_eq!(c["root"], "//auth:c", "{c}");
+    // Refused when the consumer's def is resolved, nothing acquired; typed
+    // there, since a run's failure record keeps no chain.
+    let Err(res) = Arc::clone(&ws.engine)
+        .get_def(ws.engine.new_state(), &parse_addr("//app:use")?)
+        .await
+    else {
+        panic!("//app:use's def must be refused");
+    };
+    let kind = hcore::hmemoizer::find::<KindMismatch>(&res)
+        .unwrap_or_else(|| panic!("a typed KindMismatch: {res:?}"));
+    assert_eq!(kind.credential, "//auth:c");
+    assert_eq!((kind.index, kind.label.as_str()), (1, "exec(sh)"));
+    assert_eq!(kind.yields, Yield::Fields(["value".to_owned()].into()));
+    assert_eq!(kind.presenter, "auth.template");
+    assert_eq!(
+        kind.missing
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["nope"]
+    );
     let err = c["error"].as_str().unwrap_or_default();
-    assert!(err.contains("no material field `nope`"), "{err}");
+    assert!(err.contains("needs `nope`"), "{err}");
     // `present = …` on the credential's line of `auth/BUILD`.
     let line = "target(name = \"c\", driver = \"auth.credential\", sources = \
                 [heph.auth.exec([\"sh\", \"-c\", \"printf tok\"])], ";

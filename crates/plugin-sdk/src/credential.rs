@@ -1,0 +1,781 @@
+//! Guest side of the credential seam (ABI 0.25.0): a plugin's presenters and
+//! source kinds wrapped as ABI-stable handles for its `PluginComponents`, and
+//! the host's source context wrapped back into the `SourceContext` a source
+//! is written against.
+//!
+//! ```ignore
+//! PluginComponents {
+//!     presenters: named_presenters(my_plugin::presenters()),
+//!     ..PluginComponents::empty()
+//! }
+//! ```
+//!
+//! Every call is guarded: a panic in plugin code is the call's error, never
+//! an unwind across the `extern "C"` frame (an abort of the host). A source's
+//! `probe` and `acquire` run on this cdylib's own runtime; whatever they ask
+//! of the context (a program lookup, a command) is answered by the host,
+//! which runs the command through its exec runner. A source here spawns
+//! nothing and reads no environment of its own.
+
+use crate::seam_panic;
+use hplugin::credential::source::{CommandOutput, CommandRequest, CredentialSource, SourceContext};
+use hplugin::credential::{CredentialPresenter, MergeRequest, PresentRequest, RespondRequest};
+use hplugin_stabby::abi::{
+    CONTEXT_ENV, CONTEXT_RESOLVES, CONTEXT_ROOT, CONTEXT_RUN_COMMAND, DynCredentialPresenter,
+    DynCredentialSource, DynSourceContext, NamedPresenter, NamedSource, PRESENTER_DECLARATION,
+    PRESENTER_MERGE, PRESENTER_PRESENT, PRESENTER_REQUIRES, PRESENTER_RESPOND, SOURCE_ACQUIRE,
+    SOURCE_PROBE, SOURCE_YIELDS, StableCredentialPresenter, StableCredentialSource,
+    StableSourceContextDyn as _,
+};
+use hplugin_stabby::credential_wire::{self, ERR, OK, Reply};
+use hplugin_stabby::vtable::dynify;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use stabby::future::DynFutureUnsync as DynFuture;
+use stabby::vec::Vec as SVec;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// `out` as a seam reply: its JSON, or its error.
+fn reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
+    let encoded = out.and_then(|v| {
+        serde_json::to_vec(&v).map_err(|e| anyhow::anyhow!("encoding a credential answer: {e}"))
+    });
+    match encoded {
+        Ok(json) => credential_wire::reply(OK, &json),
+        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::error_bytes(&e)),
+    }
+}
+
+fn decode<T: DeserializeOwned>(req: &[u8], what: &str) -> anyhow::Result<T> {
+    serde_json::from_slice(req).map_err(|e| anyhow::anyhow!("decoding {what}'s request: {e}"))
+}
+
+/// The plugin's presenters, each under the local name it reports.
+pub fn named_presenters(
+    presenters: impl IntoIterator<Item = Arc<dyn CredentialPresenter>>,
+) -> SVec<NamedPresenter> {
+    presenters
+        .into_iter()
+        .map(|p| NamedPresenter {
+            name: p.name().into(),
+            presenter: make_dyn_presenter(p),
+        })
+        .collect()
+}
+
+/// The plugin's source kinds, each under the local name it reports.
+pub fn named_sources(
+    sources: impl IntoIterator<Item = Arc<dyn CredentialSource>>,
+) -> SVec<NamedSource> {
+    sources
+        .into_iter()
+        .map(|s| NamedSource {
+            name: s.name().into(),
+            source: make_dyn_source(s),
+        })
+        .collect()
+}
+
+/// One presenter as an ABI-stable handle.
+pub fn make_dyn_presenter(presenter: Arc<dyn CredentialPresenter>) -> DynCredentialPresenter {
+    dynify(stabby::boxed::Box::new(GuestPresenter { presenter }))
+}
+
+/// One source kind as an ABI-stable handle.
+pub fn make_dyn_source(source: Arc<dyn CredentialSource>) -> DynCredentialSource {
+    dynify(stabby::boxed::Box::new(GuestSource { source }))
+}
+
+struct GuestPresenter {
+    presenter: Arc<dyn CredentialPresenter>,
+}
+
+impl GuestPresenter {
+    fn dispatch(&self, method: u32, req: &[u8]) -> SVec<u8> {
+        let p = &self.presenter;
+        match method {
+            PRESENTER_DECLARATION => reply(Ok(p.declaration())),
+            PRESENTER_PRESENT => {
+                reply(decode::<PresentRequest>(req, "present").and_then(|r| p.present(&r)))
+            }
+            PRESENTER_REQUIRES => {
+                reply(decode::<serde_json::Value>(req, "requires").and_then(|c| p.requires(&c)))
+            }
+            PRESENTER_MERGE => {
+                reply(decode::<MergeRequest>(req, "merge").and_then(|r| p.merge(&r)))
+            }
+            PRESENTER_RESPOND => {
+                reply(decode::<RespondRequest>(req, "respond").and_then(|r| p.respond(&r)))
+            }
+            other => reply::<()>(Err(anyhow::anyhow!(
+                "presenter `{}` has no method {other} (a host from a newer ABI?)",
+                p.name()
+            ))),
+        }
+    }
+}
+
+impl StableCredentialPresenter for GuestPresenter {
+    extern "C" fn invoke(&self, method: u32, req: SVec<u8>) -> SVec<u8> {
+        seam_panic::catch(|| self.dispatch(method, &req)).unwrap_or_else(|panic| {
+            reply::<()>(Err(anyhow::anyhow!(
+                "credential presenter `{}` panicked: {panic}",
+                self.presenter.name()
+            )))
+        })
+    }
+}
+
+struct GuestSource {
+    source: Arc<dyn CredentialSource>,
+}
+
+/// The host's context handle, owned by one call's future.
+struct HostCtx(DynSourceContext);
+
+// SAFETY: the handle is an owned `Box<dyn StableSourceContext + Send + Sync>`
+// on the host side; `dynptr!` does not carry the auto traits itself.
+unsafe impl Send for HostCtx {}
+// SAFETY: as above.
+unsafe impl Sync for HostCtx {}
+
+/// The host's context, as the `SourceContext` a source is written against.
+struct GuestSourceContext {
+    host: HostCtx,
+    root: PathBuf,
+}
+
+fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<T> {
+    match credential_wire::decode(bytes) {
+        Some(Reply::Ok(json)) => serde_json::from_slice(json)
+            .map_err(|e| anyhow::anyhow!("decoding the host's answer to {what}: {e}")),
+        Some(Reply::Err(err)) => Err(plugin_abi::convert::error_from_bytes(
+            err,
+            hplugin::diagnostic::Stage::Run,
+            None,
+            None,
+        )),
+        None => anyhow::bail!("the host sent a malformed answer to {what}"),
+    }
+}
+
+fn encode<T: Serialize + ?Sized>(value: &T) -> SVec<u8> {
+    // Plain data (strings and a duration): encoding it cannot fail.
+    SVec::from(serde_json::to_vec(value).unwrap_or_default().as_slice())
+}
+
+impl GuestSourceContext {
+    fn new(host: DynSourceContext) -> anyhow::Result<Self> {
+        let root: String = host_answer(&host.call(CONTEXT_ROOT, SVec::new()), "root")?;
+        Ok(Self {
+            host: HostCtx(host),
+            root: PathBuf::from(root),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceContext for GuestSourceContext {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn env(&self, name: &str) -> Option<String> {
+        // The host's answer, or nothing: a lookup the host could not make
+        // reads as unset, as a variable it does not have would.
+        host_answer(&self.host.0.call(CONTEXT_ENV, encode(name)), "env")
+            .ok()
+            .flatten()
+    }
+
+    async fn resolves(
+        &self,
+        program: &str,
+        runner: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let bytes = self
+            .host
+            .0
+            .invoke(CONTEXT_RESOLVES, encode(&(program, runner)))
+            .await;
+        host_answer(&bytes, "resolves")
+    }
+
+    async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
+        let bytes = self.host.0.invoke(CONTEXT_RUN_COMMAND, encode(&req)).await;
+        host_answer(&bytes, "run_command")
+    }
+}
+
+impl StableCredentialSource for GuestSource {
+    extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8> {
+        let s = &self.source;
+        seam_panic::catch(|| match method {
+            SOURCE_YIELDS => {
+                reply(decode::<serde_json::Value>(&req, "yields").and_then(|c| s.yields(&c)))
+            }
+            other => reply::<()>(Err(anyhow::anyhow!(
+                "source `{}` has no synchronous method {other}",
+                s.name()
+            ))),
+        })
+        .unwrap_or_else(|panic| {
+            reply::<()>(Err(anyhow::anyhow!(
+                "credential source `{}` panicked: {panic}",
+                s.name()
+            )))
+        })
+    }
+
+    extern "C" fn invoke<'a>(
+        &'a self,
+        method: u32,
+        req: SVec<u8>,
+        ctx: DynSourceContext,
+    ) -> DynFuture<'a, SVec<u8>> {
+        let source = Arc::clone(&self.source);
+        let ctx = HostCtx(ctx);
+        let body = async move {
+            let ctx = GuestSourceContext::new(ctx.0)?;
+            let config = decode::<serde_json::Value>(&req, "a source call")?;
+            match method {
+                SOURCE_PROBE => serde_json::to_vec(&source.probe(&ctx, &config).await?)
+                    .map_err(anyhow::Error::from),
+                SOURCE_ACQUIRE => serde_json::to_vec(&source.acquire(&ctx, &config).await?)
+                    .map_err(anyhow::Error::from),
+                other => anyhow::bail!("source `{}` has no method {other}", source.name()),
+            }
+        };
+        let name = self.source.name().to_owned();
+        let fut = crate::serve::spawn_credential_call(body, name);
+        dynify(stabby::boxed::Box::new(fut))
+    }
+}
+
+/// The reply of a finished source call, its answer already JSON.
+pub(crate) fn source_reply(out: anyhow::Result<Vec<u8>>) -> SVec<u8> {
+    match out {
+        Ok(json) => credential_wire::reply(OK, &json),
+        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::error_bytes(&e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Round trips through the seam in one process: each presenter and source
+    //! wrapped as the guest exports it, then as the host loads it
+    //! (`hplugin_stabby::credential`), and every answer compared with the
+    //! same call made directly. The host end's own cases (a lookup inside its
+    //! poll, a context kept past its call) are tested in `hplugin_stabby`.
+    use super::*;
+    use anyhow::Context as _;
+    use hplugin::credential::source::{Acquired, ProbeOutcome, Yield};
+    use hplugin::credential::{
+        AcceptedField, ConfigSection, EnvName, HelperCall, Material, MergePart, Merged,
+        PresenterDecl, Rendered,
+    };
+    use hplugin_stabby::abi::{
+        StableCredentialPresenterDyn as _, StableCredentialSourceDyn as _, StableSourceContext,
+    };
+    use hplugin_stabby::credential::{PluginPresenter, PluginSource};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// Every answer a function of every request field, so a field lost or
+    /// altered on the way shows up as a difference.
+    struct EchoPresenter;
+
+    impl CredentialPresenter for EchoPresenter {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn declaration(&self) -> PresenterDecl {
+            PresenterDecl {
+                env: vec![
+                    EnvName::Exact("ECHO_TOKEN".to_owned()),
+                    EnvName::Exact("MERGED_DIR".to_owned()),
+                ],
+                files: vec!["echo.cfg".to_owned()],
+                config_keys: vec!["profile".to_owned()],
+                merged_files: vec!["merged.cfg".to_owned()],
+                accepts: vec![AcceptedField {
+                    name: "token".to_owned(),
+                    spellings: vec!["token".to_owned(), "TOKEN".to_owned()],
+                    required: true,
+                }],
+                responds: true,
+                reads_request: true,
+                ..PresenterDecl::default()
+            }
+        }
+
+        fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+            let token = req.material.fields.get("token").context("no token")?;
+            let file = format!(
+                "{} {} {} {:?} {:?} {:?} {:?}",
+                req.credential,
+                req.package,
+                req.config,
+                req.dir,
+                req.files,
+                req.helper,
+                req.material.expires_at
+            );
+            Ok(Rendered {
+                env: BTreeMap::from([("ECHO_TOKEN".to_owned(), token.clone())]),
+                files: BTreeMap::from([("echo.cfg".to_owned(), file.into_bytes())]),
+                shims: Vec::new(),
+                sections: vec![ConfigSection {
+                    claims: vec![req.credential.clone()],
+                    entries: req.deferred.clone().into_iter().collect(),
+                }],
+                netrc_file: None,
+            })
+        }
+
+        fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+            let fields = config["fields"].as_array().context("no `fields`")?;
+            Ok(fields
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|f| AcceptedField {
+                    name: f.to_owned(),
+                    spellings: vec![f.to_owned()],
+                    required: f != "optional",
+                })
+                .collect())
+        }
+
+        fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+            let doc: String = req
+                .parts
+                .iter()
+                .flat_map(|p| p.sections.iter().map(move |s| (&p.credential, s)))
+                .map(|(c, s)| format!("[{c} {:?}] {:?}\n", s.claims, s.entries))
+                .collect();
+            Ok(Merged {
+                files: BTreeMap::from([("merged.cfg".to_owned(), doc.into_bytes())]),
+                env: BTreeMap::from([("MERGED_DIR".to_owned(), req.dir.display().to_string())]),
+            })
+        }
+
+        fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+            if req.operation.as_deref() == Some("erase") {
+                anyhow::bail!("echo cannot erase");
+            }
+            let mut out = format!(
+                "{:?} {} {:?} {:?}",
+                req.operation,
+                req.stdin,
+                req.material.fields.get("token"),
+                req.config
+            )
+            .into_bytes();
+            // Not UTF-8: the bytes must cross as bytes.
+            out.extend_from_slice(&[0xff, 0x00, 0xfe]);
+            Ok(out)
+        }
+    }
+
+    struct PanickingPresenter;
+
+    impl CredentialPresenter for PanickingPresenter {
+        fn name(&self) -> &str {
+            "boom"
+        }
+        fn declaration(&self) -> PresenterDecl {
+            PresenterDecl::default()
+        }
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "the panic is the case under test"
+        )]
+        fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
+            panic!("presenter blew up")
+        }
+    }
+
+    fn material() -> Material {
+        Material {
+            fields: BTreeMap::from([
+                ("token".to_owned(), "s3cr3t \u{e9}\n\"quoted\"".to_owned()),
+                ("user".to_owned(), "me".to_owned()),
+            ]),
+            files: BTreeMap::from([("key".to_owned(), PathBuf::from("/store/key"))]),
+            expires_at: Some(1_900_000_000),
+        }
+    }
+
+    fn present_request() -> PresentRequest {
+        PresentRequest {
+            credential: "//auth:registry".to_owned(),
+            package: "auth".to_owned(),
+            material: material(),
+            config: serde_json::json!({"profile": "dev", "n": 3, "nested": [true, null]}),
+            deferred: BTreeMap::from([("//auth:host".to_owned(), "example.test".to_owned())]),
+            dir: PathBuf::from("/present/registry"),
+            files: BTreeMap::from([("key".to_owned(), PathBuf::from("/present/key"))]),
+            helper: Some(HelperCall {
+                command: PathBuf::from("/bin/heph"),
+                args: vec!["auth".to_owned(), "helper".to_owned()],
+            }),
+        }
+    }
+
+    fn respond_request(operation: &str) -> RespondRequest {
+        RespondRequest {
+            operation: Some(operation.to_owned()),
+            stdin: "https://example.test\n".to_owned(),
+            material: material(),
+            config: Some(serde_json::json!({"host": "example.test"})),
+        }
+    }
+
+    fn loaded(p: Arc<dyn CredentialPresenter>) -> PluginPresenter {
+        let name = p.name().to_owned();
+        PluginPresenter::new("test", name, make_dyn_presenter(p)).expect("load")
+    }
+
+    #[test]
+    fn every_presenter_method_round_trips_to_the_direct_answer() {
+        let direct = EchoPresenter;
+        let host = loaded(Arc::new(EchoPresenter));
+
+        assert_eq!(host.name(), "echo");
+        assert_eq!(host.declaration(), direct.declaration());
+
+        let req = present_request();
+        assert_eq!(host.present(&req).unwrap(), direct.present(&req).unwrap());
+
+        let config = serde_json::json!({"fields": ["token", "optional"]});
+        assert_eq!(
+            host.requires(&config).unwrap(),
+            direct.requires(&config).unwrap()
+        );
+
+        let rendered = direct.present(&req).unwrap();
+        let merge = MergeRequest {
+            dir: PathBuf::from("/present/consumer"),
+            parts: vec![
+                MergePart {
+                    credential: "//auth:registry".to_owned(),
+                    sections: rendered.sections.clone(),
+                },
+                MergePart {
+                    credential: "//auth:other".to_owned(),
+                    sections: vec![ConfigSection {
+                        claims: vec!["other".to_owned()],
+                        entries: vec![("k".to_owned(), "v".to_owned())],
+                    }],
+                },
+            ],
+        };
+        assert_eq!(host.merge(&merge).unwrap(), direct.merge(&merge).unwrap());
+
+        let get = respond_request("get");
+        assert_eq!(host.respond(&get).unwrap(), direct.respond(&get).unwrap());
+    }
+
+    #[test]
+    fn a_presenter_error_crosses_as_its_message() {
+        let host = loaded(Arc::new(EchoPresenter));
+        let err = host.respond(&respond_request("erase")).unwrap_err();
+        assert!(format!("{err:#}").contains("echo cannot erase"), "{err:#}");
+        // A request the presenter refuses: no token in the material.
+        let mut req = present_request();
+        req.material.fields.clear();
+        let err = host.present(&req).unwrap_err();
+        assert!(format!("{err:#}").contains("no token"), "{err:#}");
+    }
+
+    #[test]
+    fn a_presenter_panic_is_the_calls_error() {
+        let host = loaded(Arc::new(PanickingPresenter));
+        let err = host.present(&present_request()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("panicked"), "{msg}");
+        assert!(msg.contains("presenter blew up"), "{msg}");
+        // The handle is still usable after the panic.
+        assert_eq!(host.declaration(), PresenterDecl::default());
+    }
+
+    /// A reply's error, as the host reads it.
+    fn reply_error(reply: &[u8]) -> String {
+        match credential_wire::decode(reply) {
+            Some(Reply::Err(err)) => format!(
+                "{:#}",
+                plugin_abi::convert::error_from_bytes(
+                    err,
+                    hplugin::diagnostic::Stage::Run,
+                    None,
+                    None
+                )
+            ),
+            other => panic!("expected an error reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unknown_presenter_method_is_an_error_naming_it() {
+        let handle = make_dyn_presenter(Arc::new(EchoPresenter));
+        let msg = reply_error(&handle.invoke(42, SVec::new()));
+        assert!(msg.contains("has no method 42"), "{msg}");
+    }
+
+    /// The host's side of a source call, recording what it was asked.
+    #[derive(Default)]
+    struct FakeHost {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeHost {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn record(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SourceContext for FakeHost {
+        fn root(&self) -> &Path {
+            Path::new("/ws")
+        }
+
+        fn env(&self, name: &str) -> Option<String> {
+            self.record(format!("env {name}"));
+            (name == "TOKEN_PREFIX").then(|| "pre-".to_owned())
+        }
+
+        async fn resolves(
+            &self,
+            program: &str,
+            runner: Option<&str>,
+        ) -> anyhow::Result<Option<String>> {
+            self.record(format!("resolves {program} {runner:?}"));
+            // Answered after a real suspension, as a runner lookup would be.
+            tokio::task::yield_now().await;
+            Ok((program == "missing").then(|| format!("`{program}` is not on PATH")))
+        }
+
+        async fn run_command(&self, req: CommandRequest) -> anyhow::Result<CommandOutput> {
+            self.record(format!("run {req:?}"));
+            tokio::task::yield_now().await;
+            match req.argv.first().map(String::as_str) {
+                Some("fail") => anyhow::bail!("`fail` exited 1"),
+                _ => Ok(CommandOutput {
+                    stdout: b"t0k\xff".to_vec(),
+                }),
+            }
+        }
+    }
+
+    /// A source that asks the context for everything it offers.
+    struct CmdSource;
+
+    #[async_trait::async_trait]
+    impl CredentialSource for CmdSource {
+        fn name(&self) -> &str {
+            "cmd"
+        }
+
+        fn yields(&self, config: &serde_json::Value) -> anyhow::Result<Yield> {
+            match config["files"].as_bool() {
+                Some(true) => Ok(Yield::Files(BTreeSet::from(["kubeconfig".to_owned()]))),
+                Some(false) => Ok(Yield::Fields(BTreeSet::from(["token".to_owned()]))),
+                None => anyhow::bail!("`files` is required"),
+            }
+        }
+
+        async fn probe(
+            &self,
+            ctx: &dyn SourceContext,
+            config: &serde_json::Value,
+        ) -> anyhow::Result<ProbeOutcome> {
+            let program = config["program"].as_str().unwrap_or("helper");
+            Ok(
+                match ctx.resolves(program, config["runner"].as_str()).await? {
+                    None => ProbeOutcome::Applies,
+                    Some(reason) => ProbeOutcome::Skip {
+                        reason,
+                        sign_in_repairs: true,
+                    },
+                },
+            )
+        }
+
+        async fn acquire(
+            &self,
+            ctx: &dyn SourceContext,
+            config: &serde_json::Value,
+        ) -> anyhow::Result<Acquired> {
+            if config["panic"].as_bool() == Some(true) {
+                panic!("source blew up");
+            }
+            if config["login"].as_bool() == Some(true) {
+                return Ok(Acquired::NeedsLogin {
+                    argv: vec![vec!["helper".to_owned(), "login".to_owned()]],
+                });
+            }
+            let prefix = ctx.env("TOKEN_PREFIX").unwrap_or_default();
+            let unset = ctx.env("UNSET");
+            let out = ctx
+                .run_command(CommandRequest {
+                    argv: vec![
+                        config["program"].as_str().unwrap_or("helper").to_owned(),
+                        "get".to_owned(),
+                    ],
+                    env: vec![("HELPER_MODE".to_owned(), "json".to_owned())],
+                    runner: config["runner"].as_str().map(str::to_owned),
+                    timeout: Duration::from_millis(1500),
+                })
+                .await?;
+            Ok(Acquired::Material(Material {
+                fields: BTreeMap::from([
+                    (
+                        "token".to_owned(),
+                        format!("{prefix}{}", String::from_utf8_lossy(&out.stdout)),
+                    ),
+                    ("root".to_owned(), ctx.root().display().to_string()),
+                    ("unset".to_owned(), format!("{unset:?}")),
+                ]),
+                files: BTreeMap::new(),
+                expires_at: Some(42),
+            }))
+        }
+    }
+
+    fn json<T: Serialize>(v: &T) -> serde_json::Value {
+        serde_json::to_value(v).expect("serializes")
+    }
+
+    #[test]
+    fn every_source_method_round_trips_to_the_direct_answer() {
+        let rt = rt();
+        let host = PluginSource::new(
+            "test",
+            "cmd".to_owned(),
+            make_dyn_source(Arc::new(CmdSource)),
+        );
+        assert_eq!(host.name(), "cmd");
+
+        for config in [
+            serde_json::json!({"files": true}),
+            serde_json::json!({"files": false}),
+        ] {
+            assert_eq!(
+                host.yields(&config).unwrap(),
+                CmdSource.yields(&config).unwrap()
+            );
+        }
+
+        let configs = [
+            serde_json::json!({}),
+            serde_json::json!({"program": "missing", "runner": "//tools:runner"}),
+            serde_json::json!({"login": true}),
+        ];
+        for config in &configs {
+            let (via_seam, direct) = (FakeHost::default(), FakeHost::default());
+            let seam_probe = rt.block_on(host.probe(&via_seam, config)).unwrap();
+            let direct_probe = rt.block_on(CmdSource.probe(&direct, config)).unwrap();
+            assert_eq!(seam_probe, direct_probe, "probe {config}");
+
+            let seam_acq = rt.block_on(host.acquire(&via_seam, config)).unwrap();
+            let direct_acq = rt.block_on(CmdSource.acquire(&direct, config)).unwrap();
+            assert_eq!(json(&seam_acq), json(&direct_acq), "acquire {config}");
+            // The same context calls, in the same order, reached the host.
+            assert_eq!(via_seam.calls(), direct.calls(), "calls {config}");
+        }
+        // The context answers did reach the source.
+        let acquired = rt
+            .block_on(host.acquire(&FakeHost::default(), &serde_json::json!({})))
+            .unwrap();
+        let Acquired::Material(m) = acquired else {
+            panic!("expected material");
+        };
+        assert_eq!(m.fields["token"], "pre-t0k\u{fffd}");
+        assert_eq!(m.fields["root"], "/ws");
+        assert_eq!(m.fields["unset"], "None");
+    }
+
+    #[test]
+    fn a_source_error_and_a_host_error_cross_as_their_messages() {
+        let rt = rt();
+        let host = PluginSource::new(
+            "test",
+            "cmd".to_owned(),
+            make_dyn_source(Arc::new(CmdSource)),
+        );
+        let err = host.yields(&serde_json::json!({})).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("`files` is required"),
+            "{err:#}"
+        );
+        // The host's `run_command` failed: the source's `?` hands it back.
+        let err = rt
+            .block_on(host.acquire(
+                &FakeHost::default(),
+                &serde_json::json!({"program": "fail"}),
+            ))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("`fail` exited 1"), "{err:#}");
+    }
+
+    #[test]
+    fn a_source_panic_is_the_calls_error() {
+        let rt = rt();
+        let host = PluginSource::new(
+            "test",
+            "cmd".to_owned(),
+            make_dyn_source(Arc::new(CmdSource)),
+        );
+        let err = rt
+            .block_on(host.acquire(&FakeHost::default(), &serde_json::json!({"panic": true})))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("source blew up"), "{err:#}");
+        // The source still answers afterwards.
+        let probe = rt.block_on(host.probe(&FakeHost::default(), &serde_json::json!({})));
+        assert_eq!(probe.unwrap(), ProbeOutcome::Applies);
+    }
+
+    /// A context that answers `root` and nothing else, for calling a
+    /// source's handle directly.
+    struct RootOnly;
+
+    impl StableSourceContext for RootOnly {
+        extern "C" fn call(&self, method: u32, _: SVec<u8>) -> SVec<u8> {
+            match method {
+                CONTEXT_ROOT => reply(Ok("/ws")),
+                other => reply::<()>(Err(anyhow::anyhow!("no context call {other}"))),
+            }
+        }
+        extern "C" fn invoke<'a>(&'a self, method: u32, _: SVec<u8>) -> DynFuture<'a, SVec<u8>> {
+            dynify(stabby::boxed::Box::new(async move {
+                reply::<()>(Err(anyhow::anyhow!("no context call {method}")))
+            }))
+        }
+    }
+
+    #[test]
+    fn an_unknown_source_method_is_an_error_naming_it() {
+        let handle = make_dyn_source(Arc::new(CmdSource));
+        let msg = reply_error(&handle.call(42, encode(&serde_json::Value::Null)));
+        assert!(msg.contains("no synchronous method 42"), "{msg}");
+        let ctx: DynSourceContext = dynify(stabby::boxed::Box::new(RootOnly));
+        let reply =
+            futures::executor::block_on(handle.invoke(43, encode(&serde_json::Value::Null), ctx));
+        let msg = reply_error(&reply);
+        assert!(msg.contains("has no method 43"), "{msg}");
+    }
+}

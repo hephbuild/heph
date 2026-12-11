@@ -12,7 +12,7 @@ in order:
    reads the same whatever layout either side has. The host reads it before
    calling anything else in the plugin and accepts exactly the versions
    matching the caret requirement `^MIN_PLUGIN_ABI` (`crates/plugin-abi/src/lib.rs`;
-   pre-1.0, `^0.24.0` = `>=0.24.0, <0.25.0`), compared as semver. A plugin
+   pre-1.0, `^0.25.0` = `>=0.25.0, <0.26.0`), compared as semver. A plugin
    without the symbol predates 0.17.0 and is refused the same way. A plugin
    from a **later minor** is unsupported and refused: the host cannot know
    what that break changed. A later *patch* loads.
@@ -241,6 +241,25 @@ skipped in silence.
 
 ## History of breaks
 
+- **0.25.0** (break, layout) — credential presenters and source kinds.
+  `PluginComponents` gains `presenters` (`NamedPresenter`: a
+  `StableCredentialPresenter` under its local name) and `sources`
+  (`NamedSource`: a `StableCredentialSource`). Both are a frozen
+  `invoke(method, bytes)` dispatch: the request is serde-JSON of the
+  `hplugin::credential` type, the reply a `credential_wire` envelope (tag 0
+  and the JSON answer, or tag 1 and a `plugin.v1.Error`), and an unknown
+  method id answers an error naming it, so a new method is a new id and no
+  layout change. Presenter methods `PRESENTER_DECLARATION` (read once, at
+  load), `PRESENTER_PRESENT`, `PRESENTER_REQUIRES`, `PRESENTER_MERGE`,
+  `PRESENTER_RESPOND` (1–5), synchronous. Source methods `SOURCE_YIELDS` (1,
+  synchronous, at parse), `SOURCE_PROBE` and `SOURCE_ACQUIRE` (2, 3), which
+  get a `StableSourceContext` the host answers: `CONTEXT_ROOT`,
+  `CONTEXT_ENV` (synchronous), `CONTEXT_RESOLVES`, `CONTEXT_RUN_COMMAND`
+  (waited on; a command runs through the host's exec runner). The host
+  registers a cdylib's presenters and sources exactly as a builtin's, with
+  the same declaration and render checks. A layout change to the component
+  bundle, so `MIN_PLUGIN_ABI` rises to 0.25.0 and every plugin is rebuilt —
+  BREAKING for third-party plugins.
 - **0.24.0** (break, wire) — attached targets. `GetResponse.meta` (2, a
   `TargetMeta`: doc, params with optional defaults, attach entries as
   declared, listed args, and `endpoints` (6, `EndpointDecl`: name,

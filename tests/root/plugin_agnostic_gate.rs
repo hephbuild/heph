@@ -60,9 +60,9 @@ fn word_at(s: &str, word: &str) -> bool {
 /// comments and literals removed, and each string literal's contents, each
 /// with its 1-based line.
 #[derive(Default)]
-struct Scanned {
-    code: Vec<(usize, String)>,
-    strings: Vec<(usize, String)>,
+pub(super) struct Scanned {
+    pub(super) code: Vec<(usize, String)>,
+    pub(super) strings: Vec<(usize, String)>,
     /// The modules declared out of line under a test cfg
     /// (`#[cfg(test)] mod tests;`): their files are test code too.
     test_mods: Vec<String>,
@@ -71,7 +71,7 @@ struct Scanned {
 /// A small Rust lexer: comments (nested block comments too), string, byte
 /// string and raw string literals, char literals (told from lifetimes), and
 /// the braces that close a `#[cfg(test)]` item.
-fn scan(text: &str) -> Scanned {
+pub(super) fn scan(text: &str) -> Scanned {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Scanned::default();
     let mut line = 1;
@@ -275,11 +275,33 @@ fn is_test_file(rel: &std::path::Path) -> bool {
         || rel.components().any(|c| c.as_os_str() == "tests")
 }
 
-#[test]
-fn agnostic_crates_name_no_plugin() {
+/// The files a `#[cfg(test)]` module of `rel` names with `#[path = ".."]`
+/// on the next line: test code, though the lexer never sees the attribute (it
+/// skips a test item whole). The path is relative to `rel`'s directory.
+fn path_test_mods(rel: &std::path::Path, text: &str, out: &mut Vec<std::path::PathBuf>) {
+    let dir = rel.parent().unwrap_or(std::path::Path::new(""));
+    let mut lines = text.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        if line != "#[cfg(test)]" {
+            continue;
+        }
+        let named = lines
+            .next()
+            .and_then(|l| l.strip_prefix("#[path = \""))
+            .and_then(|l| l.strip_suffix("\"]"));
+        if let Some(file) = named {
+            out.push(dir.join(file));
+        }
+    }
+}
+
+/// The non-test files of `crates`' `src/`, each scanned, relative to the
+/// repository root.
+pub(super) fn non_test_sources(crates: &[&str]) -> Vec<(std::path::PathBuf, Scanned)> {
     let root = repo_root();
     let mut found = Vec::new();
-    for krate in AGNOSTIC {
+    let mut test_files = Vec::new();
+    for krate in crates {
         let mut files = Vec::new();
         rust_files(&root.join(krate).join("src"), &mut files);
         for path in files {
@@ -288,9 +310,11 @@ fn agnostic_crates_name_no_plugin() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("read source");
+            path_test_mods(&rel, &text, &mut test_files);
             found.push((rel, scan(&text)));
         }
     }
+    found.retain(|(rel, _)| !test_files.contains(rel));
     // A module declared under a test cfg is test code wherever its file is:
     // `<dir>/<name>.rs` or `<dir>/<name>/`, `<dir>` being the declaring
     // file's own module directory.
@@ -305,16 +329,20 @@ fn agnostic_crates_name_no_plugin() {
             s.test_mods.iter().map(move |m| dir.join(m))
         })
         .collect();
-    let mut offenders = Vec::new();
-    let mut scanned = 0;
-    for (rel, found) in &found {
-        if test_dirs
+    found.retain(|(rel, _)| {
+        !test_dirs
             .iter()
             .any(|d| rel.starts_with(d) || *rel == d.with_extension("rs"))
-        {
-            continue;
-        }
-        scanned += 1;
+    });
+    found
+}
+
+#[test]
+fn agnostic_crates_name_no_plugin() {
+    let found = non_test_sources(AGNOSTIC);
+    let scanned = found.len();
+    let mut offenders = Vec::new();
+    for (rel, found) in &found {
         for (n, code) in &found.code {
             let lower = code.to_ascii_lowercase();
             if let Some(w) = CODE_WORDS.iter().find(|w| lower.contains(*w)) {
