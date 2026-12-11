@@ -234,6 +234,45 @@ fn auth_failure_is_recognized_through_wrappers() {
     assert!(!is_auth_chain(&anyhow::anyhow!("auth failed")));
 }
 
+/// D33 across the seam: the host's skip, as a backend's credential provider
+/// reports it (a store `Generic` around the context's failure), is neither
+/// made a refusal by the credential classifier nor by [`mark`], under any
+/// wrapper an op puts around it: the host reads it back as a skip.
+#[test]
+fn a_host_skip_stays_a_skip_through_the_classifiers() {
+    // The SDK's shape: the marker under a link of its own, so it survives
+    // the backend boxing the error for its store.
+    let from_ctx = || object_store::Error::Generic {
+        store: "S3",
+        source: BackendFailure::skip(anyhow::anyhow!("credential lapsed"))
+            .context("the host's answer to material")
+            .into(),
+    };
+    let classified = classify_credential_error(from_ctx(), no_transient_source);
+    let classified = anyhow::Error::new(classified);
+    assert!(!is_auth_chain(&classified), "{classified:#}");
+    let marked = mark(classified.context("read remote manifest"));
+    assert_eq!(BackendFailure::kind_of(&marked), FailureKind::Skip);
+
+    // Behind an io::Error, as `BufWriter` reports a failed upload; the
+    // classifier wrapped it as a refusal had the skip check missed it.
+    let io = std::io::Error::other(classify_credential_error(from_ctx(), no_transient_source));
+    let marked = mark(anyhow::Error::new(io).context("upload blob"));
+    assert!(!is_auth_failure(&marked), "{marked:#}");
+
+    // Even a chain some store marked as a refusal stays the host's skip.
+    let both = object_store::Error::Generic {
+        store: "S3",
+        source: Box::new(AuthError::new(
+            BackendFailure::skip(anyhow::anyhow!("lapsed"))
+                .context("the host's answer to material")
+                .into(),
+        )),
+    };
+    let marked = mark(anyhow::Error::new(both));
+    assert_eq!(BackendFailure::kind_of(&marked), FailureKind::Skip);
+}
+
 /// A small blob gets a buffer its own size, not a whole MiB; a tiny one
 /// gets the floor, and a large one the cap.
 #[test]
