@@ -321,6 +321,24 @@ pub fn new_engine(
         BadEnv::Refuse,
         Some(session),
         pluginbuildfile::ShadowedChecks::default(),
+        engine::MissingBackend::Fail,
+    )
+}
+
+/// [`new_engine`] for a command that must work while a remote cache's
+/// backend plugin is missing (`heph auth`): such a cache is left out with a
+/// warning instead of refusing to start (D23). Every other cache is kept, so
+/// signing in still fetches tools through them (D13).
+pub fn new_lenient_engine(
+    global: &super::GlobalOptions,
+    session: &Arc<SessionSlot>,
+) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
+    new_engine_with(
+        global,
+        BadEnv::Refuse,
+        Some(session),
+        pluginbuildfile::ShadowedChecks::default(),
+        engine::MissingBackend::Skip,
     )
 }
 
@@ -351,7 +369,14 @@ pub fn new_validate_engine_at(
     pluginbuildfile::ShadowedChecks,
 )> {
     let shadowed = pluginbuildfile::ShadowedChecks::default();
-    let (engine, trigger) = new_engine_at(root, global, BadEnv::Refuse, session, shadowed.clone())?;
+    let (engine, trigger) = new_engine_at(
+        root,
+        global,
+        BadEnv::Refuse,
+        session,
+        shadowed.clone(),
+        engine::MissingBackend::Fail,
+    )?;
     Ok((engine, trigger, shadowed))
 }
 
@@ -374,6 +399,7 @@ pub fn new_helper_engine() -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigg
         BadEnv::Ignore,
         None,
         pluginbuildfile::ShadowedChecks::default(),
+        engine::MissingBackend::Skip,
     )
 }
 
@@ -481,8 +507,16 @@ fn new_engine_with(
     bad_env: BadEnv,
     session: Option<&Arc<SessionSlot>>,
     shadowed: pluginbuildfile::ShadowedChecks,
+    missing: engine::MissingBackend,
 ) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
-    new_engine_at(&workspace_root()?, global, bad_env, session, shadowed)
+    new_engine_at(
+        &workspace_root()?,
+        global,
+        bad_env,
+        session,
+        shadowed,
+        missing,
+    )
 }
 
 fn new_engine_at(
@@ -491,6 +525,7 @@ fn new_engine_at(
     bad_env: BadEnv,
     session: Option<&Arc<SessionSlot>>,
     shadowed: pluginbuildfile::ShadowedChecks,
+    missing: engine::MissingBackend,
 ) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
     let (file, config) = engine_config(root, global, bad_env, std::env::vars_os())?;
 
@@ -549,6 +584,9 @@ fn new_engine_at(
         );
     }
     e.register_plugins(&file.plugins)?;
+    // Every plugin is registered: a remote cache's backend is now known, or
+    // it is missing (D23), fatal or left out as the command chose.
+    e.finish_remote_caches(missing)?;
 
     // Usage telemetry is a built-in, auto-enabled hook: it folds the build-event
     // stream into the process-global counters the exit reporter flushes to

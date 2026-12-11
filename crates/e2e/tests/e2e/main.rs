@@ -24,6 +24,7 @@ mod archive;
 mod attached_targets;
 mod blame;
 mod buildfile_checks;
+mod cache_backend_plugin;
 mod cache_credential;
 mod cache_credential_closure;
 mod cache_load;
