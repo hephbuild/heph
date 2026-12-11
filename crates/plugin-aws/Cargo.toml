@@ -7,14 +7,28 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-# The presenter seam and the presenters' shared kit (`hplugin::credential`).
+# The presenter seam and the presenters' shared kit (`hplugin::credential`),
+# and the cache backend seam (`hplugin::cache_backend`).
 hplugin = { package = "plugin", path = "../plugin" }
 hmodel = { package = "model", path = "../model" }
 # `Value` and the signature types of the BUILD functions.
 hcore = { package = "core", path = "../core" }
 anyhow = "1.0.104"
+async-trait = "0.1.92"
+# The `s3://` cache backend: the shared object_store kit with its S3 store and
+# no other vendor's.
+cache-objstore = { path = "../cache-objstore", features = ["aws"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+url = "2.5.8"
 
 [dev-dependencies]
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
+# `ObjStoreBackend::open_read`, for the auth tests.
+cache-objstore = { path = "../cache-objstore", features = ["aws", "test-support"] }
+# The backend's round trip across the stable ABI: served as the cdylib serves
+# it, driven by the host's wrapper.
+plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
+hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = ["host"] }
+tempfile = "3.27"
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

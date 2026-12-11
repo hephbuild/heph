@@ -2,17 +2,21 @@
 //!
 //! Exports a single stabby `create` entry that hands back the plugin's
 //! credential presenter (`aws`, the AWS credential-process contract and web
-//! identity) as an ABI-stable handle, and its BUILD functions
-//! (`heph.aws.sso_profile`, `heph.aws.ecr_login`). No provider, no driver, no
-//! hook. The host registers the presenter exactly as a builtin's, under the
-//! same declaration and render checks.
+//! identity) and its `s3://`/`s3a://` cache backend (`aws.s3`) as ABI-stable
+//! handles, and its BUILD functions (`heph.aws.sso_profile`,
+//! `heph.aws.ecr_login`). No provider, no driver, no hook. The host registers
+//! them exactly as a builtin's, under the same declaration and render checks.
 //!
-//! The presenter and the functions are pure: they read nothing from
-//! [`CreateConfig`] but the plugin's name, spawn nothing and read no
-//! environment.
+//! None of them reads anything from [`CreateConfig`] but the plugin's name,
+//! spawns anything or reads the environment at create, so this create cannot
+//! fail on the host: the functions are pure, and the backend builds a cache's
+//! client only when the host opens it, from the environment the host hands
+//! it, and runs its requests on this cdylib's own runtime.
 
 use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{CreateConfig, create_entry, make_plugin_functions, named_presenters};
+use plugin_sdk::stabby::{
+    CreateConfig, create_entry, make_plugin_functions, named_backends, named_presenters,
+};
 
 /// Stable ABI create entry. `#[stabby::export]` emits the type-report symbols the
 /// host's `get_stabbied` checks for ABI compatibility. The plugin's functions
@@ -36,6 +40,7 @@ fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
         presenters: named_presenters(hplugin_aws::presenters()),
         functions,
         function_handle: function_handle.into(),
+        backends: named_backends(hplugin_aws::backends()),
         ..PluginComponents::empty()
     })
 }

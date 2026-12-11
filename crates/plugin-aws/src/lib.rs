@@ -19,9 +19,13 @@ use hplugin::credential::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub mod backend;
 pub mod functions;
 
-/// This plugin's name: its presenter is the component `aws`.
+pub use backend::backends;
+
+/// This plugin's name: its presenter is the component `aws`, its `s3://`
+/// cache backend `aws.s3`.
 pub const PLUGIN: &str = "aws";
 
 /// Every presenter this plugin provides.

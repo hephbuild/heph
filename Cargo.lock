@@ -5338,11 +5338,18 @@ name = "plugin-aws"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "cache-objstore",
  "core",
  "model",
  "plugin",
+ "plugin-sdk",
+ "plugin-stabby",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]
