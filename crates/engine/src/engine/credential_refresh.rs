@@ -9,9 +9,18 @@
 //! Every constant here is engine-internal: none reaches a hash, a def or a
 //! config file (R-I10, O-R6).
 
+use crate::engine::credential::FilesWritten;
+use crate::engine::live_credential::{CannotRefresh, FailReason, LiveCredential, Origin, Outcome};
+use crate::engine::request_state::RequestState;
 use crate::engine::wall_clock::WallClock;
+use hcore::diagnostic::{Hint, HintKind};
+use hcore::events::{
+    BuildEventKind, CannotRefreshReason, CredentialRefreshData, RefreshFailReason, RefreshFrom,
+    RefreshOutcome, RefreshVia, SnapshotOnlyReason,
+};
+use hmodel::htaddr::Addr;
 use hplugin::credential::{Material, SKEW_MARGIN};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 /// The lead's life-proportional part is capped here: a 12-hour token is
@@ -421,6 +430,539 @@ pub fn refresh_plan(
             reason: Some(PlanReason::NoQualifyingFile),
             lead: None,
         },
+    }
+}
+
+/// Under this much remaining life (or the target's timeout, if longer), an
+/// environment variable holding expiring material is reported as a snapshot
+/// at first present (R-I9).
+pub const SNAPSHOT_WARN: Duration = Duration::from_secs(15 * 60);
+
+/// Unix seconds, 0 before the epoch.
+fn unix(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// One credential the run's task times: its live hold, the names of the
+/// files it rewrites, and what the last attempt left.
+struct Timed {
+    live: Arc<LiveCredential>,
+    schedule: Schedule,
+    memory: Memory,
+    /// The store entry's stamp when the memory was set: a move re-arms.
+    stamp: Option<SystemTime>,
+    last_attempt: Option<tokio::time::Instant>,
+}
+
+/// What the run's task tells: per credential, its counts, the last outcome
+/// it emitted (repeats collapse, R-D12) and a failure not since mended.
+#[derive(Debug, Default)]
+struct Tally {
+    credential: String,
+    files: Vec<String>,
+    attempts: u32,
+    refreshed: u32,
+    failed: u32,
+    last: Option<RefreshOutcome>,
+    failure: Option<RefreshFailReason>,
+    /// The held material's expiry, Unix seconds.
+    expires_at: Option<u64>,
+}
+
+/// What the task and the run's teardown share.
+#[derive(Debug)]
+struct Shared {
+    rs: Weak<RequestState>,
+    consumer: String,
+    tallies: parking_lot::Mutex<Vec<Tally>>,
+}
+
+impl Shared {
+    /// Emit `data` for credential `i`, filling its names in. An attempt's
+    /// outcome equal to the one emitted last for `i` is not emitted again.
+    fn emit(&self, i: usize, mut data: CredentialRefreshData, collapse: bool) {
+        {
+            let mut tallies = self.tallies.lock();
+            let Some(t) = tallies.get_mut(i) else {
+                return;
+            };
+            if collapse {
+                if t.last.as_ref() == Some(&data.outcome) {
+                    return;
+                }
+                t.last = Some(data.outcome.clone());
+            }
+            data.credential.clone_from(&t.credential);
+            data.files.clone_from(&t.files);
+        }
+        data.consumer.clone_from(&self.consumer);
+        if let Some(rs) = self.rs.upgrade() {
+            rs.emit(BuildEventKind::CredentialRefresh(Box::new(data)));
+        }
+    }
+}
+
+/// A run's refresh-ahead task (R-I1, R-I14): one per run with any
+/// qualifying file, a deadline heap over its credentials. Owned by the run's
+/// teardown, which aborts it after closing the files and then reports
+/// `stopped`.
+#[derive(Debug)]
+pub(crate) struct RunRefresher {
+    task: tokio::task::JoinHandle<()>,
+    shared: Arc<Shared>,
+}
+
+impl RunRefresher {
+    /// Arm the run of `consumer` on `rs` over `held`: each live hold with
+    /// the names of its rewritable files. `None`, and no task, when none of
+    /// them has an expiry.
+    pub(crate) fn arm(
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        held: Vec<(Arc<LiveCredential>, Vec<String>)>,
+        timing: Timing,
+    ) -> Option<Self> {
+        let consumer = consumer.format();
+        let mut timed = Vec::new();
+        let mut tallies = Vec::new();
+        for (live, files) in held {
+            let a = live.held();
+            let credential = live.addr().format();
+            let Some(schedule) = Schedule::new(&a.material, a.acquired_at, &consumer, &credential)
+            else {
+                continue;
+            };
+            tallies.push(Tally {
+                credential,
+                files,
+                expires_at: Some(unix(schedule.expiry)),
+                ..Tally::default()
+            });
+            timed.push(Timed {
+                live,
+                schedule,
+                memory: Memory::None,
+                stamp: None,
+                last_attempt: None,
+            });
+        }
+        if timed.is_empty() {
+            return None;
+        }
+        let shared = Arc::new(Shared {
+            rs: Arc::downgrade(rs),
+            consumer,
+            tallies: parking_lot::Mutex::new(tallies),
+        });
+        for (i, t) in timed.iter().enumerate() {
+            let point = t.schedule.point();
+            let held = t.live.held();
+            shared.emit(
+                i,
+                CredentialRefreshData {
+                    via: RefreshVia::File,
+                    acquired_at: Some(unix(held.acquired_at)),
+                    new_expires_at: held.material.expires_at,
+                    next_attempt_at: Some(unix(point)),
+                    outcome: RefreshOutcome::Armed {
+                        first_point: unix(point),
+                        lead_secs: t
+                            .schedule
+                            .expiry
+                            .duration_since(point)
+                            .map_or(0, |d| d.as_secs()),
+                        floor_secs: timing.floor.as_secs(),
+                    },
+                    ..CredentialRefreshData::default()
+                },
+                false,
+            );
+            if t.schedule.is_short(&timing) {
+                shared.emit(
+                    i,
+                    CredentialRefreshData {
+                        via: RefreshVia::File,
+                        outcome: RefreshOutcome::ShortLifetime,
+                        ..CredentialRefreshData::default()
+                    },
+                    false,
+                );
+            }
+        }
+        let task = tokio::spawn(run_timer(Arc::clone(&shared), timed, timing));
+        Some(Self { task, shared })
+    }
+
+    /// The failure-report hints for a run that failed (R-I8): one per
+    /// credential whose last refresh failed and was not mended since.
+    pub(crate) fn failure_hints(&self, now: SystemTime) -> Vec<Hint> {
+        let now = unix(now);
+        self.shared
+            .tallies
+            .lock()
+            .iter()
+            .filter_map(|t| {
+                let reason = t.failure.as_ref()?;
+                let files = if t.files.is_empty() {
+                    "its files".to_string()
+                } else {
+                    t.files.join(", ")
+                };
+                let (expiry, when) = match t.expires_at {
+                    Some(at) if now >= at => (
+                        format!("the material expiring at {at} (Unix time)"),
+                        "after it expired",
+                    ),
+                    Some(at) => (
+                        format!("the material expiring at {at} (Unix time)"),
+                        "before it expired",
+                    ),
+                    None => ("the material it started with".to_string(), "with it"),
+                };
+                Some(Hint::new(
+                    HintKind::Other,
+                    format!(
+                        "credential {c}: refreshing its presented file ahead of expiry failed \
+                         ({why}), so {files} kept {expiry}; the target ended {when}. To refresh \
+                         it: heph auth login {c}",
+                        c = t.credential,
+                        why = fail_reason_name(reason),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    /// Stop the task and report `stopped` for each credential. Teardown
+    /// calls it after the files are closed and removed (R-I1).
+    pub(crate) fn stop(&self) {
+        self.task.abort();
+        let counts: Vec<(u32, u32, u32)> = self
+            .shared
+            .tallies
+            .lock()
+            .iter()
+            .map(|t| (t.attempts, t.refreshed, t.failed))
+            .collect();
+        for (i, (attempts, refreshed, failed)) in counts.into_iter().enumerate() {
+            self.shared.emit(
+                i,
+                CredentialRefreshData {
+                    via: RefreshVia::File,
+                    attempt: attempts,
+                    outcome: RefreshOutcome::Stopped {
+                        attempts,
+                        refreshed,
+                        failed,
+                    },
+                    ..CredentialRefreshData::default()
+                },
+                false,
+            );
+        }
+    }
+}
+
+/// A failure reason's name, as its JSON says it.
+fn fail_reason_name(r: &RefreshFailReason) -> &'static str {
+    match r {
+        RefreshFailReason::SourceExit { .. } => "source_exit",
+        RefreshFailReason::LockBusy => "lock_busy",
+        RefreshFailReason::StoreStampUnchanged => "store_stamp_unchanged",
+        RefreshFailReason::Cancelled => "cancelled",
+        RefreshFailReason::LoginRequired { .. } => "login_required",
+        RefreshFailReason::TimedOut => "timed_out",
+        RefreshFailReason::RenderFailed => "render_failed",
+        RefreshFailReason::FilePinned => "file_pinned",
+        RefreshFailReason::DeclarationChanged => "declaration_changed",
+        RefreshFailReason::Unknown => "unknown",
+    }
+}
+
+fn fail_reason(r: FailReason) -> RefreshFailReason {
+    match r {
+        FailReason::SourceExit { code } => RefreshFailReason::SourceExit { code },
+        FailReason::LoginRequired { command } => RefreshFailReason::LoginRequired { command },
+        FailReason::TimedOut => RefreshFailReason::TimedOut,
+        FailReason::StoreStampUnchanged => RefreshFailReason::StoreStampUnchanged,
+        FailReason::Cancelled => RefreshFailReason::Cancelled,
+        FailReason::RenderFailed => RefreshFailReason::RenderFailed,
+        FailReason::DeclarationChanged => RefreshFailReason::DeclarationChanged,
+    }
+}
+
+fn cannot_reason(c: CannotRefresh) -> CannotRefreshReason {
+    match c {
+        CannotRefresh::TargetSource => CannotRefreshReason::TargetSource,
+        CannotRefresh::NoSandbox => CannotRefreshReason::NoSandbox,
+        CannotRefresh::NoSource => CannotRefreshReason::NoSource,
+    }
+}
+
+/// When the timer plans its next attempt for `t`, as of `now`; `None` when
+/// it waits on the store entry or stops.
+fn planned(t: &Timed, now: SystemTime, timing: &Timing) -> Option<SystemTime> {
+    let floor = now.checked_add(timing.floor)?;
+    match t.memory {
+        Memory::CannotRefresh | Memory::Remembered { stamp_moved: false } => None,
+        Memory::Remembered { stamp_moved: true } => Some(floor),
+        Memory::Busy => floor.checked_add(t.schedule.jitter),
+        Memory::None => Some(t.schedule.point().max(floor)),
+        Memory::StillCurrent { at, .. } => {
+            let end = t.schedule.usable_end();
+            if now >= end {
+                return None;
+            }
+            let half = end.duration_since(at).unwrap_or(Duration::ZERO) / 2;
+            Some(at.checked_add(half).unwrap_or(end).max(floor))
+        }
+    }
+}
+
+/// The run's task: wake for the earliest credential, ask [`next_action`],
+/// refresh or sleep again. Ends when every credential has stopped; the
+/// run's teardown aborts it otherwise.
+async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
+    use std::cmp::Reverse;
+    let mut heap = std::collections::BinaryHeap::new();
+    let start = tokio::time::Instant::now();
+    for i in 0..timed.len() {
+        heap.push(Reverse((start, i)));
+    }
+    while let Some(Reverse((due, i))) = heap.pop() {
+        tokio::time::sleep_until(due).await;
+        let Some(t) = timed.get_mut(i) else {
+            continue;
+        };
+        if t.live.is_closed() {
+            continue;
+        }
+        match &mut t.memory {
+            Memory::Remembered { stamp_moved } | Memory::StillCurrent { stamp_moved, .. } => {
+                *stamp_moved = t.live.entry_stamp() != t.stamp;
+            }
+            _ => {}
+        }
+        let clock = t.live.clock().clone();
+        match next_action(
+            clock.wall(),
+            clock.mono(),
+            &t.schedule,
+            t.last_attempt,
+            t.memory,
+            &timing,
+        ) {
+            Action::Stop => {}
+            Action::Sleep(d, _) => heap.push(Reverse((clock.mono() + d, i))),
+            Action::Refresh => {
+                t.last_attempt = Some(clock.mono());
+                let attempt = {
+                    let mut tallies = shared.tallies.lock();
+                    let Some(tally) = tallies.get_mut(i) else {
+                        continue;
+                    };
+                    tally.attempts = tally.attempts.saturating_add(1);
+                    tally.attempts
+                };
+                let outcome = t.live.refresh().await;
+                if record(&shared, i, t, attempt, outcome, &timing) {
+                    heap.push(Reverse((clock.mono(), i)));
+                }
+            }
+        }
+    }
+}
+
+/// Fold one attempt's `outcome` into `t` and the tally, and emit its event.
+/// Whether the timer goes on timing `t`.
+fn record(
+    shared: &Shared,
+    i: usize,
+    t: &mut Timed,
+    attempt: u32,
+    outcome: Outcome,
+    timing: &Timing,
+) -> bool {
+    let now = t.live.clock().wall();
+    let held = t.live.held();
+    let mut data = CredentialRefreshData {
+        via: RefreshVia::File,
+        acquired_at: Some(unix(held.acquired_at)),
+        old_expires_at: held.material.expires_at,
+        new_expires_at: held.material.expires_at,
+        attempt,
+        ..CredentialRefreshData::default()
+    };
+    let mut pinned = false;
+    let mut go_on = true;
+    match outcome {
+        Outcome::Refreshed {
+            from,
+            old_expires_at,
+            new_expires_at,
+            written,
+        } => {
+            if matches!(written, Some(FilesWritten::Closed)) {
+                return false;
+            }
+            pinned = matches!(
+                &written,
+                Some(FilesWritten::Written { snapshot_only, .. }) if !snapshot_only.is_empty()
+            );
+            if let Some(s) = Schedule::new(
+                &held.material,
+                held.acquired_at,
+                &shared.consumer,
+                &t.live.addr().format(),
+            ) {
+                t.schedule = s;
+            }
+            t.memory = Memory::None;
+            data.from = Some(match from {
+                Origin::Source => RefreshFrom::Source,
+                Origin::Store => RefreshFrom::Store,
+            });
+            data.old_expires_at = old_expires_at;
+            data.new_expires_at = new_expires_at;
+            data.outcome = RefreshOutcome::Refreshed;
+            let mut tallies = shared.tallies.lock();
+            if let Some(tally) = tallies.get_mut(i) {
+                tally.refreshed = tally.refreshed.saturating_add(1);
+                tally.failure = None;
+                tally.expires_at = new_expires_at;
+            }
+        }
+        Outcome::StillCurrent => {
+            t.memory = Memory::StillCurrent {
+                at: now,
+                stamp_moved: false,
+            };
+            t.stamp = t.live.entry_stamp();
+            data.outcome = RefreshOutcome::StillCurrent;
+        }
+        Outcome::Failed { reason, message } => {
+            let reason = fail_reason(reason);
+            t.memory = match reason {
+                // Never remembered (D30); the new material was held, and
+                // only its files failed: retried at its own point.
+                RefreshFailReason::Cancelled | RefreshFailReason::RenderFailed => Memory::None,
+                _ => Memory::Remembered { stamp_moved: false },
+            };
+            if matches!(reason, RefreshFailReason::RenderFailed)
+                && let Some(s) = Schedule::new(
+                    &held.material,
+                    held.acquired_at,
+                    &shared.consumer,
+                    &t.live.addr().format(),
+                )
+            {
+                t.schedule = s;
+            }
+            t.stamp = t.live.entry_stamp();
+            tracing::warn!(
+                credential = %t.live.addr(),
+                consumer = %shared.consumer,
+                reason = fail_reason_name(&reason),
+                error = %message,
+                "refreshing a presented credential file ahead of expiry failed; the target keeps \
+                 the old file until it expires"
+            );
+            let mut tallies = shared.tallies.lock();
+            if let Some(tally) = tallies.get_mut(i) {
+                tally.failed = tally.failed.saturating_add(1);
+                tally.failure = Some(reason.clone());
+            }
+            drop(tallies);
+            data.outcome = RefreshOutcome::Failed { reason };
+        }
+        Outcome::Busy => {
+            t.memory = Memory::Busy;
+            data.outcome = RefreshOutcome::Busy;
+        }
+        Outcome::CannotRefresh(c) => {
+            t.memory = Memory::CannotRefresh;
+            tracing::warn!(
+                credential = %t.live.addr(),
+                consumer = %shared.consumer,
+                "a presented credential file cannot be refreshed ahead of expiry: {c}"
+            );
+            data.outcome = RefreshOutcome::CannotRefresh {
+                reason: cannot_reason(c),
+            };
+            go_on = false;
+        }
+    }
+    data.next_attempt_at = planned(t, now, timing).map(unix);
+    shared.emit(i, data, true);
+    if pinned {
+        tracing::warn!(
+            credential = %t.live.addr(),
+            consumer = %shared.consumer,
+            "a presented credential file is bind-mounted and cannot be replaced: it stays the \
+             snapshot the run started with"
+        );
+        shared.emit(
+            i,
+            CredentialRefreshData {
+                via: RefreshVia::File,
+                attempt,
+                outcome: RefreshOutcome::SnapshotOnly {
+                    reason: SnapshotOnlyReason::FilePinned,
+                },
+                ..CredentialRefreshData::default()
+            },
+            true,
+        );
+    }
+    go_on
+}
+
+/// R-I9: report each credential whose material an environment variable of
+/// the run holds and which expires within `max(SNAPSHOT_WARN, timeout)`: one
+/// `snapshot_only{env}` event and one `warn!` each, at first present.
+pub(crate) fn warn_env_snapshots<'a>(
+    rs: &RequestState,
+    consumer: &Addr,
+    held: impl Iterator<Item = (&'a Addr, &'a Material)>,
+    mounts: &[hplugin::driver::CredentialMount],
+    timeout: Option<Duration>,
+    now: SystemTime,
+) {
+    let window = timeout.map_or(SNAPSHOT_WARN, |t| t.max(SNAPSHOT_WARN));
+    for (addr, material) in held {
+        let Some(expiry) = material.expiry() else {
+            continue;
+        };
+        if expiry.duration_since(now).is_ok_and(|left| left >= window) {
+            continue;
+        }
+        let in_env = mounts.iter().filter(|m| &m.addr == addr).any(|m| {
+            m.env
+                .values()
+                .any(|v| material.secrets().any(|s| !s.is_empty() && v.contains(s)))
+        });
+        if !in_env {
+            continue;
+        }
+        tracing::warn!(
+            credential = %addr,
+            consumer = %consumer,
+            "an environment variable holds credential material that expires within the run; \
+             it is a snapshot and is not refreshed (present it as a file to have it rewritten)"
+        );
+        rs.emit(BuildEventKind::CredentialRefresh(Box::new(
+            CredentialRefreshData {
+                credential: addr.format(),
+                consumer: consumer.format(),
+                via: RefreshVia::File,
+                new_expires_at: material.expires_at,
+                outcome: RefreshOutcome::SnapshotOnly {
+                    reason: SnapshotOnlyReason::Env,
+                },
+                ..CredentialRefreshData::default()
+            },
+        )));
     }
 }
 

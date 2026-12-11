@@ -107,6 +107,14 @@ pub(crate) struct HeldCredentials {
 }
 
 impl HeldCredentials {
+    /// Each held credential with an expiry, and its material.
+    pub(crate) fn expiring(&self) -> impl Iterator<Item = (&Addr, &Material)> {
+        self.held
+            .iter()
+            .filter(|(_, a)| a.material.expires_at.is_some())
+            .map(|(rc, a)| (&rc.addr, &a.material))
+    }
+
     /// A run with no credentials, for a test that calls `run_in_sandbox`.
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
@@ -2714,7 +2722,7 @@ impl Engine {
             finish_presented_keeping(&self.presenters, presented, || Ok(root.clone()))
                 .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
         if let Some(qualifying) = qualifying {
-            let credentials = qualifying
+            let kept = qualifying
                 .into_iter()
                 .zip(finished.sections)
                 .map(|((credential, qualifying), sections)| KeptCredential {
@@ -2724,12 +2732,37 @@ impl Engine {
                 })
                 .collect();
             teardown.files = RunFiles::keep(Kept {
-                credentials,
+                credentials: kept,
                 merged: finished.merged,
                 merge_dir: finished.merge_dir,
             })
             .map(Arc::new);
+            // A live hold per qualifying credential, the timer's; one a
+            // helper already made is shared (R-D2).
+            if let Some(files) = teardown.files.clone() {
+                for (_, credential) in files.rewritable() {
+                    let Some((rc, acquired)) = credentials
+                        .held
+                        .iter()
+                        .find(|(rc, _)| rc.addr.format() == credential)
+                    else {
+                        continue;
+                    };
+                    teardown.live_credential(&rc.addr, || {
+                        LiveCredential::new(
+                            self,
+                            &rc.addr,
+                            &rc.def,
+                            acquired.clone(),
+                            &chain,
+                            crate::engine::credential_refresh::Clock::new(self.wall_clock.clone()),
+                            LiveRun::new(rs, Some(consumer), log, None),
+                        )
+                    });
+                }
+            }
             teardown.attach_files();
+            teardown.arm(rs, consumer, self.refresh_timing);
         }
         Ok((finished.mounts, teardown))
     }
@@ -3093,6 +3126,9 @@ pub struct CredentialTeardown {
     /// empty, and so unallocated, for a run that needs none (R-I14).
     /// Closed at teardown, after the socket.
     live: Vec<Arc<LiveCredential>>,
+    /// The run's refresh-ahead task, when a credential qualified (R-I14):
+    /// stopped after the files are closed and removed (R-I1).
+    refresher: Option<crate::engine::credential_refresh::RunRefresher>,
 }
 
 impl CredentialTeardown {
@@ -3103,6 +3139,7 @@ impl CredentialTeardown {
             socket: None,
             files: None,
             live: Vec::new(),
+            refresher: None,
         }
     }
 
@@ -3112,7 +3149,52 @@ impl CredentialTeardown {
             socket: None,
             files: None,
             live: Vec::new(),
+            refresher: None,
         }
+    }
+
+    /// Whether a refresh-ahead task was armed for the run.
+    pub fn is_armed(&self) -> bool {
+        self.refresher.is_some()
+    }
+
+    /// `e`, the run's failure, with a hint per credential whose refresh
+    /// ahead failed and was not mended since (R-I8).
+    pub(crate) fn with_refresh_hints(&self, e: anyhow::Error, now: SystemTime) -> anyhow::Error {
+        let Some(r) = &self.refresher else {
+            return e;
+        };
+        let hints = r.failure_hints(now);
+        if hints.is_empty() {
+            return e;
+        }
+        e.context(hplugin::diagnostic::HintFrame(hints))
+    }
+
+    /// Arm the run's refresh-ahead task over every live hold that kept
+    /// rewritable files: none, and no task, when nothing qualified (R-I14).
+    fn arm(
+        &mut self,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        timing: crate::engine::credential_refresh::Timing,
+    ) {
+        let Some(files) = &self.files else {
+            return;
+        };
+        let held: Vec<(Arc<LiveCredential>, Vec<String>)> = files
+            .rewritable()
+            .into_iter()
+            .filter_map(|(index, credential)| {
+                let live = self.live.iter().find(|l| l.addr().format() == credential)?;
+                Some((Arc::clone(live), files.file_names(index)))
+            })
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        self.refresher =
+            crate::engine::credential_refresh::RunRefresher::arm(rs, consumer, held, timing);
     }
 
     /// The run's live hold on `addr`, built from `make` on first use: the
@@ -3219,6 +3301,11 @@ impl Drop for CredentialTeardown {
             drop(std::fs::remove_dir_all(dir));
         }
         drop(files);
+        // Last, the timer: a refresh in flight is the cell's, and the run
+        // only stops waiting on it (R-I1).
+        if let Some(r) = self.refresher.take() {
+            r.stop();
+        }
     }
 }
 
@@ -3477,6 +3564,39 @@ impl RunFiles {
             .filter(|(_, c)| c.rewritable())
             .map(|(i, c)| (i, c.credential.clone()))
             .collect()
+    }
+
+    /// The names of the files rewriting credential `index` rewrites: its
+    /// qualifying files, then the merged documents it contributes
+    /// qualifying sections to, each once, in that order. What the refresh
+    /// event names (R-D12).
+    pub fn file_names(&self, index: usize) -> Vec<String> {
+        let state = self.state.lock();
+        let Some(inputs) = state.credentials.get(index).and_then(|c| c.inputs.as_ref()) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = Vec::new();
+        for call in &inputs.calls {
+            for (name, _) in &call.files {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        if inputs.calls.iter().any(|c| c.sections) {
+            for doc in state
+                .merged
+                .iter()
+                .filter(|d| d.contributors.contains(&index))
+            {
+                for (name, _) in &doc.files {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+        names
     }
 
     /// [`rerender_blocking`](Self::rerender_blocking) on the blocking pool.

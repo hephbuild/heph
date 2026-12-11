@@ -206,10 +206,35 @@ impl fmt::Display for DriverCall {
 
 impl std::error::Error for DriverCall {}
 
+/// Hints the engine adds to a run's failure about what happened beside it
+/// (a credential whose refresh ahead failed, R-I8): the failure's record
+/// appends them, and a rendered message leaves the frame out, so the
+/// failure's own words stay what they were.
+#[derive(Debug, Clone)]
+pub struct HintFrame(pub Vec<hcore::diagnostic::Hint>);
+
+impl fmt::Display for HintFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for h in &self.0 {
+            if !first {
+                f.write_str("; ")?;
+            }
+            first = false;
+            f.write_str(&h.text)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for HintFrame {}
+
 /// Whether `f` is an engine frame a rendered message leaves out: a
-/// [`StageFrame`] or a [`DriverCall`].
+/// [`StageFrame`], a [`DriverCall`] or a [`HintFrame`].
 pub fn is_internal_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
-    f.downcast_ref::<StageFrame>().is_some() || f.downcast_ref::<DriverCall>().is_some()
+    f.downcast_ref::<StageFrame>().is_some()
+        || f.downcast_ref::<DriverCall>().is_some()
+        || f.downcast_ref::<HintFrame>().is_some()
 }
 
 /// `e` under a [`StageFrame`] for `boundary` and `addr`.
