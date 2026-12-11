@@ -119,11 +119,13 @@ inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"cancelled
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"declaration_changed"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"file_pinned"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"login_required"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"other"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"render_failed"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"source_exit"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"store_stamp_unchanged"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"timed_out"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"unknown"	free	default
+inspect failure	credential_refresh[].outcome{kind=failed}.reason.kind	"write_failed"	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason{kind=login_required}.command	string	free	default
 inspect failure	credential_refresh[].outcome{kind=failed}.reason{kind=source_exit}.code	number?	free	default
 inspect failure	credential_refresh[].outcome{kind=snapshot_only}.reason	"env"	free	default
@@ -340,11 +342,13 @@ run	credential_refresh[].outcome{kind=failed}.reason.kind	"cancelled"	free	defau
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"declaration_changed"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"file_pinned"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"login_required"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"other"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"render_failed"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"source_exit"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"store_stamp_unchanged"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"timed_out"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason.kind	"unknown"	free	default
+run	credential_refresh[].outcome{kind=failed}.reason.kind	"write_failed"	free	default
 run	credential_refresh[].outcome{kind=failed}.reason{kind=login_required}.command	string	free	default
 run	credential_refresh[].outcome{kind=failed}.reason{kind=source_exit}.code	number?	free	default
 run	credential_refresh[].outcome{kind=snapshot_only}.reason	"env"	free	default

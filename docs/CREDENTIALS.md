@@ -965,7 +965,11 @@ it and stops for that credential.
 **When it fails.** The target keeps the old file until it expires; heph does
 not fail the target for it. The failure is remembered against the store entry,
 and the task tries again only once the entry changes (a `heph auth login`, or
-another process's refresh); a cancelled refresh is never remembered. If the target then fails, its failure report
+another process's refresh). A cancelled refresh is never remembered. Nor
+is a failure that is not the source's answer: a `render_failed` is retried
+with the next material at its own point, and a `write_failed`, or a nested
+refresh past its 120 s bound (`timed_out`), after the floor; the files of
+material already held are written again without running the source. If the target then fails, its failure report
 names the credential, its files, the old expiry, whether the target ended
 before or after it, and `heph auth login <addr>`.
 
@@ -981,7 +985,7 @@ expiry, the attempt and the next one planned. Its `outcome.kind` is one of:
 | `armed` | The task took this credential: once per run, with the first point, the lead and the floor. |
 | `refreshed` | New material was adopted and the files rewritten. |
 | `still_current` | The source gave material expiring no later than what the run holds; nothing rewritten. |
-| `failed` | The refresh failed; `reason.kind` is `source_exit` (with `code`), `store_stamp_unchanged`, `cancelled`, `login_required` (with `command`), `timed_out`, `render_failed`, `file_pinned` or `declaration_changed`. |
+| `failed` | The refresh failed; `reason.kind` is `source_exit` (with `code`), `store_stamp_unchanged`, `cancelled`, `login_required` (with `command`), `timed_out`, `render_failed`, `write_failed` (the files were rendered but could not be written: a full disk, a permission), `file_pinned`, `declaration_changed` or `other` (a failure with no kind of its own, such as the store refusing the write or the material failing its kind check; the log's message says which). |
 | `busy` | Another process held the credential's lock past its bound; retried after the floor. |
 | `cannot_refresh` | The source cannot be re-run mid-run (`target_source`: a target or runner-target source; `no_sandbox`; `no_source`). The task stops for this credential. |
 | `short_lifetime` | The material lives under 60 s: refreshes are paced by the floor. |

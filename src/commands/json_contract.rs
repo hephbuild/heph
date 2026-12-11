@@ -583,8 +583,10 @@ mod tests {
                 ("{kind=login_required}.command", "string"),
                 (".kind", "\"timed_out\""),
                 (".kind", "\"render_failed\""),
+                (".kind", "\"write_failed\""),
                 (".kind", "\"file_pinned\""),
                 (".kind", "\"declaration_changed\""),
+                (".kind", "\"other\""),
                 (".kind", "\"unknown\""),
             ]),
             "CannotRefreshReason" => Hand(&[
