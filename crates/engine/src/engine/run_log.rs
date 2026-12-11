@@ -33,7 +33,7 @@
 //! retained live file with it) is removed by the next heph to look.
 
 use hcore::session_record::{RunLogAnnouncer, RunLogRecord};
-use hdriver_support::redact::{Needles, Redactor};
+use hdriver_support::redact::{MaterialHistory, Needles, Redactor};
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -505,6 +505,9 @@ struct State {
     /// import still running must not rename a file back over it.
     abandoned: bool,
     needles: Option<Arc<Needles>>,
+    /// Which of `needles` are which refreshed credential's
+    /// ([`RunLog::add_needles`]); empty until the first refresh.
+    history: MaterialHistory,
     out: Option<Redactor>,
     err: Option<Redactor>,
     /// The first error creating or writing the live file. Kept, because
@@ -550,6 +553,7 @@ impl RunLog {
                 created: false,
                 abandoned: false,
                 needles: None,
+                history: MaterialHistory::default(),
                 out: None,
                 err: None,
                 error: None,
@@ -658,6 +662,55 @@ impl RunLog {
         st.out = needles.clone().map(Redactor::new);
         st.err = needles.clone().map(Redactor::new);
         st.needles = needles;
+    }
+
+    /// Also scrub `new`, the material that replaced `held` for the credential
+    /// resolved under `key` mid-run, from the next byte on, and stop
+    /// scrubbing the values of its material [`KEPT_MATERIALS`] refreshes old
+    /// (R-I11, R-E7).
+    ///
+    /// The new set is swapped in under the state mutex, so a chunk is
+    /// scrubbed whole by one set or the other, and each stream's held-back
+    /// tail is kept: a secret the target was printing across the swap is
+    /// scanned again with the new set ([`Redactor::set_needles`]). An import
+    /// that starts after this scrubs with the new set too.
+    ///
+    /// [`KEPT_MATERIALS`]: hdriver_support::redact::KEPT_MATERIALS
+    pub(crate) fn add_needles<'a>(
+        &self,
+        key: &str,
+        held: impl IntoIterator<Item = &'a str>,
+        new: impl IntoIterator<Item = &'a str>,
+    ) {
+        let mut st = self.state();
+        let st = &mut *st;
+        let rotated = st.history.rotate(key, held, new);
+        if rotated.is_empty() {
+            return;
+        }
+        let needles = Needles::rebuilt(
+            st.needles.as_deref(),
+            rotated.added.iter().map(|v| &**v),
+            &rotated.removed,
+        );
+        if let Some(n) = &needles {
+            for r in [&mut st.out, &mut st.err] {
+                match r {
+                    Some(r) => r.set_needles(Arc::clone(n)),
+                    None => *r = Some(Redactor::new(Arc::clone(n))),
+                }
+            }
+        }
+        // `None` only when every value left, which a refresh that adds its
+        // own cannot do; the redactors keep their last set (and their
+        // tails) rather than drop held-back bytes.
+        st.needles = needles;
+    }
+
+    /// How many values the live log scrubs.
+    #[cfg(test)]
+    pub(crate) fn needle_count(&self) -> usize {
+        self.state().needles.as_ref().map_or(0, |n| n.len())
     }
 
     /// Append one chunk of `stream`, scrubbed. What reached the file is added
@@ -1527,6 +1580,99 @@ mod tests {
             b"out err s3cr",
             "the tail reached the file once, before finalize"
         );
+    }
+
+    /// R-I11: a refresh swaps the set mid-run. The old token the target was
+    /// printing across the swap is still caught (the held-back tail is kept
+    /// and scanned with the new set), the new one is scrubbed from the next
+    /// byte, on the file and on the tee, and an import after the swap uses
+    /// the new set.
+    #[tokio::test]
+    async fn add_needles_keeps_the_held_back_tail() {
+        const OLD: &str = "old-s3cr3t-T0KEN-value";
+        const NEW: &str = "new-s3cr3t-T0KEN-value";
+        let (_home, logs) = logs();
+        for at in 1..OLD.len() {
+            let (head, tail) = OLD.split_at(at);
+            let (log, _guard) = logs.create();
+            log.set_needles(Needles::new([OLD]));
+            let mut sink = Vec::new();
+            {
+                let mut out = RunLogWriter::new(Arc::clone(&log), Stream::Stdout, Some(&mut sink));
+                out.write_all(format!("a {head}").as_bytes())
+                    .await
+                    .expect("w");
+                log.add_needles("cred", [OLD], [NEW]);
+                out.write_all(format!("{tail} b {NEW} c").as_bytes())
+                    .await
+                    .expect("w");
+                log.write_chunk(Stream::Stderr, format!("e {NEW}").as_bytes(), None);
+                out.finish().await;
+            }
+            let file = log.finalize().expect("file");
+            let bytes = String::from_utf8(read_all(&file).expect("read")).expect("utf8");
+            assert_eq!(
+                bytes, "a [redacted] b [redacted] ce [redacted]",
+                "offset {at}"
+            );
+            let teed = String::from_utf8(sink).expect("utf8");
+            assert_eq!(teed, "a [redacted] b [redacted] c", "offset {at}");
+        }
+
+        // A run with no needles at spawn gets redactors at the first refresh.
+        let (log, _guard) = logs.create();
+        log.write_chunk(Stream::Stdout, b"before ", None);
+        log.add_needles("cred", [], [NEW]);
+        log.write_chunk(Stream::Stdout, NEW.as_bytes(), None);
+        let mut file = log.finalize();
+        let bytes = read_all(file.as_ref().expect("file")).expect("read");
+        assert_eq!(bytes, b"before [redacted]");
+
+        // An import after the swap scrubs with the new set.
+        let imported = log.import(
+            &mut file,
+            Returned::Bytes(format!("x {NEW}").into_bytes()),
+            &[],
+        );
+        assert!(matches!(imported, Imported::Replaced), "{imported:?}");
+        assert_eq!(
+            read_all(&file.expect("file")).expect("read"),
+            b"x [redacted]"
+        );
+    }
+
+    /// Past [`KEPT_MATERIALS`] materials a credential's oldest leaves the
+    /// log's set, the material it held at spawn included; another
+    /// credential's values and the spawn-time values of no refreshed
+    /// credential stay.
+    #[test]
+    fn add_needles_keeps_the_current_material_and_the_four_before_it() {
+        use hdriver_support::redact::KEPT_MATERIALS;
+        let (_home, logs) = logs();
+        let (log, _guard) = logs.create();
+        let tok = |i: usize| format!("rotated-token-{i:04}");
+        log.set_needles(Needles::new([tok(0).as_str(), "other-credential-value"]));
+        for i in 1..=1000 {
+            log.add_needles("cred", [tok(i - 1).as_str()], [tok(i).as_str()]);
+            assert!(log.needle_count() <= KEPT_MATERIALS + 1, "{i}");
+        }
+        assert_eq!(log.needle_count(), KEPT_MATERIALS + 1);
+        let text: String = (990..=1000).map(|i| format!("{} ", tok(i))).collect();
+        log.write_chunk(Stream::Stdout, text.as_bytes(), None);
+        log.write_chunk(Stream::Stdout, b"other-credential-value", None);
+        let file = log.finalize().expect("file");
+        let bytes = String::from_utf8(read_all(&file).expect("read")).expect("utf8");
+        let expect: String = (990..=1000)
+            .map(|i| {
+                if i > 1000 - KEPT_MATERIALS {
+                    "[redacted] ".to_owned()
+                } else {
+                    format!("{} ", tok(i))
+                }
+            })
+            .chain(["[redacted]".to_owned()])
+            .collect();
+        assert_eq!(bytes, expect);
     }
 
     #[derive(Debug, Default)]
