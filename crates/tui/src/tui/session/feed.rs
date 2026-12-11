@@ -151,6 +151,7 @@ impl SessionFeed {
                 _ => {}
             }
             return Routed::Event(Box::new(BuildEvent {
+                fetch: None,
                 at_unix_ms: at,
                 kind,
             }));

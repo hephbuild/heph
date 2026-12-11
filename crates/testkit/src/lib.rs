@@ -22,6 +22,7 @@ pub struct WorkspaceBuilder {
     keep_failed_sandboxes: bool,
     remote_cache: Option<String>,
     fuse: bool,
+    remote_caches: Vec<heph::engine::RemoteCacheDef>,
     setups: Vec<SetupFn>,
 }
 
@@ -72,6 +73,7 @@ impl WorkspaceBuilder {
             keep_failed_sandboxes: false,
             remote_cache: None,
             fuse: false,
+            remote_caches: vec![],
             setups: vec![],
         }
     }
@@ -90,6 +92,14 @@ impl WorkspaceBuilder {
     /// `heph::sandboxfuse::support_check()` first.
     pub fn with_fuse(mut self) -> Self {
         self.fuse = true;
+        self
+    }
+
+    /// The config file's `caches:`. An `http://` cache may talk plaintext
+    /// HTTP, so a test's local server needs no `HEPH_HTTP_ALLOW_HTTP`.
+    /// They follow the [`Self::with_remote_cache`] entry, if any.
+    pub fn with_remote_caches(mut self, caches: Vec<heph::engine::RemoteCacheDef>) -> Self {
+        self.remote_caches = caches;
         self
     }
 
@@ -179,14 +189,17 @@ impl WorkspaceBuilder {
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             })
             .into_iter()
+            .chain(self.remote_caches)
             .collect();
         let mut e = Engine::new(Config {
             parallelism: self.parallelism,
             fs_skip: self.fs_skip,
             keep_failed_sandboxes: self.keep_failed_sandboxes,
             remote_caches,
+            remote_cache_allow_http: true,
             fuse: heph::engine::FuseConfig {
                 enabled: self
                     .fuse

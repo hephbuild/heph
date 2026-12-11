@@ -661,6 +661,8 @@ mod tests {
         "caches: {main: {read: false}}\n",
         "caches:\n  remote:\n    write: false\n",
         "caches:\n  remote:\n    endpoint: http://localhost:9000\n",
+        "caches:\n  remote:\n    uri: https://cache.example.com/heph\n    credential: //auth:cache\n",
+        "caches: {main: {credential: \"//auth:ci\"}}\n",
         "caches: {}\n",
         "fs:\n  skip: [vendor, \"**/node_modules/**\"]\n",
         "fuse:\n  enabled: true\n",
@@ -936,6 +938,7 @@ mod tests {
         "fs:\n  skip: [2024]\n",
         "scratch:\n  scope: true\n",
         "caches:\n  c:\n    region: 1\n",
+        "caches:\n  c:\n    credential: 1\n",
         "scratch:\n  restoreScopes: [~]\n",
     ];
 

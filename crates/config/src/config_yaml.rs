@@ -404,6 +404,11 @@ pub struct RemoteCacheConfig {
     /// choice to the environment (`AWS_REGION`), which in turn defaults to
     /// `us-east-1`.
     pub region: Option<String>,
+    /// The address of a credential (`//auth:cache`) whose material signs this
+    /// cache's requests. Fetched at the cache's first remote lookup, not at
+    /// startup; a cache whose credential cannot be acquired is skipped for the
+    /// run and the build goes on. Unset: the environment, as above.
+    pub credential: Option<String>,
 }
 
 /// Parse/overlay shape for one named cache. Every field is optional so a profile
@@ -439,6 +444,13 @@ pub struct RemoteCacheConfigPatch {
     /// `AWS_REGION`, then `us-east-1`.
     #[serde(default)]
     pub region: Option<String>,
+    /// A credential target, e.g. `//auth:cache`, whose material signs this
+    /// cache's requests: `aws` material for `s3://`, a bearer token for
+    /// `gs://` and `az://`, a bearer token or a username and password for
+    /// `http(s)://`. Fetched at the cache's first remote lookup; if it cannot
+    /// be acquired the cache is skipped for the run.
+    #[serde(default)]
+    pub credential: Option<String>,
 }
 
 impl RemoteCacheConfigPatch {
@@ -464,6 +476,9 @@ impl RemoteCacheConfigPatch {
         if other.region.is_some() {
             self.region = other.region;
         }
+        if other.credential.is_some() {
+            self.credential = other.credential;
+        }
     }
 
     /// Finalize into a [`RemoteCacheConfig`], applying defaults for omitted
@@ -480,6 +495,7 @@ impl RemoteCacheConfigPatch {
             concurrency: self.concurrency.unwrap_or(DEFAULT_CACHE_CONCURRENCY),
             endpoint: self.endpoint.clone(),
             region: self.region.clone(),
+            credential: self.credential.clone(),
         })
     }
 }
@@ -1281,6 +1297,31 @@ caches:
             Some("https://accountid.r2.cloudflarestorage.com")
         );
         assert_eq!(remote.region.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn a_cache_names_its_credential_and_a_profile_can_patch_it() {
+        let mut base: ConfigYaml = serde_yaml::from_str(concat!(
+            "caches:\n",
+            "  remote:\n",
+            "    uri: https://cache.example.com/heph\n",
+            "    credential: //auth:cache\n",
+        ))
+        .expect("parse base");
+        assert_eq!(
+            base.resolved_caches().expect("resolve")["remote"]
+                .credential
+                .as_deref(),
+            Some("//auth:cache")
+        );
+        let overlay: ConfigYaml =
+            serde_yaml::from_str("caches:\n  remote:\n    credential: //auth:ci\n")
+                .expect("parse overlay");
+        base.merge(overlay);
+        let caches = base.resolved_caches().expect("resolve");
+        let remote = caches.get("remote").expect("present");
+        assert_eq!(remote.uri, "https://cache.example.com/heph");
+        assert_eq!(remote.credential.as_deref(), Some("//auth:ci"));
     }
 
     #[test]

@@ -4705,6 +4705,7 @@ mod tests {
             .expect("rt");
         rt.block_on(async {
             let mk = |at| BuildEvent {
+                fetch: None,
                 at_unix_ms: at,
                 kind: BuildEventKind::ResultStart {
                     addr: "//a:b".into(),
@@ -4772,6 +4773,7 @@ mod tests {
             .expect("rt");
         rt.block_on(async {
             let mk = |at| BuildEvent {
+                fetch: None,
                 at_unix_ms: at,
                 kind: BuildEventKind::ResultStart {
                     addr: "//a:b".into(),
@@ -4856,6 +4858,7 @@ mod tests {
                         let _guard = handle.enter();
                         for i in 0..PER_EMITTER {
                             remote.on_event(&BuildEvent {
+                                fetch: None,
                                 at_unix_ms: t * PER_EMITTER + i,
                                 kind: BuildEventKind::ResultStart {
                                     addr: "//a:b".into(),

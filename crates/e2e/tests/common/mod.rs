@@ -53,6 +53,7 @@ pub fn build_engine_with_remote(root: &std::path::Path, remote_uri: Option<&str>
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             })
             .into_iter()
             .collect(),
@@ -229,6 +230,7 @@ struct ReopenConfig {
     parallelism: Option<usize>,
     fs_skip: Vec<String>,
     keep_failed_sandboxes: bool,
+    remote_caches: Vec<heph::engine::RemoteCacheDef>,
 }
 
 impl std::ops::Deref for Workspace {
@@ -244,18 +246,39 @@ impl Workspace {
     }
 
     pub fn with_parallelism(parallelism: impl Into<Option<usize>>) -> Self {
-        Self::build(parallelism.into(), false)
+        Self::build(parallelism.into(), false, Vec::new())
     }
 
     /// [`new`](Self::new) under `--keep-failed-sandboxes`: a failed target's
     /// sandbox stays on disk, for a test that reads it after the failure.
     pub fn keeping_failed_sandboxes() -> Self {
-        Self::build(None, true)
+        Self::build(None, true, Vec::new())
     }
 
-    fn build(p: Option<usize>, keep_failed_sandboxes: bool) -> Self {
+    /// [`new`](Self::new) with the config file's `caches:`; [`reopen`]
+    /// keeps them. An `http://` cache may talk plaintext HTTP.
+    ///
+    /// [`reopen`]: Self::reopen
+    pub fn with_remote_caches(caches: Vec<heph::engine::RemoteCacheDef>) -> Self {
+        Self::build(None, false, caches)
+    }
+
+    /// [`with_remote_caches`](Self::with_remote_caches) under `-j <parallelism>`.
+    pub fn with_remote_caches_and_parallelism(
+        caches: Vec<heph::engine::RemoteCacheDef>,
+        parallelism: usize,
+    ) -> Self {
+        Self::build(Some(parallelism), false, caches)
+    }
+
+    fn build(
+        p: Option<usize>,
+        keep_failed_sandboxes: bool,
+        remote_caches: Vec<heph::engine::RemoteCacheDef>,
+    ) -> Self {
         let builder = WorkspaceBuilder::new()
             .expect("workspace tempdir")
+            .with_remote_caches(remote_caches.clone())
             .with_provider(|init| buildfile_provider(init.root.to_path_buf(), init))
             .with_managed_driver(Box::new(pluginexec::Driver::new_exec().with_host_path()))
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
@@ -284,6 +307,7 @@ impl Workspace {
                 parallelism: p,
                 fs_skip: Vec::new(),
                 keep_failed_sandboxes,
+                remote_caches,
             }),
         }
     }
@@ -310,6 +334,23 @@ impl Workspace {
     /// [`reopen`](Self::reopen) with an explicit scratch lineage policy — what a
     /// second `heph` invocation sees after the branch changed under it.
     pub fn reopen_scoped(&self, scratch: heph::engine::ScratchOptions) -> Result<Arc<Engine>> {
+        self.reopen_inner(scratch, None)
+    }
+
+    /// [`reopen`](Self::reopen) with the config file's `caches:` changed to
+    /// `caches`: the next invocation after a config edit.
+    pub fn reopen_with_remote_caches(
+        &self,
+        caches: Vec<heph::engine::RemoteCacheDef>,
+    ) -> Result<Arc<Engine>> {
+        self.reopen_inner(Default::default(), Some(caches))
+    }
+
+    fn reopen_inner(
+        &self,
+        scratch: heph::engine::ScratchOptions,
+        caches: Option<Vec<heph::engine::RemoteCacheDef>>,
+    ) -> Result<Arc<Engine>> {
         let cfg = self.reopen_with.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "this workspace's provider set cannot be rebuilt; reopen is unsupported"
@@ -320,6 +361,8 @@ impl Workspace {
             parallelism: cfg.parallelism,
             fs_skip: cfg.fs_skip.clone(),
             keep_failed_sandboxes: cfg.keep_failed_sandboxes,
+            remote_caches: caches.unwrap_or_else(|| cfg.remote_caches.clone()),
+            remote_cache_allow_http: true,
             scratch,
             ..Config::for_tests(root.clone())
         })

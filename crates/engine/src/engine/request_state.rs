@@ -808,6 +808,16 @@ pub struct RequestStateData {
     /// which another request may have installed first.
     pub(crate) mem_credential_sandbox:
         Memoizer<String, Result<Arc<crate::engine::credential_sandbox::KeptSandbox>, ArcErr>>,
+    /// Single-flights a cache credential's first fetch within the request
+    /// (D34), keyed by the credential's address and how many times a lapse
+    /// handed its caches back: every target outside the credential's closure
+    /// set that misses at once waits on one fetch, and a lapse lets the
+    /// request fetch again (D33).
+    pub(crate) mem_cache_fetch: Memoizer<String, Result<(), ArcErr>>,
+    /// Each cache credential's closure set on this request (D36), keyed by
+    /// the credential. Per request, so a long-lived engine (the LSP's) walks
+    /// again after a BUILD edit.
+    pub(crate) cache_closures: crate::engine::cache_credential::CacheClosures,
     /// Single-flights the lazy pull of one remote blob, keyed by
     /// `(addr, hashin, blob name)`. Two `outputs` cells of the same addr both need
     /// its support files, so without this they would download and write the same
@@ -1370,6 +1380,16 @@ pub struct RequestState {
     ///
     /// [`track_dep`]: RequestState::track_dep
     speculative: bool,
+    /// The cache credentials whose closure walk this subtree runs under (D36).
+    /// A target a provider's executor builds during the walk is resolved
+    /// under the walk's state, so it inherits this and joins those
+    /// credentials' closure sets. `None` almost always.
+    closure_walks: Option<Arc<[Addr]>>,
+    /// The remote cache credential whose first fetch this subtree runs
+    /// under (D30): every event it emits carries it, so a consumer tells the
+    /// fetch's tool builds from the requested work. Inherited by every fork.
+    /// `None` almost always.
+    fetch: Option<Arc<crate::engine::event::FetchScope>>,
     /// Children this state has already committed to the shared [`DepDag`].
     ///
     /// Resolving one target walks its input list three times — `link` calls
@@ -1579,6 +1599,13 @@ impl RequestState {
     /// targets), the existing one is kept. Whether this call was the one
     /// that recorded it: the claim to announce the failure.
     pub fn record_failure(&self, culprit: impl Into<Culprit>, failure: Arc<TargetFailure>) -> bool {
+        // A failure under a remote cache credential's fetch is the fetch's:
+        // it turns the cache off with its own report (I12, D28) and stays
+        // out of the run's failure report (D30). Unclaimed, its end is
+        // neither boxed nor counted.
+        if self.fetch.is_some() {
+            return false;
+        }
         match self.data.failures.lock().entry(culprit.into()) {
             indexmap::map::Entry::Occupied(_) => false,
             indexmap::map::Entry::Vacant(v) => {
@@ -2147,6 +2174,7 @@ impl RequestState {
         let event = crate::engine::event::BuildEvent {
             at_unix_ms: crate::engine::event::now_unix_ms(),
             kind,
+            fetch: self.fetch_scope(),
         };
         self.data.dispatch(event);
     }
@@ -2181,6 +2209,7 @@ impl RequestState {
             };
             for kind in sampler.sample() {
                 data.dispatch(crate::engine::event::BuildEvent {
+                    fetch: None,
                     at_unix_ms: crate::engine::event::now_unix_ms(),
                     kind,
                 });
@@ -2282,8 +2311,60 @@ impl RequestState {
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs,
             speculative: self.speculative,
+            closure_walks: self.closure_walks.clone(),
+            fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
+    }
+
+    /// The same state, its events scoped to `credential`'s first fetch as a
+    /// remote cache credential (D30): what the fetch resolves (its tools)
+    /// reports under [`BuildEvent::fetch`](crate::engine::event::BuildEvent).
+    pub(crate) fn for_cache_fetch(&self, credential: &Addr) -> Arc<RequestState> {
+        Arc::new(RequestState {
+            data: Arc::clone(&self.data),
+            skip_providers: Arc::clone(&self.skip_providers),
+            crumbs: self.crumbs.clone(),
+            speculative: self.speculative,
+            closure_walks: self.closure_walks.clone(),
+            fetch: Some(Arc::new(crate::engine::event::FetchScope {
+                credential: credential.format(),
+            })),
+            tracked: Mutex::new(FxHashSet::default()),
+        })
+    }
+
+    /// The remote cache credential fetch this subtree runs under, if any:
+    /// what its events carry as [`BuildEvent::fetch`](crate::engine::event::BuildEvent).
+    pub(crate) fn fetch_scope(&self) -> Option<crate::engine::event::FetchScope> {
+        self.fetch.as_deref().cloned()
+    }
+
+    /// A state for a cache credential's closure walk (D36): no parent, so the
+    /// walk's `get_spec`/`get_def` record no edge from the target that
+    /// started it, and marked with `credential`, so a target a provider's
+    /// executor builds under the walk joins its closure set.
+    pub(crate) fn for_closure_walk(&self, credential: &Addr) -> Arc<RequestState> {
+        let walks: Arc<[Addr]> = match &self.closure_walks {
+            None => Arc::from([credential.clone()]),
+            Some(w) => w.iter().chain([credential]).cloned().collect(),
+        };
+        Arc::new(RequestState {
+            data: Arc::clone(&self.data),
+            skip_providers: Arc::clone(&self.skip_providers),
+            crumbs: None,
+            speculative: self.speculative,
+            closure_walks: Some(walks),
+            fetch: self.fetch.clone(),
+            tracked: Mutex::new(FxHashSet::default()),
+        })
+    }
+
+    /// Whether this subtree runs under `credential`'s closure walk.
+    pub(crate) fn under_closure_walk(&self, credential: &Addr) -> bool {
+        self.closure_walks
+            .as_deref()
+            .is_some_and(|w| w.contains(credential))
     }
 
     /// Returns a child RequestState with the given provider name added to skip_providers.
@@ -2295,6 +2376,8 @@ impl RequestState {
             skip_providers: Arc::new(set),
             crumbs: self.crumbs.clone(),
             speculative: self.speculative,
+            closure_walks: self.closure_walks.clone(),
+            fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
     }
@@ -2314,6 +2397,8 @@ impl RequestState {
             skip_providers: Arc::clone(&self.skip_providers),
             crumbs: self.crumbs.clone(),
             speculative: true,
+            closure_walks: self.closure_walks.clone(),
+            fetch: self.fetch.clone(),
             tracked: Mutex::new(FxHashSet::default()),
         })
     }
@@ -2474,6 +2559,7 @@ impl RequestStateData {
                     for kind in kinds {
                         // Best-effort, as every send on this stream.
                         drop(tx.send(crate::engine::event::BuildEvent {
+                            fetch: None,
                             at_unix_ms: crate::engine::event::now_unix_ms(),
                             kind,
                         }));
@@ -2491,6 +2577,7 @@ impl Drop for RequestStateData {
         if let Some(sampler) = self.pool_sampler.get().cloned() {
             for kind in sampler.finish() {
                 self.dispatch(crate::engine::event::BuildEvent {
+                    fetch: None,
                     at_unix_ms: crate::engine::event::now_unix_ms(),
                     kind,
                 });
@@ -2795,6 +2882,8 @@ impl Engine {
                 "credential_sandbox",
                 self.runtime.clone(),
             ),
+            mem_cache_fetch: Memoizer::with_tag_task("cache_fetch", self.runtime.clone()),
+            cache_closures: Default::default(),
             mem_remote_blob: Memoizer::with_tag_task("remote_blob", self.runtime.clone()),
             mem_result: Memoizer::with_tag_task("result", self.runtime.clone()),
             mem_meta: Memoizer::with_tag_task("meta", self.runtime.clone()),
@@ -2849,6 +2938,8 @@ impl Engine {
             skip_providers: Arc::new(HashSet::new()),
             crumbs: None,
             speculative: false,
+            closure_walks: None,
+            fetch: None,
             tracked: Mutex::new(FxHashSet::default()),
         });
 

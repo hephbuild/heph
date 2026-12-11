@@ -30,7 +30,9 @@
 //!
 //! The current material: the credential's cache cell when it holds usable
 //! material from the same source, else what was presented, else a refresh
-//! from the source the host chose (one at a time per credential). Readers never
+//! from the source the host chose (one at a time per credential). A failed
+//! refresh is replayed to every later call until the material store changes,
+//! as `heph auth login` changes it (D37). Readers never
 //! take the cell's fetch lock, so valid material is served while another frame
 //! fetches. The owning presenter renders the answer (`respond`); request
 //! matching is the presenter's.
@@ -90,6 +92,9 @@ pub(crate) trait HelperHost: Send + Sync + 'static {
         source_index: usize,
         chain: &Chain,
     ) -> anyhow::Result<Material>;
+    /// The material store's stamp, which a remembered failed refresh is held
+    /// against: a change (a sign-in) re-arms the refresh (D37).
+    fn store_stamp(&self) -> Option<SystemTime>;
 }
 
 /// One credential this socket answers for.
@@ -111,6 +116,17 @@ pub(crate) struct HelperEntry {
     held: parking_lot::Mutex<(Material, SystemTime)>,
     /// One refresh at a time for this credential.
     refresh: tokio::sync::Mutex<()>,
+    /// The last refresh's failure, replayed until the store changes (D37).
+    failed: parking_lot::Mutex<Option<Failed>>,
+}
+
+/// A failed refresh, remembered (D37): during one expiry, every helper call
+/// would otherwise re-run the source, a vendor CLI with a lapsed session.
+struct Failed {
+    /// The failure, as the helper was told it.
+    message: String,
+    /// The material store as it stood after the failure.
+    store: Option<SystemTime>,
 }
 
 /// What a helper presentation registers on its consumer's socket.
@@ -190,6 +206,7 @@ impl HelperSocket {
             chain: new.chain,
             held: parking_lot::Mutex::new((new.acquired.material, new.acquired.acquired_at)),
             refresh: tokio::sync::Mutex::new(()),
+            failed: parking_lot::Mutex::new(None),
         }));
         token
     }
@@ -383,8 +400,13 @@ async fn read_frame(stream: &mut tokio::net::UnixStream, max: u32) -> anyhow::Re
 }
 
 /// The material to answer with: the cell's, when it is usable and from the
-/// source the host chose; else what this socket holds; else a refresh, one at
-/// a time. Never waits on the cell's fetch lock.
+/// source the host chose; else what this socket holds; else the last
+/// refresh's failure, while the store is unchanged; else a refresh, one at a
+/// time. Never waits on the cell's fetch lock.
+///
+/// A failed refresh is remembered (D37), except a cancel (D30) and a sign-in
+/// holding the credential lock past D33's bound: neither says the source
+/// fails, and a sign-in that finishes writes the store anyway.
 async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow::Result<Material> {
     let usable = || {
         let now = SystemTime::now();
@@ -401,16 +423,55 @@ async fn current_material(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow:
     if let Some(m) = usable() {
         return Ok(m);
     }
+    replay_failure(entry, host)?;
     let _one = entry.refresh.lock().await;
     if let Some(m) = usable() {
         return Ok(m);
     }
+    replay_failure(entry, host)?;
     let at = SystemTime::now();
-    let fresh = host
+    match host
         .refresh(&entry.addr, entry.source_index, &entry.chain)
-        .await?;
-    *entry.held.lock() = (fresh.clone(), at);
-    Ok(fresh)
+        .await
+    {
+        Ok(fresh) => {
+            *entry.held.lock() = (fresh.clone(), at);
+            Ok(fresh)
+        }
+        Err(e) => {
+            if !hplugin::error::is_cancelled(&e)
+                && !e.is::<crate::engine::credential::CredentialLockBusy>()
+            {
+                // The stamp after the failure: the failed refresh itself may
+                // have removed the lapsed entry.
+                let store = host.store_stamp();
+                *entry.failed.lock() = Some(Failed {
+                    message: format!("{e:#}"),
+                    store,
+                });
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Fail with the remembered refresh failure while the store is as it was
+/// after it; forget it once the store changed.
+fn replay_failure(entry: &HelperEntry, host: &dyn HelperHost) -> anyhow::Result<()> {
+    let mut failed = entry.failed.lock();
+    let Some(f) = failed.as_ref() else {
+        return Ok(());
+    };
+    if f.store != host.store_stamp() {
+        *failed = None;
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{} (a refresh failed here before, and is not re-run until the credential store \
+         changes: run `heph auth login {}`)",
+        f.message,
+        entry.addr
+    )
 }
 
 /// The helper's side: ask the socket and return the calling tool's stdout.

@@ -4600,6 +4600,11 @@ impl Engine {
         while let Some(joined) = set.join_next().await {
             Self::classify_joined(joined, fail_fast, &rs, &mut ok, &mut errors, &mut fatal);
         }
+        // Every target settled: the credentialed caches' turn-offs and skips,
+        // for the end-of-run summary (D28).
+        if owns_matched {
+            self.report_cache_credentials(&rs);
+        }
 
         // Only a finished walk knows the selection's size.
         if walk_finished {
@@ -5935,6 +5940,18 @@ impl Engine {
         self.prepare_credential_sandboxes(&rs, addr, &def.target.inputs)
             .await
             .stage(Boundary::Credentials, addr)?;
+        // Still before the write lock (D18): the first fetch of a credentialed
+        // remote cache, for a target that would look in it or write to it.
+        // The non-cacheable path above never gets here, so it never fetches
+        // a cache's credential; a failed fetch disables the cache, never the
+        // target (I12).
+        self.bootstrap_cache_credentials(
+            &rs,
+            addr,
+            def.target.cache.remote()
+                && (self.remote_caches.has_readable() || self.remote_caches.has_writable()),
+        )
+        .await;
         // The write lock, without queueing behind readers of a revision that
         // has become a hit since the probe. A blocking `write` waits for every
         // reader to drain, and a reader may be a long-running consumer riding
@@ -10499,6 +10516,7 @@ mod tests {
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             }],
             ..Config::for_tests(root.path())
         })?;
@@ -10722,6 +10740,7 @@ mod tests {
                 concurrency: 10,
                 endpoint: None,
                 region: None,
+                credential: None,
             }],
             ..Config::for_tests(root.path())
         })?;

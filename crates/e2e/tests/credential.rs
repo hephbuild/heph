@@ -55,6 +55,11 @@ impl Drop for EnvVar {
     }
 }
 
+/// Held by every test that sets the `generic` OIDC provider's variables. The
+/// provider reads `HEPH_OIDC_TOKEN` before `HEPH_OIDC_TOKEN_FILE`, so two such
+/// tests on threads of one process would read each other's token.
+static GENERIC_OIDC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn def_hash(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Result<Vec<u8>> {
     let addr = heph::htaddr::parse_addr(addr)?;
     let def = Arc::clone(engine)
@@ -1042,6 +1047,7 @@ async fn a_passthrough_with_a_missing_path_is_skipped() -> anyhow::Result<()> {
 /// heph can find it. Deliberately generic — a provider list has no end.
 #[tokio::test]
 async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Result<()> {
+    let _oidc = GENERIC_OIDC.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let token = dir.path().join("token");
     // A trailing newline is what every CI system writes.
@@ -2469,5 +2475,174 @@ target(name = "t", driver = "auth.credential",
         (0, 0, 0),
         "every round gave back what it was admitted to: {snap:?}"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A cache credential in CI (I11)
+// ---------------------------------------------------------------------------
+
+/// What one CI-shaped run of [`ci_cache_run`] did.
+struct CiRun {
+    /// Builds of the `exec` source's tool.
+    built: usize,
+    /// Runs of the `exec` source's CLI.
+    ran: usize,
+    /// The `Authorization` header of each request the cache server saw.
+    seen: Vec<Option<String>>,
+    state: Option<heph::engine::cache_credential::CacheCredentialState>,
+    /// The phase of each `RemoteCacheDisabled` the run emitted.
+    disabled: Vec<&'static str>,
+}
+
+/// The `Authorization` header of each request, in arrival order.
+type SeenAuth = Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+/// An HTTP cache that holds nothing: every request is answered 404, after its
+/// `Authorization` header is recorded.
+fn empty_cache_server() -> anyhow::Result<(u16, SeenAuth)> {
+    use std::io::{BufRead as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let seen = SeenAuth::default();
+    let record = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut auth = None;
+            let mut line = String::new();
+            // The headers end at the empty line ("\r\n").
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    auth = Some(value.trim().to_owned());
+                }
+                line.clear();
+            }
+            record.lock().expect("seen").push(auth);
+            drop((&stream).write_all(
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ));
+        }
+    });
+    Ok((port, seen))
+}
+
+/// One cacheable target missing locally, on an engine whose `ci` cache names
+/// `//auth:cache`. The credential's chain is `first`, then an `exec` source
+/// whose CLI `//tools:cli` builds: a developer's sign-in on a laptop.
+async fn ci_cache_run(first: &str) -> anyhow::Result<CiRun> {
+    let (port, seen) = empty_cache_server()?;
+    let ws = Workspace::with_remote_caches(vec![heph::engine::RemoteCacheDef {
+        name: "ci".to_owned(),
+        uri: format!("http://127.0.0.1:{port}/cache"),
+        read: true,
+        write: true,
+        concurrency: 4,
+        endpoint: None,
+        region: None,
+        credential: Some(heph::htaddr::parse_addr("//auth:cache")?),
+    }]);
+    let built = ws.dir.path().join("tool-built");
+    let ran = ws.dir.path().join("cli-ran");
+    ws.write_file(
+        "tools/cli.sh",
+        &format!(
+            "#!/bin/sh\necho x >> '{}'\nprintf '{{\"token\":\"cli-token\"}}'\n",
+            ran.display()
+        ),
+    );
+    ws.write_build_file(
+        "tools",
+        &format!(
+            r#"target(name = "cli", driver = "bash", out = "heph-e2e-ci-cli",
+       deps = {{"s": "//@heph/fs:file@f=tools/cli.sh"}},
+       run = "echo x >> {}; cp $SRC_S $OUT && chmod +x $OUT")
+"#,
+            built.display()
+        ),
+    );
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "cache", driver = "auth.credential",
+       sources = [{first},
+                  heph.auth.exec(["heph-e2e-ci-cli"], fields = {{"token": "token"}},
+                                 tools = ["//tools:cli"])],
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#
+        ),
+    );
+    ws.write_build_file(
+        "pkg",
+        r#"target(name = "a", driver = "bash", out = "o.txt", run = "echo a > $OUT")"#,
+    );
+
+    let pkg = heph::htmatcher::Matcher::Package(heph::htpkg::PkgBuf::from("pkg"));
+    let (res, events) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        common::run_drain_events(&ws.engine, &pkg),
+    )
+    .await
+    .context("the run hung")?;
+    res?;
+    let lines = |p: &std::path::Path| std::fs::read_to_string(p).map_or(0, |s| s.lines().count());
+    let disabled = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            heph::engine::event::BuildEventKind::RemoteCacheDisabled { phase, .. } => {
+                Some(phase.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let seen = seen.lock().expect("seen").clone();
+    Ok(CiRun {
+        built: lines(&built),
+        ran: lines(&ran),
+        seen,
+        state: ws.engine.remote_caches().credential_state("ci"),
+        disabled,
+    })
+}
+
+/// I11: in CI a cache credential's winning source is `oidc` or `env`, both
+/// builtin, so its first fetch builds no tool and runs no CLI, though the
+/// chain's `exec` source (the laptop's sign-in) names a tool that would have
+/// to be built.
+///
+/// The `oidc` half: an `id_token` is not a bearer an `http` cache takes, so
+/// the cache turns off for the kind (I14), after a fetch that spawned
+/// nothing. The `env` half is the cache CI reads: `env(["TOKEN"])` yields the
+/// field `token`, the cache's bearer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_bootstrap_with_oidc_builds_no_tool() -> anyhow::Result<()> {
+    use heph::engine::cache_credential::CacheCredentialState;
+    let _oidc = GENERIC_OIDC.lock().await;
+    let _id_token = EnvVar::set("HEPH_OIDC_TOKEN", "ci-id-token");
+    let _token = EnvVar::set("TOKEN", "ci-cache-token");
+
+    let oidc =
+        ci_cache_run(r#"heph.auth.oidc("generic", present = {"env": {"T": "${id_token}"}})"#)
+            .await?;
+    assert_eq!((oidc.built, oidc.ran), (0, 0), "oidc won: nothing spawned");
+    assert!(
+        matches!(&oidc.state, Some(CacheCredentialState::Disabled { phase, .. })
+            if phase.as_str() == "kind"),
+        "{:?}",
+        oidc.state
+    );
+    assert_eq!(oidc.disabled, ["kind"]);
+    assert!(oidc.seen.is_empty(), "never contacted: {:?}", oidc.seen);
+
+    let env = ci_cache_run(r#"heph.auth.env(["TOKEN"])"#).await?;
+    assert_eq!((env.built, env.ran), (0, 0), "env won: nothing spawned");
+    assert_eq!(env.state, Some(CacheCredentialState::Enabled));
+    assert!(env.disabled.is_empty(), "{:?}", env.disabled);
+    assert!(!env.seen.is_empty(), "the cache was read");
+    for auth in &env.seen {
+        assert_eq!(auth.as_deref(), Some("Bearer ci-cache-token"));
+    }
     Ok(())
 }

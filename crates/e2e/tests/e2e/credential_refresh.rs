@@ -1,16 +1,19 @@
 //! The helper socket's refresh (`refresh_credential_source`) is an acquire
 //! from the source the host chose: it keys its material as the first acquire
 //! did, a source's own credentials included, and gives material with no
-//! expiry the declaration's `ttl`, as the first acquire does.
+//! expiry the declaration's `ttl`, as the first acquire does. It runs under
+//! the consumer's lock, so it never builds a tool and waits on a sign-in's
+//! credential lock only up to D33's bound.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
 use crate::common::Workspace;
-use heph::engine::credential::Chain;
+use heph::engine::LockBackend;
+use heph::engine::credential::{Chain, CredentialLock, CredentialLockBusy};
 use heph::htaddr::parse_addr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The credential.
 const CRED: &str = "//auth:c";
@@ -139,5 +142,116 @@ target(name = "c", driver = "auth.credential",
         vec![(first.key.clone(), "t2".to_string())],
         "the refresh is stored under the first acquire's key, and only there"
     );
+    Ok(())
+}
+
+/// The lines in `path`, 0 when it does not exist.
+fn lines(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+}
+
+/// D33, the helper half of `a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock`:
+/// a source with tools whose first fetch kept no sandbox in this engine (its
+/// material came from the store, or was never fetched here) is not refreshed:
+/// the refresh fails naming the credential, and nothing builds or runs, since
+/// a refresh runs under the target's lock (the helper exits 1 with it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_refresh_with_no_kept_sandbox_fails_naming_the_credential() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let built = ws.dir.path().join("tool-built");
+    let ran = ws.dir.path().join("cli-ran");
+    ws.write_file(
+        "tools/cli.sh",
+        &format!(
+            "#!/bin/sh\necho x >> '{}'\nprintf '{{\"token\":\"t\"}}'\n",
+            ran.display()
+        ),
+    );
+    ws.write_build_file(
+        "tools",
+        &format!(
+            r#"target(name = "cli", driver = "bash", out = "heph-e2e-refresh-cli",
+       deps = {{"s": "//@heph/fs:file@f=tools/cli.sh"}},
+       run = "echo x >> {}; cp $SRC_S $OUT && chmod +x $OUT")
+"#,
+            built.display()
+        ),
+    );
+    ws.write_build_file(
+        "auth",
+        r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["heph-e2e-refresh-cli"], fields = {"token": "token"},
+                                 tools = ["//tools:cli"])],
+       ttl = "10m",
+       present = {"env": {"T": "${token}"}})
+"#,
+    );
+
+    let err = refresh(&ws)
+        .await
+        .expect_err("no kept sandbox: nothing to re-run in");
+    let msg = format!("{err:#}");
+    assert!(msg.contains(CRED), "names the credential: {msg}");
+    assert!(msg.contains("no fetch sandbox"), "says why: {msg}");
+    assert_eq!(lines(&built), 0, "no tool builds under the lock");
+    assert_eq!(lines(&ran), 0, "no command runs");
+    Ok(())
+}
+
+/// D33, the helper half of
+/// `a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_lock`:
+/// a sign-in holds the cross-process credential lock; a helper refresh waits
+/// for it at most the source's `timeout` (here 2s, under D25's 20s), then
+/// fails naming the credential, and the source never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
+-> anyhow::Result<()> {
+    let ws = Workspace::new();
+    let ran = ws.dir.path().join("cred-ran");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "echo x >> {}; printf '{{\"token\":\"t\"}}'"],
+                                 fields = {{"token": "token"}}, timeout = "2s")],
+       ttl = "10m",
+       present = {{"env": {{"T": "${{token}}"}}}})
+"#,
+            ran.display()
+        ),
+    );
+    let first = ws
+        .engine
+        .acquire_credential(&ws.engine.new_state(), &parse_addr(CRED)?, &Chain::root())
+        .await?;
+    assert_eq!(lines(&ran), 1);
+    // The entry lapsed, as it has when the socket refreshes.
+    std::fs::remove_file(
+        ws.engine
+            .home
+            .join("auth")
+            .join(format!("{}.json", first.key)),
+    )?;
+    let login = CredentialLock::new(LockBackend::Fs, ws.engine.home.join("lock").join("auth"));
+    let held = login.write(&first.key).await?;
+
+    let started = Instant::now();
+    let err = refresh(&ws)
+        .await
+        .expect_err("the sign-in holds the lock past the bound");
+    let took = started.elapsed();
+    drop(held);
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains(CRED), "names the credential: {msg}");
+    assert!(
+        err.chain().any(|e| e.is::<CredentialLockBusy>()),
+        "a typed busy: {msg}"
+    );
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(20),
+        "bounded by the source's timeout, under D25's bound: {took:?}"
+    );
+    assert_eq!(lines(&ran), 1, "the source never ran under the held lock");
     Ok(())
 }

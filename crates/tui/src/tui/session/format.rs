@@ -177,6 +177,7 @@ impl SessionRecord {
     /// The record's build event, if it carries one.
     pub fn build_event(&self) -> Option<BuildEvent> {
         self.kind.as_ref().map(|kind| BuildEvent {
+            fetch: None,
             at_unix_ms: self.at_unix_ms,
             kind: kind.clone(),
         })
@@ -700,6 +701,7 @@ mod tests {
     #[test]
     fn unknown_record_decodes_as_unknown() {
         let ev = BuildEvent {
+            fetch: None,
             at_unix_ms: 5,
             kind: BuildEventKind::ResultStart {
                 addr: "//a:b".into(),

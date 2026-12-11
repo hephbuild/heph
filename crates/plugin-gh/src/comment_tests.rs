@@ -900,6 +900,7 @@ fn a_failed_build_s_last_comment_is_final() {
     let gh = FakeGitHub::start(create_flow());
     let hook = hook_commenting_to(CommentClient::new(config(&gh.url, "sec", "1-1")));
     let ev = |at, kind| BuildEvent {
+        fetch: None,
         at_unix_ms: at,
         kind,
     };

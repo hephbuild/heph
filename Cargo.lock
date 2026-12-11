@@ -1896,6 +1896,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "attach",
+ "base64 0.22.1",
  "borsh",
  "builtins",
  "chrono",
@@ -7664,6 +7665,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "core",
+ "engine",
  "execrunner",
  "heph",
  "tokio",
