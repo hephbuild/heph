@@ -183,6 +183,21 @@ pub struct PluginInfo {
     pub functions: Vec<String>,
     pub runners: Vec<String>,
     pub hooks: usize,
+    /// The remote cache backends it serves, sorted by name.
+    pub cache_backends: Vec<CacheBackendInfo>,
+    /// The full name of each credential presenter it contributed.
+    pub presenters: Vec<String>,
+    /// The full name of each credential source it contributed.
+    pub sources: Vec<String>,
+}
+
+/// One remote cache backend in [`PluginInfo::cache_backends`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CacheBackendInfo {
+    /// `<plugin>` or `<plugin>.<local>`.
+    pub name: String,
+    /// The URI schemes it serves, without `://`, as it declared them.
+    pub schemes: Vec<String>,
 }
 
 /// The name every provider/driver is reachable under: `<plugin>` when the
@@ -1632,10 +1647,25 @@ impl Engine {
                 .collect(),
             runners: runners.iter().map(|r| r.name().to_string()).collect(),
             hooks: hooks.len(),
+            cache_backends: backends
+                .iter()
+                .map(|b| CacheBackendInfo {
+                    name: b.component.clone(),
+                    schemes: b.decl.schemes.clone(),
+                })
+                .collect(),
+            presenters: presenters
+                .iter()
+                .map(|p| p.component().to_owned())
+                .collect(),
+            sources: credential_sources.iter().map(|(c, _)| c.clone()).collect(),
         };
         info.drivers.sort();
         info.functions.sort();
         info.runners.sort();
+        info.cache_backends.sort_by(|a, b| a.name.cmp(&b.name));
+        info.presenters.sort();
+        info.sources.sort();
 
         // All or nothing, and refused before any other part lands. `get_mut`
         // fails only once the registry has been handed out, which sealing does.
@@ -2465,6 +2495,59 @@ mod tests {
             assert_eq!(info.provider.as_deref(), Some("bundle"));
             assert_eq!(info.drivers, vec!["bundle", "bundle.from_opts"]);
             assert_eq!(info.functions, vec!["heph.bundle.from_opts"]);
+        }
+
+        /// `heph tool plugins` lists each cache backend under its full name
+        /// with the schemes it declared, and each presenter and source.
+        #[tokio::test]
+        async fn plugin_info_lists_backends_presenters_and_sources() {
+            use crate::engine::cache_backend_registry::tests::DeclOnly;
+            let (_root, mut e) = engine();
+            e.register_plugin("objs", |_| {
+                Ok(PluginParts::default().with_backends(vec![
+                    Arc::new(DeclOnly {
+                        name: "",
+                        schemes: vec!["objs".to_owned(), "objs2".to_owned()],
+                        accepts: Vec::new(),
+                    }),
+                    Arc::new(DeclOnly {
+                        name: "alt",
+                        schemes: vec!["objalt".to_owned()],
+                        accepts: Vec::new(),
+                    }),
+                ]))
+            })
+            .expect("register");
+            let plugins = e.plugins();
+            let objs = plugins
+                .iter()
+                .find(|p| p.name == "objs")
+                .expect("objs is listed");
+            let backends: Vec<(&str, &[String])> = objs
+                .cache_backends
+                .iter()
+                .map(|b| (b.name.as_str(), b.schemes.as_slice()))
+                .collect();
+            assert_eq!(
+                backends,
+                vec![
+                    ("objs", &["objs".to_owned(), "objs2".to_owned()][..]),
+                    ("objs.alt", &["objalt".to_owned()][..]),
+                ]
+            );
+            let auth = plugins
+                .iter()
+                .find(|p| p.name == "auth")
+                .expect("auth is listed");
+            assert!(auth.cache_backends.is_empty());
+            assert!(
+                auth.presenters.iter().all(|p| p.starts_with("auth."))
+                    && auth.presenters.contains(&"auth.template".to_owned()),
+                "{:?}",
+                auth.presenters
+            );
+            assert!(!auth.sources.is_empty(), "the builtin sources are listed");
+            assert!(auth.sources.is_sorted() && auth.presenters.is_sorted());
         }
 
         /// A builtin applied twice is refused, before the seal.
