@@ -1,4 +1,4 @@
-//! [`RemoteCacheBackend`] backed by the `object_store` crate. A single backend
+//! [`CacheBackend`] backed by the `object_store` crate. A single backend
 //! type serves every supported URI scheme — `s3://`, `gs://`, `az://`,
 //! `http(s)://`, `memory://`, `file://`. GCS, S3, Azure, and HTTP each go
 //! through their own `object_store` builder (so every networked scheme can
@@ -13,9 +13,11 @@
 //! additionally be pointed at a non-AWS S3-compatible service from the config
 //! file — see [`StoreOptions`].
 //!
-//! All transfers are streamed: reads expose the object's byte stream as an
-//! [`AsyncRead`], and writes go through object_store's multipart [`BufWriter`],
-//! so a blob is never held whole in memory.
+//! All transfers are streamed: a read copies the object's byte stream into the
+//! host's file, and a write goes through object_store's multipart [`BufWriter`],
+//! so a blob is never held whole in memory. The backend bounds both directions'
+//! stalls itself (an [`InactivityReader`] on a read, [`BLOB_WRITE_STALL_TIMEOUT`]
+//! per write), and types a refused credential as [`BackendFailure::AUTH`].
 //!
 //! One credential type needs special handling. object_store's GCS builder reads
 //! Application Default Credentials itself and only decodes `service_account` and
@@ -29,7 +31,6 @@
 //! object_store's native path.
 
 use crate::engine::cache_credential::CacheCredentialCell;
-use crate::engine::remote_cache::{AuthError, RemoteCacheBackend};
 use crate::engine::remote_cache_credential::{
     CellAwsProvider, CellAzureProvider, CellGcpProvider, CellHttpConnector,
 };
@@ -39,6 +40,7 @@ use enclose::enclose;
 use futures::TryStreamExt;
 use google_cloud_auth::credentials::external_account::Builder as ExternalAccountBuilder;
 use google_cloud_auth::credentials::{AccessTokenCredentials, Builder as AdcBuilder};
+use hplugin::cache_backend::{BackendFailure, CacheBackend};
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 use object_store::buffered::BufWriter;
@@ -58,7 +60,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWriteExt as _, ReadBuf};
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, Sleep, sleep};
 use tokio_util::io::StreamReader;
@@ -419,13 +421,13 @@ impl StoreOptions<'_> {
 }
 
 /// One remote object store plus the path prefix carved out of its URI. Object
-/// keys handed to [`RemoteCacheBackend`] are joined under `prefix`, so two
+/// keys handed to [`CacheBackend`] are joined under `prefix`, so two
 /// repos can share a bucket by pointing at distinct prefixes (`s3://b/repo-a`,
 /// `s3://b/repo-b`).
 pub struct ObjStoreBackend {
     store: Arc<dyn ObjectStore>,
     prefix: ObjPath,
-    /// See [`RemoteCacheBackend::auth_remedy`].
+    /// See [`ObjStoreBackend::auth_remedy`].
     remedy: Option<&'static str>,
 }
 
@@ -462,7 +464,7 @@ impl ObjStoreBackend {
     ) -> anyhow::Result<Self> {
         let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
         // `remedy`: how the user renews the credential the store resolves, when
-        // that is a CLI login; see [`RemoteCacheBackend::auth_remedy`].
+        // that is a CLI login; see [`ObjStoreBackend::auth_remedy`].
         type Built = (Box<dyn ObjectStore>, ObjPath, Option<&'static str>);
         let (store, prefix, remedy): Built = if url.scheme() == "gs" {
             opts_override.reject_non_s3(uri)?;
@@ -800,21 +802,147 @@ fn stream_read_err(path: &ObjPath, e: object_store::Error) -> std::io::Error {
     std::io::Error::other(format!("remote object {path} stream error: {e}"))
 }
 
-#[async_trait]
-impl RemoteCacheBackend for ObjStoreBackend {
-    fn auth_remedy(&self) -> Option<&str> {
+/// Bound on opening an object for a read: a request/response round trip with
+/// no body yet, while the body that follows is bounded by the
+/// [`InactivityReader`]. Without it a wedged GET rides `object_store`'s full
+/// retry budget while the host holds a bulk slot for it.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Hard cap on a single write call of a blob upload, queue-free (the host
+/// already holds the slot) but generous enough to cover a full multipart part
+/// plus object_store's retries of it.
+///
+/// The download side has [`InactivityReader`] bounding a stalled stream; without
+/// this the *upload* side had no stall bound at all short of the host's whole-push
+/// deadline, so a wedged push held one of the cache's bulk slots for half an hour.
+const BLOB_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Chunk a file is uploaded in. One part of object_store's `BufWriter` (10 MiB)
+/// is flushed per full buffer, so the part is the granularity a stall is
+/// detected at.
+const UPLOAD_CHUNK: usize = 256 * 1024;
+
+/// Write buffer in front of a downloading blob's file. Bounded memory: one per
+/// in-flight download, and downloads are capped by the host's bulk slots.
+const BLOB_TEMP_WRITE_BUFFER: usize = 1 << 20;
+
+/// The smallest such buffer: `tokio::io::copy`'s own chunk, below which a
+/// buffer saves no write.
+const BLOB_TEMP_WRITE_BUFFER_MIN: usize = 8 * 1024;
+
+/// The write buffer for an object the store says is `size` bytes: no larger
+/// than the object, so a small one does not allocate a whole
+/// [`BLOB_TEMP_WRITE_BUFFER`], and never under [`BLOB_TEMP_WRITE_BUFFER_MIN`].
+fn blob_temp_write_buffer(size: u64) -> usize {
+    usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .clamp(BLOB_TEMP_WRITE_BUFFER_MIN, BLOB_TEMP_WRITE_BUFFER)
+}
+
+/// Await one step of an upload under [`BLOB_WRITE_STALL_TIMEOUT`], naming the step
+/// and the object so a stall says which write wedged.
+async fn bounded<T, E, F>(fut: F, what: &str, path: &ObjPath) -> anyhow::Result<T>
+where
+    F: Future<Output = Result<T, E>>,
+    E: Into<anyhow::Error>,
+{
+    tokio::time::timeout(BLOB_WRITE_STALL_TIMEOUT, fut)
+        .await
+        .with_context(|| {
+            format!("{what} remote object {path} stalled for {BLOB_WRITE_STALL_TIMEOUT:?}")
+        })?
+        .map_err(Into::into)
+        .with_context(|| format!("{what} remote object {path}"))
+}
+
+/// A remote cache refused who we are, or we could not establish who we are: a
+/// 401/403 from the store, or a credential that could not be obtained for a
+/// reason other than the network (an expired login, a revoked key, an
+/// unreadable credential file).
+///
+/// Failures only this backend can classify (a token-endpoint rejection arrives
+/// as an opaque store error) carry it in their chain; [`is_auth_chain`]
+/// recognizes it, and the store's own 401/403 variants, and [`mark`] turns
+/// either into the [`BackendFailure::AUTH`] the host acts on.
+#[derive(Debug)]
+struct AuthError(Box<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("authentication failed")
+    }
+}
+
+impl std::error::Error for AuthError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+/// Whether `e` is an [`AuthError`]-class failure anywhere in its chain.
+fn is_auth_chain(e: &anyhow::Error) -> bool {
+    e.chain().any(is_auth_link)
+}
+
+/// One link of [`is_auth_chain`]. An `io::Error` built around another error
+/// (object_store's `BufWriter` reports a failed upload that way) hides it from
+/// `source()`, so it is unwrapped by hand.
+fn is_auth_link(e: &(dyn std::error::Error + 'static)) -> bool {
+    if e.is::<AuthError>() {
+        return true;
+    }
+    if let Some(os) = e.downcast_ref::<object_store::Error>() {
+        return matches!(
+            os,
+            object_store::Error::Unauthenticated { .. }
+                | object_store::Error::PermissionDenied { .. }
+        );
+    }
+    e.downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .is_some_and(|inner| is_auth_link(inner))
+}
+
+/// Type `e` for the host: [`BackendFailure::AUTH`] when the store refused the
+/// credential, unchanged otherwise.
+fn mark(e: anyhow::Error) -> anyhow::Error {
+    if is_auth_chain(&e) {
+        e.context(BackendFailure::AUTH)
+    } else {
+        e
+    }
+}
+
+impl ObjStoreBackend {
+    /// The command that renews this backend's credential (`az login`), shown
+    /// when it is refused. Only for a credential with a known way to renew it
+    /// — a CLI login — and `None` otherwise: a remedy that is a guess sends the
+    /// user the wrong way.
+    pub fn auth_remedy(&self) -> Option<&'static str> {
         self.remedy
     }
 
-    async fn open_read(&self, key: &str) -> anyhow::Result<Option<Pin<Box<dyn AsyncRead + Send>>>> {
+    /// `key`'s object as a stream bounded by [`INACTIVITY_TIMEOUT`], with its
+    /// size; `None` when there is no such object. The open is bounded by
+    /// [`OPEN_TIMEOUT`].
+    async fn open_sized(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Option<(Pin<Box<dyn AsyncRead + Send>>, u64)>> {
         let path = self.object_path(key);
-        match self.store.get(&path).await {
+        let got = tokio::time::timeout(OPEN_TIMEOUT, self.store.get(&path))
+            .await
+            .with_context(|| {
+                format!("open remote object {path} timed out after {OPEN_TIMEOUT:?}")
+            })?;
+        match got {
             Ok(res) => {
+                let size = res.meta.size;
                 let stream = res
                     .into_stream()
                     .map_err(enclose!((path) move |e| stream_read_err(&path, e)));
                 let reader = InactivityReader::new(StreamReader::new(stream), INACTIVITY_TIMEOUT);
-                Ok(Some(Box::pin(reader)))
+                Ok(Some((Box::pin(reader), size)))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => {
@@ -823,8 +951,75 @@ impl RemoteCacheBackend for ObjStoreBackend {
         }
     }
 
-    async fn open_write(&self, key: &str) -> anyhow::Result<Pin<Box<dyn AsyncWrite + Send>>> {
+    /// [`Self::open_sized`] without the size, its failure typed as the trait
+    /// methods type theirs.
+    #[cfg(test)]
+    async fn open_read(&self, key: &str) -> anyhow::Result<Option<Pin<Box<dyn AsyncRead + Send>>>> {
+        Ok(self.open_sized(key).await.map_err(mark)?.map(|(r, _)| r))
+    }
+
+    async fn get_to_file_inner(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+        let Some((mut reader, size)) = self.open_sized(key).await? else {
+            return Ok(None);
+        };
+        // Buffered because `tokio::io::copy` writes in 8 KiB chunks and every
+        // `poll_write` on a bare `tokio::fs::File` is a `spawn_blocking` round
+        // trip: ~131k blocking-pool dispatches per GiB pulled. The buffer turns
+        // that into one per MiB, or one per reader stall (`copy` flushes when
+        // the reader is pending). `shutdown` below flushes the tail.
+        let file = tokio::fs::File::create(dest)
+            .await
+            .with_context(|| format!("create {}", dest.display()))?;
+        let mut file = tokio::io::BufWriter::with_capacity(blob_temp_write_buffer(size), file);
+        let n = tokio::io::copy(&mut reader, &mut file)
+            .await
+            .with_context(|| format!("stream remote object {}", self.object_path(key)))?;
+        file.shutdown()
+            .await
+            .with_context(|| format!("flush {}", dest.display()))?;
+        Ok(Some(n))
+    }
+
+    /// Stream the file at `src` to `key` through the multipart writer.
+    ///
+    /// Copied by hand rather than with `tokio::io::copy` so every write can
+    /// carry a [`BLOB_WRITE_STALL_TIMEOUT`]: the host cannot see an upload's
+    /// progress, so without a per-write bound a wedged push holds one of the
+    /// cache's bulk slots until the host's whole-push deadline.
+    async fn put_from_file_inner(&self, key: &str, src: &Path) -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let path = self.object_path(key);
+        let mut file = tokio::fs::File::open(src)
+            .await
+            .with_context(|| format!("open temp blob {}", src.display()))?;
+        let mut w = self.writer(path.clone());
+        let mut buf = vec![0u8; UPLOAD_CHUNK];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .with_context(|| format!("read temp blob {}", src.display()))?;
+            if n == 0 {
+                break;
+            }
+            let chunk = buf.get(..n).context("short read from temp blob")?;
+            bounded(w.write_all(chunk), "stream blob to", &path).await?;
+        }
+        bounded(w.shutdown(), "finalize", &path).await
+    }
+
+    async fn write_small_inner(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let path = self.object_path(key);
+        let mut w = self.writer(path.clone());
+        bounded(w.write_all(bytes), "write", &path).await?;
+        bounded(w.shutdown(), "finalize", &path).await
+    }
+
+    /// A multipart writer for `path`.
+    fn writer(&self, path: ObjPath) -> BufWriter {
         // `BufWriter` performs a multipart upload under the hood, finalized on
         // `poll_shutdown`.
         //
@@ -844,12 +1039,10 @@ impl RemoteCacheBackend for ObjStoreBackend {
         // bound it exists to impose. The cost is losing part pipelining on a
         // high-latency link for multi-GiB blobs; `REVISION_BLOB_CONCURRENCY`
         // still fans out across blobs, and can be raised if throughput regresses.
-        Ok(Box::pin(
-            BufWriter::new(self.store.clone(), path).with_max_concurrency(1),
-        ))
+        BufWriter::new(self.store.clone(), path).with_max_concurrency(1)
     }
 
-    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+    async fn exists_inner(&self, key: &str) -> anyhow::Result<bool> {
         let path = self.object_path(key);
         match self.store.head(&path).await {
             Ok(_) => Ok(true),
@@ -860,7 +1053,7 @@ impl RemoteCacheBackend for ObjStoreBackend {
         }
     }
 
-    async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+    async fn list_names_inner(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         let path = self.object_path(prefix);
         let mut names = Vec::new();
         let mut objects = self.store.list(Some(&path));
@@ -877,6 +1070,47 @@ impl RemoteCacheBackend for ObjStoreBackend {
             }
         }
         Ok(names)
+    }
+}
+
+/// Every method's failure goes through [`mark`], so a refused credential
+/// reaches the host typed whichever call met it.
+#[async_trait]
+impl CacheBackend for ObjStoreBackend {
+    async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
+        self.get_to_file_inner(key, dest).await.map_err(mark)
+    }
+
+    async fn put_from_file(&self, key: &str, src: &Path) -> anyhow::Result<()> {
+        self.put_from_file_inner(key, src).await.map_err(mark)
+    }
+
+    async fn read_small(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+
+        let read = async {
+            let Some((mut r, _)) = self.open_sized(key).await? else {
+                return Ok(None);
+            };
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf)
+                .await
+                .with_context(|| format!("read remote object {}", self.object_path(key)))?;
+            Ok(Some(buf))
+        };
+        read.await.map_err(mark)
+    }
+
+    async fn write_small(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.write_small_inner(key, bytes).await.map_err(mark)
+    }
+
+    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        self.exists_inner(key).await.map_err(mark)
+    }
+
+    async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        self.list_names_inner(prefix).await.map_err(mark)
     }
 }
 
@@ -1240,17 +1474,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn put(backend: &ObjStoreBackend, key: &str, data: &[u8]) {
-        let mut w = backend.open_write(key).await.expect("open_write");
-        w.write_all(data).await.expect("write");
-        w.shutdown().await.expect("shutdown");
+        backend.write_small(key, data).await.expect("write_small");
     }
 
     async fn get(backend: &ObjStoreBackend, key: &str) -> Option<Vec<u8>> {
-        let r = backend.open_read(key).await.expect("open_read")?;
-        let mut r = r;
-        let mut buf = Vec::new();
-        r.read_to_end(&mut buf).await.expect("read");
-        Some(buf)
+        backend.read_small(key).await.expect("read_small")
     }
 
     /// One heph blob slot must mean one store request.
@@ -1384,17 +1612,26 @@ mod tests {
         // Several parts' worth: `BufWriter`'s default part size is 10 MiB, and
         // at its default concurrency of 8 these would overlap.
         //
-        // Written in chunks rather than one 45 MiB call, because that is what
-        // the upload path does (`stream_file_to_backend` copies chunk by chunk)
-        // and because the bound applies *between* writes: a single `write` of
-        // several parts' worth splits them internally with no capacity check.
+        // Through the upload path, which writes in chunks rather than one
+        // 45 MiB call: the bound applies *between* writes, and a single
+        // `write` of several parts' worth splits them internally with no
+        // capacity check.
         let blob = vec![0u8; 45 * 1024 * 1024];
-        let mut w = backend.open_write("big.blob").await.expect("open_write");
-        for chunk in blob.chunks(256 * 1024) {
-            w.write_all(chunk).await.expect("write");
-        }
-        w.shutdown().await.expect("shutdown");
-        assert_eq!(get(&backend, "big.blob").await.expect("present"), blob);
+        let src = tempfile::NamedTempFile::new().expect("temp");
+        std::fs::write(src.path(), &blob).expect("write src");
+        backend
+            .put_from_file("big.blob", src.path())
+            .await
+            .expect("put_from_file");
+        let dest = tempfile::NamedTempFile::new().expect("temp");
+        assert_eq!(
+            backend
+                .get_to_file("big.blob", dest.path())
+                .await
+                .expect("get_to_file"),
+            Some(blob.len() as u64)
+        );
+        assert_eq!(std::fs::read(dest.path()).expect("read dest"), blob);
 
         assert!(
             peak.load(Ordering::SeqCst) > 0,
@@ -1596,6 +1833,73 @@ mod tests {
         let backend = s3_backend("http://127.0.0.1:9", Some(creds));
         let e = backend.exists("k").await.expect_err("credential fails");
         assert!(crate::engine::remote_cache::is_auth_failure(&e), "{e:#}");
+    }
+
+    /// Every shape an auth failure reaches the classifier in, and the near
+    /// misses that must still go through the ordinary backoff; and what the
+    /// classifier finds is what the host reads, typed.
+    #[test]
+    fn auth_failure_is_recognized_through_wrappers() {
+        let unauth = || object_store::Error::Unauthenticated {
+            path: "p".into(),
+            source: "401".into(),
+        };
+        let denied = object_store::Error::PermissionDenied {
+            path: "p".into(),
+            source: "403".into(),
+        };
+        // A store's own 401/403, under context.
+        assert!(is_auth_chain(
+            &anyhow::Error::new(unauth()).context("open remote object")
+        ));
+        assert!(is_auth_chain(&anyhow::Error::new(denied)));
+        // Behind an io::Error, as `BufWriter` reports a failed upload.
+        let io = std::io::Error::other(unauth());
+        assert!(is_auth_chain(
+            &anyhow::Error::new(io).context("upload blob")
+        ));
+        // Behind a store error, as `AuthClassifying` reports a credential.
+        let tagged = object_store::Error::Generic {
+            store: "GCS",
+            source: Box::new(AuthError("invalid_rapt".into())),
+        };
+        let tagged = anyhow::Error::new(tagged);
+        assert!(is_auth_chain(&tagged));
+        assert!(crate::engine::remote_cache::is_auth_failure(&mark(tagged)));
+
+        // Not auth: a generic store error, a missing object, a bare io error
+        // whose kind merely reads like one.
+        let generic = object_store::Error::Generic {
+            store: "GCS",
+            source: "503 Service Unavailable".into(),
+        };
+        let generic = anyhow::Error::new(generic);
+        assert!(!is_auth_chain(&generic));
+        assert!(!crate::engine::remote_cache::is_auth_failure(&mark(
+            generic
+        )));
+        let missing = object_store::Error::NotFound {
+            path: "p".into(),
+            source: "404".into(),
+        };
+        assert!(!is_auth_chain(&anyhow::Error::new(missing)));
+        let io = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!is_auth_chain(&anyhow::Error::new(io)));
+        assert!(!is_auth_chain(&anyhow::anyhow!("auth failed")));
+    }
+
+    /// A small blob gets a buffer its own size, not a whole MiB; a tiny one
+    /// gets the floor, and a large one the cap.
+    #[test]
+    fn a_blob_temp_buffer_is_sized_to_the_blob_within_bounds() {
+        assert_eq!(blob_temp_write_buffer(0), BLOB_TEMP_WRITE_BUFFER_MIN);
+        assert_eq!(blob_temp_write_buffer(100), BLOB_TEMP_WRITE_BUFFER_MIN);
+        assert_eq!(blob_temp_write_buffer(100_000), 100_000);
+        assert_eq!(
+            blob_temp_write_buffer(BLOB_TEMP_WRITE_BUFFER as u64),
+            BLOB_TEMP_WRITE_BUFFER
+        );
+        assert_eq!(blob_temp_write_buffer(u64::MAX), BLOB_TEMP_WRITE_BUFFER);
     }
 
     /// The `<Code>` match is exact, so near misses fall through to the backoff.
@@ -1980,16 +2284,16 @@ mod tests {
             true,
             "sts unavailable",
         )));
-        assert!(!crate::engine::remote_cache::is_auth_failure(
-            &anyhow::Error::new(transient)
-        ));
+        assert!(!crate::engine::remote_cache::is_auth_failure(&mark(
+            anyhow::Error::new(transient)
+        )));
         let permanent = classify_credential_error(gcs_error(CredentialsError::from_msg(
             false,
             "invalid_grant",
         )));
-        assert!(crate::engine::remote_cache::is_auth_failure(
-            &anyhow::Error::new(permanent)
-        ));
+        assert!(crate::engine::remote_cache::is_auth_failure(&mark(
+            anyhow::Error::new(permanent)
+        )));
     }
 
     #[tokio::test]

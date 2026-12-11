@@ -1499,7 +1499,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::engine::remote_cache::RemoteCacheBackend for WedgedRemote {
+    impl crate::engine::remote_cache::stub::StreamStub for WedgedRemote {
         async fn open_read(
             &self,
             key: &str,
